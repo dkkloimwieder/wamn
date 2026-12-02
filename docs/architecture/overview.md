@@ -8,7 +8,7 @@ The [architecture index](README.md) links the contracts for each part.
 ## Application ownership
 
 The root `Cargo.toml` owns native libraries, services, repository tasks, and native tests.
-`apps/Cargo.toml` owns application guests, platform guests, guest libraries, and guest fixtures.
+`apps/Cargo.toml` owns application guests, platform guests, and guest libraries.
 Each workspace keeps its members below its own directory. Cargo owns membership, dependencies, features, and targets.
 
 Applications live directly under `apps/<exact-package-id>/`.
@@ -25,12 +25,15 @@ The platform build publishes shared palette components separately from applicati
 
 ## Directory owners
 
-Each library has one concern. Directory names follow crate names without the `wamn-` prefix.
+Each library has one concern.
 
 | Directory | Owner and responsibility |
 | --- | --- |
 | `crates/codegen` | `wamn-codegen`: authored model, document rules, SQL descriptions, and generated outputs |
 | `crates/schema` | `wamn-schema`: normalized catalog records |
+| `crates/package` | `wamn-package`: authored declarations, compiled contracts, and package identities |
+| `crates/app` | `wamn-app`: application route, delivery, and operation session contracts |
+| `crates/routes` | `wamn-routes`: host route contracts and ingress route data |
 | `crates/digest` | `wamn-digest`: canonical JSON and SHA-256 identities |
 | `crates/scalar` | `wamn-scalar`: scalar formats and SQL value types |
 | `crates/number-pattern` | `wamn-number-pattern`: document number pattern parsing |
@@ -40,31 +43,34 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `crates/oci` | `wamn-oci`: registry transport, artifact reads, and registry credentials |
 | `crates/env` | `wamn-env` owns environment lifecycle, application chart values, package apply, retention, and CDC reader lifecycle and recovery |
 | `crates/platform-install` | `wamn-platform-install`: chart installation and system and org database bootstrap |
-| `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client and credential Secret storage |
+| `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client |
 | `crates/kubernetes` | `wamn-kubernetes`: deployment resources, Helm releases, and Job execution |
-| `crates/broker` | `wamn-broker`: NATS connections, streams, and shared memory buckets |
+| `crates/broker` | `wamn-broker`: NATS connections and event streams |
 | `crates/event` | `wamn-event`: event records, source identity, and CDC reader configuration |
 | `crates/component-policy` | `wamn-component-policy`: import admission and platform import declarations |
-| `crates/build` | `wamn-build` owns package builds, overlay and base composition, source publication, and watched deployment |
+| `crates/build` | `wamn-build`: package and guest builds, overlay and base composition, source publication, and watched deployment |
 | `crates/engine` | `wamn-engine`: native loading, dispatch, and the invocation scope registry |
 | `crates/workflow-graph` | `wamn-workflow-graph` owns authored graphs, validation, and canonical identity |
 | `crates/authority` | `wamn-authority`: shared invocation identity and effect tracing |
-| `crates/postgres` | `wamn-postgres`: PostgreSQL connection configuration and transport |
+| `crates/postgres` | `wamn-postgres`: connection configuration and transport, migration runner, and transaction identity binding |
+| `crates/role` | `wamn-role`: PostgreSQL role and login names |
 | `crates/plugin` | `wamn-plugin`: host operation transactions, workflow runs, and file catalogue access |
 | `crates/http` | `wamn-http`: authorized outbound HTTP and OAuth |
+| `crates/http-client` | `wamn-http-client`: shared HTTP transport, TLS trust, and request deadlines |
 | `crates/envelope` | `wamn-envelope` owns envelope encryption and the wrapping key interface |
 | `crates/gcp-metadata` | `wamn-gcp-metadata` reads access tokens and account email from the Google Cloud metadata server |
 | `crates/key` | `wamn-key` wraps data keys with a local key or through Cloud KMS |
 | `crates/connection` | `wamn-connection`: connection facts, credential reads, OAuth token refresh, resource leases, invocation context, and bound Wasm import dispatch |
+| `crates/connection-type` | `wamn-connection-type`: portable connection definitions and runtime type identifiers |
 | `crates/blobstore` | `wamn-blobstore`: connection-authorized file and object storage |
 | `crates/storage` | `wamn-storage`: S3 and Google Cloud Storage transport |
 | `crates/authentication` | `wamn-authentication`: token verification, route authentication, authorization reads, and project administration |
 | `crates/identity` | `wamn-identity`: platform identities, sessions, passwords, and NATS signing |
 | `crates/identity-client` | `wamn-identity-client`: HTTPS client for identity administration |
-| `crates/identity-protocol` | `wamn-identity-protocol`: principal IDs, database login names, roles, credential formats, and public key documents |
+| `crates/identity-protocol` | `wamn-identity-protocol`: identity wire types, credential formats, public key documents, and workload role mappings |
+| `crates/principal` | `wamn-principal`: principal identifiers and reserved platform principals |
 | `apps/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
-| `apps/crates/record-history` | `wamn-record-history`: reconstruction of a row from its history |
-| `apps/guests/ingress` | HTTP matching and JSON invocation of typed application operations |
+| `apps/guests/ingress` | HTTP adaptation and JSON invocation of typed application operations |
 | `apps/guests/blob-put` | Palette node that writes one object |
 | `crates/jsonata` | `wamn-jsonata`: expression evaluation for the JSONata guest |
 | `apps/guests/jsonata-expression` | Palette node that evaluates a JSONata expression |
@@ -73,23 +79,23 @@ Each library has one concern. Directory names follow crate names without the `wa
 | `apps/guests/label-render` | Palette node that renders label text |
 | `apps/guests/modbus` | Bound Modbus register operations |
 | `apps/guests/transform` | Palette node that transforms its input |
+| `apps/guests/workflow-service` | Application service that walks workflows and admits runs |
 | `services/host` | `wamn-host`: shared environment host for HTTP, workflow lifecycle and workflow dispatch |
-| `services/control` | `wamn-control`: authenticated org control service and connection administration |
+| `services/control` | `wamn-control`: org control service and its operation Job worker |
 | `services/identity-service` | `wamn-identity-service` (binary `wamn-identity`): session issuer, passwords, user management, and public verification keys |
 | `services/web` | `wamn-web`: browser files, runtime configuration, and password proxy |
 | `services/edge` | `wamn-edge`: local application host and device loop |
 | `services/cdc-reader` | `wamn-cdc-reader`: PostgreSQL change capture and broker acknowledgement |
-| `services/cli` | `wamn-cli`: user CLI and internal operation worker; binary `wamn` |
+| `services/cli` | `wamn-cli`: user CLI with binary `wamn` |
 | `test-support/infrastructure` | Temporary external resources, HTTP fixtures, and shared test adapters |
 | `test-support/grant-tests` | `wamn-grant-tests`: grant refusal tests of every restricted deployed login |
-| `test-support/fixtures/package` | Platform fixture application paths and inputs |
-| `apps/fixtures/guests` | Guest components used by interface tests |
-| `tests/journeys` | Tests across services through product commands and routes |
+| `test-support/fixture-package` | Platform fixture application paths and inputs |
+| `tests/journey-tests` | Tests across services through product commands and routes |
 | `xtask` | Repository tasks, build orchestration, and test selection |
-| `crates/build` | `wamn-build`: shared package and guest build implementation |
-| `deploy/charts/infrastructure` | Cluster infrastructure chart |
-| `deploy/charts/platform` | Shared identity, edge, NATS, system PostgreSQL, and operators |
+| `deploy/charts/infrastructure` | Cluster operators and system PostgreSQL |
+| `deploy/charts/platform` | Shared identity, edge, NATS, database Poolers, and runtime operator |
 | `deploy/charts/org` | Org resources |
+| `deploy/charts/env-boundary` | Environment namespaces, access, quotas, worker configuration, and NATS user Secrets |
 | `deploy/charts/env` | Shared host group for each environment |
 | `deploy/charts/project` | Project PostgreSQL Cluster, backups, accounts, certificates, and change capture |
 | `deploy/charts/app` | Application release and web selection |
@@ -104,7 +110,8 @@ The control service selects the resources for environment status and the registr
 ## Release identity
 
 The compiler writes route policy and component declarations to the `deploy` section of `wamn.json`.
-Publication checks the component bytes, pushes stock wasmCloud images and records their OCI digests.
+Publication checks the component bytes and reuses stock wasmCloud images with matching bytes.
+It pushes missing images and records the OCI digest of each image.
 The top package digest identifies the application content. The package records the exact OCI digest of each base.
 The package carries its SQL migrations and history in a separate tar layer.
 The HTTP route component calls application components through the host.
@@ -119,11 +126,13 @@ Helm stores the org release in `wamn-helm-<org>`.
 Helm stores host, project, and application releases in `wamn-helm-<org>--<env>`. The environment and project workers can read and write the records in their environment. Projects in the same environment share that access.
 The charts place runtime objects in the environment namespace recorded in `registry.env`.
 The org chart declares the namespace, base RBAC, and default-deny network policy.
-On kind, `wamn env create` applies quotas and container defaults in each env namespace.
-The registry stores the `--prod` choice at first provisioning. The command labels the prod workload namespace after the registry commit.
+On kind, `wamn env create` installs the environment boundary chart with the quota and container defaults that SQL returns.
+The registry stores the environment file's `prod` value at first provisioning.
+The chart labels the prod workload namespace after the registry commit.
 The environment chart allows traffic for its host group. The project chart allows traffic for its database and change reader.
 Each application release adds its integration ports to the host group's public egress. The runtime enforces the authorities on each wasm integration.
-The platform chart owns the system PostgreSQL Cluster in namespace `platform`.
+The infrastructure chart owns the system PostgreSQL Cluster and its certificates in namespace `platform`.
+The platform chart runs the system SQL Job as a Helm hook before it installs or upgrades shared services.
 Control and stateless worker SQL use separate PgBouncer transaction Poolers. The environment worker uses its env login on both its transaction Pooler and the session Pooler for lifecycle locks.
 Clients check the pooler hostname and TLS certificate against the platform CA.
 The project chart owns each project's PostgreSQL Cluster, database, managed logins, backups, and change capture resources.
@@ -139,7 +148,7 @@ Each apply Job holds the environment advisory lock on a dedicated system databas
 It writes and commits the environment timing settings through the transaction pooler after the host upgrade succeeds.
 Workers apply package migrations through SQLx while logged in as the restricted migration role.
 Trusted catalog writes use a separate connection.
-The project chart creates each credential store Secret. Control writes individual credential keys through the Kubernetes API, so credential values stay outside Helm values.
+Control stores encrypted credential values in the project database. Each value belongs to one immutable credential record.
 [Native control](control.md) defines the request boundary.
 [Deployment](../operations/deployment.md) defines lifecycle ordering, rollback, reset, and deletion.
 
@@ -161,12 +170,12 @@ A component digest shares code only. It grants no access to another project or e
 ## Registry hierarchy
 
 The hierarchy is org, environment, project, application.
-`wamn-registry` defines the values that registry readers return.
-`wamn-env` owns SQL for deployment records, applied configuration, and lifecycle locks.
-`wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` reads them for the host.
+`wamn-registry` defines org, environment, and project coordinates.
+`wamn-env` defines `EnvConfiguration` and owns SQL for deployment records, applied configuration, and lifecycle locks.
+`wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` defines `ConnectionFact` and reads those records for the host.
 `registry.env` stores each environment's active flag, disposable setting, target, readiness budget, drain bound, and project fact cache lifetime.
 `registry.project` holds org-level project definitions.
-`registry.project_env` records whether a project deployment is active, along with its database Secret and instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.
+`registry.project_env` records whether a project deployment is active and stores its instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.
 Applications are releases under those project deployments.
 `registry.env_app` stores each app's active flag and client pin.
 Web uses the Namespace labels and name to derive each app's public host.
@@ -200,7 +209,8 @@ A valid account with no effective access is not an authentication error.
 An org admin administers every environment, project and application in the org.
 A project admin administers the applications and connections of that project.
 The system stores each explicit grant in `identity.org_role` or `identity.project_role`.
-`project_authority` records inherited administration as an `admin` assignment in each project environment database that the grant covers.
+Projection records inherited administration as an `admin` assignment in each project environment database that the grant covers.
+First-owner setup projects the grant into each active project database with an applied configuration.
 
 A user with a retained grant, including an org admin, stays active in every covered project database, even while the project is inactive.
 In the project database, only `platform.env.active` records whether the project is active. Project deactivation leaves user rows unchanged.
@@ -214,7 +224,7 @@ Inactive org membership grants no access.
 Services retain their explicit application roles.
 
 Deactivation removes the user's system grants within that org and marks the org membership inactive.
-Projection disables the retained user row in each affected project environment, revokes its PATs, and removes its application roles.
+Projection disables the retained user row in each affected project environment and removes its application roles.
 The global principal and access in other orgs stay.
 Reactivation restores the org membership and no removed grants.
 

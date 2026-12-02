@@ -4,16 +4,15 @@ use serde_json::json;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_platform_install::release_chart::{self, ImageSet, bundle};
-use wamn_test_infrastructure::scratch::ScratchRoot;
 
 use super::{Binding, EnvDocument, release_values, workload_images};
 
-#[test]
-fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
+#[tokio::test]
+async fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let org_origin = "org.example/artifacts";
     let platform_origin = "platform.example/shared";
     let (_, app_repository) = wamn_registry::org_artifact_bases(org_origin);
-    let integration_repository = format!("{platform_origin}/wamn/integrations");
+    let integration_repository = wamn_registry::integration_artifact_base(platform_origin);
     let component_digest = bytes_sha256(b"component bytes");
     let component_image = bytes_sha256(b"component image");
     let integration_image = bytes_sha256(b"integration image");
@@ -28,18 +27,12 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
             bytes_sha256(b"workflow")
         ),
     };
-    let scratch = ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let chart = scratch.path().join("chart");
     release_chart::stamp(&repository.join("deploy/charts/app"), &image_set, &chart)?;
-    let defaults = chart.join("values.yaml");
-    let mut values: serde_json::Value = serde_yaml::from_slice(&std::fs::read(&defaults)?)?;
-    for name in ["ctl", "control", "identity", "edge"] {
-        values["platform"][name]["image"] = json!(image_set.host);
-    }
-    std::fs::write(defaults, serde_yaml::to_string(&values)?)?;
     bundle::prepare_payload(&repository, &chart)?;
-    let chart = bundle::select(&chart)?;
+    let chart = bundle::select(&chart, None, &[], None).await?;
 
     let document = EnvDocument::from_json(
         br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
@@ -48,9 +41,9 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
     let app = document.apps.first_key_value().unwrap().0;
     let manifest: PackageManifest = serde_json::from_value(json!({
         "package": {"id": "inventory", "version": "1.0.0"},
-        "required_platform_policy_contract": {"id": "inventory", "state": "satisfied"},
         "models": {"item": {
-            "schema": "inventory", "table": "item", "owner": "inventory", "operations": {}
+            "schema": "inventory", "table": "item", "owner": "inventory", "operations": {},
+            "default_sort": {"field": "id", "direction": "ascending"}
         }},
         "connections": {},
         "components": {"guest": {}},
@@ -86,12 +79,8 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
         connection_id: "meter-connection".into(),
         authority: Some("meter.example:502".into()),
         integration_type: "modbus".parse()?,
-        exclusive: true,
-        generation: 1,
         mode: wamn_package::manifest::ConnectionMode::Read,
         digest: Some(integration_image),
-        exports: Vec::new(),
-        write_interfaces: Vec::new(),
         resolved: None,
     };
     let manifests = BTreeMap::from([(manifest.package.id.clone(), manifest)]);
@@ -104,7 +93,6 @@ fn workload_images_keep_each_repository_and_digest() -> anyhow::Result<()> {
         &[binding],
         &integration_repository,
         &app_repository,
-        |_| Ok(502),
     )?;
     assert_eq!(values["namespace"].as_str(), Some("acme--dev"));
     let mut images = workload_images(&values, &chart)?;

@@ -1,129 +1,14 @@
-/**
- * The shell on a stub identity service.
- *
- * Each test sets the address, renders the shell with three stub screens, and
- * reads what an operator sees. The stub answers the four password paths the
- * way the identity service does for a cookie session, and `permission.mine`
- * the way the application host does.
- */
+/** The shell on a stub identity service and control host. */
 
 import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
-import { afterEach, beforeEach } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
 
 import { member, user } from "../src/control-client";
-import { permission } from "../src/app-client";
 
-import { createSignal, flush, For } from "solid-js";
+import { flush } from "solid-js";
 
-import { Shell, RecordLink, type ScreenProps, type ShellSection } from "../src/index.js";
+import { Shell, type ShellSection } from "../src/shell";
 
-export const AUD = "widgets/stock";
-export const MOUNT = `/${AUD}/`;
-
-/**
- * A screen that shows its name, and a button that reads the transport. A
- * generated table reads its transport the same way, in a click handler after
- * the screen rendered.
- */
-function stubScreen(name: string) {
-  return (props: ScreenProps) => {
-    const [used, setUsed] = createSignal(false);
-    return (
-      <>
-        <p>{name} screen</p>
-        <button type="button" onClick={() => setUsed(typeof props.transport.invoke === "function")}>
-          use {name}
-        </button>
-        <p>{used() ? `${name} holds a transport` : ""}</p>
-        <button type="button" onClick={() => props.open("pallets/abc")}>
-          open pallet abc
-        </button>
-      </>
-    );
-  };
-}
-
-/** A form page that shows its key and query values, and closes. */
-function stubForm(props: ScreenProps) {
-  return (
-    <>
-      <p>
-        update {props.params.id} with {props.search.note ?? "no note"}
-      </p>
-      <button type="button" onClick={() => props.close()}>
-        done
-      </button>
-    </>
-  );
-}
-
-/** A record page that shows the key from its address, and opens another record. */
-function stubRecord(props: ScreenProps) {
-  return (
-    <>
-      <p>pallet {props.params.id} record</p>
-      <For each={props.actions}>
-        {(action) => (
-          <RecordLink screen={props} path={action.path}>
-            {action.label}
-          </RecordLink>
-        )}
-      </For>
-      <button type="button" onClick={() => props.open("pallets/def")}>
-        open pallet def
-      </button>
-    </>
-  );
-}
-
-const SECTIONS: readonly ShellSection[] = [
-  /* Application screens remain stubs until M3 and M4. */
-  {
-    label: "Pallets",
-    screens: [
-      { path: "pallets", operation: "acme:pallet/query@1.0.0", label: "query", component: stubScreen("pallets") },
-    ],
-    routes: [
-      {
-        path: "pallets/:id",
-        operation: "acme:pallet/get@1.0.0",
-        component: stubRecord,
-        actions: [{ label: "update", path: "pallets/:id/update?note=hi", operation: "acme:pallet/update@1.0.0" }],
-      },
-      { path: "pallets/:id/update", operation: "acme:pallet/update@1.0.0", component: stubForm },
-    ],
-  },
-  {
-    label: "Products",
-    screens: [
-      { path: "products", operation: "acme:product/query@1.0.0", label: "query", component: stubScreen("products") },
-      {
-        path: "product-totals",
-        operation: "acme:product/aggregate@1.0.0",
-        label: "aggregate",
-        component: stubScreen("product totals"),
-      },
-    ],
-  },
-];
-
-const ADMINISTRATION: ShellSection = {
-  label: "Administration",
-  screens: [
-    {
-      path: "administration/roles",
-      operation: permission.list.route.operation,
-      label: "roles",
-      component: () => <p>role</p>,
-    },
-    {
-      path: "administration/users",
-      operation: "wamn-control:user/list@0.10.0",
-      label: "users",
-      component: () => <p>user</p>,
-    },
-  ],
-};
 const CONTROL_SECTIONS: readonly ShellSection[] = [
   {
     label: "Org",
@@ -142,9 +27,6 @@ const CONTROL_SECTIONS: readonly ShellSection[] = [
   },
 ];
 
-/** What `permission.mine` answers an admin. */
-export const ADMIN = { admin: true, permissions: [] };
-
 export const CONTROL = "urn:wamn:org:acme";
 
 /** What `control.mine` answers an org-admin of two projects. */
@@ -156,17 +38,11 @@ const ORG_ADMIN = {
   ],
 };
 
-/**
- * The identity service, holding one session cookie or none, with the
- * application host's `permission.mine`.
- */
-export function identity(signedIn: boolean, mine: unknown = ADMIN, control: unknown = ORG_ADMIN) {
+export function identity(signedIn: boolean, control = ORG_ADMIN) {
   const state = {
     signedIn,
     calls: [] as string[],
-    bodies: [] as unknown[],
     queries: [] as Record<string, string>[],
-    requests: [] as (RequestInit | undefined)[],
   };
   const times = () =>
     new Response(
@@ -177,20 +53,15 @@ export function identity(signedIn: boolean, mine: unknown = ADMIN, control: unkn
       }),
       { status: 200 },
     );
-  const fetch = (url: string | URL | Request, init?: RequestInit) => {
+  const fetch = (url: string | URL | Request) => {
     const address = new URL(String(url), "http://fixture");
     const path = address.pathname;
     state.queries.push(Object.fromEntries(address.searchParams));
     state.calls.push(path);
-    state.requests.push(init);
-    state.bodies.push(init?.body === undefined ? undefined : JSON.parse(String(init.body)));
-    if (path === `${MOUNT}api/wamn_control/permission/mine`) {
-      return Promise.resolve(new Response(JSON.stringify([{ value: mine }]), { status: 200 }));
-    }
     // A control session calls its host with no prefix.
     if (path.startsWith("/api/wamn_control/control/mine")) {
       return Promise.resolve(
-        new Response(JSON.stringify([{ value: { ...(control as object), next_cursor: null, total: null } }]), {
+        new Response(JSON.stringify([{ value: { ...control, next_cursor: null, total: null } }]), {
           status: 200,
         }),
       );
@@ -213,17 +84,25 @@ export function identity(signedIn: boolean, mine: unknown = ADMIN, control: unkn
 
 export function open(path: string, fetch: typeof globalThis.fetch) {
   window.history.pushState({}, "", path);
-  const mounted = window.location.pathname.startsWith(MOUNT);
-  return render(() => (
-    <Shell
-      title="Stub app"
-      org="acme"
-      {...(mounted ? { mount: MOUNT } : {})}
-      sections={[...SECTIONS, ADMINISTRATION]}
-      controlSections={CONTROL_SECTIONS}
-      fetch={fetch}
-    />
-  ));
+  vi.stubGlobal("fetch", fetch);
+  return render(() => <Shell title="WAMN" org="acme" controlSections={CONTROL_SECTIONS} />);
+}
+
+export function renderControl(
+  path: string,
+  sections: readonly ShellSection[],
+  fetch: typeof globalThis.fetch,
+  mine?: typeof ORG_ADMIN,
+) {
+  const session = identity(true, mine);
+  vi.stubGlobal("fetch", ((url, init) => {
+    const route = new URL(String(url), "http://fixture").pathname;
+    return route.startsWith("/api/wamn_control/") && route !== "/api/wamn_control/control/mine"
+      ? fetch(url, init)
+      : session.fetch(url, init);
+  }) satisfies typeof globalThis.fetch);
+  window.history.pushState({}, "", `/${CONTROL}/${path}`);
+  return render(() => <Shell title="WAMN" org="acme" controlSections={sections} />);
 }
 
 /** Signs in once the form shows, which is after the renewal answers. */
@@ -235,8 +114,6 @@ export async function signIn() {
 }
 
 beforeEach(() => {
-  // A saved user of an earlier test would reopen offline in the next one.
-  localStorage.clear();
   // jsdom does not scroll elements, but the menu scrolls its keyboard target.
   HTMLElement.prototype.scrollIntoView = () => undefined;
   // jsdom has no media queries, and the sidebar asks whether the page is narrow.
@@ -248,7 +125,10 @@ beforeEach(() => {
   })) as unknown as typeof window.matchMedia;
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 /** Browser input events settle before the next user event. */
 export function input(element: HTMLElement, value: string): void {

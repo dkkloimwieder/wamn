@@ -4,14 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use wamn_scalar::SqlValueType;
 
-use pg_query::NodeEnum;
 use pg_query::protobuf::{JoinType, Node, RangeVar, SelectStmt, SetOperation};
+use pg_query::{NodeEnum, NodeRef};
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_schema::ir::{CatalogIr, ConstraintType, Table, View, ViewColumnOrigin};
 
-use crate::AuthoredSql;
+use crate::generate::AuthoredSql;
+use crate::sql_analysis::{is_grouped, is_window, nodes};
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::CustomOperationDeclaration;
+use wamn_package::local_operation::LocalOperation;
+use wamn_package::manifest::{CustomOperationDeclaration, StaticSqlStatementDeclaration};
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
@@ -32,20 +34,14 @@ fn table_ref(table: &Table) -> FeedTable {
     }
 }
 
-fn refusal(
-    operation: &wamn_package::local_operation::LocalOperation,
-    reason: impl std::fmt::Display,
-) -> GenerateError {
+pub(crate) fn refusal(operation: &LocalOperation, reason: impl std::fmt::Display) -> GenerateError {
     GenerateError::new(
         GenerateErrorType::InvalidOperation,
         format!("{operation} feed: {reason}"),
     )
 }
 
-fn parse(
-    sql: &str,
-    operation: &wamn_package::local_operation::LocalOperation,
-) -> Result<pg_query::ParseResult, GenerateError> {
+fn parse(sql: &str, operation: &LocalOperation) -> Result<pg_query::ParseResult, GenerateError> {
     pg_query::parse(sql).map_err(|error| refusal(operation, format!("cannot read SELECT: {error}")))
 }
 
@@ -81,10 +77,11 @@ fn alias(relation: &RangeVar) -> &str {
 }
 
 fn find_table<'a>(catalog: &'a CatalogIr, schema: &str, name: &str) -> Option<&'a Table> {
-    catalog
-        .tables()
-        .iter()
-        .find(|table| table.name() == name && (schema.is_empty() || table.schema() == schema))
+    if schema.is_empty() {
+        catalog.tables().iter().find(|table| table.name() == name)
+    } else {
+        catalog.table(schema, name)
+    }
 }
 
 fn foreign_key<'a>(from: &'a Table, to: &Table, field: &str) -> Option<&'a [ForeignKeyColumn]> {
@@ -118,12 +115,30 @@ pub(crate) fn derive(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
     sources: &[AuthoredSql<'_>],
-    name: &wamn_package::local_operation::LocalOperation,
+    name: &LocalOperation,
     operation: &CustomOperationDeclaration,
 ) -> Result<Option<FeedSource>, GenerateError> {
     if operation.feed != Some(true) {
         return Ok(None);
     }
+    let (root, key, statement) = validate_feed_declaration(catalog, manifest, name, operation)?;
+    let view = feed_select(catalog, sources, name, root, key, statement)?;
+    feed_links(catalog, manifest, view, name, root).map(Some)
+}
+
+fn validate_feed_declaration<'catalog, 'operation>(
+    catalog: &'catalog CatalogIr,
+    manifest: &PackageManifest,
+    name: &LocalOperation,
+    operation: &'operation CustomOperationDeclaration,
+) -> Result<
+    (
+        &'catalog Table,
+        &'operation str,
+        &'operation StaticSqlStatementDeclaration,
+    ),
+    GenerateError,
+> {
     let fail = |reason: &str| refusal(name, reason);
     let lists = operation
         .lists
@@ -142,7 +157,8 @@ pub(crate) fn derive(
     if crate::key::primary_key(root) != Some("id") {
         return Err(fail("the root needs a single primary key named id"));
     }
-    let [statement] = operation.statements.values().collect::<Vec<_>>()[..] else {
+    let mut statements = operation.statements.values();
+    let (Some(statement), None) = (statements.next(), statements.next()) else {
         return Err(fail(
             "an authored feeding read needs exactly one SELECT statement",
         ));
@@ -196,57 +212,69 @@ pub(crate) fn derive(
             ));
         }
     }
+    Ok((root, key.as_str(), statement))
+}
+
+fn feed_select<'a>(
+    catalog: &'a CatalogIr,
+    sources: &[AuthoredSql<'_>],
+    name: &LocalOperation,
+    root: &Table,
+    key: &str,
+    statement: &StaticSqlStatementDeclaration,
+) -> Result<&'a View, GenerateError> {
+    let fail = |reason: &str| refusal(name, reason);
     let sql = sources
         .iter()
         .find(|source| source.path() == statement.path)
         .ok_or_else(|| fail("the authored statement is missing"))?;
     let sql = std::str::from_utf8(sql.bytes()).map_err(|_| fail("the statement is not UTF-8"))?;
-    if crate::sql_analysis::groups_or_windows(sql.as_bytes()) {
+    let parsed = parse(sql, name)?;
+    if nodes(&parsed)
+        .iter()
+        .any(|node| is_grouped(node) || is_window(node))
+    {
         return Err(fail(
             "the authored statement has GROUP BY or a window function",
         ));
     }
-    let parsed = parse(sql, name)?;
     let query = select(&parsed).ok_or_else(|| fail("the authored statement must be one SELECT"))?;
-    if !query.group_clause.is_empty() || !query.window_clause.is_empty()
-        || parsed.protobuf.nodes().iter().any(|(node, _, _, _)| matches!(node, pg_query::NodeRef::FuncCall(call) if call.over.is_some()))
-    {
-        return Err(fail("the authored statement has GROUP BY or a window function"));
-    }
     if query.limit_count.is_some() || query.limit_offset.is_some() {
         return Err(fail("the authored statement has LIMIT or OFFSET"));
     }
-    let relations = parsed
-        .protobuf
-        .nodes()
-        .into_iter()
-        .filter_map(|(node, _, _, _)| {
-            if let pg_query::NodeRef::RangeVar(relation) = node {
-                Some(relation)
-            } else {
-                None
-            }
+    let shape = parsed.protobuf.nodes();
+    let views = shape
+        .iter()
+        .filter_map(|(node, _, _, _)| match node {
+            NodeRef::RangeVar(relation) => Some(*relation),
+            _ => None,
         })
-        .collect::<Vec<_>>();
-    for relation in &relations {
-        if !catalog.views().iter().any(|view| {
-            view.name() == relation.relname
-                && (relation.schemaname.is_empty() || view.schema() == relation.schemaname)
-        }) {
-            return Err(refusal(
-                name,
-                format!("relation {} is not an authored view", relation.relname),
-            ));
-        }
-    }
-    let [relation] = relations.as_slice() else {
+        .map(|relation| {
+            let view = if relation.schemaname.is_empty() {
+                catalog
+                    .views()
+                    .iter()
+                    .find(|view| view.name() == relation.relname)
+            } else {
+                catalog.view(&relation.schemaname, &relation.relname)
+            }
+            .ok_or_else(|| {
+                refusal(
+                    name,
+                    format!("relation {} is not an authored view", relation.relname),
+                )
+            })?;
+            Ok((relation, view))
+        })
+        .collect::<Result<Vec<_>, GenerateError>>()?;
+    let [(relation, view)] = views.as_slice() else {
         return Err(refusal(
             name,
             format!(
                 "the authored statement must read exactly one authored view, found relations {}",
-                relations
+                views
                     .iter()
-                    .map(|relation| relation.relname.as_str())
+                    .map(|(relation, _)| relation.relname.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -255,11 +283,9 @@ pub(crate) fn derive(
     if !matches!(query.from_clause.as_slice(), [node] if matches!(node.node.as_ref(), Some(NodeEnum::RangeVar(_))))
         || query.with_clause.is_some()
         || query.op != SetOperation::SetopNone as i32
-        || parsed
-            .protobuf
-            .nodes()
+        || shape
             .iter()
-            .filter(|(node, _, _, _)| matches!(node, pg_query::NodeRef::SelectStmt(_)))
+            .filter(|(node, _, _, _)| matches!(node, NodeRef::SelectStmt(_)))
             .count()
             != 1
     {
@@ -271,14 +297,6 @@ pub(crate) fn derive(
             ),
         ));
     }
-    let view = catalog
-        .views()
-        .iter()
-        .find(|view| {
-            view.name() == relation.relname
-                && (relation.schemaname.is_empty() || view.schema() == relation.schemaname)
-        })
-        .expect("view resolved above");
     let key_column = result_column(query, key, alias(relation))
         .and_then(|field| view.columns().iter().find(|column| column.name() == field));
     if key_column
@@ -294,6 +312,16 @@ pub(crate) fn derive(
             ),
         ));
     }
+    Ok(view)
+}
+
+fn feed_links(
+    catalog: &CatalogIr,
+    manifest: &PackageManifest,
+    view: &View,
+    name: &LocalOperation,
+    root: &Table,
+) -> Result<FeedSource, GenerateError> {
     let joins = validate_view(catalog, view, root);
     let used = |table: &Table, from: &Table, column: &str| {
         joins.as_ref().map_or(true, |joins| {
@@ -401,11 +429,11 @@ pub(crate) fn derive(
             format!("view {}.{}: {reason}", view.schema(), view.name()),
         )
     })?;
-    Ok(Some(FeedSource {
+    Ok(FeedSource {
         root: table_ref(root),
         read_set,
         join_path,
-    }))
+    })
 }
 
 fn result_column<'a>(query: &'a SelectStmt, key: &'a str, relation: &str) -> Option<&'a str> {
@@ -445,10 +473,21 @@ fn validate_view(
     if !query.distinct_clause.is_empty() {
         return Err("DISTINCT is not supported".into());
     }
-    if crate::sql_analysis::groups_or_windows(view.definition().as_bytes()) && query.group_clause.is_empty()
-        || !query.window_clause.is_empty()
-        || parsed.protobuf.nodes().iter().any(|(node, _, _, _)| matches!(node, pg_query::NodeRef::FuncCall(call) if call.over.is_some()))
-    { return Err("window functions are not supported".into()) }
+    let grouped = !query.group_clause.is_empty();
+    let shape = parsed.protobuf.nodes();
+    let refuses_window = if grouped {
+        !query.window_clause.is_empty()
+            || shape
+                .iter()
+                .any(|(node, _, _, _)| matches!(node, NodeRef::FuncCall(_)) && is_window(node))
+    } else {
+        nodes(&parsed)
+            .iter()
+            .any(|node| is_window(node) || is_grouped(node))
+    };
+    if refuses_window {
+        return Err("window functions are not supported".into());
+    }
     if query.op != SetOperation::SetopNone as i32 {
         return Err("set operations are not supported".into());
     }
@@ -459,11 +498,9 @@ fn validate_view(
         return Err("LIMIT and OFFSET are not supported".into());
     }
     if query.with_clause.is_some()
-        || parsed
-            .protobuf
-            .nodes()
+        || shape
             .iter()
-            .filter(|(node, _, _, _)| matches!(node, pg_query::NodeRef::SelectStmt(_)))
+            .filter(|(node, _, _, _)| matches!(node, NodeRef::SelectStmt(_)))
             .count()
             != 1
     {
@@ -472,7 +509,6 @@ fn validate_view(
     let [from] = query.from_clause.as_slice() else {
         return Err("FROM must start at the root table".into());
     };
-    let grouped = !query.group_clause.is_empty();
     let mut aliases = BTreeMap::new();
     let mut joins = Vec::new();
     view_from(from, catalog, root, grouped, &mut aliases, &mut joins)?;
@@ -637,11 +673,16 @@ pub(crate) fn missing_indexes(
     catalog: &CatalogIr,
     name: &wamn_package::local_operation::LocalOperation,
     source: &FeedSource,
-) -> Vec<String> {
+) -> Result<Vec<String>, GenerateError> {
     let mut missing = BTreeSet::new();
     for link in &source.join_path {
         let from = &link.foreign_key_table;
-        let table = find_table(catalog, &from.schema, &from.table).expect("validated feed table");
+        let table = find_table(catalog, &from.schema, &from.table).ok_or_else(|| {
+            refusal(
+                name,
+                format!("unknown table {}.{}", from.schema, from.table),
+            )
+        })?;
         for pair in &link.foreign_key_columns {
             let field = pair.column();
             let indexed = table.indexes().iter().any(|index| {
@@ -666,12 +707,15 @@ pub(crate) fn missing_indexes(
             }
         }
     }
-    missing.into_iter().collect()
+    Ok(missing.into_iter().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generate::{
+        GenerationInput, StatementTransactionality, derive_model, generate_described, sql_corpus,
+    };
     use serde_json::json;
     use wamn_schema::ir::{
         Column, Constraint, ForeignKeyAction, Index, IndexColumn, IndexDirection, ViewBaseTable,
@@ -736,9 +780,9 @@ mod tests {
     fn manifest() -> PackageManifest {
         serde_json::from_value(json!({
             "package": {"id": "fixture", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "fixture", "state": "satisfied"},
             "models": (["line", "orders", "item"].into_iter().map(|name| (name, json!({
                 "schema": "app", "table": name, "owner": "fixture", "operations": {},
+                "default_sort": {"field": "id", "direction": "ascending"},
                 "audit_log": {"columns": [], "retention": "P30D"}
             }))).collect::<BTreeMap<_, _>>()),
             "connections": {}, "components": {},
@@ -751,7 +795,7 @@ mod tests {
         })).unwrap()
     }
 
-    const RECEIPT: &str = "SELECT line.id, line.order_id, line.item_id
+    const ORDER_LINE_VIEW: &str = "SELECT line.id, line.order_id, line.item_id
         FROM ((app.line JOIN app.orders ON ((orders.id = line.order_id)))
         JOIN app.item ON ((item.id = line.item_id)))";
 
@@ -772,7 +816,7 @@ mod tests {
 
     #[test]
     fn printed_build_record_records_aliases_and_index_warnings() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let source = derive_sql(
             &catalog,
             &manifest(),
@@ -800,7 +844,9 @@ mod tests {
             "order_id"
         );
         assert_eq!(
-            missing_indexes(&catalog, &"feed.load".parse().unwrap(), &source).len(),
+            missing_indexes(&catalog, &"feed.load".parse().unwrap(), &source)
+                .unwrap()
+                .len(),
             2
         );
         let line = catalog
@@ -825,7 +871,11 @@ mod tests {
                 .collect(),
         );
         let indexed = CatalogIr::new(vec![indexed, table("item", &[]), table("orders", &[])]);
-        assert!(missing_indexes(&indexed, &"feed.load".parse().unwrap(), &source).is_empty());
+        assert!(
+            missing_indexes(&indexed, &"feed.load".parse().unwrap(), &source)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -844,15 +894,25 @@ mod tests {
                 ty: wamn_scalar::SqlValueType::Int64,
                 nullable: false,
             });
-        let _error = derive_sql(&catalog(RECEIPT), &manifest, "SELECT id FROM screen").unwrap_err();
+        let _error = derive_sql(
+            &catalog(ORDER_LINE_VIEW),
+            &manifest,
+            "SELECT id FROM screen",
+        )
+        .unwrap_err();
         let mut manifest = self::manifest();
         manifest.custom_operations.get_mut("feed.load").unwrap().result = Some(serde_json::from_value(json!({"class": "bounded_list", "fields": [{"path": "row_version", "type": "int64", "nullable": false}]})).unwrap());
-        let _error = derive_sql(&catalog(RECEIPT), &manifest, "SELECT id FROM screen").unwrap_err();
+        let _error = derive_sql(
+            &catalog(ORDER_LINE_VIEW),
+            &manifest,
+            "SELECT id FROM screen",
+        )
+        .unwrap_err();
     }
 
     #[test]
     fn authored_feed_emits_snapshot_statements_and_typed_variants() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let mut document = serde_json::to_value(manifest()).unwrap();
         let mut operation = document["custom_operations"]["feed.load"].take();
         operation["permission"] = json!("line.load");
@@ -879,14 +939,12 @@ mod tests {
             "query/load.sql",
             b"SELECT id FROM screen WHERE ($1::uuid IS NULL OR order_id = $1::uuid) ORDER BY id;",
         )];
-        let derived = crate::derive_manifest(&catalog, &bytes, &sql, &[]).unwrap();
-        let output = crate::generate(&crate::GenerationInput::new(
-            &catalog,
-            &derived,
-            &sql,
-            &crate::StatementTransactionality::default(),
-        ))
-        .unwrap();
+        let mut manifest = PackageManifest::parse_authored(&bytes).unwrap();
+        derive_model(&catalog, &mut manifest, &sql, &[]).unwrap();
+        let transactions = StatementTransactionality::default();
+        let input = GenerationInput::new(&catalog, &sql, &transactions);
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let mut output = generate_described(&input, &manifest, &corpus).unwrap();
         for file in output.files() {
             if std::path::Path::new(file.path())
                 .extension()
@@ -901,10 +959,15 @@ mod tests {
                 pg_query::parse(std::str::from_utf8(file.bytes()).unwrap()).unwrap();
             }
         }
-        let description = &output.operations()["line.load"];
+        let operations = output.take_operations();
+        let description = &operations["line.load"];
         for statement in &description.operation.statements {
             let path = &statement.path;
-            let sql = output.file(path).expect("declared statement is emitted");
+            let sql = output
+                .files()
+                .iter()
+                .find(|file| file.path() == path)
+                .expect("declared statement is emitted");
             pg_query::parse(std::str::from_utf8(sql.bytes()).unwrap()).unwrap();
         }
     }
@@ -932,7 +995,7 @@ mod tests {
 
     #[test]
     fn repeated_referenced_tables_keep_each_link() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let mut columns = catalog.views()[0].columns().to_vec();
         columns.push(
             ViewColumn::new("other_item_id", SqlValueType::Uuid).with_origin(ViewColumnOrigin {
@@ -982,7 +1045,7 @@ mod tests {
 
     #[test]
     fn refuses_unsafe_printed_view_shapes() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let root = catalog
             .tables()
             .iter()
@@ -1010,13 +1073,13 @@ mod tests {
         }
         let view = catalog.views()[0]
             .clone()
-            .with_definition(RECEIPT.into(), true);
+            .with_definition(ORDER_LINE_VIEW.into(), true);
         let _error = validate_view(&catalog, &view, root).unwrap_err();
     }
 
     #[test]
     fn authored_statement_refusals_name_the_operation_and_reason() {
-        let catalog = catalog(RECEIPT);
+        let catalog = catalog(ORDER_LINE_VIEW);
         let mut manifest = manifest();
         for sql in [
             "SELECT id FROM line",

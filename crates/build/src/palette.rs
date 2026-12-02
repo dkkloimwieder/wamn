@@ -82,7 +82,6 @@ fn seal(
         bytes,
         ComponentAdmissionRequest {
             declaration: wamn_package::ComponentDeclaration {
-                data_change: false,
                 target: wamn_package::palette_package(),
                 component: declaration.component,
                 interface_version: declaration.interface_version,

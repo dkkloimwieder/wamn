@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, ensure};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::{path::Path, process::Command};
 
 use crate::build_database::{self, Migration};
 
@@ -65,20 +65,15 @@ fn validate_versions(
 
 /// Read the Git baseline used to enforce append-only source versions.
 pub fn committed_tree(source: &Path) -> anyhow::Result<Vec<u8>> {
-    use std::process::Command;
-    let head = Command::new("git")
-        .arg("-C")
-        .arg(source)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()?;
+    let head = git_output(source, "rev-parse", &["--verify", "HEAD"])?;
     if !head.status.success() {
         return Ok(Vec::new());
     }
-    let tree = Command::new("git")
-        .arg("-C")
-        .arg(source)
-        .args(["ls-tree", "-rz", "HEAD", "--", "migrations", "history"])
-        .output()?;
+    let tree = git_output(
+        source,
+        "ls-tree",
+        &["-rz", "HEAD", "--", "migrations", "history"],
+    )?;
     ensure!(
         tree.status.success(),
         "cannot read committed migration sources"
@@ -88,7 +83,6 @@ pub fn committed_tree(source: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// Compare a frozen build input with the committed source, independent of build output.
 pub(crate) async fn validate_committed(source: &Path, current: &Path) -> anyhow::Result<()> {
-    use std::process::Command;
     let baseline = tempfile::tempdir()?;
     for entry in committed_tree(source)?
         .split(|byte| *byte == 0)
@@ -106,11 +100,7 @@ pub(crate) async fn validate_committed(source: &Path, current: &Path) -> anyhow:
             .split_whitespace()
             .nth(2)
             .context("committed migration has no object")?;
-        let bytes = Command::new("git")
-            .arg("-C")
-            .arg(source)
-            .args(["cat-file", "blob", object])
-            .output()?;
+        let bytes = git_output(source, "cat-file", &["blob", object])?;
         ensure!(
             bytes.status.success(),
             "cannot read committed migration blob"
@@ -120,4 +110,19 @@ pub(crate) async fn validate_committed(source: &Path, current: &Path) -> anyhow:
         std::fs::write(destination, bytes.stdout)?;
     }
     validate_append(current, baseline.path()).await
+}
+
+fn git_output(
+    source: &Path,
+    subcommand: &str,
+    args: &[&str],
+) -> anyhow::Result<std::process::Output> {
+    crate::command::output(
+        Command::new("git")
+            .arg("-C")
+            .arg(source)
+            .arg(subcommand)
+            .args(args),
+    )
+    .with_context(|| format!("run git {subcommand}"))
 }

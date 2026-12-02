@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::Value;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{
-    self, AuthRejection, AuthenticatedCaller, EnvStatus, Header, RouteAuthenticator, RoutePolicy,
-    RouteProvider, authentication_unavailable,
+    self, AuthRejection, AuthenticatedCaller, Header, RouteAuthenticator, RoutePolicy,
+    authentication_unavailable,
 };
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::WorkloadItem;
@@ -23,7 +22,6 @@ pub const INGRESS_ID: &str = "wamn-ingress";
 pub struct IngressRouting {
     scopes: Arc<crate::invocation_scope::InvocationScopes>,
     authenticator: Option<Arc<dyn RouteAuthenticator>>,
-    env: Option<Arc<dyn EnvStatus>>,
 }
 impl std::fmt::Debug for IngressRouting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,7 +33,6 @@ impl IngressRouting {
         Self {
             scopes,
             authenticator: None,
-            env: None,
         }
     }
     /// Read the application facts retained for the bound ingress component.
@@ -43,14 +40,7 @@ impl IngressRouting {
         crate::app::bound_app_config(&self.scopes, component_id)
     }
 
-    /// Refuse every route while the host's environment is inactive.
-    #[must_use]
-    pub fn with_env_status(mut self, env: Arc<dyn EnvStatus>) -> Self {
-        self.env = Some(env);
-        self
-    }
-
-    /// Hand every protected route to the host's credential mechanism.
+    /// Set the host's admission and authentication mechanism.
     #[must_use]
     pub fn with_authenticator(mut self, authenticator: Arc<dyn RouteAuthenticator>) -> Self {
         self.authenticator = Some(authenticator);
@@ -67,7 +57,6 @@ impl IngressRouting {
         body: &[u8],
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
         ingress::authenticate_policy(
-            self.env.as_deref(),
             self.authenticator.as_deref(),
             target,
             attachment_id,
@@ -76,24 +65,6 @@ impl IngressRouting {
             body,
         )
         .await
-    }
-
-    async fn authenticate_accepted(
-        &self,
-        routes: &dyn RouteProvider,
-        attachment_id: &wamn_package::canonical_name::CanonicalName,
-        accepted: &Value,
-        headers: &[Header],
-        body: &[u8],
-    ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
-        let route = routes
-            .route(attachment_id)
-            .ok_or_else(authentication_unavailable)?;
-        if route.policy != accepted {
-            return Err(authentication_unavailable());
-        }
-        self.authenticate_policy(routes.target(), attachment_id, route, headers, body)
-            .await
     }
 }
 
@@ -146,10 +117,26 @@ fn plugin_of(ctx: &ActiveCtx<'_>) -> wash_runtime::wasmtime::Result<Arc<IngressR
 }
 
 impl<T: 'static + Send> routing::HostWithStore<T> for SharedCtx {
+    fn lookup(
+        accessor: &Accessor<T, Self>,
+        method: String,
+        path: String,
+    ) -> impl Future<Output = wash_runtime::wasmtime::Result<Result<Option<String>, ()>>> {
+        std::future::ready(accessor.with(|mut access| {
+            let ctx = access.get();
+            let Some(routes) = plugin_of(&ctx)?.scopes.routes(&ctx.component_id) else {
+                return Ok(Err(()));
+            };
+            Ok(Ok(routes
+                .lookup(&method, &path)
+                .map(serde_json::to_string)
+                .transpose()?))
+        }))
+    }
+
     async fn authenticate(
         accessor: &Accessor<T, Self>,
         attachment_id: String,
-        accepted: String,
         headers: Vec<routing::Header>,
         body: Vec<u8>,
     ) -> wash_runtime::wasmtime::Result<
@@ -183,15 +170,11 @@ impl<T: 'static + Send> routing::HostWithStore<T> for SharedCtx {
                 let Some(release) = release else {
                     return Ok(Err(authentication_unavailable().into()));
                 };
-                let accepted: Value = serde_json::from_str(&accepted)?;
+                let Some(route) = release.route(&attachment_id) else {
+                    return Ok(Err(authentication_unavailable().into()));
+                };
                 let caller = match plugin
-                    .authenticate_accepted(
-                        release.as_ref(),
-                        &attachment_id,
-                        &accepted,
-                        &headers,
-                        &body,
-                    )
+                    .authenticate_policy(release.target(), &attachment_id, route, &headers, &body)
                     .await
                 {
                     Ok(caller) => caller,

@@ -7,6 +7,9 @@ use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 
+/// The key column of a generated model and the tie-breaker for its queries.
+pub(crate) const ID_FIELD: &str = "id";
+
 /// The supported scalar types of a generated model's key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyType {
@@ -29,7 +32,7 @@ impl KeyType {
 pub(crate) fn key_type(table: &Table) -> Result<KeyType, GenerateError> {
     let relation = format!("{}.{}", table.schema(), table.name());
     // Generated operations address the one key column as `id`.
-    if primary_key(table) != Some("id") {
+    if primary_key(table) != Some(ID_FIELD) {
         return Err(GenerateError::for_object(
             GenerateErrorType::InvalidModel,
             format!("{relation} generated operations require a single-column primary key named id"),
@@ -39,8 +42,14 @@ pub(crate) fn key_type(table: &Table) -> Result<KeyType, GenerateError> {
     let column = table
         .columns()
         .iter()
-        .find(|column| column.name() == "id")
-        .expect("the primary key references an introspected column");
+        .find(|column| column.name() == ID_FIELD)
+        .ok_or_else(|| {
+            GenerateError::for_object(
+                GenerateErrorType::UnknownColumn,
+                format!("{relation} has no id column"),
+                format!("{relation}.id"),
+            )
+        })?;
     if matches!(
         column.column_type(),
         SqlValueType::Int32 | SqlValueType::Int64
@@ -87,7 +96,7 @@ pub(crate) fn primary_key(table: &Table) -> Option<&str> {
 /// Whether create omits the integer key and returns the database's value.
 pub(crate) fn database_generated(table: &Table) -> bool {
     table.columns().iter().any(|column| {
-        column.name() == "id"
+        column.name() == ID_FIELD
             && matches!(
                 column.column_type(),
                 SqlValueType::Int32 | SqlValueType::Int64

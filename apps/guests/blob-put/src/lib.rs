@@ -1,29 +1,19 @@
-//! `blob-put` — write one object at a caller-supplied deterministic key.
+//! `blob-put` writes one object at a key that the caller supplies.
 //!
 //! # The at-least-once rule this node exists to hold
 //!
-//! **The caller supplies the key. This node never generates one.** `put` is an
-//! overwrite, so a redelivery of the same logical write lands on the same
-//! object: an idempotent overwrite, not a duplicate. A node that minted its own
-//! key — a UUID, a timestamp, a counter — would turn every redelivery into a
-//! new object, and at-least-once delivery would silently accumulate garbage
-//! that nothing reconciles.
+//! The key is required. When a request arrives again with the same key,
+//! `put` overwrites the same object.
 //!
-//! That is why the key is a required INPUT field with no default and no
-//! fallback: there is no code path here that invents one.
+//! # Input envelope
 //!
-//! # The payload is the route envelope
-//!
-//! RULED `wamn-362o.42`: an edge carries the route envelope — an array of
-//! request elements, each `{request_id, value}` or `{request_id, error}` — and the
-//! platform has no fan-out, so this node writes ONE OBJECT PER ITEM VALUE,
-//! resolving `key_field` and `body_field` against each request element's value, and
-//! passes error request elements through untouched. It ENRICHES each value it wrote
-//! with `stored: {container, key}` rather than replacing the payload, because
-//! the route answers with what the last node emits and a caller is owed the
-//! operation's result, not this node's result alone. A failed write fails
-//! the emission as a whole; per request element outcome reporting is noted as future
-//! work in `docs/architecture/execution.md#results-and-effects`.
+//! This node requires an array of request elements as input.
+//! Each element is `{request_id, value}` or `{request_id, error}`.
+//! This node checks each request value and resolves
+//! `key_field` and `body_field` before it writes any objects.
+//! It writes one object per request value and passes error elements through unchanged.
+//! It adds `stored: {container, key}` to each value it writes.
+//! If a write fails, the node fails the entire emission.
 //!
 //! # Why the container is not named here
 //!
@@ -34,20 +24,10 @@
     target_arch = "wasm32",
     expect(unsafe_code, reason = "wit-bindgen generated FFI glue")
 )]
-// THIS NODE EXPORTS THE ASYNC CONTRACT, wamn:node/async-handler (RULED
-// wamn-362o.46). Every wasmcloud:blobstore function is `async func` carrying
-// streams, and the component model forbids a synchronously-lifted export from
-// blocking on an async import: blob-put's first-ever execution, WMS cluster
-// run 7, trapped with "cannot block a synchronous task before returning" on
-// the blocking bridge that used to sit here. And the validator permits the
-// `async` canonical option only on an `async func` type, so the lift needs
-// the async-typed contract: same `run` shape, awaited. The router dispatches
-// on the exported interface and drives it through call_async; admission
-// admits the async lift on this contract alone. label-render, which imports
-// nothing async, keeps `handler`.
+// The node exports `wamn:node/async-handler` so `run` can await the blobstore imports.
 #[allow(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.61 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({
@@ -63,7 +43,10 @@ mod bindings {
 }
 
 use bindings::exports::wamn::node::async_handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::node::types::ErrorDetail;
+use node_errors::{invalid_config, invalid_input, parse_config, parse_input, terminal};
+
+#[path = "../../node-errors.rs"]
+mod node_errors;
 
 /// One JSON-pointer graph parameter.
 ///
@@ -74,17 +57,11 @@ fn pointer_param<'a>(config: &'a serde_json::Value, name: &str) -> Result<&'a st
     let pointer = config
         .get(name)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            terminal(
-                "invalid_config",
-                format!("{name} parameter must be a JSON pointer string"),
-            )
-        })?;
+        .ok_or_else(|| invalid_config(format!("{name} parameter must be a JSON pointer string")))?;
     if !pointer.is_empty() && !pointer.starts_with('/') {
-        return Err(terminal(
-            "invalid_config",
-            format!("{name} {pointer:?} is not a JSON pointer"),
-        ));
+        return Err(invalid_config(format!(
+            "{name} {pointer:?} is not a JSON pointer"
+        )));
     }
     Ok(pointer)
 }
@@ -93,13 +70,11 @@ struct Component;
 
 impl Guest for Component {
     async fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|_| terminal("invalid_config", "config is not JSON"))?;
+        let config = parse_config(&context.config, |_| "config is not JSON".to_owned())?;
         let store_alias = config
             .get("store_alias")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| terminal("invalid_config", "store_alias parameter must be a string"))?
-            .to_string();
+            .ok_or_else(|| invalid_config("store_alias parameter must be a string"))?;
 
         // WHERE the key and the body live in the payload is the graph's
         // business, not this node's. An edge carries an upstream payload
@@ -111,18 +86,31 @@ impl Guest for Component {
         let key_field = pointer_param(&config, "key_field")?;
         let body_field = pointer_param(&config, "body_field")?;
 
-        let mut envelope = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|_| invalid_input("input_not_json", "input is not JSON"))?;
+        let mut envelope = parse_input(&input, |_| "input is not JSON".to_owned())?;
         let request_elements = envelope.as_array_mut().ok_or_else(|| {
             invalid_input(
                 "input_not_envelope",
                 "input must be the route envelope: a JSON array of request elements",
             )
         })?;
-        for request_element in request_elements.iter_mut() {
-            let Some(value) = request_element.get_mut("value") else {
-                continue;
+        let mut writes = Vec::new();
+        for (index, request_element) in request_elements.iter().enumerate() {
+            let value = match (request_element.get("value"), request_element.get("error")) {
+                (Some(value), None) => value,
+                (None, Some(error)) if error.is_object() => continue,
+                _ => {
+                    return Err(invalid_input(
+                        "input_not_envelope",
+                        "a request element must contain either a value or an error object",
+                    ));
+                }
             };
+            if !value.is_object() {
+                return Err(invalid_input(
+                    "item_value_not_object",
+                    "a request element's value must be a JSON object",
+                ));
+            }
             // Required, with no default and no generated fallback — see the
             // module docs. This is the whole at-least-once contract in one
             // lookup.
@@ -139,8 +127,7 @@ impl Guest for Component {
                              never generates one"
                         ),
                     )
-                })?
-                .to_string();
+                })?;
             let body = value
                 .pointer(body_field)
                 .and_then(serde_json::Value::as_str)
@@ -151,20 +138,20 @@ impl Guest for Component {
                             "body_field {body_field:?} resolves to no string in a request element's value"
                         ),
                     )
-                })?
-                .as_bytes()
-                .to_vec();
-            let written = write_object(store_alias.clone(), key.clone(), body).await?;
-            let Some(record) = value.as_object_mut() else {
-                return Err(invalid_input(
-                    "item_value_not_object",
-                    "a request element's value must be a JSON object",
-                ));
-            };
-            record.insert(
-                "stored".to_string(),
+                })?;
+            writes.push((index, key, body));
+        }
+        let mut stored = Vec::with_capacity(writes.len());
+        for (index, key, body) in writes {
+            let written =
+                write_object(store_alias, key.to_owned(), body.as_bytes().to_vec()).await?;
+            stored.push((
+                index,
                 serde_json::json!({ "container": written, "key": key }),
-            );
+            ));
+        }
+        for (index, result) in stored {
+            request_elements[index]["value"]["stored"] = result;
         }
         let payload = serde_json::to_string(&envelope)
             .map_err(|_| terminal("result_not_encodable", "result is not encodable"))?;
@@ -177,30 +164,20 @@ impl Guest for Component {
 
 /// Resolve the alias, write the body, and report the container written to.
 #[cfg(not(test))]
-async fn write_object(
-    store_alias: String,
-    key: String,
-    body: Vec<u8>,
-) -> Result<String, NodeError> {
+async fn write_object(store_alias: &str, key: String, body: Vec<u8>) -> Result<String, NodeError> {
     // The generated `wit_stream::new` is the only way a guest mints a
     // component-model stream; the vtable it needs is private to the bindings.
     let (mut writer, reader) = bindings::wit_stream::new::<u8>();
-    let container = bindings::wasmcloud::blobstore::blobstore::get_container(store_alias)
-        .await
-        .map_err(|error| terminal("no_container", format!("{error:?}")))?;
+    let container =
+        bindings::wasmcloud::blobstore::blobstore::get_container(store_alias.to_owned())
+            .await
+            .map_err(|error| terminal("no_container", format!("{error:?}")))?;
     let name = container
         .name()
         .await
         .map_err(|error| terminal("container_unnamed", format!("{error:?}")))?;
-    // THE WRITE AND THE HAND-OVER RUN TOGETHER (wamn-362o.47). A component-
-    // model stream write completes only as its reader consumes, and the
-    // reader reaches the host inside `write-data`. Awaiting the body write
-    // first -- what this node did on its first invocation -- waits on a
-    // consumer that has not been handed the stream: "deadlock detected: event
-    // loop cannot make further progress". So the two futures are driven
-    // together; the writer still drops at end-of-body, which is the clean
-    // end the host commits on, so a body abandoned here never reaches the
-    // store.
+    // Poll both futures together so the host can read the stream as this node writes it.
+    // The writer drops after the full body. The host commits at that clean end.
     let fill = async move {
         writer.write_all(body).await;
         drop(writer);
@@ -245,20 +222,6 @@ where
     .await
 }
 
-fn invalid_input(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::InvalidInput(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
-}
-
-fn terminal(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
-}
-
 #[cfg(target_arch = "wasm32")]
 bindings::export!(Component with_types_in bindings);
 
@@ -276,12 +239,12 @@ mod tests {
     }
 
     pub(super) async fn write_object(
-        store: String,
+        store: &str,
         key: String,
         body: Vec<u8>,
     ) -> Result<String, NodeError> {
-        WRITES.with_borrow_mut(|writes| writes.push((store.clone(), key, body)));
-        Ok(store)
+        WRITES.with_borrow_mut(|writes| writes.push((store.to_owned(), key, body)));
+        Ok(store.to_owned())
     }
 
     fn context() -> NodeContext {

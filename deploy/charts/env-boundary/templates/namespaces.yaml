@@ -1,0 +1,23 @@
+{{- range $namespace := list .Values.namespace .Values.storageNamespace }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/part-of: wamn
+    wamn.dev/env: "true"
+    wamn.dev/org-name: {{ $.Values.org | quote }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    {{- if eq $namespace $.Values.namespace }}
+    wamn.dev/env-host-group: {{ $.Values.hostGroup | quote }}
+    wamn.dev/org-workloads: "true"
+    wamn.dev/identity-trust: "true"
+    {{- if $.Values.prod }}
+    wamn.dev/prod: "true"
+    {{- end }}
+    {{- end }}
+{{- end }}

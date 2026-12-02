@@ -1,13 +1,9 @@
-import { createSignal, For, onCleanup, Show, untrack } from "solid-js";
+import { createSignal, For, Show, untrack } from "solid-js";
 import { FieldError } from "@wfe/components/fields";
-import {
-  envRoutes,
-  project,
-  type EnvListResultEnvs,
-  type EnvStatusResult,
-} from "./control-client";
+import { envRoutes, project, type EnvListResultEnvs, type EnvStatusResult } from "./control-client";
 import { Page, RecordLink } from "./page";
 import { value } from "./outcome";
+import { createLoad } from "./records";
 import { EnvironmentTiles } from "./status-tiles";
 import type { ScreenProps } from "./shell";
 import { envSegment } from "./address";
@@ -20,18 +16,11 @@ export function ControlHome(props: ScreenProps) {
         : (props.controlMine?.projects.filter((entry) => entry.project_admin).map((entry) => entry.project) ?? []),
     ),
   );
-  const [trouble, setTrouble] = createSignal<string>();
-  let active = true;
-  onCleanup(() => {
-    active = false;
-  });
-  const load = async () => {
-    const names = value(await project.list(props.transport, [{}])).projects.map((entry) => entry.name);
-    if (active) setProjects(names);
-  };
+  const { trouble, run } = createLoad();
   if (untrack(() => props.controlMine?.org_admin))
-    void untrack(load).catch((error: unknown) => {
-      if (active) setTrouble(String(error));
+    run(async (current) => {
+      const names = value(await project.list(props.transport, [{}])).projects.map((entry) => entry.name);
+      if (current()) setProjects(names);
     });
   return (
     <Page title="Control">
@@ -43,18 +32,11 @@ export function ControlHome(props: ScreenProps) {
 
 function ProjectStatus(props: { screen: ScreenProps; project: string }) {
   const [envs, setEnvs] = createSignal<readonly EnvListResultEnvs[]>([]);
-  const [trouble, setTrouble] = createSignal<string>();
-  let active = true;
-  onCleanup(() => {
-    active = false;
+  const { trouble, run } = createLoad();
+  run(async (current) => {
+    const result = await envRoutes.list(props.screen.transport, [{ project: props.project }]);
+    if (current()) setEnvs(value(result).envs);
   });
-  void untrack(() => envRoutes.list(props.screen.transport, [{ project: props.project }]))
-    .then((result) => {
-      if (active) setEnvs(value(result).envs);
-    })
-    .catch((error: unknown) => {
-      if (active) setTrouble(String(error));
-    });
   return (
     <section aria-label={props.project}>
       <h2>{props.project}</h2>
@@ -66,18 +48,11 @@ function ProjectStatus(props: { screen: ScreenProps; project: string }) {
 
 function EnvironmentStatus(props: { screen: ScreenProps; project: string; env: string }) {
   const [status, setStatus] = createSignal<EnvStatusResult>();
-  const [trouble, setTrouble] = createSignal<string>();
-  let active = true;
-  onCleanup(() => {
-    active = false;
+  const { trouble, run } = createLoad();
+  run(async (current) => {
+    const result = await envRoutes.status(props.screen.transport, [{ project: props.project, env: props.env }]);
+    if (current()) setStatus(value(result));
   });
-  void untrack(() => envRoutes.status(props.screen.transport, [{ project: props.project, env: props.env }]))
-    .then((result) => {
-      if (active) setStatus(value(result));
-    })
-    .catch((error: unknown) => {
-      if (active) setTrouble(String(error));
-    });
   return (
     <section aria-label={props.env}>
       <h3>

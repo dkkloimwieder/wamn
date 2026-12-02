@@ -2,7 +2,7 @@
 
 A component is compiled behavior with one digest, import set, and export set.
 A package owns schema contributions, operations, SQL, and contracts.
-A palette component supplies behavior for workflow graphs. The platform seals its ports, parameters, connections and digest in `palette.json`. Release and dev resolution share that reader. Palette calls use the host invocation entry and receive no public HTTP routes.
+A palette component supplies behavior for workflow graphs. The platform publishes its descriptor in the OCI manifest annotation `wamn.palette.descriptor`. The descriptor records the component's ports, parameters, connections, and byte digest. Palette calls use the host invocation entry and receive no public HTTP routes.
 The sealed connection declaration names the node parameter that selects an application binding.
 Blob nodes use `store_alias`. HTTP nodes use `requirement`.
 The host reads that parameter from the pinned node configuration and checks the application's declaration and binding.
@@ -46,10 +46,6 @@ Admission derives effects from the actual imports and compares the declared oper
 Admission matches each platform import row by its exact package and version.
 The standard WASI rows admit `0.2.12` only. A different patch is refused.
 The component's complete admitted facts remain separate from its compiled bytes.
-After native resolution, the host replaces each application's linker with one built from its declared imports.
-It then binds declared host services before preparing dispatch, including components that match no native plugin interface.
-An undeclared import refuses at instantiation, and the error names that import.
-Platform workloads and the separate HTTP route component use their native linkers.
 Synchronous palette nodes export `wamn:node/handler`.
 Asynchronous palette nodes export `wamn:node/async-handler@0.2.0`.
 Application operations use their package interfaces and can await asynchronous host services.
@@ -92,10 +88,11 @@ The edge bundle keeps its serving manifest and admitted component descriptors.
 
 The application workload starts the route guest separately from the package components.
 The deploy values use the package closure's compiled routes and admitted exports.
-They supply the route table through `wasi:config`, under `wamn.http.routes`.
+Deploy supplies the route table in the workload configuration under `wamn.http.routes`.
 The table includes paths, methods, accepted credentials, read limits, cache rules and the top package digest.
-The route component matches each method and path exactly.
-It calls `wamn:operation.invoke` with JSON, and the host calls the application's typed `run` export.
+The host binds the table and matches each method and path exactly.
+The route component calls `wamn:operation` with JSON.
+The host calls the application's typed `run` export.
 The two components use separate stores, so the application call does not re-enter the route component.
 Generated typed exports validate input before calling an application override.
 The host retains the WAL position with the read authority.
@@ -104,16 +101,6 @@ Platform endpoints use native ingress handlers under `/wamn_control/`.
 They keep their authentication, CSRF checks, operation grants and body limits.
 Control runs no HTTP guest.
 The composer refuses application imports of `wamn:operation` and application exports of `wasi:http/handler`.
-
-## Application data change handlers
-
-Declare `data_change` on a component in `wamn.k`. Name a role and map each model to its row operations. Use `insert`, `update`, or `delete` in a nonempty list without repeats. The model must appear in the component's package manifest.
-
-The component exports `wamn:handler/data-change@0.1.0` with `handle: async func(event: string) -> result<_, string>`. A component can export only this interface. Publication checks the interface and its signature against the Wasm bytes.
-The `event` argument carries the CDC record as JSON. See the [CDC event fields](platform-services.md#events).
-
-The host runs the handler as the `workflow` user with the declared role. Set `host_transaction = False` inside `data_change` to turn off the default host transaction. When enabled, the host commits the transaction on success and rolls it back on error.
-
 
 ## Guest build identity
 
@@ -130,7 +117,7 @@ The build preserves their WASI imports, and admission applies the ordinary impor
 The host supplies an empty application environment. Guest bytes are never rewritten.
 Platform component sources live under `apps/guests/`. Each component has one directory.
 The palette and Modbus guests use standard WASI in the guest workspace.
-Shared guest libraries live under `apps/crates/`. Guest fixtures live under `apps/fixtures/guests/`.
+Shared guest libraries live under `apps/crates/`.
 The [directory map](overview.md#directory-owners) names each owner once.
 Each dependency inherits its governed identity from its workspace.
 Directory containment does not define dependency ownership.

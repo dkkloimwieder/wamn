@@ -10,6 +10,7 @@ use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::{Connection as _, PgConnection};
 use wamn_identity_protocol::PrincipalId;
 use wamn_platform_install::provision_org::{create_env_worker_login, create_org_control_login};
+use wamn_principal::PlatformComponent;
 use wamn_test_infrastructure::database::{self, PASSWORD, System};
 
 /// Log in as `login`, then check its catalog-derived refusals.
@@ -17,30 +18,20 @@ async fn login_refusals(system: &System, login: &str, password: &str) -> anyhow:
     let mut admin = system.admin().await?;
     common::assert_unelevated(&mut admin, login, false).await?;
     let mut actor = common::log_in(&system.login_url(login, password)?).await?;
+    let contract = common::history_tables(&mut admin)
+        .await?
+        .iter()
+        .map(|table| common::history_insert(table))
+        .collect::<Vec<_>>();
     common::assert_login_refusals(
         &mut admin,
         &system.postgres,
         login,
         password,
         &mut actor,
-        &[],
+        &contract,
     )
     .await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn system_migration_login_refusals() -> anyhow::Result<()> {
-    let system = database::system().await?;
-    let login = system.declared_login(wamn_role::SYSTEM_ROLE)?.to_owned();
-    let mut actor = common::log_in(&system.login_url(&login, PASSWORD)?).await?;
-    wamn_postgres::migration_scope::MigrationDatabase::System
-        .require_login(&mut actor)
-        .await?;
-    let checked = login_refusals(&system, &login, PASSWORD).await?;
-    common::assert_mapped_logins_are_platform_components(&mut system.admin().await?).await?;
-    println!("{login}: {checked} refused actions");
-    Ok(())
 }
 
 #[tokio::test]
@@ -72,6 +63,26 @@ async fn identity_issuer_login_refusals() -> anyhow::Result<()> {
     )
     .execute(&mut issuer)
     .await?;
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut issuer,
+        &PlatformComponent::IdentityService.principal_name(),
+    )
+    .await?;
+    commit(
+        &mut issuer,
+        &principal,
+        "INSERT INTO identity.principal (type, subject, email, display_name)
+         VALUES ('user', 'history-probe', 'history@example.invalid', 'History probe')",
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let changed_by: sqlx::types::Uuid = sqlx::query_scalar(
+        "SELECT changed_by FROM identity.principal_history
+         WHERE type = 'insert' AND after->>'subject' = 'history-probe'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, sqlx::types::Uuid::from(principal));
     // login_refusals exercises the catalog-derived SELECT, UPDATE, DELETE and TRUNCATE denials.
     // Use the owner for the same row so ACL and RLS denials cannot mask a missing trigger.
     let mut owner = admin.begin().await?;
@@ -116,6 +127,26 @@ async fn control_login_refusals() -> anyhow::Result<()> {
     let org = &system.control_login;
     common::assert_no_grant_options(&mut system.admin().await?, org.login.as_str()).await?;
     let checked = login_refusals(&system, org.login.as_str(), &org.password).await?;
+    let mut control = common::log_in(&system.login_url(org.login.as_str(), &org.password)?).await?;
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut control,
+        &PlatformComponent::ApplyPackage.principal_name(),
+    )
+    .await?;
+    commit(
+        &mut control,
+        &principal,
+        "INSERT INTO registry.project (org, id) VALUES ('acme', 'history-probe')",
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let changed_by: sqlx::types::Uuid = sqlx::query_scalar(
+        "SELECT changed_by FROM registry.project_history
+         WHERE type = 'insert' AND row_key = '{\"org\": \"acme\", \"id\": \"history-probe\"}'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, sqlx::types::Uuid::from(principal));
     println!("{}: {checked} refused actions", org.login);
     Ok(())
 }
@@ -129,6 +160,28 @@ async fn env_worker_login_refusals() -> anyhow::Result<()> {
         create_env_worker_login(&mut admin, &"acme".parse()?, &ENV.parse()?, false, None).await?;
     common::assert_no_grant_options(&mut admin, worker.login.as_str()).await?;
     let checked = login_refusals(&system, worker.login.as_str(), &worker.password).await?;
+    let mut apply =
+        common::log_in(&system.login_url(worker.login.as_str(), &worker.password)?).await?;
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut apply,
+        &PlatformComponent::ApplyPackage.principal_name(),
+    )
+    .await?;
+    commit(
+        &mut apply,
+        &principal,
+        "UPDATE registry.env SET disposable = true WHERE org = 'acme' AND env = 'dev'",
+    )
+    .await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let changed_by: sqlx::types::Uuid = sqlx::query_scalar(
+        "SELECT changed_by FROM registry.env_history
+         WHERE type = 'update' AND row_key = '{\"org\": \"acme\", \"env\": \"dev\"}'
+           AND (after->>'disposable')::boolean",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(changed_by, sqlx::types::Uuid::from(principal));
     println!("{}: {checked} refused actions", worker.login);
     Ok(())
 }
@@ -165,12 +218,11 @@ async fn pooler_auth_login_refusals() -> anyhow::Result<()> {
     .await?;
     let lookup = "SELECT count(*) FROM wamn_pooler.lookup_login($1, $2)";
     let control = system.control_login.login.as_str();
-    let migration = system.declared_login(wamn_role::SYSTEM_ROLE)?;
     for (candidate, group, found) in [
         (control, wamn_role::CONTROL_ROLE, 1),
         (worker.login.as_str(), wamn_role::APPLY_ROLE, 1),
         (worker.login.as_str(), wamn_role::CONTROL_ROLE, 0),
-        (migration, wamn_role::SYSTEM_ROLE, 0),
+        (worker.login.as_str(), wamn_role::SYSTEM_ROLE, 0),
     ] {
         let rows: i64 = sqlx::query_scalar(lookup)
             .bind(candidate)
@@ -230,6 +282,7 @@ const OTHER_PRINCIPAL: &str = "00000000-0000-4000-8000-00000000000b";
 /// The project and environment of the seed rows of each org.
 const PROJECT: &str = "billing";
 const ENV: &str = "dev";
+const AUTHORITY_VERSION_TABLE: &str = "identity.project_authority_version";
 
 /// One org of the cross-org test.
 struct Org<'a> {
@@ -357,11 +410,15 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
         ),
         Seed::new(
             "registry.project_env",
-            &at_target(&[("secret_name", "database"), ("instance_suffix", "a1b2c3d4")]),
+            &at_target(&[("instance_suffix", "a1b2c3d4")]),
         ),
         Seed::new(
             "identity.project_env_membership",
             &[&target[..], &[("principal_id", principal)]].concat(),
+        ),
+        Seed::new(
+            AUTHORITY_VERSION_TABLE,
+            &[("principal_id", principal), ("org", name)],
         ),
         Seed::new(
             "registry.env_integration",
@@ -377,15 +434,7 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
             "registry.env_app_connection",
             &at_target(&[("app", "web"), ("alias", "erp"), ("connection_name", "erp")]),
         ),
-        Seed::new(
-            "registry.event_reader",
-            &at_target(&[
-                ("publication", "capture"),
-                ("slot", "capture"),
-                ("stream", "capture"),
-                ("replication_secret_name", "capture"),
-            ]),
-        ),
+        Seed::new("registry.event_reader", &target),
         Seed::new(
             "registry.capture_gap",
             &at_target(&[
@@ -609,7 +658,7 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
     let home_org = home_name.parse()?;
     let other_org = OTHER_ORG.parse()?;
     let env = ENV.parse()?;
-    let other_control = create_org_control_login(&mut admin, &other_org, &system.database).await?;
+    let other_control = create_org_control_login(&mut admin, &other_org).await?;
     let home_worker = create_env_worker_login(&mut admin, &home_org, &env, false, None).await?;
     let other_worker = create_env_worker_login(&mut admin, &other_org, &env, false, None).await?;
     let home = Org {
@@ -714,7 +763,8 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
                 &other_seed.insert(),
             )
             .await?;
-        } else {
+        } else if table != AUTHORITY_VERSION_TABLE {
+            // The authority triggers already create the version rows.
             for (org, seed) in [(&home, home_seed), (&other, other_seed)] {
                 let statement = if table == "registry.env" {
                     format!(
@@ -968,7 +1018,7 @@ async fn env_worker_reaches_only_its_own_env() -> Result<()> {
         let table = own.table;
         let env_table = tables.iter().any(|candidate| candidate == table);
         match table {
-            "registry.org" => continue,
+            "registry.org" | AUTHORITY_VERSION_TABLE => continue,
             "registry.env" => {}
             _ => {
                 if env_table

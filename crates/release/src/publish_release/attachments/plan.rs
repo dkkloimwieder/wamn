@@ -1,7 +1,7 @@
 use super::{
-    AttachmentTarget, AuthoredHttpRoute, AuthoredRoute, BTreeMap, BTreeSet, PathBuf,
-    PublishManifestError, PublishManifestErrorType, RouteContracts, ServingAttachment,
-    canonical_http_route_template, normalize_http_route,
+    AuthoredHttpRoute, AuthoredRoute, BTreeMap, BTreeSet, PathBuf, PublishManifestError,
+    PublishManifestErrorType, RouteContracts, ServingAttachment, canonical_http_route_template,
+    normalize_http_route,
 };
 
 pub fn merge_package_attachment_documents(
@@ -37,18 +37,8 @@ pub fn merge_package_attachment_documents(
 /// Write each route's method from the type of the operation it calls, and
 /// refuse ambiguous routes.
 ///
-/// The release names no route host (R1): a route is its path and method, and
-/// the host configuration and the http workload's `config.host` name the host.
-pub fn resolve_route_methods(
-    authored: &BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
-    route_contracts: &RouteContracts,
-) -> Result<
-    BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
-    PublishManifestError,
-> {
-    resolve_owned_route_methods(authored.clone(), route_contracts)
-}
-
+/// A release route defines its path and method. The HTTP workload's
+/// `config.host` names the host.
 pub fn resolve_owned_route_methods(
     mut resolved: BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
     route_contracts: &RouteContracts,
@@ -59,12 +49,6 @@ pub fn resolve_owned_route_methods(
     validate_authored_attachment_routes(&resolved)?;
     let mut route_keys = BTreeSet::new();
     for (attachment_id, attachment) in &mut resolved {
-        if !matches!(
-            attachment.type_,
-            wamn_package::AttachmentType::Http | wamn_package::AttachmentType::Studio
-        ) {
-            continue;
-        }
         let method = route_method(attachment_id, attachment, route_contracts)?;
         let route = attachment
             .definition
@@ -152,14 +136,13 @@ pub fn resolve_owned_route_methods(
     Ok(resolved)
 }
 
-/// The method of one routed attachment: GET for a route to a read operation,
-/// POST for every other route and for every graph.
+/// The HTTP method of the operation that the attachment calls.
 pub(super) fn route_method(
     attachment_id: &wamn_package::canonical_name::CanonicalName,
     attachment: &ServingAttachment,
     route_contracts: &RouteContracts,
 ) -> Result<&'static str, PublishManifestError> {
-    let AttachmentTarget::Route { operation, .. } = &attachment.target;
+    let operation = &attachment.operation;
     route_contracts
         .get(&(attachment.package_id.clone(), operation.clone()))
         .map(|contract| contract.type_.http_method())
@@ -173,9 +156,8 @@ pub(super) fn route_method(
         })
 }
 
-/// Admit only package-owned route coordinates. The hostname and the method
-/// are deliberately absent from this schema: no release names a hostname
-/// (R1), and the method follows from the operation type.
+/// Admit only package-owned route coordinates. The HTTP workload's
+/// `config.host` supplies the hostname. The operation type determines the method.
 pub(super) fn validate_authored_attachment_routes(
     authored: &BTreeMap<wamn_package::canonical_name::CanonicalName, ServingAttachment>,
 ) -> Result<(), PublishManifestError> {
@@ -188,11 +170,7 @@ pub(super) fn validate_authored_attachment_routes(
                 ),
             ));
         }
-        if matches!(
-            attachment.type_,
-            wamn_package::AttachmentType::Http | wamn_package::AttachmentType::Studio
-        ) && attachment.definition.pointer("/route/method").is_some()
-        {
+        if attachment.definition.pointer("/route/method").is_some() {
             return Err(PublishManifestError::new(
                 PublishManifestErrorType::Document,
                 format!(

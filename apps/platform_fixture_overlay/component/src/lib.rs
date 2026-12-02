@@ -5,9 +5,9 @@
 
 //! One package-grain component for the platform fixture overlay.
 //!
-//! The overlay declares one operation, `widget.get`, which reads the field the
-//! overlay adds. It is generated whole, and the package has no data-access
-//! crate, so the component includes the generated data functions itself.
+//! The overlay implements `numbered_label.create` and `widget.get`.
+//! `widget.get` reads the field that the overlay adds.
+//! The component includes the generated data functions for both operations.
 #![cfg_attr(
     target_arch = "wasm32",
     expect(unsafe_code, reason = "wit-bindgen generated FFI glue")
@@ -34,7 +34,7 @@ wit_bindgen::generate!({
     world: "platform-fixture-overlay:component/fixture-overlay@0.1.0",
     path: [
         "../../../wit/wamn-node",
-        "../../../wit/wamn-postgres-0.4",
+        "../../../wit/wamn-postgres",
         "../../target/wamn/platform_fixture_overlay/wit",
         "wit/authored.wit",
     ],

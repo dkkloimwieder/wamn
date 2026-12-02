@@ -6,16 +6,16 @@ Native builds require system compiler tools and `protoc`.
 The web workspace uses Node 24.21.0 LTS and pnpm 12.9.1.
 TypeScript 7 compiles the web packages. The TypeScript 6 compatibility package supplies the API that ESLint requires.
 The guest workspace is `apps/Cargo.toml`.
-It includes application components, platform components under `apps/guests/`, guest libraries under `apps/crates/`, and guest fixtures under `apps/fixtures/guests/`.
+It includes application components, platform components under `apps/guests/`, and guest libraries under `apps/crates/`.
 [Components](../architecture/components.md) defines artifact and interface boundaries.
 
-Before a lane or test run, prepare the checkout once from its repository root.
+Prepare each checkout once from its repository root before you build or test.
 Set `CARGO_TARGET_DIR` first so that Cargo builds `xtask` in the checkout's cache directory.
 
 ```bash
 checkout_key=$(printf '%s' "$(realpath .)" | sha256sum | cut -c1-16)
 export CARGO_TARGET_DIR="$HOME/.cache/wamn-target/$checkout_key"
-eval "$(cargo xtask lane-start "$PWD")"
+eval "$(cargo xtask checkout-env "$PWD")"
 ```
 
 The command initializes submodules and prints two exports.
@@ -36,9 +36,6 @@ Application releases install the stamped chart at `platform/app` inside that arc
 This keeps the platform files out of the Helm release record.
 Helm stores each release record in one Secret.
 A Secret holds at most 1 MiB (1048576 bytes).
-`cargo xtask helm-size` renders the application release of each package under `apps/*/wamn.k` and prints the size of its record.
-If a record is over 1 MiB, a build output is missing or Helm fails, the command fails.
-Run `cargo xtask prepare-tests` first to build the packages.
 Keep `version` and `appVersion` equal.
 `cargo xtask build-platform` reads this version to tag images and role components.
 The published defaults keep the host image at `platform.host.image`.
@@ -93,8 +90,7 @@ A package build compiles these guests:
 A package outside a Cargo workspace, with no `../Cargo.toml`, has no component to compile.
 Cargo writes the guests to `CARGO_TARGET_DIR`. If that variable is unset, it writes them to `apps/target`.
 
-`cargo xtask guest-rustflags` prints the RUSTFLAGS used by the shared xtask build library.
-It maps the repository to `/wamn` and the Cargo home to `/cargo`, so no guest carries a local path.
+The shared guest builder maps the repository to `/wamn` and the Cargo home to `/cargo`.
 It also maps the toolchain's `rust-src` tree to `/rustc/<commit-hash>`, so a toolchain with and without `rust-src` gives one digest.
 `wamn build` and the platform producer use the same component builder.
 That builder creates a source view under `CARGO_TARGET_DIR/wamn-guest`.
@@ -103,21 +99,18 @@ Cargo then hashes relative package paths, including packages outside `apps/`.
 The builder preserves dependency declarations and remaps the source view to `/wamn`.
 It refreshes the copied lock file offline for that workspace before the locked build.
 The same sources, lockfile and toolchain produce the same bytes in different checkouts.
-`cargo xtask build-component apps/guests/ingress/Cargo.toml` uses that path for one guest.
-The build refuses a built guest that contains `/home/`, the Cargo home, or the repository path.
+The build refuses a built guest that contains the Cargo home path or the repository path.
 A guest crate can hold a pin file beside its `Cargo.toml`, named for the artifact, for example `ingress.wasm.sha256`.
-The build and the Dockerfile stage refuse a guest that does not match its pin.
+The build refuses a guest that does not match its pin.
 If you change the router on purpose, write its new digest to `apps/guests/ingress/ingress.wasm.sha256`.
 A plain `cargo build` bypasses the source view, so its bytes can depend on the checkout path.
 Use the component builder when you update a pin.
-The release publisher also needs the pinned `ingress` guest.
-The ctl image carries it at `/usr/local/share/wamn/ingress.wasm`.
-For edge bundle tests, set `WAMN_INGRESS_COMPONENT` to the built guest.
+The platform build copies it to `ingress.wasm` in the output directory.
 
 The workload guest `ingress` belongs to no package.
 
 The platform build publishes the pinned route component without an application or dispatcher.
-The publisher uses the same route bytes for each application release.
+Applications on the platform share the pinned route guest.
 Control endpoints run natively and need no HTTP guest artifact.
 The build leaves standard WASI imports unchanged. The host supplies their empty application context.
 
@@ -149,14 +142,20 @@ Application contracts lie under `wit/` in each package's build output, `apps/tar
 ## Platform artifacts
 
 `cargo xtask build-platform` builds, pushes, and stamps the platform artifacts.
-It builds `host`, `control`, `ctl`, `identity`, and `edge-web` through Docker BuildKit.
+It builds `host`, `control`, `identity`, and `edge-web` through Docker BuildKit.
+These images set `RES_OPTIONS="ndots:1 timeout:1 attempts:5"` so DNS can retry a lost reply within the connection deadline.
 `build-platform` uses its own `wamn-platform` builder (docker-container driver, host network so it reaches `localhost:5001`), and creates it if it is missing.
 The native host image includes `wamn-cdc-reader`.
 The component builder runs Cargo separately for each guest. It builds the HTTP route and palette for `wasm32-wasip2` and the workflow service for `wasm32-wasip3`.
 It publishes the HTTP route and workflow guests as OCI components under `<registry>/wamn/ingress` and `<registry>/wamn/workflow`.
-The ctl image receives the checked HTTP component through a named BuildKit context.
+
+It builds the Modbus integration before it accesses the registry.
+It publishes Modbus under `<registry>/wamn/integrations` when its OCI manifest digest matches the pin in `deploy/sql/system-schema.sql`.
+If a build reports an expected digest change, copy the built digest from the error into the Modbus row.
+Run the build again.
 
 The registry must already be available and authenticated through the Docker configuration.
+If `WAMN_REGISTRY_AUTH_FILE` is set, the Modbus push uses credentials from that file.
 For local deployment, use the registry address in `deploy/charts/platform/values-kind.yaml`.
 The output directory must not exist.
 
@@ -176,16 +175,15 @@ To stamp artifacts that already exist, run:
 cargo xtask build-platform --stamp-only --registry localhost:5001 --out /var/tmp/wamn-platform-chart-restamped
 ```
 
-Stamping reads every selected digest from the registry and refuses a missing artifact.
-The chart holds the pinned images and guest components in `values.yaml`.
+Stamping reads every selected digest from the registry, including the pinned Modbus manifest, and refuses a missing artifact.
+The application chart holds the pinned host image and guest components in `values.yaml`.
+The org chart holds the control image. The platform chart holds the control, identity, and edge web images.
 The HTTP route uses `platform.roles.ingress.image`. The workflow service uses `platform.workflow.image`.
 The output contains the platform, infrastructure, org, environment, project, and application charts under `platform/`.
-`palette.json` records immutable platform artifact pins and descriptors sealed against the published guest bytes.
 The platform owns palette guests under `wamn_palette`, independently of application package membership.
-The platform distribution places the document and digest-named guest files beside `ingress.wasm`.
-Release publication and development use the same reader for that document and verify each guest digest.
-They keep palette ports and node configuration. Palette components receive no public HTTP routes.
-Packages no longer bundle palette guests.
+The build publishes each palette guest as an OCI component under `<registry>/wamn/palette/<name>`.
+The output directory contains the palette guest files named by digest beside `ingress.wasm`.
+Palette components receive no public HTTP routes.
 Transfer the whole output directory to another deployment machine.
 [Local deployment](deployment.md#local-platform) consumes it through `--chart`.
 
@@ -198,16 +196,13 @@ With `--stamp-only`, the command reads the published UI without a local bundle.
 ## Repository tasks and tools
 
 `cargo xtask --help` lists repository tasks. The `justfile` calls those commands.
-`cargo xtask submodule-pins [main-ref]` refuses undeclared or backward submodule pins.
-It compares `HEAD` with the selected reference, which defaults to `main`.
-A pointer change must name the submodule and say `bump` or `pin` in its commit subject.
-A backward change must also say `revert`.
-Initialize the submodules and fetch their history before this check.
-`cargo xtask netsuite-live` runs the two [NetSuite operator workflows](../../apps/netsuite/README.md#owner-run-live-calls).
+Use `wamn build` for application packages.
+Run the ingress contract tests with `cargo test --manifest-path apps/Cargo.toml --locked --offline -p ingress --lib`.
+`cargo xtask netsuite-live` calls two [NetSuite component operations](../../apps/netsuite/README.md#owner-run-live-calls).
 [mise.toml](../../mise.toml) pins kind and other repository tools with download checksums.
 Run `mise install` to install them, then activate mise or use `mise exec -- <command>`.
 The pins use Linux x86_64 artifacts.
-Docker receives its Helm and KCL download pins from that same file.
+Docker receives its Helm download pins from that same file.
 The [mise HTTP backend](https://mise.jdx.dev/dev-tools/backends/http.html) verifies those checksums.
 
 ## Package manifests
@@ -217,12 +212,10 @@ A package that holds `wamn.k` authors its manifest in KCL.
 Every reader reads that compiled file.
 A package that holds both `wamn.k` and an authored `wamn.json` is refused.
 
-`cargo xtask install-kcl` installs the KCL CLI under `.tools/kcl/`.
-It reads the version, URL and checksum from `mise.toml`.
-Package builds install it when it is absent.
-Set `WAMN_KCL` to use another binary of the pinned version.
-`wamn_codegen::kcl::binary` selects that override first, then the pinned installation, then `kcl` on `PATH`.
-The compiler runs KCL and never installs tools.
+Run `mise install` from the repository root to install the KCL version in `mise.toml`.
+Package builds use `kcl` on `PATH` by default.
+Set `WAMN_KCL` to select a different binary of the pinned version.
+
 The environment JSON Schema lives in `crates/env/env.schema.json`.
 Run `cargo xtask env-schema` after editing the Rust types.
 Run `cargo xtask env-schema --check` to check the committed schema.
@@ -237,11 +230,11 @@ An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a
 ## wamn build
 
 `wamn build` compiles each authored `wamn.k` once and uses committed evidence in `.wamn/describe/`.
-The evidence contains SQLx statement descriptions, catalog facts, and ordered history columns.
+The evidence contains SQLx statement descriptions and catalog facts.
 An ordinary build needs no database. It refuses missing or stale evidence.
 
 If SQL, the verification schema, or the evidence format changes, refresh the evidence with PostgreSQL 18.
-Set `DATABASE_URL` or pass `--database-url` with a superuser URL.
+Set `DATABASE_URL` to a PostgreSQL superuser URL.
 The build creates and drops a verification database on the server.
 The server keeps the platform roles that the build creates.
 
@@ -252,7 +245,6 @@ wamn build --check-describe apps/platform_fixture apps/platform_fixture_overlay
 
 Commit the refreshed `.wamn/describe/` files and any new `history/` migrations.
 `--check-describe` runs verification again and compares the evidence byte for byte.
-Both flags are also available on `cargo xtask build-package`.
 
 Verification runs base migrations first, then the package migrations.
 The compiler reads authored WIT. `wamn-codegen` reads statement descriptions from PostgreSQL.
@@ -262,9 +254,9 @@ The compiler checks each accessor's parameters and selected columns against thos
 One type table in `wamn-scalar` maps PostgreSQL names for build and runtime.
 
 The compiler writes history changes as SQLx migrations under `history/` in the package source and build output.
-Keep these files in source control. Each file remains unchanged after release.
+Keep these files in source control.
 Authored `migrations/` and generated `history/` share one version sequence.
-Choose each new authored version above every existing version in both directories.
+Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) for file changes and version numbers.
 The build refuses duplicate versions, including collisions between the two directories.
 The build compares new versions with the committed migration sources and refuses an insertion below their highest version.
 Each generated history migration records the authored versions it follows.
@@ -314,6 +306,21 @@ The module contains the current default body.
 Its WIT, SQL and input validation stay generated.
 The command refuses an existing implementation or output file.
 
+## Building and pushing an integration
+
+Set `WAMN_REGISTRY` to the platform registry origin.
+Set `WAMN_REGISTRY_AUTH_FILE` to the path of a JSON file with an `auths` object.
+Use the registry host as the entry key.
+If the registry address includes a port, include it in the key.
+For authenticated access, set nonempty `username` and `password` fields in that entry.
+For anonymous access, use an empty object (`{}`) as the entry.
+If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+Run `wamn integration build <code>` from the repository root.
+The command refuses imports outside the integration policy.
+It pushes the component to `<platform-origin>/wamn/integrations`.
+The command prints the published OCI manifest digest.
+Deployment reads the digest pinned to the integration version.
+
 ## Pushing a package
 
 Build the package and any bases before publication.
@@ -322,8 +329,8 @@ Run `wamn publish <build directory>` to publish that build output.
 Publication writes packages under `<org-origin>/wamn/packages` and components under `<org-origin>/wamn/components`.
 The command prints the top package OCI digest. An OCI digest is the SHA-256 hash of an image manifest.
 Publication checks the built bytes before pushing.
-A new tag starts a migration history. A replacement keeps every existing migration name and byte, including `history/`.
-New migrations must use higher numbers. Repeating the exact digest leaves the tag alone.
+Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) when you publish a package.
+Repeating the exact digest leaves the tag alone.
 SQLx checks migration checksums during apply.
 If a tag points to the older artifact format, publish under a new tag.
 
@@ -338,13 +345,12 @@ A digest prefix is refused.
 A line that starts with `-` shows the value in the first artifact, and a line that starts with `+` shows the value in the second.
 Identical documents print nothing.
 Both commands inspect the registry directly. The project database records the digest of each installed package.
-They test each layer against its digest.
-They accept these registry flags: `--artifact-base`, `--registry-auth-file`, `--insecure-registry` and `--oci-ca-path`.
+The OCI client makes sure that each layer matches its digest.
+Use the same registry environment variables as for publication.
+If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
 
 ```bash
-"$CARGO_TARGET_DIR/debug/wamn" inspect <digest> \
-  --artifact-base <registry>/wamn/packages \
-  --registry-auth-file <auth file>
+"$CARGO_TARGET_DIR/debug/wamn" inspect <digest>
 ```
 
 A component uses wasmCloud's stock OCI format. Its tag is the 64 hexadecimal digits of its byte digest.
@@ -357,8 +363,8 @@ The two layers appear in this order. Each title is an `org.opencontainers.image.
 
 | Layer | Media type | Title | Content |
 |---|---|---|---|
-| 0 | `application/vnd.wamn.package.manifest.v1+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
-| 1 | `application/vnd.wamn.package.v1.tar` | `migrations` | `migrations/` and `history/` |
+| 0 | `application/vnd.wamn.package.manifest.v3+json` | `wamn.json` | Canonical package document with compiled routes, admitted component facts, image digests and base package OCI digests |
+| 1 | `application/vnd.wamn.package.v1.tar` | `migrations` | Files directly in `migrations/` and `history/` |
 
 The tar uses sorted package-relative paths, GNU headers, mode 0644, owner and group IDs 0, and modification time 0.
 A web source or output edit leaves the package digest unchanged. [Web artifacts](web-upload.md#build-and-push)
@@ -366,12 +372,11 @@ A web source or output edit leaves the package digest unchanged. [Web artifacts]
 The OCI manifest records `wamn.package.id` and `wamn.package.version`.
 Dev manifests also carry `org.opencontainers.image.created`. A retry keeps the original timestamp and digest.
 Unpacking places the package document at `generated/wamn.json` and extracts the SQL files at the package root.
-Unpacked dev artifacts keep the timestamp in `artifact-created-at` so that an offline repack reproduces the published digest.
 
 
-## The edge box binary
+## The edge device binary
 
-The edge box is an aarch64 Linux computer, for example a Raspberry Pi 3B.
+The edge device is an aarch64 Linux computer, for example a Raspberry Pi 3B.
 Build its release binary with the Dockerfile target `edge`:
 
 ```bash
@@ -388,12 +393,11 @@ The Dockerfile stage `build-edge-web` builds the separate `wamn-web` service for
 Keep one Cargo process per target directory.
 
 Each checkout keeps its own Docker target cache and its own host target directory.
-The native images `host`, `ctl`, and `identity` use one `build-native` stage.
+The native images `host`, `control`, and `identity` use one `build-native` stage.
 One `cargo build` compiles the native packages with their shared features.
 The `edge-web` image has its own stage, `build-edge-web`. It shares the target cache of `build-native`.
-The same native build produces `wamn-control` for the control image.
 The key uses the first 16 hexadecimal characters of the SHA-256 hash of the canonical absolute checkout path, with no trailing newline.
-`cargo xtask lane-start` sets `CARGO_TARGET_DIR=$HOME/.cache/wamn-target/<key>` and exports the key as `WAMN_CHECKOUT_KEY`.
+Evaluate the output from `cargo xtask checkout-env` to set `CARGO_TARGET_DIR` and `WAMN_CHECKOUT_KEY`.
 Pass that key as Docker's `WAMN_CHECKOUT_KEY` build argument.
 A new checkout starts with a cold host build.
 
@@ -404,7 +408,7 @@ Keep large build targets off temporary memory filesystems.
 ## Host image cache
 
 The `host` image takes its binaries from the `build-native` stage.
-That stage compiles every native package except `wamn-edge`, so the first image build of a platform build carries that compile time.
+The first image that uses this stage waits for the binaries for `host`, `control`, and `identity`.
 `build-native` and `build-edge-web` mount the target cache `wamn-root-target-native-<checkout key>`.
 They share the Cargo registry and Git caches with every checkout.
 The cache mounts are not in the image. The stage copies each binary out of the target cache to `/native-output`, and the image copies it from there.

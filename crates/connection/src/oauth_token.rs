@@ -1,7 +1,6 @@
 //! Shared OAuth token refresh with per-connection leases.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -9,44 +8,8 @@ use tokio::time::Instant;
 use crate::connection_credentials::ConnectionCredentials;
 use wamn_envelope::encryption::Envelope;
 
-pub type CacheKey = (uuid::Uuid, i64);
-
-#[derive(Default)]
-pub struct Cache {
-    entries: Mutex<Entries>,
-}
-
-#[derive(Default)]
-struct Entries {
-    tokens: HashMap<CacheKey, (String, Instant)>,
-}
-
-impl Cache {
-    pub fn get(&self, key: &CacheKey) -> Option<String> {
-        self.entries
-            .lock()
-            .expect("OAuth token cache lock")
-            .tokens
-            .get(key)
-            .filter(|(_, deadline)| Instant::now() < *deadline)
-            .map(|(token, _)| token.clone())
-    }
-
-    pub fn remove(&self, key: &CacheKey) {
-        self.entries
-            .lock()
-            .expect("OAuth token cache lock")
-            .tokens
-            .remove(key);
-    }
-
-    pub fn retain_generation(&self, id: uuid::Uuid, generation: Option<i64>) {
-        let mut entries = self.entries.lock().expect("OAuth token cache lock");
-        entries
-            .tokens
-            .retain(|(connection, active), _| *connection != id || generation == Some(*active));
-    }
-}
+/// Token lifetime when the provider omits `expires_in`.
+pub const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 
 /// JSON encrypted in oauth_token.ciphertext, also used by authorization callbacks.
 #[derive(Serialize, Deserialize)]
@@ -99,13 +62,6 @@ impl std::error::Error for Error {
         Some(self.source.as_ref())
     }
 }
-pub fn is_oauth(auth_type: &str) -> bool {
-    matches!(
-        auth_type,
-        "oauth2_client_credentials" | "oauth2_client_credentials_jwt" | "oauth2_authorization_code"
-    )
-}
-
 pub struct Request<'a> {
     pub reader: &'a ConnectionCredentials,
     /// The host-attested executing principal of this call.
@@ -201,12 +157,6 @@ where
         generation: request.generation,
         source,
     })?
-}
-
-impl std::fmt::Debug for Cache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cache").finish_non_exhaustive()
-    }
 }
 
 impl std::fmt::Debug for Fetched {

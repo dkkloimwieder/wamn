@@ -22,19 +22,9 @@ serde = { workspace = true, features = ["derive"] }
 tracing = { workspace = true }
 
 http.workspace = true
-wamn-connection-type.workspace = true
-wamn-registry.workspace = true
-wasmparser.workspace = true
 
 [dev-dependencies]
-wamn-build.workspace = true
-wit-component = { workspace = true, features = ["dummy-module"] }
-wit-parser.workspace = true
-wash-runtime = { workspace = true, features = ["oci"] }
-wasmtime = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros", "net", "io-util", "rt"] }
-wamn-engine = { workspace = true }
-wat = "=1.254.2"
 wamn-test-infrastructure = { workspace = true }
 
 [lints]

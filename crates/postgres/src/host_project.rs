@@ -1,17 +1,23 @@
 //! Project login configuration and its mounted credentials.
 use crate::{
     WamnPostgres,
-    database::{DATABASE_DIR, credential_directory},
+    connection_options::read_password,
+    database::credential_directory,
     pool::{
-        ClassCredentials, CredentialProvider, ProjectConfig, ResolvedCredential,
-        StaticCredentialProvider,
+        ClassCredentials, CredentialProvider, HOST_GUEST_POOL_MAX_SIZE,
+        HOST_PLATFORM_POOL_MAX_SIZE, ProjectConfig, ResolvedCredential, StaticCredentialProvider,
+        validate_credential,
     },
 };
 use anyhow::Context as _;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use wamn_identity_protocol::AuthorityClass;
+
+const HOST_WAIT_TIMEOUT_MS: u64 = 2_000;
+const HOST_STATEMENT_TIMEOUT_MS: u32 = 5_000;
 
 /// Public database coordinates and mounted login references for one host project.
 #[derive(Debug, Deserialize)]
@@ -21,28 +27,45 @@ pub struct HostProject {
     port: u16,
     database: String,
     logins: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) binding: tokio::sync::RwLock<()>,
 }
 
-#[derive(Default)]
-pub(super) struct HostCredentials(pub(super) RwLock<StaticCredentialProvider>);
+pub(super) struct HostCredentials {
+    provider: RwLock<StaticCredentialProvider>,
+    credential_root: PathBuf,
+    max_timeout_ms: u64,
+}
+
+#[async_trait::async_trait]
 impl CredentialProvider for HostCredentials {
-    fn resolve(
+    async fn resolve(
         &self,
         project: &wamn_registry::ProjectId,
         class: AuthorityClass,
         key: Option<&wamn_registry::ProjectEnvKey>,
     ) -> anyhow::Result<Option<ResolvedCredential>> {
-        self.0
+        let selected = self
+            .provider
             .read()
             .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
-            .resolve(project, class, key)
+            .select(project, class)?;
+        validate_credential(selected, project, class, key).await
     }
 }
 
 impl WamnPostgres {
     /// Validate host-owned project locations without reading credentials or building pools.
+    ///
+    /// The caller's limit caps pool waits and SQL statements for these projects.
+    /// If the caller passes zero, both timeouts use 1 ms.
+    ///
+    /// # Errors
+    /// Returns an error if a project has invalid login configuration.
     pub fn from_host_config(
         projects: BTreeMap<wamn_registry::ProjectId, HostProject>,
+        credential_root: PathBuf,
+        max_timeout_ms: u64,
     ) -> anyhow::Result<Self> {
         for config in projects.values() {
             anyhow::ensure!(!config.logins.is_empty(), "project has no database logins");
@@ -53,10 +76,14 @@ impl WamnPostgres {
                         .any(|entry| entry.as_str() == class),
                     "unknown database authority class"
                 );
-                credential_directory(std::path::Path::new(DATABASE_DIR), secret)?;
+                credential_directory(&credential_root, secret)?;
             }
         }
-        let credentials = Arc::new(HostCredentials::default());
+        let credentials = Arc::new(HostCredentials {
+            provider: RwLock::default(),
+            credential_root,
+            max_timeout_ms: max_timeout_ms.max(1),
+        });
         let mut postgres =
             Self::with_provider(Arc::clone(&credentials) as Arc<dyn CredentialProvider>);
         postgres.host_projects = projects;
@@ -72,20 +99,19 @@ impl WamnPostgres {
         let Some(credentials) = &self.host_credentials else {
             return Ok(());
         };
-        let _bind = self.host_project_bind.lock().await;
         let config = self
             .host_projects
             .get(project)
             .context("host has no logins for project")?;
+        let binding = config.binding.write().await;
         let mut urls = ClassCredentials::default();
         for class in AuthorityClass::ALL {
             let Some(secret) = config.logins.get(class.as_str()) else {
                 continue;
             };
-            let directory = credential_directory(std::path::Path::new(DATABASE_DIR), secret)?;
+            let directory = credential_directory(&credentials.credential_root, secret)?;
             let username: wamn_role::LoginName = match class {
                 AuthorityClass::GuestSql => wamn_role::APP_LOGIN,
-                AuthorityClass::DynamicSql => wamn_role::QUERY_LOGIN,
                 AuthorityClass::Platform => wamn_role::PLATFORM_LOGIN,
             }
             .parse()?;
@@ -109,7 +135,7 @@ impl WamnPostgres {
             let has_cert = credential_exists(&cert).await?;
             let has_key = credential_exists(&key).await?;
             if !has_cert && !has_key {
-                let password = crate::read_password(&directory, &username).await?;
+                let password = read_password(&directory, &username).await?;
                 url.set_password(Some(&password))
                     .map_err(|()| anyhow::anyhow!("invalid database password"))?;
             } else {
@@ -124,22 +150,29 @@ impl WamnPostgres {
             }
             urls = urls.with_class(class, String::from(url));
         }
+        let max_timeout_ms = credentials.max_timeout_ms;
         let next = ProjectConfig {
             credentials: urls,
-            guest_pool_max_size: 16,
-            platform_pool_max_size: 8,
-            wait_timeout_ms: super::pool::bounded_wait_timeout_ms(2_000),
-            statement_timeout_ms: super::pool::bounded_statement_timeout_ms(5_000),
+            guest_pool_max_size: HOST_GUEST_POOL_MAX_SIZE,
+            platform_pool_max_size: HOST_PLATFORM_POOL_MAX_SIZE,
+            wait_timeout_ms: HOST_WAIT_TIMEOUT_MS.min(max_timeout_ms),
+            statement_timeout_ms: HOST_STATEMENT_TIMEOUT_MS
+                .min(u32::try_from(max_timeout_ms).unwrap_or(u32::MAX)),
         };
-        let changed = credentials
-            .0
-            .read()
-            .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
-            .project_credentials(project)
-            .is_some_and(|previous| previous != &next.credentials);
-        if changed {
-            let retired: Vec<_> = {
-                let mut pools = self.pools.write().expect("pools lock poisoned");
+        let retired: Vec<_> = {
+            let mut provider = credentials
+                .provider
+                .write()
+                .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?;
+            let changed = provider
+                .project_credentials(project)
+                .is_some_and(|previous| previous != &next.credentials);
+            provider.insert(project.clone(), next);
+            if changed {
+                let mut pools = self
+                    .pools
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let keys: Vec<_> = pools
                     .keys()
                     .filter(|key| key.project == *project)
@@ -148,16 +181,14 @@ impl WamnPostgres {
                 keys.into_iter()
                     .filter_map(|key| pools.remove(&key))
                     .collect()
-            };
-            for pool in retired {
-                pool.pool.close().await;
+            } else {
+                Vec::new()
             }
+        };
+        drop(binding);
+        for pool in retired {
+            pool.pool.close().await;
         }
-        credentials
-            .0
-            .write()
-            .map_err(|_| anyhow::anyhow!("host credentials lock poisoned"))?
-            .insert(project.clone(), next);
         for class in AuthorityClass::ALL {
             if config.logins.contains_key(class.as_str()) {
                 self.ensure_pool(class, project, Some(key))

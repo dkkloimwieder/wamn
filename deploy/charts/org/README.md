@@ -7,6 +7,10 @@ Set `org` to the registry org slug. The platform, hosts, cert-manager, default, 
 `wamn env create` applies the resource quota and container defaults to each env namespace using the system database settings.
 If the registry marks the env as prod, the command applies `wamn.dev/prod=true` to its workload namespace.
 
+`wamn org create` sets `controlName` and `controlAccount` from the org slug.
+For a direct Helm install, set `controlName` to `c-<org>`.
+Set `controlAccount` to `wamn-control-<org>`.
+
 `wamn org create` finds the API server destinations and sets `networkPolicy.apiServer`.
 It reads the required `registryEgress` list from `wamn-org-inputs` and sets `networkPolicy.registry`.
 For direct Helm installs, set both lists with `cidr` and TCP `port` pairs for this installation.
@@ -16,6 +20,9 @@ Environment and project releases supply the policy rules for their host groups, 
 `wamn org create` creates and uses `wamn-helm-<org>` as the Helm release namespace.
 Environment workers store their release records in their own Helm namespace.
 Set `control.image` and `control.configuration` to deploy the org's control service and render its settings file. Pass the platform's `global.identityIssuer` and `global.nats.schedulerUrl` as `identity_issuer` and `nats_url`.
+For a direct Helm install, read `data.workloadNetwork` from the platform's `wamn-org-inputs` ConfigMap.
+Decode its JSON and set the resulting object as `control.configuration.workload_network`.
+The chart allows control to reach public IPv4 on TCP port 443 and uses `excludedIpv4Ranges` from that object.
 The control API route uses `<org>.<base>`. The `wamn org create` command reads the domain and provider from `wamn-org-inputs`.
 On kind, the org release owns an Ingress and a Certificate in `hosts`.
 The certificate covers `<org>.<base>` and `*.<org>.<base>`. The shared `wamn-edge-ca` Issuer signs it.
@@ -27,8 +34,14 @@ Set `control.configuration.platform_registry` to the platform origin for integra
 `wamn org create` currently initializes both from `registry` in `wamn-org-inputs`.
 Pin `control.image` by digest. Set `control.platformUi` to publish the UI release at that host.
 The control Service publishes its release digest and UI pin in the `wamn.dev/web-release` annotation. Web serves them at the root of the org apex and each environment host.
-Control mounts its login from `wamn-control-db`. The chart creates the Secret with its public username.
-After Helm installs the chart, the org SQL Job in `platform` writes the password.
+Control mounts its login from the Secret named by `controlLoginSecret`.
+The org chart creates the Secret with type `Opaque` and no data.
+The SQL Job in `platform` writes the username and password.
+`wamn org create` supplies the Secret and SQL account names.
+For a direct Helm install, set `controlLoginSecret` to `wamn-control-db` and `orgSqlAccount` to `wamn-org-sql`.
+On kind, create `wamn-registry-pull` in the org namespace before you run `wamn org create`.
+See the [deployment steps](../../../docs/operations/deployment.md) for the org namespace ownership metadata.
+Then `wamn org create` upgrades the release with the Job UID to restart control.
 `wamn org create` copies the platform's `identity.oauthEncryption` to `control.configuration.oauth_encryption`.
 For local encryption, control reads `wamn-oauth` from the environment namespace.
 trust-manager writes the public identity, NATS, and system database roots to ConfigMaps in the org namespace.

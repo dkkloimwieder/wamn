@@ -1,64 +1,20 @@
-import { createContext, createSignal, lazy, onCleanup, Show, Loading, useContext, type Component } from "solid-js";
+import { createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DashboardPanel, type DashboardShellProps } from "@wfe/components/layout";
-import { permission } from "./app-client";
-import {
-  appRoutes,
-  control,
-  envRoutes,
-  member,
-  operation,
-  orgAdmin,
-  project,
-  projectAdmin,
-  schema,
-  user,
-  type ControlMineResult,
-} from "./control-client";
-import {
-  createTransport,
-  keepSession,
-  offlineSettings,
-  opensOffline,
-  savedUser,
-  savedView,
-  type OfflineSettings,
-  type SavedView,
-  type SessionOptions,
-  type SessionState,
-  type Transport,
-} from "@wamn/web-runtime";
+import { Button } from "@wfe/components/fields";
+import { control, controlHolds, member, type ControlMineResult } from "./control-client";
+import { createTransport, keepSession, type SessionState, type Transport } from "@wamn/web-runtime";
 import { createAddress, type Address } from "./address";
-import type { Config } from "./config";
+import { orgAudience, type Config } from "./config";
+import { canAdministerControl } from "./host-client";
 import { identityPage, SignInForm } from "./identity";
 import { Landing } from "./landing";
 import { EntryPage, Frame, NotFound, NotFoundBoundary } from "./page";
+import { errorMessage, value } from "./outcome";
 
 const Layout = lazy(() => import("./layout"));
 
-export const API_BASE = "/api";
-
-/**
- * The user of the session the shell holds. The shell provides it while signed
- * in, and offline for the last signed-in user before renewal succeeds.
- */
-export interface Session {
-  /** The session reply's `sub`. */
-  readonly userId: string;
-  /** True while the shell shows the saved user, before renewal succeeds. */
-  readonly offline: () => boolean;
-  /** The offline profile settings saved with the user, or the `session` defaults. */
-  readonly settings: OfflineSettings;
-  /** Run before sign-out clears the user's saved rows and outbox, for example to close the outbox. */
-  readonly onSignOut: (run: () => void) => void;
-}
-
-const SessionContext = createContext<Session | null>(null);
-
-/** The signed-in user, or undefined outside a signed-in shell. */
-export function useSession(): Session | undefined {
-  return useContext(SessionContext) ?? undefined;
-}
+const API_BASE = "/api";
 
 export interface ScreenProps {
   readonly transport: Transport;
@@ -67,13 +23,6 @@ export interface ScreenProps {
   readonly params: Readonly<Record<string, string | undefined>>;
   readonly search: Readonly<Record<string, string | undefined>>;
   readonly open: (path: string) => void;
-  readonly close: () => void;
-  readonly actions?: readonly ShellAction[];
-}
-export interface ShellAction {
-  readonly label: string;
-  readonly path: string;
-  readonly operation: string;
 }
 export interface ShellRoute {
   readonly label?: string;
@@ -81,7 +30,6 @@ export interface ShellRoute {
   readonly operation: string;
   readonly component: Component<ScreenProps>;
   readonly scroll?: DashboardShellProps["scroll"];
-  readonly actions?: readonly ShellAction[];
 }
 export interface ShellScreen extends ShellRoute {
   readonly label: string;
@@ -93,9 +41,7 @@ export interface ShellSection {
 }
 export interface ShellProps extends Config {
   readonly title: string;
-  readonly sections: readonly ShellSection[];
   readonly controlSections?: readonly ShellSection[];
-  readonly fetch?: typeof globalThis.fetch;
 }
 type Holds = (operation: string, project?: string) => boolean;
 interface View {
@@ -104,86 +50,14 @@ interface View {
   readonly controlMine?: Pick<ControlMineResult, "org_admin" | "projects">;
 }
 
-function reference(operation: string): string {
-  const at = operation.lastIndexOf("@");
-  return at < 0 ? operation : operation.slice(0, at);
-}
-
-/** What the user holds, or undefined when the read did not reach the host. */
-async function applicationHeld(transport: Transport, userId: string): Promise<SavedView | undefined> {
-  const outcome = await permission.mine(transport, [{}]);
-  if (outcome.status === "uncertain") return undefined;
-  return outcome.status === "completed"
-    ? { userId, held: outcome.value.permissions, admin: outcome.value.admin }
-    : { userId, held: [], admin: false };
-}
-
-function applicationView(saved: SavedView, sections: readonly ShellSection[]): View {
-  const held = new Set(saved.held);
-  const holds: Holds = (operation) => saved.admin || held.has(reference(operation));
-  return {
-    holds,
-    sections: sections
-      .map((section) => ({
-        ...section,
-        screens: section.screens.filter((screen) => holds(screen.operation)),
-        routes: (section.routes ?? []).filter((route) => holds(route.operation)),
-      }))
-      .filter((section) => section.screens.length > 0),
-  };
-}
-
-export function controlHolds(mine: Pick<ControlMineResult, "org_admin" | "projects">): Holds {
-  const projectOperations = new Set([
-    appRoutes.deploy.route.operation,
-    appRoutes.stop.route.operation,
-    appRoutes.rollback.route.operation,
-    schema.diff.route.operation,
-    schema.apply.route.operation,
-    schema.reset.route.operation,
-    operation.status.route.operation,
-    envRoutes.list.route.operation,
-    envRoutes.status.route.operation,
-    member.list.route.operation,
-    member.grant.route.operation,
-    member.revoke.route.operation,
-    projectAdmin.grant.route.operation,
-    projectAdmin.revoke.route.operation,
-  ]);
-  const orgOperations = new Set([
-    user.list.route.operation,
-    user.invite.route.operation,
-    user.activate.route.operation,
-    user.deactivate.route.operation,
-    orgAdmin.grant.route.operation,
-    orgAdmin.revoke.route.operation,
-    project.list.route.operation,
-    project.create.route.operation,
-    project.activate.route.operation,
-    project.deactivate.route.operation,
-    envRoutes.activate.route.operation,
-    envRoutes.deactivate.route.operation,
-  ]);
-  return (operation, config) => {
-    if (operation === control.mine.route.operation)
-      return mine.org_admin || mine.projects.some((entry) => entry.project_admin);
-    if (orgOperations.has(operation)) return mine.org_admin;
-    return (
-      projectOperations.has(operation) &&
-      (mine.org_admin ||
-        mine.projects.some((entry) => entry.project_admin && (config === undefined || entry.project === config)))
-    );
-  };
-}
-
 async function controlView(transport: Transport, sections: readonly ShellSection[]): Promise<View> {
-  const outcome = await control.mine(transport, [{}]);
-  if (outcome.status !== "completed") return { holds: () => false, sections: [] };
-  const projects = outcome.value.projects.filter((entry) => entry.project_admin).map((entry) => entry.project);
-  const holds = controlHolds(outcome.value);
+  const mine = value(await control.mine(transport, [{}]));
+  if (!canAdministerControl(mine)) return { holds: () => false, sections: [] };
+  const projects = mine.projects.filter((entry) => entry.project_admin).map((entry) => entry.project);
+  const holds = controlHolds(mine);
   return {
     holds,
-    controlMine: outcome.value,
+    controlMine: mine,
     sections: sections
       .map((section) => ({
         ...section,
@@ -203,19 +77,11 @@ async function controlView(transport: Transport, sections: readonly ShellSection
   };
 }
 
-export function screen<M>(load: () => Promise<M>, pick: (module: M) => Component<ScreenProps>): Component<ScreenProps> {
-  return lazy(async () => ({ default: pick(await load()) }));
-}
-
 export function Shell(props: ShellProps): JSX.Element {
-  const address = createAddress(props.mount);
-  const options: SessionOptions = props.fetch === undefined ? {} : { fetch: props.fetch };
-  const control = `urn:wamn:org:${props.org}`;
+  const address = createAddress();
+  const control = orgAudience(props.org);
   const route = () => {
     const path = address.url().pathname;
-    if (props.mount !== undefined) {
-      return path.startsWith(props.mount) ? props.mount.slice(1, -1) : undefined;
-    }
     return path === "/" || path.split("/")[1] === control ? control : undefined;
   };
   return (
@@ -225,55 +91,35 @@ export function Shell(props: ShellProps): JSX.Element {
         keyed
         fallback={
           <Show when={route()} keyed fallback={<NotFound />}>
-            {(aud) => <Session {...props} aud={aud} options={options} address={address} />}
+            {(aud) => <Session {...props} aud={aud} address={address} />}
           </Show>
         }
       >
-        {(Identity) => <Identity options={options} address={address} />}
+        {(Identity) => <Identity address={address} />}
       </Show>
     </Loading>
   );
 }
 
-/** The saved user and view of an app on this origin. */
-function saved(mount: string) {
-  return {
-    user: savedUser(mount),
-    view: savedView(mount),
-    /** Delete the user's saved rows and outbox. */
-    clear: (userId: string) => Promise.all([]),
-  };
-}
-
-function Session(props: ShellProps & { aud: string; options: SessionOptions; address: Address }): JSX.Element {
+function Session(props: ShellProps & { aud: string; address: Address }): JSX.Element {
   const [state, setState] = createSignal<SessionState | null>(null);
   const [view, setView] = createSignal<View>();
   const [trouble, setTrouble] = createSignal<string>();
-  // The last signed-in user, shown while the first renewal cannot reach the identity service.
-  const [offlineUser, setOfflineUser] = createSignal<string>();
-  const store = props.mount === undefined ? undefined : saved(props.mount);
-  const homePath = props.mount ?? `/${props.aud}`;
+  const [signOutError, setSignOutError] = createSignal<string>();
+  const homePath = `/${props.aud}`;
   const userId = () => {
     const current = state();
-    return current?.status === "signedIn" ? current.userId : offlineUser();
+    return current?.status === "signedIn" ? current.userId : undefined;
   };
-  const sections = props.mount === undefined ? (props.controlSections ?? []) : props.sections;
-  const transport = createTransport({
-    ...props.options,
-    baseUrl: props.mount === undefined ? API_BASE : `${props.mount}api`,
-    cookie: true,
-  });
+  const sections = props.controlSections ?? [];
+  const transport = createTransport({ baseUrl: API_BASE });
   let active = true;
   let generation = 0;
   let signedIn = false;
-  // Under the session profile an offline reopen ends when the saved login expires.
-  let loginEnds: ReturnType<typeof setTimeout> | undefined;
-  const signOutRuns = new Set<() => void>();
-  const settings = () => offlineSettings(store?.user.load());
   function show(shown: View): void {
     setView(shown);
     const first = shown.sections[0]?.screens[0];
-    if (props.address.url().pathname.replace(/\/$/, "") === homePath.replace(/\/$/, "") && first) {
+    if (props.address.url().pathname.replace(/\/$/, "") === homePath && first) {
       const projects = shown.controlMine?.projects.filter((entry) =>
         shown.holds(member.list.route.operation, entry.project),
       );
@@ -286,99 +132,53 @@ function Session(props: ShellProps & { aud: string; options: SessionOptions; add
       if (home !== undefined) props.address.navigate(`/${props.aud}/${home}`, true);
     }
   }
-  /** The saved view of the user, for a shell that cannot reach the host. */
-  function savedViewOf(id: string): View | undefined {
-    const held = store?.view.load(id);
-    return held === undefined ? undefined : applicationView(held, sections);
-  }
-  async function readView(id: string): Promise<View> {
-    if (props.mount === undefined) return controlView(transport, sections);
-    const held = await applicationHeld(transport, id);
-    if (held !== undefined) {
-      store?.view.save(held);
-      return applicationView(held, sections);
-    }
-    const fallback = view() ?? savedViewOf(id);
-    if (fallback === undefined) throw new Error("The permissions could not be read. Try again when online.");
-    return fallback;
-  }
   const keeper = keepSession({
-    ...props.options,
-    aud: `urn:wamn:org:${props.org}`,
+    aud: props.aud,
     onState: (next) => {
       setState(next);
-      clearTimeout(loginEnds);
-      if (next.status === "unreachable") {
-        const user = store?.user.load();
-        const shown = user === undefined ? undefined : savedViewOf(user.userId);
-        if (user !== undefined && shown !== undefined && opensOffline(user, Date.now())) {
-          setOfflineUser(user.userId);
-          show(shown);
-          if (offlineSettings(user).profile === "session") {
-            // After the saved login expires, the shell shows the sign-in form.
-            loginEnds = setTimeout(
-              () => {
-                if (state()?.status !== "signedIn") setOfflineUser(undefined);
-              },
-              Math.min(user.loginExpiresAt * 1000 - Date.now(), 2_147_483_647),
-            );
-          }
-        }
-      } else if (next.status !== "signedIn") {
+      if (next.status === "unreachable") return;
+      if (next.status !== "signedIn") {
         signedIn = false;
         generation += 1;
-        setOfflineUser(undefined);
         setView(undefined);
       } else {
-        // The settings saved with the same user stay until a settings read replaces them (wamn-yaiqo).
-        const before = store?.user.load();
-        store?.user.save({
-          userId: next.userId,
-          expiresAt: next.expiresAt,
-          loginExpiresAt: next.loginExpiresAt,
-          ...(before?.userId === next.userId && before.settings !== undefined ? { settings: before.settings } : {}),
-        });
         if (signedIn) return;
         signedIn = true;
-        setOfflineUser(undefined);
         const current = ++generation;
         setTrouble(undefined);
-        readView(next.userId).then(
+        setSignOutError(undefined);
+        controlView(transport, sections).then(
           (shown) => {
             if (active && generation === current) show(shown);
           },
           (error: unknown) => {
-            if (active && generation === current) setTrouble(String(error));
+            if (active && generation === current) setTrouble(errorMessage(error));
           },
         );
       }
     },
   });
-  /**
-   * Sign out. Under the session profile the saved user goes too. With
-   * `clear_on_sign_out`, the user's saved rows and outbox go as well.
-   */
-  async function signOut(): Promise<void> {
-    const id = userId();
-    const current = settings();
-    for (const run of signOutRuns) run();
-    signOutRuns.clear();
+  let signingOut = false;
+  const signOut = async () => {
+    if (signingOut) return;
+    signingOut = true;
+    setSignOutError(undefined);
     try {
       await keeper.signOut();
+    } catch {
+      if (active) setSignOutError("Sign out failed. Try again.");
     } finally {
-      if (current.profile === "session") store?.user.clear();
-      if (id !== undefined && current.clearOnSignOut) await store?.clear(id);
+      signingOut = false;
     }
-  }
+  };
   void Layout.preload();
   onCleanup(() => {
     active = false;
-    clearTimeout(loginEnds);
     keeper.stop();
   });
   return (
     <Show
-      when={state()?.status === "signedIn" || offlineUser() !== undefined}
+      when={state()?.status === "signedIn"}
       fallback={
         <EntryPage title="Sign in">
           <Show when={state() !== null}>
@@ -392,7 +192,7 @@ function Session(props: ShellProps & { aud: string; options: SessionOptions; add
       }
     >
       <Show
-        when={props.mount !== undefined || props.address.url().pathname !== "/"}
+        when={props.address.url().pathname !== "/"}
         fallback={
           <Landing
             page={props.address.url()}
@@ -400,7 +200,9 @@ function Session(props: ShellProps & { aud: string; options: SessionOptions; add
             aud={props.aud}
             transport={transport}
             orgAdmin={view()?.controlMine?.org_admin === true}
+            controlError={trouble()}
             signOut={signOut}
+            signOutError={signOutError()}
             openApp={(url) => window.location.replace(url)}
           />
         }
@@ -410,7 +212,15 @@ function Session(props: ShellProps & { aud: string; options: SessionOptions; add
           fallback={
             <Frame header={<span>{props.title}</span>}>
               <DashboardPanel>
-                <Show when={trouble()}>{(text) => <p role="alert">{text()}</p>}</Show>
+                <Show when={trouble()}>
+                  {(text) => (
+                    <>
+                      <p role="alert">{text()}</p>
+                      <Show when={signOutError()}>{(message) => <p role="alert">{message()}</p>}</Show>
+                      <Button onClick={() => void signOut()}>Sign out</Button>
+                    </>
+                  )}
+                </Show>
               </DashboardPanel>
             </Frame>
           }
@@ -418,31 +228,21 @@ function Session(props: ShellProps & { aud: string; options: SessionOptions; add
           {(shown) => (
             // A different user mounts the screens again, so no screen keeps the old user's state.
             <Show when={userId()} keyed>
-              {(id) => (
-                <SessionContext
-                  value={{
-                    userId: id,
-                    offline: () => state()?.status !== "signedIn",
-                    settings: settings(),
-                    onSignOut: (run) => void signOutRuns.add(run),
-                  }}
-                >
-                  <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
-                    <Layout
-                      title={props.mount === undefined ? props.org : props.title}
-                      aud={props.aud}
-                      org={props.org}
-                      mount={props.mount}
-                      sections={shown().sections}
-                      holds={shown().holds}
-                      controlMine={shown().controlMine}
-                      transport={transport}
-                      address={props.address}
-                      signOut={signOut}
-                      routes={sections}
-                    />
-                  </NotFoundBoundary>
-                </SessionContext>
+              {(_userId) => (
+                <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
+                  <Layout
+                    title={props.org}
+                    aud={props.aud}
+                    sections={shown().sections}
+                    holds={shown().holds}
+                    controlMine={shown().controlMine}
+                    transport={transport}
+                    address={props.address}
+                    signOut={signOut}
+                    signOutError={signOutError()}
+                    routes={sections}
+                  />
+                </NotFoundBoundary>
               )}
             </Show>
           )}

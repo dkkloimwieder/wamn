@@ -7,25 +7,10 @@ This page owns those reasons. Other architecture pages own the behavior itself.
 
 ## Upstream ownership
 
-The root [Cargo manifest](../../Cargo.toml) pins direct wasmCloud `v2.12.3` source at `8358f1f56a66c43aedc49f30e2c5d4fa2b4f7ca1`.
-The resolved Wasmtime family is `48.0.10`.
-`wash-runtime` resolves directly to that upstream revision without a workspace patch.
+The root Cargo manifest pins upstream `wash-runtime` and Wasmtime. The lock file records their resolved versions. [Cargo manifest](../../Cargo.toml), [Cargo lock file](../../Cargo.lock)
+The environment and platform charts pin the runtime operator. [Environment chart](../../deploy/charts/env/Chart.yaml), [Platform chart](../../deploy/charts/platform/Chart.yaml)
 Upstream default providers remain disabled.
-Application components use the upstream linker. Undeclared WASI imports no longer fail at instantiation through a WAMN-targeted linker; application admission still refuses `wasi:sockets`.
-
-The [2.12.0](https://github.com/wasmCloud/wasmCloud/releases/tag/v2.12.0) and [2.12.1](https://github.com/wasmCloud/wasmCloud/releases/tag/v2.12.1) runtime changes include:
-
-- Linkers seal after binding and retain their prepared links. Linear-memory slots and core-instance counters have separate budgets.
-- Derived cgroup memory budgets cap at RAM plus swap. Process-footprint tests refresh on each start beyond the high-water mark.
-- Plugin configuration keeps secrets typed until a consumer reads them. Plugin-served WASI interfaces use plugin precedence instead of builtin overrides.
-- Linked async tasks release on stop, service failures propagate, and stalled NATS secret reads allow shutdown.
-- HTTP span names align, P3 responses stream directly, and guests can still write an unsent outgoing HTTP body.
-- New TLS connections refresh the client identity. Native socket handling fixes UDP progress, reconnects, and shared receive budgets.
-- Wasmtime 48.0.8 fixes UDP permission tests, cross-engine GC type confusion, typed-reference panics, borrowed-resource accounting, and P2 HTTP content lengths.
-
-Upstream NATS, PostgreSQL, telemetry, and S3 plugins also gain input and transport fixes.
-Those changes apply where their native implementations run. WAMN-owned clients and plugins retain their own behavior.
-The chart and operator pins remain separate from this runtime source update.
+Application components use the upstream `wash-runtime` linker. Admission refuses `wasi:sockets`.
 
 Native loading and dispatch own compilation, linking, stores, epoch interruption, and guest cancellation.
 WAMN uses public `GuestCall`, `ProbeState`, `Liveness`, and bounded flush operations.
@@ -43,8 +28,7 @@ These choices make no general performance assertion.
 | [Immutable workflow graph releases](overview.md#release-identity) | Project-owned declarations need admission, rollback identity, and exact provenance. | Reconsider when native links supply equivalent project and per-link authorization. |
 | [Invocation authority](execution.md#native-dispatch) | The host supplies authority for each invocation. | Native dispatch owns the lifetime of each call's store. |
 | [`wamn build`](../operations/building.md#native-programs-and-app-components) | Per-guest builds preserve digest identity and admission integration. | Native build and OCI publication must supply the same declared selection and admission requirements. |
-| Operator Event permissions | Chart `2.11.0` lacks the modern `events.k8s.io` permission in watched namespaces. | Remove the targeted `create,patch` Role only when the pinned chart grants it. |
-| [Memory and egress enforcement](execution.md#native-dispatch) | The host and environment chart enforce guest memory and raw-socket egress. Each linear memory has a 256 MiB ceiling. The shared guest budget derives from the container limit. | W28 uses the pinned wash runtime without a fork. Existing flags still accept count for observation. |
+| [Memory and egress enforcement](execution.md#native-dispatch) | The host and environment chart enforce guest memory and raw-socket egress. Each linear memory has a 256 MiB ceiling. The shared guest budget derives from the container limit. | The upstream runtime supplies enforcement. Host flags accept `count` for observation. |
 | [Object storage](platform-services.md#object-storage) | Binding ownership requires bucket and prefix confinement plus complete-body writes. | Adopt stable `wasi:blobstore` when upstream supplies the required binding behavior by default. |
 | Platform extensions | Extension installation changes the whole database and needs administrator authority. | A package-targeted mechanism must prevent effects on neighboring packages. |
 | [HTTP transport](platform-services.md#outbound-http) | Native connector access does not preserve pinned peers and the required client identity and limits. | Public native APIs must preserve peer pinning, credential generations, aggregate bounds, and exact outcomes. |
@@ -83,7 +67,7 @@ A change to its external address-enforcement boundary requires its own security 
 
 ## PostgreSQL replication dependency
 
-The root manifest pins `pg_walstream` 0.10.0 from [the fork](https://github.com/dkkloimwieder/pg-walstream/tree/2f6697e4e761565ed366b94f43a6f29b2287d67a).
-Its patch returns typed keepalive events so idle readers can report acknowledged progress.
+The root Cargo manifest pins the `pg_walstream` fork. [Cargo manifest](../../Cargo.toml)
+The fork returns typed keepalive events so idle readers can report acknowledged progress.
+The fork also supports TLS client certificates.
 The raw event API retains its upstream behavior.
-Upstream includes the FAILOVER slot syntax fix.

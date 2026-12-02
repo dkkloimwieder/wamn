@@ -3,9 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::Value;
-use wamn_identity_protocol::PAT_TOKEN_PREFIX;
-use wamn_package::{AttachmentAuthPolicy, parse_attachment_auth_policy};
+use wamn_package::AttachmentAuthPolicy;
 
 /// A header from the original route request.
 #[derive(Clone)]
@@ -46,10 +44,6 @@ const UNAUTHORIZED_STATUS: u16 = 401;
 const UNAUTHORIZED_CODE: &str = "unauthorized";
 const AUTHENTICATION_UNAVAILABLE_STATUS: u16 = 503;
 const AUTHENTICATION_UNAVAILABLE_CODE: &str = "authentication-unavailable";
-/// 501, because the request is well formed and it is the *host* that lacks the
-/// mechanism — the caller can do nothing to satisfy a policy nothing implements.
-const UNSUPPORTED_POLICY_STATUS: u16 = 501;
-const UNSUPPORTED_POLICY_CODE: &str = "auth-policy-unsupported";
 /// 503, because the environment exists and serves again once it is active
 /// (docs/architecture/execution.md#routing-and-availability).
 const ENV_INACTIVE_STATUS: u16 = 503;
@@ -177,43 +171,41 @@ impl AuthenticatedCaller {
 /// Authentication facts resolved by the host for one route.
 #[derive(Debug, Clone, Copy)]
 pub struct RoutePolicy<'a> {
-    pub policy: &'a Value,
+    pub policy: &'a AttachmentAuthPolicy,
 }
 
-/// The host's route policies, supplied by workload config or an edge bundle.
+/// The host's route definitions and policies from workload configuration or an edge bundle.
 pub trait RouteProvider: Send + Sync + std::fmt::Debug {
+    fn lookup(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Option<&wamn_routes::http_route_data::RouteDefinition>;
+    /// The HTTP definition bound to this attachment.
+    fn definition(
+        &self,
+        id: &wamn_package::canonical_name::CanonicalName,
+    ) -> Option<&wamn_routes::http_route_data::RouteDefinition>;
+
     fn target(&self) -> &wamn_registry::ProjectEnvKey;
     fn route(&self, id: &wamn_package::canonical_name::CanonicalName) -> Option<RoutePolicy<'_>>;
 }
 
-/// The host's mechanism for a route whose policy names a credential.
+/// The host's mechanism for route admission and credential checks.
 ///
-/// The route plugin resolves the attachment and its policy, and it admits a
-/// `none` policy itself. Every other policy reaches the authenticator. It reads
-/// the credential from the headers and returns the caller with its exact
-/// operation grants, no caller for a verified signature, or an HTTP refusal.
+/// [`authenticate_policy`] checks admission before it applies the route policy.
+/// It admits a `none` policy itself. For other policies, the authenticator reads the
+/// credential and returns an optional caller with its operation grants, or an HTTP refusal.
 #[async_trait::async_trait]
 pub trait RouteAuthenticator: Send + Sync + std::fmt::Debug {
+    /// Return whether the target project and environment are inactive.
+    async fn inactive(&self, target: &wamn_registry::ProjectEnvKey) -> anyhow::Result<bool>;
+
     /// Authenticate one request to a route whose policy is not `none`.
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection>;
-}
-
-/// The host's admission check for the target project and environment.
-///
-/// The route plugin asks it once for each request, before the route's policy,
-/// so an anonymous route is refused too. An inactive target answers
-/// `env-inactive` with 503. A failed read answers
-/// `authentication-unavailable`.
-#[async_trait::async_trait]
-pub trait EnvStatus: Send + Sync + std::fmt::Debug {
-    /// Whether the target of `project_env_key` is inactive.
-    async fn inactive(
-        &self,
-        project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> anyhow::Result<bool>;
 }
 
 /// One request to a protected route, as the route plugin resolved it.
@@ -223,7 +215,7 @@ pub struct AuthenticationRequest<'a> {
     pub target: &'a wamn_registry::ProjectEnvKey,
     pub attachment_id: &'a wamn_package::canonical_name::CanonicalName,
     /// The attachment's parsed policy. It is never `none`.
-    pub policy: AttachmentAuthPolicy<'a>,
+    pub policy: &'a AttachmentAuthPolicy,
     pub headers: &'a [Header],
     /// Exact request bytes, before JSON decoding or route mapping.
     pub body: &'a [u8],
@@ -244,7 +236,6 @@ impl std::fmt::Debug for AuthenticationRequest<'_> {
 
 /// Apply a host-resolved policy, including a fixed native host route.
 pub async fn authenticate_policy(
-    env: Option<&dyn EnvStatus>,
     authenticator: Option<&dyn RouteAuthenticator>,
     target: &wamn_registry::ProjectEnvKey,
     attachment_id: &wamn_package::canonical_name::CanonicalName,
@@ -252,8 +243,8 @@ pub async fn authenticate_policy(
     headers: &[Header],
     body: &[u8],
 ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
-    if let Some(env) = env {
-        let inactive = env.inactive(target).await.map_err(|error| {
+    if let Some(authenticator) = authenticator {
+        let inactive = authenticator.inactive(target).await.map_err(|error| {
             tracing::warn!(error = %error, "host admission status unavailable");
             authentication_unavailable()
         })?;
@@ -264,11 +255,8 @@ pub async fn authenticate_policy(
             });
         }
     }
-    let policy = parse_attachment_auth_policy(route.policy).ok_or_else(|| AuthRejection {
-        status: UNSUPPORTED_POLICY_STATUS,
-        code: UNSUPPORTED_POLICY_CODE.to_owned(),
-    })?;
-    if policy == AttachmentAuthPolicy::None {
+    let policy = route.policy;
+    if *policy == AttachmentAuthPolicy::None {
         return Ok(None);
     }
     let authenticator = authenticator.ok_or_else(|| {
@@ -287,62 +275,6 @@ pub async fn authenticate_policy(
             body,
         })
         .await
-}
-
-#[derive(Clone, Copy)]
-pub enum RouteCredential<'a> {
-    /// An RFC 9068 access token.
-    Session(&'a str),
-    /// A personal access token.
-    Pat(&'a str),
-}
-
-/// Hand-written so a debug print never shows the token.
-impl std::fmt::Debug for RouteCredential<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Session(_) => formatter.write_str("Session"),
-            Self::Pat(_) => formatter.write_str("Pat"),
-        }
-    }
-}
-
-/// Select one bearer credential from the route policy and the PAT prefix.
-pub fn route_credential<'a>(
-    request: &AuthenticationRequest<'a>,
-) -> Result<RouteCredential<'a>, AuthRejection> {
-    let policy = request.policy;
-    if matches!(policy, AttachmentAuthPolicy::Signature { .. }) {
-        return Err(signature_unauthorized());
-    }
-    let token = required_bearer_token(request.headers)?;
-    if policy.allows_pat() && (!policy.allows_session() || token.starts_with(PAT_TOKEN_PREFIX)) {
-        return Ok(RouteCredential::Pat(token));
-    }
-    if policy.allows_session() {
-        return Ok(RouteCredential::Session(token));
-    }
-    Err(unauthorized())
-}
-
-/// Extract one standard bearer presentation without exposing why it failed.
-pub fn bearer_token(headers: &[Header]) -> Option<&str> {
-    let mut values = headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("authorization"));
-    let value = values.next()?.value.as_str();
-    if values.next().is_some() {
-        return None;
-    }
-    let mut fields = value.split_ascii_whitespace();
-    let scheme = fields.next()?;
-    let token = fields.next()?;
-    (scheme.eq_ignore_ascii_case("bearer") && fields.next().is_none()).then_some(token)
-}
-
-/// The one standard bearer token, or the opaque refusal.
-pub fn required_bearer_token(headers: &[Header]) -> Result<&str, AuthRejection> {
-    bearer_token(headers).ok_or_else(unauthorized)
 }
 
 /// The refusal for a missing, malformed or rejected credential.
@@ -372,33 +304,6 @@ pub fn authentication_unavailable() -> AuthRejection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn bearer_parsing_has_one_success_shape_and_one_opaque_refusal_class() {
-        let header = |name: &str, value: &str| Header {
-            name: name.to_string(),
-            value: value.to_string(),
-        };
-        assert_eq!(
-            bearer_token(&[header("Authorization", "bEaReR secret")]),
-            Some("secret")
-        );
-        for refused in [
-            vec![],
-            vec![header("authorization", "Basic secret")],
-            vec![header("authorization", "Bearer")],
-            vec![header("authorization", "Bearer secret extra")],
-            vec![
-                header("authorization", "Bearer first"),
-                header("Authorization", "Bearer second"),
-            ],
-        ] {
-            let rejection = required_bearer_token(&refused)
-                .expect_err("every malformed bearer presentation refuses");
-            assert_eq!(rejection.status, UNAUTHORIZED_STATUS);
-            assert_eq!(rejection.code, UNAUTHORIZED_CODE);
-        }
-    }
-
     #[test]
     fn originating_caller_holds_its_references_or_admin() {
         let caller = AuthenticatedCaller {
@@ -440,15 +345,5 @@ mod tests {
             "platform-fixture:widget/get"
         );
         assert_eq!(caller.credential_type(), CredentialType::Pat);
-        for type_ in [CredentialType::Pat, CredentialType::Session] {
-            let caller = AuthenticatedCaller {
-                credential_type: type_,
-                ..caller.clone()
-            };
-            let nested = caller.clone();
-            assert_eq!(nested.credential_type(), type_);
-            assert_eq!(nested.principal_id(), caller.principal_id());
-            assert!(nested.permits("platform-fixture:widget/get@1.0.0"));
-        }
     }
 }

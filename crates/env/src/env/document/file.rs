@@ -5,11 +5,11 @@ use std::{
     path::Path,
 };
 
+use crate::registry::configuration::EnvSettings;
 use anyhow::{Context as _, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use wamn_registry::AppName;
-use wamn_registry::configuration::EnvSettings;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple};
 
 use super::plan::{default_drain_bound_seconds, default_readiness_budget_seconds};
@@ -22,6 +22,12 @@ pub struct EnvFile {
     pub org: OrgId,
     #[schemars(with = "String")]
     pub env: EnvName,
+    /// Whether this environment serves the org's primary domain.
+    #[serde(default)]
+    pub prod: bool,
+    /// Whether this environment permits a schema reset.
+    #[serde(default)]
+    pub disposable: bool,
     #[schemars(regex(pattern = r"\S"))]
     pub target: String,
     #[serde(default = "default_readiness_budget_seconds")]
@@ -30,7 +36,7 @@ pub struct EnvFile {
     #[serde(default = "default_drain_bound_seconds")]
     #[schemars(range(min = 1, max = "i32::MAX"))]
     pub drain_bound_seconds: i32,
-    #[schemars(range(max = 3600))]
+    #[schemars(range(max = "wamn_app::app_config::MAX_GRANT_CACHE_SECONDS"))]
     pub revocation_seconds: u32,
     pub database: Database,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -40,7 +46,7 @@ pub struct EnvFile {
 }
 
 /// Database sizing for every project in this environment.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
     #[schemars(range(min = 1))]
@@ -56,7 +62,7 @@ pub struct Database {
 }
 
 /// Base backup schedule and recovery window.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Backup {
     #[schemars(regex(pattern = r"\S"))]
@@ -130,7 +136,7 @@ impl EnvFile {
                 "duplicate project {}",
                 project.name
             );
-            wamn_platform_install::env::validate_project_env(&self.org, &project.name, &self.env)?;
+            wamn_registry::name::validate_project_env(&self.org, &project.name, &self.env)?;
             super::plan::require_apps(&project.apps, &self.connections)?;
             for name in project.apps.keys() {
                 ensure!(apps.insert(name), "duplicate application {name}");

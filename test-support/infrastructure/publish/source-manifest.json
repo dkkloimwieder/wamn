@@ -3,15 +3,12 @@
     "id": "source_fixture",
     "version": "1.0.0"
   },
-  "required_platform_policy_contract": {
-    "id": "fixture_data_access",
-    "state": "satisfied"
-  },
   "models": {
     "item": {
       "schema": "inventory",
       "table": "item",
       "owner": "source_fixture",
+      "default_sort": {"field": "id", "direction": "ascending"},
       "server_owned_fields": [],
       "audit_log": {
         "columns": [],
@@ -54,8 +51,7 @@
           }
         ],
         "type": "get",
-        "permission_token": "item.get",
-        "grant": null
+        "visibility": "public"
       }
     }
   }

@@ -4,17 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-url.workspace = true
+wamn-routes.workspace = true
 wamn-digest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-wit-bindgen = { workspace = true, features = ["async", "async-spawn"] }
+wit-bindgen = { workspace = true, features = ["async-spawn"] }
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [lints]
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 futures = "0.3"
+url.workspace = true

@@ -4,16 +4,13 @@ use anyhow::Context as _;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::Row as _;
 use std::fmt::Write as _;
+use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
-/// Idempotently create the **failover-enabled** logical capture position via
-/// the SQL-function form: `pg_create_logical_replication_slot(<name>,
-/// 'pgoutput', temporary => false, twophase => false, failover => true)`
-/// (PG17+ fifth argument) — a normal connection, no replication-protocol
-/// syntax. The reader reads this exact shape at preflight and refuses a capture position
-/// that differs from it (wamn-0h0g.19.19). The reader never creates a capture position.
-/// Logical slots are DATABASE-BOUND: run connected to the project-env database.
-/// WAL is pinned from creation (capture starts at CDC-enable), bounded by the
-/// cluster's `max_slot_wal_keep_size`.
+/// Create a permanent `pgoutput` slot if it is absent.
+/// Run the SQL function on a connection to the project environment database.
+/// The function enables failover and disables two-phase decoding on the new
+/// slot. Capture retains WAL from slot creation, up to the cluster's
+/// `max_slot_wal_keep_size`.
 pub fn create_failover_capture_sql(name: &str) -> String {
     format!(
         "DO $$ BEGIN \
@@ -30,27 +27,15 @@ pub fn create_failover_capture_sql(name: &str) -> String {
 /// decode-time relation classification maps: [`ensure_entity_map_sql`] and
 /// [`ensure_cdc_exclusion_map_sql`].
 ///
-/// It deliberately does NOT grant `SELECT ON ALL TABLES IN SCHEMA`. Logical
-/// *decoding* reads WAL, not tables, and the shipped reader performs no
-/// initial snapshot and no backfill (`StreamingMode::Off` is the pgoutput
-/// in-progress-transaction option, not a snapshot), so the blanket grant bought
-/// nothing and cost a plain-SQL read of every project table to the same
-/// credential — with none of the conditions (the `REPLICATION` attribute, the
-/// walsender protocol, capture ownership) that guard the replication path.
-///
-/// The `REVOKE … ON ALL TABLES` is the **retroactive** half: environments
-/// provisioned before this narrowing already executed the blanket grant, and a
-/// narrower grant does not undo it. It precedes the entity-map grant because it
-/// would otherwise strip it. Idempotent; run connected to the project-env
-/// database AFTER the schema and both classification maps exist.
+/// The reader gets change records from WAL and uses the maps to classify them.
+/// Apply these grants in the project database after creating the schema and both maps.
 pub fn grant_replication_access_sql(database: &str, role: &str, schema: &str) -> String {
     let role = escape_identifier(role);
     format!(
         "GRANT CONNECT ON DATABASE {db} TO {role}; \
          GRANT USAGE ON SCHEMA {schema} TO {role}; \
-         REVOKE SELECT ON ALL TABLES IN SCHEMA {schema} FROM {role}; \
-         GRANT SELECT ON {schema}.wamn_entity TO {role}; \
-         GRANT SELECT ON {schema}.wamn_cdc_exclusion TO {role};",
+         GRANT SELECT ON {schema}.{ENTITY_TABLE} TO {role}; \
+         GRANT SELECT ON {schema}.{CDC_EXCLUSION_TABLE} TO {role};",
         db = escape_identifier(database),
         schema = escape_identifier(schema),
     )
@@ -62,13 +47,13 @@ pub fn grant_replication_access_sql(database: &str, role: &str, schema: &str) ->
 /// The schema owner owns the map, including when an administrator creates it.
 pub fn ensure_cdc_exclusion_map_sql(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.wamn_cdc_exclusion ( \
+        "CREATE TABLE IF NOT EXISTS {schema}.{CDC_EXCLUSION_TABLE} ( \
            relation_oid oid PRIMARY KEY, \
            package_id text NOT NULL, \
            relation_id text NOT NULL, \
            table_name text NOT NULL); \
          DO $map_owner$ BEGIN \
-           EXECUTE format('ALTER TABLE %I.wamn_cdc_exclusion OWNER TO %I', {schema_lit}, \
+           EXECUTE format('ALTER TABLE %I.{CDC_EXCLUSION_TABLE} OWNER TO %I', {schema_lit}, \
              (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = {schema_lit})); \
          END $map_owner$;",
         schema = escape_identifier(schema),
@@ -80,7 +65,7 @@ pub fn ensure_cdc_exclusion_map_sql(schema: &str) -> String {
 /// to another package-local relation identity.
 pub fn upsert_cdc_exclusion_map_sql(schema: &str) -> String {
     format!(
-        "INSERT INTO {schema}.wamn_cdc_exclusion AS current \
+        "INSERT INTO {schema}.{CDC_EXCLUSION_TABLE} AS current \
                (relation_oid, package_id, relation_id, table_name) \
          SELECT c.oid, $1, $2, $3::text FROM pg_class c \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -94,29 +79,25 @@ pub fn upsert_cdc_exclusion_map_sql(schema: &str) -> String {
     )
 }
 
-/// The decode-time entity map (wamn-l5i9.11, D19 v3 §4): `relation_oid` →
-/// stable package-local entity identity. **OID-keyed** so a reader resolving events is
-/// timeless under catch-up — pg_class OIDs survive `ALTER TABLE RENAME`, so a
-/// session decoding pre-rename backlog still resolves correctly, and a rename
-/// only updates the informational `table_name`. Maintained by `apply-package`
-/// in the same transaction as the DDL;
-/// rows are upsert-only (a dropped entity's row keeps old-WAL decode
-/// resolvable). No RLS: it holds no project data, and the CDC role's decode
-/// stream sees every row of every table anyway.
+/// Map each relation OID to its stable package-local entity identity.
+/// The OID survives a table rename, so the reader can resolve events from
+/// before the rename. `apply-package` updates the map in the same transaction
+/// as the schema change and retains entries for dropped entities so the reader
+/// can decode pending WAL. The map holds metadata and has no row policies.
 /// The schema owner owns the map, including when an administrator creates it.
 /// The host reads the map to admit Data change runs.
 pub fn ensure_entity_map_sql(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.wamn_entity ( \
+        "CREATE TABLE IF NOT EXISTS {schema}.{ENTITY_TABLE} ( \
            relation_oid oid PRIMARY KEY, \
            package_id text NOT NULL, \
            entity_id text NOT NULL, \
            table_name text NOT NULL); \
          DO $map_owner$ BEGIN \
-           EXECUTE format('ALTER TABLE %I.wamn_entity OWNER TO %I', {schema_lit}, \
+           EXECUTE format('ALTER TABLE %I.{ENTITY_TABLE} OWNER TO %I', {schema_lit}, \
              (SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = {schema_lit})); \
          END $map_owner$; \
-         GRANT SELECT ON {schema}.wamn_entity TO {role};",
+         GRANT SELECT ON {schema}.{ENTITY_TABLE} TO {role};",
         schema = escape_identifier(schema),
         schema_lit = escape_literal(schema),
         role = escape_identifier(wamn_role::PLATFORM_ROLE),
@@ -132,7 +113,7 @@ pub fn ensure_entity_map_sql(schema: &str) -> String {
 /// only when its package/entity identity is unchanged; it is never rebound.
 pub fn upsert_entity_map_sql(schema: &str) -> String {
     format!(
-        "INSERT INTO {schema}.wamn_entity AS mapped \
+        "INSERT INTO {schema}.{ENTITY_TABLE} AS mapped \
                (relation_oid, package_id, entity_id, table_name) \
          SELECT c.oid, $1, $2, $3::text FROM pg_class c \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -197,7 +178,7 @@ pub async fn apply_cdc_sql(
 }
 
 /// The capture maps and grants of each model schema, or the database grant alone.
-pub fn cdc_schema_sql_bundle(
+pub(crate) fn cdc_schema_sql_bundle(
     schemas: &[wamn_package::canonical_name::CanonicalName],
     db_name: &str,
 ) -> String {

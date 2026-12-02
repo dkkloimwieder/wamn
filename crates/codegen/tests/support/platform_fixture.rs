@@ -1,10 +1,11 @@
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_scalar::SqlValueType;
 
-use serde_json::Value;
-use wamn_codegen::{
-    AuthoredSql, GeneratedPackage, GenerationInput, StatementTransactionality, generate,
+use crate::generate::{
+    AuthoredSql, GeneratedPackage, GenerationInput, StatementTransactionality, generate_described,
+    sql_corpus,
 };
+use serde_json::Value;
 use wamn_schema::ir::{
     CatalogIr, Column, Constraint, ForeignKeyAction, Index, IndexColumn, IndexDirection, Table,
     View, ViewBaseTable, ViewColumn, ViewColumnOrigin,
@@ -65,12 +66,11 @@ pub(crate) fn try_generate_with_sql(
         .map(|(path, bytes)| AuthoredSql::new(path, bytes))
         .filter(|source| paths.contains(source.path()))
         .collect::<Vec<_>>();
-    generate(&GenerationInput::new(
-        catalog,
-        &manifest,
-        &sources,
-        &StatementTransactionality::default(),
-    ))
+    parsed.validate()?;
+    let transactionality = StatementTransactionality::default();
+    let input = GenerationInput::new(catalog, &sources, &transactionality);
+    let corpus = sql_corpus(&input, &parsed)?;
+    generate_described(&input, &parsed, &corpus)
 }
 
 pub(crate) fn catalog() -> CatalogIr {
@@ -301,7 +301,39 @@ fn catalog_of(note_nullable: bool, maker_key: bool) -> CatalogIr {
         vec![Constraint::primary_key("counter_id_pkey", ["id"]).expect("valid primary key")],
         Vec::new(),
     );
-    let mut tables = vec![widget, widget_maker, widget_tag, numbered_label, counter];
+    let small_counter = Table::new(
+        "inventory",
+        "small_counter",
+        vec![
+            Column::new(
+                "id",
+                SqlValueType::Int32,
+                false,
+                None,
+                Some(wamn_schema::ir::ColumnGeneration::Identity {
+                    mode: wamn_schema::ir::IdentityMode::Always,
+                }),
+            ),
+            Column::new("label", SqlValueType::Text, false, None, None),
+            Column::new(
+                "edit_version",
+                SqlValueType::Int32,
+                false,
+                Some("1".into()),
+                None,
+            ),
+        ],
+        vec![Constraint::primary_key("small_counter_id_pkey", ["id"]).unwrap()],
+        Vec::new(),
+    );
+    let mut tables = vec![
+        widget,
+        widget_maker,
+        widget_tag,
+        numbered_label,
+        counter,
+        small_counter,
+    ];
     for name in ["feed_order", "feed_item"] {
         tables.push(Table::new(
             "inventory",

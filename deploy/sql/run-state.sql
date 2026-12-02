@@ -1,25 +1,18 @@
--- Run-state storage schema (5.7). The production `run` table persists one row
--- per execution. This is the durable, queryable record behind run history and
--- at-least-once execution. The router is a single-shot in-memory walk; these
--- tables are the facts its host-owned production driver writes.
+-- The host stores one row per workflow execution in `run`. It uses the row
+-- for run history and at-least-once execution.
 --
 -- Project provisioning installs the shared roles before applying this schema.
+-- It also creates the project users in app-schema.sql.
 --
 -- The database isolates the project. FORCE RLS requires a protected caller identity.
 --
--- TARGET (what 5.7 does NOT own, reserved as nullable seams below): the durable
--- run QUEUE + leases (5.14) co-transact with these INSERTs but own
--- their own table; the run-level I/O CAPTURE policy (9.6) is fixed at admission
--- and full capture fills scrubbed `input_json`/`output_json` plus the output
--- size and optional hash; the content-addressed payload BYTE store (5.10) is
--- pointed at by `input_ref`/`output_ref`.
+-- Admission writes the run and its queue entry in the same transaction.
 
 CREATE SCHEMA IF NOT EXISTS wamn_run AUTHORIZATION CURRENT_USER;
 
 REVOKE ALL PRIVILEGES ON SCHEMA wamn_run
-    FROM PUBLIC, wamn_platform;
+    FROM PUBLIC;
 GRANT USAGE ON SCHEMA wamn_run TO wamn_app;
-GRANT USAGE ON SCHEMA wamn_run TO wamn_platform;
 
 -- Causation is fixed by the admission transaction. Normal run-state updates
 -- may advance status/checkpoints, but cannot rewrite event ancestry.
@@ -63,8 +56,6 @@ END
 $$;
 REVOKE ALL ON FUNCTION wamn_run.guard_run_admission_pins_immutable() FROM PUBLIC;
 
--- Owner ruling wamn-0h0g.20.7 (2026-08-21): the system env policy is projected
--- by `reconcile-run-plane`; publication verifies the projected source identity.
 -- ---------------------------------------------------------------------------
 -- run: one row per workflow execution. `input_json` is the admitted trigger
 -- payload; `result_json` is the last node's output on
@@ -72,45 +63,37 @@ REVOKE ALL ON FUNCTION wamn_run.guard_run_admission_pins_immutable() FROM PUBLIC
 -- The workflow identity and `idempotency_key` deduplicate redelivery. `fail_type` mirrors
 -- the engine `FailType` so history can
 -- flag an upstream bug (`invalid-input`) apart from a terminal error or an
--- exhausted retry budget. Status values are exactly wamn_run_store::RunStatus
--- as_sql (tied to the crate by a drift-guard test).
+-- exhausted retry budget. Status values match `wamn_plugin::RunStatus::as_sql`.
 -- ---------------------------------------------------------------------------
 CREATE TABLE wamn_run.run (
     run_id          text NOT NULL DEFAULT uuidv7()::text,
     package_id      text NOT NULL,
     env             text NOT NULL,
-    -- Trusted immutable CDC event ancestry is distinct from retired execution
-    -- lineage. The immediate source lets admission verify the carried root/depth
-    -- under project RLS.
+    -- Admission uses the source run to check the event root and depth.
     event_source_run_id text,
     event_root_run_id text,
     event_depth      int CHECK (event_depth BETWEEN 0 AND 16),
     status          text NOT NULL DEFAULT 'running'
-        CHECK (status IN ('dispatched', 'running', 'completed', 'failed',
+        CHECK (status IN ('running', 'completed', 'failed',
                           'infrastructure-failure')),
     trigger_source  text,
     -- The principal and active role used when dispatching nodes.
-    execution_principal_id uuid,
+    execution_principal_id uuid REFERENCES platform."user" (id) ON DELETE RESTRICT,
     execution_role  text,
     invoked_by      text,
-    invoked_by_user_id uuid,
+    invoked_by_user_id uuid REFERENCES platform."user" (id) ON DELETE RESTRICT,
     -- The admission transaction freezes the execution identity.
     graph_id       text,
     graph_version  int,
     graph_hash     text,
     input_json      jsonb,
     result_json     jsonb,
-    deadline_adjustments_json jsonb,
     state_json      jsonb,
-    admission_context_version text NOT NULL DEFAULT '0.1'
-        CHECK (admission_context_version = '0.1'),
     idempotency_key text,
     terminal_reason text,
     fail_type       text CHECK (fail_type IN ('terminal', 'retry-exhausted', 'invalid-input',
                                               'runaway-budget',
-                                              'unresolvable-name',
-                                              'hash-invalid-bytes', 'foreign-revision',
-                                              'incompatible-contract')),
+                                              'unresolvable-name', 'foreign-revision')),
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     CHECK (package_id <> ''
@@ -118,7 +101,7 @@ CREATE TABLE wamn_run.run (
     CHECK (
       (event_source_run_id IS NULL AND event_root_run_id IS NULL AND event_depth IS NULL)
       OR
-      (trigger_source = 'event'
+      (trigger_source = 'data_change'
        AND event_source_run_id IS NOT NULL AND event_source_run_id <> ''
        AND event_root_run_id IS NOT NULL AND event_root_run_id <> ''
        AND event_depth IS NOT NULL)
@@ -127,7 +110,7 @@ CREATE TABLE wamn_run.run (
       event_depth IS DISTINCT FROM 0
       OR (event_source_run_id = run_id AND event_root_run_id = run_id)
     ),
-    -- The executor stamps `updated_at` from its own host clock (D2b), while
+    -- The executor stamps `updated_at` from its own host clock, while
     -- `created_at` keeps the server default above. A worker whose clock runs
     -- behind the database would otherwise store a terminal state that looks
     -- older than the admission that created the run. Refuse that write.
@@ -141,7 +124,7 @@ CREATE TABLE wamn_run.run (
     ),
     -- Only workflow executions enter the durable queue.
     CONSTRAINT run_execution_grain_check CHECK (
-      trigger_source IS NOT NULL AND trigger_source IN ('request', 'schedule', 'event', 'manual')
+      trigger_source IS NOT NULL AND trigger_source IN ('request', 'schedule', 'data_change', 'manual')
       AND graph_id IS NOT NULL AND graph_id <> ''
       AND graph_version IS NOT NULL AND graph_version > 0
       AND graph_hash IS NOT NULL AND graph_hash ~ '^sha256:[0-9a-f]{64}$'
@@ -150,7 +133,7 @@ CREATE TABLE wamn_run.run (
       AND invoked_by IS NOT NULL AND invoked_by <> ''
       AND ((trigger_source IN ('request', 'manual') AND invoked_by = trigger_source AND invoked_by_user_id IS NOT NULL)
         OR (trigger_source = 'schedule' AND invoked_by = 'schedule' AND invoked_by_user_id IS NULL)
-        OR trigger_source = 'event')
+        OR trigger_source = 'data_change')
     ),
     PRIMARY KEY (run_id)
 );
@@ -164,7 +147,7 @@ CREATE INDEX run_event_root ON wamn_run.run (event_root_run_id)
 ALTER TABLE wamn_run.run ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wamn_run.run FORCE ROW LEVEL SECURITY;
 CREATE POLICY run_identity ON wamn_run.run
-    TO wamn_app, wamn_query
+    TO wamn_app
     USING ((SELECT wamn_authority.current_role()) IS NOT NULL)
     WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL);
 CREATE POLICY run_platform ON wamn_run.run
@@ -176,8 +159,7 @@ CREATE TRIGGER run_event_lineage_immutable
 BEFORE UPDATE OF event_source_run_id, event_root_run_id, event_depth
 ON wamn_run.run
 FOR EACH ROW EXECUTE FUNCTION wamn_run.guard_event_lineage_immutable();
--- The guard is column-targeted, so the lease-time record columns must be named
--- here or the transition arm never fires for them.
+-- List each admission column so that the trigger checks changes to it.
 CREATE TRIGGER run_admission_pins_immutable
 BEFORE UPDATE OF package_id, env,
                  graph_id, graph_version,
@@ -187,6 +169,5 @@ ON wamn_run.run
 FOR EACH ROW EXECUTE FUNCTION wamn_run.guard_run_admission_pins_immutable();
 -- Application SQL reads run history.
 REVOKE ALL PRIVILEGES ON TABLE wamn_run.run
-    FROM PUBLIC, wamn_app, wamn_platform;
+    FROM PUBLIC, wamn_app;
 GRANT SELECT ON wamn_run.run TO wamn_app;
-GRANT SELECT, INSERT, UPDATE ON wamn_run.run TO wamn_platform;

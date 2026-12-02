@@ -6,13 +6,16 @@ use wamn_scalar::SqlValueType;
 
 use wamn_package::OperationType;
 
+use super::operations::ModelShape;
 use super::rust_source::{insert_rust, rust_ident};
+use super::validation::{ValidatedAction, ValidatedModel};
+use crate::key::KeyType;
 
 use super::{
     AccessorBind, AccessorFetch, BTreeMap, CHANGES_STATEMENT, CREATE_STATEMENT, CatalogIr,
     ConstraintNameSlice, ConstraintType, MutationConstraintNames, RustMember, RustRow,
-    RustVisibility, StaticSqlAccessor, Table, WamnAccessor, WamnApi, column, operation_constraints,
-    operation_exclusions, query_variants, sql,
+    StaticSqlAccessor, Table, WamnAccessor, WamnApi, operation_constraints, operation_exclusions,
+    query_variants, sql,
 };
 use wamn_package::manifest::ManifestError as GenerateError;
 use wamn_package::manifest::{
@@ -63,7 +66,6 @@ pub(super) fn static_sql_rows(operation: &CustomOperationDeclaration) -> Vec<Rus
         .iter()
         .map(|(name, statement)| RustRow {
             name: format!("{}Row", rust_type_identifier(name.as_str())),
-            visibility: RustVisibility::Public,
             fields: statement
                 .row
                 .iter()
@@ -142,12 +144,7 @@ pub(super) fn emit_static_sql_projection(
             StaticSqlFetch::BoundedList => (AccessorFetch::All, "decode_all"),
             StaticSqlFetch::One => (AccessorFetch::One, "decode_one"),
         };
-        let header = accessor_header(
-            &accessor.name,
-            RustVisibility::Crate,
-            &accessor.binds,
-            &state,
-        );
+        let header = accessor_header(&accessor.name, &accessor.binds, &state);
         source.extend(emit_accessor(
             &header,
             &accessor.binds,
@@ -168,17 +165,22 @@ pub(super) fn emit_static_sql_projection(
 
 pub(super) fn wamn_api(
     catalog: &CatalogIr,
-    model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    shape: &ModelShape<'_>,
     operation_sql: &BTreeMap<String, Vec<String>>,
-) -> WamnApi {
-    let model_row = format!("{}Row", rust_type_identifier(model_name.as_str()));
-    let mut mutation_constraints = Vec::new();
-    let mut operation_rows = Vec::new();
-    let mut accessors = Vec::new();
+) -> Result<WamnApi, GenerateError> {
+    let validated = shape.model;
+    let key = shape.key;
+    let table = validated.table;
+    let model_row = format!("{}Row", rust_type_identifier(validated.name.as_str()));
+    let mut api = WamnApi {
+        mutation_constraints: Vec::new(),
+        operation_rows: Vec::new(),
+        accessors: Vec::new(),
+    };
 
-    for (action, operation) in &model.operations {
+    for (action, facts) in &validated.operations {
+        let operation = facts.declaration;
         let paths = operation_sql
             .get(action.as_str())
             .expect("operation SQL was emitted from the same manifest");
@@ -186,174 +188,212 @@ pub(super) fn wamn_api(
             action,
             CrudAction::Create | CrudAction::Update | CrudAction::Delete
         ) {
-            mutation_constraints.push(mutation_constraint_names(
+            api.mutation_constraints.push(mutation_constraint_names(
                 catalog, table, *action, operation, model,
             ));
         }
         match action {
-            CrudAction::Get => accessors.push(WamnAccessor {
-                name: "get".to_owned(),
-                visibility: RustVisibility::Crate,
-                operation: *action,
-                statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                sql_path: paths[0].clone(),
-                row: model_row.clone(),
-                fetch: AccessorFetch::Optional,
-                binds: vec![bind_for_column(table, "id", "id", false)],
-            }),
+            CrudAction::Get => api.accessors.push(get_accessor(&model_row, key, paths)),
             CrudAction::Query => {
-                let feed_rows = feed_rows(model_name, model, table);
-                let query_row = feed_rows
-                    .first()
-                    .map_or_else(|| model_row.clone(), |row| row.name.clone());
-                for (index, (field, direction)) in query_variants(operation).into_iter().enumerate()
-                {
-                    let mut binds = filter_binds(operation);
-                    binds.push(bind_for_column(table, field, "cursor_key", true));
-                    let tie_breaker = &operation
-                        .pagination
-                        .as_ref()
-                        .expect("query validation requires pagination")
-                        .tie_breaker
-                        .field;
-                    binds.push(bind_for_column(table, tie_breaker, "cursor_id", true));
-                    binds.push(accessor_bind("limit", SqlValueType::Int64, false));
-                    accessors.push(WamnAccessor {
-                        name: format!("query_{field}_{}", sql::direction_name(direction)),
-                        visibility: RustVisibility::Crate,
-                        operation: *action,
-                        statement_constant: statement_constant_name(
-                            action.as_str(),
-                            index,
-                            paths.len(),
-                        ),
-                        sql_path: paths[index].clone(),
-                        row: query_row.clone(),
-                        fetch: AccessorFetch::All,
-                        binds,
-                    });
-                }
-                if let Some(changes_row) = feed_rows.get(1) {
-                    let mut binds = filter_binds(operation);
-                    binds.push(accessor_bind(
-                        "cursor_transaction",
-                        SqlValueType::Int64,
-                        true,
-                    ));
-                    binds.push(accessor_bind(
-                        "cursor_id",
-                        crate::key::key_type(table)
-                            .expect("validated model key")
-                            .column_type(),
-                        true,
-                    ));
-                    binds.push(accessor_bind("limit", SqlValueType::Int64, false));
-                    let index = paths.len() - 1;
-                    accessors.push(WamnAccessor {
-                        name: CHANGES_STATEMENT.to_owned(),
-                        visibility: RustVisibility::Crate,
-                        operation: *action,
-                        statement_constant: statement_constant_name(
-                            action.as_str(),
-                            index,
-                            paths.len(),
-                        ),
-                        sql_path: paths[index].clone(),
-                        row: changes_row.name.clone(),
-                        fetch: AccessorFetch::All,
-                        binds,
-                    });
-                }
-                operation_rows.extend(feed_rows);
+                query_accessor(
+                    &mut api, model, validated, &model_row, key, paths, operation,
+                )?;
             }
-            CrudAction::Create => accessors.push(WamnAccessor {
-                name: CREATE_STATEMENT.to_owned(),
-                visibility: RustVisibility::Crate,
-                operation: *action,
-                statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                sql_path: paths[0].clone(),
-                row: model_row.clone(),
-                fetch: AccessorFetch::One,
-                binds: std::iter::once("id")
-                    .filter(|_| !crate::key::database_generated(table))
-                    .chain(operation.writable_fields.iter().map(String::as_str))
-                    .map(|field| bind_for_column(table, field, field, false))
-                    // The numbered field binds the text guest numbering SQL returned.
-                    .chain(
-                        model
-                            .number_field()
-                            .map(|(field, _)| accessor_bind(field, SqlValueType::Text, false)),
-                    )
-                    .collect(),
-            }),
+            CrudAction::Create => {
+                api.accessors
+                    .push(create_accessor(model, shape, &model_row, paths, operation)?);
+            }
             CrudAction::Update => {
-                let result_row = operation_result_row(model_name, table, *action, operation);
-                let mut binds = vec![bind_for_column(table, "id", "id", false)];
-                let revision = operation
-                    .revision_field
-                    .as_deref()
-                    .expect("update validation requires a revision field");
-                binds.push(bind_for_column(
-                    table,
-                    revision,
-                    &format!("expected_{revision}"),
-                    false,
-                ));
-                for field in &operation.writable_fields {
-                    binds.push(accessor_bind(
-                        &format!("{field}_present"),
-                        SqlValueType::Boolean,
-                        false,
-                    ));
-                    binds.push(bind_for_column(
-                        table,
-                        field,
-                        &format!("{field}_value"),
-                        true,
-                    ));
-                }
-                accessors.push(WamnAccessor {
-                    name: "update".to_owned(),
-                    visibility: RustVisibility::Crate,
-                    operation: *action,
-                    statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                    sql_path: paths[0].clone(),
-                    row: result_row.name.clone(),
-                    fetch: AccessorFetch::One,
-                    binds,
-                });
-                operation_rows.push(result_row);
+                let (accessor, row) = update_accessor(validated, key, paths, facts)?;
+                api.accessors.push(accessor);
+                api.operation_rows.push(row);
             }
             CrudAction::Delete => {
-                let result_row = operation_result_row(model_name, table, *action, operation);
-                let revision = operation
-                    .revision_field
-                    .as_deref()
-                    .expect("delete validation requires a revision field");
-                accessors.push(WamnAccessor {
-                    name: "delete".to_owned(),
-                    visibility: RustVisibility::Crate,
-                    operation: *action,
-                    statement_constant: statement_constant_name(action.as_str(), 0, paths.len()),
-                    sql_path: paths[0].clone(),
-                    row: result_row.name.clone(),
-                    fetch: AccessorFetch::One,
-                    binds: vec![
-                        bind_for_column(table, "id", "id", false),
-                        bind_for_column(table, revision, &format!("expected_{revision}"), false),
-                    ],
-                });
-                operation_rows.push(result_row);
+                let (accessor, row) = delete_accessor(validated, key, paths, facts)?;
+                api.accessors.push(accessor);
+                api.operation_rows.push(row);
             }
         }
     }
 
-    WamnApi {
-        statement_visibility: RustVisibility::Crate,
-        mutation_constraints,
-        operation_rows,
-        accessors,
+    Ok(api)
+}
+
+fn get_accessor(model_row: &str, key: KeyType, paths: &[String]) -> WamnAccessor {
+    WamnAccessor {
+        name: "get".to_owned(),
+        operation: CrudAction::Get,
+        statement_constant: statement_constant_name(CrudAction::Get.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: model_row.to_owned(),
+        fetch: AccessorFetch::Optional,
+        binds: vec![accessor_bind("id", key.column_type(), false)],
     }
+}
+
+fn query_accessor(
+    api: &mut WamnApi,
+    model: &ModelDeclaration,
+    validated: &ValidatedModel<'_>,
+    model_row: &str,
+    key: KeyType,
+    paths: &[String],
+    operation: &OperationDeclaration,
+) -> Result<(), GenerateError> {
+    let feed_rows = feed_rows(validated.name, model, validated.table, key);
+    let query_row = feed_rows.first().map_or(model_row, |row| row.name.as_str());
+    for (index, (field, direction)) in query_variants(operation, &model.default_sort)
+        .into_iter()
+        .enumerate()
+    {
+        let mut binds = filter_binds(operation);
+        binds.push(bind_for_column(
+            validated.column(field)?,
+            "cursor_key",
+            true,
+        ));
+        binds.push(accessor_bind("cursor_id", key.column_type(), true));
+        binds.push(accessor_bind("limit", SqlValueType::Int64, false));
+        api.accessors.push(WamnAccessor {
+            name: format!("query_{field}_{}", sql::direction_name(direction)),
+            operation: CrudAction::Query,
+            statement_constant: statement_constant_name(
+                CrudAction::Query.as_str(),
+                index,
+                paths.len(),
+            ),
+            sql_path: paths[index].clone(),
+            row: query_row.to_owned(),
+            fetch: AccessorFetch::All,
+            binds,
+        });
+    }
+    if let Some(changes_row) = feed_rows.get(1) {
+        let mut binds = filter_binds(operation);
+        binds.push(accessor_bind(
+            "cursor_transaction",
+            SqlValueType::Int64,
+            true,
+        ));
+        binds.push(accessor_bind("cursor_id", key.column_type(), true));
+        binds.push(accessor_bind("limit", SqlValueType::Int64, false));
+        let index = paths.len() - 1;
+        api.accessors.push(WamnAccessor {
+            name: CHANGES_STATEMENT.to_owned(),
+            operation: CrudAction::Query,
+            statement_constant: statement_constant_name(
+                CrudAction::Query.as_str(),
+                index,
+                paths.len(),
+            ),
+            sql_path: paths[index].clone(),
+            row: changes_row.name.clone(),
+            fetch: AccessorFetch::All,
+            binds,
+        });
+    }
+    api.operation_rows.extend(feed_rows);
+    Ok(())
+}
+
+fn create_accessor(
+    model: &ModelDeclaration,
+    shape: &ModelShape<'_>,
+    model_row: &str,
+    paths: &[String],
+    operation: &OperationDeclaration,
+) -> Result<WamnAccessor, GenerateError> {
+    let mut binds = Vec::new();
+    if !shape.generated_id {
+        binds.push(accessor_bind("id", shape.key.column_type(), false));
+    }
+    for field in &operation.writable_fields {
+        binds.push(bind_for_column(shape.column(field)?, field, false));
+    }
+    // The numbered field binds the text guest numbering SQL returned.
+    if let Some((field, _)) = model.number_field() {
+        binds.push(accessor_bind(field, SqlValueType::Text, false));
+    }
+    Ok(WamnAccessor {
+        name: CREATE_STATEMENT.to_owned(),
+        operation: CrudAction::Create,
+        statement_constant: statement_constant_name(CrudAction::Create.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: model_row.to_owned(),
+        fetch: AccessorFetch::One,
+        binds,
+    })
+}
+
+fn update_accessor(
+    validated: &ValidatedModel<'_>,
+    key: KeyType,
+    paths: &[String],
+    facts: &ValidatedAction<'_>,
+) -> Result<(WamnAccessor, RustRow), GenerateError> {
+    let revision = facts.revision()?;
+    let result_row = operation_result_row(
+        validated.name,
+        validated.table,
+        CrudAction::Update,
+        revision,
+    );
+    let mut binds = vec![accessor_bind("id", key.column_type(), false)];
+    binds.push(bind_for_column(
+        revision,
+        &format!("expected_{}", revision.name()),
+        false,
+    ));
+    for field in &facts.declaration.writable_fields {
+        binds.push(accessor_bind(
+            &format!("{field}_present"),
+            SqlValueType::Boolean,
+            false,
+        ));
+        binds.push(bind_for_column(
+            validated.column(field)?,
+            &format!("{field}_value"),
+            true,
+        ));
+    }
+    let accessor = WamnAccessor {
+        name: "update".to_owned(),
+        operation: CrudAction::Update,
+        statement_constant: statement_constant_name(CrudAction::Update.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: result_row.name.clone(),
+        fetch: AccessorFetch::One,
+        binds,
+    };
+    Ok((accessor, result_row))
+}
+
+fn delete_accessor(
+    validated: &ValidatedModel<'_>,
+    key: KeyType,
+    paths: &[String],
+    facts: &ValidatedAction<'_>,
+) -> Result<(WamnAccessor, RustRow), GenerateError> {
+    let revision = facts.revision()?;
+    let result_row = operation_result_row(
+        validated.name,
+        validated.table,
+        CrudAction::Delete,
+        revision,
+    );
+    let accessor = WamnAccessor {
+        name: "delete".to_owned(),
+        operation: CrudAction::Delete,
+        statement_constant: statement_constant_name(CrudAction::Delete.as_str(), 0, paths.len()),
+        sql_path: paths[0].clone(),
+        row: result_row.name.clone(),
+        fetch: AccessorFetch::One,
+        binds: vec![
+            accessor_bind("id", key.column_type(), false),
+            bind_for_column(revision, &format!("expected_{}", revision.name()), false),
+        ],
+    };
+    Ok((accessor, result_row))
 }
 
 fn mutation_constraint_names(
@@ -402,7 +442,6 @@ fn constraint_name_slice(
             action.as_str().to_ascii_uppercase(),
             category.to_ascii_uppercase()
         ),
-        visibility: RustVisibility::Crate,
         names,
     }
 }
@@ -434,6 +473,7 @@ fn feed_rows(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
     table: &Table,
+    key: crate::key::KeyType,
 ) -> Vec<RustRow> {
     if !model.feed_enabled() {
         return Vec::new();
@@ -474,23 +514,16 @@ fn feed_rows(
     vec![
         RustRow {
             name: format!("{model_type}QueryFeedRow"),
-            visibility: RustVisibility::Public,
             fields: std::iter::once(member("feed_cursor", SqlValueType::Int64))
                 .chain(model_members.clone())
                 .collect(),
         },
         RustRow {
             name: format!("{model_type}ChangesRow"),
-            visibility: RustVisibility::Public,
             fields: [
                 member("feed_end", SqlValueType::Int64),
                 member("expired", SqlValueType::Boolean),
-                member(
-                    "change_id",
-                    crate::key::key_type(table)
-                        .expect("validated model key")
-                        .column_type(),
-                ),
+                member("change_id", key.column_type()),
                 member("change_transaction", SqlValueType::Int64),
                 member("present", SqlValueType::Boolean),
             ]
@@ -500,7 +533,6 @@ fn feed_rows(
         },
         RustRow {
             name: format!("{model_type}FeedRow"),
-            visibility: RustVisibility::Public,
             fields,
         },
     ]
@@ -510,7 +542,7 @@ fn operation_result_row(
     model_name: &wamn_package::manifest::source_name::SourceName,
     table: &Table,
     action: CrudAction,
-    operation: &OperationDeclaration,
+    revision: &super::Column,
 ) -> RustRow {
     let mut fields = vec![RustMember {
         name: "outcome".to_owned(),
@@ -519,21 +551,10 @@ fn operation_result_row(
         nullable: true,
     }];
     // Update and delete both report the revision the row carried.
-    let revision = operation
-        .revision_field
-        .as_deref()
-        .expect("update and delete validation require a revision field");
-    // The observed revision is the column the model declares, at its width.
-    let revision_type = table
-        .columns()
-        .iter()
-        .find(|column| column.name() == revision)
-        .expect("the revision field is a column")
-        .column_type();
     fields.push(RustMember {
-        name: ["observed_", revision].concat(),
+        name: ["observed_", revision.name()].concat(),
 
-        statement_type: revision_type,
+        statement_type: revision.column_type(),
         nullable: true,
     });
     if action == CrudAction::Update {
@@ -550,18 +571,11 @@ fn operation_result_row(
             rust_type_identifier(model_name.as_str()),
             rust_type_identifier(action.as_str())
         ),
-        visibility: RustVisibility::Public,
         fields,
     }
 }
 
-fn bind_for_column(
-    table: &Table,
-    column_name: &str,
-    parameter_name: &str,
-    optional: bool,
-) -> AccessorBind {
-    let column = column(table, column_name).expect("operation validation resolved the column");
+fn bind_for_column(column: &super::Column, parameter_name: &str, optional: bool) -> AccessorBind {
     accessor_bind(
         parameter_name,
         column.column_type(),
@@ -599,9 +613,8 @@ pub(super) fn emit_projection(
     }
     let model_row = RustRow {
         name: format!("{}Row", rust_type_identifier(model_name.as_str())),
-        visibility: RustVisibility::Public,
         fields: table
-            .columns
+            .columns()
             .iter()
             .map(|column| RustMember {
                 name: column.name().to_owned(),
@@ -617,10 +630,9 @@ pub(super) fn emit_projection(
     }
     for (action, sql_paths) in operation_sql {
         for (index, path) in sql_paths.iter().enumerate() {
-            let visibility = visibility(api.statement_visibility);
             let name = rust_ident(&statement_constant_name(action, index, sql_paths.len()));
             let path = sql_include_path(paths, model_name.as_str(), path);
-            source.extend(quote!(#visibility const #name: &str = include_str!(#path);));
+            source.extend(quote!(pub(crate) const #name: &str = include_str!(#path);));
         }
     }
     for constraints in &api.mutation_constraints {
@@ -648,29 +660,20 @@ pub(super) fn emit_projection(
     )
 }
 
-fn visibility(visibility: RustVisibility) -> TokenStream {
-    match visibility {
-        RustVisibility::Public => quote!(pub),
-        RustVisibility::Crate => quote!(pub(crate)),
-    }
-}
-
 fn emit_constraint_name_slice(constraints: &ConstraintNameSlice) -> TokenStream {
     let names = &constraints.names;
-    let visibility = visibility(constraints.visibility);
     let name = rust_ident(&constraints.constant);
-    quote!(#visibility const #name: &[&str] = &[#(#names),*];)
+    quote!(pub(crate) const #name: &[&str] = &[#(#names),*];)
 }
 
 fn emit_rust_row(row: &RustRow) -> TokenStream {
     let name = rust_ident(&row.name);
-    let visibility = visibility(row.visibility);
     let fields = row.fields.iter().map(|field| {
         let name = rust_ident(&field.name);
         let ty = projected_rust_type(field.statement_type, field.nullable);
         quote!(pub #name: #ty,)
     });
-    quote!(#[derive(Debug)] #visibility struct #name { #(#fields)* })
+    quote!(#[derive(Debug)] pub struct #name { #(#fields)* })
 }
 
 fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
@@ -685,7 +688,7 @@ fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
         AccessorFetch::One => "decode_one",
         AccessorFetch::All => "decode_all",
     };
-    let header = accessor_header(&accessor.name, accessor.visibility, &accessor.binds, &state);
+    let header = accessor_header(&accessor.name, &accessor.binds, &state);
     emit_accessor(
         &header,
         &accessor.binds,
@@ -697,24 +700,23 @@ fn emit_wamn_accessor(accessor: &WamnAccessor, row: &RustRow) -> TokenStream {
     )
 }
 
-fn accessor_header(
-    name: &str,
-    visibility_value: RustVisibility,
-    binds: &[AccessorBind],
-    state: &TokenStream,
-) -> TokenStream {
-    // The bind list fixes the number of parameters.
-    let arity = (accessor_argument_count(binds.len()) > CLIPPY_ARGUMENT_THRESHOLD).then(|| {
-        quote!(#[expect(clippy::too_many_arguments, reason = "the parameters are the statement's bind list")])
-    });
-    let visibility = visibility(visibility_value);
+pub(super) fn argument_count_lint(count: usize, reason: &str) -> Option<TokenStream> {
+    (count > CLIPPY_ARGUMENT_THRESHOLD)
+        .then(|| quote!(#[expect(clippy::too_many_arguments, reason = #reason)]))
+}
+
+fn accessor_header(name: &str, binds: &[AccessorBind], state: &TokenStream) -> TokenStream {
+    let arity = argument_count_lint(
+        accessor_argument_count(binds.len()),
+        "the parameters are the statement's bind list",
+    );
     let name = rust_ident(name);
     let parameters = binds.iter().map(|bind| {
         let parameter = rust_ident(&bind.parameter);
         let ty = projected_rust_type(bind.statement_type, bind.nullable);
         quote!(#parameter: #ty,)
     });
-    quote!(#arity #visibility async fn #name(#state, #(#parameters)*))
+    quote!(#arity pub(crate) async fn #name(#state, #(#parameters)*))
 }
 
 fn emit_accessor(

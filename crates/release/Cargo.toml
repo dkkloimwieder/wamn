@@ -7,9 +7,8 @@ license.workspace = true
 
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
-wamn-codegen.workspace = true
+wamn-build-output.workspace = true
 wamn-oci.workspace = true
-url.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 object_store.workspace = true
@@ -18,10 +17,8 @@ serde_json.workspace = true
 tar.workspace = true
 wamn-component-policy.workspace = true
 wamn-digest.workspace = true
-wamn-edge-document.workspace = true
 wamn-oci-reference.workspace = true
 wamn-package.workspace = true
-wamn-record-history.workspace = true
 wamn-registry.workspace = true
 wamn-routes.workspace = true
 wamn-storage.workspace = true
@@ -32,9 +29,7 @@ wit-parser.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 futures-util.workspace = true
 wamn-build.workspace = true
-wamn-component-admission.workspace = true
-wamn-fixture-package.workspace = true
-http.workspace = true
+tempfile.workspace = true
 wamn-test-infrastructure.workspace = true
 wit-component = { workspace = true, features = ["dummy-module"] }
 

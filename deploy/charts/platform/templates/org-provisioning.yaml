@@ -4,7 +4,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: wamn-org-sql
+  name: {{ required "Set orgSqlAccount." .Values.orgSqlAccount }}
   namespace: platform
 ---
 apiVersion: v1
@@ -18,8 +18,15 @@ data:
   appChart: {{ .Values.appChart | quote }}
   provider: {{ .Values.provider | quote }}
   registry: {{ .Values.registry | quote }}
+  {{- if and (eq .Values.provider "kind") (or .Values.podRegistry .Values.registryEndpoint) }}
+  podRegistry: {{ .Values.podRegistry | default "wamn-registry.platform.svc.cluster.local:5000" | quote }}
+  {{- end }}
   registryEgress: {{ .Values.registryEgress | toJson | quote }}
-  postgresImage: {{ .Values.postgres.image | quote }}
+  workloadNetwork: {{ .Values.workloadNetwork | toJson | quote }}
+  postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
+  {{- with .Values.postgres.backup }}
+  postgresBackup: {{ . | toJson | quote }}
+  {{- end }}
   {{- range $family, $name := $poolers.names }}
   {{ $family }}DatabaseHost: {{ printf "%s.%s.svc.cluster.local" $name $system.namespace | quote }}
   {{- end }}

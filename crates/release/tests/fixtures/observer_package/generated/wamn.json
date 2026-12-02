@@ -3,15 +3,12 @@
     "id": "observer_fixture",
     "version": "3.0.0"
   },
-  "required_platform_policy_contract": {
-    "id": "fixture_data_access",
-    "state": "satisfied"
-  },
   "models": {
     "item": {
       "schema": "inventory",
       "table": "observed_item",
       "owner": "observer_fixture",
+      "default_sort": {"field": "id", "direction": "ascending"},
       "server_owned_fields": [],
       "audit_log": {
         "columns": [],

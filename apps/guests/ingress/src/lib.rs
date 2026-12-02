@@ -1,61 +1,59 @@
 //! HTTP adapter from released route data to typed application invocation.
+#![cfg(any(target_arch = "wasm32", test))]
 #![cfg_attr(target_arch = "wasm32", expect(unsafe_code, reason = "wit-bindgen"))]
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-pub use bindings::wamn::ingress::routing::{AuthRejection, Header};
+use bindings::wamn::ingress::routing::{AuthRejection, Header};
 
 /// Cheap request metadata available before reading the body.
 #[derive(Debug, Clone)]
-pub struct RequestHead {
-    pub method: String,
-    pub authority: String,
-    pub target: String,
-    pub headers: Vec<Header>,
+struct RequestHead {
+    method: String,
+    authority: String,
+    target: String,
+    headers: Vec<Header>,
 }
 
-#[path = "../../../../crates/routes/src/http_route_data.rs"]
-pub mod route_data;
-pub use route_data::RouteDefinition;
+use wamn_routes::http_route_data::{PageLimit, PageLimitType, RouteDefinition};
 
 /// Trace context forwarded unchanged to component execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraceContext {
-    pub traceparent: String,
-    pub tracestate: Option<String>,
+struct TraceContext {
+    traceparent: String,
+    tracestate: Option<String>,
 }
 
 /// One request to the released application operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperationRequest<Caller> {
-    pub payload: String,
-    pub caller: Option<Caller>,
-    pub trace: Option<TraceContext>,
+struct OperationRequest<Caller> {
+    payload: String,
+    caller: Option<Caller>,
+    trace: Option<TraceContext>,
     /// The conditional read tag compared by the entry.
-    pub if_none_match: Option<String>,
+    if_none_match: Option<String>,
 }
 
 /// A bounded HTTP response produced by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub content_type: &'static str,
-    pub body: Vec<u8>,
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
     /// The cache facts of a read that responded or was not modified. None is
-    /// `no-store` with no ETag. Boxed, because every refusal is an
-    /// `HttpResponse` too and most responses carry none.
-    pub read: Option<Box<ReadCache>>,
+    /// `no-store` with no ETag. This field uses a `Box` because most responses
+    /// carry no cache data.
+    read: Option<Box<ReadCache>>,
 }
 
 /// The cache facts of one read response.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadCache {
+struct ReadCache {
     /// The Cache-Control value that the host derived for the route. None is
     /// `no-store`.
-    pub cache_control: Option<String>,
+    cache_control: Option<String>,
     /// The ETag that the host derived for the read.
-    pub etag: Option<String>,
+    etag: Option<String>,
 }
 
 impl HttpResponse {
@@ -64,7 +62,7 @@ impl HttpResponse {
     /// credentials. Every other response is `no-store`. A read with an ETag
     /// also sends it.
     #[must_use]
-    pub fn cache_headers(&self) -> Vec<(&'static str, String)> {
+    fn cache_headers(&self) -> Vec<(&'static str, String)> {
         let read = self.read.as_deref();
         let mut headers = match read.and_then(|read| read.cache_control.as_ref()) {
             Some(value) => vec![
@@ -85,22 +83,11 @@ struct ErrorEnvelope<T> {
     error: T,
 }
 
-/// Adapter-owned body ceilings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdapterLimits {
-    pub body_bytes: usize,
-}
-
-impl Default for AdapterLimits {
-    fn default() -> Self {
-        Self {
-            body_bytes: 1024 * 1024,
-        }
-    }
-}
+/// Maximum raw body size before applying a smaller route limit.
+const BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BodyReadError;
+struct BodyReadError;
 
 impl std::fmt::Display for BodyReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -111,7 +98,7 @@ impl std::fmt::Display for BodyReadError {
 impl std::error::Error for BodyReadError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderError;
+struct ProviderError;
 
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -121,20 +108,18 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-/// The host refused the mapped payload against the route input schema.
+/// The payload failed route input validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaInvalid {
-    /// The RFC 6901 pointer of the offending value. A platform-side cause has none.
-    pub pointer: Option<String>,
+struct SchemaInvalid {
+    /// The RFC 6901 pointer to the offending value. An empty string points to the root.
+    pointer: String,
 }
 
 impl SchemaInvalid {
-    /// Read the host refusal. Only an empty string or a string that starts
-    /// with `/` is a pointer. Any other string names a platform-side cause.
+    /// Read the pointer from the refusal.
     #[must_use]
-    pub fn from_refusal(refusal: String) -> Self {
-        let pointer = (refusal.is_empty() || refusal.starts_with('/')).then_some(refusal);
-        Self { pointer }
+    fn from_refusal(refusal: String) -> Self {
+        Self { pointer: refusal }
     }
 }
 
@@ -146,12 +131,62 @@ impl std::fmt::Display for SchemaInvalid {
 
 impl std::error::Error for SchemaInvalid {}
 
+fn validate_read_limits(route: &RouteDefinition, payload: &str) -> Result<(), SchemaInvalid> {
+    let Some(limits) = &route.read_limits else {
+        return Ok(());
+    };
+    let input: Value =
+        serde_json::from_str(payload).map_err(|_| SchemaInvalid::from_refusal(String::new()))?;
+    for (index, request_element) in input.as_array().into_iter().flatten().enumerate() {
+        if let Some(page) = &limits.page_limit
+            && let Some(limit) = request_element.get("limit")
+            && !accepts_page_limit(page, limit)
+        {
+            return Err(SchemaInvalid::from_refusal(format!("/{index}/limit")));
+        }
+        for band in &limits.band_starts {
+            let value = request_element
+                .get("filter")
+                .and_then(|filter| filter.get(&band.field));
+            if (band.required || value.is_some())
+                && value.and_then(|value| value.get("min")).is_none()
+            {
+                let field = band.field.replace('~', "~0").replace('/', "~1");
+                return Err(SchemaInvalid::from_refusal(format!(
+                    "/{index}/filter/{field}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn accepts_page_limit(page: &PageLimit, value: &Value) -> bool {
+    if value.is_null() {
+        return page.nullable;
+    }
+    let value = match page.wire_type {
+        PageLimitType::Integer => value.as_u64(),
+        PageLimitType::DecimalString => value.as_str().and_then(|text| {
+            if !text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                || (text.len() > 1 && text.starts_with('0'))
+            {
+                return None;
+            }
+            text.parse().ok()
+        }),
+    };
+    value.is_some_and(|limit| {
+        page.minimum
+            .is_none_or(|minimum| limit >= u64::from(minimum))
+            && page
+                .maximum
+                .is_none_or(|maximum| limit <= u64::from(maximum))
+    })
+}
+
 /// Incremental request-body source. A read error prevents invocation.
-#[expect(
-    async_fn_in_trait,
-    reason = "the WASI body future stays local to its request task"
-)]
-pub trait BodyReader {
+trait BodyReader {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyReadError>;
 }
 
@@ -159,18 +194,14 @@ pub trait BodyReader {
 ///
 /// Routing returns definitions, authentication applies the selected policy,
 /// and invocation calls the typed operation through the host.
-#[expect(
-    async_fn_in_trait,
-    reason = "the guest backend runs on the single-threaded component executor"
-)]
-pub trait Backend {
+trait Backend {
     type AuthenticatedCaller;
 
-    fn routes(
+    async fn lookup(
         &mut self,
         method: &str,
-        authority: &str,
-    ) -> Result<Vec<RouteDefinition>, ProviderError>;
+        path: &str,
+    ) -> Result<Option<RouteDefinition>, ProviderError>;
     async fn authenticate(
         &mut self,
         route: &RouteDefinition,
@@ -189,19 +220,13 @@ pub trait Backend {
     ) -> HttpResponse;
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct MatchedRoute {
-    definition: RouteDefinition,
-}
-
 /// Adapt one HTTP request without accessing graph or run-state storage.
-pub async fn handle_request(
+async fn handle_request(
     backend: &mut impl Backend,
     body: &mut impl BodyReader,
     head: &RequestHead,
-    limits: AdapterLimits,
 ) -> HttpResponse {
-    try_handle(backend, body, head, limits)
+    try_handle(backend, body, head)
         .await
         .unwrap_or_else(|response| response)
 }
@@ -210,36 +235,34 @@ async fn try_handle(
     backend: &mut impl Backend,
     body: &mut impl BodyReader,
     head: &RequestHead,
-    limits: AdapterLimits,
 ) -> Result<HttpResponse, HttpResponse> {
-    if limits.body_bytes == 0 {
-        return Err(error_response(500, "invalid-adapter-limits"));
-    }
     let method =
         normalize_method(&head.method).ok_or_else(|| error_response(405, "method-not-allowed"))?;
-    let authority = normalize_authority(&head.authority)
-        .ok_or_else(|| error_response(400, "invalid-authority"))?;
+    let authority = &head.authority;
+    if authority.is_empty() || authority.contains('/') || authority.chars().any(char::is_whitespace)
+    {
+        return Err(error_response(400, "invalid-authority"));
+    }
     let (path, _query) =
         split_target(&head.target).ok_or_else(|| error_response(400, "invalid-target"))?;
     if method == "HEAD" && path == "/api/health" {
         return Ok(HttpResponse {
             status: 204,
-            content_type: "application/json",
             body: Vec::new(),
             read: None,
         });
     }
-    let routes = backend
-        .routes(&method, &authority)
-        .map_err(|_| error_response(503, "routing-provider-failed"))?;
-    let mut matched =
-        select_route(routes, &method, path).map_err(|code| error_response(404, code))?;
-    let body_limit = usize::try_from(matched.definition.body_limit)
+    let mut route = backend
+        .lookup(&method, path)
+        .await
+        .map_err(|_| error_response(503, "routing-provider-failed"))?
+        .ok_or_else(|| error_response(404, "route-not-found"))?;
+    let body_limit = usize::try_from(route.body_limit)
         .unwrap_or(usize::MAX)
-        .min(limits.body_bytes);
+        .min(BODY_BYTES);
     let raw_body = read_bounded(body, body_limit).await?;
     let caller = backend
-        .authenticate(&matched.definition, &head.headers, &raw_body)
+        .authenticate(&route, &head.headers, &raw_body)
         .await
         .map_err(|rejection| rejection_response(&rejection))?;
 
@@ -252,16 +275,19 @@ async fn try_handle(
     } else {
         serde_json::from_slice(&raw_body).map_err(|_| error_response(400, "malformed-json"))?
     };
-    let mapped = body_json;
-    let payload = mapped.to_string();
+    let payload = body_json.to_string();
     backend
-        .validate_input(&matched.definition, &payload)
+        .validate_input(&route, &payload)
         .map_err(|refusal| {
-            let data = refusal.pointer.map(|pointer| json!({ "pointer": pointer }));
-            detailed_error_response(400, "schema-invalid", None, data)
+            detailed_error_response(
+                400,
+                "schema-invalid",
+                None,
+                Some(json!({ "pointer": refusal.pointer })),
+            )
         })?;
-    let cache_control = matched.definition.cache_control.take().map(|value| {
-        if is_feed_read(&mapped) {
+    let cache_control = route.cache_control.take().map(|value| {
+        if is_feed_read(&body_json) {
             feed_cache_control(&value)
         } else {
             value
@@ -277,7 +303,7 @@ async fn try_handle(
         trace,
         if_none_match,
     };
-    let mut response = backend.invoke(&matched.definition, request).await;
+    let mut response = backend.invoke(&route, request).await;
     if matches!(response.status, 200 | 304) {
         let read = response.read.get_or_insert_with(|| {
             Box::new(ReadCache {
@@ -292,9 +318,8 @@ async fn try_handle(
     Ok(response)
 }
 
-/// Whether a read carries the feed part of a list read, which reads the
-/// changes since a cursor in place of a page (`docs/plan/wamn-sync.md`).
-pub(crate) fn is_feed_read(input: &Value) -> bool {
+/// Whether a list read requests changes since a cursor.
+fn is_feed_read(input: &Value) -> bool {
     input
         .get(0)
         .and_then(|request_element| request_element.get("feed"))
@@ -318,7 +343,7 @@ fn read_query_request_element(target: &str) -> Result<Value, HttpResponse> {
         return Err(error_response(400, "invalid-target"));
     }
     let query = target.split_once('?').map_or("", |(_, query)| query);
-    let request_element = crate::read_query::decode_read_query(query)
+    let request_element = wamn_routes::read_query::decode_read_query(query)
         .map_err(|_| error_response(400, "invalid-target"))?;
     Ok(Value::Array(vec![Value::Object(request_element)]))
 }
@@ -332,30 +357,10 @@ fn normalize_method(method: &str) -> Option<String> {
     .then_some(normalized)
 }
 
-fn normalize_authority(authority: &str) -> Option<String> {
-    let normalized = authority.to_ascii_lowercase();
-    (!normalized.is_empty()
-        && !normalized.contains('/')
-        && !normalized.chars().any(char::is_whitespace))
-    .then_some(normalized)
-}
-
 fn split_target(target: &str) -> Option<(&str, &str)> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     path.starts_with('/').then_some((path, query))
 }
-fn select_route(
-    routes: Vec<RouteDefinition>,
-    method: &str,
-    path: &str,
-) -> Result<MatchedRoute, &'static str> {
-    routes
-        .into_iter()
-        .find(|route| route.method == method && route.path == path)
-        .map(|definition| MatchedRoute { definition })
-        .ok_or("route-not-found")
-}
-
 async fn read_bounded(body: &mut impl BodyReader, limit: usize) -> Result<Vec<u8>, HttpResponse> {
     let mut bytes = Vec::new();
     while let Some(chunk) = body
@@ -417,7 +422,6 @@ fn detailed_error_response(
     HttpResponse {
         read: None,
         status,
-        content_type: "application/json",
         body: serde_json::to_vec(&ErrorEnvelope {
             error: Value::Object(error),
         })
@@ -440,11 +444,10 @@ fn body_too_large_response(limit: usize) -> HttpResponse {
 #[cfg(target_arch = "wasm32")]
 mod guest;
 
-#[cfg(any(target_arch = "wasm32", test))]
 mod entry_response;
 
-#[path = "../../../../crates/routes/src/read_query.rs"]
-mod read_query;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 #[allow(
     clippy::same_length_and_capacity,

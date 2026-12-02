@@ -8,6 +8,4 @@ use wamn_connection_type::RequirementType;
 pub struct ResolvedConnection {
     pub requirement_type: RequirementType,
     pub definition: Value,
-    pub credential_handle: Option<String>,
-    pub org_connection_name: Option<String>,
 }

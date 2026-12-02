@@ -2,10 +2,64 @@
 
 use crate::app_chart::plan::{release_name, workload_name};
 use serde_json::{Value, json};
+use wamn_event::reader::CDC_PUBLISH;
 use wamn_platform_install::{org::SYSTEM_DATABASE_CA, provision_org::APPLY_SECRET};
-use wamn_registry::{Triple, name};
+use wamn_postgres::database::{ConnectionConfig, capture_configuration};
+use wamn_registry::{AppName, Triple, instance_suffix::InstanceSuffix, name};
 
-/// Set worker and credential values on the project release.
+use anyhow::Context as _;
+
+use super::{Platform, lifecycle::reader_values};
+use crate::{
+    platform_env::database_values, provision_project_env::workload,
+    registry::configuration::AppliedProjectSettings,
+};
+
+pub(super) fn project_values<'a>(
+    platform: &Platform,
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    connection: &ConnectionConfig,
+    applied: Option<&AppliedProjectSettings>,
+    apps: impl Iterator<Item = &'a AppName>,
+) -> anyhow::Result<Value> {
+    let mut values = if let Some(applied) = applied {
+        database_values(
+            connection,
+            1,
+            serde_json::to_value(&applied.database)?,
+            &applied.postgres,
+        )?
+    } else {
+        json!({"namespace": connection.credentials.namespace})
+    };
+    let cluster = name::project_cluster(&connection.database);
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    set_operation_values(&mut values, triple, &cluster, &connection.database, apps)?;
+    let schemas = applied.map_or(&[][..], |settings| settings.schemas.as_slice());
+    values["publication"] =
+        publication_values(triple, instance, &cluster, &publication, schemas)["publication"].take();
+    values["databaseConfig"] =
+        workload::configuration_values(triple, instance, &workload::connections(connection)?)?;
+    let image = platform
+        .selected_chart
+        .as_ref()
+        .context("release chart is not selected")?
+        .image("host")?;
+    values["cdcReader"] = reader_values(
+        triple,
+        &capture_configuration(connection.clone())?,
+        image,
+        &platform.nats_url,
+        platform.packages.registry_token_metadata,
+    );
+    if let Some(applied) = applied {
+        values["cdcReader"]["natsPublicKey"] = json!(applied.nats_public_key);
+    }
+    Ok(values)
+}
+
+/// Set worker and control login values on the project release.
 ///
 /// # Errors
 /// Returns an error when the coordinates cannot name an environment resource.
@@ -17,11 +71,7 @@ pub fn set_operation_values<'a>(
     apps: impl Iterator<Item = &'a wamn_registry::AppName>,
 ) -> anyhow::Result<()> {
     let name = {
-        wamn_platform_install::env::validate_project_env(
-            &triple.org,
-            &triple.project,
-            &triple.env,
-        )?;
+        wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
         name::project_env_resource_name(&triple.org, &triple.project, &triple.env)
     };
     let capture = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
@@ -36,27 +86,26 @@ pub fn set_operation_values<'a>(
         APPLY_SECRET.into(),
         name::project_login_certificate(database, wamn_role::MIGRATION_ROLE),
         name::project_login_certificate(database, wamn_role::CDC_LOGIN),
-        format!("{cluster}-ca"),
     ];
     values["operations"] = json!({
         "name":name,"cluster":cluster,
         "capture":capture,
         "hostGroup":wamn_registry::name::env_host_name(&triple.org, &triple.env),
+        "hostAccount":name::env_service_account(&triple.org, &triple.env),
+        "workflowSecret":name::env_nats_secret(&triple.org, &triple.env, "workflow"),
         "controlNamespace":triple.org,
         "controlDeployment":wamn_registry::name::control_resource(&triple.org),
         "workloads":workloads,
         "appNetworkPolicies":policies,
         "loginSecrets":login_secrets,
         "systemCa":SYSTEM_DATABASE_CA,
-        "phaseConfigMap":super::operation_phase::config_map_name(&name),
         "publication":database,
     });
-    values["credentials"] = json!({
-        "name":wamn_registry::credential_secret_name(&triple.org, &triple.project, &triple.env),
+    values["controlLogin"] = json!({
+        "name":format!("{name}-platform-login"),
         "controlNamespace":triple.org,
         "controlAccount":wamn_registry::name::control_service_account(&triple.org),
         "platformLogin":wamn_registry::name::project_login_certificate(database, wamn_role::PLATFORM_LOGIN),
-        "serverCa":wamn_registry::name::project_server_ca_copy(cluster),
     });
     Ok(())
 }
@@ -70,5 +119,5 @@ pub fn publication_values(
 ) -> Value {
     json!({"publication":{"name":name,"cluster":cluster,"org":triple.org,"project":triple.project,"env":triple.env,
         "database":name::project_env_database_name(&triple.org,&triple.project,&triple.env,instance),
-        "schemas":schemas,"publish":wamn_event::reader::CDC_PUBLISH}})
+        "schemas":schemas,"publish":CDC_PUBLISH}})
 }

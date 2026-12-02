@@ -6,16 +6,16 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
+use wamn_build_output::fingerprint;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
+use wamn_package::manifest::AuthoredManifest;
 use wamn_schema::ir::CatalogIr;
 
 use crate::describe::DescribedStatement;
-use crate::history::RelationColumn;
-use wamn_package::manifest::source_name::SourceName;
 
 const DIRECTORY: &str = ".wamn/describe";
-const FILE: &str = "v2.json";
+const FILE: &str = "describe.json";
 const POSTGRES_MAJOR: u32 = 18;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -26,12 +26,11 @@ pub(crate) struct Evidence {
     pub catalog: CatalogIr,
     pub statements: BTreeMap<String, DescribedStatement>,
     pub sql: BTreeMap<String, Digest>,
-    pub columns: BTreeMap<SourceName, Vec<RelationColumn>>,
 }
 
 pub(crate) fn inputs(
     root: &Path,
-    authored: &Value,
+    authored: &AuthoredManifest,
     bases: &[wamn_component_policy::PackageManifest],
     output_root: &Path,
 ) -> Result<Digest> {
@@ -70,27 +69,20 @@ pub(crate) fn inputs(
         .collect::<Vec<_>>();
     // Catalog selection and verification scaffolding come from KCL. The
     // resulting SQL corpus supplies the keys for every statement description.
-    let models = authored["models"]
-        .as_object()
-        .context("models declaration")?
+    let models = authored
+        .models
         .iter()
         .map(|(name, model)| {
             (
                 name,
-                [
-                    &model["schema"],
-                    &model["table"],
-                    &model["owner"],
-                    &model["audit_log"],
-                ],
+                (&model.schema, &model.table, &model.owner, &model.audit_log),
             )
         })
         .collect::<BTreeMap<_, _>>();
     let internal = authored
-        .get("internal_relations")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|relations| relations.values().map(|relation| &relation["table"]))
+        .internal_relations
+        .values()
+        .map(|relation| &relation.table)
         .collect::<Vec<_>>();
     let value = json!([
         crate::build::GENERATOR_ID,
@@ -98,7 +90,7 @@ pub(crate) fn inputs(
         sqlx,
         migrations,
         base_schemas,
-        &authored["package"]["id"],
+        &authored.package.id,
         models,
         internal,
     ]);
@@ -149,7 +141,7 @@ pub(crate) fn read(root: &Path) -> Result<Vec<u8>> {
         let entry = entry?;
         ensure!(
             entry.file_name() == FILE && entry.file_type()?.is_file(),
-            "unexpected describe cache entry {}",
+            "unexpected describe cache entry {}; run wamn build --refresh-describe",
             entry.path().display()
         );
     }
@@ -181,7 +173,7 @@ pub(crate) fn write(root: &Path, bytes: &[u8]) -> Result<()> {
     // The cache has one file, so refresh can replace it atomically.
     let path = directory.join(FILE);
     if !fs::read(&path).is_ok_and(|existing| existing == bytes) {
-        crate::fingerprint::write_atomic(&path, bytes)?;
+        fingerprint::write_atomic(&path, bytes)?;
     }
     for entry in fs::read_dir(directory)? {
         let entry = entry?;

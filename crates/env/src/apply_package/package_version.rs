@@ -6,8 +6,8 @@ pub(super) async fn record_package_schema(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     coordinate: &wamn_package::PackageCoordinate,
     artifact_digest: Option<&wamn_digest::Digest>,
-) -> anyhow::Result<bool> {
-    Ok(sqlx::query(
+) -> anyhow::Result<()> {
+    sqlx::query(
         "INSERT INTO catalog.package (package_id, package_version, artifact_digest) \
         VALUES ($1,$2,$3) ON CONFLICT (package_id) DO UPDATE \
         SET package_version=EXCLUDED.package_version, artifact_digest=EXCLUDED.artifact_digest \
@@ -18,47 +18,20 @@ pub(super) async fn record_package_schema(
     .bind(coordinate.package_version().as_str())
     .bind(artifact_digest.map(ToString::to_string))
     .execute(&mut **tx)
-    .await?
-    .rows_affected()
-        != 0)
+    .await?;
+    Ok(())
 }
-
-pub const LOCK_PACKAGE_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
-     'wamn.package.lineage:' || $1 || ':' || $2, 0))";
 
 pub async fn load_applied_package(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     package_id: &wamn_package::PackageName,
 ) -> anyhow::Result<Option<AppliedPackage>> {
-    read_package(
-        tx,
-        package_id,
+    let Some(row) = sqlx::query(
         "SELECT artifact_digest, package_version FROM catalog.package WHERE package_id=$1 FOR UPDATE",
     )
-    .await
-}
-
-pub async fn read_applied_package(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    package_id: &wamn_package::PackageName,
-) -> anyhow::Result<Option<AppliedPackage>> {
-    read_package(
-        tx,
-        package_id,
-        "SELECT artifact_digest, package_version FROM catalog.package WHERE package_id=$1",
-    )
-    .await
-}
-
-async fn read_package(
-    tx: &mut sqlx::PgConnection,
-    package_id: &wamn_package::PackageName,
-    query: &str,
-) -> anyhow::Result<Option<AppliedPackage>> {
-    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(query.to_owned()))
-        .bind(package_id.as_str())
-        .fetch_optional(tx)
-        .await?
+    .bind(package_id.as_str())
+    .fetch_optional(&mut **tx)
+    .await?
     else {
         return Ok(None);
     };
@@ -68,7 +41,7 @@ async fn read_package(
             row.try_get::<String, _>(1)?
                 .try_into()
                 .context("decode package_version")?,
-        )?,
+        ),
         artifact_digest: row
             .try_get::<Option<&str>, _>(0)?
             .map(str::parse)

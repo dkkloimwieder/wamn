@@ -1,4 +1,4 @@
-{{- with .Values.publication }}
+{{- with and (not .Values.deleteData) .Values.publication }}
 {{- if .schemas }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Publication

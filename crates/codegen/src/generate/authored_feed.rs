@@ -1,14 +1,19 @@
 //! Authored feeding reads use the generated snapshot and cursor contract.
 
+use proc_macro2::Literal;
 use quote::quote;
 use std::collections::BTreeMap;
 use wamn_scalar::SqlValueType;
 
 use super::rust::projected_rust_type;
 use super::rust_source::{insert_rust, rust_ident};
-use super::{CatalogIr, sql};
-use wamn_package::manifest::ManifestError as GenerateError;
-use wamn_package::manifest::{CustomOperationDeclaration, rust_type_identifier};
+use super::{CatalogIr, PAGE_LIMIT, sql};
+use crate::feed::refusal;
+use wamn_package::local_operation::LocalOperation;
+use wamn_package::manifest::{
+    CustomOperationDeclaration, CustomOperationResultDeclaration, ManifestError as GenerateError,
+    ManifestErrorType, rust_type_identifier,
+};
 use wamn_package::manifest::{
     StaticSqlFetch, StaticSqlStatementDeclaration, StaticSqlValueDeclaration, custom_artifact_stem,
 };
@@ -21,42 +26,63 @@ fn value(
     StaticSqlValueDeclaration { name, ty, nullable }
 }
 
-/// Add the snapshot statements and the host data function for one authored read.
-pub(super) fn prepare_sql(
+#[derive(Debug)]
+pub(super) struct PreparedFeed<'a> {
+    pub sql: CustomOperationDeclaration,
+    statement: &'a StaticSqlStatementDeclaration,
+    key: &'a StaticSqlValueDeclaration,
+}
+
+/// Add the snapshot statements for one authored read.
+pub(super) fn prepare_sql<'a>(
     corpus: &mut BTreeMap<String, Vec<u8>>,
     catalog: &CatalogIr,
-    name: &wamn_package::local_operation::LocalOperation,
-    operation: &CustomOperationDeclaration,
-) -> Option<CustomOperationDeclaration> {
+    name: &LocalOperation,
+    operation: &'a CustomOperationDeclaration,
+) -> Result<Option<PreparedFeed<'a>>, GenerateError> {
     if operation.feed != Some(true) {
-        return None;
+        return Ok(None);
     }
     let source = operation
         .feed_source
         .as_ref()
-        .expect("validated authored feed source");
-    let statement = operation
-        .statements
-        .values()
-        .next()
-        .expect("validated authored statement");
-    let text = std::str::from_utf8(&corpus[&statement.path]).expect("validated authored SQL");
+        .ok_or_else(|| refusal(name, "missing feed source"))?;
+    let mut statements = operation.statements.values();
+    let (Some(statement), None) = (statements.next(), statements.next()) else {
+        return Err(refusal(name, "expected one authored statement"));
+    };
+    let bytes = corpus.get(&statement.path).ok_or_else(|| {
+        GenerateError::for_path(
+            ManifestErrorType::MissingAuthoredSql,
+            format!("{name} feed statement is absent from the SQL corpus"),
+            statement.path.as_str(),
+        )
+    })?;
+    let text = std::str::from_utf8(bytes).map_err(|source| {
+        GenerateError::with_source(
+            ManifestErrorType::InvalidOperation,
+            format!("{name} feed statement {} is not UTF-8", statement.path),
+            source,
+        )
+    })?;
     let fields = statement
         .row
         .iter()
         .map(|field| field.name.to_string())
         .collect::<Vec<_>>();
-    let key = &operation
+    let Some([key_name]) = operation
         .lists
         .as_ref()
-        .expect("validated feed list")
-        .key_field[0];
-    let key_type = statement
+        .map(|lists| lists.key_field.as_slice())
+    else {
+        return Err(refusal(name, "lists needs exactly one key field"));
+    };
+    let key = statement
         .row
         .iter()
-        .find(|field| &field.name == key)
-        .expect("validated root key")
-        .ty;
+        .find(|field| &field.name == key_name)
+        .ok_or_else(|| refusal(name, format!("statement has no column for key {key_name}")))?;
+    let key_type = key.ty;
     let stem = custom_artifact_stem(name);
     let page_path = format!("generated/sql/{stem}/feed_page.sql");
     let changes_path = format!("generated/sql/{stem}/feed_changes.sql");
@@ -68,10 +94,10 @@ pub(super) fn prepare_sql(
                 catalog,
                 source,
                 text,
-                key,
+                key_name,
                 &fields,
                 statement.parameters.len() + 1,
-            ),
+            )?,
         ),
     ] {
         corpus.insert(path.clone(), text.into_bytes());
@@ -157,22 +183,36 @@ pub(super) fn prepare_sql(
             .collect(),
         },
     );
-    Some(prepared)
+    Ok(Some(PreparedFeed {
+        sql: prepared,
+        statement,
+        key,
+    }))
 }
 
 pub(super) fn emit(
     files: &mut BTreeMap<String, Vec<u8>>,
     manifest: &wamn_component_policy::PackageManifest,
-    name: &wamn_package::local_operation::LocalOperation,
+    name: &LocalOperation,
+    operation_name: (&str, &str),
     compiled: &super::operations::CustomDescription<'_>,
 ) -> Result<(), GenerateError> {
-    let operation = compiled.declaration;
-    if operation.feed != Some(true) {
+    let Some(feed) = compiled.feed else {
         return Ok(());
-    }
-    let key_type = compiled.feed_key.expect("compiled feed key");
-    emit_data(files, &manifest.package, name, compiled, key_type)?;
-    emit_component(files, &manifest.package.id, name, compiled, key_type)
+    };
+    let result = compiled
+        .result
+        .as_deref()
+        .ok_or_else(|| refusal(name, "missing compiled result"))?;
+    emit_data(files, &manifest.package, name, feed, result)?;
+    emit_component(
+        files,
+        &manifest.package.id,
+        name,
+        operation_name,
+        feed,
+        result,
+    )
 }
 
 const HEADER: &str = "// @generated from the authored feed; do not edit.\n";
@@ -180,23 +220,17 @@ const HEADER: &str = "// @generated from the authored feed; do not edit.\n";
 fn emit_data(
     files: &mut BTreeMap<String, Vec<u8>>,
     package: &wamn_package::manifest::PackageIdentity,
-    name: &wamn_package::local_operation::LocalOperation,
-    compiled: &super::operations::CustomDescription<'_>,
-    key_type: SqlValueType,
+    name: &LocalOperation,
+    feed: &PreparedFeed<'_>,
+    result: &CustomOperationResultDeclaration,
 ) -> Result<(), GenerateError> {
-    let operation = compiled.declaration;
     let stem = custom_artifact_stem(name);
-    let statement = operation
-        .statements
-        .values()
-        .next()
-        .expect("validated statement");
-    let key = rust_ident(&operation.lists.as_ref().expect("validated list").key_field[0]);
-    let id_type = super::data::cursor_key_type(key_type);
+    let statement = feed.statement;
+    let key = rust_ident(feed.key.name.as_str());
+    let id_type = super::data::cursor_key_type(feed.key.ty);
     let permission = wamn_package::manifest::canonical_operation_identity(package, name)?;
     let query = name.as_str();
     let permission_text = permission.as_str();
-    let result = compiled.result.as_ref().expect("compiled feed result");
     let row_fields = result
         .fields
         .iter()
@@ -253,15 +287,16 @@ fn emit_data(
     } else {
         quote!(input)
     };
-    let (row_id, change_id) = if key_type == SqlValueType::Uuid {
-        (quote!(row.change_id.clone()), quote!(id.clone()))
-    } else {
-        (quote!(row.change_id), quote!(id))
-    };
+    let live_row = quote!(|row, row_version| {
+        if row.#key.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Row { #(#members)* row_version }))
+    });
+    let columns = super::data::change_columns();
     let include = format!("../wamn/{stem}.rs");
     let source = quote! {
-        #[allow(unused_imports)]
-        use wamn_guest::data_access::{Invalid, feed, scalar};
+        use wamn_guest::data_access::feed;
         use wamn_guest::postgres_statements::Connection;
         use super::error::{Constraints, Error};
         /// The statement accessors of the authored read.
@@ -276,10 +311,6 @@ fn emit_data(
         pub struct FeedInput { pub cursor: Option<String>, pub limit: i64 }
         #[derive(Debug)]
         pub enum Output { Page { rows: Vec<Row>, cursor: String }, Changes(feed::id::Changes<Row, #id_type>) }
-        macro_rules! live_row { ($row:expr, $version:expr) => {{
-            let row = $row;
-            if row.#key.is_none() { None } else { Some(Row { #(#members)* row_version: $version }) }
-        }}; }
         /// Run the authored page or its changes in one statement.
         ///
         /// # Errors
@@ -289,33 +320,12 @@ fn emit_data(
             #(#binds)*
             let refusal = |error| Error::from_statement(&error, &Constraints::NONE, PERMISSION);
             if let Some(part) = part {
-                let cursor = part.cursor.as_deref().map(|encoded| feed::id::decode::<#id_type>(encoded, QUERY)).transpose().map_err(|Invalid| Error::invalid("cursor"))?;
-                let (transaction, after) = cursor.map_or((None, None), |cursor| (Some(cursor.transaction), cursor.after));
+                let (transaction, after) = feed::position::<#id_type>(QUERY, part.cursor.as_deref())?;
                 let rows = sql::feed_changes(connection, #args transaction, after, part.limit + 1).await.map_err(refusal)?;
-                let mut end = None;
-                let mut changed = Vec::with_capacity(rows.len());
-                for row in rows {
-                    if row.expired == Some(true) { return Err(Error::cursor_expired()); }
-                    let version = row.feed_end.ok_or_else(Error::internal)?;
-                    end = Some(version);
-                    if let (Some(id), Some(transaction)) = (#row_id, row.change_transaction) {
-                        let present = row.present == Some(true);
-                        let data = live_row!(row, version).filter(|_| present);
-                        let change = feed::id::Change { id: #change_id, row_version: version, data };
-                        changed.push(feed::id::Changed { transaction, id, change });
-                    }
-                }
-                return feed::id::Changes::new(QUERY, part.cursor.as_deref(), end.ok_or_else(Error::internal)?, changed, part.limit).map(Output::Changes).map_err(|Invalid| Error::internal());
+                return feed::changes(QUERY, part.cursor.as_deref(), part.limit, rows, #columns, #live_row).map(Output::Changes);
             }
             let rows = sql::feed_page(connection, #args).await.map_err(refusal)?;
-            let mut end = None;
-            let mut result = Vec::with_capacity(rows.len());
-            for row in rows {
-                let version = row.feed_cursor.ok_or_else(Error::internal)?;
-                end = Some(version);
-                if let Some(row) = live_row!(row, version) { result.push(row); }
-            }
-            let cursor = feed::id::encode::<#id_type>(QUERY, &feed::id::Cursor { transaction: end.ok_or_else(Error::internal)?, after: None }).map_err(|Invalid| Error::internal())?;
+            let (cursor, result) = feed::page::<_, _, #id_type>(QUERY, rows, |row| row.feed_cursor, #live_row)?;
             Ok(Output::Page { rows: result, cursor })
         }
     };
@@ -325,13 +335,14 @@ fn emit_data(
 fn emit_component(
     files: &mut BTreeMap<String, Vec<u8>>,
     namespace: &wamn_package::PackageName,
-    name: &wamn_package::local_operation::LocalOperation,
-    compiled: &super::operations::CustomDescription<'_>,
-    key_type: SqlValueType,
+    name: &LocalOperation,
+    (group, local): (&str, &str),
+    feed: &PreparedFeed<'_>,
+    result: &CustomOperationResultDeclaration,
 ) -> Result<(), GenerateError> {
-    let operation = compiled.declaration;
+    let default_limit = Literal::u32_unsuffixed(PAGE_LIMIT.default);
     let stem = custom_artifact_stem(name);
-    let (group, local) = name.as_str().split_once('.').expect("validated operation");
+    let has_enum_fields = result.fields.iter().any(|field| !field.values.is_empty());
     let namespace = rust_ident(namespace.as_str());
     let group = rust_ident(group);
     let local_module = rust_ident(local);
@@ -344,12 +355,7 @@ fn emit_component(
     let changes = rust_ident(&[&ty, "Changes"].concat());
     let change = rust_ident(&[&ty, "Change"].concat());
     let row = rust_ident(&[&ty, "Row"].concat());
-    let statement = operation
-        .statements
-        .values()
-        .next()
-        .expect("validated statement");
-    let inputs = statement.parameters.iter().map(|field| {
+    let inputs = feed.statement.parameters.iter().map(|field| {
         let name = rust_ident(field.name.as_str());
         let value = match (field.ty, field.nullable) {
             (SqlValueType::Json, true) => quote!(request.#name.map(|value| value.encoded_json)),
@@ -358,17 +364,13 @@ fn emit_component(
         };
         quote!(#name: #value,)
     });
-    let id = if key_type == SqlValueType::Uuid {
+    let id = if feed.key.ty == SqlValueType::Uuid {
         quote!(change.id.0)
     } else {
         quote!(change.id)
     };
     let row = quote!(operation::row!(row, contract::#row));
-    let (page_rows, change_rows) = if compiled
-        .result
-        .as_ref()
-        .is_some_and(|result| result.fields.iter().any(|field| !field.values.is_empty()))
-    {
+    let (page_rows, change_rows) = if has_enum_fields {
         (
             quote!(rows.into_iter().map(|row| Ok(#row)).collect::<Result<_, contract::#error>>()?),
             quote!(changes.rows.into_iter().map(|change| Ok(contract::#change {
@@ -395,7 +397,7 @@ fn emit_component(
         pub(crate) mod operation { use super::contract; include!(#include); }
         pub(crate) async fn handle(connection: &mut Connection, request: contract::#request) -> Result<contract::#result, contract::#error> {
             let input = model::Input { #(#inputs)* };
-            let part = request.feed.map(|part| model::FeedInput { cursor: part.cursor, limit: i64::from(part.limit.unwrap_or(100)) });
+            let part = request.feed.map(|part| model::FeedInput { cursor: part.cursor, limit: i64::from(part.limit.unwrap_or(#default_limit)) });
             let output = model::read(connection, input, part).await.map_err(|error| operation::map_error(error.literal(), |key| error.detail(key)))?;
             Ok(match output {
                 model::Output::Page { rows, cursor } => contract::#result::Page(contract::#page { item: #page_rows, next_cursor: None, cursor }),

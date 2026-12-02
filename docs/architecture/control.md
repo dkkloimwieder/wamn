@@ -5,11 +5,13 @@ It authenticates org sessions and checks current authority before each operation
 It has no application release, route guest, runtime operator registration, or host heartbeat.
 The org chart deploys the `control` image.
 
-Start the service with `wamn-control --settings /etc/wamn/control/settings.json platform`.
+Start the service with `wamn-control platform`. Control reads `/etc/wamn/control/settings.json`.
 The org chart renders the control settings and mounts the org control login and system database CA.
+Control reads the mounted identity CA from `/etc/identity-ca/ca.crt`.
 Environment provisioning prepares the worker settings and the environment apply login.
-Both database fields use `wamn-postgres::ConnectionConfig`.
-Control verifies that its login belongs to the org namespace.
+The control database settings take the username from the mounted Secret.
+The worker database settings use `wamn-postgres::ConnectionConfig`.
+Control checks that its login and CA come from the org namespace and that PostgreSQL assigns the login to the org.
 The worker verifies that its apply login, pod namespace, and registry mapping belong to the same environment.
 
 | Field | Meaning |
@@ -26,12 +28,21 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | `platform_registry` | Platform origin for integration components |
 | `registry_token_metadata` | Use the metadata credential source for registry reads |
 | `oci_ca_paths` | Mounted registry trust bundles |
-| `events` | Optional event policy with `stream_replicas` and `dup_window_secs` |
 | `oauth_encryption` | Optional envelope encryption configuration |
 
 Control listens on port 8080. The org Service forwards port 80 to the named `http` port on the control pod.
 Control derives the JWKS URL and org audience and verifies EdDSA signatures.
+Control authenticates native JSON requests before it reads their bodies. It allows 30 seconds to read the headers and 30 seconds to read the body.
 The registry provides the environment namespace for Job submission.
+
+Control commits grant changes before it copies authority to project databases.
+Route projection and periodic reconciliation read the authority version under the system membership lock.
+They commit the system read before they start a project transaction.
+The project transaction skips versions older than the one it already applied.
+
+Control admits integration administration based on current system grants and project status.
+An active project can accept these requests in an inactive environment.
+An org administrator can use these routes before control copies the grant to the project database.
 
 `GET /wamn_control/app/mine` lists browser apps the caller can open in active environments.
 Each entry has `env`, `prod`, `project`, `app`, and the public `url`.
@@ -42,8 +53,10 @@ It updates the caller's own org membership and returns an empty object in the ou
 If the choice is outside the caller's list, the outcome contains `error.code` set to `not_found` and `error.detail.field` set to `app`.
 Control reads and writes the preference through its existing grants. The system reader sees only the membership admission fields.
 
-Control authorizes the target and submits the operation Jobs.
-It puts each request in an immutable ConfigMap owned by its Job. For a journaled command, the ConfigMap also carries the command ID and authenticated actor.
+Control authorizes the target and creates a suspended operation Job.
+It puts the request in an immutable ConfigMap owned by the Job, then starts the Job.
+If input creation fails, control requests deletion of the suspended Job.
+For a journaled command, the ConfigMap also carries the command ID and authenticated actor.
 The worker mounts the request and reads applied project configuration from the registry.
 The request cannot select an image, command, credential, namespace, or chart path.
 
@@ -51,24 +64,32 @@ Deploy resolves the package closure and bindings under the lifecycle lock.
 It reads the manifest of each application and integration image and of the ingress and workflow images pinned in the chart.
 After those reads and the workflow checks pass, deploy applies SQL and upgrades the application.
 Control reads the current package digest and content revision from the WorkloadDeployment.
-Only the rollback worker reads Helm history for the target package and application configuration.
+The rollback worker reads the target package digest and application configuration from the WorkloadDeployment in the saved Helm manifest.
 Job status is visible only through the authorized target and operation annotations.
 Control writes command starts and dispatch refusals or failures to `provisioning.platform_event`. Workers use the apply login to write the result of a command they run.
 
 The project chart creates the `<coordinate>-operation` account for application, schema, and capture-gap operations.
-The account stages files from named database Secrets and manages declared application resources.
-Environment apply, project deactivation, and platform schema use `wamn-env`.
-Deploy, schema apply, schema reset, and capture-gap recovery and close also have a companion Job under `wamn-env` for project and host chart changes.
-The companion holds the environment lifecycle lock through both phases. Each project has a ConfigMap for exchanging requests and replies for the active operation.
-The project Job is the operation ID and reports the outcome after its requested environment steps succeed.
-On failure, committed SQL and completed Helm steps stay applied. The normal retry or rollback procedure applies.
+The account stages files from named database Secrets. It manages declared application resources and can upgrade the project and host releases.
+Environment apply and project deactivation use `wamn-env`.
+Control submits one Job for each project operation.
+The Job holds the environment lifecycle lock on its system database session. It runs the SQL, Helm, and reader steps under that lock.
+The Job name identifies the operation. The Job records its outcome before it releases the lock.
+
+On failure, committed SQL stays applied.
+If the readiness check fails after an application upgrade, `helm::upgrade` rolls back to the previous release.
+If the check fails after a first install, it uninstalls the release.
+Other completed Helm steps stay applied. The normal retry or rollback procedure applies.
 
 Workers select managed database logins from the project placement and write their ServiceAccount kubeconfig under `/work`.
 They fetch the named Secrets in the environment namespace and write the login files and the server's `ca.crt` to `/etc/wamn/db/<login-secret>/` in memory.
 Project logins use `tls.crt` and `tls.key` in that directory.
 The recovery Job uses its projected pod token to obtain a NATS JWT. It can read its own project stream and receive replies in its own inbox.
-The [record history pruning code](../../crates/env/src/prune_record_history.rs) uses a project database login and binds `wamn:audit-retention` for each transaction.
-The [PostgreSQL test](../../crates/env/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
+
+Control starts project maintenance on a 60-second timer and skips missed runs.
+For each active project database, control gives [record history and write log pruning](data-access.md#retention-task) five seconds after authority reconciliation.
+It gives the write log up to two seconds first. It resumes history pruning from the previous pass.
+Control reuses the project connection and binds `wamn:audit-retention` for each pruning transaction.
+The [PostgreSQL test](../../crates/env/src/tests/history_retention_live.rs) checks that creation of a history table waits for pruning.
 
 `api_service.create` returns its PAT through the authenticated response.
 `wamn create-api-service` saves that response to the selected private file and prints only its principal id.
@@ -87,8 +108,9 @@ The platform system schema seeds integration types. Only `wamn platform deploy` 
 Deploy, rollback, status, schema, workflow, and integration administration use authenticated routes.
 They require control credentials and have no direct database fallback.
 Build, dev and eject stay local.
-`wamn platform deploy --only` returns in Epic 10 with the `platform` chart.
-Platform schema inspection and apply use `platform.schema` to start a SQL Job and `platform.operation_status` to follow it.
+Use `wamn platform deploy <values> --chart <bundle> --only infrastructure` to install or upgrade only infrastructure.
+Use `--only platform` to select the platform chart alone.
+If you omit `--only`, the command installs or upgrades both charts.
 The service selects the worker image.
 Cloud node pool administration belongs to the platform infrastructure tooling.
 
@@ -98,4 +120,4 @@ Their Jobs call installer-owned role and database interfaces and then the enviro
 The installer runs a separate initial SQL bootstrap only when the baseline is absent and no configuration is recorded.
 Its private worker repeats the baseline refusal before DDL. It cannot update an existing baseline.
 The environment chart removes the initial bootstrap account's access after successful initialization.
-Lifecycle operations and platform SQL use configured restricted connections.
+Lifecycle operations use configured restricted connections.

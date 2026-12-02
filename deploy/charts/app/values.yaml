@@ -6,7 +6,6 @@ platform:
   roles:
     ingress:
       image: ""
-      maxConcurrency: 1
   workflow:
     image: ""
 
@@ -23,6 +22,7 @@ client: null
 # Project that owns the application.
 project: ""
 route:
+  name: ""
   config: {}
 # Application and integration sibling components pinned by OCI manifest digest.
 components: []
@@ -33,3 +33,4 @@ hostInterfaces: []
 
 # Shared environment host selected by the application workload.
 hostGroup: ""
+workloadNetwork: {}

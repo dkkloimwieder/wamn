@@ -26,13 +26,6 @@ pub const CONTROL_AUDIENCE: &str = "wamn-control";
 pub const CONTROL_TOKEN_PATH: &str = "/var/run/secrets/wamn-control/token";
 pub const FIRST_OWNER_PATH: &str = "/internal/first-owner";
 
-pub fn control_login(org: &OrgId, database: &str) -> LoginName {
-    wamn_registry::name::credential_login(
-        wamn_role::CONTROL_ROLE,
-        &wamn_registry::control_identity_hash(org, database),
-    )
-}
-
 /// Provision the org's credentials and record the Job's start and result.
 ///
 /// # Errors
@@ -44,17 +37,19 @@ pub async fn provision_org(
     org: &OrgId,
     setup: anyhow::Result<KubernetesApi>,
 ) -> anyhow::Result<()> {
-    let (_, database_name) = wamn_postgres::identity(database)?;
     let mut connection = connect_system_database(database)
         .await
         .context("connect to the system database for org provisioning")?;
-    let command = Command {
-        id: sqlx::query_scalar("SELECT uuidv7()")
+    let (id, principal_id): (sqlx::types::Uuid, sqlx::types::Uuid) =
+        sqlx::query_as("SELECT uuidv7(), wamn_authority.platform_principal($1)")
+            .bind(PlatformComponent::Provisioning.principal_name())
             .fetch_one(&mut connection)
             .await
-            .context("allocate the org provisioning command ID")?,
+            .context("allocate the org provisioning command ID and resolve its principal")?;
+    let command = Command {
+        id,
         event_type: EventType::OrgCreate,
-        principal_id: PlatformComponent::Provisioning.principal_id(),
+        principal_id: principal_id.into(),
         env: None,
         project: None,
         app: None,
@@ -64,7 +59,7 @@ pub async fn provision_org(
     let job = Some((PLATFORM, PROVISION_JOB));
     record(&mut connection, org, &command, Outcome::Started, job).await?;
     let result = match setup {
-        Ok(secrets) => provision(&mut connection, &database_name, org, &secrets).await,
+        Ok(secrets) => provision(&mut connection, org, &secrets).await,
         Err(error) => Err(error),
     };
     let outcome = if result.is_ok() {
@@ -113,22 +108,25 @@ pub async fn set_activity(
 
 async fn provision(
     connection: &mut sqlx::PgConnection,
-    database: &str,
     org: &OrgId,
     secrets: &KubernetesApi,
 ) -> anyhow::Result<()> {
-    let control = control_login(org, database);
-    crate::platform_database::lock_org_login(connection, &control).await?;
-    let login = create_org_control_login(connection, org, database).await?;
-    secrets
-        .patch_namespaced_secret_data(
-            org.as_str(),
-            CONTROL_SECRET,
-            "password",
-            login.password.as_bytes(),
+    crate::platform_database::lock_org_login(connection, org).await?;
+    let login = create_org_control_login(connection, org).await?;
+    wamn_kubernetes::env_resources::publish_login(
+        secrets,
+        org.as_str(),
+        CONTROL_SECRET,
+        login.login.as_str(),
+        &login.password,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "The Secret update failed. The org control login is unusable until the provisioning Job succeeds. \
+             Run `wamn org create {org} --owner <email>` again with the same owner email."
         )
-        .await?;
-    Ok(())
+    })
 }
 
 /// An org control login and its password.
@@ -151,9 +149,13 @@ impl fmt::Debug for OrgLogin {
 pub async fn create_org_control_login(
     connection: &mut sqlx::PgConnection,
     org: &OrgId,
-    database: &str,
 ) -> anyhow::Result<OrgLogin> {
-    let login = control_login(org, database);
+    let login = sqlx::query_scalar::<_, String>("SELECT registry.control_login($1)")
+        .bind(org.as_str())
+        .fetch_one(&mut *connection)
+        .await
+        .context("resolve the org login")?
+        .parse::<LoginName>()?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(connection).await?;
     let password = login_password()?;
@@ -328,13 +330,14 @@ async fn write_login(
             .and_then(sqlx::error::DatabaseError::code)
             .map(std::borrow::Cow::into_owned),
     };
-    // Bind the password so the client statement text never contains it.
+    // PostgreSQL stores the SCRAM verifier without hashing it again.
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
     sqlx::query(
         "SELECT set_config('wamn.provision_login', $1, true), set_config('wamn.provision_password', $2, true),
                 set_config('wamn.provision_group', $3, true), set_config('wamn.provision_connection_limit', $4::int::text, true)",
     )
     .bind(login.as_str())
-    .bind(password)
+    .bind(&verifier)
     .bind(group)
     .bind(limit)
     .execute(&mut **transaction)
@@ -344,17 +347,17 @@ async fn write_login(
         "DO $provision_login$
          DECLARE
              login_name text := current_setting('wamn.provision_login');
-             login_password text := current_setting('wamn.provision_password');
+             login_verifier text := current_setting('wamn.provision_password');
              login_group text := current_setting('wamn.provision_group');
              connection_limit integer := current_setting('wamn.provision_connection_limit')::integer;
          BEGIN
              IF EXISTS (SELECT FROM pg_roles WHERE rolname = login_name) THEN
                  EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L CONNECTION LIMIT %s',
-                                login_name, login_password, connection_limit);
+                                login_name, login_verifier, connection_limit);
                  EXECUTE format('GRANT %I TO %I', login_group, login_name);
              ELSE
                  EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L CONNECTION LIMIT %s IN ROLE %I',
-                                login_name, login_password, connection_limit, login_group);
+                                login_name, login_verifier, connection_limit, login_group);
              END IF;
          END
          $provision_login$",
@@ -368,7 +371,7 @@ async fn write_login(
 #[derive(Debug)]
 struct SystemRoleError {
     login: String,
-    // PostgreSQL error details can contain the dynamic SQL and password.
+    // PostgreSQL error details can contain the password verifier.
     code: Option<String>,
 }
 

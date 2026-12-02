@@ -1,25 +1,12 @@
 package wamn:node@0.2.0;
 
-/// The typed operation seam the host router invokes once per graph node.
+/// Shared types for workflow node calls.
 ///
-/// Version 0.2.0 names the workflow graph in `node-context`.
-/// Consumers use this package through their binding definitions.
-///
-/// What the router does with a node is the entire justification for this
-/// surface, and nothing here serves any other reader: resolve the graph's
-/// active version, walk the graph in frontier order, acquire a pooled instance
-/// keyed by the node's component digest, call `run`, route the emission by port,
-/// and classify a `node-error` into retry, throttle, error edge, dead-letter, or
-/// non-failure cancellation.
-/// Effective-release admission maps each package-targeted logical operation in
-/// the exact release composition to one digest plus one exact exported handler
-/// instance. The router selects that operation-named instance and invokes its
-/// unchanged `run` function; several operations may therefore share bytes.
+/// For a leased run, the host loads the graph version stored with the run.
+/// For each node call, it selects the configured sibling component by name
+/// and invokes the operation that the component exports.
 interface types {
-  /// JSON-encoded string. A string, not a structured value, so every guest
-  /// language reaches it through its own stock codec; the router never inspects
-  /// it. A batched stream delivery (`docs/exe-model.md`, ingress path 2) arrives
-  /// as one JSON array in a single invocation, so batching needs no arm here.
+  /// A string that contains a JSON value. A batch uses one JSON array.
   type json = string;
 
   /// A JSON column or field. The distinct record carries its meaning across WIT.
@@ -34,20 +21,16 @@ interface types {
   /// are host-injected at the effect plugins, so an author never sees a
   /// connection string, and there is no durable per-node fact to thread through.
   ///
-  /// The invocation identities are the idempotency basis. Delivery is
-  /// at-least-once (`docs/exe-model.md` R2), so a component's own effect
-  /// idempotency is authored rather than platform-provided, and the author
-  /// derives a dedup key from this record — the same key `emit` presents at the
-  /// boundary for producer dedup.
+  /// The router can deliver the same node visit again. A component uses these
+  /// identities to derive a stable key for an effect that must run only once.
   record node-context {
     /// The graph this delivery is running. With `graph-version` it targets an
     /// authored dedup key to the graph revision that asked for the effect, so a
     /// pointer flip to a corrected graph is not suppressed by the superseded
     /// one's key.
     graph-id: string,
-    /// The active graph version the router resolved for this delivery. Graphs
-    /// are versioned, conditioned data hot-activated by pointer flip; a delivery runs
-    /// against exactly one version, resolved once at its start.
+    /// The graph version selected for this delivery. A leased run uses its
+    /// stored version.
     graph-version: u32,
     /// This node's instance id within the graph. Two instances of the
     /// same component in one graph are distinct effects and must not share a
@@ -93,9 +76,9 @@ interface types {
 
   record rate-limit-detail {
     detail: error-detail,
-    /// Source-authoritative delay, e.g. from a `Retry-After` header. This is the
-    /// only thing that distinguishes `rate-limited` from `retryable`: absent, the
-    /// router falls back to its own backoff and the two cases coincide.
+    /// Delay from the upstream system in milliseconds, such as a `Retry-After` value.
+    /// The router limits this delay to the retry policy's `cap-ms`.
+    /// If the delay is absent, the router uses its own backoff.
     retry-after-ms: option<u64>,
   }
 
@@ -106,8 +89,8 @@ interface types {
     /// Transient. The router retries within the delivery's budget, or lets the
     /// delivery redeliver (queue lease expiry, JetStream nack).
     retryable(error-detail),
-    /// The upstream system signalled throttling. Retryable like the above, but
-    /// the router honours the source's own delay instead of its backoff curve.
+    /// The upstream system reports that it limits the request rate.
+    /// The router can retry after the upstream delay, capped at the retry policy's `cap-ms`.
     rate-limited(rate-limit-detail),
     /// Permanent for this input. The router stops retrying and routes down the
     /// graph's error edge.
@@ -144,15 +127,10 @@ interface handler {
   run: func(ctx: node-context, input: json) -> result<emission, node-error>;
 }
 
-/// The async variant of the handler contract, for nodes that await async
-/// platform imports (RULED wamn-362o.46). The component model permits the
-/// `async` canonical option only on an `async func` type -- an async lift of
-/// `handler.run` is refused by the validator -- so a node that must await
-/// (blob-put over wasmcloud:blobstore's async streams was the first) exports
-/// THIS interface, with the same `run` shape typed async, and the router
-/// dispatches on whichever handler interface a node exports. Named for what
-/// it is, not versioned: nothing outside this tree consumes the node ABI.
-/// Sync nodes keep `handler`.
+/// Handler for nodes that await async platform imports.
+///
+/// The component model requires an `async func` for the canonical `async`
+/// option. The router selects the handler that the node exports.
 interface async-handler {
   use types.{json, node-context, emission, node-error};
 
@@ -164,9 +142,4 @@ interface async-handler {
 /// Effect authority is composed onto a guest rather than enumerated here.
 world node {
   export handler;
-}
-
-/// Reference world for an async node: the same contract, awaited.
-world async-node {
-  export async-handler;
 }

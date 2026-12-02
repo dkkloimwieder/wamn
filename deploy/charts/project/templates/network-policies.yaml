@@ -1,4 +1,4 @@
-{{- with .Values.operations }}
+{{- with and (not .Values.deleteData) .Values.operations }}
 {{- $policy := include "project.networkPolicyNames" $ | fromJson }}
 {{- $cluster := dict "cnpg.io/cluster" .cluster }}
 {{- $reader := and $.Values.publication $.Values.publication.schemas $.Values.cdcReader (dict "app.kubernetes.io/name" "wamn-cdc-reader" "app.kubernetes.io/instance" $.Values.cdcReader.key) }}

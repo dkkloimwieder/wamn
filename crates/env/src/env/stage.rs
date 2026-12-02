@@ -3,35 +3,13 @@
 pub(super) mod plan;
 pub use plan::{apply_order, sequence_defaults};
 
-use std::collections::BTreeMap;
-
-use crate::env_sql_effects::{self, PostgresSession};
 use anyhow::{Context as _, ensure};
 
 use super::Platform;
-use super::analyse::{self, Installed};
-use super::document::EnvDocument;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 use wamn_package::PackageName;
 use wamn_release::release_package::{OpenedPackage, open_package_digest};
-
-/// The installed packages of the project database, read now.
-pub(super) async fn installed(
-    system: &PostgresSession,
-    document: &EnvDocument,
-) -> anyhow::Result<BTreeMap<wamn_package::PackageName, Installed>> {
-    let row = system
-        .env_row(&document.triple())
-        .await?
-        .context("the environment row is missing after step 4")?;
-    Ok(
-        env_sql_effects::read_project(&analyse::project_url(document, &row)?)
-            .await?
-            .context("the project database is missing after step 4")?
-            .installed,
-    )
-}
 
 /// Open installed packages by their recorded artifact digests.
 pub(super) async fn open(
@@ -107,8 +85,7 @@ mod tests {
         );
     }
 
-    /// An overlay applies after the base it extends, whatever the manifest
-    /// order (wamn-k8127.5).
+    /// An overlay applies after its base in any manifest order.
     #[test]
     fn an_overlay_applies_after_its_base() {
         let [overlay, base, other, outside] = [

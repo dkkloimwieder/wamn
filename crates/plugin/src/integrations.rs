@@ -1,13 +1,14 @@
-//! The bound guard of integration sibling components; wasmCloud owns their code.
+//! Connection checks for integration sibling components.
 
 use anyhow::Context as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
-use wamn_connection::connection_facts::{ConnectionCache, ConnectionFacts};
+use wamn_authentication::authorization::Authorization;
+use wamn_connection::connection_facts::ConnectionFacts;
+use wamn_connection::connection_memory::ConnectionStatus;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
-use wash_runtime::wasmtime::component::Resource;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
 const ID: &str = "wamn-integration-bound";
@@ -20,23 +21,10 @@ mod bindings {
         inline: "package wamn:integration-host; world host { import wamn:integration/bound@0.1.0; }",
         world: "wamn:integration-host/host",
         imports: { default: async | trappable },
-        with: { "wamn:integration/bound.call": super::Call },
         wasmtime_crate: wash_runtime::wasmtime,
     });
 }
 use bindings::wamn::integration::bound;
-
-/// Parameters and credential selected for one integration call.
-pub struct Call {
-    parameters: String,
-    credential: Option<Arc<wamn_connection::connection_credentials::Secret>>,
-}
-
-impl std::fmt::Debug for Call {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Call").finish_non_exhaustive()
-    }
-}
 
 #[derive(Debug)]
 struct State {
@@ -61,14 +49,14 @@ fn world() -> WitWorld {
     }
 }
 
-/// Fixed-interface host plugin; each sibling supplies its connection id.
+/// Host plugin for a sibling with its own connection ID.
 #[derive(Debug)]
 pub struct IntegrationBound {
-    cache: Arc<dyn ConnectionCache>,
+    cache: Arc<Authorization>,
     states: RwLock<HashMap<String, Arc<State>>>,
 }
 impl IntegrationBound {
-    pub fn new(cache: Arc<dyn ConnectionCache>) -> Self {
+    pub fn new(cache: Arc<Authorization>) -> Self {
         Self {
             cache,
             states: RwLock::default(),
@@ -104,7 +92,7 @@ impl HostPlugin for IntegrationBound {
         });
         self.states
             .write()
-            .expect("integration states lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(component.id().to_owned(), Arc::clone(&state));
         item.add_plugin(ID, state);
         bound::add_to_linker::<_, SharedCtx>(
@@ -121,7 +109,7 @@ impl HostPlugin for IntegrationBound {
         let state = self
             .states
             .read()
-            .expect("integration states lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(component_id)
             .map(Arc::clone)
             .context("integration state missing")?;
@@ -135,7 +123,7 @@ impl HostPlugin for IntegrationBound {
     async fn on_workload_unbind(&self, workload: &str, _: WitInterfaces<'_>) -> anyhow::Result<()> {
         self.states
             .write()
-            .expect("integration states lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, state| state.workload != workload);
         Ok(())
     }
@@ -152,13 +140,16 @@ impl bound::Host for ActiveCtx<'_> {
             .await
             .map_err(|error| wash_runtime::wasmtime::Error::msg(error.to_string()))?
             .ok_or_else(|| wash_runtime::wasmtime::Error::msg("connection unavailable"))?;
+        if answer.fact.status != ConnectionStatus::Active {
+            return Err(wash_runtime::wasmtime::Error::msg("connection disabled"));
+        }
         answer
             .fact
             .authority
             .clone()
             .ok_or_else(|| wash_runtime::wasmtime::Error::msg("integration authority absent"))
     }
-    async fn begin(&mut self) -> wash_runtime::wasmtime::Result<Result<Resource<Call>, String>> {
+    async fn begin(&mut self) -> wash_runtime::wasmtime::Result<Result<(), String>> {
         let state = self.try_get_plugin::<State>(ID)?;
         let result = async {
             let bound = state.bound.get().context("integration unresolved")?;
@@ -167,25 +158,14 @@ impl bound::Host for ActiveCtx<'_> {
                 .await?
                 .context("connection unavailable")?;
             anyhow::ensure!(
-                answer.fact.status == wamn_connection::connection_memory::ConnectionStatus::Active,
+                answer.fact.status == ConnectionStatus::Active,
                 "connection disabled"
             );
-            let mut parameters = answer.generation.parameters.clone();
-            if let Some(parameters) = parameters.as_object_mut() {
-                parameters.remove("auth");
-            }
-            let credential = match answer.fact.credential_id {
-                Some(id) => Some(bound.secret(id, None).await?),
-                None => None,
-            };
-            Ok::<_, anyhow::Error>(Call {
-                parameters: parameters.to_string(),
-                credential: credential.filter(|_| answer.generation.auth_type == "custom"),
-            })
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         match result {
-            Ok(call) => Ok(Ok(self.table.push(call)?)),
+            Ok(()) => Ok(Ok(())),
             Err(error) => {
                 tracing::warn!(connection = %state.id, error = %error, "integration begin refused");
                 Ok(Err("connection unavailable".into()))
@@ -193,39 +173,6 @@ impl bound::Host for ActiveCtx<'_> {
         }
     }
 }
-impl bound::HostCall for ActiveCtx<'_> {
-    fn parameters(
-        &mut self,
-        call: Resource<Call>,
-    ) -> impl Future<Output = wash_runtime::wasmtime::Result<String>> {
-        let table = &mut *self.table;
-        async move { Ok(table.get(&call)?.parameters.clone()) }
-    }
-    fn credential(
-        &mut self,
-        call: Resource<Call>,
-    ) -> impl Future<Output = wash_runtime::wasmtime::Result<Option<String>>> {
-        let table = &mut *self.table;
-        async move {
-            Ok(table
-                .get(&call)?
-                .credential
-                .as_deref()
-                .map(|secret| secret.expose().to_owned()))
-        }
-    }
-    fn drop(
-        &mut self,
-        call: Resource<Call>,
-    ) -> impl Future<Output = wash_runtime::wasmtime::Result<()>> {
-        let table = &mut *self.table;
-        async move {
-            table.delete(call)?;
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 pub(super) async fn begin_fixture(
     facts: &Arc<ConnectionFacts>,
@@ -245,8 +192,7 @@ pub(super) async fn begin_fixture(
             )]))
             .build(),
     );
-    Ok(bound::Host::begin(&mut extract_active_ctx(&mut shared))
+    bound::Host::begin(&mut extract_active_ctx(&mut shared))
         .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?
-        .map(|_| ()))
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
 }

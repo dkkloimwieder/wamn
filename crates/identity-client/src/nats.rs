@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use anyhow::Context as _;
 use hyper::StatusCode;
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
@@ -9,8 +10,9 @@ use wamn_identity_protocol::nats::{
     Account, ENSURE_ACCOUNT_PATH, EnsureAccount, SIGN_HOST_USER_PATH, SIGN_USER_PATH, SignHostUser,
     SignUser, SignedUser, UserRefusal,
 };
+use wamn_identity_protocol::wire::{IdentityRefusalCode, RefusalBody};
 
-use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
+use super::{IdentityHttp, TOKEN_PATH, endpoint_address, service_endpoint};
 
 const MAX_RESPONSE_BYTES: usize = 8192;
 
@@ -28,7 +30,7 @@ impl std::fmt::Debug for NatsClient {
 }
 
 impl NatsClient {
-    /// Use the projected worker service account token and the identity server CA.
+    /// Use the worker service account token file and identity server CA.
     pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
@@ -48,15 +50,27 @@ impl NatsClient {
     }
 }
 
-/// Sign a public key using the host's projected service account token.
-pub async fn sign_host_user(
+/// Create host NATS credentials using the projected service account token.
+pub async fn host_user_credentials(
     endpoint: &str,
     ca: &Path,
-    request: &SignHostUser,
-) -> anyhow::Result<SignedUser> {
-    let http = IdentityHttp::new(ca, Path::new(TOKEN_PATH))?;
-    let url = service_endpoint(endpoint, SIGN_HOST_USER_PATH.trim_start_matches('/'))?;
-    post(&http, &url, request).await
+) -> anyhow::Result<(SignedUser, nkeys::KeyPair)> {
+    let key = nkeys::KeyPair::new_user();
+    let request = SignHostUser {
+        public_key: key.public_key(),
+    };
+    let signed = async {
+        let http = IdentityHttp::new(ca, Path::new(TOKEN_PATH))?;
+        let url = service_endpoint(endpoint, SIGN_HOST_USER_PATH.trim_start_matches('/'))?;
+        post::<SignedUser>(&http, &url, &request).await
+    }
+    .await
+    .context("request scheduler NATS credentials")?;
+    anyhow::ensure!(
+        signed.inbox_prefix == wamn_registry::name::nats_user_inbox(&request.public_key),
+        "identity returned an unexpected NATS inbox"
+    );
+    Ok((signed, key))
 }
 
 async fn post<T: DeserializeOwned>(
@@ -65,29 +79,39 @@ async fn post<T: DeserializeOwned>(
     request: &impl Serialize,
 ) -> anyhow::Result<T> {
     let mut response = http.post(endpoint, serde_json::to_vec(request)?).await?;
+    let status = response.status();
     if endpoint.path().ends_with(SIGN_USER_PATH) {
-        match response.status() {
+        match status {
             StatusCode::FORBIDDEN => return Err(UserRefusal::Scope.into()),
             StatusCode::NOT_FOUND => return Err(UserRefusal::AccountMissing.into()),
             _ => (),
         }
     }
     anyhow::ensure!(
-        response.status() != StatusCode::CONFLICT,
-        "NATS environment limits conflict with usage or store capacity"
-    );
-    anyhow::ensure!(
-        response.status() == StatusCode::OK,
-        "identity NATS request failed: {}",
-        response.status()
+        matches!(status, StatusCode::OK | StatusCode::CONFLICT),
+        "identity NATS request failed: {status}"
     );
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.with_context(|| {
+        format!(
+            "read identity NATS reply from {}",
+            endpoint_address(endpoint)
+        )
+    })? {
         anyhow::ensure!(
             chunk.len() <= MAX_RESPONSE_BYTES - body.len(),
             "identity NATS response exceeds the size limit"
         );
         body.extend_from_slice(&chunk);
+    }
+    if status == StatusCode::CONFLICT {
+        if let Ok(RefusalBody {
+            error: IdentityRefusalCode::NatsLimitsConflict,
+        }) = serde_json::from_slice::<RefusalBody>(&body)
+        {
+            anyhow::bail!("NATS environment limits conflict with usage or store capacity");
+        }
+        anyhow::bail!("identity NATS request failed: {status}");
     }
     serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid identity NATS response"))
 }

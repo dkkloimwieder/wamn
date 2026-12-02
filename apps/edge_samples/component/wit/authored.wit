@@ -1,7 +1,0 @@
-package edge-samples:component@0.1.0;
-
-/// The edge samples component: the generated operation, and the commands it
-/// authors.
-world samples {
-  include edge-samples:generated/generated;
-}

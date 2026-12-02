@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 hex.workspace = true
 postgres-protocol.workspace = true
 wamn-workflow-graph.workspace = true
@@ -13,6 +14,7 @@ sqlx = { workspace = true, features = ["migrate", "macros", "postgres", "runtime
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 wamn-app.workspace = true
+wamn-broker.workspace = true
 wamn-authority.workspace = true
 wamn-routes.workspace = true
 wamn-connection-type.workspace = true
@@ -21,6 +23,7 @@ wamn-package.workspace = true
 wamn-component-policy.workspace = true
 wamn-role.workspace = true
 wamn-connection = { workspace = true }
+wamn-http.workspace = true
 wamn-event.workspace = true
 wamn-envelope.workspace = true
 wamn-platform-install.workspace = true
@@ -49,10 +52,12 @@ wamn-identity-protocol.workspace = true
 wamn-release = { workspace = true }
 
 [dev-dependencies]
+hyper.workspace = true
+wamn-build-output.workspace = true
 wamn-scalar.workspace = true
 url = { workspace = true }
 object_store.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 wamn-test-infrastructure = { workspace = true }
 wamn-identity-protocol = { workspace = true }

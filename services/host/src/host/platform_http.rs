@@ -74,10 +74,7 @@ impl PlatformHttp {
                         Ok(match routes.files.http(&routing, job.req).await {
                             std::ops::ControlFlow::Break(response) => response,
                             std::ops::ControlFlow::Continue(request) => {
-                                routes
-                                    .app
-                                    .http(&routing, &workflow, &workload, request)
-                                    .await
+                                routes.http(&routing, &workflow, &workload, request).await
                             }
                         })
                     };
@@ -211,8 +208,12 @@ mod tests {
     #[tokio::test]
     async fn the_platform_handler_checks_egress_addresses() {
         let pools = Arc::new(
-            wamn_postgres::WamnPostgres::from_host_config(std::collections::BTreeMap::new())
-                .expect("empty pools"),
+            wamn_postgres::WamnPostgres::from_host_config(
+                std::collections::BTreeMap::new(),
+                std::path::PathBuf::new(),
+                wamn_app::MAX_HOST_CALL_MS,
+            )
+            .expect("empty pools"),
         );
         let authorization = Arc::new(wamn_authentication::authorization::Authorization::new(
             Arc::clone(&pools),
@@ -220,14 +221,10 @@ mod tests {
         let postgres = Arc::new(wamn_plugin::OperationHost::new(
             Arc::clone(&pools),
             Arc::clone(&authorization),
-            None,
-        ));
-        let files = Arc::new(Files::new(
-            &postgres,
-            Arc::clone(&pools),
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
             Arc::new(wamn_blobstore::client::ObjectStorage::default()),
-            authorization,
         ));
+        let files = Arc::new(Files::new(Arc::clone(&postgres), authorization));
         let routing = Arc::new(IngressRouting::new(Arc::clone(&postgres.scopes)));
         let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
             Arc::clone(&postgres) as Arc<dyn wash_runtime::plugin::HostPlugin>,
@@ -238,7 +235,6 @@ mod tests {
             pools,
             operations,
             "nats://nats.example.com:4222".to_owned(),
-            false,
         ));
         let (_stop, stopping) = tokio::sync::watch::channel(false);
         let ingress = wash_runtime::host::http::Ingress::builder(

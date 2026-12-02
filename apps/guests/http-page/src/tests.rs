@@ -10,7 +10,7 @@ fn run(config: &Value, pages: Vec<Response>) -> (Result<Vec<Value>, NodeError>, 
     let mut paths = Vec::new();
     let mut pages = pages.into_iter();
     let result = {
-        let future = collect_pages(config, &Value::Null, Vec::new(), |request| {
+        let future = collect_pages(config, &Value::Null, Vec::new(), None, |request| {
             assert!(request.body.is_none());
             paths.push(request.path_and_query);
             core::future::ready(Ok(pages.next().expect("unexpected page request")))
@@ -87,15 +87,15 @@ fn page_two_rate_limit_discards_partial_result() {
     assert_eq!(paths.len(), 2);
 }
 #[test]
-fn client_errors_are_terminal_and_server_errors_retryable() {
+fn classifies_http_error_statuses() {
     for status in [400, 401, 408, 499, 500, 503, 599] {
         let mut page = response(&json!({}));
         page.status = status;
         let result = run(&config(&json!({"style":"link-header"})), vec![page]).0;
-        if status < 500 {
-            assert!(matches!(result, Err(NodeError::Terminal(_))));
-        } else {
+        if status == 408 || status >= 500 {
             assert!(matches!(result, Err(NodeError::Retryable(_))));
+        } else {
+            assert!(matches!(result, Err(NodeError::Terminal(_))));
         }
     }
 }
@@ -137,6 +137,7 @@ fn run_with_input(
             config,
             input,
             configured_headers(config).unwrap(),
+            None,
             |request| {
                 requests.push(request);
                 core::future::ready(Ok(pages.next().expect("unexpected page request")))

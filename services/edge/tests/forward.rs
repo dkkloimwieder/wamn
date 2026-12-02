@@ -1,56 +1,36 @@
-//! The forward survives a kill between the store and the forward, and a kill
-//! during the forward (spec 4.10). A PAT that the platform refuses stops the
-//! forward after `credential_bound` failures in a row.
+//! The forwarder resumes after a process kill before or during a send.
+//! The forwarder stops after `credential_bound` consecutive credential failures.
 //!
-//! The test runs the `wamn-edge` binary as a child with a configuration file,
-//! a pseudo-terminal as its device, and an HTTPS platform in the test that
-//! tests the device PAT and applies each key once. It uses the
-//! `apps/edge_device` bundle that the support module builds, as the route tests
-//! do. The live test sends
-//! to a real platform route instead, and needs its address, PAT and authority.
+//! The test runs `wamn-edge` with a configuration file and a pseudo-terminal
+//! as its device. An HTTPS server in the test checks the device PAT and applies
+//! each key once. `support::copy_bundle` copies the committed bundle fixture.
 
 mod support;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
-use wamn_edge::{refusals, status};
+use wamn_edge::run_refusals;
 
-use support::{ATTACHMENT, ENV, HOST, ORG, PRINCIPAL, PROJECT, ROLE, bundle};
+use support::{
+    ATTACHMENT, ENV, Edge, HOST, ORG, PRINCIPAL, PROJECT, ROLE, STEP, bundle, copy_bundle,
+    pseudo_terminal,
+};
 
 const TOKEN: &str = "wamn_pat_edge_forward_test";
 /// A PAT that the platform does not accept.
 const EXPIRED_TOKEN: &str = "wamn_pat_edge_forward_expired";
 const REFUSED_FRAME: &str = "refuse me";
-/// The longest wait for one step of the child.
-const STEP: Duration = Duration::from_secs(60);
-
-/// A pseudo-terminal pair: the controller that the test writes, and the path
-/// of the device that the edge reads.
-fn pseudo_terminal() -> (File, PathBuf) {
-    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-        .expect("open a pseudo-terminal");
-    grantpt(&controller).expect("grant the device");
-    unlockpt(&controller).expect("unlock the device");
-    let device = ptsname(&controller, Vec::new())
-        .expect("name the device")
-        .into_string()
-        .expect("the device name is UTF-8");
-    (File::from(controller), PathBuf::from(device))
-}
 
 /// What the platform received and applied.
 #[derive(Default)]
@@ -93,13 +73,14 @@ impl Platform {
                         return;
                     };
                     let (status, answer) = match read_request(&mut stream).await {
-                        Some((authorization, body)) => {
+                        Some((path, authorization, body)) if path == "/samples" => {
                             let Some(answer) = handle(&received, &authorization, &body) else {
                                 held.notify_one();
                                 return std::future::pending().await;
                             };
                             answer
                         }
+                        Some(_) => (404, "[]".to_owned()),
                         None => (400, "[]".to_owned()),
                     };
                     let response = format!(
@@ -119,10 +100,10 @@ impl Platform {
     }
 }
 
-/// Read one request, and return its authorization header and its body.
+/// Read one request and return its path, authorization header and body.
 async fn read_request(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Option<(String, Vec<u8>)> {
+) -> Option<(String, String, Vec<u8>)> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     let head_end = loop {
@@ -136,6 +117,7 @@ async fn read_request(
         }
     };
     let head = String::from_utf8(bytes[..head_end].to_vec()).ok()?;
+    let path = head.lines().next()?.split_whitespace().nth(1)?;
     let header = |name: &str| {
         head.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
@@ -152,6 +134,7 @@ async fn read_request(
         bytes.extend_from_slice(&buffer[..read]);
     }
     Some((
+        path.to_owned(),
         header("authorization").unwrap_or_default(),
         bytes[head_end..head_end + length].to_vec(),
     ))
@@ -237,7 +220,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Write the configuration file of the child.
+/// Write the child configuration and return its path and temporary token file.
 fn configuration(
     directory: &Path,
     digest: &wamn_digest::Digest,
@@ -246,14 +229,10 @@ fn configuration(
     ca_file: &Path,
     token: &str,
     credential_bound: u32,
-) -> PathBuf {
-    let token_file = directory.join("device.pat");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&token_file)
-        .and_then(|mut file| file.write_all(token.as_bytes()))
+) -> (PathBuf, NamedTempFile) {
+    let mut token_file = NamedTempFile::new().expect("create the temporary token file");
+    token_file
+        .write_all(token.as_bytes())
         .expect("write the token file");
     let text = format!(
         r#"
@@ -293,70 +272,12 @@ credential_bound = {credential_bound}
         dir = directory.display(),
         db = directory.join("edge.db").display(),
         device = device.display(),
-        token = token_file.display(),
+        token = token_file.path().display(),
         ca = ca_file.display(),
     );
     let path = directory.join("edge.toml");
     std::fs::write(&path, text).expect("write the configuration");
-    path
-}
-
-/// The running edge, observed through its status interface.
-struct Edge {
-    child: Child,
-    db: PathBuf,
-}
-
-impl Edge {
-    async fn start(config: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
-            .arg("--config")
-            .arg(config)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("start wamn-edge");
-        let mut edge = Self {
-            child,
-            db: config
-                .parent()
-                .expect("configuration directory")
-                .join("edge.db"),
-        };
-        edge.wait_for(|_| true).await;
-        edge
-    }
-
-    async fn wait_for(&mut self, done: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + STEP;
-        loop {
-            assert!(
-                self.child.try_wait().expect("read child status").is_none(),
-                "edge exited before reaching the requested state"
-            );
-            if let Ok(Ok(value)) = tokio::time::timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                status::read(&self.db),
-            )
-            .await
-                && done(&value)
-            {
-                return value;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "edge did not reach the requested state"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Stop the child as a power loss stops the device.
-    fn kill(mut self) {
-        self.child.kill().expect("kill wamn-edge");
-        self.child.wait().expect("reap wamn-edge");
-    }
+    (path, token_file)
 }
 
 /// Wait until `done` holds for the platform.
@@ -381,7 +302,8 @@ async fn a_sample_is_forwarded_once_across_kills() {
     let port = free_port();
     let (ca_file, acceptor) = tls(&directory);
     let url = format!("https://127.0.0.1:{port}/samples");
-    let config = configuration(&directory, &digest, &device, &url, &ca_file, TOKEN, 5);
+    let (config, _token_file) =
+        configuration(&directory, &digest, &device, &url, &ca_file, TOKEN, 5);
     let db = directory.join("edge.db");
 
     // The platform is down: the samples are stored and the forward fails.
@@ -475,22 +397,26 @@ async fn a_sample_is_forwarded_once_across_kills() {
     assert!(entries[0]["captured_at"].is_string(), "{refused}");
     assert!(entries[0]["reason"].is_string());
 
-    assert_eq!(
-        samples_where(&directory, "forwarded_at IS NOT NULL").await,
-        2
-    );
+    assert_eq!(stored_keys(&directory).await, [refused_key.as_str()]);
 
     let command = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    let samples = refused_samples(&db).await;
-    assert_eq!(samples.len(), 1);
-    assert_eq!(samples[0].sample_key, refused_key);
-    refusals::run(
-        &command(&["resolve", &refused_key, "operator-judgment"]),
-        &db,
-    )
-    .await
-    .expect("resolve the refused sample");
-    assert!(refused_samples(&db).await.is_empty());
+    let listed = run_refusals(&command(&["list"]), &db).await.unwrap();
+    let mut lines = listed.lines();
+    assert_eq!(
+        lines.next().and_then(|line| line.split('\t').next()),
+        Some(refused_key.as_str())
+    );
+    assert!(lines.next().is_none());
+    run_refusals(&command(&["resolve", &refused_key]), &db)
+        .await
+        .expect("resolve the refused sample");
+    assert!(
+        run_refusals(&command(&["list"]), &db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(stored_keys(&directory).await.is_empty());
 }
 
 /// With `credential_bound` 1, the first 401 stops the forward. The device loop
@@ -504,7 +430,7 @@ async fn a_refused_pat_stops_the_forward_at_the_bound() {
     let port = free_port();
     let (ca_file, acceptor) = tls(&directory);
     let url = format!("https://127.0.0.1:{port}/samples");
-    let config = configuration(
+    let (config, _token_file) = configuration(
         &directory,
         &digest,
         &device,
@@ -544,28 +470,54 @@ async fn a_refused_pat_stops_the_forward_at_the_bound() {
         "one request, then the stop"
     );
 
-    assert_eq!(
-        samples_where(&directory, "forwarded_at IS NULL AND refused_at IS NULL").await,
-        2
-    );
+    assert_eq!(samples_where(&directory, "refused_at IS NULL").await, 2);
 }
 
-async fn refused_samples(db: &Path) -> Vec<wamn_edge::samples::RefusedSample> {
-    let store = wamn_edge::store::EdgeStore::open(db).await.unwrap();
-    let closed = store.closed();
-    let samples = wamn_edge::samples::SampleStore::open(store).await.unwrap();
-    let refused = samples.refused_samples().await.unwrap();
-    drop(samples);
-    closed.wait().await;
-    refused
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_route_stops_the_forward_and_leaves_the_sample_pending() {
+    let directory = tempfile::Builder::new()
+        .prefix("edge-forward-route-")
+        .tempdir()
+        .expect("create the edge run directory");
+    let path = directory.path();
+    let digest = copy_bundle(path);
+    let (mut controller, device) = pseudo_terminal();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the platform port");
+    let address = listener.local_addr().expect("read the platform address");
+    let url = format!("https://{address}/missing");
+    let (ca_file, acceptor) = tls(path);
+    let (config, _token_file) = configuration(path, &digest, &device, &url, &ca_file, TOKEN, 5);
+    Platform::new().serve(listener, acceptor);
+
+    let mut edge = Edge::start(&config).await;
+    controller.write_all(b"12.5 kg\n").expect("send a frame");
+    edge.wait_for(|state| state["forward"]["stopped"] == true)
+        .await;
+    edge.kill();
+    assert_eq!(samples_where(path, "refused_at IS NULL").await, 1);
 }
 
 async fn sample_database(directory: &Path) -> sqlx::SqlitePool {
     sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(directory.join("edge.db")),
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.join("edge.db"))
+            .read_only(true),
     )
     .await
     .unwrap()
+}
+
+async fn stored_keys(directory: &Path) -> Vec<String> {
+    let pool = sample_database(directory).await;
+    let keys =
+        sqlx::query_scalar("SELECT sample_key FROM sample UNION SELECT idempotency_key FROM claim")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    keys
 }
 
 async fn samples_where(directory: &Path, condition: &str) -> i64 {

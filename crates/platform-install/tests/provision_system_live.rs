@@ -52,13 +52,14 @@ async fn snapshot(client: &mut sqlx::PgConnection) -> serde_json::Value {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn bootstrap_is_atomic_and_uses_database_facts() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    postgres.create_system_role().await.unwrap();
-    let url = postgres.create_database("fixture_1").await.unwrap();
+    let url = wamn_test_infrastructure::database::bootstrap_system(&postgres)
+        .await
+        .unwrap();
     let mut client = connect(url.as_str()).await;
     assert_eq!(
         system_state(&mut client).await.unwrap(),
@@ -136,7 +137,8 @@ async fn bootstrap_is_atomic_and_uses_database_facts() {
                 OR schemaname = 'identity' AND NOT starts_with(tablename::text, 'authentication_event')
                    AND tablename NOT IN (
                     'session_key', 'nats_key', 'nats_user', 'password_login', 'password_token',
-                    'password_attempt', 'renewal_credential', 'session_signing_state'
+                    'password_attempt', 'renewal_credential', 'session_signing_state',
+                    'project_authority_version'
                 )) <> EXISTS (
                SELECT FROM pg_trigger
                WHERE tgrelid = to_regclass(format('%I.%I', schemaname, tablename))
@@ -157,12 +159,10 @@ async fn bootstrap_is_atomic_and_uses_database_facts() {
             SELECT FROM registry.target t
             JOIN registry.target_history h ON h.row_key = jsonb_build_object('id', t.id)
             WHERE t.name = 'cloud' AND h.type = 'insert'
-              AND h.changed_by = $1 AND h.operation = 'wamn:provisioning'
+              AND h.changed_by = wamn_authority.platform_principal($1) AND h.operation = 'wamn:provisioning'
          )",
     )
-    .bind(sqlx::types::Uuid::from(
-        wamn_principal::PlatformComponent::Provisioning.principal_id(),
-    ))
+    .bind(wamn_principal::PlatformComponent::Provisioning.principal_name())
     .fetch_one(&mut client)
     .await
     .unwrap();
@@ -187,7 +187,7 @@ async fn bootstrap_is_atomic_and_uses_database_facts() {
 
     let partial_database = postgres.create_database("fixture_extra").await.unwrap();
     let mut partial = connect(partial_database.as_str()).await;
-    sqlx::raw_sql("CREATE SCHEMA registry")
+    sqlx::raw_sql("CREATE SCHEMA catalog")
         .execute(&mut partial)
         .await
         .map(drop)

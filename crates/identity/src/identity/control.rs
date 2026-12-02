@@ -14,9 +14,17 @@ use wamn_authentication::identity_error::IdentityError;
 use wamn_authentication::identity_error::database_error;
 use wamn_identity_protocol::PrincipalId;
 
-const CONTROL_PROJECTS_SQL: &str = crate::identity_sql::CONTROL_PROJECTS_SQL;
+const CONTROL_PROJECTS_SQL: &str = "SELECT r.id FROM registry.project r \
+    JOIN identity.principal p ON p.id=$1 \
+    JOIN registry.org o ON o.id=r.org AND o.active \
+    WHERE r.org=$2 AND r.active AND p.type='user' AND p.active \
+    AND EXISTS (SELECT FROM identity.org_membership m WHERE m.principal_id=p.id AND m.org=$2 AND m.active) \
+    AND (EXISTS (SELECT FROM identity.project_role a WHERE a.principal_id=p.id AND a.org=$2 AND a.project=r.id AND a.role=$3) \
+      OR EXISTS (SELECT FROM identity.org_role a WHERE a.principal_id=p.id AND a.org=$2)) \
+    AND ($4::text IS NULL OR r.id>$4) ORDER BY r.id LIMIT $5";
 
-const ORG_PROJECTS_SQL: &str = crate::identity_sql::ORG_PROJECTS_SQL;
+const ORG_PROJECTS_SQL: &str = "SELECT p.id, p.active FROM registry.project p WHERE p.org = $1 \
+    AND ($2::text IS NULL OR p.id > $2) ORDER BY p.id LIMIT $3";
 
 const ORG_ADMIN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM identity.org_role r \
     JOIN identity.principal p ON p.id = r.principal_id \
@@ -111,7 +119,7 @@ pub async fn org_projects_page(
                     .try_get::<String, _>(0)
                     .and_then(|value| wamn_postgres::decode_text(value, 0))
                     .map_err(|error| database_error(&error))?,
-                state: row.try_get(1).map_err(|error| database_error(&error))?,
+                active: row.try_get(1).map_err(|error| database_error(&error))?,
             })
         })
         .collect::<Result<_, IdentityError>>()

@@ -1,4 +1,4 @@
-"""The cost guard of docs/history/gcp-deployment.md section 8.2.
+"""Apply cost controls to the configured Google Cloud project and cluster.
 
 It acts on the one project and the one cluster that config.json names, and
 never on the billing account. A message cannot name another project.
@@ -13,6 +13,7 @@ CONFIG = json.loads(Path(__file__).with_name("config.json").read_text())
 PROJECT = CONFIG["project"]
 LOCATION = CONFIG["location"]
 CLUSTER = CONFIG["cluster"]
+TIMEOUT = 30
 
 CLUSTER_PATH = f"projects/{PROJECT}/locations/{LOCATION}/clusters/{CLUSTER}"
 NODE_POOLS = f"https://container.googleapis.com/v1/{CLUSTER_PATH}/nodePools"
@@ -49,7 +50,7 @@ def actions(message, stored):
 
 def read_state(session):
     """The stored state and its generation. A missing object is generation 0."""
-    response = session.get(STATE_READ)
+    response = session.get(STATE_READ, timeout=TIMEOUT)
     if response.status_code == 404:
         return {}, 0
     response.raise_for_status()
@@ -62,6 +63,7 @@ def write_state(session, state, generation):
         f"{STATE_WRITE}&ifGenerationMatch={generation}",
         data=json.dumps(state),
         headers={"Content-Type": "application/json"},
+        timeout=TIMEOUT,
     )
     response.raise_for_status()
 
@@ -73,21 +75,23 @@ def decode(data):
 
 def scale_to_zero(session, log):
     """Set every node pool of the cluster to 0 nodes. No cluster is no work."""
-    response = session.get(NODE_POOLS)
+    response = session.get(NODE_POOLS, timeout=TIMEOUT)
     if response.status_code == 404:
         log(f"{CLUSTER_PATH} does not exist, so no pool runs")
         return
     response.raise_for_status()
     for pool in response.json().get("nodePools", []):
         name = pool["name"]
-        result = session.post(f"{NODE_POOLS}/{name}:setSize", json={"nodeCount": 0})
+        result = session.post(
+            f"{NODE_POOLS}/{name}:setSize", json={"nodeCount": 0}, timeout=TIMEOUT
+        )
         result.raise_for_status()
         log(f"{CLUSTER_PATH}/nodePools/{name} set to 0 nodes")
 
 
 def unlink_billing(session, log):
     """Remove the billing account from the project."""
-    response = session.put(BILLING_INFO, json={"billingAccountName": ""})
+    response = session.put(BILLING_INFO, json={"billingAccountName": ""}, timeout=TIMEOUT)
     response.raise_for_status()
     log(f"billing unlinked from {PROJECT}: {response.json()}")
 

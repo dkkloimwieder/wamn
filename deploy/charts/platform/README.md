@@ -2,7 +2,7 @@
 
 This chart installs shared services in `platform` and the edge in `hosts`. Use `wamn platform deploy` to install the infrastructure chart first. The platform Helm release is `wamn` in namespace `platform`.
 The edge account lists and watches Service and Namespace metadata for web routes.
-The deploy command sets Pod Security enforcement and warnings to `restricted` in `platform`. This chart sets the same policy in `hosts`.
+The infrastructure chart sets Pod Security enforcement and warnings to `restricted` in `platform`. This chart sets the same policy in `hosts`.
 
 Use `values-kind.yaml` or `values-gcp.yaml` for the installation. The schema validates WAMN inputs. Vendored charts accept their upstream values.
 
@@ -10,21 +10,28 @@ Set `registryEgress` to a list of `cidr` and `port` pairs for registry access fr
 If the list is empty, `wamn platform deploy` derives one entry from `registryEndpoint` using `/32` for IPv4 or `/128` for IPv6.
 The command requires one of these inputs. The chart writes `registryEgress` as JSON in `wamn-org-inputs`.
 
+`wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
+The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.
+
 The chart defaults to a 16 GiB JetStream file store on a 20 GiB volume. `global.natsFileStoreBytes` sets both the NATS store size and identity's total budget for environment accounts.
 The full resolver has a separate 1 GiB volume. The NATS init container waits for identity to publish the operator JWT.
 
-The SQL Job runs `provision-system` from the `wamn-control` image. Platform artifact stamping pins that image through `systemSql.image`.
-It applies pending system migrations and records `platformDomain` for application hosts and platform principal email addresses.
-Each `wamn platform deploy` waits for the previous SQL Job, removes it, and runs a new Job through Helm.
+The infrastructure chart owns the system database, its certificates, and the `wamn-system-sql` ConfigMap. The platform chart owns the Poolers.
+Before each platform install or upgrade, Helm runs a Job that calls `provision-system`. Platform artifact stamping pins its `wamn-control` image through `systemSql.image`.
+The Job initializes the database and records `platformDomain` for application hosts and platform principal email addresses.
+Helm deletes the previous Job before it starts a new one. Helm waits for the new Job to finish before it applies platform resources.
 The kind values file sets `envDefaultCpuMillicores` to `10` for new environments. The env SQL Job reads it from `wamn-system-sql`.
 If the value is absent, PostgreSQL supplies the default of 100 millicores. An existing environment keeps its stored quota.
 
 Identity serves the fixed `global.identityIssuer` address and uses the system PostgreSQL login in `platform`. The edge sends password requests to the same hostname at `identity.passwordPort`. Only the edge can reach that port. Identity uses the socket IP for requests on the issuer port.
 The chart mounts the `identity-settings` ConfigMap as a JSON file.
-The readiness probe checks the database and active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 Both identity replicas share a wrapping key. With local encryption, each environment has its own OAuth wrapping key.
 
-Ingress in `platform` is denied by default. `wamn platform deploy` discovers the Kubernetes API Service and endpoint address and port pairs and sets `apiServer` for the CloudNativePG webhook and kind edge policy. For an offline render, supply representative pairs as `cidr` and `port` entries.
+The infrastructure chart denies ingress in `platform` by default. The platform chart allows traffic to its shared services.
+`wamn platform deploy` discovers Kubernetes API destinations and sets `apiServer` in both charts. The infrastructure chart uses them for the CloudNativePG webhook. The platform chart uses them for kind edge egress.
+Run `cargo xtask preflight --chart <bundle> --print-cluster-requests` to write the input files for an offline Helm render.
+Use `platform-kind.yaml` and the resolved values file for each chart from `target/preflight`.
 On kind, the edge can reach org and env host groups, org control, identity, DNS and the Kubernetes API. GCP leaves edge egress open for the web bucket.
 
 For local encryption, supply the existing `identity.oauthSecret` with a 32-byte `key`. For Cloud KMS, supply the matching project and region under `identity.oauthEncryption` and configure the pod identity. Identity stores signing keys in encrypted form.
@@ -39,4 +46,4 @@ The edge trusts the public identity CA. On kind, the platform owns the `wamn-edg
 It signs each org's public certificate. The platform Ingress serves local HTTP.
 GCP terminates TLS at the external load balancer.
 
-The platform chart installs admission rules for project operation accounts in environment namespaces. Set `projectOperationAdmission: Deny` to refuse invalid workload, Service, and egress policy requests. The kind default is `Warn`.
+The platform chart installs admission rules for project operation accounts in environment namespaces.

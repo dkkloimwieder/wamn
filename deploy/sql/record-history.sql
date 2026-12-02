@@ -1,8 +1,6 @@
--- Record history: the platform stamp trigger function, the history table
--- function, and the log trigger function.
+-- Record history stamp and log triggers and the history table function.
 --
--- This file carries no transaction of its own. CATALOG_SCHEMA_SQL composes it
--- into the catalog bootstrap. Each applier owns its transaction.
+-- This file carries no transaction of its own. Each applier owns its transaction.
 --
 -- wamn_history.stamp_row() is a BEFORE INSERT OR UPDATE row trigger function.
 -- Its trigger arguments name the selected stamp columns, a subset of
@@ -11,11 +9,12 @@
 -- actor raises SQLSTATE 55000 with the message actor-required. The function
 -- reads no users row and takes no authorization decision.
 --
--- wamn_history.create_history_table(schema, relation, project) is the one
+-- wamn_history.create_history_table(schema, relation) is the one
 -- definition of the history table shape. wamn_history.row_image(record) is the
 -- one rendering of a row image. wamn_history.log_row_change() is an AFTER
 -- INSERT OR UPDATE OR DELETE row trigger that writes one entry into the history
--- table of the changed relation, in the same transaction.
+-- table of the changed relation, in the same transaction. It writes as the
+-- table owner and records the actor of the base table write.
 --
 -- Both trigger functions compare JSONB text, so a change of numeric scale alone
 -- is a change.
@@ -24,6 +23,25 @@
 CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION CURRENT_USER;
 CREATE SCHEMA IF NOT EXISTS wamn_authority AUTHORIZATION CURRENT_USER;
 REVOKE ALL ON SCHEMA wamn_authority FROM PUBLIC;
+
+-- Resolve the fixed IDs of platform components and the workflow service.
+CREATE OR REPLACE FUNCTION wamn_authority.platform_principal(principal_name text)
+RETURNS uuid LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog AS $$
+BEGIN
+    CASE principal_name
+        WHEN 'wamn:provisioning' THEN RETURN '770df186-ac15-579e-b46b-c297cae2011b'::uuid;
+        WHEN 'wamn:apply-package' THEN RETURN '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid;
+        WHEN 'wamn:executor' THEN RETURN 'd318d033-29ea-5cb0-ab56-24340413fbcc'::uuid;
+        WHEN 'wamn:audit-retention' THEN RETURN '34cbd151-990e-5800-93be-4fba8878b943'::uuid;
+        WHEN 'wamn:identity-service' THEN RETURN '63082942-c2ba-5970-9b32-e86ed5c3eb79'::uuid;
+        WHEN 'workflow' THEN RETURN '42b638ce-4892-52a4-95a9-316c4c0e820d'::uuid;
+        ELSE RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'unknown platform principal';
+    END CASE;
+END
+$$;
+ALTER FUNCTION wamn_authority.platform_principal(text) OWNER TO CURRENT_USER;
+REVOKE ALL ON FUNCTION wamn_authority.platform_principal(text) FROM PUBLIC;
+
 CREATE UNLOGGED TABLE IF NOT EXISTS platform.tx_identity (
     xid xid8 PRIMARY KEY DEFAULT pg_current_xact_id(),
     principal_id uuid NOT NULL,
@@ -62,7 +80,7 @@ CREATE TABLE IF NOT EXISTS platform.login_principal (
 ALTER TABLE platform.login_principal OWNER TO CURRENT_USER;
 REVOKE ALL ON platform.login_principal FROM PUBLIC;
 INSERT INTO platform.login_principal(login, principal_id)
-SELECT pg_get_userbyid(datdba), '770df186-ac15-579e-b46b-c297cae2011b'::uuid
+SELECT pg_get_userbyid(datdba), wamn_authority.platform_principal('wamn:provisioning')
 FROM pg_database WHERE datname = current_database()
 ON CONFLICT (login) DO NOTHING;
 
@@ -75,7 +93,7 @@ SET search_path = pg_catalog AS $$
     UNION ALL
     SELECT ROW(pg_current_xact_id(), principal_id, '', '',
                CASE principal_id
-                   WHEN '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid THEN 'wamn:apply-package'
+                   WHEN wamn_authority.platform_principal('wamn:apply-package') THEN 'wamn:apply-package'
                    ELSE 'wamn:provisioning'
                END, NULL)::platform.tx_identity
       FROM platform.login_principal
@@ -102,26 +120,7 @@ $$;
 REVOKE ALL ON FUNCTION wamn_authority.current_principal_id(),
     wamn_authority.current_role(), wamn_authority.current_app() FROM PUBLIC;
 
--- Existing writer roles can bind their own transaction. None can read the table.
-DO $identity_grants$
-DECLARE writer text;
-BEGIN
-    FOR writer IN SELECT rolname FROM pg_roles WHERE rolname IN
-        ('wamn_app', 'wamn_query', 'wamn_platform',
-         'wamn_system', 'wamn_system_reader', 'wamn_control', 'wamn_identity_issuer', 'wamn_apply') LOOP
-        EXECUTE format('GRANT USAGE ON SCHEMA platform, wamn_authority TO %I', writer);
-        IF writer <> current_user THEN
-            EXECUTE format('REVOKE ALL ON platform.tx_identity, platform.login_principal FROM %I', writer);
-            EXECUTE format('GRANT INSERT ON platform.tx_identity TO %I', writer);
-        END IF;
-        EXECUTE format('GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), '
-            'wamn_authority.current_principal_id(), wamn_authority.current_role(), '
-            'wamn_authority.current_app() TO %I', writer);
-    END LOOP;
-END
-$identity_grants$;
-
--- Test setups drop catalog and apply CATALOG_SCHEMA_SQL again on the same
+-- Test setups drop catalog and apply the catalog bootstrap again on the same
 -- database. wamn_history stays, so the schema and function DDL is idempotent.
 CREATE SCHEMA IF NOT EXISTS wamn_history;
 REVOKE ALL ON SCHEMA wamn_history FROM PUBLIC;
@@ -182,7 +181,7 @@ REVOKE ALL ON FUNCTION wamn_history.stamp_row() FROM PUBLIC;
 -- PostgreSQL truncates such a name. The longest derived name is the NOT NULL
 -- constraint of transaction_id.
 CREATE OR REPLACE FUNCTION wamn_history.create_history_table(
-    schema text, relation text, project boolean)
+    schema text, relation text)
 RETURNS void
 LANGUAGE plpgsql
 SET search_path = pg_catalog
@@ -210,17 +209,15 @@ BEGIN
             (1, 'position', format('bigint GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME %I.%I)',
                                    schema, history || '_position_seq')),
             (2, 'id', 'uuid DEFAULT uuidv7()'),
-            (3, 'project_id', 'text'),
-            (4, 'row_key', 'jsonb'),
-            (5, 'type', 'text'),
-            (6, 'operation', 'text'),
-            (7, 'changed_by', 'uuid'),
-            (8, 'changed_at', 'timestamptz'),
-            (9, 'transaction_id', 'bigint'),
-            (10, 'before', 'jsonb'),
-            (11, 'after', 'jsonb')
-           ) AS c (ord, name, definition)
-     WHERE project OR c.name <> 'project_id';
+            (3, 'row_key', 'jsonb'),
+            (4, 'type', 'text'),
+            (5, 'operation', 'text'),
+            (6, 'changed_by', 'uuid'),
+            (7, 'changed_at', 'timestamptz'),
+            (8, 'transaction_id', 'bigint'),
+            (9, 'before', 'jsonb'),
+            (10, 'after', 'jsonb')
+           ) AS c (ord, name, definition);
     derived := derived || ARRAY[history || '_pkey', history || '_type_check',
                                 history || '_operation_check', history || '_position_seq',
                                 history || '_transaction_id_idx'];
@@ -241,12 +238,18 @@ BEGIN
     IF to_regrole('wamn_platform') IS NOT NULL THEN
         EXECUTE format('GRANT SELECT, DELETE ON %I.%I TO wamn_platform', schema, history);
     END IF;
+    IF to_regrole('wamn_app') IS NOT NULL THEN
+        EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON %I.%I FROM wamn_app',
+                       schema, history);
+        EXECUTE format('REVOKE ALL ON SEQUENCE %I.%I FROM wamn_app',
+                       schema, history || '_position_seq');
+    END IF;
     -- The change feed reads the entries of a range of transactions.
     EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I.%I (transaction_id)',
                    history || '_transaction_id_idx', schema, history);
 END
 $create_history_table$;
-REVOKE ALL ON FUNCTION wamn_history.create_history_table(text, text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION wamn_history.create_history_table(text, text) FROM PUBLIC;
 
 -- The JSONB image of one row. to_jsonb spells a timestamptz with an offset and
 -- trims trailing zeros. The function spells each finite timestamptz column as
@@ -275,8 +278,8 @@ $row_image$;
 REVOKE ALL ON FUNCTION wamn_history.row_image(record) FROM PUBLIC;
 
 -- The JSONB image of one timestamptz value, in the spelling of
--- wamn_history.row_image. A history read that names its columns builds the
--- current row image with this function and needs no whole-row reference.
+-- wamn_history.row_image. Generated log functions use it for update images
+-- and keys. History reads use it when they name their columns directly.
 CREATE OR REPLACE FUNCTION wamn_history.timestamptz_image(value timestamptz)
 RETURNS jsonb
 LANGUAGE sql
@@ -291,13 +294,14 @@ AS $timestamptz_image$
 $timestamptz_image$;
 REVOKE ALL ON FUNCTION wamn_history.timestamptz_image(timestamptz) FROM PUBLIC;
 
--- The log trigger function. The trigger argument carries the retention, and
--- the function ignores it. The entry keys the row by its primary key columns.
+-- The first log trigger argument sets retention. Later arguments name columns
+-- to omit from history. The entry keys the row by its primary key columns.
 -- A relation with no primary key raises SQLSTATE 55000 with the message
 -- history-key-required. wamn_history.row_image renders both images.
 CREATE OR REPLACE FUNCTION wamn_history.log_row_change()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = pg_catalog
 AS $log_row_change$
 DECLARE
@@ -306,12 +310,12 @@ DECLARE
     history text := format('%I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME || '_history');
     old_row jsonb := COALESCE(wamn_history.row_image(OLD), '{}');
     new_row jsonb := COALESCE(wamn_history.row_image(NEW), '{}');
+    excluded_columns text[] := TG_ARGV[1:];
     key_columns text[];
     old_key jsonb;
     new_key jsonb;
     changed_before jsonb;
     changed_after jsonb;
-    project boolean;
     write_entry text;
 BEGIN
     IF actor IS NULL THEN
@@ -329,25 +333,23 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'history-key-required';
     END IF;
 
-    -- A true no-op writes no entry.
+    -- Compare the full rows so a change to an excluded column still logs an entry.
     IF old_row::text = new_row::text THEN
         RETURN NULL;
     END IF;
 
+    IF TG_NARGS > 1 THEN
+        old_row := old_row - excluded_columns;
+        new_row := new_row - excluded_columns;
+    END IF;
+
     old_key := (SELECT jsonb_object_agg(k, old_row -> k) FROM unnest(key_columns) AS k);
     new_key := (SELECT jsonb_object_agg(k, new_row -> k) FROM unnest(key_columns) AS k);
-    -- Shared tables can retain a project base grants. Platform administration history
-    -- has no project column; the same function writes its untargeted entry.
-    project := EXISTS (SELECT FROM pg_attribute
-                       WHERE attrelid = to_regclass(history) AND attname = 'project_id'
-                         AND NOT attisdropped);
     write_entry := format(
-        'INSERT INTO %s (%s row_key, type, operation, changed_by, changed_at, '
-        'transaction_id, before, after) VALUES (%s $2, $3, $4, $5, '
-        'transaction_timestamp(), pg_current_xact_id()::text::bigint, $6, $7)',
-        history,
-        CASE WHEN project THEN 'project_id,' ELSE '' END,
-        CASE WHEN project THEN '$1,' ELSE '' END);
+        'INSERT INTO %s (row_key, type, operation, changed_by, changed_at, '
+        'transaction_id, before, after) VALUES ($1, $2, $3, $4, '
+        'transaction_timestamp(), pg_current_xact_id()::text::bigint, $5, $6)',
+        history);
 
     IF TG_OP = 'UPDATE' AND old_key = new_key THEN
         -- An update records the prior and the resulting values of the changed
@@ -356,19 +358,19 @@ BEGIN
           INTO changed_before, changed_after
           FROM jsonb_each(old_row) AS o
          WHERE o.value::text IS DISTINCT FROM (new_row -> o.key)::text;
-        EXECUTE write_entry USING new_row ->> 'project_id', new_key, 'update'::text,
-            operation, actor, changed_before, changed_after;
+        EXECUTE write_entry USING new_key, 'update'::text, operation, actor,
+            COALESCE(changed_before, '{}'::jsonb), COALESCE(changed_after, '{}'::jsonb);
         RETURN NULL;
     END IF;
 
-    -- An insert and a delete record the full row. A primary key change records
+    -- An insert and a delete record the included columns. A primary key change records
     -- a delete under the old key and an insert under the new key.
     IF TG_OP <> 'INSERT' THEN
-        EXECUTE write_entry USING old_row ->> 'project_id', old_key, 'delete'::text,
+        EXECUTE write_entry USING old_key, 'delete'::text,
             operation, actor, old_row, '{}'::jsonb;
     END IF;
     IF TG_OP <> 'DELETE' THEN
-        EXECUTE write_entry USING new_row ->> 'project_id', new_key, 'insert'::text,
+        EXECUTE write_entry USING new_key, 'insert'::text,
             operation, actor, '{}'::jsonb, new_row;
     END IF;
     RETURN NULL;

@@ -1,0 +1,21 @@
+package wamn:host@0.1.0;
+
+/// Host-side bindgen world for the wamn:postgres plugin. Imports = interfaces
+/// the host implements.
+world postgres-plugin {
+  import wamn:postgres/types@0.4.0;
+  import wamn:postgres/statements@0.4.0;
+  import wamn:operation/operation@0.1.0;
+}
+
+/// The plugin handles authorized HTTP requests for bound connections.
+world connection-http-plugin {
+  import wamn:connection/http@0.1.0;
+}
+
+/// The plugin limits blobstore access to the bound bucket and prefix.
+world blobstore-plugin {
+  import wasmcloud:blobstore/types@0.1.0;
+  import wasmcloud:blobstore/container@0.1.0;
+  import wasmcloud:blobstore/blobstore@0.1.0;
+}

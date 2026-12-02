@@ -1,5 +1,5 @@
 {{- $org := .Values.org -}}
-{{- $control := dict "app.kubernetes.io/name" (printf "c-%s" $org) -}}
+{{- $control := dict "app.kubernetes.io/name" (required "Set controlName." .Values.controlName) -}}
 {{- $identity := dict "app.kubernetes.io/name" "wamn-identity" -}}
 {{- $postgres := dict "matchExpressions" (list (dict "key" "cnpg.io/cluster" "operator" "Exists")) -}}
 {{- $edge := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "hosts")) "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "wamn-edge")) -}}
@@ -49,6 +49,22 @@ spec:
           podSelector:
             matchLabels: {{ $identity | toJson }}
       ports: [{port: 8443, protocol: TCP}]
+{{- if .Values.control.image }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-control-to-public-https, namespace: {{ $org | quote }}}
+spec:
+  podSelector:
+    matchLabels: {{ $control | toJson }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: {{ dig "workload_network" "excludedIpv4Ranges" nil .Values.control.configuration | default nil | required "Set control.configuration.workload_network.excludedIpv4Ranges." | toJson }}
+      ports: [{port: 443, protocol: TCP}]
+{{- end }}
 {{- $database := .Values.control.configuration -}}
 {{- with $database.database }}
 {{- if .host }}
@@ -96,7 +112,7 @@ spec:
             matchLabels: {wamn.dev/org-name: {{ $org | quote }}, wamn.dev/env: "true", wamn.dev/org-workloads: "true"}
           podSelector: {{ $postgres | toJson }}
       ports: [{port: 5432, protocol: TCP}]
-{{- range $purpose, $destinations := dict "api-server" .Values.networkPolicy.apiServer "registry" .Values.networkPolicy.registry }}
+{{- range $purpose, $destinations := dict "api-server" .Values.networkPolicy.apiServer "registry" .Values.networkPolicy.registry "gcp-encryption" .Values.networkPolicy.gcpEncryption }}
 {{- if $destinations }}
 ---
 apiVersion: networking.k8s.io/v1

@@ -1,0 +1,45 @@
+[package]
+name = "wamn-journey-tests"
+description = "Cross-service tests through product deployment commands."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+wamn-build-output.workspace = true
+wamn-package.workspace = true
+url.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+postgres-protocol.workspace = true
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
+wamn-identity-protocol.workspace = true
+wamn-http-client.workspace = true
+wamn-registry.workspace = true
+wamn-env.workspace = true
+wamn-kubernetes.workspace = true
+wamn-platform-install.workspace = true
+wamn-authentication.workspace = true
+tempfile.workspace = true
+hyper = { workspace = true }
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+tower-service.workspace = true
+# Port-forwards and pods/exec use the WebSocket transport, as in xtask.
+kube = { workspace = true, features = ["ws"] }
+k8s-openapi = { workspace = true }
+rustls.workspace = true
+# The host user check connects to NATS with a signed user, as the host does.
+async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
+nkeys.workspace = true
+wamn-identity-client.workspace = true
+# The host journeys find control and application route paths in the route table.
+wamn-routes.workspace = true
+
+[lints]
+workspace = true

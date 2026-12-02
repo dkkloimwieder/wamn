@@ -3,77 +3,28 @@
  *
  * Tests read the cases in `web/runtime/test/classification-cases.json`.
  * The transport classifies reply shapes and trusts the platform to enforce field contracts.
- * It holds no JSON Schema validator or copy of the wire spelling rules.
  */
 
-import { en } from "zod/locales";
 import * as z from "zod/mini";
 
 import { encodeReadQuery } from "./readQuery.js";
-import { createReadStore, writeTouches, type ReadReply } from "./readCache.js";
-import type {
-  ErrorCase,
-  InvokeOptions,
-  JsonValue,
-  OperationRoute,
-  Outcome,
-  ResponseContract,
-  Transport,
-  WireRequest,
-} from "./wire.js";
-
-/** Run an SDK write through the caller's authenticated transport. */
-export function transportFetch(transport: Transport, route: OperationRoute): typeof fetch {
-  return async (input, init) => {
-    const request = input instanceof Request && init === undefined ? input : new Request(input, init);
-    const items: readonly JsonValue[] = await request.json();
-    const outcome = await transport.invoke({ ...route, items }, { signal: request.signal });
-    return Response.json(outcome);
-  };
-}
+import { requestSignal } from "./request-signal.js";
+import type { InvokeOptions, JsonValue, Outcome, ResponseContract, WireRequest } from "./wire.js";
 
 /** One HTTP reply, as the transport reads it. */
-export interface HttpReply {
+interface HttpReply {
   /** The status the release returned. */
   readonly status: number;
   /** The body, as text. */
   readonly body: string;
 }
 
-/**
- * What one application supplies to reach its own deployment.
- *
- * A bearer caller supplies a token for the authorization header. In cookie
- * mode the browser sends the session cookie.
- */
-export type TransportOptions = BearerOptions | CookieOptions;
-
-/** The options that every carrier shares. */
-interface CommonOptions {
-  /** The API base URL. The generated route supplies the remaining path. */
+interface TransportOptions {
+  /** The API base URL. The route supplies the rest of the path. */
   readonly baseUrl: string;
   /** The fetch to call. The global one is the default. */
   readonly fetch?: typeof globalThis.fetch;
 }
-
-/** A caller that holds its token, such as a page with a personal access token. */
-export interface BearerOptions extends CommonOptions {
-  /** The credential to send, when the application holds one. */
-  readonly credential?: string | undefined;
-  readonly cookie?: undefined;
-}
-
-/** A page that the web proxy signed in by cookie. */
-export interface CookieOptions extends CommonOptions {
-  /** The browser carries the session in its cookie. */
-  readonly cookie: true;
-  readonly credential?: undefined;
-}
-
-// zod/mini carries no messages of its own. The generated forms show a refused
-// value's message to the operator, so every page reads the English ones. Each
-// page loads this module, because every call goes through it.
-z.config(en());
 
 /** One submitted item, as far as the transport reads it. */
 const ITEM = z.looseObject({
@@ -85,35 +36,13 @@ const ITEM = z.looseObject({
 /** The complete envelope: exactly one outcome for one submitted item. */
 const ONE_OUTCOME = z.array(ITEM).check(z.length(1));
 
-/** The partial completion envelope. */
-const PARTIAL = z.looseObject({
-  committed_result: z.optional(z.array(ITEM)),
-  failed_outcome: z.optional(z.unknown()),
-});
-
-/** The refusal envelope that ingress returns before any item runs. */
+/** An error envelope with a code. */
 const ERROR_ENVELOPE = z.looseObject({
-  error: z.looseObject({
-    code: z.string(),
-    data: z.optional(z.unknown()),
-    operation: z.optional(z.string()),
-    detail: z.optional(z.unknown()),
-  }),
+  error: z.looseObject({ code: z.string() }),
 });
 
-/** The complete refusals that ingress states with a code and nothing else. */
-const COMPLETE_REFUSALS: ReadonlyArray<readonly [number, string]> = [
-  [400, "schema-invalid"],
-  [400, "malformed-json"],
-  [413, "mapped-payload-too-large"],
-  [429, "route-capacity-exhausted"],
-];
-
-/** The plain-text body that ingress returns when a request is too large. */
-const BODY_LIMIT = /^request body exceeds (\d+)-byte limit\n$/;
-
-function uncertain(reason: string, retryRefusal: JsonValue | null = null): Outcome<JsonValue> {
-  return { status: "uncertain", reason, retryRefusal };
+function uncertain(reason: string): Outcome<JsonValue> {
+  return { status: "uncertain", reason };
 }
 
 function refused(code: string | null, detail: JsonValue): Outcome<JsonValue> {
@@ -134,12 +63,7 @@ function withoutCode(error: { [key: string]: unknown }): JsonValue {
   return Object.keys(rest).length === 0 ? null : rest;
 }
 
-/**
- * The reason, with the refusal literal the server reported, when it names one.
- *
- * `unknown_with_literal` in `submission.rs` states the same sentence, so an
- * operator reads one diagnostic in both clients.
- */
+/** Include the refusal code from the reply when it names one. */
 function reported(reason: string, document: unknown): Outcome<JsonValue> {
   const items = z.array(z.unknown()).check(z.length(1)).safeParse(document);
   const outcome = items.success ? items.data[0] : document;
@@ -147,81 +71,34 @@ function reported(reason: string, document: unknown): Outcome<JsonValue> {
   if (!parsed.success) {
     return uncertain(reason);
   }
-  const literal = parsed.data.error.code;
-  let diagnostic = `${reason}; the server reported ${literal}`;
-  if (literal === "concurrency_conflict") {
-    const revision = (name: string): number | null => {
-      const detail = parsed.data.error.detail;
-      if (detail === null || typeof detail !== "object") {
-        return null;
-      }
-      const value = (detail as { [key: string]: unknown })[name];
-      if (typeof value === "number" && Number.isInteger(value)) {
-        return value;
-      }
-      if (typeof value === "string" && /^-?\d+$/.test(value)) {
-        return Number(value);
-      }
-      return null;
-    };
-    const expected = revision("expected_row_version");
-    const observed = revision("observed_row_version");
-    if (expected !== null && observed !== null) {
-      diagnostic += ` (expected_row_version=${expected}, observed_row_version=${observed})`;
-    }
-  }
-  return uncertain(diagnostic);
+  return uncertain(`${reason}; the server reported ${parsed.data.error.code}`);
 }
 
 /**
  * Turn one reply into one outcome of the submitted intent.
  *
- * `requestId` is the identity the caller wrote into the item it sent. The
+ * `requestId` is the identity the client wrote into the item it sent. The
  * release echoes it, and a reply that does not carry it back establishes
  * nothing about this submission. It is `null` for a read, which carries no
  * request identity: its one outcome matches its one item by position, and an
  * outcome that carries an identity establishes nothing.
  */
 export function classify(contract: ResponseContract, requestId: string | null, reply: HttpReply): Outcome<JsonValue> {
-  if (reply.status === 401 && contract.direct) {
-    return refused("unauthenticated", null);
-  }
-  if (reply.status === 413 && BODY_LIMIT.test(reply.body)) {
-    return refused(null, reply.body);
-  }
   let document: unknown;
   try {
     document = JSON.parse(reply.body);
   } catch {
-    return uncertain("the response is not valid JSON");
+    if (reply.status !== 401) return uncertain("the response is not valid JSON");
   }
 
-  const partial = PARTIAL.safeParse(document);
-  if (partial.success && (partial.data.committed_result !== undefined || partial.data.failed_outcome !== undefined)) {
-    if (reply.status < 400 || reply.status >= 600) {
-      return uncertain("partial completion requires an HTTP error response");
+  if (reply.status >= 400 && reply.status < 500) {
+    const envelope = ERROR_ENVELOPE.safeParse(document);
+    if (envelope.success) {
+      const error = envelope.data.error;
+      return refused(error.code, withoutCode(error));
     }
-    return classifyPartial(contract, requestId, partial.data);
-  }
-
-  const envelope = ERROR_ENVELOPE.safeParse(document);
-  if (envelope.success) {
-    const { code, operation } = envelope.data.error;
-    const bare = Object.keys(envelope.data).length === 1 && Object.keys(envelope.data.error).length === 1;
-    if (bare && COMPLETE_REFUSALS.some(([status, literal]) => reply.status === status && literal === code)) {
-      return refused(code, null);
-    }
-    if (reply.status === 400 && code === "schema-invalid" && isPointerOnly(envelope.data.error)) {
-      return refused(code, withoutCode(envelope.data.error));
-    }
-    if (reply.status === 403 && contract.direct) {
-      if (code === "permission-denied" && operation !== undefined && operation !== "") {
-        return refused(code, withoutCode(envelope.data.error));
-      }
-      return reported("the authorization response is malformed", document);
-    }
-  } else if (reply.status === 403 && contract.direct) {
-    return reported("the authorization response is malformed", document);
+    if (reply.status === 401) return refused("unauthenticated", null);
+    if (reply.status === 403) return reported("the authorization response is malformed", document);
   }
 
   if (reply.status !== 200) {
@@ -236,9 +113,8 @@ export function classify(contract: ResponseContract, requestId: string | null, r
     return reported("the response does not match the submitted request", document);
   }
   if (item.value !== undefined && item.error === undefined) {
-    const violation = envelopeViolation(contract, item.value);
-    if (violation !== null) {
-      return reported(violation, document);
+    if (item.value === null || typeof item.value !== "object" || Array.isArray(item.value)) {
+      return reported("the result violates its field contract", document);
     }
     return { status: "completed", value: item.value as JsonValue };
   }
@@ -249,357 +125,67 @@ export function classify(contract: ResponseContract, requestId: string | null, r
     const text = contract.errors.find((case_) => case_.literal === code)?.text ?? null;
     return text === null ? refused(code, detail) : { status: "refused", code, detail, text };
   }
-  // Neither member, both members, and an undeclared refusal establish no
-  // completion fact. A value beside an error is not a partial contract.
+  // The reply must contain either a completed value or a declared refusal.
   return reported("the response does not establish the submission outcome", document);
 }
 
-/**
- * Turn one reply to a call that carries many items into one outcome for each.
- *
- * The release runs each item on its own. A 200 reply with one outcome for each
- * item classifies each item by the rule of one item, so a refusal marks only
- * its own item. Any other reply gives every item the same outcome, because it
- * names no item: an ingress refusal refuses every item, and a partial
- * completion or a failure establishes nothing for any of them.
- * `requestIds` holds the identity each item carries, in the order sent.
- */
-export function classifyEach(
-  contract: ResponseContract,
-  requestIds: readonly (string | null)[],
-  reply: HttpReply,
-): Outcome<JsonValue>[] {
-  const every = (outcome: Outcome<JsonValue>) => requestIds.map(() => outcome);
-  let document: unknown;
-  try {
-    document = JSON.parse(reply.body);
-  } catch {
-    document = undefined;
-  }
-  const partial = PARTIAL.safeParse(document);
-  if (partial.success && (partial.data.committed_result !== undefined || partial.data.failed_outcome !== undefined)) {
-    return every(uncertain("a partial completion does not name the item it belongs to"));
-  }
-  if (reply.status !== 200 || document === undefined) {
-    return every(classify(contract, null, reply));
-  }
-  if (!Array.isArray(document) || document.length !== requestIds.length) {
-    return every(uncertain("the response must contain one outcome for each submitted item"));
-  }
-  return document.map((item, index) =>
-    classify(contract, requestIds[index] ?? null, {
-      status: 200,
-      body: JSON.stringify([item]),
-    }),
-  );
-}
-
-/**
- * Why the completed value does not carry what its result class states, or null.
- *
- * `validate_value` in `submission.rs` states the same shapes. This reads the
- * envelope and trusts the platform for the values inside each row.
- */
-function envelopeViolation(contract: ResponseContract, value: unknown): string | null {
-  const object = value !== null && typeof value === "object" ? (value as { [key: string]: unknown }) : null;
-  if (contract.resultClass === "one") {
-    return object === null || Array.isArray(object) ? "the result violates its field contract" : null;
-  }
-  if (contract.resultClass === "changes") {
-    // A list read with its feed part answers the changes since a cursor.
-    const valid =
-      object !== null &&
-      Array.isArray(object["rows"]) &&
-      typeof object["next_cursor"] === "string" &&
-      typeof object["complete"] === "boolean";
-    return valid ? null : "the changes have no rows, next_cursor or complete";
-  }
-  if (contract.resultClass !== "bounded_list" && contract.resultClass !== "page") {
-    return null;
-  }
-  const key = contract.resultClass === "page" ? "item" : "rows";
-  if (object === null || !Array.isArray(object[key])) {
-    return "the result has no declared row collection";
-  }
-  if (key === "item") {
-    const cursor = object["next_cursor"];
-    const valid = cursor === null || typeof cursor === "string";
-    if (!("next_cursor" in object) || !valid) {
-      return "the page has no valid next_cursor";
-    }
-  }
-  return null;
-}
-
-/**
- * Whether one refusal is the operation's own, declared outcome.
- *
- * `refusal_is_confirmed` in `submission.rs` states the rule. A refusal that
- * this does not confirm establishes no fact about the submission, so the
- * caller reads an uncertainty instead. The transaction test is the reason:
- * only a transactional operation guarantees that a refusal changed nothing.
- */
-function confirmed(contract: ResponseContract, error: { code?: string | undefined }): boolean {
-  if (!contract.direct || error.code === undefined) {
-    return false;
-  }
-  const code = error.code;
-  const declared: ErrorCase | undefined = contract.errors.find((case_) => case_.literal === code);
+/** A confirmed refusal has a declared code, the required details, and a known source. */
+function confirmed(contract: ResponseContract, error: { code?: string | undefined; detail?: unknown }): boolean {
+  const declared = contract.errors.find((case_) => case_.literal === error.code);
   if (declared === undefined) {
     return false;
   }
-  const detail = (error as { detail?: unknown }).detail;
-  const member = (name: string): unknown =>
-    detail !== null && typeof detail === "object" ? (detail as { [key: string]: unknown })[name] : undefined;
+  const detail = error.detail;
   const present = declared.required.every((name) => {
-    const value = member(name);
-    if (name === "expected_row_version" || name === "observed_row_version") {
-      return (
-        (typeof value === "number" && Number.isInteger(value)) || (typeof value === "string" && /^-?\d+$/.test(value))
-      );
-    }
+    const value =
+      detail !== null && typeof detail === "object" ? (detail as { [key: string]: unknown })[name] : undefined;
     return typeof value === "string" && value !== "";
   });
-  if (!present) {
-    return false;
-  }
-  if (contract.transaction !== "implicit" && contract.transaction !== "explicit_per_input") {
-    return false;
-  }
-  if (declared.sources.length === 0) {
-    return (
-      ["get", "query", "create", "update", "delete"].includes(contract.type) &&
-      ["invalid_input", "not_found", "concurrency_conflict", "idempotency_conflict"].includes(code)
-    );
-  }
-  return declared.sources.every((source) => KNOWN_SOURCES.includes(source));
+  return present && declared.sources.length > 0 && declared.sources.every((source) => KNOWN_SOURCES.includes(source));
 }
 
 /** The declared origins that a client accepts as a confirmed refusal. */
-const KNOWN_SOURCES: readonly string[] = [
-  "malformed_input",
-  "envelope_count",
-  "line_count",
-  "duplicate_line",
-  "nonpositive_quantity",
-  "transaction_invariant",
-  "changed_request",
-  "unique_violation",
-  "foreign_key_violation",
-  "check_violation",
-  "exclusion_violation",
-  "not_null_violation",
-  "permission_denied",
-  "query_error",
-  "connection_unavailable",
-  "serialization_failure",
-  "statement_timeout",
-];
+const KNOWN_SOURCES: readonly string[] = ["malformed_input", "permission_denied", "transaction_invariant"];
 
-/** Whether the refusal states a schema pointer and nothing else. */
-function isPointerOnly(error: { [key: string]: unknown }): boolean {
-  const keys = Object.keys(error);
-  if (keys.length !== 2 || !keys.includes("code") || !keys.includes("data")) {
-    return false;
-  }
-  const data = error["data"];
-  if (data === null || typeof data !== "object") {
-    return false;
-  }
-  const inner = data as { [key: string]: unknown };
-  return Object.keys(inner).length === 1 && typeof inner["pointer"] === "string";
-}
-
-function classifyPartial(
-  contract: ResponseContract,
-  requestId: string | null,
-  document: {
-    committed_result?: readonly unknown[] | undefined;
-    failed_outcome?: unknown;
-  },
-): Outcome<JsonValue> {
-  if (contract.partialSchema === null) {
-    return uncertain("the route declares no partial completion contract");
-  }
-  const committed = document.committed_result;
-  if (committed === undefined || committed.length !== 1) {
-    return uncertain("the committed result must contain exactly one outcome");
-  }
-  const item = ITEM.safeParse(committed[0]);
-  if (!item.success || !matchesRequest(requestId, item.data.request_id)) {
-    return uncertain("the committed result does not match the submitted request");
-  }
-  if (item.data.value === undefined || item.data.error !== undefined || document.failed_outcome === undefined) {
-    return uncertain("the response does not establish partial completion");
-  }
+/** Create the transport that the platform UI uses with its session cookie. */
+export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: TransportOptions) {
   return {
-    status: "partiallyCompleted",
-    committedResult: item.data.value as JsonValue,
-    failedOutcome: document.failed_outcome as JsonValue,
-  };
-}
-
-/**
- * The transport that generated bindings call.
- *
- * It owns the URL, the credential and the envelope. The bindings state what to
- * send, and this states where and how.
- */
-export function createTransport(options: TransportOptions): Transport & Required<Pick<Transport, "probe">> {
-  const call = options.fetch ?? globalThis.fetch;
-  // The browser can replace its session cookie between calls on this transport.
-  const reads = options.cookie === true ? undefined : createReadStore();
-  const writeListeners = new Set<(writes: readonly string[] | null) => void>();
-  const send = async (target: string, init: RequestInit): Promise<ReadReply> => {
-    const response = await call(`${options.baseUrl}${target}`, init);
-    return {
-      status: response.status,
-      body: await response.text(),
-      cacheControl: response.headers.get("cache-control"),
-      etag: response.headers.get("etag"),
-    };
-  };
-  /** Send one request, and return its reply or the uncertainty of a failed send. */
-  const exchange = async (
-    request: WireRequest,
-    invokeOptions?: InvokeOptions,
-  ): Promise<HttpReply | Outcome<JsonValue>> => {
-    const read = request.method === "GET";
-    const headers: { [name: string]: string } = {};
-    const init: RequestInit = { method: request.method, headers };
-    if (invokeOptions?.signal !== undefined) init.signal = invokeOptions.signal;
-    let target = request.template;
-    if (read) {
-      // A read carries its one request element in the query string, and has no body.
-      const [item, ...rest] = request.items;
-      if (rest.length > 0 || item === null || typeof item !== "object" || Array.isArray(item)) {
-        return uncertain("a read sends exactly one request element");
-      }
-      const query = encodeReadQuery(item as { readonly [name: string]: JsonValue });
-      target = query === "" ? target : `${target}?${query}`;
-    } else {
-      headers["content-type"] = "application/json";
-      init.body = JSON.stringify(request.items);
-    }
-    if (options.cookie === true) {
-      init.credentials = "include";
-      if (read) init.cache = "no-store";
-    } else if (options.credential !== undefined) {
-      headers["authorization"] = `Bearer ${options.credential}`;
-    }
-    let reply: HttpReply;
-    try {
-      if (read && reads !== undefined) {
-        // A read the store holds sends the store's tag with cache
-        // "no-store", so its 304 reaches the store. A read the store does
-        // not hold, as after a reload, uses "no-cache": the browser
-        // revalidates its own copy, and a 304 saves the body.
-        const stored = (outcome: Outcome<JsonValue>) => outcome.status === "completed" || outcome.status === "refused";
-        reply = await reads.read(
-          `${request.operation} ${target}`,
-          request.contract.reads,
-          (tag) =>
-            send(
-              target,
-              tag === null
-                ? { ...init, cache: "no-cache" }
-                : { ...init, cache: "no-store", headers: { ...headers, "if-none-match": tag } },
-            ),
-          (candidate) => stored(classify(request.contract, null, candidate)),
-        );
-      } else {
-        reply = await send(target, init);
-      }
-    } catch (error) {
-      return uncertain(`the request did not complete: ${String(error)}`);
-    } finally {
-      // A write can change what a stored read of the relations it writes
-      // returns, so each such read revalidates next, and each listener
-      // decides whether to read what its page shows again.
-      if (!read) {
-        reads?.invalidate(request.contract.writes);
-        for (const listener of [...writeListeners]) {
-          listener(request.contract.writes);
-        }
-      }
-    }
-    return reply;
-  };
-  return {
-    async probe(signal?: AbortSignal): Promise<boolean> {
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      if (signal?.aborted) return false;
-      signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(abort, 3_000);
-      try {
-        const response = await call(`${options.baseUrl}/health`, {
-          method: "HEAD",
-          cache: "no-store",
-          credentials: "omit",
-          signal: controller.signal,
-        });
-        return response.ok;
-      } catch {
-        return false;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
-      }
-    },
     async invoke(request: WireRequest, options?: InvokeOptions): Promise<Outcome<JsonValue>> {
-      const requestId = request.method === "GET" ? null : submittedRequestId(request);
-      const reply = await exchange(request, options);
-      return isReply(reply) ? classify(request.contract, requestId, reply) : reply;
-    },
-    async invokeEach(request: WireRequest, options?: InvokeOptions): Promise<readonly Outcome<JsonValue>[]> {
-      if (request.method === "GET") {
-        return request.items.map(() => uncertain("a read sends exactly one request element"));
+      const read = request.method === "GET";
+      const init: RequestInit = { method: request.method, credentials: "include" };
+      let target = request.template;
+      if (read) {
+        // A read carries its one request element in the query string.
+        const item = request.items[0];
+        if (request.items.length !== 1 || item === null || typeof item !== "object" || Array.isArray(item)) {
+          return uncertain("a read sends exactly one request element");
+        }
+        const query = encodeReadQuery(item as { readonly [name: string]: JsonValue });
+        if (query !== "") target += `?${query}`;
+        init.cache = "no-store";
+      } else {
+        init.headers = { "content-type": "application/json" };
+        init.body = JSON.stringify(request.items);
       }
-      const requestIds = request.items.map(itemRequestId);
-      const reply = await exchange(request, options);
-      return isReply(reply) ? classifyEach(request.contract, requestIds, reply) : requestIds.map(() => reply);
-    },
-    onWrite(listener: (writes: readonly string[] | null) => void): () => void {
-      writeListeners.add(listener);
-      return () => writeListeners.delete(listener);
+
+      const requestId = read ? null : itemRequestId(request.items[0]);
+      let reply: HttpReply;
+      try {
+        const response = await call(`${baseUrl}${target}`, { ...init, signal: requestSignal(options?.signal) });
+        reply = { status: response.status, body: await response.text() };
+      } catch (error) {
+        return uncertain(`the request did not complete: ${String(error)}`);
+      }
+      return classify(request.contract, requestId, reply);
     },
   };
 }
 
-/**
- * Calls `listener` after each write on `transport` that touches `reads`, the
- * relations of the read the caller shows, and returns the function that stops
- * it. A transport without `onWrite` never calls it.
- */
-export function afterWrites(transport: Transport, reads: readonly string[], listener: () => void): () => void {
-  return (
-    transport.onWrite?.((writes) => {
-      if (writeTouches(writes, reads)) {
-        listener();
-      }
-    }) ?? (() => undefined)
-  );
-}
-
-/** Whether an exchange returned a reply, rather than the outcome of a failed send. */
-function isReply(result: HttpReply | Outcome<JsonValue>): result is HttpReply {
-  return typeof result.status === "number";
-}
+export type Transport = ReturnType<typeof createTransport>;
 
 /** Whether an echoed identity matches the submitted one, or is absent for a read. */
 function matchesRequest(requestId: string | null, echoed: string | undefined): boolean {
   return requestId === null ? echoed === undefined : requestId !== "" && echoed === requestId;
-}
-
-/**
- * The request identity the caller wrote into the item it is sending.
- *
- * The release echoes it, and the classifier matches it. A submission that
- * carries no request identity matches nothing, which reads as uncertainty.
- */
-function submittedRequestId(request: WireRequest): string {
-  return itemRequestId(request.items[0]);
 }
 
 /** The request identity of one submitted item, or "" when it carries none. */
@@ -609,118 +195,4 @@ function itemRequestId(item: JsonValue | undefined): string {
   }
   const value = (item as { [key: string]: JsonValue })["request_id"];
   return typeof value === "string" ? value : "";
-}
-
-/**
- * The declared path that one refusal names, or null.
- *
- * A refusal states its code, and its detail carries what else the operation
- * declared. A case that requires a `field` member names the path directly, in
- * the contract spelling, such as `value.line[].quantity`. A schema refusal
- * names it through a pointer, such as `/0/value/line/2/quantity`, which carries
- * the index of the item it refused. Both forms come back as one declared path,
- * and `refusalMarks` decides which control that path names.
- *
- * The detail of a typed refusal can nest one level, because the error object
- * carries its own `detail` member beside the code, so the reader descends once.
- */
-export function refusedMember(detail: JsonValue): string | null {
-  const members = object(detail);
-  if (members === null) {
-    return null;
-  }
-  const field = members["field"];
-  if (typeof field === "string" && field !== "") {
-    return field;
-  }
-  const pointer = members["pointer"] ?? object(members["data"])?.["pointer"];
-  if (typeof pointer === "string" && pointer !== "") {
-    return declaredPath(pointer);
-  }
-  const nested = object(members["detail"]);
-  return nested === null ? null : refusedMember(nested);
-}
-
-/** One JSON object, or null for every other value. */
-function object(value: JsonValue | undefined): { [key: string]: JsonValue } | null {
-  return value === undefined || value === null || typeof value !== "object" || Array.isArray(value)
-    ? null
-    : (value as { [key: string]: JsonValue });
-}
-
-/**
- * The declared path that one JSON pointer names.
- *
- * The first segment is the item of the envelope, which one submission always
- * fills with a single item, so it drops. A segment of digits is the index of
- * the element before it, and it stays, so the form marks one line.
- */
-function declaredPath(pointer: string): string | null {
-  const segments = pointer.split("/").filter((segment) => segment !== "");
-  if (segments.length > 0 && /^\d+$/.test(segments[0] ?? "")) {
-    segments.shift();
-  }
-  let path = "";
-  for (const segment of segments) {
-    if (/^\d+$/.test(segment)) {
-      path += `[${segment}]`;
-    } else {
-      path = path === "" ? segment : `${path}.${segment}`;
-    }
-  }
-  return path === "" ? null : path;
-}
-
-/** Format a validation path in wire spelling for the matching control. */
-export function refusedInputMember(path: readonly (string | number)[] | undefined): string | null {
-  if (path === undefined || path.length === 0) {
-    return null;
-  }
-  let member = "";
-  for (const segment of path) {
-    if (typeof segment === "number") {
-      member = member.endsWith("[]") ? `${member.slice(0, -2)}[${segment}]` : `${member}[${segment}]`;
-    } else {
-      member = member === "" ? segment : `${member}.${segment}`;
-    }
-  }
-  return member === "" ? null : member;
-}
-
-/**
- * Does the path that a refusal names reach this control?
- *
- * A control states the path the contract declares, such as
- * `value.line[].quantity`. A refusal that names an index marks the control of
- * that element alone. A refusal that names none marks no element, because the
- * operation did not say which line it refused. The heading of the group
- * carries that refusal (see `refusalMarksGroup`).
- */
-export function refusalMarks(member: string | null, declared: string, index?: number): boolean {
-  if (member === null) {
-    return false;
-  }
-  const refused = member.replace(/\[\d+\]/g, "[]");
-  if (refused !== declared) {
-    return false;
-  }
-  const named = /\[(\d+)\]/.exec(member);
-  if (named === null) {
-    return index === undefined;
-  }
-  return index === undefined || Number(named[1]) === index;
-}
-
-/**
- * Does a refusal name a path inside this repeated group without an index?
- *
- * The group states its declared path, such as `value.line`. A refusal that the
- * guest raises spells the declared path, such as `value.line[].quantity`, and
- * does not say which line it refused. The heading of the group carries it.
- */
-export function refusalMarksGroup(member: string | null, group: string): boolean {
-  if (member === null || /\[\d+\]/.test(member)) {
-    return false;
-  }
-  return member === group || member.startsWith(`${group}[]`);
 }

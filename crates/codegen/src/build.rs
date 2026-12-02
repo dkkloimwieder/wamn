@@ -3,24 +3,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use wamn_package::manifest::CrudAction;
+use wamn_package::OperationType;
+use wamn_package::manifest::AuthoredManifest;
 use wamn_package::manifest::ResultClass;
 use wamn_package::manifest::canonical_operation_identity;
+use wamn_package::manifest::source_name::SourceName;
+use wamn_package::manifest::{
+    CrudAction, StaticSqlStatementDeclaration, StaticSqlValueDeclaration,
+};
 
-use anyhow::{Context as _, Result, bail, ensure};
-use serde_json::{Value, json};
+use anyhow::{Context as _, Result, ensure};
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint, package_workspace};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
+use wamn_scalar::postgres_type;
 use wamn_schema::ir::CatalogIr;
-use wamn_schema::ir::authored_object_name;
 
-use crate::AuthoredSql;
-use crate::authoring::{COMPILED_MANIFEST_NAME, compile_authored_manifest};
+use crate::authoring::compile_authored_manifest;
 use crate::build_database::{self, HistoryTable};
-use crate::describe::{DescribedStatement, column_type};
+use crate::describe::DescribedStatement;
 use crate::describe_cache::{self, Evidence};
-use crate::materialize::{expected_files, introspect_with_manifest, write_files};
-use crate::publication::{ATTACHMENTS, COMPONENTS};
+use crate::generate::publication::{ATTACHMENTS, COMPONENTS};
+use crate::generate::validation::authored_paths;
+use crate::generate::{AuthoredSql, GenerationInput, StatementTransactionality};
+use crate::key::ID_FIELD;
+use crate::materialize::{expected_files, introspect_with_manifest, read_sql_sources, write_files};
 
 /// Identity of the code and SQL helpers compiled into this generator.
 pub const GENERATOR_ID: &str = include_str!(concat!(env!("OUT_DIR"), "/generator-id"));
@@ -36,12 +43,16 @@ pub enum DescribeMode<'a> {
 impl<'a> DescribeMode<'a> {
     /// Select the requested describe operation, requiring a URL for live operations.
     pub fn from_options(url: Option<&'a str>, refresh: bool, check: bool) -> Result<Self> {
+        ensure!(
+            !(refresh && check),
+            "--refresh-describe and --check-describe cannot be used together"
+        );
         if !refresh && !check {
             return Ok(Self::Cached);
         }
         let url = url
             .filter(|url| !url.is_empty())
-            .context("set --database-url or DATABASE_URL")?;
+            .context("set DATABASE_URL")?;
         if refresh {
             Ok(Self::Refresh(url))
         } else {
@@ -77,15 +88,6 @@ impl<'a> BuildRequest<'a> {
             describe,
         }
     }
-
-    /// Generate artifacts and refresh the committed evidence from PostgreSQL.
-    pub fn refresh(package_root: &Path, output_root: &Path, database_url: &'a str) -> Self {
-        Self::new(
-            package_root,
-            output_root,
-            DescribeMode::Refresh(database_url),
-        )
-    }
 }
 
 /// The frozen authored document and its source files.
@@ -94,8 +96,7 @@ pub struct PreparedSource {
     root: PathBuf,
     snapshot: tempfile::TempDir,
     paths: Vec<PathBuf>,
-    document: Value,
-    sources: ManifestSources,
+    manifest: AuthoredManifest,
     wit: crate::authored_wit::Sources,
 }
 
@@ -105,7 +106,7 @@ impl PreparedSource {
     }
 
     pub fn package(&self) -> &wamn_package::manifest::PackageIdentity {
-        &self.sources.package
+        &self.manifest.package
     }
 
     pub fn bases(
@@ -114,18 +115,15 @@ impl PreparedSource {
         wamn_package::manifest::source_name::SourceName,
         wamn_package::manifest::BaseDependencyRequirement,
     > {
-        &self.sources.base_dependencies
+        &self.manifest.base_dependencies
     }
 
     pub fn components(&self) -> impl Iterator<Item = &str> {
-        self.document["components"]
-            .as_object()
-            .into_iter()
-            .flat_map(|components| components.keys().map(String::as_str))
+        self.manifest.components.keys().map(SourceName::as_str)
     }
 
-    pub fn document(&self) -> &Value {
-        &self.document
+    pub fn manifest(&self) -> &AuthoredManifest {
+        &self.manifest
     }
 
     /// Refuse changes to the files frozen for KCL and code generation.
@@ -149,17 +147,14 @@ impl PreparedSource {
 /// Freeze the package inputs and compile KCL once before discovery or generation.
 pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
     let (snapshot, paths) = snapshot_source(root)?;
-    let mut document = serde_json::from_slice(&compile_authored_manifest(snapshot.path())?)
-        .context("parse the authored manifest")?;
-    let wit = crate::authored_wit::Sources::read(snapshot.path(), &paths, &mut document)?;
-    set_statement_paths(&mut document)?;
-    let sources = ManifestSources::from_document(&document)?;
+    let mut manifest = compile_authored_manifest(snapshot.path())?;
+    let wit = crate::authored_wit::Sources::read(snapshot.path(), &paths, &mut manifest)?;
+    set_statement_paths(&mut manifest)?;
     Ok(PreparedSource {
         root: root.to_owned(),
         snapshot,
         paths,
-        document,
-        sources,
+        manifest,
         wit,
     })
 }
@@ -168,7 +163,7 @@ pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
 /// `apps/target/wamn` for both applications and nested platform packages.
 #[must_use]
 pub fn default_output_root(package_root: &Path) -> PathBuf {
-    crate::output::package_workspace(package_root).join("target/wamn")
+    package_workspace(package_root).join("target/wamn")
 }
 
 /// The build output directory of `package` below `output_root`.
@@ -188,31 +183,33 @@ pub async fn generate_prepared(
     )>,
 ) -> Result<(PackageManifest, BTreeMap<PathBuf, Digest>)> {
     let root = source.snapshot.path();
-    let provisional = &source.sources;
-    let mut authored = source.document.clone();
+    let provisional = &source.manifest;
+    let mut authored = provisional.clone();
     if let Some((version, pins)) = development {
-        authored["package"]["version"] = version.as_str().into();
-        if let Some(dependencies) = authored
-            .get_mut("base_dependencies")
-            .and_then(Value::as_object_mut)
-        {
-            for dependency in dependencies.values_mut() {
-                let package: wamn_package::PackageName = dependency["package"]
-                    .as_str()
-                    .context("base package id")?
-                    .parse()?;
-                let built = bases
-                    .iter()
-                    .find(|base| base.package.id == package)
-                    .with_context(|| format!("base {package} was not built"))?;
-                dependency["version"] = built.package.version.as_str().into();
-                dependency["digest"] = pins[&package].to_string().into();
-            }
+        authored.package.version.clone_from(version);
+        for dependency in authored.base_dependencies.values_mut() {
+            let package = &dependency.package;
+            let built = bases
+                .iter()
+                .find(|base| &base.package.id == package)
+                .with_context(|| format!("base {package} was not built"))?;
+            dependency.version.clone_from(&built.package.version);
+            dependency.digest = pins[package];
         }
     }
     crate::migrations::validate_committed(&source.root, root).await?;
     crate::migrations::validate_history(root).await?;
-    let sql = provisional.load_sql(root)?;
+    let sql = read_sql_sources(
+        root,
+        authored_paths(
+            &provisional.models,
+            provisional
+                .custom_operations
+                .values()
+                .flat_map(|operation| operation.statements.values())
+                .map(|statement| statement.path.as_str()),
+        ),
+    )?;
     let output = package_output(&request.output_root, &provisional.package.id);
     let generation = Generation {
         root,
@@ -220,12 +217,12 @@ pub async fn generate_prepared(
         sources: &sql,
         bases,
     };
-    let input = describe_cache::inputs(root, &source.document, bases, &request.output_root)?;
+    let input = describe_cache::inputs(root, provisional, bases, &request.output_root)?;
     let generated = match request.describe {
         DescribeMode::Cached => {
             let cached = describe_cache::read(&source.root)?;
             let evidence = describe_cache::decode(&cached, input)?;
-            let manifest = typed_manifest(authored, &evidence.statements)?;
+            let manifest = apply_statement_types(authored, &evidence.statements)?;
             generate_from_evidence(&generation, manifest, evidence, None).await?
         }
         DescribeMode::Refresh(url) | DescribeMode::Check(url) => {
@@ -244,8 +241,7 @@ pub async fn generate_prepared(
                     "generated history changed; run wamn build --refresh-describe"
                 );
                 // Verify the final migration sequence and record the evidence it produces.
-                let input =
-                    describe_cache::inputs(root, &source.document, bases, &request.output_root)?;
+                let input = describe_cache::inputs(root, provisional, bases, &request.output_root)?;
                 built = generate_live(
                     url,
                     &generation,
@@ -296,7 +292,7 @@ pub async fn generate_prepared(
         }
     }
     let canonical = canonical_json_bytes(&serde_json::to_value(&manifest)?);
-    crate::fingerprint::invalidate(&output)?;
+    fingerprint::invalidate(&output)?;
     let outputs = write_outputs(&output, &canonical, &files)?;
     Ok((manifest, outputs))
 }
@@ -356,7 +352,7 @@ fn snapshot_source(root: &Path) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
 
 fn source_paths(root: &Path) -> Result<Vec<PathBuf>> {
     ensure!(
-        !root.join("wamn.json").exists(),
+        !root.join(COMPILED_MANIFEST_NAME).exists(),
         "{}: author the package in wamn.k",
         root.display()
     );
@@ -437,20 +433,11 @@ struct Generation<'a> {
     bases: &'a [PackageManifest],
 }
 
-fn typed_manifest(
-    mut authored: Value,
-    descriptions: &BTreeMap<String, DescribedStatement>,
-) -> Result<PackageManifest> {
-    apply_statement_types(&mut authored, descriptions)?;
-    PackageManifest::parse_authored(&serde_json::to_vec(&authored)?)
-        .context("parse the typed manifest")
-}
-
 async fn generate_live(
     server: &str,
     generation: &Generation<'_>,
-    provisional: &ManifestSources,
-    authored: &Value,
+    provisional: &AuthoredManifest,
+    authored: &AuthoredManifest,
     input: Digest,
     output_root: &Path,
 ) -> Result<Generated> {
@@ -475,16 +462,14 @@ async fn generate_live(
             .iter()
             .map(|source| (source.path().to_owned(), bytes_sha256(source.bytes())))
             .collect();
-        let manifest = typed_manifest(authored.clone(), &described)?;
+        let manifest = apply_statement_types(authored.clone(), &described)?;
         let catalog = introspect_with_manifest(url, &manifest, &sql).await?;
-        let columns = build_database::ordered_columns(url, &manifest).await?;
         let evidence = Evidence {
             inputs: input,
             postgres,
             catalog,
             statements: described,
             sql: sql_digests,
-            columns,
         };
         generate_from_evidence(generation, manifest, evidence, Some(url)).await
     }
@@ -521,19 +506,18 @@ async fn generate_from_evidence(
     let catalog = &evidence.catalog;
     crate::generate::derive_model(catalog, &mut manifest, &authored_sql, bases)
         .context("derive the statement relations")?;
-    let canonical = canonical_json_bytes(&serde_json::to_value(&manifest)?);
-    for warning in missing_paged_query_indexes(catalog, &manifest, &evidence.columns)? {
+    for warning in missing_paged_query_indexes(catalog, &manifest)? {
         eprintln!("warning: {warning}");
     }
     for (name, operation) in &manifest.custom_operations {
         if let Some(source) = &operation.feed_source {
-            for warning in crate::feed::missing_indexes(catalog, name, source) {
+            for warning in crate::feed::missing_indexes(catalog, name, source)? {
                 eprintln!("warning: {warning}");
             }
         }
     }
-    let mut verdicts = crate::StatementTransactionality::default();
-    let input = crate::GenerationInput::new(catalog, &canonical, &authored_sql, &verdicts);
+    let mut verdicts = StatementTransactionality::default();
+    let input = GenerationInput::new(catalog, &authored_sql, &verdicts);
     let corpus = crate::generate::sql_corpus(&input, &manifest)?;
     if let Some(url) = live {
         let remaining = corpus
@@ -560,13 +544,9 @@ async fn generate_from_evidence(
             "stale describe entry for {path}; run wamn build --refresh-describe"
         );
     }
-    ensure!(
-        evidence.columns.keys().eq(manifest.models.keys()),
-        "describe cache has missing or extra history column facts; run wamn build --refresh-describe"
-    );
     verdicts.described = std::mem::take(&mut evidence.statements);
-    let input = crate::GenerationInput::new(catalog, &canonical, &authored_sql, &verdicts)
-        .with_output_paths(output, output);
+    let input =
+        GenerationInput::new(catalog, &authored_sql, &verdicts).with_output_paths(output, output);
     let mut package = crate::generate::generate_described(&input, &manifest, &corpus)?;
     evidence.statements = verdicts.described;
     manifest.compiled_operations = package.take_operations();
@@ -587,7 +567,7 @@ async fn generate_from_evidence(
         .into_iter()
         .map(|(path, bytes)| (path, bytes.to_vec()))
         .collect::<BTreeMap<_, _>>();
-    let history = crate::history::render(root, &manifest, &evidence.columns).await?;
+    let history = crate::history::render(root, &manifest, catalog).await?;
     let migrations = crate::history::migrations(root, &history).await?;
     let mut appended_history = false;
     for (relative, bytes) in &migrations {
@@ -615,10 +595,6 @@ async fn generate_from_evidence(
 fn missing_paged_query_indexes(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
-    columns: &BTreeMap<
-        wamn_package::manifest::source_name::SourceName,
-        Vec<crate::history::RelationColumn>,
-    >,
 ) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for (model_name, model) in &manifest.models {
@@ -635,49 +611,34 @@ fn missing_paged_query_indexes(
                 "{model_name}.query"
             ))?,
         )?;
-        let pagination = query
-            .pagination
-            .as_ref()
-            .with_context(|| format!("{operation} requires keyset pagination"))?;
         let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == model.schema && table.name() == model.table)
+            .table(model.schema.as_str(), model.table.as_str())
             .with_context(|| {
                 format!(
                     "{operation} references unknown {}.{}",
                     model.schema, model.table
                 )
             })?;
-        let mut fields = BTreeSet::from([pagination.default_sort.field.as_str()]);
+        let mut fields = BTreeSet::from([model.default_sort.field.as_str()]);
         if let Some(sort) = &query.sort {
             fields.extend(sort.fields.iter().map(String::as_str));
         }
-        let tie_breaker = pagination.tie_breaker.field.as_str();
         for field in fields {
+            if field == ID_FIELD && crate::key::primary_key(table) == Some(field) {
+                continue;
+            }
             if table.indexes().iter().any(|index| {
                 let [first, second] = index.columns() else {
                     return false;
                 };
                 first.name() == field
-                    && second.name() == tie_breaker
+                    && second.name() == ID_FIELD
                     && first.direction() == second.direction()
             }) {
                 continue;
             }
-            let columns = columns
-                .get(model_name)
-                .context("missing ordered columns")?
-                .iter()
-                .filter(|column| column.name == field || column.name == tie_breaker)
-                .map(|column| column.name.clone())
-                .collect::<Vec<_>>();
-            let name = authored_object_name(table.name(), &columns, "idx");
             warnings.push(format!(
-                "{operation} on {}.{} has no index for ORDER BY ({field}, {tie_breaker}). \
-                 Add to the package's migrations: CREATE INDEX {name} ON {}.{} ({field}, {tie_breaker});",
-                table.schema(),
-                table.name(),
+                "{operation} has no index on {}.{} ({field}, {ID_FIELD})",
                 table.schema(),
                 table.name(),
             ));
@@ -686,136 +647,100 @@ fn missing_paged_query_indexes(
     Ok(warnings)
 }
 
-fn set_statement_paths(document: &mut Value) -> Result<()> {
-    let Some(operations) = document
-        .get_mut("custom_operations")
-        .and_then(Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    for (operation_name, operation) in operations {
-        let local_name: wamn_package::local_operation::LocalOperation = operation_name.parse()?;
-        let (group, local) = local_name
+fn set_statement_paths(manifest: &mut AuthoredManifest) -> Result<()> {
+    for (name, operation) in &mut manifest.custom_operations {
+        let (group, local) = name
             .as_str()
             .split_once('.')
             .context("custom operation group and name")?;
-        let directory = if operation["type"] == "projection" {
+        let directory = if operation.type_ == OperationType::Projection {
             "query"
         } else {
             "command"
         };
-        if let Some(statements) = operation
-            .get_mut("statements")
-            .and_then(Value::as_object_mut)
-        {
-            for (name, statement) in statements {
-                let name: wamn_package::manifest::source_name::SourceName = name.parse()?;
-                statement["path"] = format!("{directory}/{group}/{local}/{name}.sql").into();
-            }
+        for (name, statement) in &mut operation.statements {
+            statement.path = format!("{directory}/{group}/{local}/{name}.sql");
         }
     }
     Ok(())
 }
 
 pub(crate) fn apply_statement_types(
-    document: &mut Value,
+    manifest: AuthoredManifest,
     descriptions: &BTreeMap<String, DescribedStatement>,
-) -> Result<()> {
-    let Some(operations) = document
-        .get_mut("custom_operations")
-        .and_then(Value::as_object_mut)
-    else {
-        return Ok(());
-    };
-    for (operation_name, operation) in operations {
-        let operation = operation.as_object_mut().context("custom operation")?;
-        let Some(statements) = operation.remove("statements") else {
-            continue;
-        };
-        let request = operation["input"]["fields"]
-            .as_array()
-            .context("WIT input fields")?;
-        let Value::Object(mut statements) = statements else {
-            bail!("custom statements must be an object");
-        };
-        for (name, statement) in &mut statements {
-            let path = statement["path"].as_str().context("statement path")?;
-            let at = format!("{operation_name}.{name} ({path})");
-            let described = descriptions
-                .get(path)
-                .with_context(|| format!("{at}: no SQLx description"))?;
-            let binds = statement["binds"]
-                .as_array()
-                .context("statement bind names")?;
-            ensure!(
-                binds.len() == described.parameters.len(),
-                "{at}: KCL has {} binds and SQLx describes {}",
-                binds.len(),
-                described.parameters.len()
-            );
-            let mut parameters = Vec::with_capacity(binds.len());
-            for (bind, type_name) in binds.iter().zip(&described.parameters) {
-                let bind = bind.as_str().context("bind name")?;
-                let ty = column_type(type_name).with_context(|| {
-                    format!("{at}: unsupported bind type {type_name} for {bind}")
-                })?;
-                let mut fields = request.iter().filter(|field| {
-                    field["path"]
-                        .as_str()
-                        .is_some_and(|path| path.rsplit('.').next() == Some(bind))
-                });
-                let nullable = if let Some(field) = fields.next() {
-                    ensure!(
-                        fields.next().is_none(),
-                        "{at}: bind {bind} matches more than one WIT input field"
-                    );
-                    ensure!(
-                        field["type"] == ty.as_str(),
-                        "{at}: bind {bind} has WIT type {} and SQLx type {}",
-                        field["type"],
-                        ty.as_str()
-                    );
-                    field["nullable"] == true
-                } else {
-                    false
-                };
-                parameters.push(json!({"name": bind, "type": ty, "nullable": nullable}));
-            }
-            let mut row = Vec::with_capacity(described.columns.len());
-            for column in &described.columns {
-                let (column_name, nullable) = column
-                    .contract()
-                    .with_context(|| format!("{at}: column {}", column.name))?;
-                let ty = crate::describe::result_type(&column.type_name).with_context(|| {
-                    format!(
-                        "{at}: unsupported result type {} for {column_name}",
-                        column.type_name
-                    )
-                })?;
-                let nullable = nullable.with_context(|| format!("{at}: SQLx cannot infer nullability. Add a ! or ? to the SQL alias for {column_name}"))?;
-                row.push(json!({"name": column_name, "type": ty, "nullable": nullable}));
-            }
-            let statement = statement.as_object_mut().context("statement object")?;
-            statement.remove("binds");
-            statement.insert("parameters".into(), parameters.into());
-            statement.insert("row".into(), row.into());
+) -> Result<PackageManifest> {
+    manifest.into_described(|operation, name, statement, request| {
+        let path = &statement.path;
+        let at = format!("{operation}.{name} ({path})");
+        let described = descriptions
+            .get(path)
+            .with_context(|| format!("{at}: no SQLx description"))?;
+        ensure!(
+            statement.binds.len() == described.parameters.len(),
+            "{at}: KCL has {} binds and SQLx describes {}",
+            statement.binds.len(),
+            described.parameters.len()
+        );
+        let mut parameters = Vec::with_capacity(statement.binds.len());
+        for (bind, type_name) in statement.binds.into_iter().zip(&described.parameters) {
+            let ty = postgres_type(type_name)
+                .with_context(|| format!("{at}: unsupported bind type {type_name} for {bind}"))?;
+            let mut fields = request
+                .iter()
+                .filter(|field| field.path.rsplit('.').next() == Some(bind.as_str()));
+            let nullable = if let Some(field) = fields.next() {
+                ensure!(
+                    fields.next().is_none(),
+                    "{at}: bind {bind} matches more than one WIT input field"
+                );
+                ensure!(
+                    field.ty == ty,
+                    "{at}: bind {bind} has WIT type {} and SQLx type {}",
+                    field.ty.as_str(),
+                    ty.as_str()
+                );
+                field.nullable
+            } else {
+                false
+            };
+            parameters.push(StaticSqlValueDeclaration { name: bind, ty, nullable });
         }
-        operation.insert("statements".into(), statements.into());
-    }
-    Ok(())
+        let mut row = Vec::with_capacity(described.columns.len());
+        for column in &described.columns {
+            let (column_name, nullable) = column
+                .contract()
+                .with_context(|| format!("{at}: column {}", column.name))?;
+            let ty = postgres_type(&column.type_name).with_context(|| {
+                format!("{at}: unsupported result type {} for {column_name}", column.type_name)
+            })?;
+            let nullable = nullable.with_context(|| format!("{at}: SQLx cannot infer nullability. Add a ! or ? to the SQL alias for {column_name}"))?;
+            let name = column_name.parse().with_context(|| format!("{at}: column {column_name}"))?;
+            row.push(StaticSqlValueDeclaration { name, ty, nullable });
+        }
+        Ok(StaticSqlStatementDeclaration {
+            path: statement.path,
+            fetch: statement.fetch,
+            parameters,
+            row,
+        })
+    })
 }
 
-/// Migrate the verification database to the package's dependency closure: the
+/// Migrate the verification database for the package and its bases. Apply the
 /// base packages' migrations first, then the package's, then the history
 /// tables of the relations the package keeps a log of.
 async fn migrate(
     database_url: &str,
     package_root: &Path,
-    manifest: &ManifestSources,
+    manifest: &AuthoredManifest,
     bases: &[PackageManifest],
     output_root: &Path,
 ) -> Result<()> {
-    let mut schemas = manifest.schemas();
+    let mut schemas = manifest
+        .models
+        .values()
+        .map(|model| model.schema.to_string())
+        .collect::<Vec<_>>();
     let mut base_directories = Vec::new();
     for base in bases {
         schemas.extend(base.models.values().map(|model| model.schema.to_string()));
@@ -859,67 +784,4 @@ fn write_outputs(
         .into_iter()
         .map(|(path, bytes)| (path, bytes_sha256(bytes)))
         .collect())
-}
-
-/// Source metadata used before the database describes statement values.
-#[derive(Debug, serde::Deserialize)]
-struct ManifestSources {
-    package: wamn_package::manifest::PackageIdentity,
-    #[serde(default)]
-    base_dependencies: BTreeMap<
-        wamn_package::manifest::source_name::SourceName,
-        wamn_package::manifest::BaseDependencyRequirement,
-    >,
-    models: BTreeMap<
-        wamn_package::manifest::source_name::SourceName,
-        wamn_package::manifest::ModelDeclaration,
-    >,
-    #[serde(default)]
-    custom_operations: BTreeMap<String, OperationSources>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct OperationSources {
-    #[serde(default)]
-    statements: BTreeMap<String, StatementSource>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct StatementSource {
-    path: String,
-}
-
-impl ManifestSources {
-    fn from_document(document: &Value) -> Result<Self> {
-        Ok(serde::Deserialize::deserialize(document)?)
-    }
-
-    fn schemas(&self) -> Vec<String> {
-        self.models
-            .values()
-            .map(|model| model.schema.to_string())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
-    fn load_sql(&self, root: &Path) -> Result<Vec<crate::materialize::SourceFile>> {
-        let paths = self
-            .models
-            .values()
-            .flat_map(|model| model.operations.values())
-            .filter_map(|operation| operation.authored_sql.as_ref())
-            .flat_map(|sql| {
-                std::iter::once(sql.default.as_str())
-                    .chain(sql.variants.iter().map(|variant| variant.path.as_str()))
-            })
-            .chain(
-                self.custom_operations
-                    .values()
-                    .flat_map(|operation| operation.statements.values())
-                    .map(|statement| statement.path.as_str()),
-            )
-            .collect::<BTreeSet<_>>();
-        crate::materialize::read_sql_sources(root, paths)
-    }
 }

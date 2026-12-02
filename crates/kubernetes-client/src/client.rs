@@ -1,6 +1,6 @@
 //! Kubernetes client configuration and shared resource access.
 
-use crate::{Error, ErrorType, failure};
+use crate::{Error, failure};
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -81,18 +81,6 @@ impl KubernetesApi {
         Self::from_config_with_body_limit(cluster_config()?, body_limit)
     }
 
-    pub(crate) fn host_credential_secrets() -> anyhow::Result<Api<Secret>> {
-        let mut config = Config::incluster().context("load in-cluster credential configuration")?;
-        config.default_retry = false;
-        let namespace = config.default_namespace.clone();
-        let client = Client::try_from(config).context("build in-cluster credential client")?;
-        Ok(Api::namespaced(client, &namespace))
-    }
-
-    pub(crate) fn into_secrets(self) -> Api<Secret> {
-        Api::namespaced(self.client, &self.namespace)
-    }
-
     pub fn client(&self) -> Client {
         self.client.clone()
     }
@@ -167,32 +155,6 @@ impl KubernetesApi {
         Ok(tokio::time::timeout(REQUEST_TIMEOUT, secrets.get(name)).await??)
     }
 
-    /// Read the data of a named ConfigMap.
-    pub async fn config_map_data(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-        let maps = Api::<ConfigMap>::namespaced(self.client(), &self.namespace);
-        let map = tokio::time::timeout(REQUEST_TIMEOUT, maps.get(name)).await??;
-        Ok(map.data.unwrap_or_default())
-    }
-
-    /// Merge the supplied data keys into a named ConfigMap.
-    pub async fn merge_config_map_data(
-        &self,
-        name: &str,
-        data: serde_json::Value,
-    ) -> anyhow::Result<()> {
-        let maps = Api::<ConfigMap>::namespaced(self.client(), &self.namespace);
-        let patch = serde_json::json!({"data": data});
-        tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            maps.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
-        )
-        .await??;
-        Ok(())
-    }
-
     /// Read a public root from the named ConfigMap in the selected namespace.
     ///
     /// # Errors
@@ -240,9 +202,11 @@ impl KubernetesApi {
 
 fn cluster_config() -> Result<Config, Error> {
     if std::env::var_os("KUBERNETES_SERVICE_HOST").is_none() {
-        let mut error = failure("read endpoint", "k8s", std::env::VarError::NotPresent);
-        error.type_ = Some(ErrorType::NoCluster);
-        return Err(error);
+        return Err(failure(
+            "read endpoint",
+            "k8s",
+            std::env::VarError::NotPresent,
+        ));
     }
     Config::incluster().map_err(|error| failure("load ServiceAccount configuration", "k8s", error))
 }
@@ -373,46 +337,6 @@ pub fn ready(object: &DynamicObject) -> bool {
                 .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
         })
 }
-
-/// Delete a resource by name, optionally waiting for the deleted UID to disappear.
-pub async fn delete_named<K>(api: &Api<K>, name: &str, wait: bool) -> anyhow::Result<bool>
-where
-    K: Clone + std::fmt::Debug + DeserializeOwned + Resource,
-{
-    use kube::api::{DeleteParams, PropagationPolicy};
-
-    let params = DeleteParams {
-        propagation_policy: Some(PropagationPolicy::Background),
-        ..DeleteParams::default()
-    };
-    let uid = match api.delete(name, &params).await {
-        Ok(reply) => reply.either(
-            |mut object| object.meta_mut().uid.take(),
-            |status| {
-                status
-                    .details
-                    .map(|details| details.uid)
-                    .filter(|uid| !uid.is_empty())
-            },
-        ),
-        Err(error) if status_matches(&error, 404, "NotFound") => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    if wait {
-        // Preserve the default deletion deadline and wait only for the deleted object.
-        wait_named(api, name, Duration::from_hours(168), |object| {
-            let absent = object.is_none_or(|object| {
-                uid.as_ref()
-                    .is_some_and(|uid| object.meta().uid.as_ref() != Some(uid))
-            });
-            Ok(absent.then_some(()))
-        })
-        .await?;
-    }
-    Ok(true)
-}
-
-pub const APPLY_MANAGER: &str = "wamn";
 
 /// Borrow a decoded entry from a Kubernetes Secret.
 pub fn secret_entry<'a>(secret: &'a Secret, key: &str) -> anyhow::Result<&'a [u8]> {

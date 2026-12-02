@@ -1,6 +1,6 @@
-# Edge box
+# Edge device
 
-These commands operate `wamn-edge` on its box. [Building](building.md#the-edge-box-binary) builds the binary, and [the edge architecture](../architecture/edge.md) holds its behavior.
+Run the `wamn-edge` commands on the edge device. See [building the binary](building.md#the-edge-device-binary) and [edge architecture](../architecture/edge.md).
 
 ## Serve
 
@@ -11,23 +11,24 @@ wamn-edge --config <path>
 ```
 
 Without `--config`, `WAMN_EDGE_CONFIG` names the file. [`edge.example.toml`](../../services/edge/edge.example.toml) shows every key.
-The `[target]` keys `org`, `project`, and `env` name the environment of the box.
-The device also accepts `WAMN_ORG` and `WAMN_PROJECT` for these two keys.
-The environment has no variable. The edge reads it only from the file.
+The `[target]` keys `org`, `project`, and `env` name the environment of the device.
 The release names no environment key.
 The edge derives `project_env_key` as `<org>--<env>--<project>` from that coordinate.
+Send SIGINT or SIGTERM to stop the edge after the current device call finishes.
 
 ## Read the status of a running edge
 
-Run this command on the box while the edge runs:
+Run this command on the device while the edge runs:
 
 ```bash
 wamn-edge --config <path> status
 ```
 
-The command reads `status.sock` in the directory of the run-state file. It prints the start time, the dropped frames, the credential failures of the forward, whether the forward stopped, the pending sample count, and one line per refused sample. If the forward stopped, renew the token file and restart the edge.
+The command reads `status.sock` in the directory of the run-state file. It prints the start time, dropped frames, and failed device calls. It also prints credential failures and whether the forward stopped. It reports the pending sample count and one line per refused sample.
 
-A process on the box can also read the JSON answer. With the run-state path of `edge.example.toml`, the command is:
+If the forward stops, read the edge log. After a 404 or 405 response, correct the forward URL. After repeated credential failures, renew the token file. Restart the edge to forward the pending samples.
+
+A process on the device can also read the JSON answer. Use this command with the run-state path in `edge.example.toml`.
 
 ```bash
 curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
@@ -35,15 +36,21 @@ curl --unix-socket /var/lib/wamn-edge/status.sock http://localhost/status
 
 ## Resolve refused samples
 
+The edge counts HTTP 5xx, 408, and 429 statuses even if it cannot read the response body.
+It also counts an HTTP 200 response that omits the sample's request element.
+After 20 such responses, the edge refuses the sample and proceeds to the next one.
+Timeouts and connection errors alone update the sample's last error without increasing its attempt count.
+Credential failures and HTTP 404 or 405 also leave the sample's attempt count unchanged.
+
 Stop the edge first, because a running edge holds the run-state file.
-After opening the store, the command waits for its SQLite connection to close before it returns.
+After opening the store, the command waits up to 30 seconds for its SQLite connection to close.
 
 ```bash
 wamn-edge --config <path> samples list
-wamn-edge --config <path> samples resolve <sample_key> <basis>
+wamn-edge --config <path> samples resolve <sample_key>
 ```
 
-`<basis>` is `external-evidence`, `counterparty-confirmation` or `operator-judgment`.
+The resolve command deletes the sample and its claim.
 
 ## Serve the cluster web edge
 
@@ -57,14 +64,9 @@ TLS for browser traffic terminates at ingress.
 
 ```bash
 wamn-web --settings <path>
-wamn-web --settings <path> probe
 ```
 
-Web watches Service and Namespace metadata and keeps its route table in memory.
+Web watches Services with the `wamn.dev/web-release=true` label and Namespaces with the `wamn.dev/org-name` label.
+It keeps its route table in memory.
 It serves HTTP 503 for routes until both initial lists finish. The `/healthz` endpoint stays available.
 If a watch ends, web keeps its routes while it requests a fresh list.
-The probe lists the same metadata once.
-For each route with a browser bundle, it requests the index and `config.json` through the local listener.
-It uses the app mount for application bundles and the host root for the org bundle.
-The probe requires HTTP 200 for both files.
-It also sends `HEAD` to the mounted `api/health` of each app bundle and requires a successful status.

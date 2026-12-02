@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.workerSettingsName | quote }}
+  namespace: {{ .Values.namespace | quote }}
+data:
+  settings.json: {{ .Values.workerSettings | toJson | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.postgresSettingsName | quote }}
+  namespace: {{ .Values.namespace | quote }}
+data: {{- toYaml .Values.postgresSettings | nindent 2 }}

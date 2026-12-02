@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::{HeldOperationGrants, ProjectPat, held_grants};
 use anyhow::Context as _;
 use moka::sync::Cache;
-use wamn_app::app_config::AppConfig;
+use wamn_app::app_config::{AppConfig, MAX_GRANT_CACHE_SECONDS};
 use wamn_authority::auth_cache::PrincipalGrants;
 use wamn_connection::connection_credentials::{ConnectionCredentials, CredentialReader};
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionCache, ConnectionFacts};
@@ -49,13 +49,16 @@ struct Expiry;
 /// Bound the host memory occupied by positive admission facts.
 const MAX_AUTHORIZATION_ENTRIES: u64 = 1024;
 
+/// Cache connection answers for one minute even when grant caching is off.
+const CONNECTION_CACHE_LIFETIME: Duration = Duration::from_secs(60);
+
 impl moka::Expiry<Key, Answer> for Expiry {
     fn expire_after_create(&self, key: &Key, _value: &Answer, _now: Instant) -> Option<Duration> {
         Some(key.lifetime)
     }
 }
 
-/// One local cache; the project lifetime applies equally to every admitted fact.
+/// One local cache for grant and connection facts with separate lifetimes.
 pub struct Authorization {
     postgres: Arc<WamnPostgres>,
     envelope: Option<Arc<wamn_envelope::encryption::Envelope>>,
@@ -89,17 +92,14 @@ impl Authorization {
         }
     }
 
-    /// Share one credential store and cache across application workloads.
-    pub fn with_credential_store(mut self, store: CredentialReader) -> Self {
-        self.credentials = Some(Arc::new(store));
-        self
-    }
-
-    /// Supply the envelope used for OAuth credentials.
+    /// Share the envelope for credentials and OAuth tokens across application workloads.
     pub fn with_oauth_encryption(
         mut self,
         envelope: Option<Arc<wamn_envelope::encryption::Envelope>>,
     ) -> Self {
+        self.credentials = envelope
+            .as_ref()
+            .map(|envelope| Arc::new(CredentialReader::new(Arc::clone(envelope))));
         self.envelope = envelope;
         self
     }
@@ -108,7 +108,7 @@ impl Authorization {
         let lifetimes = self
             .lifetimes
             .read()
-            .expect("authorization lifetimes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (configured_project, lifetime) = lifetimes
             .get(key)
             .context("application cache lifetime is not configured")?;
@@ -120,8 +120,12 @@ impl Authorization {
     }
 
     fn key(&self, project: &ProjectId, key: &ProjectEnvKey, fact: Fact) -> anyhow::Result<Key> {
+        let grant_lifetime = self.lifetime(project, key)?;
         Ok(Key {
-            lifetime: self.lifetime(project, key)?,
+            lifetime: match fact {
+                Fact::Connection(_) => CONNECTION_CACHE_LIFETIME,
+                _ => grant_lifetime,
+            },
             project_env: key.clone(),
             fact,
         })
@@ -129,10 +133,14 @@ impl Authorization {
 
     /// Register the cache lifetime for the application workload.
     pub fn configure_app(&self, app: &AppConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            app.grant_cache_seconds <= MAX_GRANT_CACHE_SECONDS,
+            "grant-cache-seconds must be between 0 and {MAX_GRANT_CACHE_SECONDS}"
+        );
         let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
         self.lifetimes
             .write()
-            .expect("authorization lifetimes lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 key,
                 (
@@ -180,6 +188,7 @@ impl Authorization {
         read_guest_grants(&self.postgres, project, key, principal).await
     }
 
+    /// Read a role's permissions for the active workflow user.
     pub async fn workflow_role_permissions(
         &self,
         project: &ProjectId,
@@ -191,12 +200,15 @@ impl Authorization {
                 Ok(sqlx::query_scalar::<_, Vec<String>>(
                     "SELECT ARRAY(SELECT permission FROM platform.permission WHERE role_name = r.name)
                        FROM platform.role AS r
-                      WHERE r.name = $1 AND r.active AND EXISTS (
+                      WHERE r.name = $1 AND r.active
+                        AND $2 = wamn_authority.platform_principal($3)
+                        AND EXISTS (
                           SELECT 1 FROM platform.\"user\" WHERE id = $2 AND active
                       )",
                 )
                 .bind(role)
                 .bind(uuid::Uuid::from(*principal))
+                .bind(wamn_identity_protocol::WORKFLOW_USER_NAME)
                 .fetch_optional(connection)
                 .await?)
             })
@@ -255,57 +267,20 @@ impl Authorization {
         }
         Ok(principal)
     }
-}
 
-impl ConnectionCache for Authorization {
-    fn bind_app(&self, workload: &str, app: &Arc<AppConfig>) -> anyhow::Result<()> {
+    /// Register the application configuration for a workload.
+    pub fn bind_app(&self, workload: &str, app: &Arc<AppConfig>) -> anyhow::Result<()> {
         self.configure_app(app)?;
-        let mut apps = self.apps.write().expect("application facts lock poisoned");
+        let mut apps = self
+            .apps
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         apps.retain(|_, app| app.strong_count() != 0);
         apps.insert(workload.to_owned(), Arc::downgrade(app));
         Ok(())
     }
 
-    fn get(&self, project: &ProjectEnvKey, id: &uuid::Uuid) -> Option<Arc<ConnectionAnswer>> {
-        let (name, _) = self
-            .lifetimes
-            .read()
-            .expect("authorization lifetimes lock poisoned")
-            .get(project)?
-            .clone();
-        let key = self.key(&name, project, Fact::Connection(*id)).ok()?;
-        match self.answers.get(&key)? {
-            Answer::Connection(answer) => Some(answer),
-            _ => None,
-        }
-    }
-    fn insert(&self, project: &ProjectEnvKey, id: uuid::Uuid, answer: Arc<ConnectionAnswer>) {
-        let configured = self
-            .lifetimes
-            .read()
-            .expect("authorization lifetimes lock poisoned")
-            .get(project)
-            .cloned();
-        if let Some((name, _)) = configured
-            && let Ok(key) = self.key(&name, project, Fact::Connection(id))
-        {
-            self.answers.insert(key, Answer::Connection(answer));
-        }
-    }
-    fn invalidate(&self, project: &ProjectEnvKey, id: &uuid::Uuid) {
-        let configured = self
-            .lifetimes
-            .read()
-            .expect("authorization lifetimes lock poisoned")
-            .get(project)
-            .cloned();
-        if let Some((name, _)) = configured
-            && let Ok(key) = self.key(&name, project, Fact::Connection(*id))
-        {
-            self.answers.invalidate(&key);
-        }
-    }
-    fn integration(
+    pub fn integration(
         self: Arc<Self>,
         workload: &str,
         id: &uuid::Uuid,
@@ -314,7 +289,7 @@ impl ConnectionCache for Authorization {
         let app = self
             .apps
             .read()
-            .expect("application facts lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(workload)
             .and_then(Weak::upgrade)
             .context("integration workload is not configured")?;
@@ -328,14 +303,15 @@ impl ConnectionCache for Authorization {
             .context("integration connection undeclared")?;
         self.facts(app)
     }
-    fn project_facts(
+
+    pub(crate) fn project_facts(
         self: Arc<Self>,
         project: &ProjectEnvKey,
     ) -> anyhow::Result<Arc<ConnectionFacts>> {
         let app = self
             .apps
             .read()
-            .expect("application facts lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter_map(Weak::upgrade)
             .find(|app| {
@@ -344,12 +320,13 @@ impl ConnectionCache for Authorization {
             .context("project is not configured")?;
         self.facts(app)
     }
-    fn facts(self: Arc<Self>, app: Arc<AppConfig>) -> anyhow::Result<Arc<ConnectionFacts>> {
+
+    /// Create a connection reader for the application.
+    pub fn facts(self: Arc<Self>, app: Arc<AppConfig>) -> anyhow::Result<Arc<ConnectionFacts>> {
         self.configure_app(&app)?;
         let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
         Ok(Arc::new(
             ConnectionFacts::new(
-                Arc::default(),
                 Arc::new(ConnectionCredentials::for_org(
                     &app.org,
                     self.credentials.as_ref().map(Arc::clone),
@@ -362,5 +339,47 @@ impl ConnectionCache for Authorization {
             .with_oauth_encryption(self.envelope.as_ref().map(Arc::clone))
             .with_cache(self, app),
         ))
+    }
+}
+
+impl ConnectionCache for Authorization {
+    fn get(&self, project: &ProjectEnvKey, id: &uuid::Uuid) -> Option<Arc<ConnectionAnswer>> {
+        let (name, _) = self
+            .lifetimes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(project)?
+            .clone();
+        let key = self.key(&name, project, Fact::Connection(*id)).ok()?;
+        match self.answers.get(&key)? {
+            Answer::Connection(answer) => Some(answer),
+            _ => None,
+        }
+    }
+    fn insert(&self, project: &ProjectEnvKey, id: uuid::Uuid, answer: Arc<ConnectionAnswer>) {
+        let configured = self
+            .lifetimes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(project)
+            .cloned();
+        if let Some((name, _)) = configured
+            && let Ok(key) = self.key(&name, project, Fact::Connection(id))
+        {
+            self.answers.insert(key, Answer::Connection(answer));
+        }
+    }
+    fn invalidate(&self, project: &ProjectEnvKey, id: &uuid::Uuid) {
+        let configured = self
+            .lifetimes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(project)
+            .cloned();
+        if let Some((name, _)) = configured
+            && let Ok(key) = self.key(&name, project, Fact::Connection(*id))
+        {
+            self.answers.invalidate(&key);
+        }
     }
 }

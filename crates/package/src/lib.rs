@@ -12,16 +12,17 @@ mod package;
 pub mod package_schema;
 pub mod package_version;
 mod palette;
+pub mod record_history;
 pub mod registered_operation;
 mod route_identity;
 pub mod row_operation;
 pub mod schema;
 mod signed_file_read;
+mod text_name;
 
 pub use attachment::{
-    AttachmentAuthPolicy, AttachmentTarget, AttachmentType, INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL,
-    NO_AUTHENTICATION_MODE, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE,
-    ServingAttachment, parse_attachment_auth_policy,
+    AttachmentAuthPolicy, INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL, PAT_AUTHENTICATION_MODE,
+    RouteAuthModes, SESSION_AUTHENTICATION_MODE, ServingAttachment, parse_attachment_auth_policy,
 };
 pub use component_declaration::{
     ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, ComponentDeclaration,
@@ -30,15 +31,15 @@ pub use component_declaration::{
 };
 pub use operation_type::OperationType;
 pub use package::{
-    PackageCoordinate, PackageName, ParsePackageNameError, validate_canonical_operation_for_package,
+    CONTROL_PACKAGE_ID, PackageCoordinate, PackageName, ParsePackageNameError, WORKFLOW_PACKAGE_ID,
+    validate_canonical_operation_for_package,
 };
 pub use palette::{
-    PALETTE_DESCRIPTOR_ANNOTATION, PALETTE_FILE, PALETTE_PACKAGE_ID, PALETTE_PACKAGE_VERSION,
-    palette_package,
+    PALETTE_DESCRIPTOR_ANNOTATION, PALETTE_PACKAGE_ID, PALETTE_PACKAGE_VERSION, palette_package,
 };
 pub use route_identity::{
-    OperationContract, OperationDescription, StatementDescription, StatementValue,
-    operation_contract, operation_token, sealed_operation_reference, split_sealed_operation,
+    OperationContract, OperationDescription, RecordContract, StatementDescription, StatementValue,
+    operation_token, operation_token_from_wit_name, sealed_operation_reference,
 };
 pub use row_operation::RowOperation;
 pub use signed_file_read::{
@@ -46,8 +47,7 @@ pub use signed_file_read::{
     SignedFileReadError, SignedFileReads, SignedFileResultClass,
 };
 
-/// The interface exported by an application data change handler.
-pub const DATA_CHANGE_EXPORT: &str = "wamn:handler/data-change@0.1.0";
+pub use text_name::{is_contract_path, is_snake_name};
 
 /// An invalid package identity or operation reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +63,4 @@ impl std::fmt::Display for PackageIdentityError {
 
 impl std::error::Error for PackageIdentityError {}
 
-pub mod client_fields;
-
-pub mod client_plan;
+pub mod operation_contract;

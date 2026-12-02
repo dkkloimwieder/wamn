@@ -7,8 +7,8 @@ use std::{
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
-/// Select a KCL binary instead of `kcl` on PATH.
-pub const KCL_ENV: &str = "WAMN_KCL";
+use wamn_build_output::AUTHORED_MANIFEST;
+
 /// Compile package authorship in place so relative imports keep their owner.
 pub(crate) fn compile_package(
     directory: &Path,
@@ -16,14 +16,15 @@ pub(crate) fn compile_package(
     source: &str,
 ) -> Result<Vec<u8>> {
     let module = SchemaModule::write("manifest", declaration, source)?;
-    run_kcl(&module, directory, Path::new("wamn.k"))
+    run_kcl(&module, directory, Path::new(AUTHORED_MANIFEST))
 }
 /// Run `kcl` on one file in `directory` against one schema module.
 fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u8>> {
     let kcl = binary()?;
     // A private package cache: kcl prints "waiting for package-cache lock..."
     // to stdout while another run holds the shared one.
-    let output = Command::new(&kcl)
+    let mut command = Command::new(&kcl);
+    command
         .env("KCL_PKG_PATH", module.root.join("packages"))
         .arg("run")
         .arg(file)
@@ -34,9 +35,9 @@ fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u
             module.root.join(&module.name).display()
         ))
         .args(["--format", "json", "--disable_none"])
-        .current_dir(directory)
-        .output()
-        .with_context(|| format!("run {}", kcl.display()))?;
+        .current_dir(directory);
+    let output =
+        crate::command::output(&mut command).with_context(|| format!("run {}", kcl.display()))?;
     if !output.status.success() {
         bail!(
             "compile {}:\n{}",
@@ -48,41 +49,28 @@ fn run_kcl(module: &SchemaModule, directory: &Path, file: &Path) -> Result<Vec<u
     Ok(json.into_bytes())
 }
 
-/// Find executable KCL through the override, pinned installation, then PATH.
+/// Find KCL through `WAMN_KCL` or on `PATH`.
 ///
 /// # Errors
-/// Returns an error if the pin is invalid or the selected command is not executable.
-pub fn binary() -> Result<PathBuf> {
-    let command = if let Some(path) = std::env::var_os(KCL_ENV) {
-        PathBuf::from(path)
-    } else {
-        let pins: toml::Value = toml::from_str(include_str!("../../../mise.toml"))?;
-        let version = pins["tools"]["http:kcl"]["version"]
-            .as_str()
-            .context("KCL version is absent")?;
-        let local = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.tools/kcl")
-            .join(version)
-            .join("kcl");
-        if local.is_file() {
-            local
-        } else {
-            PathBuf::from("kcl")
-        }
-    };
+/// Returns an error if the selected command is unavailable.
+fn binary() -> Result<PathBuf> {
+    let command = std::env::var_os("WAMN_KCL").map_or_else(|| PathBuf::from("kcl"), PathBuf::from);
     let executable = |path: &Path| {
         fs::metadata(path)
             .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
     };
     let path = if command.components().count() == 1 && !command.is_absolute() {
-        let search = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&search)
-            .map(|directory| directory.join(&command))
-            .find(|path| executable(path))
+        std::env::var_os("PATH").and_then(|search| {
+            std::env::split_paths(&search)
+                .map(|directory| directory.join(&command))
+                .find(|path| executable(path))
+        })
     } else {
         executable(&command).then_some(command)
     }
-    .context("KCL is unavailable; run cargo xtask install-kcl or set WAMN_KCL")?;
+    .context(
+        "KCL is unavailable. Run `mise install` and put `kcl` on `PATH`, or set `WAMN_KCL`.",
+    )?;
     std::path::absolute(path).context("resolve the KCL executable path")
 }
 

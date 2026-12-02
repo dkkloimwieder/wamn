@@ -5,6 +5,7 @@
 /// stored in the clear as the index key, the whole string only as a digest.
 pub const PAT_TOKEN_PREFIX: &str = "wamn_pat_";
 
+pub mod issuer;
 pub mod nats;
 pub mod pat_prefix;
 pub mod records;
@@ -13,8 +14,8 @@ pub mod wire;
 pub mod workload_role;
 
 pub use wamn_principal::{
-    PLATFORM_PRINCIPAL_PREFIX, ParseIdentityError, PlatformComponent, PrincipalId, WAMN_NAMESPACE,
-    WORKFLOW_USER_NAME, workflow_user_id,
+    PLATFORM_PRINCIPAL_PREFIX, ParseIdentityError, PlatformComponent, PrincipalId,
+    WORKFLOW_USER_NAME,
 };
 
 /// The built-in role with all served operations.

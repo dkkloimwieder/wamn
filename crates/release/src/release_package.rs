@@ -2,28 +2,28 @@
 //! Publication admits the build's components and pins the stock OCI images.
 
 pub(super) mod plan;
-use plan::{package_coordinate, refuse_workflow_declarations, tar_layer, validate_append};
+use plan::{package_coordinate, tar_layer, validate_append};
 use wamn_package::PackageCoordinate;
-use wamn_package::manifest::PolicyContractState;
 use wamn_package::manifest::deploy::PublishedComponent;
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, bail, ensure};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
-use wamn_oci::package_artifact::registry_credentials::read_registry_credentials;
-use wamn_oci_reference::{OciTag, ParseOciTagError, component_artifact_reference};
+use wamn_oci_reference::{OciTag, component_artifact_reference, parse_component_artifact_base};
 
 use crate::component_declaration::package_declaration;
 use crate::package_artifact::{
     ComponentPublisher, ComponentPush, VerifiedComponent, verify_component,
 };
-use crate::package_source::PackageRoot;
-use wamn_component_policy::ComponentAdmissionEngine;
+use crate::package_source::{PackageRoot, is_migration_path};
+use wamn_component_policy::ComponentAdmission;
 use wamn_digest::bytes_sha256;
 use wamn_oci::package_artifact::{CREATED_ANNOTATION, PulledPackage, Repository, is_dev_tag};
 use wamn_oci::package_artifact::{
@@ -32,12 +32,9 @@ use wamn_oci::package_artifact::{
 };
 
 const TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
-const CREATED_FILE: &str = "artifact-created-at";
 const PACKAGE_ID_ANNOTATION: &str = "wamn.package.id";
 const PACKAGE_VERSION_ANNOTATION: &str = "wamn.package.version";
-const MANIFEST_TITLE: &str = "wamn.json";
 const MIGRATIONS_TITLE: &str = "migrations";
-const MIGRATION_PATHS: [&str; 2] = ["migrations", "history"];
 
 /// The platform packages every package-owned component is admitted with,
 /// beside the packages of its own declared connections.
@@ -46,40 +43,12 @@ const OWNED_PLATFORM_PACKAGES: [&str; 2] = ["wamn:node", "wamn:postgres"];
 /// One package tree packed into its layers and image manifest.
 #[derive(Debug)]
 pub struct PackedPackage {
-    /// Package id from the package manifest.
-    pub package_id: wamn_package::PackageName,
-    /// Package version from the package manifest.
-    pub version: wamn_package::package_version::PackageVersion,
     /// The layers in order.
     pub layers: Vec<PackedLayer>,
     /// The image manifest bytes.
     pub manifest: Vec<u8>,
     /// `sha256:<hex>` of the image manifest bytes: the artifact digest.
     pub digest: wamn_digest::Digest,
-}
-
-impl PackedPackage {
-    /// The artifact tag, `<package_id>-<version>`.
-    ///
-    /// # Errors
-    /// Refuses a coordinate that cannot be used as an OCI tag.
-    pub fn tag(&self) -> Result<OciTag, ParseOciTagError> {
-        format!("{}-{}", self.package_id, self.version).parse()
-    }
-}
-
-/// Pack an unpacked artifact offline, preserving its development timestamp.
-pub fn pack_package(root: &Path) -> anyhow::Result<PackedPackage> {
-    let path = wamn_codegen::package_manifest_path(root);
-    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    let mut packed = pack_layers(bytes, migrations_layer(&migration_files(root)?)?)?;
-    if is_dev_tag(&packed.tag()?) && root.join(CREATED_FILE).is_file() {
-        stamp_created(
-            &mut packed,
-            &std::fs::read_to_string(root.join(CREATED_FILE))?,
-        )?;
-    }
-    Ok(packed)
 }
 
 fn stamp_created(packed: &mut PackedPackage, created: &str) -> anyhow::Result<()> {
@@ -89,22 +58,6 @@ fn stamp_created(packed: &mut PackedPackage, created: &str) -> anyhow::Result<()
     packed.manifest = wamn_digest::canonical_json_bytes(&manifest);
     packed.digest = bytes_sha256(&packed.manifest);
     Ok(())
-}
-
-/// Read the exact authored and generated SQL files that the package carries.
-fn migration_files(root: &Path) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
-    let root = crate::package_source::migration_root(root);
-    let mut files = BTreeMap::new();
-    for path in MIGRATION_PATHS {
-        collect_files(&root, path, &mut files)?;
-    }
-    files
-        .into_iter()
-        .map(|(name, path)| {
-            let data = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            Ok((name, data))
-        })
-        .collect()
 }
 
 fn migrations_layer(entries: &BTreeMap<String, Vec<u8>>) -> anyhow::Result<PackedLayer> {
@@ -121,7 +74,10 @@ fn pack_layers(manifest_bytes: Vec<u8>, migrations: PackedLayer) -> anyhow::Resu
     let layers = vec![
         PackedLayer {
             media_type: PACKAGE_MANIFEST_MEDIA_TYPE.to_owned(),
-            annotations: BTreeMap::from([(TITLE_ANNOTATION.to_owned(), MANIFEST_TITLE.to_owned())]),
+            annotations: BTreeMap::from([(
+                TITLE_ANNOTATION.to_owned(),
+                COMPILED_MANIFEST_NAME.to_owned(),
+            )]),
             bytes: manifest_bytes,
         },
         migrations,
@@ -138,45 +94,10 @@ fn pack_layers(manifest_bytes: Vec<u8>, migrations: PackedLayer) -> anyhow::Resu
         Some(&annotations),
     );
     Ok(PackedPackage {
-        package_id,
-        version,
         digest: bytes_sha256(&manifest),
         layers,
         manifest,
     })
-}
-
-/// Add every regular file under `relative` to `files`, keyed by its path
-/// relative to `root` with `/` separators.
-fn collect_files(
-    root: &Path,
-    relative: &str,
-    files: &mut BTreeMap<String, PathBuf>,
-) -> anyhow::Result<()> {
-    let path = root.join(relative);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
-    };
-    if metadata.is_file() {
-        files.insert(relative.to_owned(), path);
-    } else if metadata.is_dir() {
-        for entry in std::fs::read_dir(&path).with_context(|| format!("read {}", path.display()))? {
-            let entry = entry.with_context(|| format!("read {}", path.display()))?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|name| anyhow::anyhow!("{} is not UTF-8", name.to_string_lossy()))?;
-            collect_files(root, &format!("{relative}/{name}"), files)?;
-        }
-    } else {
-        bail!(
-            "{} is neither a file nor a directory; a package artifact carries neither links nor devices",
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 /// A finished build checked offline, before any registry call.
@@ -199,19 +120,18 @@ pub struct VerifiedPackage {
 /// When the build is not finished or differs from its fingerprint, or a
 /// component is refused.
 pub fn verify_package(
-    engine: &dyn ComponentAdmissionEngine,
+    engine: &dyn ComponentAdmission,
     root: &Path,
 ) -> anyhow::Result<VerifiedPackage> {
-    let output = wamn_codegen::output_root(root);
-    let finished = wamn_codegen::fingerprint::read(&output)?;
+    let output = wamn_build_output::output_root(root);
+    let finished = wamn_build_output::fingerprint::read(&output)?;
     let directory = crate::package_source::read_package_directory(root)?;
-    wamn_codegen::fingerprint::verify_digest(
+    wamn_build_output::fingerprint::verify_digest(
         &output,
         &finished,
-        Path::new("wamn.json"),
+        Path::new(COMPILED_MANIFEST_NAME),
         bytes_sha256(&directory.manifest_bytes),
     )?;
-    refuse_workflow_declarations(&directory.manifest_bytes)?;
     let coordinate = wamn_package::package_schema::package_metadata::<
         wamn_component_policy::ComponentDescriptor,
     >(&directory)
@@ -219,24 +139,24 @@ pub fn verify_package(
     .coordinate;
     let mut manifest = PackageManifest::from_slice(&directory.manifest_bytes)
         .context("read the compiled package manifest")?;
-    drop(directory);
+    let migrations: BTreeMap<_, _> = directory
+        .migrations
+        .into_iter()
+        .map(|file| (file.relative_path, file.bytes))
+        .collect();
+    drop(directory.manifest_bytes);
     let components = admit_components(engine, &output, &finished, &mut manifest)?;
-    let migrations = migration_files(root)?;
     let expected_migrations = finished
         .outputs
         .keys()
-        .filter(|path| {
-            MIGRATION_PATHS
-                .iter()
-                .any(|directory| path.starts_with(directory))
-        })
+        .filter(|path| is_migration_path(path))
         .count();
     ensure!(
         expected_migrations == migrations.len(),
         "migration files differ from the finished build"
     );
     for (path, bytes) in &migrations {
-        wamn_codegen::fingerprint::verify_digest(
+        wamn_build_output::fingerprint::verify_digest(
             &output,
             &finished,
             Path::new(path),
@@ -252,19 +172,11 @@ pub fn verify_package(
 }
 
 fn admit_components(
-    engine: &dyn ComponentAdmissionEngine,
+    engine: &dyn ComponentAdmission,
     output: &Path,
-    finished: &wamn_codegen::fingerprint::Fingerprint,
+    finished: &wamn_build_output::fingerprint::Fingerprint,
     manifest: &mut PackageManifest,
 ) -> anyhow::Result<Vec<VerifiedComponent>> {
-    let contract = &manifest.required_platform_policy_contract;
-    ensure!(
-        contract.state == PolicyContractState::Satisfied,
-        "{}@{} requires platform policy contract {}, which is not satisfied",
-        manifest.package.id,
-        manifest.package.version,
-        contract.id
-    );
     let base_digests = manifest
         .base_dependencies
         .values()
@@ -281,9 +193,9 @@ fn admit_components(
         let target = PackageCoordinate::new(
             manifest.package.id.clone(),
             manifest.package.version.clone(),
-        )?;
+        );
         let declaration = package_declaration(manifest, &name, target)?;
-        let path = wamn_codegen::component_path(name.as_str());
+        let path = wamn_build_output::component_path(name.as_str());
         let file = output.join(&path);
         let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
         let connection_packages = manifest.components[name.as_str()]
@@ -305,7 +217,7 @@ fn admit_components(
             base_digests.clone(),
         )
         .with_context(|| format!("admit component {name}"))?;
-        wamn_codegen::fingerprint::verify_digest(
+        wamn_build_output::fingerprint::verify_digest(
             output,
             finished,
             &path,
@@ -356,7 +268,7 @@ async fn push_artifact(repository: &Repository, packed: PackedPackage) -> anyhow
 
 /// Publish built packages to the registry configured for source publication.
 pub struct RegistryPackagePublisher<'a> {
-    admission: &'a dyn ComponentAdmissionEngine,
+    admission: &'a dyn ComponentAdmission,
     components: &'a dyn ComponentPublisher,
 }
 
@@ -370,7 +282,7 @@ impl std::fmt::Debug for RegistryPackagePublisher<'_> {
 
 impl<'a> RegistryPackagePublisher<'a> {
     pub fn new(
-        admission: &'a dyn ComponentAdmissionEngine,
+        admission: &'a dyn ComponentAdmission,
         components: &'a dyn ComponentPublisher,
     ) -> Self {
         Self {
@@ -381,30 +293,24 @@ impl<'a> RegistryPackagePublisher<'a> {
 }
 
 impl RegistryPackagePublisher<'_> {
-    /// Publish a built source closure in dependency order.
-    pub async fn publish(&self, mut roots: Vec<PathBuf>) -> anyhow::Result<Digest> {
-        let variable = |name: &str| {
-            std::env::var(name).with_context(|| format!("set {name} for source publication"))
-        };
-        let origin = variable("WAMN_REGISTRY")?;
-        let (artifact_base, component_artifact_base) = wamn_registry::org_artifact_bases(&origin);
-        let insecure_registry = url::Url::parse(&format!("http://{origin}"))?
-            .host_str()
-            .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
-        let registry = PackageRegistry {
-            artifact_base,
-            credentials: None,
-            registry_auth_file: variable("WAMN_REGISTRY_AUTH_FILE")?.into(),
-            insecure_registry,
-            oci_ca_paths: std::env::var("WAMN_OCI_CA_PATHS")
-                .unwrap_or_default()
-                .split(':')
-                .filter(|path| !path.is_empty())
-                .map(Into::into)
-                .collect(),
-        };
+    /// Publish the built packages in dependency order.
+    pub async fn publish(
+        &self,
+        registry: &PackageRegistry,
+        component_artifact_base: &str,
+        mut roots: Vec<PathBuf>,
+    ) -> anyhow::Result<Digest> {
+        let package_base = parse_component_artifact_base(&registry.artifact_base)?;
+        let component_base = parse_component_artifact_base(component_artifact_base)?;
+        ensure!(
+            package_base.registry() == component_base.registry(),
+            "package registry {} differs from component registry {}",
+            package_base.registry(),
+            component_base.registry()
+        );
+
         // A dependency-first walk visits the selected source package last.
-        let top = roots.pop().context("source package closure is empty")?;
+        let top = roots.pop().context("source dependency set is empty")?;
         let mut publication = PushPackageRequest {
             package: PathBuf::new(),
             registry,
@@ -423,14 +329,14 @@ impl RegistryPackagePublisher<'_> {
 
 /// Inputs of one `push-package` run.
 #[derive(Debug)]
-struct PushPackageRequest {
+struct PushPackageRequest<'a> {
     /// The source package root or its finished build directory.
     pub package: PathBuf,
     /// The package registry.
-    pub registry: PackageRegistry,
+    pub registry: &'a PackageRegistry,
     /// Explicit `<registry>/<repository>` base for component artifacts, in the
     /// registry of `registry`.
-    pub component_artifact_base: String,
+    pub component_artifact_base: &'a str,
 }
 
 /// Published identity and byte pins that later packages in this push can reuse.
@@ -450,7 +356,7 @@ struct PushedPackage {
 /// digests directly.
 async fn push_package(
     publisher: &RegistryPackagePublisher<'_>,
-    request: &PushPackageRequest,
+    request: &PushPackageRequest<'_>,
     bases: &BTreeMap<PackageCoordinate, PushedPackage>,
 ) -> anyhow::Result<PushedPackage> {
     let VerifiedPackage {
@@ -461,7 +367,7 @@ async fn push_package(
     } = verify_package(publisher.admission, &request.package)?;
     let mut base_packages = BTreeMap::new();
     for (alias, base) in &manifest.base_dependencies {
-        let coordinate = PackageCoordinate::new(base.package.clone(), base.version.clone())?;
+        let coordinate = PackageCoordinate::new(base.package.clone(), base.version.clone());
         let prior_release = bases.get(&coordinate).with_context(|| {
             format!("publish base {coordinate:?} before the package that uses it")
         })?;
@@ -478,7 +384,7 @@ async fn push_package(
         coordinate.package_version()
     )
     .parse::<OciTag>()?;
-    let repository = Repository::open(&request.registry, &tag)?;
+    let repository = Repository::open(request.registry, &tag)?;
     let migrations = migrations_layer(&files)?;
     let (existing, created) = if let Some((raw, digest)) = repository.manifest().await? {
         let (previous, previous_created) = repository
@@ -518,8 +424,8 @@ async fn push_package(
                 .values()
                 .find_map(|package| package.images.get(&digest).copied())
         });
-        let known = if known.is_none() && existing.is_some() {
-            component_image(&request.registry, &request.component_artifact_base, &digest).await?
+        let known = if known.is_none() {
+            component_image(request.registry, request.component_artifact_base, &digest).await?
         } else {
             known
         };
@@ -528,8 +434,8 @@ async fn push_package(
         } else {
             push_component_artifact(
                 publisher.components,
-                &request.registry,
-                &request.component_artifact_base,
+                request.registry,
+                request.component_artifact_base,
                 &component,
             )
             .await?
@@ -597,14 +503,16 @@ fn validate_published(manifest: &PackageManifest) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read an existing stock image pin by its byte tag before publishing a replacement.
+/// Read an existing stock image pin by its byte tag.
 async fn component_image(
     registry: &PackageRegistry,
     artifact_base: &str,
     digest: &Digest,
 ) -> anyhow::Result<Option<Digest>> {
     let artifact = component_artifact_reference(artifact_base, digest)?;
-    let credentials = read_registry_credentials(&registry.registry_auth_file, artifact.registry())?;
+    let credentials = registry
+        .resolve_credentials()?
+        .map(std::borrow::Cow::into_owned);
     let transport = PackageRegistry {
         artifact_base: artifact_base.to_owned(),
         credentials: None,
@@ -634,7 +542,8 @@ async fn push_component_artifact(
     let artifact =
         component_artifact_reference(artifact_base, &component.descriptor().component_digest)
             .context("derive the component artifact reference")?;
-    let credentials = read_registry_credentials(&registry.registry_auth_file, artifact.registry())
+    let credentials = registry
+        .resolve_credentials()
         .context("load the component registry push credential")?;
     let reference = artifact.to_string();
     publisher
@@ -697,20 +606,30 @@ pub async fn open_package_digest(
         .first()
         .context("package has no manifest layer")?;
     let manifest = PackageManifest::from_slice(&layer.bytes)?;
-    let identity = &manifest.package;
-    let tag = format!("{}-{}", identity.id, identity.version).parse()?;
-    Ok((unpack_artifact(&tag, &pulled)?, manifest))
+    Ok((unpack_artifact(&manifest, &pulled)?, manifest))
 }
 
-/// Unpack the `layers` of the artifact `tag`, whose manifest digest is
-/// `digest`, into a private temporary directory, which must pack again to
-/// `digest`.
-fn unpack_artifact(tag: &OciTag, pulled: &PulledPackage) -> anyhow::Result<OpenedPackage> {
+/// Unpack the verified layers into a private temporary directory.
+fn unpack_artifact(
+    manifest: &PackageManifest,
+    pulled: &PulledPackage,
+) -> anyhow::Result<OpenedPackage> {
     let PulledPackage {
         digest,
         layers,
         annotations,
     } = pulled;
+    let package_id = manifest.package.id.to_string();
+    let version = manifest.package.version.to_string();
+    let tag = format!("{package_id}-{version}").parse::<OciTag>()?;
+    ensure!(
+        annotations.get(PACKAGE_ID_ANNOTATION).map(String::as_str) == Some(package_id.as_str())
+            && annotations
+                .get(PACKAGE_VERSION_ANNOTATION)
+                .map(String::as_str)
+                == Some(version.as_str()),
+        "package artifact {digest} annotations must match the package document identity {tag}"
+    );
     let root = std::env::temp_dir().join(format!(
         "wamn-package-{}-{}",
         std::process::id(),
@@ -724,38 +643,30 @@ fn unpack_artifact(tag: &OciTag, pulled: &PulledPackage) -> anyhow::Result<Opene
         root,
         digest: Some(digest.to_owned()),
     };
-    unpack_layers(opened.root(), layers)
+    unpack_layers(opened.root(), layers, manifest)
         .with_context(|| format!("unpack package artifact {tag}"))?;
-    if is_dev_tag(tag) {
+    if is_dev_tag(&tag) {
         let created = annotations
             .get(CREATED_ANNOTATION)
             .context("dev package has no publication time")?;
-        write_file(&opened.root().join(CREATED_FILE), created.as_bytes())?;
+        chrono::DateTime::parse_from_rfc3339(created).context("invalid dev publication time")?;
     }
-    let unpacked = pack_package(opened.root())?;
-    let unpacked_tag = unpacked.tag()?;
-    ensure!(
-        &unpacked_tag == tag,
-        "package artifact {tag} holds package {unpacked_tag}"
-    );
-    ensure!(
-        unpacked.digest == *digest,
-        "package artifact {tag} unpacks to a tree that packs to {}, not {digest}",
-        unpacked.digest
-    );
     Ok(opened)
 }
 
 /// Unpack the package document and its SQL files into a private directory.
-fn unpack_layers(root: &Path, layers: &[PackedLayer]) -> anyhow::Result<()> {
+fn unpack_layers(
+    root: &Path,
+    layers: &[PackedLayer],
+    package: &PackageManifest,
+) -> anyhow::Result<()> {
     let [manifest, migrations] = layers else {
         bail!(
             "package artifact must have two layers, got {}",
             layers.len()
         );
     };
-    let package = PackageManifest::from_slice(&manifest.bytes)?;
-    validate_published(&package)?;
+    validate_published(package)?;
     for component in package
         .deploy
         .iter()
@@ -771,7 +682,10 @@ fn unpack_layers(root: &Path, layers: &[PackedLayer]) -> anyhow::Result<()> {
                 )
             })?;
     }
-    write_file(&root.join(wamn_codegen::COMPILED_MANIFEST), &manifest.bytes)?;
+    write_file(
+        &root.join(wamn_build_output::COMPILED_MANIFEST),
+        &manifest.bytes,
+    )?;
     let mut archive = tar::Archive::new(migrations.bytes.as_slice());
     for entry in archive.entries().context("read the migrations tar")? {
         let mut entry = entry.context("read a migration entry")?;
@@ -780,6 +694,11 @@ fn unpack_layers(root: &Path, layers: &[PackedLayer]) -> anyhow::Result<()> {
             "the migrations tar holds an entry that is not a regular file"
         );
         let path = plan::migration_path(&entry)?.into_owned();
+        ensure!(
+            path.to_str().is_some(),
+            "migration path {} is not UTF-8",
+            path.display()
+        );
         let mut data = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut data)
             .with_context(|| format!("read migration {}", path.display()))?;
@@ -792,116 +711,76 @@ fn write_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+    std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn dev_artifact_keeps_its_publication_time_when_opened_and_repacked() -> anyhow::Result<()>
-    {
-        use wamn_test_infrastructure::publish::Server;
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
-        let root = scratch.path().join("package");
-        let version = "1.0.0-dev.h0123456789ab";
-        write(
-            &root,
-            "generated/wamn.json",
-            &serde_json::to_vec(&serde_json::json!({
-                "package": {"id": "orders", "version": version},
-                "required_platform_policy_contract": {"id": "access", "state": "satisfied"},
-                "models": {}, "connections": {}, "components": {}, "deploy": {"routes": {}}
-            }))?,
-        );
-        write(&root, CREATED_FILE, b"2026-11-01T00:00:00Z");
-        let packed = pack_package(&root)?;
-        let manifest: serde_json::Value = serde_json::from_slice(&packed.manifest)?;
-        let annotations = manifest["annotations"]
-            .as_object()
-            .context("published annotations")?;
-        assert_eq!(
-            chrono::DateTime::parse_from_rfc3339(
-                annotations
-                    .get(CREATED_ANNOTATION)
-                    .and_then(serde_json::Value::as_str)
-                    .context("publication time")?
-            )?,
-            chrono::DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")?,
-        );
-        let responses = std::iter::once((200, packed.manifest))
-            .chain(packed.layers.into_iter().map(|layer| (200, layer.bytes)))
-            .collect();
-        let server = Server::start(responses).await;
-        let authority = server.reference.registry();
-        let auth = scratch.path().join("auth.json");
-        std::fs::write(
-            &auth,
-            serde_json::to_vec(&serde_json::json!({"auths":{
-                authority: {"username":"fixture", "password":"fixture"}
-            }}))?,
-        )?;
-        let registry = PackageRegistry {
-            artifact_base: format!("{authority}/packages"),
-            credentials: None,
-            registry_auth_file: auth,
-            insecure_registry: true,
-            oci_ca_paths: Vec::new(),
+    use super::{
+        BTreeMap, MIGRATIONS_TITLE, PACKAGE_ID_ANNOTATION, PACKAGE_TAR_MEDIA_TYPE,
+        PACKAGE_VERSION_ANNOTATION, PackageManifest, PackedLayer, PulledPackage, pack_layers,
+        tar_layer, unpack_artifact,
+    };
+
+    fn package(paths: &[&str]) -> (PackageManifest, PulledPackage) {
+        let document = br#"{
+            "package": {"id": "example", "version": "1.2.3"},
+            "models": {},
+            "connections": {},
+            "components": {},
+            "deploy": {"routes": {}}
+        }"#;
+        let manifest = PackageManifest::from_slice(document).unwrap();
+        let migrations = PackedLayer {
+            media_type: PACKAGE_TAR_MEDIA_TYPE.to_owned(),
+            annotations: BTreeMap::new(),
+            bytes: tar_layer(
+                MIGRATIONS_TITLE,
+                paths.iter().map(|path| (path, b"SELECT 1;")),
+            )
+            .unwrap(),
         };
-        let (opened, _) = open_package_digest(&registry, &packed.digest).await?;
-        assert_eq!(pack_package(opened.root())?.digest, packed.digest);
-        Ok(())
+        let packed = pack_layers(document.to_vec(), migrations).unwrap();
+        let pulled = PulledPackage {
+            digest: packed.digest,
+            layers: packed.layers,
+            annotations: BTreeMap::from([
+                (
+                    PACKAGE_ID_ANNOTATION.to_owned(),
+                    manifest.package.id.to_string(),
+                ),
+                (
+                    PACKAGE_VERSION_ANNOTATION.to_owned(),
+                    manifest.package.version.to_string(),
+                ),
+            ]),
+        };
+        (manifest, pulled)
     }
 
     #[test]
-    fn publication_refuses_retired_declarations_before_manifest_reading_drops_them() {
-        for document in [
-            serde_json::json!({"workflows": {}}),
-            serde_json::json!({"custom_operations": {"changed": {"registration": null}}}),
+    fn unpack_refuses_either_mismatched_identity_annotation() {
+        let (manifest, mut pulled) = package(&["migrations/1_initial.sql"]);
+        assert!(unpack_artifact(&manifest, &pulled).is_ok());
+        for (annotation, wrong) in [
+            (PACKAGE_ID_ANNOTATION, "other"),
+            (PACKAGE_VERSION_ANNOTATION, "1.2.4"),
         ] {
-            assert!(
-                super::refuse_workflow_declarations(&serde_json::to_vec(&document).unwrap())
-                    .is_err()
-            );
+            let value = pulled.annotations.get_mut(annotation).unwrap();
+            let original = std::mem::replace(value, wrong.to_owned());
+            assert!(unpack_artifact(&manifest, &pulled).is_err(), "{annotation}");
+            pulled.annotations.insert(annotation.to_owned(), original);
         }
-        super::refuse_workflow_declarations(br#"{"custom_operations":{}}"#).unwrap();
-    }
-
-    use super::*;
-
-    fn write(root: &Path, relative: &str, bytes: &[u8]) {
-        let path = root.join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
     }
 
     #[test]
-    fn web_edits_leave_the_package_digest_unchanged() {
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
-        let root = scratch.path().join("wamn_receiving");
-        write(&root, "wamn.k", b"# package\n");
-        write(
-            &root,
-            "generated/wamn.json",
-            br#"{"package":{"id":"wamn_receiving","version":"2.1.0"},"required_platform_policy_contract":{"id":"access","state":"satisfied"},"models":{},"connections":{},"components":{}}"#,
-        );
-        write(&root, "generated/web/index.html", b"old output\n");
-        write(&root, "web/src/main.ts", b"old source\n");
-        let first = pack_package(&root).unwrap();
-        assert_eq!(first.layers.len(), 2, "one manifest and one migrations tar");
-        std::fs::write(root.join("web/src/main.ts"), b"changed source\n").unwrap();
-        std::fs::write(root.join("generated/web/index.html"), b"changed output\n").unwrap();
-        let web = wamn_codegen::output_root(&root).join("web-artifact/dist");
-        write(&web, "index.html", b"standalone output\n");
-        assert_eq!(
-            (first.digest.to_string())
-                .parse::<wamn_digest::Digest>()
-                .unwrap(),
-            (pack_package(&root).unwrap().digest.to_string())
-                .parse::<wamn_digest::Digest>()
-                .unwrap()
-        );
+    fn unpack_refuses_nested_and_duplicate_migrations() {
+        let direct = "migrations/1_initial.sql";
+        for path in ["migrations/nested/1_initial.sql", direct] {
+            let (manifest, pulled) = package(&[direct, path]);
+            assert!(unpack_artifact(&manifest, &pulled).is_err(), "{path}");
+        }
     }
 }
-
-#[cfg(test)]
-mod development;

@@ -1,18 +1,16 @@
 # Web
 
-Hand-written TypeScript that generated browser clients import.
-The generator writes the bindings, and this directory holds what the bindings call.
+This directory holds the browser runtime and the wfe UI library.
 
 | Path | Owner |
 | --- | --- |
 | [runtime](runtime/) | `@wamn/web-runtime`: the wire contract, and the transport that classifies one response |
 | [wfe](wfe/README.md) | The UI library that the platform UI uses |
-| [shell](shell/README.md) | Shared Vite configuration and Playwright for browser tests |
 
 ## Runtime
 
-The package is TypeScript source and it compiles nothing.
-A bundler reads it directly, and plain Node does not.
+The platform UI bundles `@wamn/web-runtime` from its TypeScript source.
+`apps/platform_ui/src/host-client.ts` uses it to call host operations.
 
 To type test it, run:
 
@@ -20,7 +18,4 @@ To type test it, run:
 cd web/runtime && tsc --project tsconfig.json
 ```
 
-The generated bindings import this package by name.
-An application resolves that name through its own configuration.
-The generator's own test maps the name to this directory.
-See [running tests](../docs/operations/running-tests.md) for that command.
+See how to run the runtime tests in [Running tests](../docs/operations/running-tests.md#web-runtime).

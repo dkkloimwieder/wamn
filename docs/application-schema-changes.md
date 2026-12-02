@@ -12,10 +12,12 @@ If earlier code must keep serving, make the first migration compatible with both
 
 Use a new `package.version` to mark a breaking schema change. If you use semantic versions, increase the major version, for example from `1.4.2` to `2.0.0`. WAMN treats the version as tag text. The package digest identifies the exact published content.
 
-Keep every applied migration file with its original name and contents. Give each new migration a higher number. Publishing to a new tag starts a new publication history for that tag. The database still checks its applied migration history when you deploy.
+Keep the original name and contents of each applied migration.
+When you publish again under an existing tag, apply the same rule to every migration in that tag.
+Include the files in `history/`.
+Give each new migration a number higher than every existing number in `migrations/` and `history/`.
+A new tag starts a separate publication history. The database still checks its applied migrations when you deploy.
 
 ## Recover after a failed deploy
 
-If a new release fails to serve, WAMN attempts to restore the previous release on the migrated schema. If Helm returns success but the new workload never becomes Ready, WAMN rolls back and checks that the restored workload serves. Committed migrations stay installed. If the restored code cannot use that schema, publish and deploy a corrective migration with a higher number to move the schema forward.
-
-To pick earlier code explicitly, use `wamn rollback APP --revision N --env env.yaml`. Without `--revision`, WAMN selects the newest earlier deploy. Choose a revision that works with the schema already installed.
+See [Failed deploy recovery](operations/deployment.md#recover-after-a-failed-deploy) and [Rollback and maintenance](operations/deployment.md#rollback-and-maintenance).

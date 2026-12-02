@@ -1,24 +1,65 @@
 //! Run state transitions that require a valid lease.
 //!
-//! Every executor-owned mutation joins `run` to the queue-owned
-//! `(lease_owner, lease_generation)` authority and returns one typed result row.
-//! The explicit authority run id is deliberately separate from the target run
-//! id. If the caller uses one run's lease for another run, the transition
-//! returns `cross-run-authority`.
+//! Each transition locks the run and its queue entry by run ID. The queue
+//! entry must have the supplied lease owner and generation and a live lease.
 
+use sqlx::postgres::PgRow;
+use std::sync::LazyLock;
+
+use super::{CompletionResult, LeaseError, LeaseErrorType, row_value};
 use crate::RunStatus;
 
-static LEASE_CHECK_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+/// Result of an attempt to complete a run under a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalizeResult {
+    Terminalized,
+    RunTerminal(RunStatus),
+    LeaseLost,
+    NotFound,
+}
+
+impl TerminalizeResult {
+    fn from_parts(code: &str, run_status: &str) -> Option<TerminalizeResult> {
+        match code {
+            "terminalized" => Some(TerminalizeResult::Terminalized),
+            "run-terminal" => Some(TerminalizeResult::RunTerminal(RunStatus::from_sql(
+                run_status,
+            )?)),
+            "lease-lost" => Some(TerminalizeResult::LeaseLost),
+            "not-found" => Some(TerminalizeResult::NotFound),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn decode_terminalization(row: &PgRow) -> Result<CompletionResult, LeaseError> {
+    let code: String = row_value(row, 0, "terminalization result")?;
+    let status: Option<String> = row_value(row, 1, "terminalization run status")?;
+    let result = TerminalizeResult::from_parts(&code, status.as_deref().unwrap_or_default())
+        .ok_or_else(|| {
+            LeaseError::new(
+                LeaseErrorType::Contract,
+                "decode production terminalization",
+                format!("unknown or incomplete result {code:?}"),
+            )
+        })?;
+    Ok(match result {
+        TerminalizeResult::Terminalized => CompletionResult::Terminalized,
+        TerminalizeResult::RunTerminal(status) => CompletionResult::AlreadyTerminal(status),
+        TerminalizeResult::LeaseLost => CompletionResult::LeaseLost,
+        TerminalizeResult::NotFound => CompletionResult::NotFound,
+    })
+}
+
+static LEASE_CHECK_PREFIX: LazyLock<String> = LazyLock::new(|| {
     format!(
         "\
 WITH input AS ( \
-    SELECT $1::text AS target_run_id, $2::text AS authority_run_id, \
-           $3::text AS lease_owner, $4::bigint AS lease_generation \
+    SELECT $1::text AS run_id, $2::text AS lease_owner, $3::bigint AS lease_generation \
 ), \
 locked_run AS MATERIALIZED ( \
     SELECT r.* FROM run AS r, input AS i \
-     WHERE i.target_run_id = i.authority_run_id \
-       AND r.run_id = i.target_run_id \
+     WHERE r.run_id = i.run_id \
      FOR UPDATE OF r \
 ), \
 locked_queue AS MATERIALIZED ( \
@@ -29,7 +70,6 @@ locked_queue AS MATERIALIZED ( \
 ), \
 authority AS ( \
     SELECT CASE \
-             WHEN i.target_run_id <> i.authority_run_id THEN 'cross-run-authority' \
              WHEN r.run_id IS NULL THEN 'not-found' \
              WHEN r.status IN ('{completed}', '{failed}', '{infrastructure_failure}') \
                THEN 'run-terminal' \
@@ -52,35 +92,40 @@ authority AS ( \
 });
 
 /// Store the Response checkpoint with the same lease check as terminalization.
-/// Parameters are target run, authority run, owner, generation, and JSON text.
-pub(super) fn checkpoint_sql() -> String {
+/// Parameters are run ID, lease owner, lease generation, and JSON text.
+pub(super) static CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{prefix}, recorded AS ( \
-             UPDATE run AS r SET state_json = $5::text::jsonb \
+             UPDATE run AS r SET state_json = $4::text::jsonb \
                FROM authority AS a WHERE a.result_code = 'ready' \
                 AND r.run_id = a.run_id \
-                AND (r.state_json IS NULL OR r.state_json = $5::text::jsonb) \
+                AND (r.state_json IS NULL OR r.state_json = $4::text::jsonb) \
              RETURNING r.run_id \
-         ) SELECT EXISTS (SELECT 1 FROM recorded)",
+         ) \
+         SELECT CASE \
+                  WHEN a.result_code <> 'ready' THEN a.result_code \
+                  WHEN EXISTS (SELECT 1 FROM recorded) THEN 'recorded' \
+                  ELSE 'checkpoint-differs' \
+                END AS result_code \
+           FROM authority AS a",
         prefix = *LEASE_CHECK_PREFIX,
     )
-}
+});
 
 /// Take the first durable terminal result and remove its queue row atomically.
 ///
-/// Params: target run id, authority run id, lease owner, lease generation,
-/// terminal status, terminal reason, result JSON text, failure type, terminal
-/// instant. The queue lease authorizes the transition.
+/// Parameters are run ID, lease owner, lease generation, terminal status,
+/// terminal reason, result JSON text, failure type, and terminal timestamp.
 ///
-/// The caller supplies the terminal timestamp.
-pub(super) fn terminalize_sql() -> String {
+/// The queue lease authorizes the transition.
+pub(super) static TERMINALIZE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{prefix}, \
          terminalized AS ( \
              UPDATE run AS r \
-                SET status = $5, terminal_reason = $6, \
-                    result_json = $7::text::jsonb, fail_type = $8, \
-                    updated_at = $9::timestamptz \
+                SET status = $4, terminal_reason = $5, \
+                    result_json = $6::text::jsonb, fail_type = $7, \
+                    updated_at = $8::timestamptz \
                FROM authority AS c \
               WHERE c.result_code = 'ready' \
                 AND r.run_id = c.run_id \
@@ -89,13 +134,11 @@ pub(super) fn terminalize_sql() -> String {
          dequeued AS ( \
              DELETE FROM run_queue AS q USING terminalized AS t \
               WHERE q.run_id = t.run_id \
-             RETURNING q.run_id \
          ) \
          SELECT CASE WHEN t.run_id IS NOT NULL THEN 'terminalized' ELSE c.result_code END \
                     AS result_code, \
                 COALESCE(t.status, c.status) AS run_status \
-           FROM authority AS c LEFT JOIN terminalized AS t ON true \
-          WHERE (SELECT count(*) FROM dequeued) >= 0",
+           FROM authority AS c LEFT JOIN terminalized AS t ON true",
         prefix = *LEASE_CHECK_PREFIX,
     )
-}
+});

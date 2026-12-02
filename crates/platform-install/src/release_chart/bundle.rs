@@ -1,23 +1,22 @@
 //! Select and assemble the published chart bundle.
 
 use std::{
-    borrow::Cow,
+    fs::File,
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
 
-use super::{POD_REGISTRY, pod_registry_reference};
+use super::{PodRegistry, pod_registry_reference, registry_uses_http};
 use crate::platform_registry::require_image_digest;
-
-const PRE_RENAME_CHART_VERSION: &str = "0.1.143";
 
 /// A prepared platform chart validated before provider setup.
 #[derive(Debug)]
 pub struct SelectedChart {
     directory: PathBuf,
-    download: Option<tempfile::TempDir>,
+    _download: Option<tempfile::TempDir>,
     /// The version declared by the selected release chart.
     pub version: String,
     values: Value,
@@ -25,10 +24,6 @@ pub struct SelectedChart {
 }
 
 impl SelectedChart {
-    pub fn is_downloaded(&self) -> bool {
-        self.download.is_some()
-    }
-
     /// Borrow the parsed chart defaults.
     pub fn values(&self) -> &Value {
         &self.values
@@ -66,7 +61,12 @@ impl SelectedChart {
 ///
 /// # Errors
 /// Returns an error for missing payload files, invalid metadata, or unpinned images.
-pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
+pub async fn select(
+    chart: &Path,
+    registry_auth_file: Option<&Path>,
+    oci_ca_paths: &[PathBuf],
+    pod_registry: Option<&PodRegistry>,
+) -> anyhow::Result<SelectedChart> {
     let reference = chart.to_str().context("chart reference must be UTF-8")?;
     let download = if let Some(oci_reference) = reference.strip_prefix("oci://") {
         let (_, digest) = reference
@@ -74,15 +74,33 @@ pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
             .context("chart requires an immutable digest")?;
         digest.parse::<wamn_digest::Digest>()?;
         let directory = tempfile::tempdir()?;
-        let (authority, _) = oci_reference.split_once('/').context("chart repository")?;
-        let loopback = wamn_registry::registry_is_loopback(authority);
-        let pull_reference = if loopback && std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
-            pod_registry_reference(reference)
-        } else {
-            Cow::Borrowed(reference)
-        };
-        let plain_http = loopback || authority == POD_REGISTRY;
-        wamn_kubernetes::helm::pull_chart(&pull_reference, directory.path(), plain_http)?;
+        oci_reference.split_once('/').context("chart repository")?;
+        let pull_reference = pod_registry_reference(reference, pod_registry);
+        let plain_http = registry_uses_http(&pull_reference, pod_registry);
+        let mut ca_file = None;
+        if !plain_http && !oci_ca_paths.is_empty() {
+            // Helm accepts one file. Copy each configured PEM bundle into it.
+            let mut bundle = tempfile::NamedTempFile::new_in(directory.path())
+                .context("create the chart registry CA bundle")?;
+            for path in oci_ca_paths {
+                let mut source = File::open(path)
+                    .with_context(|| format!("open registry CA file {}", path.display()))?;
+                io::copy(&mut source, &mut bundle)
+                    .with_context(|| format!("copy registry CA file {}", path.display()))?;
+                bundle
+                    .write_all(b"\n")
+                    .context("write the chart registry CA bundle")?;
+            }
+            ca_file = Some(bundle);
+        }
+        wamn_kubernetes::helm::pull_chart(
+            &pull_reference,
+            directory.path(),
+            plain_http,
+            registry_auth_file,
+            ca_file.as_ref().map(tempfile::NamedTempFile::path),
+        )
+        .await?;
         Some(directory)
     } else {
         None
@@ -115,6 +133,7 @@ pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
     for (leaf, name) in [
         ("app", "app"),
         ("env", "wamn-env"),
+        ("env-boundary", "wamn-env-boundary"),
         ("platform", "wamn-platform"),
         ("project", "wamn-project"),
     ] {
@@ -128,14 +147,7 @@ pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
         .to_owned();
     require_image_digest(&host).context("invalid selected host image")?;
     validate_platform_images(&values["platform"]).context("invalid selected platform image")?;
-    for name in [
-        "ctl",
-        "control",
-        "identity",
-        "edge",
-        "roles/ingress",
-        "workflow",
-    ] {
+    for name in ["roles/ingress", "workflow"] {
         ensure!(
             values
                 .pointer(&format!("/platform/{name}/image"))
@@ -147,7 +159,7 @@ pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
     }
     Ok(SelectedChart {
         directory,
-        download,
+        _download: download,
         version,
         values,
         host,
@@ -156,15 +168,10 @@ pub fn select(chart: &Path) -> anyhow::Result<SelectedChart> {
 
 fn require_chart_version<'a>(metadata: &'a Value, name: &str) -> anyhow::Result<&'a str> {
     ensure!(metadata["name"] == name, "expected chart {name}");
-    let version = metadata["version"]
+    metadata["version"]
         .as_str()
         .filter(|version| !version.trim().is_empty())
-        .with_context(|| format!("chart {name} has no version"))?;
-    ensure!(
-        version != PRE_RENAME_CHART_VERSION,
-        "unsupported chart {name} version {version}"
-    );
-    Ok(version)
+        .with_context(|| format!("chart {name} has no version"))
 }
 
 fn read_yaml(file: &Path) -> anyhow::Result<Value> {
@@ -225,6 +232,7 @@ pub fn prepare_payload(repository: &Path, chart: &Path) -> anyhow::Result<()> {
         ("platform", "deploy/charts/platform"),
         ("org", "deploy/charts/org"),
         ("env", "deploy/charts/env"),
+        ("env-boundary", "deploy/charts/env-boundary"),
         ("project", "deploy/charts/project"),
     ] {
         copy_package_output(&repository.join(source), &platform.join(name))?;
@@ -236,15 +244,33 @@ fn copy_package_output(from: &Path, to: &Path) -> anyhow::Result<()> {
     std::fs::create_dir(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
         let destination = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_package_output(&entry.path(), &destination)?;
+        if file_type.is_dir() {
+            copy_package_output(&path, &destination)?;
         } else {
+            // Package the shared chart inputs as files so each chart runs on its own.
+            let shared = [
+                (
+                    "deploy/charts/platform/postgres-image",
+                    "../infrastructure/postgres-image",
+                ),
+                (
+                    "deploy/charts/platform/templates/_system-database.tpl",
+                    "../../infrastructure/templates/_system-database.tpl",
+                ),
+            ];
             ensure!(
-                entry.file_type()?.is_file(),
+                file_type.is_file()
+                    || (file_type.is_symlink()
+                        && shared.iter().any(|(source, target)| {
+                            path.ends_with(source)
+                                && path.read_link().is_ok_and(|link| link == Path::new(target))
+                        })),
                 "package output must contain regular files"
             );
-            std::fs::copy(entry.path(), destination)?;
+            std::fs::copy(path, destination)?;
         }
     }
     Ok(())
@@ -254,17 +280,18 @@ fn copy_package_output(from: &Path, to: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tempfile::TempDir;
 
-    use crate::release_chart::test_util::{Chart, prepared_chart as prepare_fixture};
+    use crate::release_chart::test_util::prepared_chart as prepare_fixture;
 
-    fn prepared_chart() -> Chart {
+    fn prepared_chart() -> TempDir {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         prepare_fixture(&repository).unwrap()
     }
 
-    fn write_values(chart: &Chart, values: &Value) {
+    fn write_values(chart: &TempDir, values: &Value) {
         std::fs::write(
-            chart.0.join("values.yaml"),
+            chart.path().join("values.yaml"),
             serde_yaml::to_string(values).unwrap(),
         )
         .unwrap();
@@ -291,14 +318,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selection_accepts_independent_registries_and_tags() {
+    #[tokio::test]
+    async fn selection_accepts_independent_registries_and_tags() {
         let chart = prepared_chart();
-        let selected = select(&chart.0.join("platform/..")).unwrap();
-        assert_eq!(selected.directory(), chart.0.canonicalize().unwrap());
+        let selected = select(&chart.path().join("platform/.."), None, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(selected.directory(), chart.path().canonicalize().unwrap());
         assert_eq!(
             selected.version,
-            read_yaml(&chart.0.join("Chart.yaml")).unwrap()["version"]
+            read_yaml(&chart.path().join("Chart.yaml")).unwrap()["version"]
         );
         assert_eq!(
             selected.image("host").unwrap(),
@@ -316,21 +345,10 @@ mod tests {
         assert!(selected.image("unknown").is_err());
     }
 
-    #[test]
-    fn selection_refuses_the_previous_env_chart_version() {
+    #[tokio::test]
+    async fn selection_requires_each_selected_core_image() {
         let chart = prepared_chart();
-        select(&chart.0).unwrap();
-        let path = chart.0.join("platform/env/Chart.yaml");
-        let mut metadata = read_yaml(&path).unwrap();
-        metadata["version"] = "0.1.143".into();
-        std::fs::write(&path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
-        assert!(select(&chart.0).is_err());
-    }
-
-    #[test]
-    fn selection_requires_each_selected_core_image() {
-        let chart = prepared_chart();
-        let mut values = select(&chart.0).unwrap().values;
+        let mut values = select(chart.path(), None, &[], None).await.unwrap().values;
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         for pointer in pointers {
@@ -338,23 +356,26 @@ mod tests {
             for missing in [Value::Null, json!("")] {
                 *values.pointer_mut(&pointer).unwrap() = missing;
                 write_values(&chart, &values);
-                assert!(select(&chart.0).is_err(), "{pointer}");
+                assert!(
+                    select(chart.path(), None, &[], None).await.is_err(),
+                    "{pointer}"
+                );
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }
     }
 
-    #[test]
-    fn selection_validates_all_selected_images_recursively() {
+    #[tokio::test]
+    async fn selection_validates_all_selected_images_recursively() {
         let chart = prepared_chart();
-        let mut values = select(&chart.0).unwrap().values;
+        let mut values = select(chart.path(), None, &[], None).await.unwrap().values;
         let digest = "a".repeat(64);
         values["platform"]["extra"] =
             json!({"nested": [{"image": format!("extra.example/optional@sha256:{digest}")}]});
         let mut pointers = Vec::new();
         image_pointers(&values["platform"], "/platform", &mut pointers);
         write_values(&chart, &values);
-        assert!(select(&chart.0).is_ok());
+        assert!(select(chart.path(), None, &[], None).await.is_ok());
         for pointer in pointers {
             let original = values.pointer_mut(&pointer).unwrap().take();
             let image = original.as_str().unwrap();
@@ -367,7 +388,10 @@ mod tests {
             ] {
                 *values.pointer_mut(&pointer).unwrap() = invalid;
                 write_values(&chart, &values);
-                assert!(select(&chart.0).is_err(), "{pointer}");
+                assert!(
+                    select(chart.path(), None, &[], None).await.is_err(),
+                    "{pointer}"
+                );
             }
             *values.pointer_mut(&pointer).unwrap() = original;
         }

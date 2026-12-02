@@ -1,5 +1,5 @@
 -- Package and release facts carry the four NOT NULL record history stamps.
--- Their triggers use wamn_history.stamp_row(), installed by CATALOG_SCHEMA_SQL.
+-- Their triggers use wamn_history.stamp_row(), which the catalog bootstrap installs.
 -- Package application binds wamn:apply-package. Connection and workflow
 -- administration bind the caller and the sealed operation. The history tables
 -- below retain row changes for unlimited time.
@@ -125,12 +125,16 @@ CREATE TRIGGER connection_event_immutable
 CREATE TABLE platform.credential (
     id            uuid PRIMARY KEY DEFAULT uuidv7(),
     connection_id uuid NOT NULL REFERENCES platform.connection (id) ON DELETE RESTRICT,
-    store         text NOT NULL CHECK (store = 'k8s'),
-    ref           text NOT NULL,
-    version       text NOT NULL,
     created_at    timestamptz NOT NULL,
     created_by    uuid NOT NULL,
     UNIQUE (id, connection_id)
+);
+CREATE TABLE platform.credential_value (
+    credential_id uuid PRIMARY KEY REFERENCES platform.credential (id) ON DELETE RESTRICT,
+    ciphertext    bytea NOT NULL,
+    nonce         bytea NOT NULL,
+    wrapped_key   bytea NOT NULL,
+    key_id        text NOT NULL
 );
 CREATE TABLE platform.oauth_token (                    -- host-only; every OAuth type, shared across pods
     connection_id  uuid PRIMARY KEY REFERENCES platform.connection (id) ON DELETE RESTRICT,
@@ -239,16 +243,10 @@ CREATE TRIGGER external_system_name_immutable BEFORE UPDATE OF name ON platform.
 
 GRANT USAGE ON SCHEMA platform TO wamn_app;
 GRANT SELECT ON platform.external_system, platform.connection, platform.connection_generation TO wamn_app;
-REVOKE ALL ON platform.credential, platform.oauth_token, platform.oauth_authorization FROM wamn_app, wamn_query;
+REVOKE ALL ON platform.credential, platform.credential_value,
+    platform.oauth_token, platform.oauth_authorization FROM wamn_app;
 REVOKE ALL ON platform.connection_event, platform.connection_event_type,
-    platform.connection_event_outcome FROM wamn_app, wamn_query;
-GRANT SELECT ON platform.connection_event, platform.connection_event_type,
-    platform.connection_event_outcome TO wamn_platform;
-GRANT INSERT ON platform.connection_event TO wamn_platform;
-GRANT SELECT, INSERT, UPDATE, DELETE ON platform.external_system,
-    platform.oauth_token, platform.oauth_authorization TO wamn_platform;
-GRANT SELECT, INSERT, UPDATE ON platform.connection TO wamn_platform;
-GRANT SELECT, INSERT, UPDATE ON platform.connection_generation, platform.credential TO wamn_platform;
+    platform.connection_event_outcome FROM wamn_app;
 
 CREATE TABLE catalog.connection_requirement (
     component_digest text NOT NULL CHECK (component_digest ~ '^sha256:[0-9a-f]{64}$'),
@@ -359,7 +357,7 @@ BEGIN
         EXECUTE format('ALTER TABLE catalog.%I ENABLE ROW LEVEL SECURITY', relation_name);
         EXECUTE format('ALTER TABLE catalog.%I FORCE ROW LEVEL SECURITY', relation_name);
         EXECUTE format(
-            'CREATE POLICY %I ON catalog.%I TO wamn_app, wamn_query USING ((SELECT wamn_authority.current_role()) IS NOT NULL) WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL)',
+            'CREATE POLICY %I ON catalog.%I TO wamn_app USING ((SELECT wamn_authority.current_role()) IS NOT NULL) WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL)',
             relation_name || '_identity', relation_name
         );
         EXECUTE format(
@@ -404,7 +402,7 @@ BEGIN
         ('catalog', 'connection_requirement'),
         ('catalog', 'workflow')
     ) AS relations(schema_name, relation_name) LOOP
-        PERFORM wamn_history.create_history_table(source.schema_name, source.relation_name, false);
+        PERFORM wamn_history.create_history_table(source.schema_name, source.relation_name);
         EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
                        'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited'')',
                        source.schema_name, source.relation_name);

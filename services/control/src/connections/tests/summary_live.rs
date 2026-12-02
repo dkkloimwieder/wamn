@@ -6,9 +6,9 @@ use wamn_postgres::provisioning_transaction::provisioning_transaction;
 async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
     use crate::connections::{
         administration::{Outcome, configure},
-        project::Administration,
+        project::{Administration, SystemFacts},
     };
-    use serde_json::json;
+    use wamn_routes::HostOperation;
     use wamn_test_infrastructure::database;
 
     let project = database::project().await?;
@@ -21,8 +21,8 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
              (id, name, integration_type, auth_type, target_id, active_generation, service_principal_id)
          VALUES ('00000000-0000-0000-0000-000000000001', 'plain', 'http', 'none', uuidv7(), 1, uuidv7()),
                 ('00000000-0000-0000-0000-000000000002', 'authenticated', 'http', 'api_key', uuidv7(), 1, uuidv7());
-         INSERT INTO platform.credential (id, connection_id, store, ref, version)
-         VALUES ('00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000002', 'k8s', 'fixture-only', '1');
+         INSERT INTO platform.credential (id, connection_id)
+         VALUES ('00000000-0000-0000-0000-000000000003', '00000000-0000-0000-0000-000000000002');
          INSERT INTO platform.connection_generation (connection_id, generation, parameters, credential_id)
          VALUES ('00000000-0000-0000-0000-000000000001', 1, '{}', NULL),
                 ('00000000-0000-0000-0000-000000000002', 1, '{}', '00000000-0000-0000-0000-000000000003');
@@ -31,22 +31,25 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
                  decode('03','hex'),'fixture','-infinity',now());
          INSERT INTO platform.connection_event
              (connection_id,generation,principal_id,event_type,outcome)
-         VALUES ('00000000-0000-0000-0000-000000000002',1,uuidv7(),'token_refresh','failed'),
-                ('00000000-0000-0000-0000-000000000002',1,uuidv7(),'token_refresh','succeeded'),
-                ('00000000-0000-0000-0000-000000000002',1,uuidv7(),'oauth_callback','refused');",
+         SELECT '00000000-0000-0000-0000-000000000002'::uuid, 1,
+                wamn_authority.current_principal_id(), event_type, outcome
+         FROM (VALUES ('token_refresh','failed'), ('token_refresh','succeeded'),
+                      ('oauth_callback','refused')) AS event(event_type, outcome);",
     )
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
 
+    let mut facts = SystemFacts::default();
+    facts.read_versions(&mut system, None).await?;
     let mut transaction = provisioning_transaction(&mut project).await?;
-    let mut administration = Administration::new(&mut transaction, &mut system, None);
-    let org = "acme".parse()?;
+    let mut administration = Administration::new(&mut transaction);
     let Outcome::List(rows) = configure(
         &mut administration,
-        &org,
-        "connection.list",
-        &json!({"project":"billing", "env":"dev"}),
+        &facts,
+        HostOperation::ConnectionList,
+        None,
+        None,
     )
     .await?
     else {
@@ -59,9 +62,10 @@ async fn native_connection_summary_decodes_query_rows() -> anyhow::Result<()> {
             .expect("fixture row");
         let Outcome::Connection(found) = configure(
             &mut administration,
-            &org,
-            "connection.get",
-            &json!({"project":"billing", "env":"dev", "name":name}),
+            &facts,
+            HostOperation::ConnectionGet,
+            Some(name),
+            None,
         )
         .await?
         else {

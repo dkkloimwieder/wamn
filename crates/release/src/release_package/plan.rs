@@ -1,6 +1,8 @@
 use super::{BTreeMap, Path, ensure};
 use anyhow::Context as _;
 
+use crate::package_source::is_migration_path;
+
 /// The package id and version of a package manifest.
 pub(super) fn package_coordinate(
     manifest: &[u8],
@@ -13,22 +15,24 @@ pub(super) fn package_coordinate(
 }
 
 /// One deterministic tar of `entries`, keyed by package-relative path.
-pub(super) fn tar_layer(
+pub(crate) fn tar_layer(
     title: &str,
-    entries: &BTreeMap<String, Vec<u8>>,
+    entries: impl IntoIterator<Item = (impl AsRef<Path>, impl AsRef<[u8]>)>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
-    for (name, data) in entries {
+    for (path, bytes) in entries {
+        let path = path.as_ref();
+        let bytes = bytes.as_ref();
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(data.len() as u64);
+        header.set_size(u64::try_from(bytes.len())?);
         header.set_mode(0o644);
         header.set_uid(0);
         header.set_gid(0);
         header.set_mtime(0);
         builder
-            .append_data(&mut header, name, data.as_slice())
-            .with_context(|| format!("add {name} to the {title} layer"))?;
+            .append_data(&mut header, path, bytes)
+            .with_context(|| format!("add {} to the {title} layer", path.display()))?;
     }
     builder
         .into_inner()
@@ -41,13 +45,8 @@ pub(super) fn migration_path<'entry, R: std::io::Read>(
 ) -> anyhow::Result<std::borrow::Cow<'entry, Path>> {
     let path = entry.path().context("read the migration path")?;
     ensure!(
-        path.components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-            && super::MIGRATION_PATHS.iter().any(|directory| {
-                path.strip_prefix(directory)
-                    .is_ok_and(|file| !file.as_os_str().is_empty())
-            }),
-        "migration entry {} must be inside migrations/ or history/",
+        is_migration_path(&path),
+        "migration entry {} must be directly inside migrations/ or history/",
         path.display()
     );
     Ok(path)
@@ -124,25 +123,4 @@ fn migration_version(path: &str) -> anyhow::Result<Option<i64>> {
     Ok(Some(version.parse().with_context(|| {
         format!("read migration version from {path}")
     })?))
-}
-
-/// Refuse package declarations before the reader drops retired fields.
-pub(super) fn refuse_workflow_declarations(bytes: &[u8]) -> anyhow::Result<()> {
-    let manifest: serde_json::Value = serde_json::from_slice(bytes)?;
-    ensure!(
-        manifest.get("workflows").is_none(),
-        "a package cannot declare workflows; author workflows in the environment"
-    );
-    if let Some(operations) = manifest
-        .get("custom_operations")
-        .and_then(serde_json::Value::as_object)
-    {
-        for (name, operation) in operations {
-            ensure!(
-                operation.get("registration").is_none(),
-                "operation {name:?} cannot declare a registration; author an event workflow in the environment"
-            );
-        }
-    }
-    Ok(())
 }

@@ -7,38 +7,59 @@
 //! through `wamn-oci`, so each layer is validated against its
 //! digest. No prefix is resolved and no database is read.
 
-use std::fmt::Write as _;
+use std::{fmt, fmt::Write as _, path::PathBuf, str::FromStr};
 
 use anyhow::{Context as _, ensure};
 use clap::Args;
 use serde_json::Value;
+use wamn_digest::Digest;
 use wamn_oci::package_artifact::PACKAGE_MANIFEST_MEDIA_TYPE;
-use wamn_oci::package_artifact::{PackageRegistry, Repository};
+use wamn_oci::package_artifact::{ArtifactReference, PackageRegistry, Repository};
 use wamn_oci_reference::OciTag;
 
-use crate::package_verbs::RegistryArgs;
+use crate::package_verbs::package_registry;
 
 /// Arguments of `wamn inspect`.
 #[derive(Debug, Args)]
 pub struct InspectArgs {
-    /// Full digest `sha256:<hex>`, or tag `<package_id>-<version>`, of a
-    /// package artifact that `push-package` pushed.
-    pub reference: String,
-    /// The registry flags of `push-package`.
-    #[command(flatten)]
-    pub registry: RegistryArgs,
+    /// Full digest `sha256:<hex>` or tag `<package_id>-<version>` of an artifact from `wamn publish`.
+    reference: PackageReference,
 }
 
 /// Arguments of `wamn diff`.
 #[derive(Debug, Args)]
 pub struct DiffArgs {
     /// Full digest or tag of the first package artifact.
-    pub from: String,
+    from: PackageReference,
     /// Full digest or tag of the second package artifact.
-    pub to: String,
-    /// The registry flags of `push-package`.
-    #[command(flatten)]
-    pub registry: RegistryArgs,
+    to: PackageReference,
+}
+
+#[derive(Clone, Debug)]
+enum PackageReference {
+    Digest(Digest),
+    Tag(OciTag),
+}
+
+impl FromStr for PackageReference {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.starts_with("sha256:") {
+            Ok(Self::Digest(value.parse()?))
+        } else {
+            Ok(Self::Tag(value.parse()?))
+        }
+    }
+}
+
+impl fmt::Display for PackageReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Digest(digest) => digest.fmt(formatter),
+            Self::Tag(tag) => tag.fmt(formatter),
+        }
+    }
 }
 
 /// Print layer 0 of the package artifact, its exact bytes.
@@ -46,8 +67,9 @@ pub struct DiffArgs {
 /// # Errors
 ///
 /// When the artifact does not exist or cannot be pulled.
-pub async fn inspect(args: InspectArgs) -> anyhow::Result<()> {
-    let manifest = layer_zero(&args.registry.registry(), &args.reference).await?;
+pub async fn inspect(args: InspectArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+    let (registry, _) = package_registry(registry_auth_file)?;
+    let manifest = layer_zero(&registry, &args.reference).await?;
     println!(
         "{}",
         String::from_utf8(manifest).context("layer 0 is not UTF-8")?
@@ -61,8 +83,8 @@ pub async fn inspect(args: InspectArgs) -> anyhow::Result<()> {
 ///
 /// When an artifact does not exist, cannot be pulled, or its layer 0 is not
 /// JSON.
-pub async fn diff(args: DiffArgs) -> anyhow::Result<()> {
-    let registry = args.registry.registry();
+pub async fn diff(args: DiffArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
+    let (registry, _) = package_registry(registry_auth_file)?;
     let mut documents = Vec::new();
     for package in [&args.from, &args.to] {
         let bytes = layer_zero(&registry, package).await?;
@@ -76,13 +98,13 @@ pub async fn diff(args: DiffArgs) -> anyhow::Result<()> {
 }
 
 /// Layer 0 of the package artifact whose full digest or tag is `package`.
-async fn layer_zero(registry: &PackageRegistry, package: &str) -> anyhow::Result<Vec<u8>> {
-    let tag;
-    let reference = if package.starts_with("sha256:") {
-        wamn_oci::package_artifact::ArtifactReference::Digest(package.parse()?)
-    } else {
-        tag = package.parse::<OciTag>()?;
-        wamn_oci::package_artifact::ArtifactReference::Tag(&tag)
+async fn layer_zero(
+    registry: &PackageRegistry,
+    package: &PackageReference,
+) -> anyhow::Result<Vec<u8>> {
+    let reference = match package {
+        PackageReference::Digest(digest) => ArtifactReference::Digest(*digest),
+        PackageReference::Tag(tag) => ArtifactReference::Tag(tag),
     };
     let artifact = Repository::open(registry, reference)?
         .pull()

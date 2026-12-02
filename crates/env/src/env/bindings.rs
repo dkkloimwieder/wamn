@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::app_chart::{binding::Binding, resolved_connection::ResolvedConnection};
-use crate::env_sql_effects::PostgresSession;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{ConnectionDeclaration, ConnectionMode};
 
@@ -43,25 +44,32 @@ impl From<anyhow::Error> for BindingError {
 
 /// Read project authority without creating or changing a connection.
 pub(super) async fn analyse(
-    system: &PostgresSession,
-    project: &PostgresSession,
+    system: &LifecycleLock,
+    project: &LifecycleLock,
     document: &EnvDocument,
     packages: impl IntoIterator<Item = &PackageManifest>,
 ) -> Result<Vec<Binding>, BindingError> {
     let packages = packages.into_iter().collect::<Vec<_>>();
     let mut selected = BTreeMap::new();
-    // Only referenced integrations of the selected package closure need connections.
+    // Resolve only the integrations that the selected packages and their dependencies reference.
     let apps: Vec<_> = document
         .apps
         .iter()
-        .filter(|(_, definition)| {
-            definition.current != super::document::DeclaredRelease::None
-                && packages
-                    .iter()
-                    .any(|package| definition.packages.contains(&package.package.id))
+        .filter(|(_, definition)| definition.current.is_some())
+        .filter_map(|(app, definition)| {
+            let app_packages = packages
+                .iter()
+                .copied()
+                .filter(|package| definition.packages.contains(&package.package.id))
+                .collect::<Vec<_>>();
+            if app_packages.is_empty() {
+                None
+            } else {
+                Some((app, definition, app_packages))
+            }
         })
         .collect();
-    let env_target = system.env_target(&document.triple()).await?;
+    let env_target = env_sql_effects::env_target(system, &document.triple()).await?;
     if matches!(&env_target, Some(None)) {
         return Err(refuse(
             "env_target_missing",
@@ -73,15 +81,14 @@ pub(super) async fn analyse(
     }
     let env_target = env_target.flatten();
     for (name, version) in document.settings.integrations.iter().filter(|(name, _)| {
-        apps.iter().any(|(_, definition)| {
+        apps.iter().any(|(_, definition, _)| {
             definition
                 .connections
                 .values()
                 .any(|integration| integration.as_str() == *name)
         })
     }) {
-        let connection = project
-            .connection_binding(name)
+        let connection = env_sql_effects::connection_binding(project, name)
             .await?
             .ok_or_else(|| refuse("connection_unavailable", name))?;
         let connection_target = connection.target.as_str();
@@ -97,15 +104,15 @@ pub(super) async fn analyse(
                 ),
             ));
         }
-        let row = system
-            .integration_binding(
-                &document.triple(),
-                &document.settings.target,
-                version.version,
-                &connection,
-            )
-            .await?
-            .ok_or_else(|| refuse("connection_unavailable", name))?;
+        let row = env_sql_effects::integration_binding(
+            system,
+            &document.triple(),
+            &document.settings.target,
+            version.version,
+            &connection,
+        )
+        .await?
+        .ok_or_else(|| refuse("connection_unavailable", name))?;
         if row.exclusive && row.placement == "cloud" {
             return Err(refuse(
                 "exclusive_connection_requires_local_target",
@@ -122,7 +129,12 @@ pub(super) async fn analyse(
             .as_deref()
             .map(str::parse::<wamn_digest::Digest>)
             .transpose()
-            .map_err(anyhow::Error::from)?;
+            .map_err(|error| {
+                refuse(
+                    "integration_digest_invalid",
+                    format!("connection {name}: {error}"),
+                )
+            })?;
         if (runtime == "host" && version.version != 1)
             || (runtime == "wasm" && digest.is_none())
             || runtime == "native"
@@ -140,15 +152,12 @@ pub(super) async fn analyse(
         selected.insert(name.as_str(), (row, connection, digest));
     }
     let mut bindings = Vec::new();
-    for (app, definition) in apps {
+    for (app, definition, app_packages) in apps {
         let mut declarations: BTreeMap<
             wamn_package::canonical_name::CanonicalName,
             ConnectionDeclaration,
         > = BTreeMap::new();
-        for package in packages
-            .iter()
-            .filter(|p| definition.packages.contains(&p.package.id))
-        {
+        for package in &app_packages {
             for (name, declaration) in &package.connections {
                 if let Some(previous) = declarations.insert(name.clone(), declaration.clone())
                     && previous != *declaration
@@ -174,8 +183,10 @@ pub(super) async fn analyse(
             let (row, connection, digest) = selected
                 .get(integration.as_str())
                 .ok_or_else(|| refuse("integration_version_missing", &at))?;
-            let integration_type: wamn_registry::integration_code::IntegrationCode =
-                row.integration_type.parse().map_err(anyhow::Error::from)?;
+            let integration_type: wamn_registry::integration_code::IntegrationCode = row
+                .integration_type
+                .parse()
+                .map_err(|error| refuse("integration_code_invalid", format!("{at}: {error}")))?;
             let exports = &row.exports;
             if !exports_satisfy(exports, std::slice::from_ref(&declaration.interface)) {
                 return Err(refuse("integration_import_unsatisfied", at));
@@ -192,9 +203,6 @@ pub(super) async fn analyse(
                 Some(ResolvedConnection {
                     requirement_type,
                     definition: connection.parameters.clone(),
-                    credential_handle: (integration_type.as_str() != "gcs")
-                        .then(|| format!("org:{}:{integration}", document.settings.org)),
-                    org_connection_name: Some(integration.as_str().to_owned()),
                 })
             } else {
                 None
@@ -203,14 +211,18 @@ pub(super) async fn analyse(
                 app: app.clone(),
                 alias: name.to_string(),
                 interface: declaration.interface,
-                components: packages
+                components: app_packages
                     .iter()
-                    .filter(|p| definition.packages.contains(&p.package.id))
                     .flat_map(|p| {
                         p.components
                             .iter()
                             .filter(|(_, c)| c.connections.contains(&name))
-                            .map(|(component, _)| format!("{}-{component}", p.package.id))
+                            .map(|(component, _)| {
+                                crate::app_chart::plan::component_name(
+                                    &p.package.id,
+                                    &component.clone().into(),
+                                )
+                            })
                     })
                     .collect(),
                 runtime_type: if runtime == "host" {
@@ -222,12 +234,8 @@ pub(super) async fn analyse(
                 connection_id: connection.id.clone(),
                 authority: connection.authority.clone(),
                 integration_type,
-                exclusive: row.exclusive,
-                generation: connection.generation,
                 mode: declaration.mode,
                 digest: *digest,
-                exports: exports.clone(),
-                write_interfaces: write_interfaces.clone(),
                 resolved,
             });
         }

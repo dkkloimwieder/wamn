@@ -4,14 +4,16 @@ use std::{fmt, path::Path};
 
 use anyhow::Context as _;
 use hyper::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use url::Url;
 use wamn_http_client::HttpResponse;
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, RefreshAccount};
-use wamn_identity_protocol::wire::{PrincipalRequest, UserRequest, UserResponse};
+use wamn_identity_protocol::wire::{
+    IdentityRefusalCode, PrincipalRequest, RefusalBody, UserRequest, UserResponse,
+};
 
-use super::{IdentityHttp, TOKEN_PATH, service_endpoint};
+use super::{IdentityHttp, TOKEN_PATH, endpoint_address, service_endpoint};
 
 const MAX_USER_RESPONSE_BYTES: usize = 4096;
 
@@ -42,18 +44,14 @@ pub enum DisableOutcome {
 }
 
 impl UserClient {
-    /// Use the projected control service account token and identity server CA.
+    /// Use the control service account token file and identity server CA.
     pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
-        Self::with_token_file(endpoint, ca, Path::new(TOKEN_PATH))
-    }
-
-    pub(super) fn with_token_file(endpoint: &str, ca: &Path, token: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             create: service_endpoint(endpoint, "users")?,
             invite: service_endpoint(endpoint, "invitations")?,
             disable: service_endpoint(endpoint, "users/disable")?,
             refresh_nats: service_endpoint(endpoint, REFRESH_ACCOUNT_PATH.trim_start_matches('/'))?,
-            http: IdentityHttp::new(ca, token)?,
+            http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
         })
     }
 
@@ -69,18 +67,7 @@ impl UserClient {
                 })?,
             )
             .await?;
-        let status = response.status();
-        let body = read_response(response).await?;
-        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
-            && let Ok(refusal) = serde_json::from_slice::<RefusalBody>(&body)
-        {
-            return Err(UserRefused(refusal.error).into());
-        }
-        anyhow::ensure!(
-            status == StatusCode::OK,
-            "identity did not create the user: {status}"
-        );
-        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("identity user reply is invalid"))
+        decode_create_response(response, &self.create).await
     }
 
     /// Ask identity to mail an invitation to the user's stored address.
@@ -95,11 +82,11 @@ impl UserClient {
             "identity did not accept the invitation for delivery: {status}"
         );
         // Drain the bounded response so the HTTPS connection can be reused.
-        read_response(response).await?;
+        read_response(response, &self.invite).await?;
         Ok(())
     }
 
-    /// Publish pending project revocations in an environment of the control org.
+    /// Publish pending revocations of recorded NATS user keys for an environment and its projects.
     pub async fn refresh_nats(&self, request: &RefreshAccount) -> anyhow::Result<()> {
         let response = self.http.post(&self.refresh_nats, encode(request)?).await?;
         let status = response.status();
@@ -107,7 +94,7 @@ impl UserClient {
             status == StatusCode::NO_CONTENT,
             "identity did not refresh the NATS account: {status}"
         );
-        read_response(response).await?;
+        read_response(response, &self.refresh_nats).await?;
         Ok(())
     }
 
@@ -123,17 +110,37 @@ impl UserClient {
             )
             .await?;
         let status = response.status();
-        let body = read_response(response).await?;
+        let body = read_response(response, &self.disable).await?;
         let refusal = serde_json::from_slice::<RefusalBody>(&body).ok();
-        match (status, refusal.as_ref().map(|body| body.error.as_str())) {
+        match (status, refusal.map(|body| body.error)) {
             (StatusCode::NO_CONTENT, _) => Ok(DisableOutcome::Disabled),
-            (StatusCode::NOT_FOUND, Some("user_not_found")) => Ok(DisableOutcome::UserNotFound),
-            (StatusCode::CONFLICT, Some("user_in_another_org")) => {
+            (StatusCode::NOT_FOUND, Some(IdentityRefusalCode::UserNotFound)) => {
+                Ok(DisableOutcome::UserNotFound)
+            }
+            (StatusCode::CONFLICT, Some(IdentityRefusalCode::UserInAnotherOrg)) => {
                 Ok(DisableOutcome::UserInAnotherOrg)
             }
             _ => anyhow::bail!("identity did not disable the user: {status}"),
         }
     }
+}
+
+pub(super) async fn decode_create_response(
+    response: HttpResponse,
+    endpoint: &Url,
+) -> anyhow::Result<UserResponse> {
+    let status = response.status();
+    let body = read_response(response, endpoint).await?;
+    if matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
+        && let Ok(refusal) = serde_json::from_slice::<RefusalBody<String>>(&body)
+    {
+        return Err(UserRefused(refusal.error).into());
+    }
+    anyhow::ensure!(
+        status == StatusCode::OK,
+        "identity did not create the user: {status}"
+    );
+    serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("identity user reply is invalid"))
 }
 
 fn encode(body: &impl Serialize) -> anyhow::Result<Vec<u8>> {
@@ -146,13 +153,14 @@ pub(super) fn invitation_body(principal_id: &PrincipalId) -> anyhow::Result<Vec<
     })
 }
 
-async fn read_response(mut response: HttpResponse) -> anyhow::Result<Vec<u8>> {
+async fn read_response(mut response: HttpResponse, endpoint: &Url) -> anyhow::Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("read identity user management reply")?
-    {
+    while let Some(chunk) = response.chunk().await.with_context(|| {
+        format!(
+            "read identity user management reply from {}",
+            endpoint_address(endpoint)
+        )
+    })? {
         anyhow::ensure!(
             chunk.len() <= MAX_USER_RESPONSE_BYTES - body.len(),
             "identity user management reply exceeds the size limit"
@@ -162,13 +170,7 @@ async fn read_response(mut response: HttpResponse) -> anyhow::Result<Vec<u8>> {
     Ok(body)
 }
 
-#[derive(Deserialize)]
-struct RefusalBody {
-    error: String,
-}
-
-/// Identity refused the user, with identity's reason: for example an email
-/// that the identity rules refuse, or a disabled user.
+/// Identity refused to create or reuse the user and returned a reason.
 #[derive(Debug)]
 pub struct UserRefused(pub String);
 

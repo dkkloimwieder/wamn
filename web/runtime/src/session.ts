@@ -3,10 +3,11 @@
  *
  * The web proxy sets the session and renewal cookies at sign-in.
  * The body holds the user id and two expiry times. The page keeps no token
- * in browser storage. The keeper renews on load and again before expiry.
+ * in browser storage. The keeper renews on load and schedules the next renewal.
  */
 
 import * as z from "zod/mini";
+import { requestSignal } from "./request-signal.js";
 
 /** The user id and expiry times of the session token and login, in Unix seconds. */
 export interface SessionTimes {
@@ -30,13 +31,14 @@ const TIMES = z.looseObject({
   login_expires_at: z.number(),
 });
 
-async function post(path: string, body: unknown, options: SessionOptions): Promise<Response> {
+async function post(path: string, body: unknown, options: SessionOptions, signal = requestSignal()): Promise<Response> {
   const call = options.fetch ?? globalThis.fetch;
   return call(`${options.baseUrl ?? ""}${path}`, {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -45,8 +47,12 @@ function refusedBy(path: string, response: Response): Error {
 }
 
 async function times(response: Response): Promise<SessionTimes> {
-  const document = TIMES.parse(await response.json());
-  return { userId: document.sub, expiresAt: document.expires_at, loginExpiresAt: document.login_expires_at };
+  const parsed = TIMES.safeParse(await response.json().catch(() => undefined));
+  if (!parsed.success) {
+    throw new Error("The session reply could not be read.");
+  }
+  const { sub, expires_at, login_expires_at } = parsed.data;
+  return { userId: sub, expiresAt: expires_at, loginExpiresAt: login_expires_at };
 }
 
 /**
@@ -113,30 +119,39 @@ export async function signIn(
   return times(response);
 }
 
-/** A renewal that the network or the identity service could not answer. The keeper tries it again. */
-class Unreachable extends Error {}
+/** A renewal failure that the keeper can retry. */
+class Unreachable extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterMs?: number,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * Renew the session from its renewal cookie, or null when the identity service
  * refuses, because the login ended or the browser holds no session.
  */
 export async function renew(aud: string, options: SessionOptions = {}): Promise<SessionTimes | null> {
-  let response: Response;
+  const signal = requestSignal();
+  let response: Response | undefined;
   try {
-    response = await post("/password/renew", { aud }, options);
+    response = await post("/password/renew", { aud }, options, signal);
+    if (response.status === 401) return null;
+    if (response.status === 429 || response.status >= 500) {
+      const seconds = response.headers.get("retry-after");
+      const retryAfterMs = seconds !== null && /^\d+$/.test(seconds) ? Number(seconds) * 1_000 : undefined;
+      throw new Unreachable(refusedBy("/password/renew", response).message, retryAfterMs);
+    }
+    if (!response.ok) throw refusedBy("/password/renew", response);
+    return await times(response);
   } catch (error) {
-    throw new Unreachable(`/password/renew did not answer: ${String(error)}`);
+    if (response === undefined || signal.aborted) {
+      throw new Unreachable(`/password/renew did not answer: ${String(signal.reason ?? error)}`);
+    }
+    throw error;
   }
-  if (response.status === 401) {
-    return null;
-  }
-  if (response.status >= 500) {
-    throw new Unreachable(refusedBy("/password/renew", response).message);
-  }
-  if (!response.ok) {
-    throw refusedBy("/password/renew", response);
-  }
-  return times(response);
 }
 
 /** End the login. Identity revokes it and the web proxy clears the cookies. */
@@ -155,31 +170,19 @@ export type SessionState =
   | { readonly status: "unreachable"; readonly reason: string }
   | { readonly status: "failed"; readonly reason: string };
 
-/** The clock the keeper schedules against. */
-export interface Clock {
-  /** The current time, in milliseconds since the Unix epoch. */
-  now(): number;
-  /** Run once after the delay, in milliseconds. The result cancels it. */
-  after(delay: number, run: () => void): () => void;
-}
-
 /** What the keeper needs besides the identity service. */
 export interface KeeperOptions extends SessionOptions {
   /** The org audience of the deployment. */
   readonly aud: string;
   /** Called on every change of the session. */
   readonly onState: (state: SessionState) => void;
-  /** The clock to schedule against. The system clock is the default. */
-  readonly clock?: Clock;
-  /** Run on each return of the network. The result stops it. The browser online event is the default. */
-  readonly online?: (run: () => void) => () => void;
 }
 
 /** The running keeper of one session. */
 export interface SessionKeeper {
   /** Sign in, and keep the new session. It throws when the service refuses. */
   signIn(email: string, password: string): Promise<void>;
-  /** Sign out, and stop renewing. */
+  /** Sign out and stop renewing. If sign-out fails, keep the session and throw. */
   signOut(): Promise<void>;
   /** Stop renewing, and keep the session as it is. */
   stop(): void;
@@ -191,51 +194,38 @@ const RENEW_BEFORE = 60_000;
 /** The first wait before a renewal that could not reach the service is tried again, in milliseconds. Each attempt doubles it. */
 const RETRY_FIRST = 5_000;
 
-/** The longest wait between two attempts, in milliseconds. */
+/** The longest default retry delay, in milliseconds. */
 const RETRY_MOST = 60_000;
-
-const SYSTEM_CLOCK: Clock = {
-  now: () => Date.now(),
-  after: (delay, run) => {
-    const handle = setTimeout(run, delay);
-    return () => clearTimeout(handle);
-  },
-};
-
-function browserOnline(run: () => void): () => void {
-  if (typeof window === "undefined") return () => undefined;
-  window.addEventListener("online", run);
-  return () => window.removeEventListener("online", run);
-}
 
 /**
  * Keep one cookie session alive.
  *
- * It renews at once, which restores the session after a reload, and again a
- * minute before each token expires. A refused renewal reports the page signed
- * out and stops. A renewal that cannot reach the identity service keeps the
- * session as it is and tries again: after 5 s, doubled per attempt up to 60 s,
- * and at once when the network returns. Any other failure reports why and
- * stops, so the page asks again rather than guess.
+ * It renews on load to restore the session. After success, it waits at least 5 s.
+ * It aims to renew a minute before token expiry, or at login expiry if the token
+ * cannot be extended. A 401 reports sign-out and stops renewal.
+ * A temporary failure keeps the session as it is. The keeper uses the retry
+ * delay from the service, or starts at 5 s and doubles the wait up to 60 s.
+ * It retries at once when the network returns. Any other failure reports why
+ * and stops.
  */
 export function keepSession(options: KeeperOptions): SessionKeeper {
-  const clock = options.clock ?? SYSTEM_CLOCK;
-  // Each start, sign in, sign out and stop moves the generation, so a reply
-  // that arrives after one of them changes nothing.
+  const onlineTarget = typeof window === "undefined" ? undefined : window;
+  // The generation marks which replies still belong to this session.
   let generation = 0;
-  let cancel: (() => void) | null = null;
-  // The attempts since the identity service last answered, and the state last reported.
+  let stopGeneration = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // The number of consecutive temporary failures.
   let retries = 0;
-  let reported: SessionState["status"] | null = null;
+  let reported: SessionState | null = null;
 
   function report(state: SessionState): void {
-    reported = state.status;
+    reported = state;
     options.onState(state);
   }
 
   function halt(): number {
-    cancel?.();
-    cancel = null;
+    clearTimeout(timer);
+    timer = undefined;
     retries = 0;
     generation += 1;
     return generation;
@@ -247,8 +237,12 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     }
     retries = 0;
     report({ status: "signedIn", ...session });
-    const delay = Math.max(0, session.expiresAt * 1000 - RENEW_BEFORE - clock.now());
-    cancel = clock.after(delay, () => void renewal(current));
+    const renewAt =
+      session.expiresAt >= session.loginExpiresAt
+        ? session.loginExpiresAt * 1000
+        : session.expiresAt * 1000 - RENEW_BEFORE;
+    const delay = Math.max(RETRY_FIRST, renewAt - Date.now());
+    timer = setTimeout(() => void renewal(current), delay);
   }
 
   function fail(current: number, error: unknown): void {
@@ -263,14 +257,15 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
       return;
     }
     retries += 1;
-    if (reported !== "signedIn" && reported !== "unreachable") {
+    if (reported?.status !== "signedIn" && reported?.status !== "unreachable") {
       report({ status: "unreachable", reason: error.message });
     }
-    cancel = clock.after(Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST), () => void renewal(current));
+    const delay = error.retryAfterMs ?? Math.min(RETRY_FIRST * 2 ** (retries - 1), RETRY_MOST);
+    timer = setTimeout(() => void renewal(current), delay);
   }
 
   async function renewal(current: number): Promise<void> {
-    cancel = null;
+    timer = undefined;
     try {
       const session = await renew(options.aud, options);
       if (current !== generation) {
@@ -288,20 +283,20 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
     }
   }
 
-  const stopOnline = (options.online ?? browserOnline)(() => {
-    if (retries > 0 && cancel !== null) {
-      cancel();
+  function retryOnline(): void {
+    if (retries > 0 && timer !== undefined) {
+      clearTimeout(timer);
       void renewal(generation);
     }
-  });
+  }
+  onlineTarget?.addEventListener("online", retryOnline);
   void renewal(halt());
 
   return {
     async signIn(email, password) {
-      // A refused password throws to the form that sent it, and the state
-      // stays as it was.
-      const current = halt();
-      keep(current, await signIn(email, password, options.aud, options));
+      const currentStop = stopGeneration;
+      const session = await signIn(email, password, options.aud, options);
+      if (currentStop === stopGeneration) keep(halt(), session);
     },
     async signOut() {
       const current = halt();
@@ -311,11 +306,13 @@ export function keepSession(options: KeeperOptions): SessionKeeper {
           report({ status: "signedOut" });
         }
       } catch (error) {
-        fail(current, error);
+        if (reported?.status === "signedIn") keep(current, reported);
+        throw error;
       }
     },
     stop() {
-      stopOnline();
+      stopGeneration += 1;
+      onlineTarget?.removeEventListener("online", retryOnline);
       halt();
     },
   };

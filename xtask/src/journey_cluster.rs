@@ -1,34 +1,43 @@
 //! Install the local kind platform for journey tests and record their inputs.
-//!
-//! The outputs file at `target/journey/cluster.json` matches
-//! `tests/journeys/support/cluster.rs::Outputs` field for field.
 
-use crate::journey_support::{OUTPUTS, PortForward};
+use crate::journey_support::{
+    OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE,
+    secret_key, system_primary_pod,
+};
+use crate::kind::REGISTRY_ADDRESS;
 use crate::{kind, platform, process};
 use anyhow::{Context as _, ensure};
 use k8s_openapi::api::admissionregistration::v1::ValidatingAdmissionPolicyBinding;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::Api;
-use kube::api::{AttachParams, DeleteParams, ListParams, PostParams};
+use kube::api::{AttachParams, DeleteParams, ListParams, ObjectMeta, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
-use serde::Serialize;
-use sqlx::ConnectOptions as _;
+use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::{ConnectOptions as _, Connection as _};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use wamn_kubernetes::{Target, helm::org_release_namespace};
+use wamn_kubernetes_client::client::status_matches;
+use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
+use wamn_platform_install::{
+    env_install::boundary_release,
+    org::{Provider, field},
+    org_install::ORG_RELEASE,
+    provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET},
+};
+use wamn_registry::{EnvName, OrgId, name};
 
-const REGISTRY: &str = "localhost:5001";
-const CONTEXT: &str = "kind-wamn-local";
-const PLATFORM: &str = "platform";
 /// The namespaces that the infrastructure and platform charts fill.
-const PLATFORM_NAMESPACES: [&str; 3] = ["platform", "hosts", "cert-manager"];
+const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, "hosts", "cert-manager"];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
-const WEB_ADDRESS: &str = "127.0.0.1:80";
-const SYSTEM_CLUSTER: &str = "wamn-pg";
-const SYSTEM_DATABASE: &str = "wamn_system";
+const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
 const READY_DEADLINE: Duration = Duration::from_secs(600);
 /// The namespace that holds the NetworkPolicy check pods while it runs.
@@ -43,27 +52,14 @@ pub struct Args {
     chart: Option<PathBuf>,
 }
 
-/// Everything the journey tests read. Field names match the journey crate.
-#[derive(Serialize)]
-struct Outputs<'a> {
-    kubeconfig: &'a Path,
-    context: &'a str,
-    bundle: &'a Path,
-    wamn: &'a Path,
-    registry_auth_file: &'a Path,
-    registry: &'a str,
-    web_address: &'a str,
-    base_domain: &'a str,
-    observer_role: &'a str,
-    observer_password: &'a str,
-}
-
 /// Create or reuse the cluster and platform, then write the outputs file.
-pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
+pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let endpoint = kind::create_cluster(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
-    let kubeconfig = directory.join("kubeconfig");
+    let private = private_directory()?;
+    let kubeconfig = private.join("kubeconfig");
+    let export = tempfile::NamedTempFile::new_in(&private)?;
     process::run(
         root,
         "kind",
@@ -73,14 +69,17 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
             "--name",
             kind::CLUSTER,
             "--kubeconfig",
-            text(&kubeconfig)?,
+            text(export.path())?,
         ],
     )
     .await?;
+    std::fs::set_permissions(export.path(), std::fs::Permissions::from_mode(0o600))?;
+    export.persist(&kubeconfig)?;
+    let context = kind::context();
     let config = kube::Config::from_custom_kubeconfig(
         Kubeconfig::read_from(&kubeconfig)?,
         &KubeConfigOptions {
-            context: Some(CONTEXT.to_owned()),
+            context: Some(context.clone()),
             ..KubeConfigOptions::default()
         },
     )
@@ -97,23 +96,25 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
         }
-        platform::run(platform::Args {
-            registry: REGISTRY.to_owned(),
-            out: out.clone(),
-            repository: root.to_owned(),
-            stamp_only: false,
-            cluster: None,
-        })
+        platform::run(
+            platform::Args {
+                registry: REGISTRY_ADDRESS.to_owned(),
+                out: out.clone(),
+                repository: root.to_owned(),
+                stamp_only: false,
+                cluster: None,
+            },
+            registry_auth_file,
+        )
         .await?;
         out
     };
-    let (values, base_domain) = platform_values(&bundle, &endpoint, &directory)?;
+    let (values, base_domain, oauth_secret) = platform_values(&bundle, &endpoint, &directory)?;
     let registry_auth_file = directory.join("registry-auth.json");
     std::fs::write(
         &registry_auth_file,
-        serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY: {}}}))?,
+        serde_json::to_vec(&serde_json::json!({"auths": {REGISTRY_ADDRESS: {}}}))?,
     )?;
-    ensure_platform_inputs(&client).await?;
 
     process::run(root, "cargo", &["build", "--locked", "-p", "wamn-cli"]).await?;
     let wamn = cargo_metadata::MetadataCommand::new()
@@ -142,32 +143,44 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     if installed.as_deref() == Some(reference.trim()) && denies {
         println!("The platform is installed at {}.", reference.trim());
     } else {
-        process::execute(
-            tokio::process::Command::new(&wamn)
+        let deploy = |chart| {
+            let mut command = tokio::process::Command::new(&wamn);
+            command
                 .current_dir(root)
                 .args(["platform", "deploy"])
                 .arg(&values)
                 .arg("--chart")
                 .arg(&bundle)
+                .args(["--only", chart])
                 .env("KUBECONFIG", &kubeconfig)
-                .env("WAMN_REGISTRY_AUTH_FILE", &registry_auth_file),
-        )
-        .await?;
+                .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
+            command
+        };
+        process::execute(&mut deploy("infrastructure")).await?;
+        ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
+        process::execute(&mut deploy("platform")).await?;
     }
     check_startup(&client).await?;
     let observer_password = create_observer(&client).await?;
+    let observer_password_file = private.join("observer-password");
+    let mut file = tempfile::NamedTempFile::new_in(&private)?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(observer_password.as_bytes())?;
+    file.persist(&observer_password_file)?;
 
     let outputs = Outputs {
-        kubeconfig: &kubeconfig,
-        context: CONTEXT,
-        bundle: &bundle,
-        wamn: &wamn,
-        registry_auth_file: &registry_auth_file,
-        registry: REGISTRY,
-        web_address: WEB_ADDRESS,
-        base_domain: &base_domain,
-        observer_role: OBSERVER,
-        observer_password: &observer_password,
+        kubeconfig,
+        context,
+        bundle,
+        wamn,
+        xtask: std::env::current_exe()?,
+        registry_auth_file,
+        registry: REGISTRY_ADDRESS.to_owned(),
+        web_address: (Ipv4Addr::LOCALHOST, WEB_PORT).into(),
+        base_domain,
+        observer_role: OBSERVER.to_owned(),
+        observer_password_file,
     };
     let path = directory.join("cluster.json");
     let mut file = std::fs::OpenOptions::new()
@@ -181,15 +194,46 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn private_directory() -> anyhow::Result<PathBuf> {
+    let path = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::home_dir()
+            .context("locate the user home directory")?
+            .join(".local/state"),
+    }
+    .join("wamn-journey");
+    ensure!(
+        path.is_absolute(),
+        "journey private state needs an absolute path"
+    );
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&path)?;
+    let metadata = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.mode() & 0o7777 == 0o700
+            && metadata.uid() == rustix::process::getuid().as_raw(),
+        "{} must be a mode 0700 directory owned by the current user",
+        path.display()
+    );
+    Ok(path)
+}
+
 /// Write the bundle's kind values with the registry endpoint.
 fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
     directory: &Path,
-) -> anyhow::Result<(PathBuf, String)> {
+) -> anyhow::Result<(PathBuf, String, String)> {
     let charts = bundle.join("platform/platform");
-    let mut values: serde_yaml::Mapping =
+    let mut values: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(charts.join("values-kind.yaml"))?)?;
+    values.apply_merge()?;
+    let values = values
+        .as_mapping_mut()
+        .context("kind values must be a mapping")?;
     values.insert(
         "registryEndpoint".into(),
         serde_yaml::to_value(serde_json::json!({
@@ -198,49 +242,205 @@ fn platform_values(
             "port": endpoint.port,
         }))?,
     );
-    values.insert("projectOperationAdmission".into(), "Deny".into());
-    let defaults: serde_yaml::Value =
+    let mut defaults: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(charts.join("values.yaml"))?)?;
+    defaults.apply_merge()?;
     let base_domain = values
         .get("platformDomain")
         .unwrap_or(&defaults["platformDomain"])
         .as_str()
         .context("the platform values have no platformDomain")?
         .to_owned();
+    let oauth_secret = values
+        .get("identity")
+        .and_then(|identity| identity.get("oauthSecret"))
+        .unwrap_or(&defaults["identity"]["oauthSecret"])
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .context("the platform values have no identity.oauthSecret")?
+        .to_owned();
     let path = directory.join("platform-kind.yaml");
     std::fs::write(&path, serde_yaml::to_string(&values)?)?;
-    Ok((path, base_domain))
+    Ok((path, base_domain, oauth_secret))
 }
 
-/// Create the platform namespace and the identity encryption key if they are absent.
-async fn ensure_platform_inputs(client: &kube::Client) -> anyhow::Result<()> {
-    let namespaces = Api::<Namespace>::all(client.clone());
-    if namespaces.get_opt(PLATFORM).await?.is_none() {
-        let namespace =
-            serde_json::from_value(serde_json::json!({"metadata": {"name": PLATFORM}}))?;
-        namespaces
-            .create(&PostParams::default(), &namespace)
-            .await?;
-    }
-    let secrets = Api::<Secret>::namespaced(client.clone(), PLATFORM);
-    if secrets.get_opt("wamn-oauth").await?.is_none() {
-        let mut key = [0_u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
-        let secret = Secret {
-            metadata: kube::api::ObjectMeta {
-                name: Some("wamn-oauth".to_owned()),
-                ..kube::api::ObjectMeta::default()
-            },
-            data: Some(
-                [("key".to_owned(), k8s_openapi::ByteString(key.to_vec()))]
-                    .into_iter()
-                    .collect(),
-            ),
-            ..Secret::default()
-        };
-        secrets.create(&PostParams::default(), &secret).await?;
+/// Prepare operator inputs for one journey org or environment.
+#[derive(Debug, clap::Args)]
+pub struct InputArgs {
+    /// An org name or an org/env coordinate.
+    target: String,
+}
+
+pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
+    let (org, env) = if let Some((org, env)) = args.target.split_once('/') {
+        (org.parse::<OrgId>()?, Some(env.parse::<EnvName>()?))
+    } else {
+        (args.target.parse::<OrgId>()?, None)
+    };
+    let target = Target::developer(PLATFORM).await?;
+    ensure!(
+        target.context == kind::context(),
+        "journey inputs require the {} context",
+        kind::context()
+    );
+    let client = target.client.client();
+    let inputs = Api::<ConfigMap>::namespaced(client.clone(), PLATFORM)
+        .get("wamn-org-inputs")
+        .await?;
+    let inputs = serde_json::to_value(inputs.data.context("wamn-org-inputs has no data")?)?;
+    let provider = Provider::from_inputs(&inputs)?;
+    ensure!(
+        provider == Provider::Kind,
+        "journey inputs require a kind platform"
+    );
+    let registry = field(&inputs, "registry")?
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let pod_registry = provider.pod_registry(&inputs)?;
+    let pod_registry = pod_registry
+        .as_ref()
+        .map_or(registry, |registry| registry.address.as_str());
+    let storage = org_release_namespace(org.as_str());
+    let (namespace, release) = match &env {
+        Some(env) => (name::env_key(&org, env), boundary_release(env)),
+        None => (org.to_string(), ORG_RELEASE.to_owned()),
+    };
+    ensure_release_namespace(&client, &namespace, &release, &storage).await?;
+    ensure_secret(
+        &client,
+        registry_secret(&namespace, registry, pod_registry)?,
+    )
+    .await?;
+    if env.is_some() {
+        let encryption: Value = serde_json::from_str(field(&inputs, OAUTH_ENCRYPTION_INPUT)?)?;
+        if encryption["provider"] == "local" {
+            ensure_oauth_key(&client, &namespace, OAUTH_SECRET).await?;
+        }
     }
     Ok(())
+}
+
+/// Create the workload namespace with the ownership Helm requires for adoption.
+async fn ensure_release_namespace(
+    client: &kube::Client,
+    name: &str,
+    release: &str,
+    storage: &str,
+) -> anyhow::Result<()> {
+    let namespaces = Api::<Namespace>::all(client.clone());
+    let labels = [("app.kubernetes.io/managed-by".to_owned(), "Helm".to_owned())].into();
+    let annotations = [
+        ("meta.helm.sh/release-name".to_owned(), release.to_owned()),
+        (
+            "meta.helm.sh/release-namespace".to_owned(),
+            storage.to_owned(),
+        ),
+    ]
+    .into();
+    let namespace = Namespace {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            labels: Some(labels),
+            annotations: Some(annotations),
+            ..ObjectMeta::default()
+        },
+        ..Namespace::default()
+    };
+    match namespaces.create(&PostParams::default(), &namespace).await {
+        Ok(_) => Ok(()),
+        Err(error) if status_matches(&error, 409, "AlreadyExists") => {
+            let existing = namespaces.get_metadata(name).await?.metadata;
+            for (actual, expected) in [
+                (existing.labels, namespace.metadata.labels),
+                (existing.annotations, namespace.metadata.annotations),
+            ] {
+                let actual = actual.unwrap_or_default();
+                for (key, value) in expected.into_iter().flatten() {
+                    ensure!(
+                        actual.get(&key) == Some(&value),
+                        "namespace {name} is missing Helm ownership {key}={value}"
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!("create namespace {name} for Helm release {storage}/{release}")
+        }),
+    }
+}
+
+pub(crate) fn registry_secret(
+    namespace: &str,
+    registry: &str,
+    pod_registry: &str,
+) -> anyhow::Result<Secret> {
+    let configuration = json!({"auths": {(registry): {}, (pod_registry): {}}});
+    Ok(Secret {
+        metadata: ObjectMeta {
+            name: Some(name::REGISTRY_PULL.to_owned()),
+            namespace: Some(namespace.to_owned()),
+            ..ObjectMeta::default()
+        },
+        type_: Some("kubernetes.io/dockerconfigjson".to_owned()),
+        data: Some(
+            [(
+                ".dockerconfigjson".to_owned(),
+                k8s_openapi::ByteString(serde_json::to_vec(&configuration)?),
+            )]
+            .into(),
+        ),
+        ..Secret::default()
+    })
+}
+
+async fn ensure_oauth_key(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let mut key = vec![0_u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    ensure_secret(
+        client,
+        Secret {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                namespace: Some(namespace.to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: Some([("key".to_owned(), k8s_openapi::ByteString(key))].into()),
+            ..Secret::default()
+        },
+    )
+    .await
+}
+
+/// Preserve the operator's existing input on a retry.
+async fn ensure_secret(client: &kube::Client, secret: Secret) -> anyhow::Result<()> {
+    let namespace = secret
+        .metadata
+        .namespace
+        .as_deref()
+        .context("Secret has no namespace")?;
+    let name = secret
+        .metadata
+        .name
+        .as_deref()
+        .context("Secret has no name")?;
+    let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
+    match secrets.create(&PostParams::default(), &secret).await {
+        Ok(_) => Ok(()),
+        Err(error) if status_matches(&error, 409, "AlreadyExists") => Ok(()),
+        Err(kube::Error::Api(status)) => {
+            anyhow::bail!(
+                "create operator Secret {namespace}/{name} (HTTP {})",
+                status.code
+            )
+        }
+        Err(_) => anyhow::bail!("send the request to create operator Secret {namespace}/{name}"),
+    }
 }
 
 /// Wait until each platform pod is ready, and print each restart with its last reason.
@@ -470,30 +670,18 @@ fn is_ready(pod: &Pod) -> bool {
 /// Create or reset the read-only observer login on the system Cluster, and return its password.
 async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
     let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
-    let primary = pods
-        .list(&ListParams::default().labels(&format!(
-            "cnpg.io/cluster={SYSTEM_CLUSTER},cnpg.io/instanceRole=primary"
-        )))
-        .await?
-        .items
-        .into_iter()
-        .find_map(|pod| pod.metadata.name)
-        .context("the system Cluster has no primary pod")?;
-    let forward = PortForward::start(pods, &primary, 5432).await?;
-    let secrets = Api::<Secret>::namespaced(client.clone(), PLATFORM);
-    let entry = async |name: &str, key: &str| {
-        secrets
-            .get(name)
-            .await?
-            .data
-            .and_then(|mut data| data.remove(key))
-            .map(|bytes| bytes.0)
-            .with_context(|| format!("Secret {PLATFORM}/{name} has no {key}"))
-    };
-    let ca = entry(&format!("{SYSTEM_CLUSTER}-server-tls"), "ca.crt").await?;
+    let primary = system_primary_pod(&pods).await?;
+    let forward = PortForward::start(pods.clone(), &primary, 5432).await?;
+    let ca = secret_key(
+        client,
+        PLATFORM,
+        &format!("{SYSTEM_CLUSTER}-server-tls"),
+        "ca.crt",
+    )
+    .await?;
     let admin_tls = format!("{SYSTEM_CLUSTER}-postgres-tls");
-    let certificate = entry(&admin_tls, "tls.crt").await?;
-    let key = entry(&admin_tls, "tls.key").await?;
+    let certificate = secret_key(client, PLATFORM, &admin_tls, "tls.crt").await?;
+    let key = secret_key(client, PLATFORM, &admin_tls, "tls.key").await?;
     let server = || {
         PgConnectOptions::new()
             .host("127.0.0.1")
@@ -513,21 +701,54 @@ async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
     let mut bytes = [0_u8; 24];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let password = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes);
-    // The names are constants and the password is URL-safe base64.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DO $$ BEGIN
-           IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{OBSERVER}') THEN
-             CREATE ROLE {OBSERVER};
-           END IF;
-         END $$;
-         ALTER ROLE {OBSERVER} LOGIN BYPASSRLS PASSWORD '{password}';
-         ALTER ROLE {OBSERVER} SET default_transaction_read_only = on;
-         GRANT pg_read_all_data, pg_read_all_stats TO {OBSERVER};
-         GRANT CONNECT ON DATABASE {SYSTEM_DATABASE} TO {OBSERVER};"
-    )))
-    .execute(&mut admin)
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
+    let mut transaction = admin.begin().await?;
+    sqlx::query(
+        "SELECT set_config('wamn.observer_role', $1, true),
+                set_config('wamn.observer_verifier', $2, true),
+                set_config('wamn.observer_database', $3, true)",
+    )
+    .bind(OBSERVER)
+    .bind(&verifier)
+    .bind(SYSTEM_DATABASE)
+    .execute(&mut *transaction)
     .await
-    .context("create the observer role")?;
+    .map_err(observer_sql_error)
+    .context("set the system observer login inputs")?;
+    sqlx::raw_sql(OBSERVER_ROLE_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(observer_sql_error)
+        .context("create the system observer role")?;
+    transaction.commit().await?;
+    let grants = format!(
+        "GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
+         identity.project_access_grant(uuid,text,text,text),
+         registry.env_worker_login(text,text,text) TO {OBSERVER}"
+    );
+    let mut process = pods
+        .exec(
+            &primary,
+            [
+                "psql",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-d",
+                SYSTEM_DATABASE,
+                "-c",
+                &grants,
+            ],
+            &AttachParams::default().container("postgres"),
+        )
+        .await?;
+    let status = process
+        .take_status()
+        .context("observer grants exit status")?;
+    process.join().await?;
+    ensure!(
+        status.await.and_then(|status| status.status).as_deref() == Some("Success"),
+        "the system database refused the read-only observer grants"
+    );
     server()
         .username(OBSERVER)
         .password(&password)
@@ -536,6 +757,19 @@ async fn create_observer(client: &kube::Client) -> anyhow::Result<String> {
         .await
         .with_context(|| format!("the system Cluster refuses {OBSERVER} to {SYSTEM_DATABASE}"))?;
     Ok(password)
+}
+
+fn observer_sql_error(error: sqlx::Error) -> anyhow::Error {
+    if let Some(database) = error.as_database_error() {
+        // PostgreSQL error details can contain the password verifier.
+        let code = database.code();
+        anyhow::anyhow!(
+            "PostgreSQL SQLSTATE {}",
+            code.as_deref().unwrap_or("unknown")
+        )
+    } else {
+        error.into()
+    }
 }
 
 fn text(path: &Path) -> anyhow::Result<&str> {

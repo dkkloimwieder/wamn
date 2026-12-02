@@ -1,116 +1,103 @@
 import document from "../../target/wamn/platform_ui/control.openapi.json";
-import * as sdk from "./generated/wamn_control_org/index.js";
-import { hostOperations, type OperationResult } from "./host-client";
+import type * as Api from "./generated/control/types.gen.js";
+import { hostOperations, requestFields, resultFields, type OperationResult } from "./host-client";
 
-const bind = hostOperations(document);
+const { bind, controlHolds } = hostOperations(document);
+export { controlHolds };
 
 const paths = document.paths;
 export const controlFields = {
-  deploy:
-    paths["/wamn_control/app/deploy"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  stop: paths["/wamn_control/app/stop"].post.requestBody.content["application/json"].schema.items.properties
-    .value.properties,
-  rollback:
-    paths["/wamn_control/app/rollback"].post.requestBody.content["application/json"].schema.items.properties
-      .value.properties,
-  diff: paths["/wamn_control/schema/diff"].post.requestBody.content["application/json"].schema.items.properties.value
-    .properties,
-  apply:
-    paths["/wamn_control/schema/apply"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  createProject:
-    paths["/wamn_control/project/create"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  inviteUser:
-    paths["/wamn_control/user/invite"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  grantMember:
-    paths["/wamn_control/member/grant"].post.requestBody.content["application/json"].schema.items.properties.value
-      .properties,
-  current:
-    paths["/wamn_control/control/mine"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties,
-  env:
-    paths["/wamn_control/env/list"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties.envs.items.properties,
-  member:
-    paths["/wamn_control/member/list"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties.members.items.properties,
-  operation:
-    paths["/wamn_control/env/operation_status"].get.responses["200"].content["application/json"].schema.items
-      .oneOf[0]!.properties.value!.properties,
-  user: paths["/wamn_control/user/list"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-    .properties.value!.properties.users.items.properties,
-  status:
-    paths["/wamn_control/env/status"].get.responses["200"].content["application/json"].schema.items.oneOf[0]!
-      .properties.value!.properties,
+  deploy: requestFields(paths["/wamn_control/app/deploy"]),
+  stop: requestFields(paths["/wamn_control/app/stop"]),
+  rollback: requestFields(paths["/wamn_control/app/rollback"]),
+  diff: requestFields(paths["/wamn_control/schema/diff"]),
+  apply: requestFields(paths["/wamn_control/schema/apply"]),
+  createProject: requestFields(paths["/wamn_control/project/create"]),
+  inviteUser: requestFields(paths["/wamn_control/user/invite"]),
+  grantMember: requestFields(paths["/wamn_control/member/grant"]),
+  current: resultFields(paths["/wamn_control/control/mine"]),
+  env: resultFields(paths["/wamn_control/env/list"]).envs.items.properties,
+  member: resultFields(paths["/wamn_control/member/list"]).members.items.properties,
+  operation: resultFields(paths["/wamn_control/operation/status"]),
+  project: resultFields(paths["/wamn_control/project/list"]).projects.items.properties,
+  user: resultFields(paths["/wamn_control/user/list"]).users.items.properties,
+  status: resultFields(paths["/wamn_control/env/status"]),
 };
 
 export const appRoutes = {
-  mine: bind("app.mine", sdk.wamnControlAppMine_0100),
-  setDefault: bind("app.default", sdk.wamnControlAppDefault_0100),
-  deploy: bind("app.deploy", sdk.wamnControlAppDeploy_0100),
-  stop: bind("app.stop", sdk.wamnControlAppStop_0100),
-  rollback: bind("app.rollback", sdk.wamnControlAppRollback_0100),
+  mine: bind<Api.WamnControlAppMine0100Data, Api.WamnControlAppMine0100Response>("app.mine"),
+  setDefault: bind<Api.WamnControlAppDefault0100Data, Api.WamnControlAppDefault0100Response>("app.default"),
+  deploy: bind<Api.WamnControlAppDeploy0100Data, Api.WamnControlAppDeploy0100Response>("app.deploy"),
+  stop: bind<Api.WamnControlAppStop0100Data, Api.WamnControlAppStop0100Response>("app.stop"),
+  rollback: bind<Api.WamnControlAppRollback0100Data, Api.WamnControlAppRollback0100Response>("app.rollback"),
 };
 export type AppMineResult = OperationResult<typeof appRoutes.mine>;
 
 export const control = {
-  mine: bind("control.mine", sdk.wamnControlControlMine_0100),
+  mine: bind<Api.WamnControlControlMine0100Data, Api.WamnControlControlMine0100Response>("control.mine"),
 };
 export type ControlMineResult = OperationResult<typeof control.mine>;
 
 export const envRoutes = {
-  activate: bind("env.activate", sdk.wamnControlEnvActivate_0100),
-  deactivate: bind("env.deactivate", sdk.wamnControlEnvDeactivate_0100),
-  list: bind("env.list", sdk.wamnControlEnvList_0100),
-  status: bind("env.status", sdk.wamnControlEnvStatus_0100),
+  activate: bind<Api.WamnControlEnvActivate0100Data, Api.WamnControlEnvActivate0100Response>("env.activate"),
+  deactivate: bind<Api.WamnControlEnvDeactivate0100Data, Api.WamnControlEnvDeactivate0100Response>("env.deactivate"),
+  list: bind<Api.WamnControlEnvList0100Data, Api.WamnControlEnvList0100Response>("env.list"),
+  status: bind<Api.WamnControlEnvStatus0100Data, Api.WamnControlEnvStatus0100Response>("env.status"),
 };
 export type EnvListResultEnvs = OperationResult<typeof envRoutes.list>["envs"][number];
 export type EnvStatusResult = OperationResult<typeof envRoutes.status>;
 
 export const member = {
-  grant: bind("member.grant", sdk.wamnControlMemberGrant_0100),
-  list: bind("member.list", sdk.wamnControlMemberList_0100),
-  revoke: bind("member.revoke", sdk.wamnControlMemberRevoke_0100),
+  grant: bind<Api.WamnControlMemberGrant0100Data, Api.WamnControlMemberGrant0100Response>("member.grant"),
+  list: bind<Api.WamnControlMemberList0100Data, Api.WamnControlMemberList0100Response>("member.list"),
+  revoke: bind<Api.WamnControlMemberRevoke0100Data, Api.WamnControlMemberRevoke0100Response>("member.revoke"),
 };
 export type MemberListResultMembers = OperationResult<typeof member.list>["members"][number];
 
 export const operation = {
-  status: bind("operation.status", sdk.wamnControlOperationStatus_0100),
+  status: bind<Api.WamnControlOperationStatus0100Data, Api.WamnControlOperationStatus0100Response>("operation.status"),
 };
 export type OperationStatusResult = OperationResult<typeof operation.status>;
 
 export const orgAdmin = {
-  grant: bind("org_admin.grant", sdk.wamnControlOrgAdminGrant_0100),
-  revoke: bind("org_admin.revoke", sdk.wamnControlOrgAdminRevoke_0100),
+  grant: bind<Api.WamnControlOrgAdminGrant0100Data, Api.WamnControlOrgAdminGrant0100Response>("org_admin.grant"),
+  revoke: bind<Api.WamnControlOrgAdminRevoke0100Data, Api.WamnControlOrgAdminRevoke0100Response>("org_admin.revoke"),
 };
 
 export const project = {
-  activate: bind("project.activate", sdk.wamnControlProjectActivate_0100),
-  create: bind("project.create", sdk.wamnControlProjectCreate_0100),
-  deactivate: bind("project.deactivate", sdk.wamnControlProjectDeactivate_0100),
-  list: bind("project.list", sdk.wamnControlProjectList_0100),
+  activate: bind<Api.WamnControlProjectActivate0100Data, Api.WamnControlProjectActivate0100Response>(
+    "project.activate",
+  ),
+  create: bind<Api.WamnControlProjectCreate0100Data, Api.WamnControlProjectCreate0100Response>("project.create"),
+  deactivate: bind<Api.WamnControlProjectDeactivate0100Data, Api.WamnControlProjectDeactivate0100Response>(
+    "project.deactivate",
+  ),
+  list: bind<Api.WamnControlProjectList0100Data, Api.WamnControlProjectList0100Response>("project.list"),
 };
 export type ProjectListResultProjects = OperationResult<typeof project.list>["projects"][number];
 
 export const projectAdmin = {
-  grant: bind("project_admin.grant", sdk.wamnControlProjectAdminGrant_0100),
-  revoke: bind("project_admin.revoke", sdk.wamnControlProjectAdminRevoke_0100),
+  grant: bind<Api.WamnControlProjectAdminGrant0100Data, Api.WamnControlProjectAdminGrant0100Response>(
+    "project_admin.grant",
+  ),
+  revoke: bind<Api.WamnControlProjectAdminRevoke0100Data, Api.WamnControlProjectAdminRevoke0100Response>(
+    "project_admin.revoke",
+  ),
 };
 
 export const schema = {
-  apply: bind("schema.apply", sdk.wamnControlSchemaApply_0100),
-  diff: bind("schema.diff", sdk.wamnControlSchemaDiff_0100),
-  reset: bind("schema.reset", sdk.wamnControlSchemaReset_0100),
+  apply: bind<Api.WamnControlSchemaApply0100Data, Api.WamnControlSchemaApply0100Response>("schema.apply"),
+  diff: bind<Api.WamnControlSchemaDiff0100Data, Api.WamnControlSchemaDiff0100Response>("schema.diff"),
+  reset: bind<Api.WamnControlSchemaReset0100Data, Api.WamnControlSchemaReset0100Response>("schema.reset"),
 };
 
 export const user = {
-  activate: bind("user.activate", sdk.wamnControlUserActivate_0100),
-  deactivate: bind("user.deactivate", sdk.wamnControlUserDeactivate_0100),
-  invite: bind("user.invite", sdk.wamnControlUserInvite_0100),
-  list: bind("user.list", sdk.wamnControlUserList_0100),
+  access: bind<Api.WamnControlUserAccess0100Data, Api.WamnControlUserAccess0100Response>("user.access"),
+  activate: bind<Api.WamnControlUserActivate0100Data, Api.WamnControlUserActivate0100Response>("user.activate"),
+  deactivate: bind<Api.WamnControlUserDeactivate0100Data, Api.WamnControlUserDeactivate0100Response>("user.deactivate"),
+  invite: bind<Api.WamnControlUserInvite0100Data, Api.WamnControlUserInvite0100Response>("user.invite"),
+  list: bind<Api.WamnControlUserList0100Data, Api.WamnControlUserList0100Response>("user.list"),
 };
+export type UserAccessResult = OperationResult<typeof user.access>;
 export type UserListResult = OperationResult<typeof user.list>;
 export type UserListResultUsers = OperationResult<typeof user.list>["users"][number];

@@ -1,7 +1,20 @@
-{{- with .Values.operations }}
+{{- with and (not .Values.deleteData) .Values.operations }}
 {{- $operation := . }}
 {{- $namespace := include "project.namespace" $ | quote }}
 {{- $name := printf "%s-operation" $operation.name }}
+{{- $storageAccess := printf "%s-helm" $name }}
+{{- $host := required "Set operations.hostGroup." $operation.hostGroup }}
+{{- $hostAccount := required "Set operations.hostAccount." $operation.hostAccount }}
+{{- $hostDeployment := printf "hostgroup-%s" $host }}
+{{- $policies := include "project.networkPolicyNames" $ | fromJson }}
+{{- $hostPolicies := list
+  (printf "%s-allow-edge-to-host" $host)
+  (printf "%s-allow-host-to-nats" $host)
+  (printf "%s-allow-host-to-identity" $host)
+  (printf "%s-allow-host-to-trace-collector" $host)
+  (printf "%s-allow-host-to-project-databases" $host) }}
+{{- $projectPolicies := list $policies.databaseClients $policies.workerToDatabase $policies.operator $policies.replication $policies.objectStorage }}
+{{- $readerPolicies := list $policies.cdcPostgres $policies.cdcNats }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -12,12 +25,6 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $name }}
-  namespace: {{ $namespace }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ required "Set operations.phaseConfigMap." $operation.phaseConfigMap }}
   namespace: {{ $namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -34,18 +41,121 @@ rules:
     resources: [configmaps]
     resourceNames: [{{ required "Set operations.systemCa." $operation.systemCa | quote }}]
     verbs: [get]
+  # Reset reads the inbox from the workflow credential.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ required "Set operations.workflowSecret." $operation.workflowSecret | quote }}]
+    verbs: [get]
+  # Helm reapplies existing project resources.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    resourceNames: [{{ $name | quote }}]
+    verbs: [get, patch]
+  {{- with $.Values.controlLogin }}
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ .platformLogin | quote }}]
+    verbs: [get]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    resourceNames: [{{ .name | quote }}]
+    verbs: [get, patch]
+  {{- end }}
+  {{- with $.Values.databaseConfig }}
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [{{ $operation.phaseConfigMap | quote }}]
+    resourceNames: [{{ .name | quote }}]
     verbs: [get, patch]
+  {{- end }}
+  {{- with $.Values.cluster }}
+  {{- $root := printf "%s-login-ca" .name }}
+  {{- $certs := list $root (include "project.replicationCertificate" .name) (include "project.serverCertificate" .name) }}
+  {{- range .roles }}
+    {{- $certs = append $certs .certificateSecret }}
+  {{- end }}
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
+    resourceNames: {{ $certs | toJson }}
+    verbs: [get, patch]
+  - apiGroups: [cert-manager.io]
+    resources: [issuers]
+    resourceNames: {{ list $root (printf "%s-self-signed" .name) | toJson }}
+    verbs: [get, patch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    resourceNames: [{{ .name | quote }}]
+    verbs: [get, patch]
+  {{- with .backup }}
+  - apiGroups: [barmancloud.cnpg.io]
+    resources: [objectstores]
+    resourceNames: [{{ printf "%s-store" $.Values.cluster.name | quote }}]
+    verbs: [get, patch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [scheduledbackups]
+    resourceNames: [{{ printf "%s-backup" $.Values.cluster.name | quote }}]
+    verbs: [get, patch]
+  {{- end }}
+  {{- end }}
+  {{- with $.Values.database }}
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [databases]
+    resourceNames: [{{ .name | quote }}]
+    verbs: [get, patch]
+  {{- end }}
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [{{ $operation.capture | quote }}, {{ $name | quote }}]
+    verbs: [get, patch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: {{ $projectPolicies | toJson }}
+    verbs: [get, patch]
+  # Reset changes host membership. Schema apply can add or remove CDC resources.
+  # Helm sends a named server-side PATCH even when it creates a resource.
+  - apiGroups: [""]
+    resources: [configmaps, serviceaccounts]
+    verbs: [list, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: {{ list $operation.capture (printf "%s-settings" $host) (printf "%s-host-config" $hostDeployment) | toJson }}
+    verbs: [get, create, patch, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [{{ $hostAccount | quote }}]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [list, watch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: {{ list $operation.capture $hostDeployment | toJson }}
+    verbs: [get, create, patch, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: {{ $hostPolicies | toJson }}
+    verbs: [get, create, patch, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: {{ $readerPolicies | toJson }}
+    verbs: [get, create, patch, delete]
   - apiGroups: [postgresql.cnpg.io]
     resources: [publications]
     resourceNames: [{{ required "Set operations.publication." $operation.publication | quote }}]
-    verbs: [get]
-  # Kubernetes assigns the Pod name and control assigns a new Job name on each run.
+    verbs: [get, create, patch, delete]
+  # Helm follows the host Deployment to its ReplicaSets and Pods.
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list, watch]
+  # Kubernetes assigns Pod and Job names.
   - apiGroups: [""]
     resources: [pods]
-    verbs: [get]
+    verbs: [get, list, watch]
   - apiGroups: [batch]
     resources: [jobs]
     verbs: [get]
@@ -70,11 +180,8 @@ rules:
     verbs: [get, patch, delete]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
-    verbs: [create, list, watch]
-  - apiGroups: [networking.k8s.io]
-    resources: [networkpolicies]
     resourceNames: {{ $operation.appNetworkPolicies | toJson }}
-    verbs: [get, patch, delete]
+    verbs: [get, create, patch, delete]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -86,6 +193,36 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $storageAccess }}
+  namespace: {{ $.Release.Namespace | quote }}
+rules:
+  # Helm reapplies this access along with the release storage binding.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles]
+    resourceNames: [{{ $storageAccess | quote }}]
+    verbs: [get, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    resourceNames: {{ list $name $storageAccess | toJson }}
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $storageAccess }}
+  namespace: {{ $.Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $storageAccess }}
 subjects:
   - kind: ServiceAccount
     name: {{ $name }}

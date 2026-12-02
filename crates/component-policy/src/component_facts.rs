@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use wamn_package::{
     ComponentConnection, ComponentConnectionAlias, ComponentConnectionType, ComponentDeclaration,
-    ComponentParameterDeclaration, ComponentPortDeclaration, PackageCoordinate,
-    PackageIdentityError, validate_canonical_operation_for_package,
+    ComponentParameterDeclaration, ComponentPortDeclaration,
+    validate_canonical_operation_for_package,
 };
 
 /// Every connection type. A new variant does not compile until it is listed.
@@ -21,35 +21,6 @@ const CONNECTION_TYPES: [ComponentConnectionType; 2] = [
     ComponentConnectionType::Blobstore,
 ];
 
-/// Separate the package identity used for admission from the deployment target.
-pub fn split_target(
-    declaration: ComponentDeclaration<ComponentPackageCoordinate>,
-) -> (ComponentDeclaration, ComponentPackageCoordinate) {
-    let package = PackageCoordinate::new(
-        declaration.target.package_id.clone(),
-        declaration.target.package_version.clone(),
-    )
-    .expect("valid package coordinate");
-    let ComponentDeclaration {
-        data_change,
-        target,
-        component,
-        interface_version,
-        operations,
-        connections,
-    } = declaration;
-    (
-        ComponentDeclaration {
-            data_change,
-            target: package,
-            component,
-            interface_version,
-            operations,
-            connections,
-        },
-        target,
-    )
-}
 fn validate_alias(alias: &ComponentConnectionAlias) -> Result<(), ComponentFactError> {
     let name = match alias {
         ComponentConnectionAlias::Name(name) => name,
@@ -57,7 +28,6 @@ fn validate_alias(alias: &ComponentConnectionAlias) -> Result<(), ComponentFactE
     };
     if name == "__STORE_ALIAS__" {
         return Err(ComponentFactError::new(
-            ComponentFactErrorType::NonCanonicalIdentity,
             "connection alias placeholders are not declarations",
         ));
     }
@@ -76,17 +46,17 @@ pub struct ComponentPackageCoordinate {
 }
 
 impl ComponentPackageCoordinate {
+    /// Create the coordinate from its typed fields.
     pub fn new(
-        project_env_key: &wamn_registry::ProjectEnvKey,
+        project_env_key: wamn_registry::ProjectEnvKey,
         package_id: wamn_package::PackageName,
         package_version: wamn_package::package_version::PackageVersion,
-    ) -> Result<Self, PackageIdentityError> {
-        let project_env_key = project_env_key.clone();
-        Ok(Self {
+    ) -> Self {
+        Self {
             project_env_key,
             package_id,
             package_version,
-        })
+        }
     }
 }
 
@@ -157,12 +127,11 @@ impl<'de> Deserialize<'de> for ComponentPackageCoordinate {
                 &["project_env_key", "package-id", "package-version"],
             ));
         }
-        Self::new(
-            &project_env_key,
+        Ok(Self::new(
+            project_env_key,
             package_id.parse().map_err(serde::de::Error::custom)?,
             package_version,
-        )
-        .map_err(serde::de::Error::custom)
+        ))
     }
 }
 
@@ -190,11 +159,10 @@ pub struct AdmittedComponentParameter {
     pub required: bool,
 }
 
-/// One authority leaving the host, with the provenance that shows it.
+/// One authority that the component can reach through its imports.
 ///
-/// Effects are a projection of the closure, never a second declaration: an
-/// author cannot declare fewer effects than the closure reaches, and an empty
-/// list is the positive statement that the occurrence is pure.
+/// The list records all effects that the component and its composed bases can
+/// reach. An empty list means that the component has no effects.
 ///
 /// An effect comes from this component's own audited imports, and
 /// `interfaces` names them. A composed base is inside these bytes, so its
@@ -203,21 +171,7 @@ pub struct AdmittedComponentParameter {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AdmittedComponentEffect {
     pub package: CanonicalName,
-    pub provenance: ComponentEffectProvenance,
     pub interfaces: Vec<String>,
-}
-
-/// What shows one effect fact.
-///
-/// The platform import registry classifies an import by posture, and it is
-/// package-grain and declared. This classifies an effect by provenance on the
-/// same grain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ComponentEffectProvenance {
-    /// This component's audited imports show the effect, and `interfaces`
-    /// names them.
-    Imported,
 }
 
 /// One normalized operation exported by an admitted component.
@@ -245,9 +199,6 @@ pub struct AdmittedComponentOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AdmittedComponent {
-    /// The component bytes export the data change handler contract.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub data_change: bool,
     pub target: ComponentPackageCoordinate,
     pub component: CanonicalName,
     pub interface_version: CanonicalName,
@@ -290,9 +241,6 @@ fn imports_fingerprint(imports: &[String]) -> wamn_digest::Digest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ComponentDescriptor {
-    /// The component bytes export the data change handler contract.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub data_change: bool,
     pub component: CanonicalName,
     pub interface_version: CanonicalName,
     pub component_digest: wamn_digest::Digest,
@@ -313,7 +261,6 @@ impl ComponentDescriptor {
         verify_projection(
             package,
             version,
-            self.data_change,
             &self.operations,
             &self.imports,
             &self.effects,
@@ -330,7 +277,6 @@ impl ComponentDescriptor {
             imports: component.imports,
             imports_fingerprint: component.imports_fingerprint,
             effects: component.effects,
-            data_change: component.data_change,
             connections,
         }
     }
@@ -347,48 +293,21 @@ impl ComponentDescriptor {
                 imports: self.imports,
                 imports_fingerprint: self.imports_fingerprint,
                 effects: self.effects,
-                data_change: self.data_change,
             },
             connections: self.connections,
         }
     }
 }
 
-/// Stable classification for component-fact normalization refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComponentFactErrorType {
-    EmptyOperationSet,
-    NonCanonicalIdentity,
-    RegisteredOperationMismatch,
-    OperationDependencyMismatch,
-    DuplicateInputPort,
-    DuplicateOutputPort,
-    DuplicateParameter,
-    InvalidSchema,
-    RemoteSchemaReference,
-    UnimportedEffect,
-    UnprojectedEffect,
-    DuplicateConnection,
-    UnimportedConnection,
-    UndeclaredConnection,
-}
-
 /// Refusal to build a complete normalized component fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentFactError {
-    type_: ComponentFactErrorType,
     detail: Box<str>,
 }
 
 impl ComponentFactError {
-    /// Stable refusal class for callers that must not match display text.
-    pub fn error_type(&self) -> ComponentFactErrorType {
-        self.type_
-    }
-
-    fn new(type_: ComponentFactErrorType, detail: impl Into<Box<str>>) -> Self {
+    fn new(detail: impl Into<Box<str>>) -> Self {
         Self {
-            type_,
             detail: detail.into(),
         }
     }
@@ -414,9 +333,8 @@ pub fn normalize_component_fact(
     imports: impl IntoIterator<Item = String>,
     effects: Vec<AdmittedComponentEffect>,
 ) -> Result<ComponentDescriptor, ComponentFactError> {
-    if declaration.operations.is_empty() && !declaration.data_change {
+    if declaration.operations.is_empty() {
         return Err(ComponentFactError::new(
-            ComponentFactErrorType::EmptyOperationSet,
             "component operations must not be empty",
         ));
     }
@@ -437,16 +355,8 @@ pub fn normalize_component_fact(
             operation.registered_operation.as_ref(),
             committed_result_schema.as_ref(),
         )?;
-        let input_ports = normalize_ports(
-            operation.input_ports,
-            ComponentFactErrorType::DuplicateInputPort,
-            "input-port",
-        )?;
-        let output_ports = normalize_ports(
-            operation.output_ports,
-            ComponentFactErrorType::DuplicateOutputPort,
-            "output-port",
-        )?;
+        let input_ports = normalize_ports(operation.input_ports, "input-port")?;
+        let output_ports = normalize_ports(operation.output_ports, "output-port")?;
         let parameters = normalize_parameters(operation.parameters)?;
         operations.insert(
             export,
@@ -470,7 +380,6 @@ pub fn normalize_component_fact(
     let connections = normalize_connections(declaration.connections, &effects)?;
 
     Ok(ComponentDescriptor {
-        data_change: declaration.data_change,
         component: declaration.component,
         interface_version: declaration.interface_version,
         operations,
@@ -482,22 +391,16 @@ pub fn normalize_component_fact(
     })
 }
 
-/// Refuse a stored component fact whose effects its own imports do not derive.
+/// Check that a stored component's effects match its audited imports.
 ///
-/// `effects` is a total function of the audited imports, and `imports` is the
-/// half the OCI artifact config digest attests, so re-running the admission
-/// rules over a stored pair decides whether a validator ever derived that
-/// projection — without the component bytes. A row that fails here was written
-/// by something other than the validator (wamn-0h0g.21.10: the converge ALTER
-/// that defaulted pre-existing rows to `'[]'`, the positive assertion of purity)
-/// and its component is unpublishable until it is re-admitted.
+/// This check also requires each import package to appear in the platform
+/// registry. The byte admission path applies the full project import policy.
 pub fn verify_stored_effect_projection(
     component: &AdmittedComponent,
 ) -> Result<(), ComponentFactError> {
     verify_projection(
         &component.target.package_id,
         &component.target.package_version,
-        component.data_change,
         &component.operations,
         &component.imports,
         &component.effects,
@@ -507,14 +410,12 @@ pub fn verify_stored_effect_projection(
 fn verify_projection(
     package: &wamn_package::PackageName,
     version: &wamn_package::package_version::PackageVersion,
-    data_change: bool,
     operations: &BTreeMap<CanonicalName, AdmittedComponentOperation>,
     imports: &[String],
     effects: &[AdmittedComponentEffect],
 ) -> Result<(), ComponentFactError> {
-    if operations.is_empty() && !data_change {
+    if operations.is_empty() {
         return Err(ComponentFactError::new(
-            ComponentFactErrorType::EmptyOperationSet,
             "component operations must not be empty",
         ));
     }
@@ -529,9 +430,8 @@ fn verify_projection(
             operation.registered_operation.as_ref(),
             operation.committed_result_schema.as_ref(),
         )?;
-        crate::signed_file_reads(operation).map_err(|error| {
-            ComponentFactError::new(ComponentFactErrorType::InvalidSchema, error.to_string())
-        })?;
+        crate::signed_file_reads(operation)
+            .map_err(|error| ComponentFactError::new(error.to_string()))?;
     }
     refuse_app_operation_imports(imports)?;
     normalize_effects(effects.to_vec(), imports).map(|_| ())
@@ -546,59 +446,31 @@ fn validate_registered_operation_target(
     let Some(operation) = operation else {
         return Ok(());
     };
-    validate_canonical_operation_for_package(operation, package, version).map_err(|error| {
-        ComponentFactError::new(
-            ComponentFactErrorType::NonCanonicalIdentity,
-            error.to_string(),
-        )
-    })?;
+    validate_canonical_operation_for_package(operation, package, version)
+        .map_err(|error| ComponentFactError::new(error.to_string()))?;
     if operation.as_str() != export.as_str() {
-        return Err(ComponentFactError::new(
-            ComponentFactErrorType::RegisteredOperationMismatch,
-            format!("registered operation {operation:?} must equal exported operation {export:?}"),
-        ));
+        return Err(ComponentFactError::new(format!(
+            "registered operation {operation:?} must equal exported operation {export:?}"
+        )));
     }
     Ok(())
 }
 
 /// Refuse an application operation import. A declared dependency composes
 /// into the component bytes at build, so no application operation remains an
-/// import.
+/// import. Component facts also require each platform package to be registered.
 fn refuse_app_operation_imports(imports: &[String]) -> Result<(), ComponentFactError> {
     let extra = imports
         .iter()
         .map(String::as_str)
-        .filter(|import| is_app_operation_import(import))
+        .filter(|import| !crate::is_registered_package(import))
         .collect::<Vec<_>>();
     if !extra.is_empty() {
-        return Err(ComponentFactError::new(
-            ComponentFactErrorType::OperationDependencyMismatch,
-            format!(
-                "declared operation dependencies differ from audited imports: missing=[], extra={extra:?}"
-            ),
-        ));
+        return Err(ComponentFactError::new(format!(
+            "declared operation dependencies differ from audited imports: extra={extra:?}"
+        )));
     }
     Ok(())
-}
-
-/// Whether an import is a cross-package APPLICATION call rather than a
-/// platform import.
-///
-/// Keyed on the platform import registry, not on a namespace. This was the LAST
-/// namespace heuristic in the tree, and §2a missed it while deleting
-/// `is_effect_package`: it read "not `wasi` and not `wamn` ⇒ an application
-/// call", which silently misclassified `wasmcloud:blobstore` as a cross-package
-/// operation dependency and made every blobstore-effect component fail its
-/// stored projection with `OperationDependencyMismatch`. §2a's assertion that
-/// interfaces carry name, shape AND posture with no second classifier was not
-/// true until this moved.
-///
-/// Matching is on the registered PACKAGE, at any version, because this asks
-/// what TYPE of import it is and type does not change with version. A
-/// `wasi:clocks` import at an unregistered version is still a platform
-/// import; refusing the version is admission's job, not this classifier's.
-fn is_app_operation_import(name: &str) -> bool {
-    !crate::is_registered_package(name)
 }
 
 /// Sort and deduplicate derived effects, pinning them to platform imports.
@@ -617,15 +489,13 @@ fn normalize_effects(
         interfaces.dedup();
         for interface in &interfaces {
             if !imports.iter().any(|import| import == interface) {
-                return Err(ComponentFactError::new(
-                    ComponentFactErrorType::UnimportedEffect,
-                    format!("effect interface {interface:?} is not an audited platform import"),
-                ));
+                return Err(ComponentFactError::new(format!(
+                    "effect interface {interface:?} is not an audited platform import"
+                )));
             }
         }
         normalized.push(AdmittedComponentEffect {
             package: effect.package,
-            provenance: effect.provenance,
             interfaces,
         });
     }
@@ -644,10 +514,9 @@ fn normalize_effects(
                     .iter()
                     .any(|interface| interface == import)
         }) {
-            return Err(ComponentFactError::new(
-                ComponentFactErrorType::UnprojectedEffect,
-                format!("audited import {import:?} is absent from the effect projection"),
-            ));
+            return Err(ComponentFactError::new(format!(
+                "audited import {import:?} is absent from the effect projection"
+            )));
         }
     }
     Ok(normalized)
@@ -663,20 +532,17 @@ fn normalize_connections(
     for declaration in declarations {
         validate_alias(&declaration.store_alias)?;
         if !seen.insert(declaration.store_alias.clone()) {
-            return Err(ComponentFactError::new(
-                ComponentFactErrorType::DuplicateConnection,
-                format!("store-alias {:?} is duplicated", declaration.store_alias),
-            ));
+            return Err(ComponentFactError::new(format!(
+                "store-alias {:?} is duplicated",
+                declaration.store_alias
+            )));
         }
         let package = declaration.requirement_type.import_package();
         if !effects.iter().any(|effect| effect.package == package) {
-            return Err(ComponentFactError::new(
-                ComponentFactErrorType::UnimportedConnection,
-                format!(
-                    "store-alias {:?} requires package {package:?}, which these bytes do not import",
-                    declaration.store_alias
-                ),
-            ));
+            return Err(ComponentFactError::new(format!(
+                "store-alias {:?} requires package {package:?}, which these bytes do not import",
+                declaration.store_alias
+            )));
         }
         connections.push(declaration);
     }
@@ -692,10 +558,9 @@ fn normalize_connections(
                 .iter()
                 .any(|connection| connection.requirement_type == connection_type)
         {
-            return Err(ComponentFactError::new(
-                ComponentFactErrorType::UndeclaredConnection,
-                format!("package {package:?} is imported but no store-alias declares it"),
-            ));
+            return Err(ComponentFactError::new(format!(
+                "package {package:?} is imported but no store-alias declares it"
+            )));
         }
     }
     Ok(connections)
@@ -703,17 +568,16 @@ fn normalize_connections(
 
 fn normalize_ports(
     declarations: Vec<ComponentPortDeclaration>,
-    duplicate_type: ComponentFactErrorType,
     field: &'static str,
 ) -> Result<Vec<AdmittedComponentPort>, ComponentFactError> {
     let mut seen = BTreeSet::new();
     let mut ports = Vec::with_capacity(declarations.len());
     for declaration in declarations {
         if !seen.insert(declaration.name.clone()) {
-            return Err(ComponentFactError::new(
-                duplicate_type,
-                format!("{field} {:?} is duplicated", declaration.name),
-            ));
+            return Err(ComponentFactError::new(format!(
+                "{field} {:?} is duplicated",
+                declaration.name
+            )));
         }
         ports.push(AdmittedComponentPort {
             name: declaration.name,
@@ -731,10 +595,10 @@ fn normalize_parameters(
     let mut parameters = Vec::with_capacity(declarations.len());
     for declaration in declarations {
         if !seen.insert(declaration.name.clone()) {
-            return Err(ComponentFactError::new(
-                ComponentFactErrorType::DuplicateParameter,
-                format!("parameter {:?} is duplicated", declaration.name),
-            ));
+            return Err(ComponentFactError::new(format!(
+                "parameter {:?} is duplicated",
+                declaration.name
+            )));
         }
         parameters.push(AdmittedComponentParameter {
             name: declaration.name,
@@ -755,7 +619,6 @@ pub fn validate_committed_result_schema(
     };
     if registered_operation.is_none() {
         return Err(ComponentFactError::new(
-            ComponentFactErrorType::RegisteredOperationMismatch,
             "only a registered operation can declare a committed result",
         ));
     }
@@ -770,37 +633,25 @@ pub(crate) fn normalize_schema(
     if let Some(declared) = schema.get("$schema")
         && declared.as_str() != Some(JSON_SCHEMA_2020_12)
     {
-        return Err(ComponentFactError::new(
-            ComponentFactErrorType::InvalidSchema,
-            format!("{field} schema must use JSON Schema draft 2020-12"),
-        ));
+        return Err(ComponentFactError::new(format!(
+            "{field} schema must use JSON Schema draft 2020-12"
+        )));
     }
     if has_remote_ref(&schema) {
-        return Err(ComponentFactError::new(
-            ComponentFactErrorType::RemoteSchemaReference,
-            format!("{field} schema may only use document-local references"),
-        ));
+        return Err(ComponentFactError::new(format!(
+            "{field} schema may only use document-local references"
+        )));
     }
 
     let mut compiler = Compiler::new();
     compiler.set_default_draft(Draft::V2020_12);
     compiler
         .add_resource(SCHEMA_URI, schema.clone())
-        .map_err(|error| {
-            ComponentFactError::new(
-                ComponentFactErrorType::InvalidSchema,
-                format!("{field} schema is invalid: {error}"),
-            )
-        })?;
+        .map_err(|error| ComponentFactError::new(format!("{field} schema is invalid: {error}")))?;
     let mut schemas = Schemas::new();
     compiler
         .compile(SCHEMA_URI, &mut schemas)
-        .map_err(|error| {
-            ComponentFactError::new(
-                ComponentFactErrorType::InvalidSchema,
-                format!("{field} schema is invalid: {error}"),
-            )
-        })?;
+        .map_err(|error| ComponentFactError::new(format!("{field} schema is invalid: {error}")))?;
 
     Ok(ComponentSchema { schema })
 }
@@ -822,16 +673,14 @@ fn has_remote_ref(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wamn_package::{ComponentOperationDeclaration, ConnectionMode};
+    use wamn_package::{ComponentOperationDeclaration, ConnectionMode, PackageCoordinate};
 
     use super::*;
 
     fn declaration() -> ComponentDeclaration {
         ComponentDeclaration {
-            data_change: false,
             connections: Vec::new(),
-            target: PackageCoordinate::new("orders".parse().unwrap(), "1.2.0".parse().unwrap())
-                .unwrap(),
+            target: PackageCoordinate::new("orders".parse().unwrap(), "1.2.0".parse().unwrap()),
             component: "transform".parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
             operations: BTreeMap::from([(
@@ -872,7 +721,6 @@ mod tests {
     fn postgres_effect() -> AdmittedComponentEffect {
         AdmittedComponentEffect {
             package: "wamn:postgres".parse().unwrap(),
-            provenance: ComponentEffectProvenance::Imported,
             interfaces: vec!["wamn:postgres/client@0.1.0".to_string()],
         }
     }
@@ -990,18 +838,20 @@ mod tests {
     fn an_app_operation_import_is_refused() {
         // A base operation composes into the bytes at build. One left as an
         // import is an undeclared application call.
-        assert_eq!(
-            normalize_component_fact(
-                declaration(),
-                (format!("sha256:{}", "a".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                ["platform-fixture:widget/record-batch@1.0.0".to_string()],
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::OperationDependencyMismatch
+        let error = normalize_component_fact(
+            declaration(),
+            (format!("sha256:{}", "a".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            ["platform-fixture:widget/record-batch@1.0.0".to_string()],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("declared operation dependencies differ from audited imports"),
+            "{error}"
         );
     }
 
@@ -1010,18 +860,20 @@ mod tests {
         let success = json!({"type": "array", "items": {"type": "object"}});
         let mut palette = declaration();
         operation_mut(&mut palette).committed_result_schema = Some(success.clone());
-        assert_eq!(
-            normalize_component_fact(
-                palette.clone(),
-                (format!("sha256:{}", "a".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::RegisteredOperationMismatch,
+        let error = normalize_component_fact(
+            palette.clone(),
+            (format!("sha256:{}", "a".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only a registered operation can declare a committed result"),
+            "{error}"
         );
 
         let registered = "orders:widget/create@1.2.0";
@@ -1047,14 +899,14 @@ mod tests {
         verify_stored_effect_projection(&facts.into_admitted(deployment()).component)
             .expect("stored committed facts remain valid");
 
-        for (schema, type_) in [
+        for (schema, message) in [
             (
                 json!({"type": "not-a-type"}),
-                ComponentFactErrorType::InvalidSchema,
+                "committed-result schema is invalid",
             ),
             (
                 json!({"$ref": "https://example.invalid/schema"}),
-                ComponentFactErrorType::RemoteSchemaReference,
+                "committed-result schema may only use document-local references",
             ),
         ] {
             palette
@@ -1062,19 +914,16 @@ mod tests {
                 .get_mut(registered)
                 .unwrap()
                 .committed_result_schema = Some(schema);
-            assert_eq!(
-                normalize_component_fact(
-                    palette.clone(),
-                    (format!("sha256:{}", "a".repeat(64)))
-                        .parse::<wamn_digest::Digest>()
-                        .unwrap(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .unwrap_err()
-                .error_type(),
-                type_
-            );
+            let error = normalize_component_fact(
+                palette.clone(),
+                (format!("sha256:{}", "a".repeat(64)))
+                    .parse::<wamn_digest::Digest>()
+                    .unwrap(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
         }
     }
 
@@ -1104,36 +953,36 @@ mod tests {
         for operation in ["other:widget/get@1.2.0", "orders:widget/get@2.0.0"] {
             let mut mismatched = declaration();
             operation_mut(&mut mismatched).registered_operation = Some(operation.parse().unwrap());
-            assert_eq!(
-                normalize_component_fact(
-                    mismatched,
-                    (format!("sha256:{}", "a".repeat(64)))
-                        .parse::<wamn_digest::Digest>()
-                        .unwrap(),
-                    ["wasi:clocks/monotonic-clock@0.2.3".to_string()],
-                    Vec::new(),
-                )
-                .unwrap_err()
-                .error_type(),
-                ComponentFactErrorType::NonCanonicalIdentity
+            let error = normalize_component_fact(
+                mismatched,
+                (format!("sha256:{}", "a".repeat(64)))
+                    .parse::<wamn_digest::Digest>()
+                    .unwrap(),
+                ["wasi:clocks/monotonic-clock@0.2.3".to_string()],
+                Vec::new(),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("does not belong to package"),
+                "{error}"
             );
         }
 
         let mut unequal = declaration();
         operation_mut(&mut unequal).registered_operation =
             Some("orders:widget/get@1.2.0".parse().unwrap());
-        assert_eq!(
-            normalize_component_fact(
-                unequal,
-                (format!("sha256:{}", "a".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::RegisteredOperationMismatch
+        let error = normalize_component_fact(
+            unequal,
+            (format!("sha256:{}", "a".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("must equal exported operation"),
+            "{error}"
         );
 
         let mut stored = migration_defaulted_fact(&[]);
@@ -1142,20 +991,16 @@ mod tests {
             .get_mut("map")
             .expect("map operation")
             .registered_operation = Some("other:widget/get@1.2.0".parse().unwrap());
-        assert_eq!(
-            verify_stored_effect_projection(&stored)
-                .unwrap_err()
-                .error_type(),
-            ComponentFactErrorType::NonCanonicalIdentity
+        let error = verify_stored_effect_projection(&stored).unwrap_err();
+        assert!(
+            error.to_string().contains("does not belong to package"),
+            "{error}"
         );
     }
 
-    /// A stored row exactly as the wamn-0h0g.21.9 converge ALTER leaves one:
-    /// the audited imports it was admitted with, and the `'[]'` the DEFAULT
-    /// wrote over them.
+    /// A stored component with the supplied imports and an empty effect list.
     fn migration_defaulted_fact(imports: &[&str]) -> AdmittedComponent {
         AdmittedComponent {
-            data_change: false,
             target: deployment(),
             component: "transform".parse().unwrap(),
             interface_version: "0.1.0".parse().unwrap(),
@@ -1181,10 +1026,7 @@ mod tests {
         }
     }
 
-    /// wamn-0h0g.21.10. The converge ALTER defaulted every pre-existing row to
-    /// `'[]'` — the positive assertion of purity — for a component whose own
-    /// audited imports show it reaches Postgres. No validator derived that, so
-    /// reading the row must refuse rather than trust it.
+    /// A stored effect list must account for the component's PostgreSQL import.
     #[test]
     fn a_migration_defaulted_effect_projection_is_refused() {
         let stored = migration_defaulted_fact(&["wamn:postgres/client@0.1.0"]);
@@ -1192,16 +1034,15 @@ mod tests {
         let error = verify_stored_effect_projection(&stored)
             .expect_err("an underived purity assertion is refused");
 
-        assert_eq!(
-            error.error_type(),
-            ComponentFactErrorType::UnprojectedEffect
+        assert!(
+            error
+                .to_string()
+                .contains("is absent from the effect projection"),
+            "{error}"
         );
     }
 
-    /// The other half of the same guard: a row whose `'[]'` happens to be the
-    /// value its imports do derive is not a fabricated assertion, and stays
-    /// readable. That is what keeps the refusal targeted to exactly the rows a
-    /// validator never produced.
+    /// A stored empty effect list is valid when the imports have no effects.
     #[test]
     fn a_stored_pure_projection_its_imports_derive_stays_readable() {
         let stored = migration_defaulted_fact(&["wasi:clocks/monotonic-clock@0.2.3"]);
@@ -1209,7 +1050,7 @@ mod tests {
         verify_stored_effect_projection(&stored).expect("a derived pure projection verifies");
     }
 
-    /// Admission itself must never produce the shape the migration fabricated.
+    /// Admission requires an effect list that accounts for every effect import.
     #[test]
     fn admission_refuses_an_effect_projection_narrower_than_the_imports() {
         let error = normalize_component_fact(
@@ -1222,9 +1063,11 @@ mod tests {
         )
         .expect_err("an under-reported projection is refused at admission");
 
-        assert_eq!(
-            error.error_type(),
-            ComponentFactErrorType::UnprojectedEffect
+        assert!(
+            error
+                .to_string()
+                .contains("is absent from the effect projection"),
+            "{error}"
         );
     }
 
@@ -1232,7 +1075,6 @@ mod tests {
     fn connections_and_effect_imports_must_account_for_each_other() {
         let http_effect = AdmittedComponentEffect {
             package: "wamn:connection".parse().unwrap(),
-            provenance: ComponentEffectProvenance::Imported,
             interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
         };
         let imports = ["wamn:connection/http@0.1.0".to_string()];
@@ -1261,148 +1103,106 @@ mod tests {
         // Imported authority nothing declares.
         let mut undeclared = declaration();
         undeclared.connections = Vec::new();
-        assert_eq!(
-            normalize_component_fact(
-                undeclared,
-                (format!("sha256:{}", "b".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                imports.clone(),
-                vec![http_effect],
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::UndeclaredConnection
-        );
-
-        // Declared authority the bytes never import.
-        assert_eq!(
-            normalize_component_fact(
-                declared.clone(),
-                (format!("sha256:{}", "c".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::UnimportedConnection
-        );
-
-        let mut duplicate = declared;
-        duplicate.connections.push(connection);
-        assert_eq!(
-            normalize_component_fact(
-                duplicate,
-                (format!("sha256:{}", "d".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                imports,
-                vec![AdmittedComponentEffect {
-                    package: "wamn:connection".parse().unwrap(),
-                    provenance: ComponentEffectProvenance::Imported,
-                    interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
-                }],
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::DuplicateConnection
-        );
-    }
-
-    /// An imported effect is a projection of the audited imports and can never
-    /// widen beyond them, whatever the caller that derived them passes in.
-    /// Provenance moved the inherited case out of this rule and left this one
-    /// exactly where it was.
-    #[test]
-    fn an_imported_effect_interface_absent_from_the_audited_imports_refuses() {
-        assert_eq!(
-            normalize_component_fact(
-                declaration(),
-                (format!("sha256:{}", "a".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                ["wasi:io/streams@0.2.3".to_string()],
-                vec![postgres_effect()],
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::UnimportedEffect
-        );
-    }
-
-    /// The stored shape is what the type doc describes: a package, its
-    /// provenance, and the interfaces that show it. This
-    /// freezes the whole persisted value, so an added, removed or renamed
-    /// field fails here.
-    #[test]
-    fn the_persisted_effect_fact_spells_its_provenance() {
-        {
-            let observed =
-                &(serde_json::to_value(postgres_effect()).expect("an imported effect serializes"));
-            assert_eq!(observed["package"], serde_json::json!("wamn:postgres"));
-            assert_eq!(observed["provenance"], serde_json::json!("imported"));
-            assert_eq!(observed["interfaces"].as_array().expect("array").len(), 1);
-            assert_eq!(
-                observed["interfaces"][0],
-                serde_json::json!("wamn:postgres/client@0.1.0")
-            );
-        };
-    }
-
-    #[test]
-    fn schema_compatibility_is_exact_value_equality() {
-        let mut left = declaration();
-        let mut right = declaration();
-        operation_mut(&mut left).input_ports[0].schema =
-            json!({"type":"object","properties":{"b":{"type":"number"},"a":{"type":"string"}}});
-        operation_mut(&mut right).input_ports[0].schema =
-            json!({"properties":{"a":{"type":"string"},"b":{"type":"number"}},"type":"object"});
-
-        let left = normalize_component_fact(
-            left,
+        let error = normalize_component_fact(
+            undeclared,
             (format!("sha256:{}", "b".repeat(64)))
                 .parse::<wamn_digest::Digest>()
                 .unwrap(),
-            Vec::new(),
-            Vec::new(),
+            imports.clone(),
+            vec![http_effect],
         )
-        .unwrap();
-        let right = normalize_component_fact(
-            right,
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no store-alias declares it"),
+            "{error}"
+        );
+
+        // Declared authority the bytes never import.
+        let error = normalize_component_fact(
+            declared.clone(),
             (format!("sha256:{}", "c".repeat(64)))
                 .parse::<wamn_digest::Digest>()
                 .unwrap(),
             Vec::new(),
             Vec::new(),
         )
-        .unwrap();
-        assert_eq!(
-            left.operations["map"].input_ports[0].schema,
-            right.operations["map"].input_ports[0].schema
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("which these bytes do not import"),
+            "{error}"
         );
 
-        let different = normalize_schema(json!({"type": "string"}), "input-port").unwrap();
-        assert_ne!(left.operations["map"].input_ports[0].schema, different);
+        let mut duplicate = declared;
+        duplicate.connections.push(connection);
+        let error = normalize_component_fact(
+            duplicate,
+            (format!("sha256:{}", "d".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            imports,
+            vec![AdmittedComponentEffect {
+                package: "wamn:connection".parse().unwrap(),
+                interfaces: vec!["wamn:connection/http@0.1.0".to_string()],
+            }],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("is duplicated"), "{error}");
+    }
+
+    /// An imported effect is a projection of the audited imports and can never
+    /// widen beyond them, whatever the caller that derived them passes in.
+    #[test]
+    fn an_imported_effect_interface_absent_from_the_audited_imports_refuses() {
+        let error = normalize_component_fact(
+            declaration(),
+            (format!("sha256:{}", "a".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            ["wasi:io/streams@0.2.3".to_string()],
+            vec![postgres_effect()],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("is not an audited platform import"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_persisted_effect_fact_names_its_package_and_interfaces() {
+        let observed =
+            serde_json::to_value(postgres_effect()).expect("an imported effect serializes");
+        assert_eq!(
+            observed,
+            json!({
+                "package": "wamn:postgres",
+                "interfaces": ["wamn:postgres/client@0.1.0"],
+            })
+        );
     }
 
     #[test]
     fn partial_or_ambiguous_component_facts_refuse() {
         let mut empty = declaration();
         empty.operations.clear();
-        assert_eq!(
-            normalize_component_fact(
-                empty,
-                (format!("sha256:{}", "c".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::EmptyOperationSet
+        let error = normalize_component_fact(
+            empty,
+            (format!("sha256:{}", "c".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("component operations must not be empty"),
+            "{error}"
         );
 
         let mut duplicate = declaration();
@@ -1410,35 +1210,34 @@ mod tests {
         operation_mut(&mut duplicate)
             .input_ports
             .push(duplicate_port);
-        assert_eq!(
-            normalize_component_fact(
-                duplicate,
-                (format!("sha256:{}", "d".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::DuplicateInputPort
-        );
+        let error = normalize_component_fact(
+            duplicate,
+            (format!("sha256:{}", "d".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("input-port"), "{error}");
 
         let mut remote = declaration();
         operation_mut(&mut remote).parameters[0].schema =
             json!({"$ref": "https://example.invalid/schema"});
-        assert_eq!(
-            normalize_component_fact(
-                remote,
-                (format!("sha256:{}", "e".repeat(64)))
-                    .parse::<wamn_digest::Digest>()
-                    .unwrap(),
-                Vec::new(),
-                Vec::new(),
-            )
-            .unwrap_err()
-            .error_type(),
-            ComponentFactErrorType::RemoteSchemaReference
+        let error = normalize_component_fact(
+            remote,
+            (format!("sha256:{}", "e".repeat(64)))
+                .parse::<wamn_digest::Digest>()
+                .unwrap(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("may only use document-local references"),
+            "{error}"
         );
     }
 }

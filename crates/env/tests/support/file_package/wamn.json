@@ -3,15 +3,12 @@
     "id": "file_fixture",
     "version": "0.1.0"
   },
-  "required_platform_policy_contract": {
-    "id": "file_fixture_data_access",
-    "state": "satisfied"
-  },
   "models": {
     "document": {
       "schema": "file_fixture",
       "table": "document",
       "owner": "file_fixture",
+      "default_sort": {"field": "id", "direction": "ascending"},
       "audit_log": {
         "columns": [],
         "retention": "none"

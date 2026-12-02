@@ -3,10 +3,10 @@
 //! A package artifact is the one owner of the component facts of its package,
 //! and the OCI registry is the one owner of package facts: no database holds a
 //! package row. `push-package` pushes an artifact only after every test
-//! passed, so its existence is the proof. This crate pulls an artifact by its
-//! full digest or by its tag `<package_id>-<version>`, tests the manifest and
-//! every layer against its digest. The first layer contains the published
-//! package document, including the admitted component facts.
+//! passed. This crate pulls an artifact by its full digest or by its tag
+//! `<package_id>-<version>`. The OCI client checks the manifest and each layer
+//! against their digests. The first layer contains the published package
+//! document, including the admitted component facts.
 //!
 //! `wamn-release` packs and pushes package artifacts with [`Repository`].
 //!
@@ -20,7 +20,9 @@ pub mod registry_credentials;
 mod registry_pull;
 mod registry_source;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,7 +32,7 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_client::manifest::{OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageManifest};
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client as OciClient, Reference};
-use wamn_digest::bytes_sha256;
+use wamn_digest::{Digest, bytes_sha256};
 use wamn_oci_reference::{OciTag, parse_component_artifact_base};
 
 use crate::package_artifact::registry_credentials::{
@@ -44,22 +46,45 @@ pub const PACKAGE_ARTIFACT_TYPE: &str = "application/vnd.wamn.package.v3";
 /// Standard OCI timestamp used only by development package coordinates.
 pub const CREATED_ANNOTATION: &str = "org.opencontainers.image.created";
 
+const DEV_TAG_SUFFIX: &str = "-dev.h";
+const DEV_TAG_DIGEST_LENGTH: usize = 12;
+
+/// Append the development suffix to a base package version.
+pub fn development_tag(base: &str, digest: &Digest) -> String {
+    format!(
+        "{base}{DEV_TAG_SUFFIX}{}",
+        &digest.hex()[..DEV_TAG_DIGEST_LENGTH]
+    )
+}
+
 /// Whether a coordinate ends with the development content digest suffix.
 pub fn is_dev_tag(tag: &OciTag) -> bool {
     tag.as_str()
-        .rsplit_once("-dev.h")
+        .rsplit_once(DEV_TAG_SUFFIX)
         .is_some_and(|(prefix, hex)| {
             !prefix.is_empty()
-                && hex.len() == 12
+                && hex.len() == DEV_TAG_DIGEST_LENGTH
                 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
 }
 
-/// Environment variable carrying the OCI CA paths accepted by wash.
-pub const OCI_CA_PATHS_ENV: &str = "WASH_OCI_CA_PATHS";
+/// Environment variable for the registry credential file in the native commands.
+pub const REGISTRY_AUTH_FILE_ENV: &str = "WAMN_REGISTRY_AUTH_FILE";
+
+/// Environment variable for extra registry CA paths in the native commands.
+pub const REGISTRY_CA_PATHS_ENV: &str = "WAMN_OCI_CA_PATHS";
+
+/// Split a path list with the platform's path separator and skip empty entries.
+pub fn parse_registry_ca_paths(value: Option<&OsStr>) -> Vec<PathBuf> {
+    value
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
 
 /// Media type of the published package document, the first layer.
-pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v1+json";
+pub const PACKAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.wamn.package.manifest.v3+json";
 
 /// Media type of the migrations tar, the second layer.
 pub const PACKAGE_TAR_MEDIA_TYPE: &str = "application/vnd.wamn.package.v1.tar";
@@ -129,6 +154,19 @@ pub struct PackageRegistry {
     pub insecure_registry: bool,
     /// PEM CA bundles trusted for the registry.
     pub oci_ca_paths: Vec<PathBuf>,
+}
+
+impl PackageRegistry {
+    /// Use the supplied credential or read the credential file for this registry.
+    pub fn resolve_credentials(&self) -> anyhow::Result<Option<Cow<'_, RegistryCredentials>>> {
+        let base = parse_component_artifact_base(&self.artifact_base)?;
+        if let Some(credentials) = &self.credentials {
+            return Ok(Some(Cow::Borrowed(credentials)));
+        }
+        read_registry_credentials(&self.registry_auth_file, base.registry())
+            .map(|credentials| credentials.map(Cow::Owned))
+            .with_context(|| format!("load the credential for registry {}", base.registry()))
+    }
 }
 
 /// One layer of a package artifact.
@@ -277,6 +315,9 @@ impl Repository {
     /// Push one blob under its digest.
     pub async fn push_blob(&self, bytes: Vec<u8>, digest: &str) -> anyhow::Result<()> {
         self.client
+            .store_auth_if_needed(self.reference.resolve_registry(), &self.auth)
+            .await;
+        self.client
             .push_blob(&self.reference, bytes, digest)
             .await?;
         Ok(())
@@ -284,6 +325,9 @@ impl Repository {
 
     /// Push the encoded image manifest to the open reference.
     pub async fn push_image_manifest(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.client
+            .store_auth_if_needed(self.reference.resolve_registry(), &self.auth)
+            .await;
         self.client
             .push_manifest_raw(
                 &self.reference,
@@ -305,13 +349,7 @@ impl Repository {
         registry: &PackageRegistry,
         reference: impl Into<ArtifactReference<'a>>,
     ) -> anyhow::Result<Self> {
-        let base = parse_component_artifact_base(&registry.artifact_base)?;
-        let credentials = if let Some(credentials) = &registry.credentials {
-            Some(credentials.clone())
-        } else {
-            read_registry_credentials(&registry.registry_auth_file, base.registry())
-                .with_context(|| format!("load the credential for registry {}", base.registry()))?
-        };
+        let credentials = registry.resolve_credentials()?.map(Cow::into_owned);
         Self::with_credentials(registry, reference, credentials)
     }
 
@@ -409,15 +447,6 @@ impl Repository {
         {
             Ok((bytes, digest)) => {
                 let digest: wamn_digest::Digest = digest.parse()?;
-                ensure!(
-                    bytes_sha256(&bytes) == digest
-                        && self
-                            .reference
-                            .digest()
-                            .is_none_or(|named| named == digest.to_string()),
-                    "the manifest of package artifact {} does not hash to {digest}",
-                    self.reference
-                );
                 Ok(Some((bytes.to_vec(), digest)))
             }
             Err(error) if artifact_is_absent(&error) => Ok(None),
@@ -509,12 +538,7 @@ impl Repository {
         let bytes = registry_pull::blob(&self.client, &self.reference, layer, deadline)
             .await
             .with_context(|| format!("pull a layer of package artifact {}", self.reference))?;
-        ensure!(
-            bytes_sha256(&bytes) == layer.digest.parse::<wamn_digest::Digest>()?,
-            "a layer of package artifact {} does not hash to {}",
-            self.reference,
-            layer.digest
-        );
+        layer.digest.parse::<wamn_digest::Digest>()?;
         Ok(PackedLayer {
             media_type: layer.media_type.clone(),
             annotations: layer
@@ -533,24 +557,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ca_bundles_read_in_order_and_an_unreadable_path_refuses_by_name() {
-        let root = std::env::temp_dir().join(format!("wamn-oci-ca-bundles-{}", std::process::id()));
-        std::fs::create_dir(&root).expect("create owned CA bundle fixture");
-        let first = root.join("first.pem");
-        let second = root.join("second.pem");
-        std::fs::write(&first, b"first bundle").unwrap();
-        std::fs::write(&second, b"second bundle").unwrap();
+    fn development_tags_require_a_content_digest() {
+        let digest = bytes_sha256(b"source");
+        let tag = development_tag("1.0.0", &digest);
+        assert_eq!(tag, format!("1.0.0-dev.h{}", &digest.hex()[..12]));
+        assert!(is_dev_tag(&tag.parse().unwrap()));
 
-        read_ca_bundles(&[second.clone(), first.clone()]).unwrap();
-        assert!(read_ca_bundles(&[]).unwrap().is_empty());
-
-        let missing = root.join("missing.pem");
-        let error =
-            read_ca_bundles(&[first.clone(), missing]).expect_err("an unreadable bundle refuses");
-        assert!(std::error::Error::source(&error).is_some());
-
-        std::fs::remove_file(first).unwrap();
-        std::fs::remove_file(second).unwrap();
-        std::fs::remove_dir(root).unwrap();
+        for tag in ["1.0.0", "1.0.0-dev.h123", "1.0.0-dev.h123456789abz"] {
+            assert!(!is_dev_tag(&tag.parse().unwrap()), "{tag}");
+        }
     }
 }

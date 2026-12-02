@@ -1,10 +1,10 @@
-//! Real `wamn:postgres` host plugin (S2).
+//! Host plugin for the `wamn:postgres` guest interface.
 //!
-//! Contract source of truth: `wit/wamn-postgres-0.4/package.wit`.
+//! Contract source of truth: `wit/wamn-postgres/package.wit`.
 //! Guest bindgen paths reference that canonical package directly.
 //! SQLx owns connection pooling and the prepared statement cache. The host
-//! binds each caller's identity inside its transaction. Both SQL interfaces
-//! stream results under the database login permissions.
+//! binds each caller's identity inside its transaction. Queries stream results
+//! under the database login permissions.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,11 +16,9 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::{Component, Linker};
 use wash_runtime::wit::{WitInterface, WitWorld};
 
-pub mod admission;
 pub mod blobstore;
 pub mod bound_http;
 mod file_catalog;
-pub mod file_connections;
 mod host;
 pub mod host_policy;
 pub mod invocation;
@@ -28,13 +26,11 @@ pub mod number_counter;
 mod operation;
 pub mod operation_sql;
 mod operation_transaction;
-pub mod persistence;
 mod query;
 mod resources;
 pub mod run_store;
 pub mod scope_registry;
 mod status;
-pub mod transitions;
 mod types;
 pub mod workflow;
 pub mod write_log;
@@ -53,11 +49,11 @@ mod bindings {
         path: [
             "../../wit/wamn-connection",
             "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres-0.4",
+            "../../wit/wamn-postgres",
             "../../wit/wamn-node",
-        "../../wit/wamn-operation-0.1",
+            "../../wit/wamn-operation",
             "../../wit/wasmcloud-blobstore",
-            "../authority/wit",
+            "wit",
         ],
         world: "wamn:host/postgres-plugin@0.1.0",
         imports: { default: async | trappable | tracing },
@@ -78,11 +74,11 @@ mod bindings {
         path: [
             "../../wit/wamn-connection",
             "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres-0.4",
+            "../../wit/wamn-postgres",
             "../../wit/wamn-node",
-        "../../wit/wamn-operation-0.1",
+            "../../wit/wamn-operation",
             "../../wit/wasmcloud-blobstore",
-            "../authority/wit",
+            "wit",
         ],
         world: "wamn:host/postgres-plugin@0.1.0",
         imports: { default: async | trappable | tracing },
@@ -105,39 +101,19 @@ mod bindings {
 #[derive(Clone, Debug)]
 pub struct NamedStatements;
 
-use bindings::wamn::postgres::client;
 use bindings::wamn::postgres::statements as statement_wit;
 use bindings::wamn::postgres::types::{PgError, SqlValue};
 
 pub const WAMN_POSTGRES_ID: &str = "wamn-postgres";
-
-/// Link dynamic reads and SQL into a test store.
-pub fn add_to_linker(linker: &mut Linker<SharedCtx>) -> wash_runtime::wasmtime::Result<()> {
-    client::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
-    statement_wit::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)
-}
 
 /// Per-workload config key carrying the project identity (plumbed end-to-end
 /// from the WorkloadDeployment CRD's `localResources.config`, i.e. set by the
 /// platform, not the guest).
 pub const PROJECT_ENV_KEY_CONFIG_KEY: &str = "wamn.project_env_key";
 
-/// Per-workload config key carrying the `search_path` schema. Optional: absent
-/// leaves the server's default search_path in place. Set by the platform (not
-/// the guest), like the project identity.
-pub const SCHEMA_CONFIG_KEY: &str = "wamn.schema";
-
 /// The platform sets this key to select the component's project database.
 /// If the key is absent, the plugin uses the default project.
 pub const PROJECT_CONFIG_KEY: &str = "wamn.project";
-
-/// Per-workload config key carrying the runner's durable-queue LEASE OWNER
-/// identity (fqg.4). Optional: absent leaves `app.runner` unset (the S2..S6 and
-/// gateway paths never identity from the queue). When set, the host-only
-/// production composer injects it alongside the project identity as the stable,
-/// non-spoofable lease owner used for identity/reclaim and owner-guarded renewal.
-/// It is set by the platform (the workload instance id), never by the guest.
-pub const RUNNER_CONFIG_KEY: &str = "wamn.runner";
 
 // ---------------------------------------------------------------------------
 // Plugin configuration
@@ -146,17 +122,14 @@ pub const RUNNER_CONFIG_KEY: &str = "wamn.runner";
 impl OperationHost {
     /// Register workload identity under `scope` during workload bind.
     ///
-    /// This applies to workloads that import `wamn:postgres/client` or
-    /// `wamn:postgres/statements`.
-    pub fn register_workload_scope(
+    /// This applies to workloads that import `wamn:postgres/statements`.
+    fn register_workload_scope(
         &self,
         scope: &str,
         config: &std::collections::HashMap<String, String>,
         interfaces: &WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
-        let has_client = interfaces.contains("wamn", "postgres", &["client"]);
-        let has_statements = interfaces.contains("wamn", "postgres", &["statements"]);
-        if !has_client && !has_statements {
+        if !interfaces.contains("wamn", "postgres", &["statements"]) {
             return Ok(());
         }
         if let Some(project_env_key) = config.get(PROJECT_ENV_KEY_CONFIG_KEY) {
@@ -175,29 +148,11 @@ impl OperationHost {
         }
         if let Some(project) = config.get(PROJECT_CONFIG_KEY) {
             let project: wamn_registry::ProjectId = project.parse()?;
-            scope_registry::set_project(&self.scopes, scope, &project)?;
+            scope_registry::set_project(&self.scopes, scope, &project);
             tracing::debug!(
                 component = scope,
                 %project,
                 "wamn:postgres project registered"
-            );
-        }
-        if let Some(schema) = config.get(SCHEMA_CONFIG_KEY) {
-            let schema = schema.clone();
-            scope_registry::set_schema(&self.scopes, scope, &schema)?;
-            tracing::debug!(
-                component = scope,
-                schema,
-                "wamn:postgres search_path schema registered"
-            );
-        }
-        if let Some(runner) = config.get(RUNNER_CONFIG_KEY) {
-            let runner = runner.clone();
-            scope_registry::set_runner(&self.scopes, scope, &runner)?;
-            tracing::debug!(
-                component = scope,
-                runner,
-                "wamn:postgres runner lease-owner registered"
             );
         }
         Ok(())
@@ -206,15 +161,12 @@ impl OperationHost {
     /// Add this plugin's host definitions for the component's imports to `linker`.
     ///
     /// Each definition accesses its state through the store's active context.
-    pub fn add_linker_entries(
-        &self,
+    fn add_linker_entries(
         linker: &mut Linker<SharedCtx>,
         component: &Component,
         interfaces: &WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
         let has_types = interfaces.contains("wamn", "postgres", &["types"]);
-        let has_client = interfaces.contains("wamn", "postgres", &["client"]);
-        let has_statements = interfaces.contains("wamn", "postgres", &["statements"]);
         if interfaces.contains("wamn", "operation", &["operation"]) {
             wamn_engine::entry_operation::operation::add_to_linker::<
                 _,
@@ -227,39 +179,21 @@ impl OperationHost {
                 extract_active_ctx,
             )?;
         }
-        if !has_client && !has_statements {
+        if !interfaces.contains("wamn", "postgres", &["statements"]) {
             return Ok(());
         }
+        statement_wit::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
+
         #[cfg(not(feature = "wasm_component_model_implements"))]
         let _ = component;
-        #[cfg(not(feature = "wasm_component_model_implements"))]
-        {
-            if has_client {
-                client::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
-            }
-            if has_statements {
-                statement_wit::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
-            }
-        }
-
+        // The component declares each named import. The host interface entry has no name.
         #[cfg(feature = "wasm_component_model_implements")]
-        {
-            if has_client {
-                client::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
-            }
-            if has_statements {
-                statement_wit::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
-                // One instance per `(implements ..)` import the component itself
-                // declares. The workload's host interface entry is unnamed, so
-                // only the component knows the member import names.
-                bindings::named_imports::wamn::postgres::statements::add_to_linker::<_, SharedCtx>(
-                    linker,
-                    component,
-                    |_name| Ok(NamedStatements),
-                    extract_active_ctx,
-                )?;
-            }
-        }
+        bindings::named_imports::wamn::postgres::statements::add_to_linker::<_, SharedCtx>(
+            linker,
+            component,
+            |_name| Ok(NamedStatements),
+            extract_active_ctx,
+        )?;
         Ok(())
     }
 }
@@ -282,7 +216,6 @@ impl HostPlugin for OperationHost {
         WitWorld {
             imports: HashSet::from([
                 WitInterface::from("wamn:postgres/types@0.4.0"),
-                WitInterface::from("wamn:postgres/client@0.4.0"),
                 WitInterface::from("wamn:postgres/statements@0.4.0"),
                 WitInterface::from("wamn:operation/operation@0.1.0"),
             ]),
@@ -322,16 +255,10 @@ impl HostPlugin for OperationHost {
         );
         self.register_workload_scope(item.id(), &item.local_resources().config, &interfaces)?;
         let component = item.component().clone();
-        self.add_linker_entries(item.linker()?, &component, &interfaces)
+        Self::add_linker_entries(item.linker()?, &component, &interfaces)
     }
 
-    /// R31: on workload teardown, reap the per-component identity registries
-    /// (`OperationHost::clear_component_identity`) so a stale project / project /
-    /// schema / runner / workload authority / release-identity / causation
-    /// identity cannot survive unbind
-    /// or be inherited by
-    /// a rebound component id. The project pools stay — they are project-keyed
-    /// (shared, memoized), not per component.
+    /// Release all invocation scopes and operation entries owned by the workload.
     async fn on_workload_unbind(
         &self,
         workload_id: &str,
@@ -349,3 +276,6 @@ impl HostPlugin for OperationHost {
 #[cfg(test)]
 #[path = "session_identity/tests.rs"]
 mod session_identity_tests;
+
+#[cfg(all(test, feature = "wasm_component_model_implements"))]
+mod composed_statements_link;

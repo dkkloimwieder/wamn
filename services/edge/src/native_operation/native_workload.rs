@@ -8,17 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use bytes::Bytes;
 use wamn_component_policy::AdmittedComponent;
-use wamn_digest::bytes_sha256;
 use wash_runtime::engine::Engine;
-use wash_runtime::engine::InstancePolicy;
 use wash_runtime::engine::dispatch::DispatchTarget;
 use wash_runtime::engine::workload::ResolvedWorkload;
 use wash_runtime::host::HostRef;
 use wash_runtime::host::http::{HostHandler, NullServer};
 use wash_runtime::observability::Meters;
 use wash_runtime::plugin::{HostPlugin, PluginBindings};
-use wash_runtime::types::{Component, LocalResources, Workload};
+use wash_runtime::types::{Component, Workload};
 use wash_runtime::wit::WitInterface;
 
 use crate::policy::EdgePolicy;
@@ -30,28 +29,24 @@ mod tests;
 #[derive(Debug)]
 pub struct NativeComponent {
     pub fact: AdmittedComponent,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
 }
 
-/// The immutable release or candidate workload selected by the owning driver.
+/// The specification of the release workload.
 #[derive(Debug)]
 pub struct NativeWorkloadSpec {
     pub id: String,
     pub namespace: String,
     pub name: String,
     pub components: Vec<NativeComponent>,
-    pub local_resources: LocalResources,
     pub host_interfaces: Vec<WitInterface>,
 }
 
 /// One native workload per admitted component, and the admitted facts, both
 /// keyed by native component identity.
 ///
-/// An admitted component is one application, composed at build, so a workload
-/// is one application. wash-runtime links one component's export to a
-/// sibling's import inside a workload. With one application per workload no
-/// sibling exists, and nothing links across applications (wamn-2u14). A call
-/// across applications is a workflow call through the host.
+/// Each workload holds one application component composed at build time.
+/// wash-runtime isolates application components in separate workloads.
 pub struct NativeWorkload {
     workloads: BTreeMap<String, ResolvedWorkload>,
     pub facts_by_component_id: BTreeMap<String, AdmittedComponent>,
@@ -70,12 +65,6 @@ impl std::fmt::Debug for NativeWorkload {
 }
 
 impl NativeWorkload {
-    fn resolved(&self, component_id: &str) -> anyhow::Result<&ResolvedWorkload> {
-        self.workloads
-            .get(component_id)
-            .context("native-workload-component-missing")
-    }
-
     pub(super) fn target_component(&self, target: &DispatchTarget) -> Option<&str> {
         self.workloads
             .iter()
@@ -83,36 +72,11 @@ impl NativeWorkload {
             .map(|(id, _)| id.as_str())
     }
 
-    /// Every native component id of this application.
-    pub fn component_ids(&self) -> impl Iterator<Item = &str> {
-        self.workloads.keys().map(String::as_str)
-    }
-
-    /// The native id that runs `fact`: its own component, or the composed
-    /// entry that carries it.
+    /// The native component ID for this admitted fact.
     pub fn component_id(&self, fact: &AdmittedComponent) -> Option<&str> {
         self.facts_by_component_id
             .iter()
             .find_map(|(id, loaded)| (loaded == fact).then_some(id.as_str()))
-    }
-
-    /// The native dispatch target of one admitted component.
-    pub async fn dispatch_target(
-        &self,
-        component_id: &str,
-        plugin: &'static str,
-    ) -> anyhow::Result<DispatchTarget> {
-        self.resolved(component_id)?
-            .dispatch_target(component_id, plugin)
-            .await
-    }
-
-    /// The native instance policy of one admitted component.
-    pub async fn warm_instance_policy(&self, component_id: &str) -> anyhow::Result<InstancePolicy> {
-        Ok(self
-            .resolved(component_id)?
-            .warm_instance_policy(component_id)
-            .await)
     }
 
     /// Unbind every plugin from every component workload, and report the first failure.
@@ -134,7 +98,7 @@ async fn unbind_all<'a>(
     first
 }
 
-/// One release or candidate lifetime, retained by every native call it owns.
+/// The loaded application shared by its native calls.
 #[derive(Debug)]
 pub struct NativeApp {
     // Cleanup runs before the workload fields drop. The policy contains only
@@ -142,12 +106,12 @@ pub struct NativeApp {
     _cleanup: NativePolicyCleanup,
     pub workload: Arc<NativeWorkload>,
     pub policy: Arc<EdgePolicy>,
-    dispatch_targets: BTreeMap<String, DispatchTarget>,
+    dispatch_targets: BTreeMap<String, (DispatchTarget, bool)>,
 }
 
 impl NativeApp {
-    /// The component's prepared links and native pool, retained for this application.
-    pub fn dispatch_target(&self, component_id: &str) -> anyhow::Result<&DispatchTarget> {
+    /// The component's dispatch target and whether it keeps instances warm.
+    pub fn dispatch_target(&self, component_id: &str) -> anyhow::Result<&(DispatchTarget, bool)> {
         self.dispatch_targets
             .get(component_id)
             .context("native-workload-component-missing")
@@ -167,24 +131,18 @@ impl Drop for NativePolicyCleanup {
 ///
 /// The guard precedes resolution because native rollback covers returned errors,
 /// but dropping a pending resolution does not run the plugin unbind callbacks.
-#[expect(
-    clippy::implicit_hasher,
-    reason = "wash-runtime takes the plugin map with the default hasher"
-)]
 pub async fn load_native_app(
     engine: Arc<Engine>,
     spec: NativeWorkloadSpec,
     policy: Arc<EdgePolicy>,
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
-    plugin_bindings: &PluginBindings,
     meters: &Meters,
 ) -> anyhow::Result<Arc<NativeApp>> {
     let cleanup = NativePolicyCleanup(Arc::clone(&policy));
-    let workload =
-        Arc::new(load_native_workload(engine, spec, plugins, plugin_bindings, meters).await?);
+    let workload = Arc::new(load_native_workload(engine, spec, plugins, meters).await?);
     let mut dispatch_targets = BTreeMap::new();
-    for id in workload.component_ids() {
-        let target = match workload.dispatch_target(id, policy.id()).await {
+    for (id, resolved) in &workload.workloads {
+        let target = match resolved.dispatch_target(id, policy.id()).await {
             Ok(target) => target,
             Err(error) => {
                 workload
@@ -194,7 +152,11 @@ pub async fn load_native_app(
                 return Err(error);
             }
         };
-        dispatch_targets.insert(id.to_owned(), target);
+        let warm = resolved
+            .warm_instance_policy(id)
+            .await
+            .keeps_instances_warm();
+        dispatch_targets.insert(id.clone(), (target, warm));
     }
     Ok(Arc::new(NativeApp {
         _cleanup: cleanup,
@@ -215,17 +177,16 @@ pub fn native_component_name(fact: &AdmittedComponent) -> anyhow::Result<String>
     ))
 }
 
-/// Verify all supplied bytes, then load and resolve one native application workload.
+/// Load and resolve one native application workload from verified bytes.
 ///
-/// Released and candidate inputs take the same verification path. The caller owns
-/// admission, workload identity, and eventual native plugin unbinding.
+/// The caller admits the components, names the workload, and unbinds its plugins.
 pub(super) async fn load_native_workload(
     engine: Arc<Engine>,
     spec: NativeWorkloadSpec,
     plugins: &HashMap<&'static str, Arc<dyn HostPlugin>>,
-    plugin_bindings: &PluginBindings,
     meters: &Meters,
 ) -> anyhow::Result<NativeWorkload> {
+    let plugin_bindings = PluginBindings::new();
     let mut plugins: HashMap<_, _> = plugins
         .iter()
         .map(|(id, plugin)| (*id, Arc::clone(plugin)))
@@ -237,12 +198,6 @@ pub(super) async fn load_native_workload(
     let mut facts_by_name = BTreeMap::new();
     let mut components = Vec::new();
     for input in spec.components {
-        // Native trusts a supplied digest even on a cache hit. Make sure of every
-        // input, including repeats, before any digest reaches that cache.
-        anyhow::ensure!(
-            bytes_sha256(&input.bytes) == input.fact.component_digest,
-            "native-component-bytes-digest-mismatch"
-        );
         let name = native_component_name(&input.fact)?;
         if let Some(existing) = facts_by_name.get(&name) {
             anyhow::ensure!(
@@ -253,9 +208,8 @@ pub(super) async fn load_native_workload(
         }
         let component = Component {
             name: name.clone(),
-            bytes: input.bytes.into(),
+            bytes: input.bytes,
             digest: Some(input.fact.component_digest.to_string()),
-            local_resources: spec.local_resources.clone(),
             ..Component::default()
         };
         components.push(component);
@@ -301,7 +255,7 @@ pub(super) async fn load_native_workload(
             component,
             &spec.host_interfaces,
             &plugins,
-            plugin_bindings,
+            &plugin_bindings,
             &host,
             meters,
         ))

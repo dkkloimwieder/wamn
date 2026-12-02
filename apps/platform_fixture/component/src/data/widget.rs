@@ -1,8 +1,8 @@
 //! The three custom `widget` operations.
 
-use wamn_guest::postgres_statements::{Connection, StatementError, Transaction};
+use wamn_guest::data_access::error::{Constraints, Error};
+use wamn_guest::postgres_statements::{Connection, Transaction};
 
-use crate::data::error::{AccessError, AccessErrorType, Constraints};
 use crate::data::scalar;
 use crate::data::statements::wamn::{
     widget_archive, widget_list, widget_record_batch as batch_sql,
@@ -14,8 +14,6 @@ pub use crate::data::statements::wamn::widget_archive::ArchiveRow;
 pub use crate::data::statements::wamn::widget_list::ListRow;
 #[doc(inline)]
 pub use crate::data::statements::wamn::widget_record_batch::FindWidgetRow;
-
-const MAX_BATCH_LINES: usize = 10;
 
 /// One `widget.record_batch` line.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,19 +34,18 @@ pub struct Batch {
 ///
 /// # Errors
 ///
-/// [`AccessError`] carrying the literal the operation contract declares.
+/// Returns the refusal that the operation contract declares.
 pub async fn archive(
     transaction: &mut Transaction,
     id: &str,
     expected_edit_version: i32,
-) -> Result<ArchiveRow, AccessError> {
+) -> Result<ArchiveRow, Error> {
     let id = scalar::uuid("id", id)?;
-    let statement = |error: StatementError| AccessError::from_statement(&error, Constraints::NONE);
     let row = widget_archive::archive(transaction, id)
         .await
-        .map_err(statement)?;
+        .map_err(|error| Error::from_statement(&error, &Constraints::NONE, "widget.archive"))?;
     if row.edit_version != expected_edit_version {
-        return Err(AccessError::conflict(
+        return Err(Error::conflict(
             i64::from(expected_edit_version),
             i64::from(row.edit_version),
         ));
@@ -60,11 +57,11 @@ pub async fn archive(
 ///
 /// # Errors
 ///
-/// [`AccessError`] carrying the literal the operation contract declares.
-pub async fn list(connection: &mut Connection) -> Result<Vec<ListRow>, AccessError> {
-    let statement = |error: StatementError| AccessError::from_statement(&error, Constraints::NONE);
-    let rows = widget_list::list(connection).await.map_err(statement)?;
-    Ok(rows)
+/// Returns the refusal that the operation contract declares.
+pub async fn list(connection: &mut Connection) -> Result<Vec<ListRow>, Error> {
+    widget_list::list(connection)
+        .await
+        .map_err(|error| Error::from_statement(&error, &Constraints::NONE, "widget.list"))
 }
 
 /// Record one batch of lines in the transaction the host began for the
@@ -72,20 +69,11 @@ pub async fn list(connection: &mut Connection) -> Result<Vec<ListRow>, AccessErr
 ///
 /// # Errors
 ///
-/// [`AccessError`] carrying the literal the operation contract declares.
+/// Returns the refusal that the operation contract declares.
 pub async fn record_batch(
     transaction: &mut Transaction,
     batch: &Batch,
-) -> Result<FindWidgetRow, AccessError> {
-    let count = batch.line.len();
-    if !(1..=MAX_BATCH_LINES).contains(&count) {
-        return Err(AccessError::range(
-            "value.line[]",
-            1,
-            i64::try_from(MAX_BATCH_LINES).expect("the line maximum fits i64"),
-            i64::try_from(count).unwrap_or(i64::MAX),
-        ));
-    }
+) -> Result<FindWidgetRow, Error> {
     let mut lines = batch
         .line
         .iter()
@@ -95,13 +83,10 @@ pub async fn record_batch(
                 scalar::positive_numeric("value.line[].amount", &line.amount)?.0,
             ))
         })
-        .collect::<Result<Vec<_>, AccessError>>()?;
+        .collect::<Result<Vec<_>, Error>>()?;
     lines.sort();
     if lines.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(AccessError::field(
-            AccessErrorType::InvalidInput,
-            "value.line[].widget_id",
-        ));
+        return Err(Error::invalid("value.line[].widget_id"));
     }
     if let Some(maker_id) = batch.maker_id.as_deref() {
         scalar::uuid("value.maker_id", maker_id)?;
@@ -112,5 +97,5 @@ pub async fn record_batch(
         wamn_guest::postgres_statements::Uuid(widget_id),
     )
     .await
-    .map_err(|error| AccessError::from_statement(&error, Constraints::NONE))
+    .map_err(|error| Error::from_statement(&error, &Constraints::NONE, "widget.record_batch"))
 }

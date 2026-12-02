@@ -1,15 +1,6 @@
 use super::{Path, bail, ensure};
 use anyhow::Context as _;
 
-/// The project that a client package `@wamn/<project>-client` names.
-pub fn client_project(client: &str) -> anyhow::Result<&str> {
-    client
-        .strip_prefix("@wamn/")
-        .and_then(|rest| rest.strip_suffix("-client"))
-        .filter(|project| !project.is_empty())
-        .with_context(|| format!("the client package {client} is not @wamn/<project>-client"))
-}
-
 pub fn validate_path(relative: &str) -> anyhow::Result<()> {
     ensure!(
         relative == "index.html" || relative == "sw.js" || relative.starts_with("assets/"),

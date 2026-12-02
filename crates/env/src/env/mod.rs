@@ -12,7 +12,7 @@ pub mod drain;
 pub mod ensure;
 pub mod lifecycle;
 pub mod operation;
-mod operation_phase;
+mod release;
 pub mod runtime;
 pub mod sql;
 pub mod stage;
@@ -22,10 +22,12 @@ pub mod write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use wamn_kubernetes::Target;
-use wamn_platform_install::{database_files::DatabaseFiles, release_chart::bundle::SelectedChart};
+use wamn_platform_install::org::WorkloadNetwork;
+use wamn_platform_install::release_chart::{PodRegistry, bundle::SelectedChart};
 
-type ChartSelector = fn(&Path) -> anyhow::Result<Arc<SelectedChart>>;
+use crate::database_files::DatabaseFiles;
 
 /// The platform inputs of the lifecycle verbs.
 #[derive(Debug)]
@@ -35,45 +37,42 @@ pub struct Platform {
     /// The system database endpoint for SQL that needs no session state.
     pub system_transaction_url: String,
     /// The operation worker's writer for database credentials.
-    pub database_files: Option<Arc<DatabaseFiles>>,
+    pub database_files: DatabaseFiles,
     /// The cluster, its context and the operator release's namespace (R6).
     pub cluster: Arc<Target>,
-    /// A stamped release chart directory.
-    pub chart: PathBuf,
-    /// Keep fetched chart files alive for this operation.
-    pub chart_download: Option<Arc<SelectedChart>>,
+    /// The local path or OCI reference used to select the release chart.
+    pub chart_reference: PathBuf,
+    /// The selected chart and its temporary files for this operation.
+    pub selected_chart: Option<SelectedChart>,
+    /// The registry address that pods use on kind.
+    pub pod_registry: Option<PodRegistry>,
     pub packages: Arc<wamn_release::deploy_packages::DeployPackages>,
-    pub select_chart: ChartSelector,
-    pub registry_token_metadata: bool,
-    pub oci_ca_paths: Vec<PathBuf>,
-    /// Registry transport selected by the installed platform host.
-    pub insecure_registry: bool,
     /// `<registry>/<repository>` for published and installed package artifacts.
     pub package_artifact_base: Option<String>,
-    /// A YAML mapping: the platform's part of the host group body (replicas,
-    /// resources, registry mounts). The verb adds the environment's
-    /// credential Secret references.
-    pub host_group: Option<PathBuf>,
     /// The identity issuer address for project user rows and NATS signing requests.
     pub identity_issuer: String,
     /// The shared in-cluster NATS endpoint.
     pub nats_url: String,
+    /// Network settings from the platform chart.
+    pub workload_network: WorkloadNetwork,
     /// Provider for the host's OAuth wrapping key.
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
-    /// The event broker for application capture and entity consumers.
-    pub events: Option<wamn_event::deploy_broker::EventBroker>,
-    pub broker: Arc<dyn wamn_event::deploy_broker::DeploymentBroker>,
 }
 
 impl Platform {
+    fn chart_directory(&self) -> anyhow::Result<&Path> {
+        self.selected_chart
+            .as_ref()
+            .map(SelectedChart::directory)
+            .context("release chart is not selected")
+    }
+
     /// Stage this database's credentials when running in an operation Job.
     pub async fn prepare_database(
         &self,
         config: &wamn_postgres::database::ConnectionConfig,
     ) -> anyhow::Result<()> {
-        if let Some(files) = &self.database_files {
-            Box::pin(files.materialize(config)).await?;
-        }
+        Box::pin(self.database_files.materialize(config)).await?;
         Ok(())
     }
 }

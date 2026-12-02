@@ -9,7 +9,7 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{AppName, EnvName, OrgId, ProjectId, name, platform_domain::PlatformDomain};
 use wamn_routes::host_wire::{AppChoice, AppMineResult, ListedApp};
 
-use crate::Writer;
+use crate::writer::Writer;
 
 // The app chart publishes the applied client pin in the Service annotation.
 const ELIGIBLE_APPS: &str = "

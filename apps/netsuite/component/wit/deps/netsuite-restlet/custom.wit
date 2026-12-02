@@ -1,0 +1,48 @@
+interface call {
+  use wamn:node/types@0.2.0.{node-context, node-error, json-value};
+
+  record call-request {
+    script: string,
+    deploy: string,
+    body: json-value,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record upstream-error-detail {
+    observed: string,
+  }
+
+  variant call-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+    upstream-error(upstream-error-detail),
+  }
+
+  record call-item {
+    request-id: string,
+    input: result<call-request, invalid-input-detail>,
+  }
+
+  record call-result {
+    status: s32,
+    headers: json-value,
+    body: json-value,
+  }
+
+  record call-outcome {
+    request-id: string,
+    outcome: result<call-result, call-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<call-item>) -> result<list<call-outcome>, node-error>;
+}

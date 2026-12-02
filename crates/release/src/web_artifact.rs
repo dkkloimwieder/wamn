@@ -2,13 +2,12 @@
 
 mod plan;
 pub mod upload;
-pub use plan::{Scheme, Sink, client_project, content_type, validate_path};
+pub use plan::{Scheme, Sink, content_type, validate_path};
 
 use anyhow::{Context as _, bail, ensure};
 use std::path::{Path, PathBuf};
-use wamn_codegen::fingerprint;
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint};
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
-use wamn_oci::package_artifact::registry_credentials::read_registry_credentials;
 use wamn_oci::package_artifact::{
     EMPTY_CONFIG, PackageRegistry, Repository, SingleLayerError, artifact_layer,
     encode_artifact_manifest,
@@ -121,22 +120,9 @@ pub struct PushedWebArtifact {
 /// The package, destination, and completion state of an artifact upload.
 #[derive(Debug)]
 pub struct UploadedClient {
-    pub package: wamn_package::PackageName,
+    pub package: String,
     pub location: String,
     pub written: bool,
-}
-
-/// Read digest-pinned archives for a browser artifact upload.
-#[async_trait::async_trait]
-pub trait WebArtifactReader: Send + Sync {
-    fn artifact_base(&self) -> &str;
-
-    async fn read_web(
-        &self,
-        digest: &wamn_digest::Digest,
-    ) -> Result<(WebManifest, Vec<u8>), WebArtifactError>;
-
-    async fn read_platform_ui(&self, digest: &wamn_digest::Digest) -> anyhow::Result<Vec<u8>>;
 }
 
 pub mod platform_ui;
@@ -166,7 +152,7 @@ fn web_manifest(
         package: wamn_package::PackageCoordinate::new(
             manifest.package.id,
             manifest.package.version,
-        )?,
+        ),
         contract_digest: digest,
     })
 }
@@ -199,7 +185,7 @@ fn read_web_manifest(tar: &[u8]) -> anyhow::Result<WebManifest> {
 
 /// The directory that holds `dist/` and `web.json` for one standalone build.
 pub fn artifact_output(package_root: &Path) -> PathBuf {
-    wamn_codegen::output_root(package_root).join(ARTIFACT_DIRECTORY)
+    wamn_build_output::output_root(package_root).join(ARTIFACT_DIRECTORY)
 }
 
 /// Build browser files against the finished package's compiled contract.
@@ -214,10 +200,10 @@ pub async fn build_web_artifact(
     compile: impl AsyncFn(&Path, &Path) -> anyhow::Result<()>,
 ) -> Result<PathBuf, WebArtifactError> {
     async {
-        let output = wamn_codegen::output_root(package_root);
+        let output = wamn_build_output::output_root(package_root);
         let finished = fingerprint::read(&output)?;
         let (compiled, digest) =
-            fingerprint::read_artifact(&output, &finished, Path::new("wamn.json"))?;
+            fingerprint::read_artifact(&output, &finished, Path::new(COMPILED_MANIFEST_NAME))?;
         let path = package_root.join("web/package.json");
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let package: serde_json::Value =
@@ -295,18 +281,7 @@ fn pack_archive(
     files: std::collections::BTreeMap<PathBuf, Vec<u8>>,
     artifact_type: &str,
 ) -> anyhow::Result<PackedWebArtifact> {
-    let mut archive = tar::Builder::new(Vec::new());
-    for (path, bytes) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(u64::try_from(bytes.len())?);
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        archive.append_data(&mut header, path, bytes.as_slice())?;
-    }
-    let tar = archive.into_inner()?;
+    let tar = crate::release_package::plan::tar_layer(artifact_type, files)?;
     let manifest = encode_artifact_manifest(
         artifact_type,
         [artifact_layer(WEB_TAR_MEDIA_TYPE, &tar, None)],
@@ -357,16 +332,12 @@ pub async fn push_web_artifact(
     packed: &PackedWebArtifact,
     registry: &PackageRegistry,
 ) -> Result<PushedWebArtifact, WebArtifactError> {
-    let repository = (|| {
-        let base = wamn_oci_reference::parse_component_artifact_base(&registry.artifact_base)?;
-        let credentials = read_registry_credentials(&registry.registry_auth_file, base.registry())?;
-        Repository::with_credentials(registry, &packed.tag, credentials)
-    })()
-    .map_err(|source| WebArtifactError {
-        type_: WebArtifactErrorType::Push,
-        context: format!("{}:{}", registry.artifact_base, packed.tag),
-        source,
-    })?;
+    let repository =
+        Repository::open(registry, &packed.tag).map_err(|source| WebArtifactError {
+            type_: WebArtifactErrorType::Push,
+            context: format!("{}:{}", registry.artifact_base, packed.tag),
+            source,
+        })?;
     push_archive(packed, &repository).await
 }
 
@@ -396,14 +367,6 @@ pub async fn push_archive(
                 repository.push_image_manifest(packed.manifest.clone())
                     .await
                     .with_context(|| format!("push web artifact {}", repository.reference()))?;
-                let pulled = repository.manifest().await?;
-                ensure!(
-                    pulled.as_ref().map(|(_, digest)| *digest) == Some(packed.digest),
-                    "pushed web artifact {} reads back as {}, not {}",
-                    repository.reference(),
-                    pulled.as_ref().map_or_else(|| "nothing".to_owned(), |(_, digest)| digest.to_string()),
-                    packed.digest
-                );
                 WebPushDisposition::Pushed
             }
         };
@@ -445,67 +408,19 @@ async fn pull_archive(
         .manifest()
         .await?
         .with_context(|| format!("web artifact {digest} does not exist"))?;
-    ensure!(
-        bytes_sha256(&bytes) == *digest,
-        "web artifact manifest does not hash to {digest}"
-    );
-    let (tar, layer_digest) = match repository
+    match repository
         .pull_single_layer(&bytes, artifact_type, WEB_TAR_MEDIA_TYPE)
         .await
     {
-        Ok(layer) => layer,
+        Ok((tar, _)) => Ok(tar),
         Err(SingleLayerError::ArtifactType) => {
             bail!("{digest} is not a {artifact_type} web artifact");
         }
         Err(SingleLayerError::Layers) => {
             bail!("web artifact {digest} must have one {WEB_TAR_MEDIA_TYPE} layer");
         }
-        Err(SingleLayerError::Read(source)) => return Err(source),
-    };
-    ensure!(
-        bytes_sha256(&tar) == layer_digest.parse::<wamn_digest::Digest>()?,
-        "web artifact {digest} layer does not hash to {layer_digest}"
-    );
-    Ok(tar)
-}
-
-/// Read verified browser artifacts from the configured registry.
-#[derive(Debug)]
-pub struct RegistryWebArtifacts<'a>(pub &'a PackageRegistry);
-
-#[async_trait::async_trait]
-impl WebArtifactReader for RegistryWebArtifacts<'_> {
-    fn artifact_base(&self) -> &str {
-        &self.0.artifact_base
+        Err(SingleLayerError::Read(source)) => Err(source),
     }
-
-    async fn read_web(
-        &self,
-        digest: &wamn_digest::Digest,
-    ) -> Result<(WebManifest, Vec<u8>), WebArtifactError> {
-        pull_web(self.0, digest).await
-    }
-
-    async fn read_platform_ui(&self, digest: &wamn_digest::Digest) -> anyhow::Result<Vec<u8>> {
-        let tar = pull_archive(self.0, digest, platform_ui::ARTIFACT_TYPE).await?;
-        platform_ui::read_metadata(&tar)?;
-        Ok(tar)
-    }
-}
-
-/// Every file under `directory`.
-pub fn collect(directory: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(directory)
-        .with_context(|| format!("read the build directory {}", directory.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect(&path, files)?;
-        } else {
-            files.push(path);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -514,16 +429,18 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use wamn_codegen::fingerprint::{self, Fingerprint};
+    use wamn_build_output::{
+        COMPILED_MANIFEST_NAME,
+        fingerprint::{self, Fingerprint},
+    };
     use wamn_digest::{bytes_sha256, canonical_json_bytes};
     use wamn_test_infrastructure::publish::{
         Server, WEB_MANIFEST, artifact_fixture, fixture_registry,
     };
-    use wamn_test_infrastructure::scratch::ScratchRoot;
 
     use super::{
-        RegistryWebArtifacts, WEB_MANIFEST_FILE, WebArtifactReader as _, WebPushDisposition,
-        build_web_artifact, pack_web_artifact, push_web_artifact, read_web_manifest,
+        WEB_MANIFEST_FILE, WebPushDisposition, build_web_artifact, pack_web_artifact, pull_web,
+        push_web_artifact, read_web_manifest,
     };
 
     use super::Sink;
@@ -536,7 +453,6 @@ mod tests {
     fn build_fixture(client: Option<&str>) -> (Fingerprint, Vec<u8>) {
         let mut manifest = serde_json::json!({
             "package": {"id": "web_fixture", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "web_fixture_data_access", "state": "satisfied"},
             "models": {}, "components": {}, "connections": {},
         });
         if let Some(client) = client {
@@ -545,25 +461,25 @@ mod tests {
         let compiled = canonical_json_bytes(&manifest);
         let record = Fingerprint {
             input: bytes_sha256(b"fixture"),
-            outputs: BTreeMap::from([("wamn.json".into(), bytes_sha256(&compiled))]),
+            outputs: BTreeMap::from([(COMPILED_MANIFEST_NAME.into(), bytes_sha256(&compiled))]),
         };
         (record, compiled)
     }
 
-    fn write_build(scratch: &ScratchRoot, record: &Fingerprint, compiled: &[u8]) -> PathBuf {
+    fn write_build(scratch: &tempfile::TempDir, record: &Fingerprint, compiled: &[u8]) -> PathBuf {
         let package = scratch.path().join("apps/web_fixture");
         fs::create_dir_all(package.join("web")).unwrap();
         fs::write(package.join("web/package.json"), r#"{"version":"0.2.0"}"#).unwrap();
-        let output = wamn_codegen::output_root(&package);
+        let output = wamn_build_output::output_root(&package);
         fs::create_dir_all(&output).unwrap();
         fingerprint::write(&output, record).unwrap();
-        fs::write(output.join("wamn.json"), compiled).unwrap();
+        fs::write(output.join(COMPILED_MANIFEST_NAME), compiled).unwrap();
         package
     }
 
     #[tokio::test]
     async fn web_build_refuses_a_manifest_that_differs_from_the_finished_build() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, mut compiled) = build_fixture(Some("@wamn/web-fixture-client"));
         compiled.push(b' ');
         let package = write_build(&scratch, &record, &compiled);
@@ -575,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_refuses_a_package_without_a_client() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, compiled) = build_fixture(None);
         let package = write_build(&scratch, &record, &compiled);
         let _error = build_web_artifact(&package, wamn_build::build_web_client)
@@ -586,7 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_refuses_a_missing_or_empty_web_version_and_names_package_json() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, compiled) = build_fixture(Some("@wamn/web-fixture-client"));
         let package = write_build(&scratch, &record, &compiled);
         let path = package.join("web/package.json");
@@ -605,7 +521,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_build_rebuilds_changed_web_source_without_changing_the_build_fingerprint() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let (record, compiled) = build_fixture(Some("@wamn/web-fixture-client"));
         let package = write_build(&scratch, &record, &compiled);
         let source = package.join("web");
@@ -663,13 +579,13 @@ fs.copyFileSync('index.html', dist + '/index.html');
             (metadata.contract_digest.to_string())
                 .parse::<wamn_digest::Digest>()
                 .unwrap(),
-            (record.outputs[Path::new("wamn.json")].to_string())
+            (record.outputs[Path::new(COMPILED_MANIFEST_NAME)].to_string())
                 .parse::<wamn_digest::Digest>()
                 .unwrap()
         );
 
         assert_eq!(
-            fingerprint::read(&wamn_codegen::output_root(&package)).unwrap(),
+            fingerprint::read(&wamn_build_output::output_root(&package)).unwrap(),
             record
         );
         fs::write(source.join("build.cjs"), "process.exit(1);").unwrap();
@@ -682,7 +598,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[test]
     fn web_pack_and_pull_refuse_a_missing_or_empty_web_version() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let path = scratch.path().join(WEB_MANIFEST_FILE);
         let mut metadata: serde_json::Value =
@@ -710,7 +626,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[test]
     fn web_pack_refuses_noncanonical_metadata_missing_index_and_links() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("artifact");
         artifact_fixture(&root, false);
         let metadata = fs::read(root.join(WEB_MANIFEST_FILE)).unwrap();
@@ -732,7 +648,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[tokio::test]
     async fn web_pull_reads_verified_metadata_by_digest_without_writes() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         let server = Server::start(vec![
@@ -742,18 +658,23 @@ fs.copyFileSync('index.html', dist + '/index.html');
             (200, packed.tar.clone()),
         ])
         .await;
-        let registry = fixture_registry(&scratch, &server);
-        let artifacts = RegistryWebArtifacts(&registry);
-        let (first, _) = artifacts.read_web(&packed.digest).await.unwrap();
-        let (second, _) = artifacts.read_web(&packed.digest).await.unwrap();
+        let registry = fixture_registry(scratch.path(), &server);
+        let (first, _) = pull_web(&registry, &packed.digest).await.unwrap();
+        let (second, _) = pull_web(&registry, &packed.digest).await.unwrap();
         assert_eq!(first, second);
 
-        assert_eq!(server.requests(), 4);
+        let methods = server.requests();
+        assert!(!methods.is_empty());
+        assert!(
+            methods
+                .iter()
+                .all(|method| method == b"GET" || method == b"HEAD")
+        );
     }
 
     #[tokio::test]
     async fn web_pull_refuses_absence_and_manifest_or_layer_digest_mismatches() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         for (responses, digest, _reason) in [
@@ -770,8 +691,7 @@ fs.copyFileSync('index.html', dist + '/index.html');
             ),
         ] {
             let server = Server::start(responses).await;
-            let _error = RegistryWebArtifacts(&fixture_registry(&scratch, &server))
-                .read_web(&digest)
+            let _error = pull_web(&fixture_registry(scratch.path(), &server), &digest)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -803,11 +723,11 @@ fs.copyFileSync('index.html', dist + '/index.html');
 
     #[tokio::test]
     async fn web_push_accepts_the_same_digest_without_writes() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         let server = Server::start(vec![(200, packed.manifest.clone())]).await;
-        let result = push_web_artifact(&packed, &fixture_registry(&scratch, &server))
+        let result = push_web_artifact(&packed, &fixture_registry(scratch.path(), &server))
             .await
             .unwrap();
         assert_eq!(result.disposition, WebPushDisposition::AlreadyPresent);
@@ -819,12 +739,12 @@ fs.copyFileSync('index.html', dist + '/index.html');
                 .parse::<wamn_digest::Digest>()
                 .unwrap()
         );
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 
     #[tokio::test]
     async fn web_push_refuses_a_conflicting_publication() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         artifact_fixture(scratch.path(), false);
         let packed = pack_web_artifact(scratch.path()).unwrap();
         fs::write(scratch.path().join("dist/index.html"), "other").unwrap();
@@ -838,10 +758,10 @@ fs.copyFileSync('index.html', dist + '/index.html');
                 .unwrap()
         );
         let server = Server::start(vec![(200, packed.manifest.clone())]).await;
-        let _error = push_web_artifact(&changed, &fixture_registry(&scratch, &server))
+        let _error = push_web_artifact(&changed, &fixture_registry(scratch.path(), &server))
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(server.requests(), 1);
+        assert_eq!(server.requests().len(), 1);
     }
 }

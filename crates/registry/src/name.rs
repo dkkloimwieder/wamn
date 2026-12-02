@@ -4,6 +4,9 @@ use crate::instance_suffix::InstanceSuffix;
 use crate::platform_domain::PlatformDomain;
 use wamn_digest::sha256;
 
+/// Database that holds the control store and the identity issuer data.
+pub const SYSTEM_DATABASE: &str = "wamn_system";
+
 /// Check whether a resource name can be used as a single path segment.
 pub fn valid_resource_segment(value: &str) -> bool {
     !value.is_empty()
@@ -12,6 +15,15 @@ pub fn valid_resource_segment(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+/// Whether a name can identify an environment connection.
+pub fn valid_env_connection_name(name: &str) -> bool {
+    name.len() <= 63
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
 }
 
 /// The public apex of an organization.
@@ -34,10 +46,7 @@ pub fn service_host(service: &str, namespace: &str) -> String {
     format!("{service}.{namespace}.svc.cluster.local")
 }
 
-/// The key of a project environment: `<org>--<env>--<project>` (owner
-/// ruling of 2026-10-09 on `wamn-snz0`). The first apply, the analysis of
-/// `env apply` and the host target all derive it here, so neither the
-/// environment document nor the serving manifest repeats the composed key.
+/// The project environment key uses `<org>--<env>--<project>`.
 pub fn project_env_key(
     org: &crate::OrgId,
     project: &crate::ProjectId,
@@ -58,17 +67,9 @@ pub fn nats_user_inbox(public_key: &str) -> String {
     format!("_INBOX_wamn.{public_key}")
 }
 
-/// The Secret in the environment namespace holding an environment-scoped NATS user.
-pub fn env_nats_secret(org: &crate::OrgId, env: &crate::EnvName, kind: &str) -> String {
-    format!("wamn-nats-{kind}-{}", env_host_name(org, env))
-}
-
-/// The Secret in the environment namespace holding a project-scoped NATS user.
-pub fn project_nats_secret(target: &crate::Triple, kind: &str) -> String {
-    format!(
-        "wamn-nats-{kind}-{}",
-        project_env_resource_name(&target.org, &target.project, &target.env)
-    )
+/// The Secret in the environment namespace for a NATS user purpose.
+pub fn env_nats_secret(org: &crate::OrgId, env: &crate::EnvName, purpose: &str) -> String {
+    format!("wamn-nats-{purpose}-{}", env_host_name(org, env))
 }
 
 /// The ServiceAccount of the org control service.
@@ -81,23 +82,77 @@ pub fn env_key(org: &crate::OrgId, env: &crate::EnvName) -> String {
     format!("{org}--{env}")
 }
 
-/// The Secret that stores a project deployment's credential values.
-pub fn credential_secret_name(
-    org: &crate::OrgId,
-    project: &crate::ProjectId,
-    env: &crate::EnvName,
-) -> String {
-    format!("wamn-credential-{}", project_env_key(org, project, env))
-}
-
 /// Name budget or prefix.
-pub const DB_PREFIX: &str = "wamn-db-";
+const DB_PREFIX: &str = "wamn-db-";
 
 /// Name budget or prefix.
 pub const MAX_DB_NAME_LEN: usize = 63;
 
+/// A project environment coordinate exceeds a resource name limit.
+#[derive(Debug)]
+pub struct EnvNameError {
+    pub name: String,
+    pub max: usize,
+}
+
+impl std::fmt::Display for EnvNameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "provisioned name {:?} is {} bytes, over the {}-byte limit: shorten the org or project id",
+            self.name,
+            self.name.len(),
+            self.max,
+        )
+    }
+}
+
+impl std::error::Error for EnvNameError {}
+
+/// Refuse coordinates whose database or namespace name exceeds its limit.
+pub fn validate_project_env(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> Result<(), EnvNameError> {
+    let probe = "00000000".parse::<InstanceSuffix>().expect("fixed suffix");
+    let database = project_env_database_name(org, project, env, &probe);
+    if database.len() > MAX_DB_NAME_LEN {
+        return Err(EnvNameError {
+            name: database,
+            max: MAX_DB_NAME_LEN,
+        });
+    }
+    let stem = project_env_namespace_stem(org, project, env);
+    if stem.len() > MAX_NAMESPACE_STEM_LEN {
+        return Err(EnvNameError {
+            name: stem,
+            max: MAX_NAMESPACE_STEM_LEN,
+        });
+    }
+    Ok(())
+}
+
+/// Refuse coordinates whose CDC object name exceeds the database limit.
+pub fn validate_project_env_cdc(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> Result<(), EnvNameError> {
+    validate_project_env(org, project, env)?;
+    let probe = "00000000".parse::<InstanceSuffix>().expect("fixed suffix");
+    let cdc = cdc_object_name(org, project, env, &probe);
+    if cdc.len() > MAX_DB_NAME_LEN {
+        return Err(EnvNameError {
+            name: cdc,
+            max: MAX_DB_NAME_LEN,
+        });
+    }
+    Ok(())
+}
+
 /// Name budget or prefix.
-pub const NAMESPACE_PREFIX: &str = "wamn-";
+const NAMESPACE_PREFIX: &str = "wamn-";
 
 /// Name budget or prefix.
 pub const MAX_NAMESPACE_LEN: usize = 63;
@@ -113,22 +168,16 @@ pub const MAX_NAMESPACE_STEM_LEN: usize =
     MAX_NAMESPACE_LEN - INSTANCE_SUFFIX_SEPARATOR.len() - INSTANCE_SUFFIX_LEN;
 
 /// Name budget or prefix.
-pub const CDC_SECRET_PREFIX: &str = "wamn-cdc-";
+const CDC_SECRET_PREFIX: &str = "wamn-cdc-";
 
 /// Name budget or prefix.
-pub const CDC_OBJECT_PREFIX: &str = "wamn_cdc_";
+const CDC_OBJECT_PREFIX: &str = "wamn_cdc_";
 
-/// The per-project-env database name:
-/// `wamn-db-<org>--<env>--<project>--<instance>`
-/// (wamn-q3n.7).
+/// The database name is `wamn-db-<org>--<env>--<project>--<instance>`.
 ///
-/// The **org** is encoded — unlike the retired 2.3 project-only name — because the shared
-/// T3 trials pool hosts many orgs (two orgs' identically-named projects would
-/// otherwise collide on one cluster), and because every cluster's CNPG `Database`
-/// resources share the one K8s namespace, so the resource name must be unique
-/// there. `--` separates the identity components (the coordinate
-/// convention). Validate the assembled length with the provisioning coordinate validator
-/// before use; quote it in DDL (it contains hyphens) with the provisioning SQL builder.
+/// The org keeps names distinct when orgs share a cluster or namespace.
+/// The provisioning coordinate validator checks the assembled length.
+/// The provisioning SQL builder quotes the name because it contains hyphens.
 pub fn project_env_database_name(
     org: &crate::OrgId,
     project: &crate::ProjectId,
@@ -194,11 +243,6 @@ pub fn project_env_secret_name(
     project_env_database_stem(org, project, env)
 }
 
-/// The ConfigMap that holds only the `ca.crt` of a project cluster's server CA.
-pub fn project_server_ca_copy(cluster: &str) -> String {
-    format!("{cluster}-ca-crt")
-}
-
 /// The namespace stem `wamn-<org>--<env>--<project>` used in coordinate validation.
 /// The validator applies [`MAX_NAMESPACE_STEM_LEN`].
 pub fn project_env_namespace_stem(
@@ -236,7 +280,7 @@ pub fn cdc_object_name(
     format!("{}__{instance}", cdc_object_name_stem(org, project, env))
 }
 
-pub fn cdc_object_name_stem(
+fn cdc_object_name_stem(
     org: &crate::OrgId,
     project: &crate::ProjectId,
     env: &crate::EnvName,
@@ -288,9 +332,9 @@ pub fn project_operation_account(
 pub const REGISTRY_PULL: &str = "wamn-registry-pull";
 
 /// The longest slug in a release name: the env name cut to this length.
-pub const SLUG_LEN: usize = 24;
+pub(super) const SLUG_LEN: usize = 24;
 /// The hex characters of the coordinate hash in a release name (80 bits).
-pub const HASH_LEN: usize = 20;
+pub(super) const HASH_LEN: usize = 20;
 
 /// The name of one project deployment's resources: `e-<slug>-<hash>`.
 ///
@@ -351,15 +395,6 @@ pub fn host_status(org: &crate::OrgId, project: &crate::ProjectId, env: &crate::
 pub fn resource_suffix(resource: &str, purpose: &str) -> String {
     format!("{resource}-{purpose}")
 }
-/// A login name derived from its credential identity.
-///
-/// # Panics
-/// Panics if the prefix and hash cannot form a PostgreSQL login name.
-pub fn credential_login(prefix: &str, identity_hash: &str) -> wamn_role::LoginName {
-    format!("{prefix}_{identity_hash}")
-        .parse()
-        .expect("derived login fits PostgreSQL identifiers")
-}
 /// The prefix of every org audience.
 pub const ORG_AUDIENCE_PREFIX: &str = "urn:wamn:org:";
 
@@ -375,6 +410,11 @@ pub fn host_selector(group: &str) -> String {
 /// The control host release and group of one org.
 pub fn control_resource(org: &crate::OrgId) -> String {
     format!("c-{org}")
+}
+
+/// Name the settings ConfigMap that an operation worker mounts.
+pub fn control_settings(org: &crate::OrgId) -> String {
+    resource_suffix(&control_resource(org), "settings")
 }
 
 #[cfg(test)]
@@ -440,5 +480,171 @@ mod tests {
                 &"dev".parse().unwrap()
             )
         );
+    }
+
+    #[test]
+    fn stream_names_keep_all_declared_coordinates_distinct() {
+        assert_ne!(
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"receiving".parse().unwrap(),
+                &"dev".parse().unwrap()
+            ),
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"wms".parse().unwrap(),
+                &"dev".parse().unwrap()
+            )
+        );
+        assert_ne!(
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"receiving".parse().unwrap(),
+                &"dev".parse().unwrap()
+            ),
+            stream_name(
+                &"acme".parse().unwrap(),
+                &"receiving".parse().unwrap(),
+                &"prod".parse().unwrap()
+            )
+        );
+    }
+
+    const INSTANCE: &str = "k3m9x2p7";
+
+    #[test]
+    fn project_coordinates_require_a_bounded_resource_name() {
+        assert!(
+            validate_project_env(
+                &"acme".parse().unwrap(),
+                &"billing".parse().unwrap(),
+                &"prod".parse().unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_project_env(
+                &"o".repeat(40).parse().unwrap(),
+                &"p".repeat(40).parse().unwrap(),
+                &"canary".parse().unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn both_global_name_bounds_account_for_the_instance_suffix() {
+        // The database sits exactly on 63 bytes with 41 component bytes.
+        let org = "o".repeat(37);
+        let database = project_env_database_name(
+            &org.parse().unwrap(),
+            &"pp".parse().unwrap(),
+            &"de".parse().unwrap(),
+            &INSTANCE.parse().unwrap(),
+        );
+        assert_eq!(database.len(), MAX_DB_NAME_LEN);
+        assert!(
+            validate_project_env(
+                &org.parse().unwrap(),
+                &"pp".parse().unwrap(),
+                &"de".parse().unwrap()
+            )
+            .is_ok()
+        );
+
+        // One more component byte is refused only because the separator and
+        // eight-byte instance suffix consume ten bytes of the identifier budget.
+        let over_database = "o".repeat(38);
+        assert!(
+            project_env_database_stem(
+                &over_database.parse().unwrap(),
+                &"pp".parse().unwrap(),
+                &"de".parse().unwrap()
+            )
+            .len()
+                <= MAX_DB_NAME_LEN
+        );
+        assert_eq!(
+            project_env_database_name(
+                &over_database.parse().unwrap(),
+                &"pp".parse().unwrap(),
+                &"de".parse().unwrap(),
+                &INSTANCE.parse().unwrap()
+            )
+            .len(),
+            MAX_DB_NAME_LEN + 1
+        );
+        match validate_project_env(
+            &over_database.parse().unwrap(),
+            &"pp".parse().unwrap(),
+            &"de".parse().unwrap(),
+        ) {
+            Err(EnvNameError { max, .. }) => {
+                assert_eq!(max, MAX_DB_NAME_LEN);
+            }
+            other => panic!("suffixed database candidate was not refused: {other:?}"),
+        }
+
+        // The namespace stem limit reserves the same ten bytes.
+        let org = "o".repeat(40);
+        let stem = project_env_namespace_stem(
+            &org.parse().unwrap(),
+            &"pp".parse().unwrap(),
+            &"de".parse().unwrap(),
+        );
+        assert_eq!(stem.len(), MAX_NAMESPACE_STEM_LEN);
+    }
+
+    #[test]
+    fn derived_names_are_injective_over_valid_triples() {
+        // Each valid triple must map to a unique database name and CDC object name.
+        // The test includes pairs that collide if names permit `--`.
+        let slugs = ["a", "b", "a-b", "c", "a--b", "b--c"];
+        let envs = ["dev", "prod", "c-d"];
+        let mut by_db: std::collections::HashMap<String, (&str, &str, &str)> =
+            std::collections::HashMap::new();
+        let mut by_cdc: std::collections::HashMap<String, (&str, &str, &str)> =
+            std::collections::HashMap::new();
+        let mut valid = 0usize;
+        for &org in &slugs {
+            for &project in &slugs {
+                for &env in &envs {
+                    let (Ok(parsed_org), Ok(parsed_project)) = (
+                        org.parse::<crate::OrgId>(),
+                        project.parse::<crate::ProjectId>(),
+                    ) else {
+                        continue;
+                    };
+                    if validate_project_env_cdc(&parsed_org, &parsed_project, &env.parse().unwrap())
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    valid += 1;
+                    let triple = (org, project, env);
+                    let db = project_env_database_name(
+                        &parsed_org,
+                        &parsed_project,
+                        &env.parse().unwrap(),
+                        &INSTANCE.parse().unwrap(),
+                    );
+                    if let Some(prev) = by_db.insert(db.clone(), triple) {
+                        assert_eq!(prev, triple, "database name {db:?} collides two triples");
+                    }
+                    let cdc = cdc_object_name(
+                        &parsed_org,
+                        &parsed_project,
+                        &env.parse().unwrap(),
+                        &INSTANCE.parse().unwrap(),
+                    );
+                    if let Some(prev) = by_cdc.insert(cdc.clone(), triple) {
+                        assert_eq!(prev, triple, "cdc object name {cdc:?} collides two triples");
+                    }
+                }
+            }
+        }
+        assert!(valid > 0, "the fixture must include valid coordinates");
+        assert_eq!(by_db.len(), valid, "database names are injective");
+        assert_eq!(by_cdc.len(), valid, "cdc object names are injective");
     }
 }

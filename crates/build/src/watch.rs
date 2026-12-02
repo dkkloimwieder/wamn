@@ -1,4 +1,4 @@
-//! Git source-state and filesystem invalidation adapters for `wamn dev`.
+//! Git worktree and filesystem invalidation adapters for `wamn dev`.
 //!
 //! The adapter decides whether a change touches package-owned inputs or explicit
 //! component source roots. It deliberately does not coalesce events or execute
@@ -23,11 +23,9 @@ use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use tokio::io::AsyncWriteExt as _;
 use tokio::io::unix::AsyncFd;
 use tokio::process::Command;
-use wamn_codegen::is_input_path;
+use wamn_build_output::is_input_path;
 
-pub use super::git_source::{
-    GitSourceError, GitSourceErrorType, GitSourceSnapshot, GitSourceState,
-};
+pub use super::git_source::GitSourceError;
 
 use crate::dev::{DevInvalidation, WatchInputs};
 
@@ -50,11 +48,6 @@ impl GitSource {
     /// Stable root of the originating worktree.
     pub fn repository_root(&self) -> &Path {
         &self.repository_root
-    }
-
-    /// Read `HEAD` and whole-worktree cleanliness from the same repository.
-    pub async fn snapshot(&self) -> Result<GitSourceSnapshot, GitSourceError> {
-        git_source::read_status(&self.repository_root).await
     }
 }
 
@@ -87,12 +80,9 @@ pub(super) async fn git_ignored(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|source| {
-            GitSourceError::io(GitSourceErrorType::Inspect, OPERATION, repository, source)
-        })?;
+        .map_err(|source| GitSourceError::io(OPERATION, repository, source))?;
     let mut stdin = child.stdin.take().ok_or_else(|| {
         GitSourceError::output(
-            GitSourceErrorType::Inspect,
             OPERATION,
             repository,
             "Git did not accept a path list on standard input",
@@ -107,12 +97,8 @@ pub(super) async fn git_ignored(
         },
         child.wait_with_output()
     );
-    written.map_err(|source| {
-        GitSourceError::io(GitSourceErrorType::Inspect, OPERATION, repository, source)
-    })?;
-    let output = output.map_err(|source| {
-        GitSourceError::io(GitSourceErrorType::Inspect, OPERATION, repository, source)
-    })?;
+    written.map_err(|source| GitSourceError::io(OPERATION, repository, source))?;
+    let output = output.map_err(|source| GitSourceError::io(OPERATION, repository, source))?;
     match output.status.code() {
         // Git echoes each ignored path back exactly as it was given, so the
         // caller can match on the paths it supplied.
@@ -123,42 +109,21 @@ pub(super) async fn git_ignored(
             .map(|path| PathBuf::from(OsString::from_vec(path.to_vec())))
             .collect()),
         Some(1) => Ok(BTreeSet::new()),
-        _ => Err(GitSourceError::command(
-            GitSourceErrorType::Inspect,
-            OPERATION,
-            repository,
-            &output,
-        )),
+        _ => Err(GitSourceError::command(OPERATION, repository, &output)),
     }
-}
-
-/// Stable category of a filesystem invalidation failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FilesystemInvalidationErrorType {
-    PackageRoot,
-    ComponentRoot,
-    Watch,
-    Read,
-    Git,
 }
 
 /// Failure to configure or read the production filesystem invalidation source.
 #[derive(Debug)]
 pub struct FilesystemInvalidationError {
-    type_: FilesystemInvalidationErrorType,
     path: PathBuf,
     detail: Box<str>,
     source: Option<Box<dyn Error + Send + Sync>>,
 }
 
 impl FilesystemInvalidationError {
-    fn new(
-        type_: FilesystemInvalidationErrorType,
-        path: impl Into<PathBuf>,
-        detail: impl Into<Box<str>>,
-    ) -> Self {
+    fn new(path: impl Into<PathBuf>, detail: impl Into<Box<str>>) -> Self {
         Self {
-            type_,
             path: path.into(),
             detail: detail.into(),
             source: None,
@@ -166,22 +131,15 @@ impl FilesystemInvalidationError {
     }
 
     fn with_source(
-        type_: FilesystemInvalidationErrorType,
         path: impl Into<PathBuf>,
         detail: impl Into<Box<str>>,
         source: impl Error + Send + Sync + 'static,
     ) -> Self {
         Self {
-            type_,
             path: path.into(),
             detail: detail.into(),
             source: Some(Box::new(source)),
         }
-    }
-
-    /// Stable error category.
-    pub const fn error_type(&self) -> FilesystemInvalidationErrorType {
-        self.type_
     }
 }
 
@@ -211,12 +169,7 @@ struct PackageRoot {
 impl PackageRoot {
     fn read(root: &Path) -> Result<Self, FilesystemInvalidationError> {
         let root = root.canonicalize().map_err(|source| {
-            FilesystemInvalidationError::with_source(
-                FilesystemInvalidationErrorType::PackageRoot,
-                root,
-                "cannot resolve package root",
-                source,
-            )
+            FilesystemInvalidationError::with_source(root, "cannot resolve package root", source)
         })?;
         Ok(Self { root })
     }
@@ -243,7 +196,6 @@ impl WatchRoots {
         for package in &packages {
             if !package.root.starts_with(git.repository_root()) {
                 return Err(FilesystemInvalidationError::new(
-                    FilesystemInvalidationErrorType::PackageRoot,
                     &package.root,
                     "package root is outside the originating Git worktree",
                 ));
@@ -254,7 +206,6 @@ impl WatchRoots {
             .map(|root| {
                 root.canonicalize().map_err(|source| {
                     FilesystemInvalidationError::with_source(
-                        FilesystemInvalidationErrorType::ComponentRoot,
                         &root,
                         "cannot resolve component build root",
                         source,
@@ -265,7 +216,6 @@ impl WatchRoots {
         for root in &component_build_roots {
             if !root.starts_with(git.repository_root()) {
                 return Err(FilesystemInvalidationError::new(
-                    FilesystemInvalidationErrorType::ComponentRoot,
                     root,
                     "component build root is outside the originating Git worktree",
                 ));
@@ -323,7 +273,6 @@ impl FilesystemInvalidationSource {
         let descriptor =
             inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(|source| {
                 FilesystemInvalidationError::with_source(
-                    FilesystemInvalidationErrorType::Watch,
                     git.repository_root(),
                     "cannot initialize filesystem notification",
                     errno_to_io(source),
@@ -336,7 +285,6 @@ impl FilesystemInvalidationSource {
         )]
         let inotify = unsafe { AsyncFd::register(descriptor) }.map_err(|source| {
             FilesystemInvalidationError::with_source(
-                FilesystemInvalidationErrorType::Watch,
                 git.repository_root(),
                 "cannot register filesystem notification with the async runtime",
                 io::Error::from(source),
@@ -360,7 +308,7 @@ impl FilesystemInvalidationSource {
         Ok(source)
     }
 
-    /// Replace the build closure while retaining queued invalidations and exact configuration files.
+    /// Replace the build dependency set and keep queued invalidations and exact configuration files.
     pub async fn replace_roots(
         &mut self,
         packages: Vec<PathBuf>,
@@ -403,7 +351,6 @@ impl FilesystemInvalidationSource {
                     || path.is_dir()
                 {
                     return Err(FilesystemInvalidationError::new(
-                        FilesystemInvalidationErrorType::ComponentRoot,
                         &path,
                         "local configuration input must name an exact absolute file",
                     ));
@@ -430,9 +377,8 @@ impl FilesystemInvalidationSource {
 
     /// Register source directories that the build owns and Git does not ignore.
     ///
-    /// Generated output must remain unwatched, including output below an
-    /// overlapping component root, to prevent rebuilds from their own writes
-    /// (wamn-10yt.55).
+    /// Skip generated output, including output below an overlapping component
+    /// root, so a build's writes cannot start another build.
     async fn add_tree(&mut self, root: &Path) -> Result<(), FilesystemInvalidationError> {
         let mut pending = self.retain_watchable(vec![root.to_owned()]).await?;
         while let Some(directory) = pending.pop() {
@@ -452,7 +398,6 @@ impl FilesystemInvalidationSource {
             .await
             .map_err(|source| {
                 FilesystemInvalidationError::with_source(
-                    FilesystemInvalidationErrorType::Git,
                     self.git.repository_root(),
                     "cannot read the ignore rules that bound the watch",
                     source,
@@ -483,7 +428,6 @@ impl FilesystemInvalidationSource {
         )
         .map_err(|source| {
             FilesystemInvalidationError::with_source(
-                FilesystemInvalidationErrorType::Watch,
                 directory,
                 "cannot watch directory",
                 errno_to_io(source),
@@ -498,7 +442,6 @@ impl FilesystemInvalidationSource {
         let changes = loop {
             let mut readiness = self.inotify.readable().await.map_err(|source| {
                 FilesystemInvalidationError::with_source(
-                    FilesystemInvalidationErrorType::Read,
                     self.git.repository_root(),
                     "cannot await filesystem notification",
                     source,
@@ -510,7 +453,6 @@ impl FilesystemInvalidationSource {
                 Ok(changes) => {
                     break changes.map_err(|source| {
                         FilesystemInvalidationError::with_source(
-                            FilesystemInvalidationErrorType::Read,
                             self.git.repository_root(),
                             "cannot read filesystem notification",
                             source,
@@ -583,7 +525,8 @@ impl FilesystemInvalidationSource {
         Ok(())
     }
 
-    pub(crate) async fn replace_inputs(
+    /// Update the source paths and configuration files for the next pass.
+    pub async fn replace_inputs(
         &mut self,
         inputs: WatchInputs,
     ) -> Result<(), FilesystemInvalidationError> {
@@ -609,7 +552,6 @@ impl FilesystemInvalidationSource {
 fn read_subdirectories(directory: &Path) -> Result<Vec<PathBuf>, FilesystemInvalidationError> {
     let entries = fs::read_dir(directory).map_err(|source| {
         FilesystemInvalidationError::with_source(
-            FilesystemInvalidationErrorType::Watch,
             directory,
             "cannot enumerate watched directory",
             source,
@@ -619,7 +561,6 @@ fn read_subdirectories(directory: &Path) -> Result<Vec<PathBuf>, FilesystemInval
     for entry in entries {
         let entry = entry.map_err(|source| {
             FilesystemInvalidationError::with_source(
-                FilesystemInvalidationErrorType::Watch,
                 directory,
                 "cannot read watched directory entry",
                 source,
@@ -627,7 +568,6 @@ fn read_subdirectories(directory: &Path) -> Result<Vec<PathBuf>, FilesystemInval
         })?;
         let file_type = entry.file_type().map_err(|source| {
             FilesystemInvalidationError::with_source(
-                FilesystemInvalidationErrorType::Watch,
                 entry.path(),
                 "cannot inspect watched directory entry",
                 source,
@@ -752,8 +692,11 @@ mod tests {
             fs::create_dir_all(self.package().join("generated")).expect("create generated root");
             fs::create_dir_all(self.package().join("migrations")).expect("create migrations root");
             fs::create_dir_all(self.component().join("src")).expect("create component source root");
-            fs::write(self.package().join("generated/wamn.json"), "{}")
-                .expect("write package manifest");
+            fs::write(
+                self.package().join(wamn_build_output::COMPILED_MANIFEST),
+                "{}",
+            )
+            .expect("write package manifest");
             fs::write(self.package().join("query/widget_list.sql"), "SELECT 1")
                 .expect("write authored SQL");
             fs::write(self.component().join("src/lib.rs"), "pub fn value() {}")
@@ -965,59 +908,20 @@ mod tests {
             git,
         )
         .await
-        .expect("watch original closure");
+        .expect("watch original dependency set");
         source
             .replace_roots(
                 vec![repository.package()],
                 vec![repository.component(), dependency],
             )
             .await
-            .expect("refresh dependency closure");
+            .expect("refresh dependency set");
         fs::write(input, "pub fn changed() {}\n").expect("edit new dependency");
         assert!(
             next_batch(&mut source)
                 .await
                 .contains(&DevInvalidation::Rerun)
         );
-    }
-
-    #[tokio::test]
-    async fn git_snapshot_covers_the_whole_worktree_and_excludes_ignored_files() {
-        let repository = TempRepository::new();
-        let initial = GitSource::discover(&repository.root)
-            .await
-            .expect("initial repository");
-        assert_eq!(
-            initial.snapshot().await.unwrap_err().error_type(),
-            GitSourceErrorType::Inspect
-        );
-        repository.write_fixture();
-        let source = GitSource::discover(repository.package())
-            .await
-            .expect("discover source repository");
-
-        let clean = source.snapshot().await.expect("read clean source state");
-        assert_eq!(clean.repository_root(), repository.root);
-        assert_eq!(clean.state(), GitSourceState::Clean);
-        assert!(!clean.source_commit().is_empty());
-
-        fs::write(repository.root.join("ignored"), "ignored bytes").expect("write ignored file");
-        assert_eq!(
-            source.snapshot().await.expect("read ignored state").state(),
-            GitSourceState::Clean
-        );
-
-        let untracked = repository.root.join("outside-package");
-        fs::write(&untracked, "untracked bytes").expect("write untracked file");
-        assert_eq!(
-            source
-                .snapshot()
-                .await
-                .expect("read untracked state")
-                .state(),
-            GitSourceState::Dirty
-        );
-        fs::remove_file(untracked).expect("remove untracked file");
     }
 
     #[tokio::test]

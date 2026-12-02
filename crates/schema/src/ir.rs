@@ -1,6 +1,6 @@
 //! Normalized schema IR derived from PostgreSQL migrations.
 //!
-//! Frozen transport literals: `wit/wamn-postgres-0.4/package.wit`.
+//! Frozen transport literals: `wit/wamn-postgres/package.wit`.
 //! That contract returns the violated constraint or index name for SQLSTATE
 //! 23505/23503/23514, so supported names are explicit authored IR, never
 //! PostgreSQL-generated names.
@@ -61,9 +61,23 @@ impl CatalogIr {
         &self.tables
     }
 
+    /// Find the first table with the given schema and name.
+    pub fn table(&self, schema: &str, name: &str) -> Option<&Table> {
+        self.tables
+            .iter()
+            .find(|table| table.schema() == schema && table.name() == name)
+    }
+
     /// Application views, ordered by schema and name.
     pub fn views(&self) -> &[View] {
         &self.views
+    }
+
+    /// Find the first view with the given schema and name.
+    pub fn view(&self, schema: &str, name: &str) -> Option<&View> {
+        self.views
+            .iter()
+            .find(|view| view.schema() == schema && view.name() == name)
     }
 
     /// Serialize the complete normalized IR as stable compact JSON.
@@ -514,12 +528,10 @@ pub enum ForeignKeyAction {
 
 /// One `EXCLUDE` constraint with its required authored name.
 ///
-/// An exclusion constraint is carried beside [`Constraint`] rather than inside
-/// it because its keys are operator comparisons over a column OR an expression,
-/// which a [`ConstraintType`]'s plain column list cannot hold (wamn-10yt.36).
-/// Both are nameable refusals: the `wamn:postgres` contract carries SQLSTATE
-/// 23505, 23503 and 23514 as [`Constraint`] violations and 23P01 as an
-/// exclusion violation, each naming the constraint that refused (wamn-10yt.54).
+/// Each exclusion key pairs a column or expression with an operator.
+/// The `wamn:postgres` contract reports SQLSTATE 23505, 23503, and 23514 as
+/// [`Constraint`] violations and 23P01 as an exclusion violation.
+/// Each violation names the constraint that refused the operation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Exclusion {
     name: Box<str>,

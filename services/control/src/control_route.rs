@@ -1,9 +1,9 @@
 //! The org and project routes of the control serving root
 //! (docs/architecture/execution.md#host-run-routes).
 //!
-//! Every org route needs a current `org-admin` row of the caller in the
-//! token's org. A project route needs that row or a current `project-admin`
-//! row of the caller in the project that the request names. A write runs in
+//! Org routes need a current `org-admin` grant in the token's org. User lists
+//! and user access also admit callers who administer a project. A project
+//! route needs an org or project admin grant for the named project. A write runs in
 //! one transaction on the org's `control` login, inserts the caller and
 //! the route's sealed operation id into its transaction identity, and tests
 //! the role again inside it. Membership and administration writes use
@@ -14,10 +14,10 @@
 //! `wamn_platform` login, built at login from the registry, one transaction
 //! per environment
 //! (docs/architecture/overview.md#organization-membership-and-administration).
-//! Every authority mutation commits system state first. Projection then locks
-//! the org membership and reads current authority before each application write.
-//! The system lock lasts until the application commits. The route reports
-//! success only when every environment is done.
+//! Every authority mutation commits system state first. Projection locks the
+//! org membership and reads authority for every target environment. It commits
+//! the system read and releases the lock before the first project write.
+//! The route reports success after every environment completes.
 //!
 //! The status routes mirror the combined project and env flags into
 //! `platform.env` in each affected project database
@@ -34,17 +34,19 @@
 //!
 use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
-use wamn_registry::EnvStatus;
-use wamn_routes::HostAttachment;
-use wamn_routes::HostHandler;
+use wamn_registry::{EnvName, OrgId, ProjectId};
+use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
+use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    EnvRequest, MemberGrantRequest, MemberGrantResult, OrgAdminGrantRequest, OrgAdminGrantResult,
-    ProjectAdminGrantRequest, ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated,
-    ProjectRequest, ProjectStatus, UserActivateResult,
+    DeclaredRefusal, EnvListResult, EnvListResultEnv, EnvListResultEnvState, MemberGrantResult,
+    MemberListResult, MemberListResultMember, OrgAdminGrantResult, ProjectAdminGrantResult,
+    ProjectCreated, ProjectListResult, ProjectListResultProject, ProjectStatus, UserAccessRequest,
+    UserActivateResult, UserListResult,
 };
+use wamn_routes::{HostAttachment, HostRouteContract};
 mod connection_test;
-mod integration;
+pub(crate) mod integration;
 pub(crate) mod oauth_authorization;
 mod oauth_authorization_store;
 pub(crate) mod oauth_callback;
@@ -52,15 +54,18 @@ pub(crate) mod operations;
 pub(crate) mod users;
 
 use anyhow::Context as _;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use wamn_app::native_routes::{DeliveryError, PermissionDenial};
-use wamn_authentication::administration::{AppTarget, require_platform_rows, write_env_status};
+use wamn_app::native_routes::{DeliveryError, PermissionDenial, Refusal, parse, parse_route};
+use wamn_authentication::administration::{
+    AppTarget, VersionedProjectAuthority, read_project_authority, require_platform_rows,
+    write_env_status,
+};
 use wamn_authentication::identity_error::{IdentityError, IdentityRefusal};
 use wamn_env::env_org::{create_project, org_project_envs, set_env_status, status_envs};
 use wamn_env::status;
 use wamn_identity::control_admission;
-use wamn_identity::identity::app::project_authority;
+use wamn_identity::identity::app::write_project_authority;
 use wamn_identity::identity::control::{
     control_projects_page, is_org_admin, is_project_admin, org_projects_page,
 };
@@ -73,87 +78,107 @@ use wamn_identity_client::users::UserClient;
 use wamn_identity_protocol::PrincipalId;
 use wamn_postgres::ConnectionInput;
 
-use crate::Writer;
 use crate::paging::{ListPage, Order};
+use crate::platform_event::{self, Command, Outcome};
+use crate::writer::Writer;
 
-/// Why an org route did not answer.
-#[derive(Debug)]
-pub(crate) enum Refusal {
-    /// A delivery refusal, such as a caller without `org-admin`.
-    Delivery(DeliveryError),
-    /// A refusal that the route's contract declares: its code and its
-    /// detail, answered as the error of the request element.
-    Declared { code: &'static str, detail: Value },
-    /// A failure of the host or of a service it calls.
-    Failed(anyhow::Error),
+pub(crate) fn invalid_input(field: impl Into<String>) -> Refusal {
+    DeclaredRefusal::InvalidInput {
+        field: Value::String(field.into()),
+        message: None,
+    }
+    .into()
 }
 
-impl From<anyhow::Error> for Refusal {
-    fn from(error: anyhow::Error) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<sqlx::Error> for Refusal {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Failed(error.into())
-    }
+pub(crate) fn decode_route<'de, I: DeserializeOwned, O: Serialize>(
+    route: &HostRouteContract<I, O>,
+    input: impl Deserializer<'de>,
+) -> Result<I, Refusal> {
+    let mut track = serde_path_to_error::Track::new();
+    let parsed = route.parse(serde_path_to_error::Deserializer::new(input, &mut track));
+    parsed.map_err(|error| {
+        if let Some(field) = track.path().iter().next() {
+            return invalid_input(field.to_string());
+        }
+        // Serde reports a missing member on the object itself.
+        let message = error.to_string();
+        let field = message
+            .strip_prefix("missing field `")
+            .and_then(|message| message.split_once('`'))
+            .map_or("value", |(field, _)| field);
+        invalid_input(field)
+    })
 }
 
 /// A refusal of the identity writes is the declared error of the route, with
 /// the input member it names in `field`. Any other error is a failure.
-impl From<wamn_identity_protocol::ParseIdentityError> for Refusal {
-    fn from(source: wamn_identity_protocol::ParseIdentityError) -> Self {
-        IdentityError::from(source).into()
-    }
+pub(super) fn identity_refusal(error: IdentityError) -> Refusal {
+    Refusal::from(match error.refusal() {
+        Some(IdentityRefusal::Invalid(field)) => DeclaredRefusal::InvalidInput {
+            field: json!(field),
+            message: None,
+        },
+        Some(IdentityRefusal::ProjectNotFound) => DeclaredRefusal::ProjectNotFound {
+            field: json!("project"),
+        },
+        Some(IdentityRefusal::ProjectExists) => DeclaredRefusal::ProjectExists {
+            field: json!("project"),
+        },
+        Some(IdentityRefusal::EnvNotFound) => DeclaredRefusal::EnvNotFound {
+            field: json!("env"),
+        },
+        Some(IdentityRefusal::UserNotActive) => DeclaredRefusal::UserNotActive {
+            field: json!("principal_id"),
+        },
+        Some(IdentityRefusal::UserNotFound) => DeclaredRefusal::UserNotFound {
+            field: json!("principal_id"),
+        },
+        Some(IdentityRefusal::UserInAnotherOrg) => DeclaredRefusal::UserInAnotherOrg {
+            field: json!("principal_id"),
+        },
+        Some(IdentityRefusal::AdminCovered) => DeclaredRefusal::AdminCovered {
+            field: json!("principal_id"),
+        },
+        None => return Refusal::Failed(error.into()),
+    })
 }
 
-impl From<IdentityError> for Refusal {
-    fn from(error: IdentityError) -> Self {
-        let (code, field) = match error.refusal() {
-            Some(IdentityRefusal::Invalid(field)) => ("invalid_input", field),
-            Some(IdentityRefusal::ProjectNotFound) => ("project_not_found", "project"),
-            Some(IdentityRefusal::ProjectExists) => ("project_exists", "project"),
-            Some(IdentityRefusal::EnvNotFound) => ("env_not_found", "env"),
-            Some(IdentityRefusal::UserNotActive) => ("user_not_active", "principal_id"),
-            Some(IdentityRefusal::UserNotFound) => ("user_not_found", "principal_id"),
-            Some(IdentityRefusal::UserInAnotherOrg) => ("user_in_another_org", "principal_id"),
-            Some(IdentityRefusal::AdminCovered) => ("admin_covered", "principal_id"),
-            None => return Self::Failed(error.into()),
-        };
-        Self::Declared {
-            code,
-            detail: json!({ "field": field }),
-        }
-    }
-}
-
-fn operation_refusal(error: anyhow::Error) -> Refusal {
+pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
     use wamn_identity::service::{ServiceError, ServiceErrorType};
 
     if let Some(service) = error.downcast_ref::<ServiceError>() {
         return match service.type_ {
-            ServiceErrorType::InvalidInput(field) => Refusal::Declared {
-                code: "invalid_input",
-                detail: json!({"field":field}),
-            },
-            ServiceErrorType::NotFound(field) => Refusal::Declared {
-                code: "not_found",
-                detail: json!({"field":field}),
-            },
+            ServiceErrorType::InvalidInput(field) => Refusal::from(DeclaredRefusal::InvalidInput {
+                field: json!(field),
+                message: None,
+            }),
+            ServiceErrorType::NotFound(field) => Refusal::from(DeclaredRefusal::NotFound {
+                field: json!(field),
+            }),
             _ => Refusal::Failed(error),
         };
     }
     match error.downcast_ref::<wamn_kubernetes::job::ObservationError>() {
-        Some(refusal) => Refusal::Declared {
-            code: match refusal.type_ {
-                wamn_kubernetes::job::ObservationErrorType::InvalidName => "invalid_input",
-                wamn_kubernetes::job::ObservationErrorType::NotFound => "not_found",
+        Some(refusal) => Refusal::from(match refusal.type_ {
+            wamn_kubernetes::job::ObservationErrorType::InvalidName => {
+                DeclaredRefusal::InvalidInput {
+                    field: json!("job"),
+                    message: None,
+                }
+            }
+            wamn_kubernetes::job::ObservationErrorType::NotFound => DeclaredRefusal::NotFound {
+                field: json!("job"),
             },
-            detail: json!({"field":"job"}),
-        },
+        }),
         None => Refusal::Failed(error),
     }
+}
+
+enum Projection<'a> {
+    None,
+    Org,
+    Project(&'a ProjectId),
+    Env(&'a ProjectId, &'a EnvName),
 }
 
 /// What the org routes of one control host use.
@@ -163,73 +188,61 @@ pub(crate) struct ControlRoutes<'a> {
     /// A second `control` login that holds one write transaction at a time.
     pub(crate) writer: &'a Writer,
     /// The identity adapter for user management.
-    pub(crate) identity: Option<&'a UserClient>,
+    pub(crate) identity: &'a UserClient,
     pub(crate) issuer: &'a str,
     /// The `wamn_platform` login of each project environment.
     pub(crate) logins: &'a crate::project_login::ProjectLogins,
-    pub(crate) registry_token_metadata: bool,
-    pub(crate) execution: Option<&'a crate::execution::Execution>,
-    pub(crate) worker: Option<&'a wamn_kubernetes::job::Worker>,
-    pub(crate) operation_jobs: Option<&'a wamn_kubernetes_client::kubernetes_api::KubernetesApi>,
+    pub(crate) execution: crate::execution::Execution<'a>,
     pub(crate) org: &'a wamn_registry::OrgId,
     pub(crate) oauth: Option<&'a oauth_authorization::Authorization>,
-    pub(crate) connection_health: Option<&'a crate::connection_health::ConnectionHealth>,
+    pub(crate) connection_health: &'a crate::connection_health::ConnectionHealth,
 }
 
 /// The project that a project route names, read before its own request.
 #[derive(Deserialize)]
-struct ProjectTarget {
-    project: wamn_registry::ProjectId,
-    env: Option<wamn_registry::EnvName>,
-    source_env: Option<wamn_registry::EnvName>,
-}
-
-/// The request of `member.list`, beside its paging. The page refuses an
-/// environment that is not text.
-#[derive(Deserialize)]
-struct MemberListTarget {
-    project: wamn_registry::ProjectId,
-    #[serde(default)]
-    env: Value,
+pub(crate) struct ProjectTarget {
+    pub(crate) project: ProjectId,
+    pub(crate) env: Option<EnvName>,
+    #[serde(rename = "source_env")]
+    _source_env: Option<EnvName>,
 }
 
 impl ControlRoutes<'_> {
-    async fn execute(
+    async fn authorize_execution(
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
-        command: Option<&crate::platform_event::Command>,
-    ) -> Result<Value, Refusal> {
-        let input: Value = serde_json::from_str(payload).map_err(anyhow::Error::from)?;
+        project: Option<&ProjectId>,
+    ) -> Result<(), Refusal> {
+        if !self
+            .read(caller, async |connection| {
+                self.admits(connection, caller, project).await
+            })
+            .await?
+        {
+            return Err(denied(attachment));
+        }
         let mut writer = self.writer.lock().await?;
-        let project = input["project"]
-            .as_str()
-            .map(str::parse::<wamn_registry::ProjectId>)
-            .transpose()
-            .map_err(anyhow::Error::from)?;
-        // A first env apply can create projects. Its reservation checks each
-        // selected project's flag before it changes the deployment.
-        let project = if attachment.route.authority == HostRouteAuthority::ProjectAdmin {
-            project.as_ref()
-        } else {
-            None
-        };
-        let transaction = self
-            .begin_in(&mut writer, attachment, caller, project)
-            .await?;
-        transaction.commit().await?;
-        drop(writer);
-        self.execution
-            .context("native control execution is absent")?
-            .execute(
-                &attachment.route.operation.parse().expect("host operation"),
-                caller,
-                payload,
-                command,
-            )
+        self.begin_in(&mut writer, attachment, caller, project)
+            .await?
+            .commit()
             .await
-            .map_err(operation_refusal)
+            .map_err(anyhow::Error::from)?;
+        Ok(())
+    }
+
+    async fn begin_command(
+        &self,
+        command: Option<&Command>,
+        started: &mut bool,
+    ) -> Result<(), Refusal> {
+        let Some(command) = command else {
+            return Ok(());
+        };
+        let mut writer = self.writer.lock().await?;
+        platform_event::record(&mut writer, self.org, command, Outcome::Started, None).await?;
+        *started = true;
+        Ok(())
     }
 
     /// Serve one org or project route for `caller`.
@@ -237,32 +250,57 @@ impl ControlRoutes<'_> {
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal> {
-        use crate::platform_event::{self, Outcome};
-
-        let command = platform_event::command(attachment.route.operation, *caller, payload);
-        if let Some(command) = &command {
+        if attachment.route.operation == HostOperation::UserAccess {
+            return self.user_access(attachment, caller, &payload).await;
+        }
+        let command = platform_event::command(attachment.route.operation.name(), *caller, &payload);
+        if command.is_some() {
             let active = self
                 .read(caller, async |connection| {
-                    Ok(crate::control_sql::login_matches_org(connection, self.org).await?)
+                    Ok(crate::control_sql::login_matches_org(connection, self.org)
+                        .await
+                        .map_err(anyhow::Error::from)?)
                 })
                 .await?;
             if !active {
                 return Err(denied(attachment));
             }
-            let mut writer = self.writer.lock().await?;
-            platform_event::record(&mut writer, self.org, command, Outcome::Started, None).await?;
         }
-        let result = self
-            .handle_command(attachment, caller, payload, command.as_ref())
-            .await;
-        if let (Some(command), Err(error)) = (&command, &result) {
+        let mut started = false;
+        let result = if matches!(
+            attachment.route.operation,
+            HostOperation::EnvConfigure
+                | HostOperation::ProjectEnvDeactivate
+                | HostOperation::EnvOperationStatus
+                | HostOperation::ServicePrincipalCreate
+                | HostOperation::ServicePrincipalDisable
+                | HostOperation::PatIssue
+                | HostOperation::PatList
+                | HostOperation::PatRevoke
+                | HostOperation::ApiServiceCreate
+        ) {
+            self.execution
+                .execute(
+                    attachment,
+                    caller,
+                    payload,
+                    command.as_ref(),
+                    async |project| self.authorize_execution(attachment, caller, project).await,
+                    async || self.begin_command(command.as_ref(), &mut started).await,
+                )
+                .await
+        } else {
+            self.handle_command(attachment, caller, payload, command.as_ref(), &mut started)
+                .await
+        };
+        if let (true, Some(command), Err(error)) = (started, &command, &result) {
             let outcome = match error {
                 Refusal::Failed(_) => {
                     Outcome::Failed("Control could not dispatch the lifecycle command.")
                 }
-                Refusal::Declared { .. } | Refusal::Delivery(_) => Outcome::Refused,
+                Refusal::Declared(_) | Refusal::Delivery(_) => Outcome::Refused,
             };
             let recorded = async {
                 let mut writer = self.writer.lock().await?;
@@ -276,13 +314,12 @@ impl ControlRoutes<'_> {
         result
     }
 
-    async fn handle_command(
+    async fn authorize_command(
         &self,
         attachment: &HostAttachment,
         caller: &PrincipalId,
-        payload: &str,
-        command: Option<&crate::platform_event::Command>,
-    ) -> Result<Value, Refusal> {
+        payload: &Value,
+    ) -> Result<(), Refusal> {
         let admitted = match attachment.route.authority {
             HostRouteAuthority::OrgAdmin => {
                 self.read(caller, async |connection| {
@@ -297,189 +334,268 @@ impl ControlRoutes<'_> {
                 })
                 .await?
             }
-            // A read for every control caller: `org-admin`, or `project-admin`
-            // of a project of the org.
-            HostRouteAuthority::Member => {
-                let org_admin = self
+            HostRouteAuthority::OrgOrProjectAdmin => {
+                return self
                     .read(caller, async |connection| {
-                        self.admits(connection, caller, None).await
+                        self.org_admin_scope(connection, attachment, caller).await
                     })
-                    .await?;
-                control_admission::admits_member(
-                    org_admin,
-                    self.read(caller, async |connection| {
-                        Ok(
-                            !control_projects_page(connection, caller, self.org, None, Some(1))
-                                .await?
-                                .is_empty(),
-                        )
-                    }),
-                )
-                .await?
+                    .await
+                    .map(|_| ());
             }
-            authority @ (HostRouteAuthority::Admin | HostRouteAuthority::Granted) => {
+            authority @ (HostRouteAuthority::Member
+            | HostRouteAuthority::Admin
+            | HostRouteAuthority::Granted) => {
                 return Err(Refusal::Failed(anyhow::anyhow!(
                     "the control host does not admit the authority {authority:?}"
                 )));
             }
         };
-        if !admitted {
-            return Err(denied(attachment));
+        if admitted {
+            Ok(())
+        } else {
+            Err(denied(attachment))
         }
-        match attachment.route.handler {
-            HostHandler::ControlExecution => {
-                self.execute(attachment, caller, payload, command).await
+    }
+
+    async fn handle_command(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        payload: Value,
+        command: Option<&Command>,
+        started: &mut bool,
+    ) -> Result<Value, Refusal> {
+        let authorization = match self.authorize_command(attachment, caller, &payload).await {
+            Err(error @ Refusal::Delivery(DeliveryError::InvalidPayload)) => return Err(error),
+            Err(error) if command.is_none() => return Err(error),
+            result => result,
+        };
+        match attachment.route.operation {
+            HostOperation::CaptureGapRecover
+            | HostOperation::CaptureGapClose
+            | HostOperation::AppStop
+            | HostOperation::AppDeploy
+            | HostOperation::AppRollback
+            | HostOperation::SchemaDiff
+            | HostOperation::SchemaApply
+            | HostOperation::SchemaReset
+            | HostOperation::OperationStatus => {
+                self.operation_job(
+                    attachment,
+                    caller,
+                    &payload,
+                    command,
+                    started,
+                    authorization,
+                )
+                .await
             }
-            HostHandler::OperationJob => {
-                self.operation_job(attachment, caller, payload, command)
-                    .await
-            }
-            HostHandler::IntegrationAdministration => {
+            HostOperation::IntegrationTypeList
+            | HostOperation::ExternalSystemWrite
+            | HostOperation::ExternalSystemList
+            | HostOperation::ExternalSystemDelete
+            | HostOperation::ConnectionWrite
+            | HostOperation::ConnectionAuthorize
+            | HostOperation::ConnectionCopy
+            | HostOperation::ConnectionSetCredential
+            | HostOperation::ConnectionDeactivate
+            | HostOperation::ConnectionActivate
+            | HostOperation::ConnectionList
+            | HostOperation::ConnectionEvents
+            | HostOperation::ConnectionGet => {
                 self.integration_administration(attachment, caller, payload)
                     .await
             }
-            HostHandler::UserList => {
-                let page = control_page(
-                    payload,
-                    attachment,
-                    caller,
-                    self.org,
-                    None,
-                    Order::Principal,
-                )?;
+            HostOperation::ConnectionTest => {
+                self.connection_test(attachment, caller, payload).await
+            }
+            HostOperation::UserList => {
+                let page = control_page(&payload, attachment, caller, self.org)?.page;
                 let users = self
                     .read(caller, async |connection| {
-                        Ok(org_users_page(
+                        org_users_page(
                             connection,
                             self.org,
                             page.after(0),
                             page.after_principal(),
                             page.read_limit(),
+                            None,
                         )
-                        .await?)
+                        .await
+                        .map_err(identity_refusal)
                     })
                     .await?;
-                Ok(page.answer("users", users, |row| json!([row.email, row.principal_id])))
+                let (users, next_cursor, total) =
+                    page.answer(users, |row| json!([row.email, row.principal_id]));
+                Ok(routes::USER_LIST
+                    .answer(UserListResult {
+                        users: users.into_iter().map(users::user_result).collect(),
+                        next_cursor,
+                        total,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::ProjectList => {
-                let page =
-                    control_page(payload, attachment, caller, self.org, None, Order::Project)?;
+            HostOperation::ProjectList => {
+                let page = control_page(&payload, attachment, caller, self.org)?.page;
                 let projects = self
                     .read(caller, async |connection| {
-                        Ok(org_projects_page(
-                            connection,
-                            self.org,
-                            page.after(0),
-                            page.read_limit(),
-                        )
-                        .await?)
+                        org_projects_page(connection, self.org, page.after(0), page.read_limit())
+                            .await
+                            .map_err(identity_refusal)
                     })
                     .await?;
-                Ok(page.answer("projects", projects, |row| json!([row.name])))
+                let (projects, next_cursor, total) = page.answer(projects, |row| json!([row.name]));
+                Ok(routes::PROJECT_LIST
+                    .answer(ProjectListResult {
+                        projects: projects
+                            .into_iter()
+                            .map(|row| ProjectListResultProject {
+                                name: row.name,
+                                active: row.active,
+                            })
+                            .collect(),
+                        next_cursor,
+                        total,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::UserCreate => self.create_user(attachment, caller, payload).await,
-            HostHandler::UserInvite => self.invite(attachment, caller, payload).await,
-            HostHandler::UserDisable => self.disable_user(payload).await,
-            HostHandler::UserActivate => {
-                let principal = principal(payload)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-                reactivate_org_membership(&mut transaction, &principal, self.org).await?;
-                transaction.commit().await?;
-                Ok(serde_json::to_value(UserActivateResult {
-                    principal_id: principal.to_string(),
-                    status: "active".into(),
-                })
-                .map_err(anyhow::Error::from)?)
-            }
-            HostHandler::UserDeactivate => {
-                let principal = principal(payload)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-                deactivate_org_membership(&mut transaction, &principal, self.org).await?;
-                transaction.commit().await?;
-                let project_envs = self.project_envs(caller, None).await?;
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(UserActivateResult {
-                    principal_id: principal.to_string(),
-                    status: "inactive".into(),
-                })
-                .map_err(anyhow::Error::from)?)
-            }
-            HostHandler::OrgAdminGrant => {
-                let principal = principal(payload)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-                grant_org_admin(&mut transaction, &principal, self.org).await?;
-                transaction.commit().await?;
-                let project_envs = self.project_envs(caller, None).await?;
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(OrgAdminGrantResult {
-                    principal_id: principal.to_string(),
-                    org_admin: true,
-                })
-                .map_err(anyhow::Error::from)?)
-            }
-            HostHandler::OrgAdminRevoke => {
-                let principal = principal(payload)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-                revoke_org_admin(&mut transaction, &principal, self.org).await?;
-                transaction.commit().await?;
-                let project_envs = self.project_envs(caller, None).await?;
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(OrgAdminGrantResult {
-                    principal_id: principal.to_string(),
-                    org_admin: false,
-                })
-                .map_err(anyhow::Error::from)?)
-            }
-            HostHandler::EnvList => {
-                let request: ProjectTarget = parse(payload)?;
-                let page = control_page(
-                    payload,
+            HostOperation::UserCreate => self.create_user(attachment, caller, &payload).await,
+            HostOperation::UserInvite => self.invite(attachment, caller, &payload).await,
+            HostOperation::UserDisable => self.disable_user(&payload).await,
+            HostOperation::UserActivate => {
+                let request = parse_route(&routes::USER_ACTIVATE, &payload)?;
+                let principal = parse_principal(&request.principal_id)?;
+                self.authority_write(
                     attachment,
                     caller,
-                    self.org,
-                    Some(&request.project),
-                    Order::Env,
-                )?;
+                    &principal,
+                    None,
+                    Projection::None,
+                    async |connection| {
+                        reactivate_org_membership(connection, &principal, self.org).await
+                    },
+                )
+                .await?;
+                Ok(routes::USER_ACTIVATE
+                    .answer(UserActivateResult {
+                        principal_id: principal.to_string(),
+                        status: "active".into(),
+                    })
+                    .map_err(anyhow::Error::from)?)
+            }
+            HostOperation::UserDeactivate => {
+                let request = parse_route(&routes::USER_DEACTIVATE, &payload)?;
+                let principal = parse_principal(&request.principal_id)?;
+                self.authority_write(
+                    attachment,
+                    caller,
+                    &principal,
+                    None,
+                    Projection::Org,
+                    async |connection| {
+                        deactivate_org_membership(connection, &principal, self.org).await
+                    },
+                )
+                .await?;
+                Ok(routes::USER_DEACTIVATE
+                    .answer(UserActivateResult {
+                        principal_id: principal.to_string(),
+                        status: "inactive".into(),
+                    })
+                    .map_err(anyhow::Error::from)?)
+            }
+            HostOperation::OrgAdminGrant => {
+                let request = parse_route(&routes::ORG_ADMIN_GRANT, &payload)?;
+                let principal = parse_principal(&request.principal_id)?;
+                self.authority_write(
+                    attachment,
+                    caller,
+                    &principal,
+                    None,
+                    Projection::Org,
+                    async |connection| grant_org_admin(connection, &principal, self.org).await,
+                )
+                .await?;
+                Ok(routes::ORG_ADMIN_GRANT
+                    .answer(OrgAdminGrantResult {
+                        principal_id: principal.to_string(),
+                        org_admin: true,
+                    })
+                    .map_err(anyhow::Error::from)?)
+            }
+            HostOperation::OrgAdminRevoke => {
+                let request = parse_route(&routes::ORG_ADMIN_REVOKE, &payload)?;
+                let principal = parse_principal(&request.principal_id)?;
+                self.authority_write(
+                    attachment,
+                    caller,
+                    &principal,
+                    None,
+                    Projection::Org,
+                    async |connection| revoke_org_admin(connection, &principal, self.org).await,
+                )
+                .await?;
+                Ok(routes::ORG_ADMIN_REVOKE
+                    .answer(OrgAdminGrantResult {
+                        principal_id: principal.to_string(),
+                        org_admin: false,
+                    })
+                    .map_err(anyhow::Error::from)?)
+            }
+            HostOperation::EnvList => {
+                let ControlPage { page, project, .. } =
+                    control_page(&payload, attachment, caller, self.org)?;
+                let project = project.expect("env.list requires a project");
                 let envs = self
                     .read(caller, async |connection| {
-                        Ok(project_envs_page(
+                        project_envs_page(
                             connection,
                             self.org,
-                            &request.project,
+                            &project,
                             page.after(0),
                             page.read_limit(),
                         )
-                        .await?)
+                        .await
+                        .map_err(identity_refusal)
                     })
                     .await?;
-                Ok(page.answer("envs", envs, |row| json!([row.name])))
+                let (envs, next_cursor, total) = page.answer(envs, |row| json!([row.name]));
+                Ok(routes::ENV_LIST
+                    .answer(EnvListResult {
+                        envs: envs
+                            .into_iter()
+                            .map(|row| list_name(row.name.to_string(), &row.state))
+                            .collect::<anyhow::Result<_>>()?,
+                        next_cursor,
+                        total,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::EnvStatus => {
-                let request: EnvRequest = parse(payload)?;
+            HostOperation::EnvStatus => {
+                let request = parse_route(&routes::ENV_STATUS, &payload)?;
                 if !self
                     .read(caller, async |connection| {
-                        Ok(project_envs(connection, self.org, &request.project).await?)
+                        project_envs(connection, self.org, &request.project)
+                            .await
+                            .map_err(identity_refusal)
                     })
                     .await?
                     .iter()
                     .any(|entry| entry.name == request.env)
                 {
-                    return Err(Refusal::Declared {
-                        code: "env_not_found",
-                        detail: json!({ "field": "env" }),
-                    });
+                    return Err(Refusal::from(DeclaredRefusal::EnvNotFound {
+                        field: json!("env"),
+                    }));
                 }
                 let namespace = self.logins.namespace(&request.env).await?;
-                let status =
-                    crate::env_status::read(&namespace, self.org, &request.project, &request.env)
-                        .await?;
+                let status = crate::env_status::read(
+                    &self.execution.handlers.kubernetes,
+                    &namespace,
+                    self.org,
+                    &request.project,
+                    &request.env,
+                )
+                .await?;
                 let login = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     self.login(&request.project, &request.env),
@@ -513,192 +629,213 @@ impl ControlRoutes<'_> {
                     memberships,
                 ))
                 .await;
-                Ok(serde_json::to_value(result).map_err(anyhow::Error::from)?)
+                Ok(routes::ENV_STATUS
+                    .answer(result)
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::MemberList => {
-                let request: MemberListTarget = parse(payload)?;
-                let page = control_page(
-                    payload,
-                    attachment,
-                    caller,
-                    self.org,
-                    Some(&request.project),
-                    Order::Principal,
-                )?;
-                let env = request
-                    .env
-                    .as_str()
-                    .map(str::parse::<wamn_registry::EnvName>)
-                    .transpose()
-                    .map_err(|_| Refusal::Declared {
-                        code: "invalid_input",
-                        detail: json!({"field":"env"}),
-                    })?;
+            HostOperation::MemberList => {
+                let ControlPage { page, project, env } =
+                    control_page(&payload, attachment, caller, self.org)?;
+                let project = project.expect("member.list requires a project");
                 let members = self
                     .read(caller, async |connection| {
-                        Ok(project_members_page(
+                        project_members_page(
                             connection,
                             self.org,
-                            &request.project,
+                            &project,
                             env.as_ref(),
                             page.after(0),
                             page.after_principal(),
                             page.read_limit(),
                         )
-                        .await?)
+                        .await
+                        .map_err(identity_refusal)
                     })
                     .await?;
-                Ok(page.answer("members", members, |row| {
-                    json!([row.email, row.principal_id])
-                }))
+                let (members, next_cursor, total) =
+                    page.answer(members, |row| json!([row.email, row.principal_id]));
+                Ok(routes::MEMBER_LIST
+                    .answer(MemberListResult {
+                        members: members
+                            .into_iter()
+                            .map(|row| MemberListResultMember {
+                                principal_id: row.principal_id.to_string(),
+                                email: row.email,
+                                display_name: row.display_name,
+                                org_admin: row.org_admin,
+                                project_admin: row.project_admin,
+                                envs: row.envs.into_iter().map(|env| env.to_string()).collect(),
+                            })
+                            .collect(),
+                        next_cursor,
+                        total,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::MemberGrant => {
-                let request: MemberGrantRequest = parse(payload)?;
+            HostOperation::MemberGrant => {
+                let request = parse_route(&routes::MEMBER_GRANT, &payload)?;
                 let principal = parse_principal(&request.principal_id)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self
-                    .begin_in(&mut writer, attachment, caller, Some(&request.project))
-                    .await?;
-                grant_member(
-                    &mut transaction,
+                self.authority_write(
+                    attachment,
+                    caller,
                     &principal,
-                    self.org,
-                    &request.project,
-                    &request.env,
+                    Some(&request.project),
+                    Projection::Env(&request.project, &request.env),
+                    async |connection| {
+                        grant_member(
+                            connection,
+                            &principal,
+                            self.org,
+                            &request.project,
+                            &request.env,
+                        )
+                        .await
+                    },
                 )
                 .await?;
-                transaction.commit().await?;
-                let project_envs = [(request.project.clone(), request.env.clone())];
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(MemberGrantResult {
-                    principal_id: principal.to_string(),
-                    project: request.project.to_string(),
-                    env: request.env.to_string(),
-                    member: true,
-                })
-                .map_err(anyhow::Error::from)?)
+                Ok(routes::MEMBER_GRANT
+                    .answer(MemberGrantResult {
+                        principal_id: principal.to_string(),
+                        project: request.project.to_string(),
+                        env: request.env.to_string(),
+                        member: true,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::MemberRevoke => {
-                let request: MemberGrantRequest = parse(payload)?;
+            HostOperation::MemberRevoke => {
+                let request = parse_route(&routes::MEMBER_REVOKE, &payload)?;
                 let principal = parse_principal(&request.principal_id)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self
-                    .begin_in(&mut writer, attachment, caller, Some(&request.project))
-                    .await?;
-                revoke_member(
-                    &mut transaction,
+                self.authority_write(
+                    attachment,
+                    caller,
                     &principal,
-                    self.org,
-                    &request.project,
-                    &request.env,
+                    Some(&request.project),
+                    Projection::Env(&request.project, &request.env),
+                    async |connection| {
+                        revoke_member(
+                            connection,
+                            &principal,
+                            self.org,
+                            &request.project,
+                            &request.env,
+                        )
+                        .await
+                    },
                 )
                 .await?;
-                transaction.commit().await?;
-                let project_envs = [(request.project.clone(), request.env.clone())];
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(MemberGrantResult {
-                    principal_id: principal.to_string(),
-                    project: request.project.to_string(),
-                    env: request.env.to_string(),
-                    member: false,
-                })
-                .map_err(anyhow::Error::from)?)
+                Ok(routes::MEMBER_REVOKE
+                    .answer(MemberGrantResult {
+                        principal_id: principal.to_string(),
+                        project: request.project.to_string(),
+                        env: request.env.to_string(),
+                        member: false,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::ProjectAdminGrant => {
-                let request: ProjectAdminGrantRequest = parse(payload)?;
+            HostOperation::ProjectAdminGrant => {
+                let request = parse_route(&routes::PROJECT_ADMIN_GRANT, &payload)?;
                 let principal = parse_principal(&request.principal_id)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self
-                    .begin_in(&mut writer, attachment, caller, Some(&request.project))
-                    .await?;
-                grant_project_admin(&mut transaction, &principal, self.org, &request.project)
-                    .await?;
-                transaction.commit().await?;
-                let project_envs = self.project_envs(caller, Some(&request.project)).await?;
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(ProjectAdminGrantResult {
-                    principal_id: principal.to_string(),
-                    project: request.project.to_string(),
-                    project_admin: true,
-                })
-                .map_err(anyhow::Error::from)?)
+                self.authority_write(
+                    attachment,
+                    caller,
+                    &principal,
+                    Some(&request.project),
+                    Projection::Project(&request.project),
+                    async |connection| {
+                        grant_project_admin(connection, &principal, self.org, &request.project)
+                            .await
+                    },
+                )
+                .await?;
+                Ok(routes::PROJECT_ADMIN_GRANT
+                    .answer(ProjectAdminGrantResult {
+                        principal_id: principal.to_string(),
+                        project: request.project.to_string(),
+                        project_admin: true,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::ProjectAdminRevoke => {
-                let request: ProjectAdminGrantRequest = parse(payload)?;
+            HostOperation::ProjectAdminRevoke => {
+                let request = parse_route(&routes::PROJECT_ADMIN_REVOKE, &payload)?;
                 let principal = parse_principal(&request.principal_id)?;
-                let mut writer = self.writer.lock().await?;
-                let mut transaction = self
-                    .begin_in(&mut writer, attachment, caller, Some(&request.project))
-                    .await?;
-                revoke_project_admin(&mut transaction, &principal, self.org, &request.project)
-                    .await?;
-                transaction.commit().await?;
-                let project_envs = self.project_envs(caller, Some(&request.project)).await?;
-                self.write_apps(&mut writer, attachment, caller, &principal, &project_envs)
-                    .await?;
-                Ok(serde_json::to_value(ProjectAdminGrantResult {
-                    principal_id: principal.to_string(),
-                    project: request.project.to_string(),
-                    project_admin: false,
-                })
-                .map_err(anyhow::Error::from)?)
+                self.authority_write(
+                    attachment,
+                    caller,
+                    &principal,
+                    Some(&request.project),
+                    Projection::Project(&request.project),
+                    async |connection| {
+                        revoke_project_admin(connection, &principal, self.org, &request.project)
+                            .await
+                    },
+                )
+                .await?;
+                Ok(routes::PROJECT_ADMIN_REVOKE
+                    .answer(ProjectAdminGrantResult {
+                        principal_id: principal.to_string(),
+                        project: request.project.to_string(),
+                        project_admin: false,
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::EnvActivate | HostHandler::EnvDeactivate => {
-                let request: EnvRequest = parse(payload)?;
-                let status = if attachment.route.handler == HostHandler::EnvActivate {
-                    EnvStatus::Active
+            HostOperation::EnvActivate | HostOperation::EnvDeactivate => {
+                let active = attachment.route.operation == HostOperation::EnvActivate;
+                let route = if active {
+                    &routes::ENV_ACTIVATE
                 } else {
-                    EnvStatus::Inactive
+                    &routes::ENV_DEACTIVATE
                 };
+                let request = parse_route(route, &payload)?;
                 self.set_status(
                     attachment,
                     caller,
                     &request.project,
                     Some(&request.env),
-                    status,
+                    active,
                 )
                 .await?;
-                Ok(serde_json::to_value(wamn_routes::host_wire::EnvStatus {
-                    project: request.project,
-                    env: request.env,
-                    status: status.as_str(),
-                })
-                .map_err(anyhow::Error::from)?)
+                Ok(route
+                    .answer(wamn_routes::host_wire::EnvStatus {
+                        project: request.project,
+                        env: request.env,
+                        status: status_literal(active),
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::ProjectActivate | HostHandler::ProjectDeactivate => {
-                let request: ProjectRequest = parse(payload)?;
-                let status = if attachment.route.handler == HostHandler::ProjectActivate {
-                    EnvStatus::Active
+            HostOperation::ProjectActivate | HostOperation::ProjectDeactivate => {
+                let active = attachment.route.operation == HostOperation::ProjectActivate;
+                let route = if active {
+                    &routes::PROJECT_ACTIVATE
                 } else {
-                    EnvStatus::Inactive
+                    &routes::PROJECT_DEACTIVATE
                 };
-                self.set_status(attachment, caller, &request.project, None, status)
+                let request = parse_route(route, &payload)?;
+                self.set_status(attachment, caller, &request.project, None, active)
                     .await?;
-                Ok(serde_json::to_value(ProjectStatus {
-                    project: request.project,
-                    status: status.as_str(),
-                })
-                .map_err(anyhow::Error::from)?)
+                Ok(route
+                    .answer(ProjectStatus {
+                        project: request.project,
+                        status: status_literal(active),
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::ProjectCreate => {
-                let request: ProjectCreateRequest = parse(payload)?;
-                let project = request.project.parse().map_err(|_| Refusal::Declared {
-                    code: "invalid_input",
-                    detail: json!({ "field": "project" }),
+            HostOperation::ProjectCreate => {
+                let request = parse_route(&routes::PROJECT_CREATE, &payload)?;
+                let project = request.project.parse().map_err(|_| {
+                    Refusal::from(DeclaredRefusal::InvalidInput {
+                        field: json!("project"),
+                        message: None,
+                    })
                 })?;
                 let mut writer = self.writer.lock().await?;
                 let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-                create_project(&mut transaction, self.org, &project).await?;
-                crate::control_sql::check_project_roles(&mut transaction, self.org, &project)
-                    .await?;
-                transaction.commit().await?;
-                Ok(
-                    serde_json::to_value(ProjectCreated { project })
-                        .map_err(anyhow::Error::from)?,
-                )
+                create_project(&mut transaction, self.org, &project)
+                    .await
+                    .map_err(identity_refusal)?;
+                transaction.commit().await.map_err(anyhow::Error::from)?;
+                Ok(routes::PROJECT_CREATE
+                    .answer(ProjectCreated { project })
+                    .map_err(anyhow::Error::from)?)
             }
             handler => Err(Refusal::Failed(anyhow::anyhow!(
                 "the control host does not serve the host handler {handler:?}"
@@ -713,18 +850,21 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         project: &wamn_registry::ProjectId,
         env: Option<&wamn_registry::EnvName>,
-        status: EnvStatus,
+        active: bool,
     ) -> Result<(), Refusal> {
         let mut writer = self.writer.lock().await?;
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
         let project_scope = env.is_none().then_some(project);
         if let Some(env) = env {
-            status_envs(&mut transaction, self.org, project, env).await?;
+            status_envs(&mut transaction, self.org, project, env)
+                .await
+                .map_err(identity_refusal)?;
         }
         let mut before =
             crate::control_sql::status_mirrors(&mut transaction, self.org, project_scope, env)
-                .await?;
-        transaction.commit().await?;
+                .await
+                .map_err(anyhow::Error::from)?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         let logins = async {
             let mut logins = Vec::with_capacity(before.len());
             for mirror in &before {
@@ -748,39 +888,44 @@ impl ControlRoutes<'_> {
         }
         .await;
 
-        // Finish any pending revocations before a retry can make the project active again.
-        if env.is_none() && status == EnvStatus::Active {
-            self.refresh_nats_revocations(&before).await?;
+        // Finish pending revocations before making the project or environment active again.
+        if active {
+            self.refresh_nats_revocations(env, &before).await?;
         }
-        let activation_logins = if status == EnvStatus::Inactive {
+        let activation_logins = if active {
+            Some(logins)
+        } else {
             for mirror in &mut before {
-                mirror.status = EnvStatus::Inactive;
+                mirror.active = false;
             }
             self.write_statuses(attachment, caller, &before, logins?)
                 .await?;
             None
-        } else {
-            Some(logins)
         };
 
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
         if let Some(env) = env {
-            let envs = status_envs(&mut transaction, self.org, project, env).await?;
-            set_env_status(&mut transaction, self.org, project, &envs, status).await?;
+            let envs = status_envs(&mut transaction, self.org, project, env)
+                .await
+                .map_err(identity_refusal)?;
+            set_env_status(&mut transaction, self.org, project, &envs, active)
+                .await
+                .map_err(identity_refusal)?;
         } else {
             let updated =
-                crate::control_sql::set_project_status(&mut transaction, self.org, project, status)
-                    .await?;
+                crate::control_sql::set_project_status(&mut transaction, self.org, project, active)
+                    .await
+                    .map_err(anyhow::Error::from)?;
             if !updated {
-                return Err(Refusal::Declared {
-                    code: "project_not_found",
-                    detail: json!({"field":"project"}),
-                });
+                return Err(Refusal::from(DeclaredRefusal::ProjectNotFound {
+                    field: json!("project"),
+                }));
             }
         }
         let mirrors =
             crate::control_sql::status_mirrors(&mut transaction, self.org, project_scope, env)
-                .await?;
+                .await
+                .map_err(anyhow::Error::from)?;
         let stable = before.len() == mirrors.len()
             && before.iter().zip(&mirrors).all(|(old, new)| {
                 old.project == new.project && old.env == new.env && old.instance == new.instance
@@ -788,28 +933,29 @@ impl ControlRoutes<'_> {
         if !stable {
             return Err(anyhow::anyhow!("project deployment changed during status update").into());
         }
-        transaction.commit().await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         if let Some(logins) = activation_logins {
             self.write_statuses(attachment, caller, &mirrors, logins?)
                 .await?;
-        } else if env.is_none() {
-            self.refresh_nats_revocations(&mirrors).await?;
+        } else {
+            self.refresh_nats_revocations(env, &mirrors).await?;
         }
         Ok(())
     }
 
     async fn refresh_nats_revocations(
         &self,
+        env: Option<&wamn_registry::EnvName>,
         mirrors: &[crate::control_sql::StatusMirror],
     ) -> Result<(), Refusal> {
-        if let Some(identity) = self.identity {
-            for mirror in mirrors {
-                identity
-                    .refresh_nats(&wamn_identity_protocol::nats::RefreshAccount {
-                        env: mirror.env.clone(),
-                    })
-                    .await?;
-            }
+        let mirrors = if env.is_some() { &[] } else { mirrors };
+        for env in env
+            .into_iter()
+            .chain(mirrors.iter().map(|mirror| &mirror.env))
+        {
+            self.identity
+                .refresh_nats(&wamn_identity_protocol::nats::RefreshAccount { env: env.clone() })
+                .await?;
         }
         Ok(())
     }
@@ -827,10 +973,10 @@ impl ControlRoutes<'_> {
             let crate::control_sql::StatusMirror {
                 project,
                 env,
-                status,
+                active,
                 ..
             } = mirror;
-            match write_status(login, attachment, caller, *status).await {
+            match write_status(login, attachment, caller, *active).await {
                 Ok(()) => {}
                 Err(error) => {
                     tracing::warn!(
@@ -879,7 +1025,11 @@ impl ControlRoutes<'_> {
         &self,
         caller: &PrincipalId,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Refusal> {
-        Ok(wamn_identity::identity::transaction::read_pool(self.control, caller).await?)
+        Ok(
+            wamn_identity::identity::transaction::read_pool(self.control, caller)
+                .await
+                .map_err(anyhow::Error::from)?,
+        )
     }
 
     async fn read<T>(
@@ -889,8 +1039,36 @@ impl ControlRoutes<'_> {
     ) -> Result<T, Refusal> {
         let mut transaction = self.read_transaction(caller).await?;
         let value = work(&mut transaction).await?;
-        transaction.commit().await?;
+        transaction.commit().await.map_err(anyhow::Error::from)?;
         Ok(value)
+    }
+
+    async fn authority_write(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        principal: &PrincipalId,
+        project: Option<&ProjectId>,
+        projection: Projection<'_>,
+        write: impl AsyncFnOnce(&mut Client) -> Result<(), IdentityError>,
+    ) -> Result<(), Refusal> {
+        {
+            let mut writer = self.writer.lock().await?;
+            let mut transaction = self
+                .begin_in(&mut writer, attachment, caller, project)
+                .await?;
+            write(&mut transaction).await.map_err(identity_refusal)?;
+            transaction.commit().await.map_err(anyhow::Error::from)?;
+        }
+
+        let project_envs = match projection {
+            Projection::None => return Ok(()),
+            Projection::Org => self.project_envs(caller, None).await?,
+            Projection::Project(project) => self.project_envs(caller, Some(project)).await?,
+            Projection::Env(project, env) => vec![(project.clone(), env.clone())],
+        };
+        self.write_apps(attachment, caller, principal, &project_envs)
+            .await
     }
 
     /// Every current environment of the selected target.
@@ -900,22 +1078,23 @@ impl ControlRoutes<'_> {
         project: Option<&wamn_registry::ProjectId>,
     ) -> Result<Vec<(wamn_registry::ProjectId, wamn_registry::EnvName)>, Refusal> {
         self.read(caller, async |connection| {
-            Ok(org_project_envs(connection, self.org, project).await?)
+            org_project_envs(connection, self.org, project)
+                .await
+                .map_err(identity_refusal)
         })
         .await
     }
 
-    /// Project current authority while holding the user's system membership lock.
+    /// Read authority under the membership lock and project it after commit.
     async fn write_apps(
         &self,
-        writer: &mut Client,
         attachment: &HostAttachment,
         caller: &PrincipalId,
         principal: &PrincipalId,
         project_envs: &[(wamn_registry::ProjectId, wamn_registry::EnvName)],
     ) -> Result<(), Refusal> {
         let logins = self.logins(project_envs).await?;
-        let mut system = writer.begin().await?;
+        let mut system = self.control.begin().await.map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
             &mut system,
             caller,
@@ -924,23 +1103,38 @@ impl ControlRoutes<'_> {
             Some(attachment.operation.as_str()),
             None,
         )
-        .await?;
-        wamn_identity::identity::org::lock_membership(&mut system, principal, self.org).await?;
-        let mut completed = Vec::new();
-        for ((project, env), login) in project_envs.iter().zip(logins) {
+        .await
+        .map_err(anyhow::Error::from)?;
+        wamn_identity::identity::org::lock_membership(&mut system, principal, self.org)
+            .await
+            .map_err(identity_refusal)?;
+        let mut authorities = Vec::with_capacity(project_envs.len());
+        for (project, env) in project_envs {
             let target = AppTarget {
                 org: self.org,
                 project,
                 env,
             };
+            let authority = read_project_authority(&mut system, target, principal)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, %project, %env, "an application authority read failed");
+                    incomplete(project, env, &[])
+                })?;
+            authorities.push(authority);
+        }
+        system.commit().await.map_err(anyhow::Error::from)?;
+
+        let mut completed = Vec::new();
+        for (((project, env), login), authority) in project_envs.iter().zip(logins).zip(authorities)
+        {
             match write_app(
-                &mut system,
                 login,
-                target,
-                attachment,
+                attachment.operation.as_str(),
                 caller,
                 principal,
                 self.issuer,
+                &authority,
             )
             .await
             {
@@ -957,7 +1151,6 @@ impl ControlRoutes<'_> {
             }
             completed.push(format!("{project}/{env}"));
         }
-        system.commit().await?;
         Ok(())
     }
 
@@ -980,7 +1173,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         project: Option<&wamn_registry::ProjectId>,
     ) -> Result<sqlx::Transaction<'c, sqlx::Postgres>, Refusal> {
-        let mut transaction = writer.begin().await?;
+        let mut transaction = writer.begin().await.map_err(anyhow::Error::from)?;
         wamn_postgres::bind_transaction_identity(
             &mut transaction,
             caller,
@@ -989,7 +1182,8 @@ impl ControlRoutes<'_> {
             Some(attachment.operation.as_str()),
             None,
         )
-        .await?;
+        .await
+        .map_err(anyhow::Error::from)?;
         if !self.admits(&mut transaction, caller, project).await? {
             return Err(denied(attachment));
         }
@@ -1005,8 +1199,36 @@ impl ControlRoutes<'_> {
         project: Option<&wamn_registry::ProjectId>,
     ) -> Result<bool, Refusal> {
         match project {
-            Some(project) => Ok(is_project_admin(client, caller, self.org, project).await?),
-            None => Ok(is_org_admin(client, caller, self.org).await?),
+            Some(project) => is_project_admin(client, caller, self.org, project)
+                .await
+                .map_err(identity_refusal),
+            None => is_org_admin(client, caller, self.org)
+                .await
+                .map_err(identity_refusal),
+        }
+    }
+
+    /// Admit an admin and report whether the caller administers the whole org.
+    async fn org_admin_scope(
+        &self,
+        connection: &mut Client,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+    ) -> Result<bool, Refusal> {
+        let org_admin = self.admits(connection, caller, None).await?;
+        if control_admission::admits_member(org_admin, async {
+            Ok::<_, Refusal>(
+                !control_projects_page(connection, caller, self.org, None, Some(1))
+                    .await
+                    .map_err(identity_refusal)?
+                    .is_empty(),
+            )
+        })
+        .await?
+        {
+            Ok(org_admin)
+        } else {
+            Err(denied(attachment))
         }
     }
 }
@@ -1026,13 +1248,12 @@ async fn app_counts(
 /// One environment's application write, in its own transaction on its
 /// administration login.
 async fn write_app(
-    system: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     login: ConnectionInput<'_>,
-    target: AppTarget<'_>,
-    attachment: &HostAttachment,
+    operation: &str,
     caller: &PrincipalId,
     principal: &PrincipalId,
     issuer: &str,
+    authority: &VersionedProjectAuthority,
 ) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(login).await?;
 
@@ -1043,12 +1264,12 @@ async fn write_app(
             caller,
             "",
             "",
-            Some(attachment.operation.as_str()),
+            Some(operation),
             None,
         )
         .await?;
         require_platform_rows(&mut transaction).await?;
-        project_authority(system, &mut transaction, target, principal, issuer).await?;
+        write_project_authority(&mut transaction, principal, issuer, authority).await?;
         transaction.commit().await?;
         anyhow::Ok(())
     }
@@ -1057,13 +1278,17 @@ async fn write_app(
     result
 }
 
+fn status_literal(active: bool) -> &'static str {
+    if active { "active" } else { "inactive" }
+}
+
 /// One project database's admission mirror, in its own transaction on its
 /// administration login.
 async fn write_status(
     login: ConnectionInput<'_>,
     attachment: &HostAttachment,
     caller: &PrincipalId,
-    status: EnvStatus,
+    active: bool,
 ) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(login)
         .await
@@ -1081,7 +1306,7 @@ async fn write_status(
         )
         .await?;
         require_platform_rows(&mut transaction).await?;
-        write_env_status(&mut transaction, status).await?;
+        write_env_status(&mut transaction, active).await?;
         transaction.commit().await?;
         anyhow::Ok(())
     }
@@ -1090,61 +1315,131 @@ async fn write_status(
     result
 }
 
+pub(crate) fn page_order(handler: HostOperation) -> Order {
+    match handler {
+        HostOperation::ControlMine | HostOperation::ProjectList | HostOperation::UserAccess => {
+            Order::Project
+        }
+        HostOperation::EnvList => Order::Env,
+        HostOperation::UserList | HostOperation::MemberList => Order::Principal,
+        _ => unreachable!("paged control route {handler:?} needs a comparison order"),
+    }
+}
+
 /// Bind a list cursor to this operation and the current authorization target.
+pub(crate) struct ControlPage {
+    pub(crate) page: ListPage,
+    project: Option<ProjectId>,
+    env: Option<EnvName>,
+}
+
+fn decode_page<I: DeserializeOwned, O: Serialize>(
+    route: &HostRouteContract<I, O>,
+    input: &Value,
+    member_env: bool,
+) -> Result<I, Refusal> {
+    let paging_field =
+        |field: &str| matches!(field, "limit" | "cursor") || member_env && field == "env";
+    decode_route(route, input).map_err(|error| {
+        if matches!(&error, Refusal::Declared(refusal) if matches!(refusal.as_ref(),
+            DeclaredRefusal::InvalidInput { field, .. } if field.as_str().is_some_and(paging_field)
+        )) {
+            return error;
+        }
+        Refusal::Delivery(DeliveryError::InvalidPayload)
+    })
+}
+
 pub(crate) fn control_page(
-    payload: &str,
+    input: &Value,
     attachment: &HostAttachment,
     caller: &PrincipalId,
     org: &wamn_registry::OrgId,
-    project: Option<&wamn_registry::ProjectId>,
-    order: Order,
-) -> Result<ListPage, Refusal> {
-    let input: Value = parse(payload)?;
-    let Some(fields) = input.as_object() else {
-        return Err(Refusal::Delivery(DeliveryError::InvalidPayload));
+) -> Result<ControlPage, Refusal> {
+    let operation = attachment.route.operation;
+    let (project, env, limit, cursor) = match operation {
+        HostOperation::ControlMine | HostOperation::UserList | HostOperation::ProjectList => {
+            let route = match operation {
+                HostOperation::ControlMine => decode_page(&routes::CONTROL_MINE, input, false),
+                HostOperation::UserList => decode_page(&routes::USER_LIST, input, false),
+                _ => decode_page(&routes::PROJECT_LIST, input, false),
+            };
+            let request = route?;
+            (None, None, request.limit, request.cursor)
+        }
+        HostOperation::EnvList => {
+            let request = decode_page(&routes::ENV_LIST, input, false)?;
+            (Some(request.project), None, request.limit, request.cursor)
+        }
+        HostOperation::MemberList => {
+            let request = decode_page(&routes::MEMBER_LIST, input, true)?;
+            (
+                Some(request.project),
+                request.env,
+                request.limit,
+                request.cursor,
+            )
+        }
+        _ => return Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
     };
-    // Only `member.list` filters by environment, and only its cursor binds it.
-    let filtered = attachment.route.handler == HostHandler::MemberList;
-    if fields.keys().any(|key| {
-        !(matches!(key.as_str(), "limit" | "cursor")
-            || key == "project" && project.is_some()
-            || key == "env" && filtered)
-    }) {
-        return Err(Refusal::Delivery(DeliveryError::InvalidPayload));
-    }
+    let invalid_env = || {
+        Refusal::from(DeclaredRefusal::InvalidInput {
+            field: json!("env"),
+            message: None,
+        })
+    };
     let mut target =
         json!({"principal": caller.to_string().as_str(), "org": org, "project": project});
-    if filtered {
-        let env = match fields.get("env") {
-            None => Value::Null,
-            Some(Value::String(env)) => json!(env),
-            Some(_) => {
-                return Err(Refusal::Declared {
-                    code: "invalid_input",
-                    detail: json!({ "field": "env" }),
-                });
-            }
-        };
-        target["env"] = env;
+    if operation == HostOperation::MemberList {
+        target["env"] = json!(env);
     }
-    Ok(ListPage::new(
-        &input,
+    let page = ListPage::new(
+        limit,
+        cursor.as_deref(),
         attachment.operation.as_str(),
         target,
-        order,
-    )?)
+        page_order(operation),
+    )
+    .map_err(identity_refusal)?;
+    let env = env
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| invalid_env())?;
+    Ok(ControlPage { page, project, env })
 }
 
-/// The request of a route, or the delivery refusal of a payload that is not
-/// one.
-pub(crate) fn parse<T: serde::de::DeserializeOwned>(payload: &str) -> Result<T, Refusal> {
-    serde_json::from_str(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
-}
-
-/// The principal a write route names.
-fn principal(payload: &str) -> Result<PrincipalId, Refusal> {
-    let request: OrgAdminGrantRequest = parse(payload)?;
-    parse_principal(&request.principal_id)
+fn user_access_page(
+    request: &UserAccessRequest,
+    attachment: &HostAttachment,
+    caller: &PrincipalId,
+    org: &OrgId,
+    org_admin: bool,
+) -> Result<(ListPage, bool), Refusal> {
+    let binding = |scope| {
+        json!({"principal": caller, "org": org, "project": request.project,
+               "subject": request.principal_id, "org_admin": scope})
+    };
+    let page = |scope| {
+        ListPage::new(
+            request.limit,
+            request.cursor.as_deref(),
+            attachment.operation.as_str(),
+            binding(scope),
+            page_order(attachment.route.operation),
+        )
+    };
+    match page(org_admin) {
+        Ok(page) => Ok((page, false)),
+        Err(error) => {
+            if request.cursor.is_some()
+                && let Ok(prior) = page(!org_admin)
+            {
+                return Ok((prior.restart(binding(org_admin)), true));
+            }
+            Err(identity_refusal(error))
+        }
+    }
 }
 
 fn parse_principal(principal_id: &str) -> Result<PrincipalId, Refusal> {
@@ -1160,13 +1455,19 @@ fn incomplete(
     env: &wamn_registry::EnvName,
     completed: &[String],
 ) -> Refusal {
-    Refusal::Declared {
-        code: "app_write_incomplete",
-        detail: json!({
-            "env": format!("{project}/{env}"),
-            "completed": completed,
-        }),
-    }
+    Refusal::from(DeclaredRefusal::AppWriteIncomplete {
+        env: json!(format!("{project}/{env}")),
+        completed: Some(json!(completed)),
+    })
+}
+
+fn list_name(name: String, state: &str) -> anyhow::Result<EnvListResultEnv> {
+    let state = match state {
+        "active" => EnvListResultEnvState::Active,
+        "inactive" => EnvListResultEnvState::Inactive,
+        _ => anyhow::bail!("unexpected list state {state} for {name}"),
+    };
+    Ok(EnvListResultEnv { name, state })
 }
 
 fn denied(attachment: &HostAttachment) -> Refusal {
@@ -1180,105 +1481,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_paging_binds_routes_and_reports_declared_fields() {
+    fn control_cursors_bind_the_org_and_project() {
         let principal: PrincipalId = "00000000-0000-0000-0000-000000000001".parse().unwrap();
-        for (handler, order, project, wrapper) in [
-            (HostHandler::ProjectList, Order::Project, None, "projects"),
-            (HostHandler::UserList, Order::Principal, None, "users"),
-            (HostHandler::EnvList, Order::Env, Some("widgets"), "envs"),
-            (
-                HostHandler::MemberList,
-                Order::Principal,
-                Some("widgets"),
-                "members",
-            ),
-            (HostHandler::ControlMine, Order::Project, None, "projects"),
-        ] {
-            let project = project
-                .map(str::parse::<wamn_registry::ProjectId>)
-                .transpose()
-                .unwrap();
-            let project = project.as_ref();
-            let attachment = wamn_routes::HostRouteSet::Control
-                .attachments()
-                .find(|(_, attachment)| attachment.route.handler == handler)
-                .unwrap()
-                .1;
-            let page = control_page(
-                "{\"limit\":1}",
-                attachment,
-                &principal,
-                &"acme".parse().unwrap(),
-                project,
-                order,
-            )
-            .unwrap();
-            let key = if order == Order::Principal {
-                json!(["a@example.invalid", principal.to_string().as_str()])
-            } else {
-                json!(["a"])
+        let control = wamn_routes::HostRouteSet::Control;
+        let openapi = control.openapi();
+        let paged = control.attachments().filter_map(|(_, attachment)| {
+            let path = attachment.path()?;
+            let method = attachment.method().to_ascii_lowercase();
+            let parameters = openapi["paths"][path][method]["parameters"].as_array()?;
+            let declares = |name| parameters.iter().any(|parameter| parameter["name"] == name);
+            (declares("limit") || declares("cursor")).then_some((attachment, declares("project")))
+        });
+        let mut paged = paged.peekable();
+        assert!(
+            paged.peek().is_some(),
+            "the control API declares pagination"
+        );
+        let project: ProjectId = "widgets".parse().unwrap();
+        for (attachment, uses_project) in paged {
+            let page = |mut input: Value, org: &str, project: &ProjectId| {
+                if uses_project {
+                    input["project"] = json!(project);
+                }
+                let org = org.parse().unwrap();
+                if attachment.route.operation == HostOperation::UserAccess {
+                    input["principal_id"] = json!(principal);
+                    let request = decode_route(&routes::USER_ACCESS, &input)?;
+                    user_access_page(&request, attachment, &principal, &org, false)
+                        .map(|(page, _)| page)
+                } else {
+                    control_page(&input, attachment, &principal, &org).map(|result| result.page)
+                }
             };
-            let first = page.answer(wrapper, vec![key.clone(), key], Clone::clone);
-            assert!(first["total"].is_null());
-            let request = json!({"cursor":first["next_cursor"]}).to_string();
-            assert!(
-                control_page(
-                    &request,
-                    attachment,
-                    &principal,
-                    &"other".parse().unwrap(),
-                    project,
-                    order
-                )
-                .is_err()
-            );
-            if project.is_some() {
-                assert!(
-                    control_page(
-                        &request,
-                        attachment,
-                        &principal,
-                        &"acme".parse().unwrap(),
-                        Some(&"other".parse().unwrap()),
-                        order
+            let first = page(json!({"limit": 1}), "acme", &project).unwrap();
+            let key = match page_order(attachment.route.operation) {
+                Order::Project => json!(["widgets"]),
+                Order::Env => json!(["dev"]),
+                Order::Principal => json!(["a@example.invalid", principal]),
+            };
+            let (_, cursor, _) = first.answer(vec![key.clone(), key], Clone::clone);
+            let cursor = cursor.expect("a second row gives the test a cursor");
+            let request = || json!({"cursor": cursor});
+            assert!(page(request(), "acme", &project).is_ok());
+            let refuses_cursor = |result: Result<ListPage, Refusal>| {
+                assert!(matches!(result,
+                    Err(Refusal::Declared(refusal)) if matches!(
+                        refusal.as_ref(),
+                        DeclaredRefusal::InvalidInput { field, .. } if field.as_str() == Some("cursor")
                     )
-                    .is_err()
-                );
+                ));
+            };
+            refuses_cursor(page(request(), "other", &project));
+            if uses_project {
+                refuses_cursor(page(request(), "acme", &"other".parse().unwrap()));
             }
-            let last = control_page(
-                &request,
-                attachment,
-                &principal,
-                &"acme".parse().unwrap(),
-                project,
-                order,
-            )
-            .unwrap()
-            .answer(wrapper, Vec::<Value>::new(), Clone::clone);
-            assert!(last["next_cursor"].is_null());
-            assert!(last["total"].is_null());
-            for (input, field) in [
-                ("{\"limit\":0}", "limit"),
-                ("{\"cursor\":\"bad\"}", "cursor"),
-            ] {
-                assert!(
-                    matches!(control_page(input, attachment, &principal, &"acme".parse().unwrap(), project, order),
-                    Err(Refusal::Declared {code: "invalid_input", detail}) if ({ let observed = &(detail); observed["field"] == serde_json::json!(field) }))
-                );
-            }
-            assert_eq!(
-                control_page(
-                    "{}",
-                    attachment,
-                    &principal,
-                    &"acme".parse().unwrap(),
-                    project,
-                    order
-                )
-                .unwrap()
-                .read_limit(),
-                None
-            );
         }
     }
 
@@ -1288,52 +1544,48 @@ mod tests {
         let attachment = |handler| {
             wamn_routes::HostRouteSet::Control
                 .attachments()
-                .find(|(_, attachment)| attachment.route.handler == handler)
+                .find(|(_, attachment)| attachment.route.operation == handler)
                 .unwrap()
                 .1
         };
-        let members = attachment(HostHandler::MemberList);
-        let page = |payload: &str| {
-            control_page(
-                payload,
-                members,
-                &principal,
-                &"acme".parse().unwrap(),
-                Some(&"widgets".parse().unwrap()),
-                Order::Principal,
-            )
+        let members = attachment(HostOperation::MemberList);
+        let page = |mut payload: Value| {
+            payload["project"] = json!("widgets");
+            control_page(&payload, members, &principal, &"acme".parse().unwrap())
+                .map(|result| result.page)
         };
         let key = json!(["a@example.invalid", principal.to_string().as_str()]);
-        let cursor = page("{\"limit\":1,\"env\":\"dev\"}").unwrap().answer(
-            "members",
-            vec![key.clone(), key],
-            Clone::clone,
-        )["next_cursor"]
-            .clone();
-        assert!(page(&json!({"cursor": cursor, "env": "dev"}).to_string()).is_ok());
+        let (_, cursor, _) = page(json!({"limit": 1, "env": "dev"}))
+            .unwrap()
+            .answer(vec![key.clone(), key], Clone::clone);
+        assert!(page(json!({"cursor": cursor, "env": "dev"})).is_ok());
         for request in [
             json!({"cursor": cursor, "env": "prod"}),
             json!({"cursor": cursor}),
         ] {
             assert!(matches!(
-                page(&request.to_string()),
-                Err(Refusal::Declared {code: "invalid_input", detail}) if ({ let observed = &(detail); observed["field"] == serde_json::json!("cursor") })
+                page(request),
+                Err(Refusal::Declared(refusal)) if matches!(
+                        refusal.as_ref(),
+                        DeclaredRefusal::InvalidInput { field: observed, .. } if observed == &json!("cursor")
+                    )
             ));
         }
-        for input in ["{\"env\":null}", "{\"env\":1}"] {
+        for input in [json!({"env": null}), json!({"env": 1})] {
             assert!(matches!(
                 page(input),
-                Err(Refusal::Declared {code: "invalid_input", detail}) if ({ let observed = &(detail); observed["field"] == serde_json::json!("env") })
+                Err(Refusal::Declared(refusal)) if matches!(
+                        refusal.as_ref(),
+                        DeclaredRefusal::InvalidInput { field: observed, .. } if observed == &json!("env")
+                    )
             ));
         }
         assert!(matches!(
             control_page(
-                "{\"env\":\"dev\"}",
-                attachment(HostHandler::EnvList),
+                &json!({"project": "widgets", "env": "dev"}),
+                attachment(HostOperation::EnvList),
                 &principal,
                 &"acme".parse().unwrap(),
-                Some(&"widgets".parse().unwrap()),
-                Order::Env,
             ),
             Err(Refusal::Delivery(DeliveryError::InvalidPayload))
         ));

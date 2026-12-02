@@ -5,13 +5,19 @@
     expect(unsafe_code, reason = "wit-bindgen generated FFI glue")
 )]
 
+use std::time::{Duration, Instant};
+
 use bindings::exports::wamn::node::async_handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::connection::http::{ConnectionError, Header, Request, Response};
-use bindings::wamn::node::types::{ErrorDetail, RateLimitDetail};
+use bindings::wamn::connection::http::{Header, Request, Response};
+use http_common::{
+    classify_connection_error, classify_status, configured_headers, push_header_unless_present,
+    required_string,
+};
+use node_errors::{invalid_config, parse_config, parse_input, terminal};
 
 #[expect(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.61 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({
@@ -29,14 +35,24 @@ mod bindings {
     });
 }
 
+#[path = "../../http-common.rs"]
+mod http_common;
+#[path = "../../node-errors.rs"]
+mod node_errors;
+
+const MAX_PAGES: usize = 1_000;
+
 struct Component;
 
 impl Guest for Component {
     async fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let input = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|error| invalid_input(format!("input is not JSON: {error}")))?;
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|error| terminal("invalid-config", format!("config is not JSON: {error}")))?;
+        let deadline = context
+            .deadline_ms
+            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+        let input = parse_input(&input, |error| format!("input is not JSON: {error}"))?;
+        let config = parse_config(&context.config, |error| {
+            format!("config is not JSON: {error}")
+        })?;
         let carry = carried_input(&config, &input)?;
         let mut headers = configured_headers(&config)?;
         if let Some(traceparent) = context.traceparent {
@@ -45,7 +61,7 @@ impl Guest for Component {
         if let Some(tracestate) = context.tracestate {
             push_header_unless_present(&mut headers, "tracestate", tracestate.into_bytes());
         }
-        let pages = collect_pages(&config, &input, headers, async |request| {
+        let pages = collect_pages(&config, &input, headers, deadline, async |request| {
             bindings::wamn::connection::http::send(request)
                 .await
                 .map_err(classify_connection_error)
@@ -65,12 +81,9 @@ fn carried_input(
     let Some(pointer) = config.get("carry-input-pointer") else {
         return Ok(None);
     };
-    let pointer = pointer.as_str().ok_or_else(|| {
-        terminal(
-            "invalid-config",
-            "carry-input-pointer must be a JSON pointer string",
-        )
-    })?;
+    let pointer = pointer
+        .as_str()
+        .ok_or_else(|| invalid_config("carry-input-pointer must be a JSON pointer string"))?;
     input.pointer(pointer).cloned().map(Some).ok_or_else(|| {
         terminal(
             "invalid-input-pointer",
@@ -96,105 +109,6 @@ fn page_output(pages: Pages, carry: Option<serde_json::Value>) -> serde_json::Va
     output
 }
 
-fn required_string(config: &serde_json::Value, field: &str) -> Result<String, NodeError> {
-    config
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| terminal("invalid-config", format!("{field} must be a string")))
-}
-
-fn configured_headers(config: &serde_json::Value) -> Result<Vec<Header>, NodeError> {
-    let Some(headers) = config.get("headers") else {
-        return Ok(Vec::new());
-    };
-    let headers = headers
-        .as_object()
-        .ok_or_else(|| terminal("invalid-config", "headers must be an object of strings"))?;
-    headers
-        .iter()
-        .map(|(name, value)| {
-            let value = value.as_str().ok_or_else(|| {
-                terminal(
-                    "invalid-config",
-                    format!("header {name:?} must be a string"),
-                )
-            })?;
-            Ok(Header {
-                name: name.to_ascii_lowercase(),
-                value: value.as_bytes().to_vec(),
-            })
-        })
-        .collect()
-}
-
-fn push_header_unless_present(headers: &mut Vec<Header>, name: &str, value: Vec<u8>) {
-    if !headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case(name))
-    {
-        headers.push(Header {
-            name: name.to_string(),
-            value,
-        });
-    }
-}
-
-fn response_error(response: &Response) -> ErrorDetail {
-    ErrorDetail {
-        message: format!("upstream answered HTTP {}", response.status),
-        code: Some(format!("HTTP_{}", response.status)),
-    }
-}
-
-fn retry_after_ms(headers: &[Header]) -> Option<u64> {
-    headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("retry-after"))
-        .and_then(|header| core::str::from_utf8(&header.value).ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .and_then(|seconds| seconds.checked_mul(1_000))
-}
-
-fn classify_connection_error(error: ConnectionError) -> NodeError {
-    match error {
-        ConnectionError::CredentialUnavailable | ConnectionError::Timeout => retryable(
-            "connection-unavailable",
-            format!("connection failed: {error:?}"),
-        ),
-        ConnectionError::Transport(detail) => retryable("http-transport", detail),
-        ConnectionError::Unbound
-        | ConnectionError::Incompatible
-        | ConnectionError::AuthorityDenied
-        | ConnectionError::AttestationInvalid
-        | ConnectionError::Unauthorized => terminal(
-            "connection-denied",
-            format!("connection refused: {error:?}"),
-        ),
-    }
-}
-
-fn invalid_input(message: String) -> NodeError {
-    NodeError::InvalidInput(ErrorDetail {
-        message,
-        code: Some("invalid-json".to_string()),
-    })
-}
-
-fn retryable(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Retryable(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
-}
-
-fn terminal(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
-}
-
 #[cfg(target_arch = "wasm32")]
 bindings::export!(Component with_types_in bindings);
 
@@ -203,6 +117,7 @@ async fn collect_pages<F, Fut>(
     config: &serde_json::Value,
     input: &serde_json::Value,
     mut headers: Vec<Header>,
+    deadline: Option<Instant>,
     mut send: F,
 ) -> Result<Pages, NodeError>
 where
@@ -234,8 +149,7 @@ where
     };
     let mut path = required_string(config, "path-and-query")?;
     if !path.starts_with('/') || path.starts_with("//") {
-        return Err(terminal(
-            "invalid-config",
+        return Err(invalid_config(
             "path-and-query must be a relative absolute-path",
         ));
     }
@@ -253,16 +167,11 @@ where
             limit = query_value(&path, &limit_param)
                 .and_then(|value| value.parse().ok())
                 .filter(|limit| *limit > 0)
-                .ok_or_else(|| {
-                    terminal(
-                        "invalid-config",
-                        "path-and-query must carry a positive limit",
-                    )
-                })?;
+                .ok_or_else(|| invalid_config("path-and-query must carry a positive limit"))?;
             if let Some(value) = query_value(&path, &offset_param) {
-                offset = value.parse().map_err(|_| {
-                    terminal("invalid-config", "offset must be an unsigned integer")
-                })?;
+                offset = value
+                    .parse()
+                    .map_err(|_| invalid_config("offset must be an unsigned integer"))?;
             } else if method == "POST" {
                 path = set_query(&path, &offset_param, "0");
             }
@@ -275,12 +184,15 @@ where
             required_string(page, "param")?;
         }
         "link-header" => {}
-        _ => return Err(terminal("invalid-config", "unknown page style")),
+        _ => return Err(invalid_config("unknown page style")),
     }
     let mut collected = Vec::new();
     let mut external_system_id = None;
-    let mut first_page = true;
-    loop {
+    let deadline_elapsed = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    for page_number in 0..MAX_PAGES {
+        if deadline_elapsed() {
+            return Err(NodeError::Cancelled);
+        }
         let response = send(Request {
             requirement: requirement.clone(),
             method: method.clone(),
@@ -289,36 +201,28 @@ where
             body: request_body.clone(),
             idempotency_key: None,
         })
-        .await?;
-        match response.status {
-            429 => {
-                return Err(NodeError::RateLimited(RateLimitDetail {
-                    detail: response_error(&response),
-                    retry_after_ms: retry_after_ms(&response.headers),
-                }));
-            }
-            500..=599 => return Err(NodeError::Retryable(response_error(&response))),
-            400..=499 => return Err(NodeError::Terminal(response_error(&response))),
-            _ => {}
+        .await;
+        if deadline_elapsed() {
+            return Err(NodeError::Cancelled);
         }
-        if first_page {
+        let response = response?;
+        classify_status(&response)?;
+        if page_number == 0 {
             external_system_id = response.external_system;
-            first_page = false;
         } else if external_system_id != response.external_system {
             return Err(terminal(
                 "invalid-page",
                 "external system changed between pages",
             ));
         }
-        let body: serde_json::Value = serde_json::from_slice(&response.body)
+        let mut body: serde_json::Value = serde_json::from_slice(&response.body)
             .map_err(|error| terminal("invalid-page", format!("page is not JSON: {error}")))?;
-        let items = body
+        let count = body
             .pointer(&items_pointer)
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| terminal("invalid-page", "items pointer must select an array"))?;
-        let count = items.len();
-        collected.extend(items.iter().cloned());
-        match style.as_str() {
+            .ok_or_else(|| terminal("invalid-page", "items pointer must select an array"))?
+            .len();
+        let next_path = match style.as_str() {
             "offset" => {
                 let has_more = match &has_more_pointer {
                     Some(pointer) => body
@@ -329,40 +233,56 @@ where
                         })?,
                     None => count >= limit,
                 };
-                if !has_more {
-                    break;
+                if has_more {
+                    offset = offset
+                        .checked_add(limit as u64)
+                        .ok_or_else(|| terminal("invalid-page", "offset overflow"))?;
+                    Some(set_query(&path, &offset_param, &offset.to_string()))
+                } else {
+                    None
                 }
-                offset = offset
-                    .checked_add(limit as u64)
-                    .ok_or_else(|| terminal("invalid-page", "offset overflow"))?;
-                path = set_query(&path, &offset_param, &offset.to_string());
             }
             "cursor" => {
                 let pointer = required_string(page, "pointer")?;
-                let Some(cursor) = body.pointer(&pointer).filter(|value| !value.is_null()) else {
-                    break;
-                };
-                let cursor = cursor
-                    .as_str()
-                    .ok_or_else(|| terminal("invalid-page", "next cursor must be a string"))?;
-                if cursor.is_empty() {
-                    break;
+                match body.pointer(&pointer) {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => {
+                        let cursor = value.as_str().ok_or_else(|| {
+                            terminal("invalid-page", "next cursor must be a string")
+                        })?;
+                        let param = required_string(page, "param")?;
+                        (!cursor.is_empty()).then(|| set_query(&path, &param, cursor))
+                    }
                 }
-                path = set_query(&path, &required_string(page, "param")?, cursor);
             }
-            "link-header" => {
-                let Some(next) = next_link(&response.headers)? else {
-                    break;
-                };
-                path = next;
-            }
+            "link-header" => next_link(&response.headers)?,
             _ => unreachable!(),
+        };
+        let Some(serde_json::Value::Array(items)) = body
+            .pointer_mut(&items_pointer)
+            .map(serde_json::Value::take)
+        else {
+            unreachable!("the items pointer still selects the validated array");
+        };
+        collected.extend(items);
+        let Some(next_path) = next_path else {
+            if deadline_elapsed() {
+                return Err(NodeError::Cancelled);
+            }
+            return Ok(Pages {
+                items: collected,
+                external_system_id,
+            });
+        };
+        if next_path == path {
+            return Err(terminal(
+                "invalid-page",
+                "next page repeats the current path",
+            ));
         }
+        path = next_path;
     }
-    Ok(Pages {
-        items: collected,
-        external_system_id,
-    })
+    Err(terminal("invalid-page", "page limit exceeded"))
 }
 
 fn query_value<'a>(path: &'a str, name: &str) -> Option<&'a str> {

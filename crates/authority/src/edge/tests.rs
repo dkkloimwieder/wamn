@@ -1,8 +1,7 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
 use wamn_app::ingress::CredentialType;
-use wamn_app::native_routes::{OperationRefusal, OperationRefusalType};
+use wamn_app::native_routes::OperationRefusal;
 use wamn_component_policy::{AdmittedComponentOperation, ComponentPackageCoordinate};
 use wamn_digest::{bytes_sha256, canonical_json_sha256};
 
@@ -12,7 +11,6 @@ const OPERATION: &str = "scale:device/record@1.0.0";
 
 fn authority() -> EdgeAuthority {
     let fact = AdmittedComponent {
-        data_change: false,
         target: ComponentPackageCoordinate {
             project_env_key: "org-a--dev--project".parse().unwrap(),
             package_id: "scale".parse().unwrap(),
@@ -60,39 +58,15 @@ fn operator() -> AuthenticatedCaller {
 }
 
 #[test]
-fn an_expired_deadline_refuses() {
-    let authority = authority();
-    let caller = operator();
-    let now = Instant::now();
-    let deadline = now + Duration::from_secs(60);
-    authority
-        .authorize("bound", OPERATION, Some(&caller), now, deadline)
-        .unwrap();
-    assert!(
-        authority
-            .authorize(
-                "bound",
-                OPERATION,
-                Some(&caller),
-                deadline + Duration::from_secs(1),
-                deadline
-            )
-            .is_err()
-    );
-}
-
-#[test]
 fn an_unbound_component_refuses() {
     let authority = authority();
     let caller = operator();
-    let now = Instant::now();
-    let deadline = now + Duration::from_secs(60);
     authority
-        .authorize("bound", OPERATION, Some(&caller), now, deadline)
+        .authorize("bound", OPERATION, Some(&caller))
         .unwrap();
     assert!(
         authority
-            .authorize("unbound", OPERATION, Some(&caller), now, deadline)
+            .authorize("unbound", OPERATION, Some(&caller))
             .is_err()
     );
 }
@@ -100,24 +74,12 @@ fn an_unbound_component_refuses() {
 #[test]
 fn a_caller_without_the_grant_refuses() {
     let authority = authority();
-    let now = Instant::now();
-    let deadline = now + Duration::from_secs(60);
     authority
-        .authorize("bound", OPERATION, Some(&operator()), now, deadline)
+        .authorize("bound", OPERATION, Some(&operator()))
         .unwrap();
     let error = authority
-        .authorize(
-            "bound",
-            OPERATION,
-            Some(&caller(HashSet::new(), "viewer")),
-            now,
-            deadline,
-        )
+        .authorize("bound", OPERATION, Some(&caller(HashSet::new(), "viewer")))
         .unwrap_err();
     let refusal = error.downcast_ref::<OperationRefusal>().unwrap();
-    assert_eq!(
-        refusal.refusal_type(),
-        OperationRefusalType::PermissionDenied
-    );
     assert_eq!(refusal.operation(), OPERATION);
 }

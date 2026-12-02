@@ -2,4 +2,4 @@
 
 pub mod configuration;
 pub mod deployment;
-pub mod lifecycle_lock;
+pub(crate) mod lifecycle_lock;

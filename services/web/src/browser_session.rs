@@ -12,8 +12,9 @@ use hyper::header::{
 use hyper::http::uri::Authority;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use wamn_identity_protocol::{PrincipalId, wire};
 
-use crate::{ProxyBody, boxed, remove_hop_headers};
+use crate::{PROXY_TIMEOUT, ProxyBody, boxed, empty, remove_hop_headers};
 
 const SESSION: &str = "__Host-wamn-session";
 const RENEWAL: &str = "__Host-wamn-renewal";
@@ -33,12 +34,12 @@ pub(super) fn password_route(request: &Request<Incoming>) -> Option<PasswordRout
         return None;
     }
     match request.uri().path() {
-        "/password/session" => Some(PasswordRoute::Login),
-        "/password/enroll" | "/password/recover" | "/password/reset" => {
+        wire::PASSWORD_SESSION_PATH => Some(PasswordRoute::Login),
+        wire::PASSWORD_ENROLL_PATH | wire::PASSWORD_RECOVER_PATH | wire::PASSWORD_RESET_PATH => {
             Some(PasswordRoute::Bootstrap)
         }
-        "/password/renew" => Some(PasswordRoute::Renew),
-        "/password/logout" => Some(PasswordRoute::Logout),
+        wire::PASSWORD_RENEW_PATH => Some(PasswordRoute::Renew),
+        wire::PASSWORD_LOGOUT_PATH => Some(PasswordRoute::Logout),
         _ => None,
     }
 }
@@ -176,11 +177,14 @@ pub(super) async fn forward(
     }
 
     let body = if let Some(renewal_token) = renewal {
-        let bytes = Limited::new(body, MAX_PASSWORD_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|_| StatusCode::BAD_REQUEST)?
-            .to_bytes();
+        let bytes = tokio::time::timeout(
+            PROXY_TIMEOUT,
+            Limited::new(body, MAX_PASSWORD_BODY_BYTES).collect(),
+        )
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_bytes();
         let BrowserRenewal { aud } =
             serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
         let body = serde_json::to_vec(&IdentityRenewal { aud, renewal_token })
@@ -199,19 +203,10 @@ pub(super) async fn forward(
 }
 
 #[derive(Serialize)]
-struct SessionTimes<'a> {
-    sub: &'a str,
+struct SessionTimes {
+    sub: PrincipalId,
     expires_at: u64,
     login_expires_at: u64,
-}
-
-#[derive(Deserialize)]
-struct IdentitySession<'a> {
-    sub: &'a str,
-    expires_at: u64,
-    login_expires_at: u64,
-    access_token: &'a str,
-    renewal_token: &'a str,
 }
 
 fn set_cookies(
@@ -244,26 +239,34 @@ pub(super) async fn respond(
     response.headers_mut().remove(SET_COOKIE);
     match (route, response.status()) {
         (Some(PasswordRoute::Login | PasswordRoute::Renew), StatusCode::OK) => {
-            let bytes = Limited::new(response.into_body(), MAX_PASSWORD_BODY_BYTES)
-                .collect()
-                .await
+            let Ok(body) = tokio::time::timeout(
+                PROXY_TIMEOUT,
+                Limited::new(response.into_body(), MAX_PASSWORD_BODY_BYTES).collect(),
+            )
+            .await
+            else {
+                return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT)));
+            };
+            let bytes = body
                 .map_err(anyhow::Error::from_boxed)
                 .context("read identity session response")?
                 .to_bytes();
-            let issued: IdentitySession<'_> =
+            let issued: wire::SessionResponse<&str> =
                 serde_json::from_slice(&bytes).context("decode identity session response")?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let expires_at = u64::try_from(issued.expires_at)?;
+            let login_expires_at = u64::try_from(issued.login_expires_at)?;
             ensure!(
-                issued.login_expires_at > now
-                    && issued.login_expires_at >= issued.expires_at
+                login_expires_at > now
+                    && login_expires_at >= expires_at
                     && !issued.access_token.is_empty()
                     && !issued.renewal_token.is_empty(),
                 "identity returned an unusable session"
             );
             let body = serde_json::to_vec(&SessionTimes {
                 sub: issued.sub,
-                expires_at: issued.expires_at,
-                login_expires_at: issued.login_expires_at,
+                expires_at,
+                login_expires_at,
             })
             .context("encode browser session times")?;
             let mut reply = Response::builder()
@@ -274,7 +277,7 @@ pub(super) async fn respond(
                 reply.headers_mut(),
                 issued.access_token,
                 issued.renewal_token,
-                issued.login_expires_at - now,
+                login_expires_at - now,
             )?;
             Ok(boxed(reply))
         }
@@ -355,11 +358,17 @@ mod tests {
         let (status, body) = if route == PasswordRoute::Logout {
             (StatusCode::NO_CONTENT, String::new())
         } else {
-            let body = serde_json::json!({
-                "sub": "subject", "expires_at": now + 900, "login_expires_at": now + 3600,
-                "access_token": ACCESS_TOKEN, "renewal_token": "renewal",
-            });
-            (StatusCode::OK, body.to_string())
+            let now = i64::try_from(now).unwrap();
+            let body = serde_json::to_string(&wire::SessionResponse {
+                sub: "11111111-1111-4111-8111-111111111111".parse().unwrap(),
+                expires_at: now + 900,
+                login_expires_at: now + 3600,
+                access_token: ACCESS_TOKEN,
+                token_type: "Bearer",
+                renewal_token: "renewal",
+            })
+            .unwrap();
+            (StatusCode::OK, body)
         };
         let response = exchange(Request::builder().method(Method::POST), move |_| {
             let body = body.clone();
@@ -504,10 +513,10 @@ mod tests {
     #[tokio::test]
     async fn login_and_bootstrap_routes_require_a_same_origin_origin() {
         for path in [
-            "/password/session",
-            "/password/enroll",
-            "/password/recover",
-            "/password/reset",
+            wire::PASSWORD_SESSION_PATH,
+            wire::PASSWORD_ENROLL_PATH,
+            wire::PASSWORD_RECOVER_PATH,
+            wire::PASSWORD_RESET_PATH,
         ] {
             let request = |origin: Option<String>| {
                 let request = Request::builder()

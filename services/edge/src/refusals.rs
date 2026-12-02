@@ -1,24 +1,20 @@
 //! `wamn-edge samples`: list and resolve refused samples while the edge is
 //! stopped.
 //!
-//! The platform refused these samples, and the forward never sends them again.
-//! An operator reads the platform's reason, acts on the platform or the
-//! device, and closes each sample with an operator decision.
-//! A resolved sample is never forwarded.
+//! The forward stores each refused sample with its last error. An operator can
+//! read the error and resolve the refusal.
+//! Resolution deletes the sample and its claim.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::samples::OperatorDecision;
+use crate::samples::SampleStore;
 use crate::store::EdgeStore;
 use anyhow::{Context as _, bail};
 
-use crate::samples::SampleStore;
-
 /// How to call the samples commands.
 pub const USAGE: &str = "usage: wamn-edge [--config <path>] samples list, or wamn-edge \
-     [--config <path>] samples resolve <sample_key> \
-     <external-evidence|counterparty-confirmation|operator-judgment>";
+     [--config <path>] samples resolve <sample_key>";
 
 /// Run one samples command over the run-state file at `db`, and return its
 /// output.
@@ -26,7 +22,7 @@ pub const USAGE: &str = "usage: wamn-edge [--config <path>] samples list, or wam
 /// # Errors
 ///
 /// Fails when the arguments do not match [`USAGE`], when the edge holds the
-/// file, or when the store refuses the command.
+/// file, when the store refuses the command, or when the store cannot close in time.
 pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
     let store = EdgeStore::open(db).await.with_context(|| {
         format!(
@@ -36,7 +32,7 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
     })?;
     let closed = store.closed();
     let result = async {
-        let samples = SampleStore::open(store).await?;
+        let samples = SampleStore::new(store);
         match args {
             [command] if command == "list" => {
                 let mut output = String::new();
@@ -49,15 +45,13 @@ pub async fn run(args: &[String], db: &Path) -> anyhow::Result<String> {
                 }
                 Ok(output)
             }
-            [command, sample_key, basis] if command == "resolve" => {
-                let basis: OperatorDecision = basis.parse()?;
-                samples.resolve(sample_key, basis).await?;
-                Ok(format!("resolved sample {sample_key} by {basis}\n"))
+            [command, sample_key] if command == "resolve" => {
+                samples.resolve(sample_key).await?;
+                Ok(format!("resolved sample {sample_key}\n"))
             }
             _ => bail!(USAGE),
         }
     }
     .await;
-    closed.wait().await;
-    result
+    closed.wait().await.and(result)
 }

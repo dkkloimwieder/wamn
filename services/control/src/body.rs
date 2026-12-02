@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
-use hyper::{Request, Response, StatusCode, body::Incoming, header};
-use serde_json::Value;
+use hyper::{Request, Response, StatusCode, body::Incoming};
+use wamn_http::native_routes::CONTROL_BODY_READ_TIMEOUT;
 
 pub type HttpBody = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -13,22 +13,27 @@ pub fn incoming(request: Request<Incoming>) -> Request<HttpBody> {
 
 #[derive(Debug)]
 pub enum ReadError {
-    Invalid(hyper::Error),
+    Invalid,
     TooLarge,
+    Timeout,
 }
 
 pub async fn read_limited(mut body: HttpBody, maximum: u64) -> Result<Vec<u8>, ReadError> {
-    let mut bytes = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(ReadError::Invalid)?;
-        if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) as u64 > maximum {
-                return Err(ReadError::TooLarge);
+    tokio::time::timeout(CONTROL_BODY_READ_TIMEOUT, async {
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| ReadError::Invalid)?;
+            if let Ok(data) = frame.into_data() {
+                if bytes.len().saturating_add(data.len()) as u64 > maximum {
+                    return Err(ReadError::TooLarge);
+                }
+                bytes.extend_from_slice(&data);
             }
-            bytes.extend_from_slice(&data);
         }
-    }
-    Ok(bytes)
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| ReadError::Timeout)?
 }
 
 fn full(bytes: Bytes) -> HttpBody {
@@ -43,20 +48,6 @@ pub fn empty_response(status: StatusCode) -> Response<HttpBody> {
         .boxed_unsync();
     let mut response = Response::new(body);
     *response.status_mut() = status;
-    response
-}
-
-pub fn json_response(status: u16, body: &Value) -> Response<HttpBody> {
-    let mut response = Response::new(full(body.to_string().into()));
-    *response.status_mut() = StatusCode::from_u16(status).expect("native HTTP status");
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
     response
 }
 

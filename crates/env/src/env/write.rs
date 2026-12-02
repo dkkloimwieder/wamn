@@ -1,19 +1,18 @@
 //! Prepare chart inputs, then apply one application's Helm release.
 //! Helm handles pending operations and reports rollout failures.
 
-pub(super) mod plan;
+use std::collections::{BTreeMap, BTreeSet};
 
-use std::{collections::BTreeSet, path::Path};
-
-use crate::app_chart::{binding::Binding, plan::ValuesInput};
+use crate::app_chart::{
+    binding::Binding,
+    plan::{self as chart, Publication, PublishedOperation, ValuesInput},
+};
 use anyhow::Context as _;
-use serde_yaml::{Mapping, Value};
+use serde_yaml::Value;
 use wamn_platform_install::release_chart::bundle::SelectedChart;
+use wamn_release::publish_release::{deploy_runtime_schema, deployment_routes, route_contracts};
 
 use super::document::EnvDocument;
-
-/// Validate an operator authority and read its fixed socket port.
-pub type AuthorityPort = fn(&str) -> Result<u16, wamn_connection::administration::ConnectionError>;
 
 /// Build release values from the application selection and artifact repositories.
 #[expect(
@@ -24,27 +23,89 @@ pub fn release_values(
     document: &EnvDocument,
     namespace: &str,
     app: &wamn_registry::AppName,
-    package_manifests: &std::collections::BTreeMap<
-        wamn_package::PackageName,
-        wamn_component_policy::PackageManifest,
-    >,
+    package_manifests: &BTreeMap<wamn_package::PackageName, wamn_component_policy::PackageManifest>,
     package_digest: &wamn_digest::Digest,
     bindings: &[Binding],
     integration_repository: &str,
     component_repository: &str,
-    authority_port: AuthorityPort,
 ) -> anyhow::Result<Value> {
-    plan::release_values(
-        document,
-        namespace,
-        app,
+    let contracts = route_contracts(package_manifests);
+    let routes = deployment_routes(
         package_manifests,
+        &contracts,
+        app,
         package_digest,
+        wamn_app::MAX_HOST_CALL_MS,
+    )?;
+    let schemas = package_manifests
+        .iter()
+        .map(|(id, package)| Ok((id, deploy_runtime_schema(package, package_manifests)?)))
+        .collect::<anyhow::Result<_>>()?;
+    let mut operations = BTreeMap::new();
+    for ((package, operation), contract) in contracts {
+        operations
+            .entry(package)
+            .or_insert_with(BTreeMap::new)
+            .insert(
+                operation,
+                PublishedOperation {
+                    type_: contract.type_,
+                    idempotency: contract.idempotency,
+                },
+            );
+    }
+    let publication = Publication {
+        routes,
+        operations,
+        schemas,
+    };
+    let route = chart::roles(
+        package_manifests,
+        &publication,
+        &document.settings.org,
+        &document.settings.project,
+        &document.settings.env,
+        app,
+        document.revocation_seconds,
         bindings,
         integration_repository,
-        component_repository,
-        authority_port,
-    )
+    )?;
+    let selection = &document.apps[app];
+    let apps = BTreeMap::from([(
+        app.to_owned(),
+        wamn_registry::AppDefinition {
+            packages: package_manifests.keys().cloned().collect(),
+            connections: BTreeMap::new(),
+        },
+    )]);
+    let mut rendered = chart::values(&ValuesInput {
+        namespace,
+        org: document.settings.org.clone(),
+        project: document.settings.project.clone(),
+        env: document.settings.env.clone(),
+        manifest_digest: *package_digest,
+        client: selection.client.as_ref(),
+        apps,
+        route,
+    })?;
+    let repository = wamn_oci_reference::parse_component_artifact_base(component_repository)?;
+    let components = chart::published_components(package_manifests)
+        .map(|(package, component)| {
+            let name = chart::component_name(package, &component.descriptor.component);
+            let image = format!(
+                "{}/{}@{}",
+                repository.registry(),
+                repository.repository(),
+                component.image_digest
+            );
+            serde_yaml::to_value(serde_json::json!({"name": name, "image": image}))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    rendered["components"]
+        .as_sequence_mut()
+        .expect("release values contain a component list")
+        .extend(components);
+    Ok(rendered)
 }
 
 /// Read the distinct images that the application workload will pull.
@@ -64,19 +125,6 @@ pub(super) fn workload_images<'a>(
         images.insert(component["image"].as_str().context("component image")?);
     }
     Ok(images)
-}
-
-/// Read the host placement body used to observe replica policy.
-/// Project credentials come only from the environment chart projection.
-pub fn host_group(path: Option<&Path>) -> anyhow::Result<Mapping> {
-    let group = match path {
-        None => Mapping::new(),
-        Some(path) => serde_yaml::from_str(
-            &std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
-        )
-        .with_context(|| format!("{} is not a YAML mapping", path.display()))?,
-    };
-    Ok(group)
 }
 
 #[cfg(test)]

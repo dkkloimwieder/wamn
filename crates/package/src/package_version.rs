@@ -1,7 +1,7 @@
 //! The exact authored version of a package.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 /// The exact authored version of a package.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,41 +19,15 @@ impl fmt::Display for ParsePackageVersionError {
 }
 impl std::error::Error for ParsePackageVersionError {}
 
-impl TryFrom<String> for PackageVersion {
-    type Error = ParsePackageVersionError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.is_empty()
-            || value.trim() != value
-            || value.as_bytes().contains(&0)
-            || value.contains(['@', ':', '/'])
-        {
-            return Err(ParsePackageVersionError);
-        }
-        Ok(Self(value.into_boxed_str()))
+crate::text_name::text_name!(PackageVersion, ParsePackageVersionError, |value| {
+    if value.is_empty()
+        || value.trim() != value
+        || value.as_bytes().contains(&0)
+        || value.contains(['@', ':', '/'])
+    {
+        return Err(ParsePackageVersionError);
     }
-}
-impl FromStr for PackageVersion {
-    type Err = ParsePackageVersionError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from(value.to_owned())
-    }
-}
-impl From<PackageVersion> for String {
-    fn from(value: PackageVersion) -> Self {
-        value.0.into()
-    }
-}
-impl fmt::Display for PackageVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl PackageVersion {
-    /// Text for a wire or storage boundary.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+});
 
 #[cfg(test)]
 mod tests {

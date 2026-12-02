@@ -4,11 +4,12 @@ use std::path::Path;
 
 use anyhow::{Context as _, ensure};
 use object_store::ObjectStore;
+use wamn_oci::package_artifact::PackageRegistry;
 use wamn_storage::publication;
 
 use super::{
     Scheme, Sink, UploadedClient, WEB_MANIFEST_FILE, WebArtifactError, WebArtifactErrorType,
-    WebArtifactReader, content_type, validate_path,
+    content_type, platform_ui, pull_archive, pull_web, validate_path,
 };
 
 fn web_dist_files(tar: &[u8]) -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>> {
@@ -64,7 +65,7 @@ fn web_dist_files(tar: &[u8]) -> anyhow::Result<std::collections::BTreeMap<Strin
 ///
 /// Refuses invalid artifacts, registry failures, or conflicting bucket objects.
 pub async fn upload_web_artifact(
-    artifacts: &dyn WebArtifactReader,
+    registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
     bucket: &str,
 ) -> Result<UploadedClient, WebArtifactError> {
@@ -72,9 +73,9 @@ pub async fn upload_web_artifact(
         let sink = Sink::parse(bucket)?;
         let store = store(&sink)?;
         let (package, root, written) =
-            upload_web_to_store(artifacts, digest, sink.prefix, store.as_ref()).await?;
+            upload_web_to_store(registry, digest, sink.prefix, store.as_ref()).await?;
         Ok(UploadedClient {
-            package,
+            package: package.into(),
             location: format!("{}{}/{root}/", sink.scheme.prefix(), sink.bucket),
             written,
         })
@@ -82,19 +83,19 @@ pub async fn upload_web_artifact(
     .await
     .map_err(|source| WebArtifactError {
         type_: WebArtifactErrorType::Upload,
-        context: format!("{}@{digest} to {bucket}", artifacts.artifact_base()),
+        context: format!("{}@{digest} to {bucket}", registry.artifact_base),
         source,
     })
 }
 
 /// Copy a verified web archive and write its completion index last.
-pub async fn upload_web_to_store(
-    artifacts: &dyn WebArtifactReader,
+pub(crate) async fn upload_web_to_store(
+    registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
     prefix: &str,
     store: &dyn ObjectStore,
 ) -> anyhow::Result<(wamn_package::PackageName, String, bool)> {
-    let (metadata, tar) = artifacts.read_web(digest).await?;
+    let (metadata, tar) = pull_web(registry, digest).await?;
     let package = metadata.package.package_id();
     let root = [
         prefix.trim_matches('/'),
@@ -147,7 +148,7 @@ fn store(sink: &Sink<'_>) -> anyhow::Result<Box<dyn ObjectStore>> {
 /// # Errors
 /// Refuses invalid artifacts, failed transfers, or conflicting bucket objects.
 pub async fn upload_platform_ui(
-    artifacts: &dyn WebArtifactReader,
+    registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
     bucket: &str,
 ) -> Result<UploadedClient, WebArtifactError> {
@@ -155,9 +156,9 @@ pub async fn upload_platform_ui(
         let sink = Sink::parse(bucket)?;
         let store = store(&sink)?;
         let (root, written) =
-            upload_platform_ui_to_store(artifacts, digest, sink.prefix, store.as_ref()).await?;
+            upload_platform_ui_to_store(registry, digest, sink.prefix, store.as_ref()).await?;
         Ok(UploadedClient {
-            package: "platform-ui".parse().unwrap(),
+            package: "platform-ui".to_owned(),
             location: format!("{}{}/{root}/", sink.scheme.prefix(), sink.bucket),
             written,
         })
@@ -165,7 +166,7 @@ pub async fn upload_platform_ui(
     .await
     .map_err(|source| WebArtifactError {
         type_: WebArtifactErrorType::Upload,
-        context: format!("{}@{digest} to {bucket}", artifacts.artifact_base()),
+        context: format!("{}@{digest} to {bucket}", registry.artifact_base),
         source,
     })
 }
@@ -174,13 +175,14 @@ pub async fn upload_platform_ui(
 ///
 /// # Errors
 /// Refuses invalid artifacts before writing, or conflicting existing objects.
-pub async fn upload_platform_ui_to_store(
-    artifacts: &dyn WebArtifactReader,
+pub(crate) async fn upload_platform_ui_to_store(
+    registry: &PackageRegistry,
     digest: &wamn_digest::Digest,
     prefix: &str,
     store: &dyn ObjectStore,
 ) -> anyhow::Result<(String, bool)> {
-    let tar = artifacts.read_platform_ui(digest).await?;
+    let tar = pull_archive(registry, digest, platform_ui::ARTIFACT_TYPE).await?;
+    platform_ui::read_metadata(&tar)?;
     let mut files = web_dist_files(&tar)?;
     let index = files
         .remove("index.html")
@@ -216,3 +218,6 @@ pub async fn upload_platform_ui_to_store(
     .await?;
     Ok((root, true))
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,44 @@
+package wamn:operation@0.1.0;
+
+/// Entry-owned operation boundary. Package members can import `statements`
+/// without receiving this interface.
+interface operation {
+  use wamn:postgres/types@0.4.0.{pg-error};
+  use wamn:node/types@0.2.0.{node-context, emission, node-error};
+  use wamn:ingress/routing@0.1.0.{authenticated-caller};
+
+  /// The existing operation id text, validated against the loaded release.
+  type sealed-operation-id = string;
+
+  variant refusal {
+    unknown-operation,
+    grant-denied,
+    invalid-caller,
+    not-begun,
+    already-begun,
+    postgres(pg-error),
+    reads-claim-nothing,
+    outcome-unknown,
+    result-signing-failed,
+  }
+
+  /// Authorize a read and bind its statement authority.
+  authorize: async func(caller: option<borrow<authenticated-caller>>, operation: sealed-operation-id) -> result<_, refusal>;
+
+  /// Call the typed application export under the current invocation authority.
+  invoke: async func(operation: sealed-operation-id, context: node-context, input: string) -> result<emission, node-error>;
+
+  /// Sign a read result using the retained invocation authority.
+  sign-result: async func(payload: string) -> result<string, node-error>;
+
+  /// End an authorized read and record its delivery outcome.
+  finish-read: async func() -> result<_, refusal>;
+
+  /// Run a write batch with a host-owned claim and settlement per element.
+  /// Successful answers are signed after settlement or replay.
+  invoke-write: async func(caller: option<borrow<authenticated-caller>>, attachment-id: string, operation: sealed-operation-id, context: node-context, input: string) -> result<result<string, node-error>, refusal>;
+
+  /// Return pg_current_wal_lsn()::text on the open operation's connection.
+  /// Without an open operation, this returns not-begun.
+  wal-position: async func() -> result<string, refusal>;
+}

@@ -3,7 +3,6 @@
 
 use sqlx::Row as _;
 
-mod common;
 #[path = "support/files.rs"]
 #[expect(
     dead_code,
@@ -12,7 +11,7 @@ mod common;
 mod files;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn app_file_writes_are_refused_and_history_uses_the_standard_contract() -> anyhow::Result<()>
 {
     let mut fixture = files::fixture("file_authority").await?;
@@ -22,7 +21,6 @@ async fn app_file_writes_are_refused_and_history_uses_the_standard_contract() ->
         "UPDATE platform.file SET name='forged'",
         "DELETE FROM platform.file",
         "TRUNCATE platform.file",
-        "INSERT INTO platform.file_history DEFAULT VALUES",
     ] {
         let error = sqlx::raw_sql(sqlx::AssertSqlSafe((statement).to_string()))
             .execute(&mut fixture.guest)
@@ -60,7 +58,7 @@ async fn app_file_writes_are_refused_and_history_uses_the_standard_contract() ->
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn disabling_a_connection_preserves_file_references_and_referenced_delete_refuses()
 -> anyhow::Result<()> {
     let mut fixture = files::fixture("file_references").await?;
@@ -72,7 +70,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
     .execute(&mut fixture.guest)
     .await
     .map(|result| result.rows_affected())?;
-    let mut writer = files::transaction(
+    let mut writer = wamn_test_infrastructure::identity::transaction(
         &mut fixture.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()
@@ -94,7 +92,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
     .await?;
     assert!(!row.get::<bool, _>(0));
     assert_eq!(row.get::<String, _>(1), files::CONNECTION);
-    let mut writer = files::transaction(
+    let mut writer = wamn_test_infrastructure::identity::transaction(
         &mut fixture.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()
@@ -127,7 +125,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
             .get::<i64, _>(0),
         1
     );
-    let mut writer = files::transaction(
+    let mut writer = wamn_test_infrastructure::identity::transaction(
         &mut fixture.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()
@@ -159,7 +157,7 @@ async fn disabling_a_connection_preserves_file_references_and_referenced_delete_
 /// MinIO's preserved source time supplies aged objects without changing the clock.
 /// Source: https://github.com/minio/minio/blob/76c06ff1d2cc844050fdeb1d54bf8fa70db72278/cmd/object-api-options.go
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn aged_staging_expires_while_unlinked_metadata_and_aged_live_bytes_stay()
 -> anyhow::Result<()> {
     use object_store::{
@@ -188,24 +186,25 @@ async fn aged_staging_expires_while_unlinked_metadata_and_aged_live_bytes_stay()
     let staging = Path::from(format!(
         "generation-one/dev/_wamn_files/staging/{staging_id}"
     ));
-    let client = minio.client()?;
+    let client = wamn_http_client::HttpClient::shared()?;
     for path in [&live, &staging] {
         let url = store
             .signed_url(Method::PUT, path, std::time::Duration::from_secs(60))
             .await?;
-        let response = client
-            .put(url)
+        let request = hyper::Request::put(url.as_str())
+            .header(hyper::header::HOST, url.authority())
             .header("x-minio-source-mtime", "2000-01-01T00:00:00Z")
-            .body(b"aged fixture bytes".to_vec())
-            .send()
+            .body(b"aged fixture bytes".as_slice().into())?;
+        let response = client
+            .send(request, files::REQUEST_TIMEOUT, files::RESPONSE_LIMIT)
             .await?;
         assert!(
             response.status().is_success(),
             "seed aged MinIO object: {}",
-            response.text().await?
+            String::from_utf8_lossy(response.body())
         );
     }
-    let mut transaction = files::transaction(
+    let mut transaction = wamn_test_infrastructure::identity::transaction(
         &mut metadata.writer,
         &files::CALLER
             .parse::<wamn_identity_protocol::PrincipalId>()

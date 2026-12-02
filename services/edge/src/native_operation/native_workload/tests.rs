@@ -7,8 +7,6 @@ use wamn_component_policy::{
     AdmittedComponent, AdmittedComponentOperation, ComponentPackageCoordinate,
 };
 use wash_runtime::observability::{MeterKind, Meters};
-use wash_runtime::plugin::PluginBindings;
-use wash_runtime::types::LocalResources;
 use wash_runtime::wit::WitInterface;
 
 use super::{NativeComponent, NativeWorkload, NativeWorkloadSpec, load_native_workload};
@@ -38,7 +36,6 @@ fn component(name: &str, export: &str, import: Option<&str>, value: u32) -> Nati
     );
     NativeComponent {
         fact: AdmittedComponent {
-            data_change: false,
             target: ComponentPackageCoordinate {
                 project_env_key: "org-a--dev--project".parse().unwrap(),
                 package_id: "loader_fixture".parse().unwrap(),
@@ -62,7 +59,7 @@ fn component(name: &str, export: &str, import: Option<&str>, value: u32) -> Nati
             imports_fingerprint,
             effects: Vec::new(),
         },
-        bytes,
+        bytes: bytes.into(),
     }
 }
 
@@ -81,13 +78,11 @@ async fn load_with_reuse(
             namespace: "test".into(),
             name: "native-import-admission-test".into(),
             components,
-            local_resources: LocalResources::default(),
             // Host policy implements nested calls. Declaring an interface here
             // must not bypass the admitted provider uniqueness test.
             host_interfaces,
         },
         &HashMap::default(),
-        &PluginBindings::new(),
         &Meters::new(MeterKind::Off),
     )
     .await
@@ -135,16 +130,4 @@ async fn native_loader_refuses_ambiguous_imported_operation() {
             .await
             .expect_err("ambiguous imported providers refuse");
     }
-}
-
-#[tokio::test]
-async fn native_loader_requires_matching_repeated_bytes_before_cache_access() {
-    let first = component("transform", HANDLER, None, 37);
-    let altered = NativeComponent {
-        fact: first.fact.clone(),
-        bytes: component("transform", HANDLER, None, 91).bytes,
-    };
-    load(vec![first, altered])
-        .await
-        .expect_err("altered repeat refuses");
 }

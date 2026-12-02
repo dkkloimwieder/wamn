@@ -22,9 +22,6 @@ use wac_graph::{CompositionGraph, EncodeOptions, NodeId, PackageId};
 use wamn_component_policy::STATEMENTS_INTERFACE;
 use wasmparser::{Parser, Payload};
 
-/// The HTTP entry exported only by the platform route component.
-pub const HTTP_HANDLER: &str = "wasi:http/handler@0.3.0";
-
 /// One registered and instantiated member of the composition.
 #[derive(Debug, Clone, Copy)]
 struct Member {
@@ -33,7 +30,7 @@ struct Member {
 }
 
 /// Composes the overlay and the bases it calls into one component.
-pub fn compose(overlay: Vec<u8>, bases: Vec<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn compose(overlay: Vec<u8>, bases: Vec<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
     let overlay_imports = names(&overlay, "overlay", false)?;
     // Each base export the overlay imports, and the base that exports it.
     let mut plugs = BTreeMap::<String, usize>::new();
@@ -91,9 +88,6 @@ pub fn compose(overlay: Vec<u8>, bases: Vec<Vec<u8>>) -> anyhow::Result<Vec<u8>>
             .cloned()
             .collect::<Vec<_>>();
         for name in names {
-            if member.instance != overlay.instance && name == wamn_package::DATA_CHANGE_EXPORT {
-                continue;
-            }
             let export = graph
                 .alias_instance_export(member.instance, &name)
                 .with_context(|| format!("alias member export {name}"))?;
@@ -223,14 +217,18 @@ fn instantiate(graph: &mut CompositionGraph, name: &str, bytes: Vec<u8>) -> anyh
 }
 
 #[cfg(test)]
+mod app_composition;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use wac_graph::types::{Package, Types};
 
-    use super::{HTTP_HANDLER, compose};
+    use super::compose;
     use wamn_component_policy::validate_app_member;
 
+    const HTTP_HANDLER: &str = "wasi:http/handler@0.3.0";
     const HOST_LOG: &str =
         r#"(import "test:host/log@1.0.0" (instance (export "log" (func (param "x" u32)))))"#;
 

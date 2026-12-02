@@ -11,15 +11,13 @@ use super::Workload;
 
 pub(super) struct Broker {
     server: String,
-    tls_first: bool,
     client: OnceCell<Arc<jetstream::Context>>,
 }
 
 impl Broker {
-    pub(super) fn new(server: String, tls_first: bool) -> Self {
+    pub(super) fn new(server: String) -> Self {
         Self {
             server,
-            tls_first,
             client: OnceCell::new(),
         }
     }
@@ -33,7 +31,7 @@ impl Broker {
         let context = self.client.get_or_try_init(|| self.connect(app)).await?;
         Ok(Consumer {
             context: Arc::clone(context),
-            stream: wamn_event::stream_name(&app.org, &app.project, &app.env),
+            stream: wamn_registry::name::stream_name(&app.org, &app.project, &app.env),
             name: wamn_registry::resource_names::workflow_event_consumer(&app.app, workflow_id),
         })
     }
@@ -51,11 +49,6 @@ impl Broker {
             options,
             Some(std::path::Path::new(wamn_broker::nats::CA_FILE)),
         );
-        let options = if self.tls_first {
-            options.tls_first()
-        } else {
-            options
-        };
         let client = wamn_broker::nats::connect(
             options,
             &self.server,

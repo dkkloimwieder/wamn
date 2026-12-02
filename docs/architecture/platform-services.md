@@ -6,34 +6,17 @@ The guest names its requirement and logical input. The host owns endpoints, cred
 
 ## Import admission
 
-The code-owned [platform import registry](../../crates/component-policy/src/lib.rs) defines the closed project import set.
-It admits package and version pairs.
-A `wamn:*`, `wasmcloud:*` or `wasi:logging` row names an exact version.
-A `wasi:io`, `wasi:clocks` or `wasi:random` row names the family `0.2`.
-The family admits every `0.2.N` patch.
+[`PLATFORM_IMPORT_REGISTRY`](../../crates/component-policy/src/lib.rs) lists the package and version pairs that a project component can import.
 The host checks whether it implements the imported functions when it loads the component.
 An absent pair refuses, without other version ranges, normalization, or namespace guesses.
-An application component may import `wamn:postgres/client@0.4.0` with the Postgres grant.
-This interface offers only `query`. Each call uses the SELECT-only `wamn_query` login in a read-only transaction.
-The host holds no query state between calls. Applications use keyset paging when they need several pages.
+An application component can import `wamn:postgres/statements@0.4.0` with the Postgres grant.
+Each query uses the operation transaction.
 The platform's own native workloads use their separate publication authority.
-
-| Package | Version | Security class |
-| --- | --- | --- |
-| `wamn:node` | `0.2.0` | Ambient |
-| `wamn:postgres` | `0.1.0` | Effect |
-| `wamn:postgres` | `0.4.0` | Effect |
-| `wamn:connection` | `0.1.0` | Effect |
-| `wasmcloud:blobstore` | `0.1.0` | Effect |
-| `wasi:logging` | `0.1.0-draft` | Ambient |
-| `wasi:io` | family `0.2` | Ambient |
-| `wasi:clocks` | family `0.2` | Ambient |
-| `wasi:random` | family `0.2` | Ambient |
 
 Ambient interfaces support execution without a declared external effect.
 Effect interfaces require the admitted effect and binding facts.
 Both admission and component modeling classify platform packages from this same declaration.
-They classify the package independently of version, then enforce the admitted version or family.
+They classify the package before they enforce the admitted version.
 A foreign namespace alone does not make an import an application dependency.
 
 A guest-visible host service requires one pinned WIT contract and its corresponding host world.
@@ -59,7 +42,7 @@ Each project deployment owns one `ConnectionFacts` instance across its loaded re
 Its generation, secret, and storage client maps stay separate from those of other projects.
 Each release keeps its own binding facts under its digest.
 A missing or revoked scope refuses the call before an external effect.
-Native file handlers and file collection use the same trusted deployment context.
+Native file handlers use the trusted deployment context.
 Nested calls retain their original caller and require the destination's authority.
 
 The environment owns concrete endpoints, schemas, container names, prefixes, and credentials.
@@ -97,7 +80,8 @@ Credential changes use the current generation without a host restart.
 Guest SQL, queue maintenance, HTTP admission, and event materialization use distinct authority classes.
 Private event binding files remain outside guest configuration, and workload configuration cannot replace them.
 Credential generations remain separate from invocation identity.
-Credential rotation gives the previous version time to retire. Deactivation removes every credential version for the connection in one command.
+Control can remove a rotated value once its replacement generation is five minutes old.
+Deactivation deletes all encrypted values for the connection and preserves their metadata.
 A resource or connection cannot silently cross a project, environment, or generation boundary.
 The [database contract](data-access.md) owns SQL-specific authorization and transaction behavior.
 
@@ -148,7 +132,7 @@ A dynamic port selector uses the same promised schema for both outputs.
 Both input ports use the same handler and declared input schema.
 Edges into either input port name that port explicitly.
 
-The `http-page` node emits one array on `main` after it collects all pages.
+The `http-page` node collects items from up to 1,000 pages and emits them on `main`.
 Its parameters are `requirement`, `path-and-query`, optional `headers`, `page`, `items`, and optional `carry-input-pointer`.
 The optional `method` defaults to GET and accepts GET, HEAD, POST, PUT, DELETE, OPTIONS, and PATCH, as `http-request` does.
 The optional `body-input-pointer` selects a value from the node input through a JSON pointer, a path into a JSON value.
@@ -167,14 +151,17 @@ False ends the loop after that page, without another request. True continues eve
 A missing or nonboolean value returns an `invalid-page` terminal error.
 Cursor paging uses `{"style":"cursor","pointer":"/next","param":"cursor"}` and stops on an absent, null, or empty cursor.
 Link paging uses `{"style":"link-header"}` and follows relative links with `rel="next"` unchanged.
-Absolute next links return a terminal error, because the guest does not see the binding's origin (`wamn-62h0t`).
+If the next path repeats the current path, the node returns `invalid-page`.
+The node returns the same error if page 1,000 requests another page.
+The node checks the invocation deadline around each request and returns `cancelled` if it has passed.
+Absolute next links return a terminal error because the guest does not see the binding's origin.
 A 429 returns `rate-limited` with numeric `Retry-After` seconds converted to milliseconds.
-A 5xx returns `retryable`. Other 4xx responses, including 408, return `terminal`.
+HTTP 408 and 5xx responses return `retryable`. Other 4xx responses return `terminal`.
 The [REST connector](../../apps/rest_connector/README.md) carries the schedule due time and maps items with JSONata.
 It calls the registered command of the separate consumer application, then advances its checkpoint after success.
 
 The integration selects its authentication scheme with `auth_type`.
-The credential store holds secret fields. The connection generation holds public authentication fields under `parameters.auth`.
+`platform.credential_value` holds encrypted secret fields. The connection generation holds public authentication fields under `parameters.auth`.
 Connection administration accepts only the `parameters.auth` fields that the selected auth type declares.
 The host reads both objects and applies the selected scheme.
 
@@ -192,20 +179,22 @@ The host reads both objects and applies the selected scheme.
 HTTP Basic authentication sends the username and password in `Authorization`.
 An API key uses the declared header or query parameter.
 AWS SigV4 signs the request for the declared region and service.
-The `custom` scheme gives the credential to the integration implementation through `bound.credential()`.
-Other schemes keep credentials inside the host. The `none` scheme applies no authentication.
+Native integrations keep credentials inside the host. The `none` scheme applies no authentication.
+
+For a Wasm integration, `bound.begin()` succeeds only when the connection is active. The call exposes no credential to the guest.
 
 HMAC is a signature that uses a shared secret.
 The host signs the exact outbound body bytes and injects `sha256=<lowercase hex>` in the declared header.
 The secret and header name must be nonempty, and the name must be valid and not reserved by the host.
 The HMAC shape refuses unknown fields and algorithms other than `sha256`.
 
-The `oauth2_client_credentials` type uses a client secret from the store and public fields from `parameters.auth`.
+The `oauth2_client_credentials` type uses the decrypted client secret and public fields from `parameters.auth`.
 The `scopes` field is an array of strings.
 The host requests a client-credentials token with HTTP Basic authentication and a form body.
 The token endpoint stays inside the bound authority and base path and uses the same transport and address policy.
-The host caches tokens for the connection and active credential generation until `expires_in` minus 60 seconds.
-Missing expiry, expiry at most 60 seconds, or an unrepresentable expiry permits only the current send.
+On each OAuth2 attempt, `oauth2_token` reads the encrypted token from the project database.
+The host normally reuses the token only if more than 60 seconds remain before expiry.
+A caller that waits for a refresh can reuse the new token until it expires.
 
 The `oauth2_client_credentials_jwt` type authenticates with a signed JWT, a JSON Web Token, instead of a client secret.
 The credential holds a PEM private key. RSA accepts PKCS#8 or PKCS#1, and P-256 accepts PKCS#8.
@@ -226,10 +215,10 @@ The [execution contract](execution.md#connection-memory) describes the locked re
 The host injects `Authorization: Bearer` into the API request.
 For every authentication type, an API 401 or 403 causes the host to reload the connection fact and refresh the credential.
 If the connection is active, the host sends the request once more with the current credential.
-Concurrent rejections of the same cached value share the refresh.
+Concurrent rejections of the same cached credential share the reload.
 For OAuth2, the host also refreshes a rejected token if the generation stays the same.
 If that token refresh fails, the guest receives the first API response.
-A second 401 or 403 returns to the guest and removes the cached OAuth2 token.
+The host returns a second 401 or 403 to the guest.
 A token failure before any API request returns `credential-unavailable` without the token endpoint's response body.
 The guest receives no credential. The workflow queue owns other retries.
 
@@ -273,6 +262,9 @@ Raw-socket admission owns a separate, stricter address policy.
 
 The current contract is `wasmcloud:blobstore@0.1.0`, implemented through `object_store`.
 The environment owns endpoint, container, and prefix.
+An S3 endpoint must be an HTTP or HTTPS origin.
+The S3 client refuses private and special addresses, including any DNS result in those ranges.
+The client does not follow redirects.
 The guest supplies a key relative to that prefix.
 Path confinement refuses a `..` segment without refusing a harmless substring.
 Key construction does not double a separator.
@@ -280,20 +272,15 @@ Key construction does not double a separator.
 A write commits only after bounded intake establishes a complete body.
 Guest writes and native file uploads accept at most 64 MiB.
 Native uploads stream through multipart storage and cancel upload tasks on cancellation or deadline expiry.
-Remote abort attempts share the original invocation deadline. Bucket lifecycle cleanup removes remaining incomplete uploads.
+Remote abort attempts share the original invocation deadline.
 Guest effects and native file operations share their caller's absolute deadline.
 Native HTTP file requests use the host's 30-second limit.
 Storage clients cap requests and retries at that limit. The caller timeout enforces any earlier invocation deadline.
-The collector lists live and staged objects beneath the environment's file prefix.
-Collection has no invocation deadline. Client request and retry limits bound each maintenance request.
-Its storage API promotes staging with a metadata row and removes staging without a row after 90 seconds.
-The host must supply the catalog lookup before it calls that API.
-Bucket creation installs a [one-day rule for incomplete multipart uploads](../operations/gcp.md#2-project-resources).
 A storage handle retains its connection generation.
 Each operation reads the connection status before calling storage. It refuses an inactive connection or a changed generation.
 The blobstore plugin shares storage clients by connection and generation in a bounded cache.
 Each project retains one plugin for guest access and file routes across resident releases.
-Range reads fetch only the requested bytes.
+The host limits each guest read range to the object size and refuses ranges above 64 MiB.
 A partial stream, over-limit body, or cancellation cannot publish a partial object.
 The contract's own error variants carry backend failures.
 
@@ -339,34 +326,40 @@ It can publish and subscribe under its own key-based inbox prefix. It publishes 
 Each environment has its own account for project events and for the host group's data user.
 The system database stores the environment's limits. The defaults are 64 connections, 2,000 consumers per stream, and 10,000 subscriptions per connection.
 The account and server both default to a 1 MiB message limit. The account allows unlimited total data.
-Each project adds two stream slots and 512 MiB of file storage to the account. JetStream memory storage is zero for environment accounts.
+Each project adds capacity for two streams and 512 MiB of file storage to the account. JetStream memory storage is zero for environment accounts.
 Identity reserves file storage across environments in a short SQL transaction.
 Identity publishes the signed account revision after commit and keeps the previous reservation until the resolver acknowledges a decrease.
 The account contains all the environment's project streams. Accounts exchange no imports or exports.
 
-The environment worker creates the shared host credentials and each project's CDC credential as Secrets in the environment namespace.
+The environment boundary chart owns the shared host Secrets and one CDC Secret for the environment.
+The worker writes each project's credential to `<project>.creds` before it starts the reader. Each reader mounts its project's key as `user.creds`.
 A CDC credential can publish to its own project's event subjects.
 Stream administration and recovery Jobs keep their keys and credentials in memory.
 Identity limits each Job JWT to the verified Job deadline.
 A recovery JWT grants stream information and message reads for the Job's project.
 Each JWT authorizes its own reply inbox.
 
-Identity records project user public keys in `identity.nats_user`.
-Project deactivation revokes those keys. Identity publishes the revocations in the retained account JWT.
-Environment deactivation keeps the namespace, account and streams and blocks new credentials.
+Identity records the public keys of shared host users and project users in `identity.nats_user`.
+Project deactivation revokes its project user keys. The Secret keeps the revoked credential until the next apply for that project replaces it.
+The account key and shared host credentials stay when the last project deactivates.
 
-The host group mounts shared data credentials and separate credentials for its `workflow` and `ingress` bindings and native workflow client.
-Bindings use `workloadConfig: deny` and narrow access to the application's project stream and subjects.
+Environment deactivation revokes all recorded user keys for that environment and blocks new credentials.
+An issued `StreamAdmin` credential remains valid until its Job deadline.
+Identity publishes project and environment revocations in the retained account JWT. The environment keeps its namespace and streams.
+After reactivation, apply the environment again to replace revoked credentials.
+
+The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
+The NATS plugin sets `workloadConfig: deny`.
+The `workflow` binding limits access to the application's project stream and subjects.
 The NATS HTTP monitor binds to loopback.
 
-Delivery is at least once for application handlers.
+The workflow service acknowledges admitted data change messages and ends delivery on permanent refusals.
 
 ## Org password login
 
 `POST /password/session` accepts an org audience in `aud` and performs one password check.
 An active user with an active membership in that org receives one RFC 9068 access token.
 Identity reads no application roles and opens no project database connection for login or renewal.
-Session target declarations and the environment discovery route are removed.
 Identity returns tokens in JSON. The web proxy owns the browser cookies.
 For unsafe requests with a session cookie, the proxy checks `Sec-Fetch-Site` or, if that header is absent, compares `Origin` with `Host`.
 The [execution page](execution.md#caller-authentication) owns the token profile and renewal bounds.
@@ -386,41 +379,20 @@ Use `pat.revoke` with `project`, `env`, and `token_prefix` to revoke one token.
 
 ## Registry credentials
 
-A release-backed host takes exactly one registry credential: `--registry-auth-file` or `--registry-token-metadata`.
-With `--registry-auth-file`, server pulls read one explicitly configured projected credential file.
-For pulls and pushes, the file must have an exact registry authority entry.
-An explicit empty entry, `{"auths":{"<registry>":{}}}`, allows anonymous access.
-An authenticated entry must contain a plaintext username and password.
-A missing or partial entry causes the reader to refuse the request.
-It does not consult `DOCKER_CONFIG`, invoke helpers, normalize Docker Hub names, or accept identity tokens and base64-only entries.
-With `--registry-token-metadata`, the host reads no credential file.
-Each pull gets its credential from the shared pod metadata service and sends it as the password of `oauth2accesstoken`.
-Registry, GCS and KMS share that service's token and account email.
-The service serializes token refreshes and stops reusing a token thirty seconds before expiry.
-Each pull builds a new upstream registry client because that client remembers its first credential.
-The server's host is `GCE_METADATA_HOST` when it is set, as Google's client libraries read it, and `metadata.google.internal` otherwise.
+The environment chart sets `DOCKER_CONFIG` to `/etc/wamn/registry` on the host.
+If `registryTokenMetadata` is `true`, the chart mounts the `wamn-registry-helper` ConfigMap there.
+If it is `false`, the chart mounts the `wamn-registry-pull` Secret and exposes its `.dockerconfigjson` key as `config.json`.
+
+The ConfigMap sets the registry's `credHelpers` value to `wamn` in `config.json`.
+For that registry, wash-runtime calls `docker-credential-wamn get`.
+The helper reads an access token from the GKE metadata server and returns it as the password for `oauth2accesstoken`.
+The ConfigMap contains no credentials. [Credential helper source](../../crates/oci/src/bin/docker-credential-wamn.rs)
+
+`wamn publish` and source-based `wamn deploy` read `WAMN_REGISTRY_AUTH_FILE`.
 The registry credential module owns the file and metadata readers. [Source](../../crates/oci/src/package_artifact/registry_credentials.rs)
 The artifact crate also owns the shared registry client configuration, trust roots and release artifact transfer.
 Platform endpoint calls share its Hyper client. They use explicit trust, bounded bodies and request deadlines, without proxies or redirects.
 The upstream transports inside `oci-client` and `object_store` stay with those libraries.
 
-The host image also carries [`docker-credential-wamn`](../../crates/oci/src/bin/docker-credential-wamn.rs), a Docker credential helper for wash-runtime's own pulls.
-It answers `get` with the same token function, and supports no other command.
-A `config.json` that names it under `credHelpers` holds no credential.
-
 Client certificate loading and OCI transfer retain their WAMN artifact contracts.
 The [native alignment page](native-alignment.md) names the conditions for replacing those native adapters.
-
-- The kind clusters keep the projected docker configuration file for their in-cluster registry. Only the GKE host changes.
-
-- The operator verbs of `wamn` (`push-package`, `publish-release`, the delivery verbs) keep `--registry-auth-file`. They run by hand, outside the cluster.
-
-- A host that is set up for the metadata server and cannot get a token refuses the pull with a named outcome. It never falls back to an anonymous pull.
-
-The host gets its registry token from the GKE metadata server: `GET http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token` with `Metadata-Flavor: Google`. The token is the `access_token` field. The registry credential is `oauth2accesstoken` and that token, the form Artifact Registry accepts and the CronJob writes today. The shared metadata service supplies the token. It never writes tokens to a file or a log.
-
-A ConfigMap mounted at `DOCKER_CONFIG` holds `{"credHelpers":{"us-central1-docker.pkg.dev":"wamn"}}`. The ConfigMap holds no credential. wash-runtime runs the helper at each pull.
-
-- The host's existing Google service account, `wamn-blob`, gets `roles/artifactregistry.reader` on repository `wamn`. A pod has one Workload Identity binding, and the host needs both roles. The name `wamn-blob` now understates the account. Renaming it is not this finding.
-
-- `wamn-edge`. It pulls nothing from a registry.

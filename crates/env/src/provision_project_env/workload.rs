@@ -13,13 +13,8 @@ pub fn connections(
     WorkloadRoleFamily::ALL
         .into_iter()
         .map(|family| {
-            let mut connection = owner.clone();
-            connection.username = family.login_name().parse()?;
-            connection.credentials.name = wamn_registry::name::project_login_certificate(
-                &connection.database,
-                connection.username.as_str(),
-            );
-            Ok((family, connection))
+            let login = family.login_name().parse()?;
+            Ok((family, owner.clone().with_login(login)))
         })
         .collect()
 }
@@ -49,7 +44,6 @@ pub fn configuration_values(
         "app.json".into(),
         json!({
             "compiled":login(WorkloadRoleFamily::App)?,
-            "dynamic":login(WorkloadRoleFamily::Query)?,
         })
         .to_string()
         .into(),

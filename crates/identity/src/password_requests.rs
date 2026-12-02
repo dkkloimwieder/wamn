@@ -17,6 +17,7 @@ use wamn_authentication::identity_error::IdentityError;
 #[derive(Debug, Clone, Copy)]
 pub enum Attempt<'a> {
     Source(IpAddr),
+    Control(&'a OrgId),
     Enrollment(&'a PrincipalId),
     Login(&'a str),
     Recovery(&'a str),
@@ -35,6 +36,11 @@ pub async fn admit(
             };
             let key = format!("source:{source}");
             store.admit(issuer, &[("global", 120), (&key, 20)]).await
+        }
+        Attempt::Control(org) => {
+            store
+                .admit(issuer, &[(&format!("control:{org}"), 120)])
+                .await
         }
         Attempt::Enrollment(principal) => {
             store
@@ -98,8 +104,7 @@ pub async fn invite(
         .await
         .map_err(|_| DeliveryFailure::Unavailable)?
         .ok_or(DeliveryFailure::UnknownPrincipal)?;
-    let actor = PlatformComponent::IdentityService.principal_id();
-    match issue_invitation(store.0, &actor, principal).await {
+    match issue_invitation(store.0, PlatformComponent::IdentityService, principal).await {
         Ok(token) => Ok(AddressedInvitation { email, token }),
         Err(error) => Err(DeliveryFailure::Refused {
             error,
@@ -119,13 +124,17 @@ pub async fn recover<'email>(
         .await
         .map_err(|_| DeliveryFailure::Unavailable)?
         .ok_or(DeliveryFailure::UnknownPrincipal)?;
-    let actor = PlatformComponent::IdentityService.principal_id();
-    issue_reset(store.0, &actor, &principal, email)
-        .await
-        .map_err(|error| DeliveryFailure::Refused {
-            error,
-            email: Cow::Borrowed(email),
-        })
+    issue_reset(
+        store.0,
+        PlatformComponent::IdentityService,
+        &principal,
+        email,
+    )
+    .await
+    .map_err(|error| DeliveryFailure::Refused {
+        error,
+        email: Cow::Borrowed(email),
+    })
 }
 
 /// Persistence of the terminal delivery decision failed.

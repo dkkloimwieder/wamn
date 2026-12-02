@@ -1,9 +1,9 @@
-//! Platform authentication for protected routes.
+//! Platform route admission and authentication.
 //!
-//! The route plugin resolves each
-//! attachment and its policy. For a policy that names a credential it calls
-//! [`PlatformRouteAuthenticator`]. That authenticator verifies a PAT through
-//! its project database, or an access token through the configured issuer.
+//! The route plugin calls [`PlatformRouteAuthenticator`] to check admission.
+//! For a policy that names a credential, it calls the authenticator again.
+//! The authenticator verifies a PAT through its project database.
+//! It verifies an access token through the configured issuer.
 //! It reads authorization from the project database. Signature policies verify the
 //! raw body with the bound connection credential and return its active principal.
 
@@ -16,9 +16,9 @@ use sha2::Sha256;
 use tracing::Instrument as _;
 use wamn_app::ingress::{
     AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialType, Header,
-    RouteAuthenticator, RouteCredential, authentication_unavailable, required_bearer_token,
-    route_credential, signature_unauthorized, unauthorized,
+    RouteAuthenticator, authentication_unavailable, signature_unauthorized, unauthorized,
 };
+use wamn_identity_protocol::PAT_TOKEN_PREFIX;
 use wamn_identity_protocol::secret::PatToken;
 
 use crate::access_token::AccessTokenVerifier;
@@ -26,78 +26,26 @@ use crate::authorization::{Authorization, held_grants};
 use wamn_connection::connection_facts::ConnectionFacts;
 use wamn_connection::connection_memory::ConnectionStatus;
 
-/// The application host's read of its project and env admission status
-/// (docs/architecture/execution.md#routing-and-availability): its row of
-/// `platform.env`, as `wamn_app`, kept in the host's [auth
-/// memory](wamn_authority::auth_cache).
-pub struct EnvStatusReader {
-    postgres: Arc<Authorization>,
-}
-
-impl std::fmt::Debug for EnvStatusReader {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("EnvStatusReader")
-            .finish_non_exhaustive()
-    }
-}
-
-impl EnvStatusReader {
-    pub fn new(postgres: Arc<Authorization>) -> Self {
-        Self { postgres }
-    }
-}
-
-#[async_trait::async_trait]
-impl wamn_app::ingress::EnvStatus for EnvStatusReader {
-    async fn inactive(
-        &self,
-        project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> anyhow::Result<bool> {
-        let target = wamn_registry::ProjectEnvKey::triple(project_env_key);
-        self.postgres
-            .env_inactive(&target.project, project_env_key)
-            .await
-    }
-}
-
-/// The host's authentication authority for PAT, session and signed requests.
+/// The host's admission and authentication authority for application routes.
 #[derive(Debug)]
 pub struct PlatformRouteAuthenticator {
     postgres: Arc<Authorization>,
-    connection_cache: Option<Arc<dyn wamn_connection::connection_facts::ConnectionCache>>,
     verifier: Option<AccessTokenVerifier>,
 }
 
 impl PlatformRouteAuthenticator {
     /// Bind a host to its authorization store and configured issuer.
     pub fn new(postgres: Arc<Authorization>, verifier: Option<AccessTokenVerifier>) -> Self {
-        Self {
-            postgres,
-            connection_cache: None,
-            verifier,
-        }
-    }
-
-    pub fn with_connection_cache(
-        mut self,
-        cache: Arc<dyn wamn_connection::connection_facts::ConnectionCache>,
-    ) -> Self {
-        self.connection_cache = Some(cache);
-        self
+        Self { postgres, verifier }
     }
 
     fn connection_facts(
         &self,
         project: &wamn_registry::ProjectEnvKey,
     ) -> Result<Arc<ConnectionFacts>, AuthRejection> {
-        Arc::clone(
-            self.connection_cache
-                .as_ref()
-                .ok_or_else(authentication_unavailable)?,
-        )
-        .project_facts(project)
-        .map_err(|_| authentication_unavailable())
+        Arc::clone(&self.postgres)
+            .project_facts(project)
+            .map_err(|_| authentication_unavailable())
     }
 
     async fn authenticate_signature(
@@ -231,6 +179,13 @@ struct SignatureHmac {
 
 #[async_trait::async_trait]
 impl RouteAuthenticator for PlatformRouteAuthenticator {
+    async fn inactive(&self, target: &wamn_registry::ProjectEnvKey) -> anyhow::Result<bool> {
+        let coordinate = wamn_registry::ProjectEnvKey::triple(target);
+        self.postgres
+            .env_inactive(&coordinate.project, target)
+            .await
+    }
+
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,
@@ -265,7 +220,7 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
                 None,
             )));
         }
-        if request.policy == AttachmentAuthPolicy::None {
+        if *request.policy == AttachmentAuthPolicy::None {
             return Ok(None);
         }
         let token = match route_credential(&request)? {
@@ -314,18 +269,19 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
                 }
             }
             // A service receives its roles through `wamn grant-role`.
-            let permissions = self
+            let grants = self
                 .postgres
-                .user_operation_permissions(project, target, &principal.principal)
+                .principal_grants(project, target, &principal.principal)
                 .instrument(tracing::info_span!("wamn.auth.permissions"))
                 .await
                 .map_err(|error| {
                     tracing::warn!(error = %error, "route operation grants unavailable");
                     authentication_unavailable()
                 })?;
-            if std::time::SystemTime::now() >= principal.deadline {
+            if !grants.active || std::time::SystemTime::now() >= principal.deadline {
                 return Err(unauthorized());
             }
+            let permissions = held_grants(&grants);
             let active_role = permissions.pat_role();
             Ok(Some(AuthenticatedCaller::new(
                 attachment_id.clone(),
@@ -382,5 +338,93 @@ impl ControlRouteAuthenticator {
             HashSet::default(),
             None,
         ))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RouteCredential<'a> {
+    /// An RFC 9068 access token.
+    Session(&'a str),
+    /// A personal access token.
+    Pat(&'a str),
+}
+
+/// Hand-written so a debug print never shows the token.
+impl std::fmt::Debug for RouteCredential<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Session(_) => formatter.write_str("Session"),
+            Self::Pat(_) => formatter.write_str("Pat"),
+        }
+    }
+}
+
+/// Select one bearer credential from the route policy and the PAT prefix.
+fn route_credential<'a>(
+    request: &AuthenticationRequest<'a>,
+) -> Result<RouteCredential<'a>, AuthRejection> {
+    let policy = request.policy;
+    if matches!(policy, AttachmentAuthPolicy::Signature { .. }) {
+        return Err(signature_unauthorized());
+    }
+    let token = required_bearer_token(request.headers)?;
+    if policy.allows_pat() && (!policy.allows_session() || token.starts_with(PAT_TOKEN_PREFIX)) {
+        return Ok(RouteCredential::Pat(token));
+    }
+    if policy.allows_session() {
+        return Ok(RouteCredential::Session(token));
+    }
+    Err(unauthorized())
+}
+
+/// Extract one standard bearer presentation without exposing why it failed.
+fn bearer_token(headers: &[Header]) -> Option<&str> {
+    let mut values = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("authorization"));
+    let value = values.next()?.value.as_str();
+    if values.next().is_some() {
+        return None;
+    }
+    let mut fields = value.split_ascii_whitespace();
+    let scheme = fields.next()?;
+    let token = fields.next()?;
+    (scheme.eq_ignore_ascii_case("bearer") && fields.next().is_none()).then_some(token)
+}
+
+/// The one standard bearer token, or the opaque refusal.
+fn required_bearer_token(headers: &[Header]) -> Result<&str, AuthRejection> {
+    bearer_token(headers).ok_or_else(unauthorized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_parsing_has_one_success_shape_and_one_opaque_refusal_class() {
+        let header = |name: &str, value: &str| Header {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        assert_eq!(
+            bearer_token(&[header("Authorization", "bEaReR secret")]),
+            Some("secret")
+        );
+        for refused in [
+            vec![],
+            vec![header("authorization", "Basic secret")],
+            vec![header("authorization", "Bearer")],
+            vec![header("authorization", "Bearer secret extra")],
+            vec![
+                header("authorization", "Bearer first"),
+                header("Authorization", "Bearer second"),
+            ],
+        ] {
+            let rejection = required_bearer_token(&refused)
+                .expect_err("every malformed bearer presentation refuses");
+            assert_eq!(rejection.status, 401);
+            assert_eq!(rejection.code, "unauthorized");
+        }
     }
 }

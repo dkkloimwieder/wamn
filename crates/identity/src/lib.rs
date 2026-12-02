@@ -9,7 +9,6 @@ pub mod nats;
 pub mod password;
 pub mod password_login;
 pub mod password_requests;
-pub mod platform_login;
 pub mod principal;
 pub mod service;
 pub mod session_exchange;

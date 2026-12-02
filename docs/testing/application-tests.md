@@ -30,7 +30,7 @@ The installed-schema observer does not assert production schema-admission enforc
 ## Committed events
 
 Deliver a routable poison event that blocks its handler, followed by an independent valid event.
-The materializer acknowledges each event after it admits the run, so the poison retries happen in the workflow queue, not in the broker.
+The workflow service acknowledges an event after it admits the run. It retries eligible handler errors within the same run.
 Observe the blocked handler and the result of the valid event within the time bound.
 Inspect the actual source, registration, consumer drainage, business state, and resource restoration.
 Payload recovery is limited by source retention.
@@ -40,8 +40,8 @@ These outcomes require stated recovery assumptions and do not promise immediate 
 
 The platform fixture journeys observe stamps and the log through deployed routes.
 
-- The [request path journey](../../tests/journeys/tests/request_path.rs) checks that each caller's identity reaches the row and history stamps.
-- The [application route journey](../../tests/journeys/tests/app_routes_kind.rs) checks that overlay inserts inherit actor stamps and that a role without the list permission cannot read the feed.
+- The [request path journey](../../tests/journey-tests/tests/request_path.rs) checks that each caller's identity reaches the row and history stamps.
+- The [application route journey](../../tests/journey-tests/tests/app_routes_kind.rs) checks that overlay inserts inherit actor stamps and that a role without the list permission cannot read the feed.
 
 See [database tests](database-tests.md#record-history) for the fixture rules and limits.
 
@@ -60,7 +60,7 @@ Retain these observations through generated and application-owned operator code:
 - Pending submissions block a second submission, and allowed retries preserve the captured command body exactly while rebuilding authorization headers.
 - A direct claim-backed route permits captured retry, while a composed route offers refresh with a warning about repeated effects.
 - Compare first-attempt authorization refusal with retry refusal after uncertainty, which must retain the captured intent and its uncertainty.
-- Confirmed partial completion shows the committed result and failure, spends the submission, and prevents whole-command resubmission.
+- A reply that reports partial completion makes the platform UI report an unknown result.
 - Unknown errors, malformed responses, and transport failures do not become editable refusals.
 - Target replacement resets data-dependent state and blocks submissions even when generated contracts are unchanged.
 - An intact previous target remains usable after failed replacement, while an invalidated target remains unavailable until matching activation succeeds.

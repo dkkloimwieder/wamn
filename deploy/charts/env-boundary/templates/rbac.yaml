@@ -1,0 +1,78 @@
+{{- define "wamn-env-boundary.roleBinding" -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: {{ .name | quote }}, namespace: {{ .namespace | quote }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ .name | quote }}}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .account | quote }}
+    namespace: {{ .accountNamespace | quote }}
+{{- end }}
+{{- $namespace := .Values.namespace }}
+{{- $worker := .Values.workerAccount }}
+{{- $storage := .Values.storageNamespace }}
+{{- $manage := list "get" "list" "watch" "create" "update" "patch" "delete" | toJson }}
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: {{ $worker | quote }}, namespace: {{ $namespace | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: {{ $worker | quote }}, namespace: {{ $namespace | quote }}}
+rules:
+  - {apiGroups: [""], resources: [secrets], verbs: [get]}
+  - {apiGroups: [""], resources: [secrets], resourceNames: {{ required "Set natsUserSecrets." .Values.natsUserSecrets | toJson }}, verbs: [patch]}
+  - {apiGroups: [""], resources: [configmaps, services, serviceaccounts], verbs: {{ $manage }}}
+  - {apiGroups: [""], resources: [pods, events, pods/log], verbs: [get, list, watch]}
+  - {apiGroups: [apps], resources: [deployments, replicasets, statefulsets], verbs: {{ $manage }}}
+  - {apiGroups: [batch], resources: [jobs], verbs: {{ $manage }}}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], verbs: {{ $manage }}}
+  - {apiGroups: [postgresql.cnpg.io], resources: [clusters, databases, publications, scheduledbackups], verbs: {{ $manage }}}
+  - {apiGroups: [barmancloud.cnpg.io], resources: [objectstores], verbs: {{ $manage }}}
+  - {apiGroups: [cert-manager.io], resources: [certificates, issuers], verbs: {{ $manage }}}
+  - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: {{ $manage }}}
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: {{ $manage }}}
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloadreplicasets], verbs: [get]}
+  - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list]}
+---
+{{ include "wamn-env-boundary.roleBinding" (dict "name" $worker "namespace" $namespace "account" $worker "accountNamespace" $namespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: wamn-identity-job-reader, namespace: {{ $namespace | quote }}}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [get]}
+  - {apiGroups: [batch], resources: [jobs], verbs: [get]}
+---
+{{ include "wamn-env-boundary.roleBinding" (dict "name" "wamn-identity-job-reader" "namespace" $namespace "account" "identity" "accountNamespace" .Values.platformNamespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: wamn-control-operations, namespace: {{ $namespace | quote }}}
+rules:
+  - {apiGroups: [""], resources: [secrets], resourceNames: [{{ .Values.oauthSecret | quote }}], verbs: [get]}
+  - {apiGroups: [batch], resources: [jobs], verbs: [create, get, patch, delete]}
+  - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+  - {apiGroups: [""], resources: [pods/log], verbs: [get]}
+  - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
+  - {apiGroups: [apps], resources: [deployments], verbs: [get, list, watch]}
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: [get, list, watch]}
+---
+{{ include "wamn-env-boundary.roleBinding" (dict "name" "wamn-control-operations" "namespace" $namespace "account" .Values.controlAccount "accountNamespace" .Values.org) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: wamn-helm-releases, namespace: {{ $storage | quote }}}
+rules:
+  - {apiGroups: [""], resources: [secrets], verbs: [get, list, create, update, delete]}
+---
+{{ include "wamn-env-boundary.roleBinding" (dict "name" "wamn-helm-releases" "namespace" $storage "account" $worker "accountNamespace" $namespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: wamn-helm-project-bindings, namespace: {{ $storage | quote }}}
+rules:
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [rolebindings], verbs: {{ $manage }}}
+  - {apiGroups: [rbac.authorization.k8s.io], resources: [roles], verbs: [get, list, watch, create, patch, delete]}
+---
+{{ include "wamn-env-boundary.roleBinding" (dict "name" "wamn-helm-project-bindings" "namespace" $storage "account" $worker "accountNamespace" $namespace) }}

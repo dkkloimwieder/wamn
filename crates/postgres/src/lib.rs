@@ -1,5 +1,6 @@
 //! Verified PostgreSQL connections from explicit component configuration.
 
+mod acl_roles;
 pub mod advisory_lock;
 mod connection_guard;
 mod connection_options;
@@ -13,25 +14,28 @@ pub mod package_migrations;
 pub mod platform_identity;
 pub mod provisioning_transaction;
 
-pub use platform_identity::{bind_platform_principal, bind_platform_principal_sql};
+pub use acl_roles::{ensure_acl_roles_sql, role_bootstrap_lock_sql};
+pub use platform_identity::{
+    bind_platform_identity, bind_platform_principal, bind_platform_principal_sql,
+};
 
 pub use connection_guard::ConnectionGuard;
 pub use connection_options::{
-    ConnectionInput, IdentityMismatch, configuration, connect, connect_options,
-    database_configuration, identity, mounted_options, pool, read_connection_config, read_password,
-    require_identity,
+    ConnectionInput, connect, connect_options, database_configuration, identity, pool,
+    read_connection_config,
 };
 pub use executor::{
     ExecutorOpenError, open_executor_read, open_executor_transaction, run_executor_transaction,
 };
 
 mod sql_error;
-pub use sql_error::{connection_lost, map_pg_error, postgres_error_detail};
+pub use sql_error::{SqlError, connection_lost, map_pg_error, postgres_error_detail};
 
 mod transaction_identity;
 pub use transaction_identity::{
-    BoundIdentity, TransactionIdentity, bind_transaction_identity, prepare_identity,
-    transaction_identity_sql,
+    BoundIdentity, SessionIdentity, TransactionIdentity, bind_transaction_identity,
+    grant_identity_surface_sql, prepare_identity, record_history_sql, transaction_identity_sql,
+    valid_runner, valid_schema,
 };
 
 mod checkout;
@@ -42,7 +46,7 @@ pub use checkout::CheckoutError;
 pub use host_project::HostProject;
 pub use pool::{
     ClassCredentials, CredentialProvider, Object, ProjectConfig, ProjectPool, ResolvedCredential,
-    StaticCredentialProvider, WamnPostgres, WamnPostgresConfig, destroy_connection,
+    StaticCredentialProvider, WamnPostgres, destroy_connection,
 };
 
 mod registry;
@@ -57,5 +61,10 @@ pub const ENV_LOCK_SQL: &str =
 pub const ENV_TRANSACTION_LOCK_SQL: &str =
     "SELECT pg_try_advisory_xact_lock(hashtextextended('wamn-env/' || $1 || '/' || $2, 0))";
 
-/// Migration history table in the registry schema.
-pub const REGISTRY_HISTORY_TABLE: &str = "registry._sqlx_migrations";
+/// Take a transaction advisory lock for the text key in `$1`.
+pub const TEXT_TRANSACTION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+
+/// Text key for package and project schema changes in this database.
+pub fn package_lock_key(database: &str) -> String {
+    format!("wamn.package.data-access:{database}")
+}

@@ -12,19 +12,42 @@ Each project's ScheduledBackup uses that cadence. Each ObjectStore uses that ret
 Omit `database.backup` to leave backups disabled for the environment.
 
 Set `postgres.backup.endpoint`, `postgres.backup.bucket`, and `postgres.backup.secret` in the installation values before enabling backups.
-These values have no defaults. Epic 10 supplies them during installation.
-The named Secret must be present in the project's org namespace with keys `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
+These values have no defaults.
+After a platform upgrade that changes these values, rerun `wamn env create --env env.yaml` before you apply the environment.
+The named Secret must be present in the project's environment namespace with keys `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
+Make sure that network policy allows the database Pods to reach the backup endpoint.
 Clusters share the bucket. Each project generation uses its own prefix at `s3://<bucket>/wal/<cluster>`.
+
+## Recover authority after a system database restore
+
+A backup can restore `identity.project_authority_version` to older values. Project databases skip authority changes with versions older than those they store.
+
+Before you restore the system database, pause application traffic in each affected environment.
+After the system database restore, keep control stopped while you clear the project authority versions.
+
+1. Connect to each project database as its owner, `wamn_migration`.
+2. Delete all rows from the authority version table in each project database.
+
+   ```sql
+   DELETE FROM platform.user_authority_version;
+   ```
+
+3. Start control with access for the operator only.
+4. Run `wamn env apply --env env.yaml` for each affected environment.
+5. When all environment apply commands succeed, reopen control to normal traffic.
+6. Resume application traffic.
+
+Environment apply fills the project version tables from the restored system database.
 
 ## Restore to a separate Cluster
 
 CloudNativePG loads a base backup and replays WAL to the time you choose.
 This recovers the project database and PostgreSQL roles in a separate Cluster.
-During a row copy, the live endpoint stays at `<cluster>-rw.<org>.svc.cluster.local:5432`.
+During a row copy, the live endpoint stays at `<cluster>-rw.<org>--<env>.svc.cluster.local:5432`.
 
 Use the project chart version from the live release.
 In this example, the org is `acme` and the environment is `prod`.
-Helm stores the release in `wamn-helm-acme`. The chart puts the resources in `acme`.
+Helm stores the release in `wamn-helm-acme--prod`. The chart puts the resources in `acme--prod`.
 Set `project_release` to the live project release name, which starts with `e-prod-`.
 Read the project database name from `database.name` and the Cluster name from `cluster.name`.
 The Cluster name is `wamn-pg-` followed by the first 32 hex characters of the database name's SHA-256 hash.
@@ -34,7 +57,9 @@ Pass only the source `cluster` values to the recovery release.
 set -euo pipefail
 umask 077
 org=acme
-helm_namespace="wamn-helm-${org}"
+env=prod
+namespace="${org}--${env}"
+helm_namespace="wamn-helm-${namespace}"
 project_release='<live-project-release>'
 helm get values "$project_release" --namespace "$helm_namespace" --output json > project-values.json
 project_database="$(jq -er '.database.name' project-values.json)"
@@ -51,7 +76,7 @@ It also creates `<cluster>-restore-backup` as the ScheduledBackup for the recove
 Make sure that the recovery prefix is empty before you reuse the recovery Cluster name.
 
 The recovery release supplies no NetworkPolicies.
-In an org with default-deny rules, arrange temporary network access for the recovery pods before you install the release.
+In an environment with default-deny rules, arrange temporary network access for the recovery pods before you install the release.
 Allow access to object storage.
 Allow access from the CloudNativePG operator.
 If the recovery Cluster has multiple instances, allow replication between its pods.
@@ -62,9 +87,9 @@ Wait for the recovery Cluster to report Ready.
 
 ```bash
 helm install "$restore_release" deploy/charts/project --namespace "$helm_namespace" --server-side=true \
-  -f restore-values.json --set-string "namespace=$org" \
+  -f restore-values.json --set-string "namespace=$namespace" \
   --set-string recovery.targetTime=2026-11-18T12:00:00Z
-kubectl -n "$org" wait --for=condition=Ready "cluster/$restored_cluster" --timeout=30m
+kubectl -n "$namespace" wait --for=condition=Ready "cluster/$restored_cluster" --timeout=30m
 ```
 
 ## Copy rows back to the live database
@@ -73,17 +98,17 @@ Read the `uri` key from the Secret `<cluster>-restore-superuser`.
 The URI connects as `postgres` through the recovery Cluster's `<cluster>-restore-rw` service. [CloudNativePG connection Secrets](https://cloudnative-pg.io/docs/1.28/applications/)
 
 Use a local port forward to reach that service.
-In a second terminal, set `org` and `restored_cluster` to the same values.
+In a second terminal, set `namespace` and `restored_cluster` to the same values.
 Leave the port forward running while you dump the data.
 
 ```bash
-kubectl -n "$org" port-forward "svc/${restored_cluster}-rw" 15432:5432
+kubectl -n "$namespace" port-forward "svc/${restored_cluster}-rw" 15432:5432
 ```
 
 In your first terminal, use the project database name in the URI.
 
 ```bash
-restored_uri="$(kubectl -n "$org" get secret "${restored_cluster}-superuser" \
+restored_uri="$(kubectl -n "$namespace" get secret "${restored_cluster}-superuser" \
   -o jsonpath='{.data.uri}' | base64 -d)"
 restored_userinfo="${restored_uri#*://}"
 restored_userinfo="${restored_userinfo%@*}"
@@ -110,7 +135,7 @@ If the table has audit triggers, start `merge-widget.sql` with the statement bel
 Use the operator's principal ID from the live `platform."user"` table.
 
 ```sql
-INSERT INTO platform.tx_identity (principal_id, role, application, operation)
+INSERT INTO platform.tx_identity (principal_id, role, app, operation)
 VALUES ('<operator-principal-id>'::uuid, '', '', 'admin:restore');
 ```
 
@@ -121,7 +146,7 @@ The temporary load and the merge run in one transaction. [CloudNativePG local au
 
 ```bash
 cat widget.sql merge-widget.sql |
-  kubectl -n "$org" exec -i "svc/${cluster}-rw" -c postgres -- \
+  kubectl -n "$namespace" exec -i "svc/${cluster}-rw" -c postgres -- \
     psql -X --username=postgres --dbname="$project_database" --set=ON_ERROR_STOP=1 \
     --single-transaction \
     --command='CREATE TEMP TABLE recovery_widget AS SELECT * FROM inventory.widget WITH NO DATA' \
@@ -135,10 +160,7 @@ Make sure that the live database contains the expected rows before you resume wr
 `wamn env deactivate-project ORG/ENV/PROJECT` keeps the Cluster and ObjectStore for a manual dump.
 The next `wamn env apply` creates a new database generation with a new Cluster.
 When you no longer need the kept data, run `wamn env deactivate-project ORG/ENV/PROJECT --data`.
-The command removes the kept resources and lists each one it deletes.
-If you already applied the environment again, `--data` also deletes the new generation.
-
-If the Cluster is already gone, the command cannot find its ObjectStore, so delete it by name with `kubectl -n "$org" delete objectstore.barmancloud.cnpg.io "${cluster}-store" --ignore-not-found`.
+If an older instance's Cluster is gone, its other kept resources remain.
 
 ## Recover after total loss of the live Cluster
 
@@ -161,7 +183,7 @@ If the Cluster is already gone, the command cannot find its ObjectStore, so dele
 4. Apply the environment file. This creates a new generation with a new database, Cluster, archive prefix, login Secrets, and CDC slot.
 
    ```bash
-   wamn env apply env.yaml
+   wamn env apply --env env.yaml
    ```
 
 5. Load the dump into the new project database with `pg_restore`.
@@ -179,18 +201,18 @@ If the Cluster is already gone, the command cannot find its ObjectStore, so dele
    trap 'rm -r -- "$new_tls"' EXIT
    (
      umask 077
-     kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.tls\.crt}' | base64 -d > "$new_tls/tls.crt"
-     kubectl -n "$org" get secret "$new_login_secret" --output jsonpath='{.data.tls\.key}' | base64 -d > "$new_tls/tls.key"
-     kubectl -n "$org" get secret "${new_cluster}-ca" --output jsonpath='{.data.ca\.crt}' | base64 -d > "$new_tls/ca.crt"
+     kubectl -n "$namespace" get secret "$new_login_secret" --output jsonpath='{.data.tls\.crt}' | base64 -d > "$new_tls/tls.crt"
+     kubectl -n "$namespace" get secret "$new_login_secret" --output jsonpath='{.data.tls\.key}' | base64 -d > "$new_tls/tls.key"
+     kubectl -n "$namespace" get secret "$new_login_secret" --output jsonpath='{.data.ca\.crt}' | base64 -d > "$new_tls/ca.crt"
    )
-   new_db_uri="host=${new_cluster}-rw.${org}.svc.cluster.local hostaddr=127.0.0.1 port=15433 dbname=$new_database user=$new_user sslmode=verify-full sslcert='$new_tls/tls.crt' sslkey='$new_tls/tls.key' sslrootcert='$new_tls/ca.crt'"
+   new_db_uri="host=${new_cluster}-rw.${namespace}.svc.cluster.local hostaddr=127.0.0.1 port=15433 dbname=$new_database user=$new_user sslmode=verify-full sslcert='$new_tls/tls.crt' sslkey='$new_tls/tls.key' sslrootcert='$new_tls/ca.crt'"
    ```
 
-   In a second terminal, set `org` and `new_cluster` to the same values.
+   In a second terminal, set `namespace` and `new_cluster` to the same values.
    Leave the port forward running until the load finishes.
 
    ```bash
-   kubectl -n "$org" port-forward "svc/${new_cluster}-rw" 15433:5432
+   kubectl -n "$namespace" port-forward "svc/${new_cluster}-rw" 15433:5432
    ```
 
    Run the load in the first terminal.
@@ -215,6 +237,70 @@ Writes after the last archived WAL segment are lost.
 The new generation uses new logins and a new CDC slot.
 The old archive prefix stays in the bucket.
 After you account for the recovered data, remove the old prefix by hand.
+
+## Recover a lost CDC slot
+
+The change data capture (CDC) reader uses a replication slot in the project Cluster.
+The project chart sets `max_slot_wal_keep_size` to 1 GB.
+If a reader falls behind that limit, PostgreSQL can invalidate its slot.
+If the slot is missing or invalidated, the reader logs `CDC_CAPTURE_GAP` and exits.
+After a temporary database outage with a valid slot, the reader resumes at `confirmed_flush_lsn`.
+
+Set `namespace` to `<org>--<env>`.
+Read the project Cluster name from `cluster.name` in the live Helm release values.
+This example uses instance 1. If the primary changed, use the current primary pod name.
+
+```bash
+namespace='<org>--<env>'
+cluster='<project-cluster>'
+kubectl -n "$namespace" exec "${cluster}-1" -c postgres -- psql -U postgres -Atc \
+  "select slot_name, active, wal_status, invalidation_reason from pg_replication_slots"
+```
+
+Start recovery through authenticated control. This example uses the `fixture` project in `env.yaml`.
+
+```bash
+wamn recover-capture-gap --project fixture --env env.yaml
+```
+
+The recovery Job records the gap and stops the reader Deployment before it repairs the slot.
+It creates a failover slot of the same name and records its position.
+If the Job stops before it records that position, run recovery again to finish the same gap.
+The retry keeps an already repaired slot.
+The Job refuses an active slot, a connection or slot for a different database, or a plugin other than `pgoutput`.
+
+The new slot starts at the current WAL position. Changes in the gap produce no events.
+Keep the reader stopped while you resynchronize the affected application data.
+After resynchronization, close the gap to record `resync_at`.
+If the application has no resync procedure, get the owner's approval before you close the gap.
+
+```bash
+wamn close-capture-gap --project fixture --env env.yaml
+```
+
+Control refuses to close a gap without a recorded end position.
+Control restarts the reader only when the project has no open gap in that environment.
+If you close the same gap again, control keeps the original `resync_at`.
+
+The system database stores one `registry.capture_gap` row per gap.
+The key contains the org, project, environment, and recovery time (`created_at`).
+
+| Field | Value |
+| --- | --- |
+| `slot` | Name of the lost slot. |
+| `start_lsn` | The invalidated slot's `confirmed_flush_lsn`. For a missing slot, recovery uses the commit position in the last valid CDC event's `Nats-Msg-Id`. If the stream has no CDC event, this field is null. |
+| `start_at` | Commit time of the last valid CDC event. If the stream has no CDC event, recovery uses the reader registration time. |
+| `reason` | `missing` for a missing slot, or the slot's `invalidation_reason`. If `wal_status` is `lost` and `invalidation_reason` is null, recovery records `wal_status lost`. |
+| `end_lsn` | First position of the new slot. This field stays null until recovery records that position. |
+| `resync_at` | Time that the operator closes the gap. This field stays null while the gap is open. |
+
+Recovery reads the source stream with a NATS JWT from identity. The JWT expires at the Job deadline.
+Recovery checks the envelope against its message ID and skips invalid CDC events.
+The reader can advance its confirmed position past the last commit when it has no unacknowledged changes.
+Use `start_at` as the earliest time for the resync, because it can precede the start of the gap.
+
+The reader loads its publication and slot names from its JSON configuration file.
+It has no system database login. Environment provisioning creates its initial slot.
 
 ## Remove the recovery Cluster
 

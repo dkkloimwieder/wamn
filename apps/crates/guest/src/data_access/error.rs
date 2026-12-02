@@ -131,7 +131,7 @@ impl Error {
         Self::from_parts(error.type_(), error.constraint(), constraints, operation)
     }
     /// Translate a statement failure with its declared constraint names.
-    pub fn from_parts(
+    fn from_parts(
         type_: StatementErrorType,
         constraint: Option<&str>,
         constraints: &Constraints,
@@ -190,4 +190,32 @@ impl Constraints {
         check: &[],
         exclusion: &[],
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Constraints, Error, StatementErrorType};
+
+    #[test]
+    fn exclusion_violations_report_only_declared_constraints() {
+        const NAME: &str = "widget_maker_id_excl";
+        let constraints = Constraints {
+            exclusion: &[NAME],
+            ..Constraints::NONE
+        };
+        let type_ = StatementErrorType::ExclusionViolation;
+
+        assert_eq!(
+            Error::from_parts(type_, Some(NAME), &constraints, "widget.update"),
+            Error::ExclusionViolation {
+                constraint: NAME.to_owned(),
+            }
+        );
+        for constraint in [None, Some("other_excl")] {
+            assert_eq!(
+                Error::from_parts(type_, constraint, &constraints, "widget.update"),
+                Error::InternalError
+            );
+        }
+    }
 }

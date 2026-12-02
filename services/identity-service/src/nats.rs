@@ -15,10 +15,12 @@ use wamn_identity::workload_identity;
 use wamn_identity_protocol::nats::{
     Account, EnsureAccount, RefreshAccount, SignHostUser, SignUser, SignedUser, UserPurpose,
 };
+use wamn_identity_protocol::wire::IdentityRefusalCode;
+use wamn_kubernetes::job::{ENV_OPERATION, RECOVER_OPERATION, credential_expiry};
 use wamn_kubernetes_client::client::{KubernetesApi, ServiceAccountIdentity};
 use wamn_registry::{EnvName, OrgId, name};
 
-use crate::{IdentityServiceError, Inner, response, unavailable};
+use crate::{IO_TIMEOUT, IdentityServiceError, Inner, refusal_response, response, unavailable};
 
 const PLATFORM_NAMESPACE: &str = "platform";
 const OPERATOR_SECRET: &str = "wamn-nats-operator";
@@ -200,7 +202,7 @@ pub(super) async fn ensure_account(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     let Some(state) = &inner.nats else {
-        return unavailable();
+        return unavailable!("identity NATS signer is unavailable");
     };
     let Ok(request) = serde_json::from_slice::<EnsureAccount>(body) else {
         event.outcome = Some(Outcome::RequestInvalid);
@@ -243,15 +245,13 @@ pub(super) async fn ensure_account(
         Ok(None) if count == 0 => json(&Account {
             public_key: String::new(),
         }),
-        Ok(None) => unavailable(),
+        Ok(None) => unavailable!("NATS environment account is absent"),
         Err(error) if error.is_scope_refused() => scope_refused(event),
         Err(error) if error.is_limit_refused() => {
             tracing::warn!(error = ?error, "NATS environment limits refused");
-            response(
+            refusal_response(
                 StatusCode::CONFLICT,
-                "application/json",
-                br#"{"error":"NATS environment limits conflict with usage or store capacity"}"#
-                    .to_vec(),
+                IdentityRefusalCode::NatsLimitsConflict,
             )
         }
         Err(error) => signing_error(&error),
@@ -264,16 +264,21 @@ pub(super) async fn refresh_account(
     org: &OrgId,
     body: &[u8],
 ) -> Response<Full<Bytes>> {
-    let Some(state) = &inner.nats else {
-        return unavailable();
-    };
     let Ok(request) = serde_json::from_slice::<RefreshAccount>(body) else {
         return invalid();
     };
-    match publish_account(inner, state, client, org, &request.env, None).await {
-        Ok(_) => response(StatusCode::NO_CONTENT, "application/json", Vec::new()),
-        Err(error) => signing_error(&error),
+    if let Some(state) = &inner.nats {
+        if let Err(error) = publish_account(inner, state, client, org, &request.env, None).await {
+            return signing_error(&error);
+        }
+    } else {
+        match key_store::account_needs_refresh(client, &inner.issuer, org, &request.env).await {
+            Ok(false) => (),
+            Ok(true) => return unavailable!("refresh NATS account without a signer failed"),
+            Err(error) => return signing_error(&error),
+        }
     }
+    response(StatusCode::NO_CONTENT, "application/json", Vec::new())
 }
 
 pub(super) fn scope_refused(event: &mut Event) -> Response<Full<Bytes>> {
@@ -343,9 +348,13 @@ async fn refresh_pending(inner: &Inner, state: &State) -> Result<(), nats::Error
         let env = env
             .parse()
             .map_err(|source| nats::Error::new("read NATS account env", source))?;
-        if let Err(error) =
-            publish_account(inner, state, connect().await?.client, &org, &env, None).await
-        {
+        let result = tokio::time::timeout(
+            IO_TIMEOUT,
+            publish_account(inner, state, connect().await?.client, &org, &env, None),
+        )
+        .await
+        .unwrap_or_else(|source| Err(nats::Error::new("NATS account refresh timed out", source)));
+        if let Err(error) = result {
             tracing::warn!(%org, %env, error = ?error, "refresh NATS environment limits failed");
         }
     }
@@ -362,7 +371,7 @@ pub(super) async fn sign_user(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     if inner.nats.is_none() {
-        return unavailable();
+        return unavailable!("identity NATS signer is unavailable");
     }
     let Ok(request) = serde_json::from_slice::<SignUser>(body) else {
         event.outcome = Some(Outcome::RequestInvalid);
@@ -434,12 +443,9 @@ async fn job_expiry(
     let expiry = match &request.purpose {
         UserPurpose::Recovery { project } => {
             let coordinate = name::project_env_resource_name(&request.org, project, &request.env);
-            wamn_kubernetes::job::credential_expiry(api, account, "recover", Some(&coordinate))
-                .await?
+            credential_expiry(api, account, RECOVER_OPERATION, Some(&coordinate)).await?
         }
-        UserPurpose::StreamAdmin => {
-            wamn_kubernetes::job::credential_expiry(api, account, "env", None).await?
-        }
+        UserPurpose::StreamAdmin => credential_expiry(api, account, ENV_OPERATION, None).await?,
         _ => return Ok(Some(None)),
     };
     Ok(expiry.map(Some))
@@ -452,7 +458,7 @@ pub(super) fn sign_host_user(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     let Some(state) = &inner.nats else {
-        return unavailable();
+        return unavailable!("identity NATS signer is unavailable");
     };
     let Ok(request) = serde_json::from_slice::<SignHostUser>(body) else {
         event.outcome = Some(Outcome::RequestInvalid);
@@ -515,7 +521,7 @@ fn invalid() -> Response<Full<Bytes>> {
 
 fn json(body: &impl Serialize) -> Response<Full<Bytes>> {
     serde_json::to_vec(body).map_or_else(
-        |_| unavailable(),
+        |_| unavailable!("encode identity NATS response failed"),
         |body| response(StatusCode::OK, "application/json", body),
     )
 }

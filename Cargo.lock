@@ -4596,6 +4596,7 @@ dependencies = [
  "schemars_derive",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -4873,12 +4874,6 @@ dependencies = [
  "cpufeatures 0.3.1",
  "digest 0.11.3",
 ]
-
-[[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -6101,7 +6096,6 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
- "sha1_smol",
  "wasm-bindgen",
 ]
 
@@ -6172,18 +6166,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "futures-util",
  "serde",
  "serde_json",
  "tracing",
- "wamn-component-policy",
  "wamn-connection-type",
  "wamn-digest",
  "wamn-identity-protocol",
- "wamn-oci-reference",
  "wamn-package",
  "wamn-registry",
- "wamn-role",
  "wamn-routes",
  "wamn-workflow-graph",
 ]
@@ -6194,15 +6184,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "hmac 0.13.0",
+ "http",
  "jsonwebtoken 11.1.0",
  "moka",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "wamn-app",
@@ -6211,6 +6206,7 @@ dependencies = [
  "wamn-connection-type",
  "wamn-digest",
  "wamn-envelope",
+ "wamn-http-client",
  "wamn-identity-protocol",
  "wamn-package",
  "wamn-postgres",
@@ -6254,8 +6250,6 @@ dependencies = [
  "futures-util",
  "moka",
  "object_store",
- "serde",
- "serde_json",
  "tokio",
  "url",
  "uuid",
@@ -6263,7 +6257,7 @@ dependencies = [
  "wamn-connection",
  "wamn-connection-type",
  "wamn-digest",
- "wamn-package",
+ "wamn-http",
  "wamn-postgres",
  "wamn-registry",
  "wamn-storage",
@@ -6275,7 +6269,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
- "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -6305,16 +6298,36 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "tracing",
  "wac-graph",
+ "wamn-build-output",
  "wamn-codegen",
  "wamn-component-policy",
+ "wamn-connection-type",
  "wamn-digest",
+ "wamn-engine",
  "wamn-env",
+ "wamn-oci",
+ "wamn-oci-reference",
  "wamn-package",
  "wamn-registry",
  "wamn-release",
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
+ "wasmtime",
  "wat",
+ "wit-component 0.254.2",
+ "wit-parser 0.254.2",
+]
+
+[[package]]
+name = "wamn-build-output"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wamn-digest",
+ "wamn-package",
 ]
 
 [[package]]
@@ -6349,12 +6362,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "http-body-util",
  "hyper",
  "rustls",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "url",
@@ -6363,7 +6378,6 @@ dependencies = [
  "wamn-digest",
  "wamn-env",
  "wamn-http-client",
- "wamn-identity",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-oci",
@@ -6374,7 +6388,6 @@ dependencies = [
  "wamn-release",
  "wamn-role",
  "wamn-routes",
- "wamn-test-infrastructure",
  "wash-runtime",
 ]
 
@@ -6400,6 +6413,7 @@ dependencies = [
  "toml 1.1.6+spec-1.1.0",
  "url",
  "uuid",
+ "wamn-build-output",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-fixture-package",
@@ -6408,7 +6422,6 @@ dependencies = [
  "wamn-number-pattern",
  "wamn-package",
  "wamn-postgres",
- "wamn-record-history",
  "wamn-role",
  "wamn-routes",
  "wamn-scalar",
@@ -6455,6 +6468,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "moka",
  "serde",
  "serde_json",
@@ -6468,16 +6482,18 @@ dependencies = [
  "wamn-digest",
  "wamn-envelope",
  "wamn-identity-protocol",
- "wamn-kubernetes-client",
+ "wamn-key",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
+ "wamn-test-infrastructure",
 ]
 
 [[package]]
 name = "wamn-connection-type"
 version = "0.1.0"
 dependencies = [
+ "http",
  "schemars 0.8.22",
  "serde",
  "serde_json",
@@ -6490,9 +6506,7 @@ name = "wamn-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
- "boon",
  "bytes",
  "clap",
  "http-body-util",
@@ -6503,6 +6517,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sqlx",
  "tokio",
  "tracing",
@@ -6511,7 +6526,6 @@ dependencies = [
  "uuid",
  "wamn-app",
  "wamn-authentication",
- "wamn-broker",
  "wamn-connection",
  "wamn-digest",
  "wamn-env",
@@ -6524,7 +6538,6 @@ dependencies = [
  "wamn-key",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
- "wamn-package",
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
@@ -6564,6 +6577,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "toml 1.1.6+spec-1.1.0",
@@ -6572,7 +6586,6 @@ dependencies = [
  "uuid",
  "wamn-app",
  "wamn-authority",
- "wamn-component-admission",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-edge-document",
@@ -6581,7 +6594,6 @@ dependencies = [
  "wamn-identity-protocol",
  "wamn-package",
  "wamn-registry",
- "wamn-release",
  "wamn-role",
  "wamn-routes",
  "wash-runtime",
@@ -6596,7 +6608,6 @@ dependencies = [
  "serde_json",
  "wamn-component-policy",
  "wamn-digest",
- "wamn-oci-reference",
  "wamn-package",
  "wamn-registry",
  "wamn-routes",
@@ -6610,13 +6621,14 @@ dependencies = [
  "async-trait",
  "hyper",
  "opentelemetry",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-opentelemetry",
- "url",
  "wamn-app",
  "wamn-component-policy",
+ "wamn-digest",
  "wamn-package",
  "wamn-registry",
  "wamn-routes",
@@ -6637,6 +6649,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "hex",
+ "hyper",
  "nkeys",
  "object_store",
  "postgres-protocol",
@@ -6647,6 +6660,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sqlx",
+ "tempfile",
  "tokio",
  "tracing",
  "url",
@@ -6654,12 +6668,15 @@ dependencies = [
  "wamn-app",
  "wamn-authentication",
  "wamn-authority",
+ "wamn-broker",
+ "wamn-build-output",
  "wamn-component-policy",
  "wamn-connection",
  "wamn-connection-type",
  "wamn-digest",
  "wamn-envelope",
  "wamn-event",
+ "wamn-http",
  "wamn-http-client",
  "wamn-identity",
  "wamn-identity-client",
@@ -6698,7 +6715,6 @@ name = "wamn-event"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "bytes",
  "chrono",
  "jmespath",
@@ -6714,6 +6730,7 @@ name = "wamn-fixture-package"
 version = "0.1.0"
 dependencies = [
  "sqlx",
+ "wamn-build-output",
 ]
 
 [[package]]
@@ -6768,15 +6785,12 @@ dependencies = [
  "anyhow",
  "async-nats",
  "async-trait",
- "boon",
- "bytes",
  "chrono",
  "clap",
  "http-body-util",
  "humantime",
  "hyper",
  "mimalloc",
- "nkeys",
  "opentelemetry",
  "opentelemetry_sdk",
  "serde",
@@ -6802,13 +6816,12 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-key",
- "wamn-kubernetes-client",
+ "wamn-oci-reference",
  "wamn-package",
  "wamn-plugin",
  "wamn-postgres",
  "wamn-registry",
  "wamn-routes",
- "wamn-test-infrastructure",
  "wamn-workflow-graph",
  "wash-runtime",
  "wasmtime-wasi-http",
@@ -6835,13 +6848,11 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "rcgen",
- "reqwest",
  "ring",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "tempfile",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -6851,16 +6862,17 @@ dependencies = [
  "url",
  "uuid",
  "wamn-app",
- "wamn-authentication",
  "wamn-authority",
  "wamn-connection",
+ "wamn-connection-type",
  "wamn-engine",
  "wamn-http-client",
  "wamn-identity-protocol",
+ "wamn-package",
  "wamn-plugin",
  "wamn-postgres",
+ "wamn-routes",
  "wash-runtime",
- "wat",
  "zeroize",
 ]
 
@@ -6879,7 +6891,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tower-service",
  "url",
 ]
 
@@ -6909,7 +6920,6 @@ dependencies = [
  "wamn-envelope",
  "wamn-identity-protocol",
  "wamn-key",
- "wamn-platform-install",
  "wamn-postgres",
  "wamn-principal",
  "wamn-registry",
@@ -6924,6 +6934,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hyper",
+ "nkeys",
  "rcgen",
  "rustls",
  "serde",
@@ -6933,6 +6944,7 @@ dependencies = [
  "url",
  "wamn-http-client",
  "wamn-identity-protocol",
+ "wamn-registry",
 ]
 
 [[package]]
@@ -6943,7 +6955,6 @@ dependencies = [
  "hex",
  "ring",
  "serde",
- "serde_json",
  "subtle",
  "uuid",
  "wamn-digest",
@@ -6964,11 +6975,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kube",
- "postgres-protocol",
  "rustls",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -6984,9 +6995,9 @@ dependencies = [
  "wamn-key",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
- "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
+ "wamn-role",
  "wamn-test-infrastructure",
  "zeroize",
 ]
@@ -6998,19 +7009,25 @@ dependencies = [
  "anyhow",
  "async-nats",
  "futures-util",
+ "http-body-util",
  "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "k8s-openapi",
  "kube",
  "nkeys",
+ "postgres-protocol",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "sqlx",
+ "tempfile",
  "tokio",
- "tokio-rustls",
+ "tower-service",
  "url",
  "uuid",
+ "wamn-authentication",
+ "wamn-build-output",
  "wamn-env",
  "wamn-http-client",
  "wamn-identity-client",
@@ -7020,7 +7037,6 @@ dependencies = [
  "wamn-platform-install",
  "wamn-registry",
  "wamn-routes",
- "wamn-test-infrastructure",
 ]
 
 [[package]]
@@ -7083,15 +7099,12 @@ dependencies = [
  "bytes",
  "http-body-util",
  "hyper",
- "hyper-util",
  "k8s-openapi",
  "kube",
  "serde",
  "serde_json",
  "tokio",
  "tower",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -7109,20 +7122,10 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "wamn-build",
- "wamn-connection-type",
  "wamn-digest",
- "wamn-engine",
  "wamn-gcp-metadata",
  "wamn-oci-reference",
- "wamn-registry",
  "wamn-test-infrastructure",
- "wash-runtime",
- "wasmparser 0.261.0",
- "wasmtime",
- "wat",
- "wit-component 0.254.2",
- "wit-parser 0.254.2",
 ]
 
 [[package]]
@@ -7141,8 +7144,6 @@ dependencies = [
  "serde",
  "serde_json",
  "wamn-digest",
- "wamn-record-history",
- "wamn-role",
  "wamn-scalar",
  "wit-parser 0.254.2",
 ]
@@ -7153,18 +7154,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kube",
  "postgres-protocol",
  "ring",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.11.0",
  "sqlx",
  "tempfile",
  "tokio",
- "url",
  "wamn-digest",
- "wamn-env",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
@@ -7182,7 +7184,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "boon",
  "bytes",
  "chrono",
  "futures-util",
@@ -7207,6 +7208,7 @@ dependencies = [
  "wamn-digest",
  "wamn-engine",
  "wamn-event",
+ "wamn-http",
  "wamn-identity-protocol",
  "wamn-number-pattern",
  "wamn-package",
@@ -7226,6 +7228,7 @@ name = "wamn-postgres"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "postgres-protocol",
  "serde",
  "serde_json",
@@ -7233,8 +7236,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "wamn-app",
- "wamn-digest",
  "wamn-identity-protocol",
  "wamn-package",
  "wamn-principal",
@@ -7252,13 +7253,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wamn-record-history"
-version = "0.1.0"
-dependencies = [
- "wamn-scalar",
-]
-
-[[package]]
 name = "wamn-registry"
 version = "0.1.0"
 dependencies = [
@@ -7266,12 +7260,8 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "sha2 0.11.0",
- "uuid",
  "wamn-digest",
  "wamn-package",
- "wamn-principal",
- "wamn-role",
 ]
 
 [[package]]
@@ -7282,24 +7272,19 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
- "http",
  "object_store",
  "serde",
  "serde_json",
  "tar",
+ "tempfile",
  "tokio",
- "url",
  "wamn-build",
- "wamn-codegen",
- "wamn-component-admission",
+ "wamn-build-output",
  "wamn-component-policy",
  "wamn-digest",
- "wamn-edge-document",
- "wamn-fixture-package",
  "wamn-oci",
  "wamn-oci-reference",
  "wamn-package",
- "wamn-record-history",
  "wamn-registry",
  "wamn-routes",
  "wamn-storage",
@@ -7325,9 +7310,12 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
+ "uuid",
  "wamn-digest",
  "wamn-package",
+ "wamn-principal",
  "wamn-registry",
+ "wamn-role",
 ]
 
 [[package]]
@@ -7356,12 +7344,14 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "humantime",
  "object_store",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
- "wamn-app",
+ "url",
  "wamn-connection-type",
  "wamn-gcp-metadata",
  "wamn-registry",
@@ -7373,31 +7363,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-nats",
- "base64 0.22.1",
  "hex",
- "hmac 0.13.0",
  "oci-client",
  "postgres-protocol",
  "rcgen",
  "ring",
- "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.11.0",
  "sqlx",
  "tempfile",
  "testcontainers",
  "tokio",
  "url",
- "wamn-codegen",
  "wamn-component-policy",
- "wamn-digest",
  "wamn-env",
  "wamn-identity-protocol",
- "wamn-kubernetes",
- "wamn-package",
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
@@ -7424,12 +7406,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wamn-digest",
- "wamn-engine",
  "wamn-http-client",
+ "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-registry",
- "wash-runtime",
 ]
 
 [[package]]
@@ -8869,11 +8850,11 @@ dependencies = [
  "cargo_metadata",
  "clap",
  "docker_credential",
- "flate2",
  "futures-util",
+ "hyper",
  "k8s-openapi",
  "kube",
- "oci-client",
+ "postgres-protocol",
  "regex",
  "rustix 1.1.6",
  "serde",
@@ -8884,12 +8865,12 @@ dependencies = [
  "tokio",
  "toml 1.1.6+spec-1.1.0",
  "wamn-build",
- "wamn-codegen",
+ "wamn-build-output",
  "wamn-component-admission",
  "wamn-component-policy",
  "wamn-digest",
  "wamn-env",
- "wamn-http",
+ "wamn-http-client",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
  "wamn-oci",
@@ -8899,6 +8880,7 @@ dependencies = [
  "wamn-registry",
  "wamn-release",
  "wamn-routes",
+ "wamn-test-infrastructure",
  "wash-runtime",
 ]
 

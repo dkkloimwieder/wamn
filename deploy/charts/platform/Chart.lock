@@ -5,11 +5,8 @@ dependencies:
 - name: nats
   repository: https://nats-io.github.io/k8s/helm/charts
   version: 2.15.2
-- name: plugin-barman-cloud
-  repository: https://cloudnative-pg.github.io/charts
-  version: 0.9.0
 - name: opentelemetry-collector
   repository: https://open-telemetry.github.io/opentelemetry-helm-charts
   version: 0.178.3
-digest: sha256:1225475d4ff9f3446caf239715488e2874d226b899a56d29b93b2fdb19dcd46c
+digest: sha256:bd7ff6513d9b69e4d45221f5d26ccf6c0dfb2834c53c4121d18fca85a1e1c458
 generated: "2026-11-21T20:31:43.800431603-05:00"

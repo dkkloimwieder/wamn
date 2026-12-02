@@ -2,11 +2,9 @@
 //! with a CloudNativePG stand-in that applies the rendered chart resources.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result};
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,9 +12,11 @@ use sqlx::PgConnection;
 use url::Url;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
-use wamn_postgres::migration_scope::MigrationDatabase;
+use wamn_postgres::database::{ConnectionConfig, capture_configuration};
 
-use crate::containers::{Postgres, start_postgres};
+use crate::containers::{
+    Postgres, random_password, render_platform_with, start_postgres, validate_database_name,
+};
 
 /// The password that the stand-in gives each declared login.
 ///
@@ -26,7 +26,7 @@ use crate::containers::{Postgres, start_postgres};
 pub const PASSWORD: &str = "grant-refusal-test";
 
 /// The model schema that a package migration creates in the project database.
-pub const MODEL_SCHEMA: &str = "acme_model";
+const MODEL_SCHEMA: &str = "acme_model";
 
 /// One rendered chart document. The stand-in applies Clusters and Databases.
 #[derive(Debug, Deserialize)]
@@ -48,6 +48,11 @@ struct ClusterSpec {
     managed: Managed,
 }
 
+#[derive(Deserialize)]
+struct IdentitySettings {
+    issuer: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct Bootstrap {
     initdb: Initdb,
@@ -67,27 +72,26 @@ struct Managed {
     roles: Vec<ManagedRole>,
 }
 
-/// A CloudNativePG managed role. An unknown field fails the parse, so the
-/// stand-in never drops an attribute that the chart declares.
+/// A CloudNativePG managed role. The parser rejects unknown fields.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "the fields mirror the CloudNativePG role schema"
 )]
-pub struct ManagedRole {
-    pub name: String,
+struct ManagedRole {
+    name: String,
     #[serde(default)]
-    pub login: bool,
+    login: bool,
     #[serde(default = "inherit_default")]
-    pub inherit: bool,
+    inherit: bool,
     #[serde(default)]
-    pub replication: bool,
-    pub connection_limit: Option<i64>,
+    replication: bool,
+    connection_limit: Option<i64>,
     #[serde(default)]
-    pub in_roles: Vec<String>,
-    #[serde(default)]
-    pub disable_password: bool,
+    in_roles: Vec<String>,
+    #[serde(default, rename = "disablePassword")]
+    _disable_password: bool,
 }
 
 fn inherit_default() -> bool {
@@ -126,42 +130,62 @@ pub fn database_admin_url(postgres: &Postgres, database: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Open a login that can read stored rows across policies on a private test server.
+pub async fn observer(postgres: &Postgres, database: &str) -> Result<PgConnection> {
+    let password = random_password()?;
+    let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
+    let mut admin =
+        wamn_postgres::connect(database_admin_url(postgres, database)?.as_str()).await?;
+    let database_id: String =
+        sqlx::query_scalar("SELECT oid::text FROM pg_database WHERE datname = current_database()")
+            .fetch_one(&mut admin)
+            .await?;
+    let login = format!("wamn_test_observer_{database_id}");
+    let statement = format!(
+        "CREATE ROLE {role} LOGIN BYPASSRLS IN ROLE pg_read_all_data PASSWORD {verifier};
+         GRANT CONNECT ON DATABASE {database} TO {role}",
+        role = escape_identifier(&login),
+        verifier = escape_literal(&verifier),
+        database = escape_identifier(database),
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+        .execute(&mut admin)
+        .await
+        .context("create the read-only test login")?;
+    let url = postgres.database_url(database, &login, &password)?;
+    wamn_postgres::connect(url.as_str()).await
+}
+
 /// Render chart templates with `helm template` and return the documents.
-fn render(chart: &str, values: Option<&Value>, templates: &[&str]) -> Result<Vec<Resource>> {
+fn render(
+    chart: &str,
+    release: (&str, &str),
+    values: &[u8],
+    templates: &[&str],
+) -> Result<Vec<Resource>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../deploy/charts")
         .join(chart);
-    let mut command = Command::new("helm");
-    command.arg("template").arg("wamn").arg(&path);
-    let mut values_file = None;
-    if let Some(values) = values {
-        let mut file = tempfile::NamedTempFile::new()?;
-        serde_json::to_writer(&mut file, values)?;
-        file.flush()?;
-        command.arg("--values").arg(file.path());
-        values_file = Some(file);
-    }
-    for template in templates {
-        command.arg("--show-only").arg(template);
-    }
-    let output = command.output().context("run helm template")?;
-    drop(values_file);
-    ensure!(
-        output.status.success(),
-        "helm template {chart} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let text = String::from_utf8(output.stdout)?;
-    let mut documents = Vec::new();
-    for document in serde_yaml::Deserializer::from_str(&text) {
-        if let Some(resource) = Option::<Resource>::deserialize(document)? {
-            documents.push(resource);
-        }
-    }
-    Ok(documents)
+    let metadata: Value = serde_yaml::from_slice(&std::fs::read(path.join("Chart.yaml"))?)?;
+    crate::helm::template_with_values(
+        &json!({
+            "chart": path,
+            "version": metadata["version"],
+            "name": release.0,
+            "namespace": release.1,
+        }),
+        values,
+        templates,
+    )?
+    .into_iter()
+    .map(serde_json::from_value)
+    .collect::<std::result::Result<_, _>>()
+    .map_err(Into::into)
 }
 
-/// The SQL that CloudNativePG runs for one managed role.
+/// Create a managed role in the test database.
+/// The stand-in has no client certificates. It gives every login the shared
+/// test password, including roles with `disablePassword` set to `true`.
 fn managed_role_sql(role: &ManagedRole) -> Result<String> {
     let flag = |enabled: bool, on: &'static str, off: &'static str| if enabled { on } else { off };
     let mut sql = format!(
@@ -267,28 +291,23 @@ impl Project {
     }
 }
 
-/// Install a project database the way an environment apply does.
-pub async fn project() -> Result<Project> {
-    let postgres = start_postgres().await?;
-    let org: wamn_registry::OrgId = "acme".parse()?;
-    let database = wamn_registry::name::project_env_database_name(
-        &org,
-        &"billing".parse()?,
-        &"dev".parse()?,
-        &"a1b2c3d4".parse()?,
-    );
+async fn apply_project_chart(
+    postgres: &Postgres,
+    database: &str,
+) -> Result<(ConnectionConfig, Vec<Resource>)> {
     let owner = WorkloadRoleFamily::Migration.login_name();
-    let connection = wamn_postgres::database::ConnectionConfig {
+    let connection = ConnectionConfig {
         host: "127.0.0.1".into(),
         port: 5432,
-        database: database.clone(),
+        database: database.to_owned(),
         username: owner.parse()?,
+        credential_root: wamn_postgres::database::DATABASE_DIR.into(),
         credentials: wamn_postgres::database::SecretRef {
-            namespace: org.as_str().to_owned(),
-            name: wamn_registry::name::project_login_certificate(&database, owner),
+            namespace: "acme".into(),
+            name: wamn_registry::name::project_login_certificate(database, owner),
         },
         server_ca: wamn_postgres::database::SecretRef {
-            namespace: org.as_str().to_owned(),
+            namespace: "acme".into(),
             name: "ca".into(),
         },
     };
@@ -296,45 +315,70 @@ pub async fn project() -> Result<Project> {
         &connection,
         1,
         json!({"instances": 1, "cpu": "1", "memory": "1Gi", "storage": "1Gi"}),
-        &json!({"image": "postgres"}),
+        &serde_json::from_value(json!({"image": "postgres"}))?,
     )?;
     let documents = render(
         "project",
-        Some(&values),
+        ("wamn", "default"),
+        &serde_json::to_vec(&values)?,
         &["templates/cluster.yaml", "templates/database.yaml"],
     )?;
-    cloudnative_pg(&postgres, &documents).await?;
+    cloudnative_pg(postgres, &documents).await?;
+    Ok((connection, documents))
+}
 
-    let owner_url = postgres.database_url(&database, owner, PASSWORD)?;
+/// Apply the project database chart and return the migration login URL.
+pub async fn bootstrap_project(postgres: &Postgres, database: &str) -> Result<Url> {
+    validate_database_name(database)?;
+    let (connection, _) = apply_project_chart(postgres, database).await?;
+    postgres.database_url(database, connection.username.as_str(), PASSWORD)
+}
+
+pub(crate) async fn install_project(
+    postgres: &Postgres,
+    database: &str,
+) -> Result<(PgConnection, ConnectionConfig, Vec<String>)> {
+    let (connection, documents) = apply_project_chart(postgres, database).await?;
+    let owner_url = postgres.database_url(database, connection.username.as_str(), PASSWORD)?;
     let mut project = wamn_postgres::connect(owner_url.as_str()).await?;
-    execute(
-        &mut project,
-        &wamn_env::project_setup::privilege_sql(&database),
-    )
-    .await?;
-    wamn_env::platform_migrations::install_project(&mut project).await?;
-    wamn_env::env_schema::restore_project(
-        owner_url.as_str(),
-        &wamn_postgres::migrations::embedded_sources(MigrationDatabase::Project),
-    )
-    .await?;
-    let logins = wamn_env::provision_project_env::workload::connections(&connection)?;
-    wamn_env::project_setup::grant(&mut project, &logins).await?;
-    // A package migration creates each model schema, then the environment grants its capture.
+    wamn_env::env::database::configure_database(&mut project, &connection, true).await?;
+    Ok((project, connection, declared_extensions(documents)))
+}
+
+/// Install a project database the way an environment apply does.
+pub async fn project() -> Result<Project> {
+    let postgres = start_postgres().await?;
+    let (org, project_id, env, instance) = (
+        "acme".parse()?,
+        "billing".parse()?,
+        "dev".parse()?,
+        "a1b2c3d4".parse()?,
+    );
+    let database =
+        wamn_registry::name::project_env_database_name(&org, &project_id, &env, &instance);
+    let (mut project, connection, extensions) = install_project(&postgres, &database).await?;
+    // A package migration creates the model schema before the environment sets up capture.
     execute(
         &mut project,
         &format!("CREATE SCHEMA {}", escape_identifier(MODEL_SCHEMA)),
     )
     .await?;
-    execute(
-        &mut project,
-        &wamn_env::capture_sql::cdc_schema_sql_bundle(&[MODEL_SCHEMA.parse()?], &database),
+    let owner_url = postgres.database_url(&database, connection.username.as_str(), PASSWORD)?;
+    let capture = capture_configuration(connection)?;
+    let capture_url = postgres.database_url(&database, capture.username.as_str(), PASSWORD)?;
+    let cdc_name = wamn_registry::name::cdc_object_name(&org, &project_id, &env, &instance);
+    wamn_env::capture_sql::apply_cdc_sql(
+        owner_url.as_str(),
+        capture_url.as_str(),
+        &[MODEL_SCHEMA.parse()?],
+        &cdc_name,
+        &database,
     )
     .await?;
     Ok(Project {
         postgres,
         database,
-        extensions: declared_extensions(documents),
+        extensions,
     })
 }
 
@@ -343,8 +387,10 @@ pub async fn project() -> Result<Project> {
 pub struct System {
     pub postgres: Postgres,
     pub database: String,
+    /// The issuer from the rendered identity settings.
+    pub identity_issuer: String,
     /// The CloudNativePG roles of the rendered system Cluster.
-    pub roles: Vec<ManagedRole>,
+    roles: Vec<ManagedRole>,
     pub control_login: OrgLogin,
     /// The extensions that the rendered Database resources declare.
     pub extensions: Vec<String>,
@@ -381,27 +427,58 @@ fn declared_extensions(documents: Vec<Resource>) -> Vec<String> {
         .collect()
 }
 
+fn system_cluster(documents: &[Resource]) -> Result<&ClusterSpec> {
+    documents
+        .iter()
+        .find_map(|resource| match resource {
+            Resource::Cluster { spec } => Some(spec),
+            _ => None,
+        })
+        .context("the infrastructure chart renders no system Cluster")
+}
+
+fn render_system_database() -> Result<Vec<Resource>> {
+    use wamn_platform_install::platform_install::{ChartPhase, write_chart_values};
+
+    let mut values = Vec::new();
+    write_chart_values(ChartPhase::Infrastructure(&[]), &mut values)?;
+    render(
+        "infrastructure",
+        ("wamn-infrastructure", "platform"),
+        &values,
+        &["templates/system-database.yaml"],
+    )
+}
+
+/// Apply the system database chart and return the administrator URL.
+pub async fn bootstrap_system(postgres: &Postgres) -> Result<Url> {
+    let documents = render_system_database()?;
+    cloudnative_pg(postgres, &documents).await?;
+    database_admin_url(
+        postgres,
+        &system_cluster(&documents)?.bootstrap.initdb.database,
+    )
+}
+
 /// Install the system database the way the platform SQL and org provisioning Jobs do.
 pub async fn system() -> Result<System> {
     let postgres = start_postgres().await?;
-    let documents = render("platform", None, &["templates/system-database.yaml"])?;
+    let documents = render_system_database()?;
+    let platform = render_platform_with(json!({}), &["templates/identity-settings.yaml"])?;
+    let identity_settings = platform
+        .iter()
+        .filter(|resource| resource["kind"] == "ConfigMap")
+        .find_map(|resource| resource["data"]["settings.json"].as_str())
+        .context("the platform chart renders no identity settings")?;
+    let identity_settings: IdentitySettings = serde_json::from_str(identity_settings)?;
     cloudnative_pg(&postgres, &documents).await?;
-    let Some(spec) = documents.iter().find_map(|resource| match resource {
-        Resource::Cluster { spec } => Some(spec),
-        _ => None,
-    }) else {
-        bail!("the platform chart renders no system Cluster");
-    };
+    let spec = system_cluster(&documents)?;
     let database = spec.bootstrap.initdb.database.clone();
     let roles = spec.managed.roles.clone();
-    let migration = MigrationDatabase::System.login(&database);
     let mut admin =
         wamn_postgres::connect(database_admin_url(&postgres, &database)?.as_str()).await?;
     wamn_platform_install::provision_system::install_system(
         &mut admin,
-        postgres
-            .database_url(&database, migration.as_str(), PASSWORD)?
-            .as_str(),
         postgres.admin_url(),
         &"example.invalid".parse()?,
     )
@@ -420,12 +497,12 @@ pub async fn system() -> Result<System> {
     let control_login = wamn_platform_install::provision_org::create_org_control_login(
         &mut admin,
         &"acme".parse()?,
-        &database,
     )
     .await?;
     Ok(System {
         postgres,
         database,
+        identity_issuer: identity_settings.issuer,
         roles,
         control_login,
         extensions: declared_extensions(documents),

@@ -1,45 +1,18 @@
 //! Native host-route requests and operation authorization.
-use crate::MAX_HOST_CALL_DURATION;
+use crate::MAX_HOST_CALL_MS;
 use crate::ingress::AuthenticatedCaller;
+use serde_json::{Value, json};
 use std::fmt;
-use wamn_component_policy::AdmittedComponentOperation;
+use wamn_routes::host_wire::{self, DeclaredRefusal};
 use wamn_routes::{HostAttachment, HostRouteSet};
 
-pub const OPERATION_METRICS_ID: &str = "wamn-operation";
 pub const PERMISSION_DENIED: &str = "permission-denied";
 pub const EXECUTION_FAILED: &str = "execution-failed";
-
-#[derive(Debug, Clone)]
-pub enum Source {
-    Attachment(wamn_package::canonical_name::CanonicalName),
-    Registration(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct TraceContext {
-    pub traceparent: String,
-    pub tracestate: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParentCausation {
-    pub root: String,
-    pub depth: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct DeliveryRequest {
-    pub source: Source,
-    pub delivery_id: String,
-    pub payload: String,
-    pub caller: Option<AuthenticatedCaller>,
-    pub trace: Option<TraceContext>,
-    pub parent_causation: Option<ParentCausation>,
-    pub if_none_match: Option<String>,
-}
+/// The native file service could not complete the request.
+pub const FILE_UNAVAILABLE: &str = "file_unavailable";
 
 /// The JSON response of a native platform endpoint.
-pub type DeliveryOutcome = String;
+pub type DeliveryOutcome = Value;
 
 #[derive(Debug, Clone)]
 pub struct PermissionDenial {
@@ -53,29 +26,124 @@ pub enum DeliveryError {
     InvalidPayload,
     ExecutionFailed,
     PermissionDenied(PermissionDenial),
-    FreshCredentialRequired(PermissionDenial),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct DeadlineAdjustment {
-    pub node: String,
-    pub requested_ms: u64,
-    pub effective_ms: u64,
+/// Why a native route refused a request.
+#[derive(Debug)]
+pub enum Refusal {
+    /// A refusal before the operation can deliver an outcome.
+    Delivery(DeliveryError),
+    /// The refusal declared by the operation contract.
+    Declared(Box<DeclaredRefusal>),
+    /// A failure of the host or of a service it calls.
+    Failed(anyhow::Error),
 }
 
-#[derive(Debug, Clone)]
-pub struct DeliveryReport {
-    pub outcome: Result<DeliveryOutcome, DeliveryError>,
-    pub deadline_adjustments: Vec<DeadlineAdjustment>,
-    pub etag: Option<String>,
+impl From<DeclaredRefusal> for Refusal {
+    fn from(refusal: DeclaredRefusal) -> Self {
+        Self::Declared(Box::new(refusal))
+    }
 }
-/// Admit one native platform endpoint under its authenticated attachment.
+
+impl From<anyhow::Error> for Refusal {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Parse the JSON input of an admitted native route.
+pub fn parse<T: serde::de::DeserializeOwned>(payload: &Value) -> Result<T, Refusal> {
+    T::deserialize(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+}
+
+/// Decode a request with the contract of its host operation.
+pub fn parse_route<I: serde::de::DeserializeOwned, O: serde::Serialize>(
+    route: &wamn_routes::HostRouteContract<I, O>,
+    payload: &Value,
+) -> Result<I, Refusal> {
+    route
+        .parse(payload)
+        .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+}
+
+/// Decode, handle and report one admitted native route request.
+pub async fn serve(
+    attachment: &HostAttachment,
+    payload: Value,
+    caller: AuthenticatedCaller,
+    handle: impl AsyncFnOnce(
+        &HostAttachment,
+        AuthenticatedCaller,
+        Option<&str>,
+        Value,
+    ) -> Result<Value, Refusal>,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let (request_id, input) =
+        host_wire::request_element(payload, attachment).ok_or(DeliveryError::InvalidPayload)?;
+    let result = handle(
+        attachment,
+        caller,
+        request_id.as_ref().and_then(Value::as_str),
+        input,
+    )
+    .await;
+    delivery_outcome(attachment, request_id, result)
+}
+
+/// Report the outcome of an admitted native route.
+fn delivery_outcome(
+    attachment: &HostAttachment,
+    request_id: Option<Value>,
+    result: Result<Value, Refusal>,
+) -> Result<DeliveryOutcome, DeliveryError> {
+    let result = match result {
+        Ok(result) => Ok(result),
+        Err(Refusal::Declared(error)) => {
+            Err(serde_json::to_value(error).map_err(|_| DeliveryError::ExecutionFailed)?)
+        }
+        Err(Refusal::Delivery(error)) => return Err(error),
+        Err(Refusal::Failed(error)) => {
+            tracing::warn!(%error, reference = attachment.reference, "host route failed");
+            return Err(DeliveryError::ExecutionFailed);
+        }
+    };
+    Ok(host_wire::outcome_element(request_id, result))
+}
+
+/// Build the HTTP body of a refusal before delivery.
+pub fn refusal_body(code: &str) -> Value {
+    json!({"error": {"code": code}})
+}
+
+/// Convert native delivery results into HTTP status and body.
+pub fn http_result(
+    attachment: &HostAttachment,
+    outcome: Result<DeliveryOutcome, DeliveryError>,
+) -> (u16, Value) {
+    let file = attachment.route.operation.is_file_json();
+    match outcome {
+        Ok(body) => (200, body),
+        Err(DeliveryError::InvalidPayload) if file => (400, refusal_body("invalid-input")),
+        Err(DeliveryError::ExecutionFailed) if file => (503, refusal_body(FILE_UNAVAILABLE)),
+        Err(DeliveryError::PermissionDenied(denial)) => (
+            403,
+            json!({
+                "error": {"code": PERMISSION_DENIED, "operation": denial.operation}
+            }),
+        ),
+        _ => (503, refusal_body(EXECUTION_FAILED)),
+    }
+}
+
+/// Admit one JSON platform endpoint under its authenticated attachment.
 pub fn resolve_authorized_host_route(
     routes: HostRouteSet,
     id: &wamn_package::canonical_name::CanonicalName,
     caller: Option<&AuthenticatedCaller>,
 ) -> Option<Result<&'static HostAttachment, DeliveryError>> {
-    let (_, attachment) = routes.attachments().find(|(name, _)| *name == id)?;
+    let attachment = routes
+        .attachment(id)
+        .filter(|attachment| !attachment.route.is_native_only())?;
     if caller.is_none_or(|caller| caller.attachment_id() != id) {
         return Some(Err(DeliveryError::InvalidRequest));
     }
@@ -88,16 +156,12 @@ pub fn resolve_authorized_host_route(
 
 /// The wire refusal for an operation the caller may not invoke.
 pub fn lower_operation_refusal(denial: &OperationRefusal) -> DeliveryError {
-    let detail = PermissionDenial {
+    DeliveryError::PermissionDenied(PermissionDenial {
         operation: denial.operation().to_owned(),
-    };
-    match denial.refusal_type() {
-        OperationRefusalType::PermissionDenied => DeliveryError::PermissionDenied(detail),
-    }
+    })
 }
 
-/// How the router driver answered one delivery. The variants are the arms of
-/// the driver match in the host's delivery. The host classifies nothing else.
+/// How the router driver answered one delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryClass {
     Delivered,
@@ -116,31 +180,13 @@ impl DeliveryClass {
     }
 }
 
-/// Why an originating caller cannot invoke a registered operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperationRefusalType {
-    PermissionDenied,
-}
-
 /// Exact operation authority missing from the originating caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationRefusal {
-    type_: OperationRefusalType,
     operation: Box<str>,
 }
 
 impl OperationRefusal {
-    pub fn new(type_: OperationRefusalType, operation: impl Into<Box<str>>) -> Self {
-        Self {
-            type_,
-            operation: operation.into(),
-        }
-    }
-
-    pub fn refusal_type(&self) -> OperationRefusalType {
-        self.type_
-    }
-
     pub fn operation(&self) -> &str {
         &self.operation
     }
@@ -148,23 +194,15 @@ impl OperationRefusal {
 
 impl fmt::Display for OperationRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let reason = match self.type_ {
-            OperationRefusalType::PermissionDenied => "permission denied",
-        };
-        write!(formatter, "{reason} for operation {}", self.operation)
+        write!(
+            formatter,
+            "permission denied for operation {}",
+            self.operation
+        )
     }
 }
 
 impl std::error::Error for OperationRefusal {}
-
-/// Make sure of the grant of a released operation before its entry runs: the caller
-/// must hold the entry's own registered operation.
-pub fn authorize_released_operation(
-    caller: Option<&AuthenticatedCaller>,
-    released: &AdmittedComponentOperation,
-) -> Result<(), OperationRefusal> {
-    authorize_registered_operation(caller, released.registered_operation.as_ref())
-}
 
 /// Make sure that the originating caller holds the registered operation grant.
 pub fn authorize_registered_operation(
@@ -177,23 +215,14 @@ pub fn authorize_registered_operation(
     caller
         .filter(|caller| caller.permits(operation.as_str()))
         .map(|_| ())
-        .ok_or_else(|| {
-            OperationRefusal::new(
-                OperationRefusalType::PermissionDenied,
-                operation.to_string(),
-            )
+        .ok_or_else(|| OperationRefusal {
+            operation: operation.as_str().into(),
         })
-}
-
-/// The host call ceiling in milliseconds. The constant is well under an hour,
-/// so it fits every width this bound converts to.
-fn max_host_call_ms() -> u64 {
-    u64::try_from(MAX_HOST_CALL_DURATION.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A node deadline bounded to the host call ceiling.
 pub fn bounded_node_deadline_ms(deadline_ms: Option<u64>) -> u64 {
     deadline_ms
-        .unwrap_or(max_host_call_ms())
-        .clamp(1, max_host_call_ms())
+        .unwrap_or(MAX_HOST_CALL_MS)
+        .clamp(1, MAX_HOST_CALL_MS)
 }

@@ -1,6 +1,5 @@
 use super::{
-    AdmittedComponent, BTreeMap, BTreeSet, ComponentDescriptor, ComponentProjectionError,
-    ComponentProjectionErrorType,
+    BTreeMap, BTreeSet, ComponentDescriptor, ComponentProjectionError, ComponentProjectionErrorType,
 };
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::registered_operation::RegisteredOperation;
@@ -123,22 +122,12 @@ pub(super) fn host_transaction_exports(
 /// The manifest operations one pushed component is expected to serve, or the
 /// refusal when its exports and the manifest disagree.
 ///
-/// The manifest is the package's own declaration of ITS components -- the
-/// data component groups whose operations it registers. A platform palette
-/// node (`label-render`, `blob-put`: one `wamn:node` handler, no registered
-/// operation) is not the package's to declare, so a component ABSENT from the
-/// manifest is admitted iff it registers no manifest operation, with an empty
-/// expected set (RULED `wamn-362o.40`). Only a manifest member can serve the
-/// package's operations.
+/// Only a component in the manifest can serve its operations. A platform
+/// palette node, such as `label-render` or `blob-put`, serves a `wamn:node`
+/// handler and has an empty set of manifest operations.
 ///
-/// ABSENT FROM THE MANIFEST DOES NOT MEAN UNEXAMINED. The palette node's
-/// identity and posture are governed on the same push: its imports pass the
-/// project allowlist and the platform import registry's posture
-/// (`wamn_component_policy::analyze_project`), and its declared exports are
-/// validated against the component bytes
-/// before this function runs. This branch only
-/// declines to look for manifest operations that, by construction, it does
-/// not serve; it is not a bypass of admission.
+/// Before this function runs, admission checks the component's imports against
+/// project and platform policy and its declared exports against its bytes.
 pub(super) fn validate_component_operation_assignment(
     manifest: &wamn_component_policy::PackageManifest,
     component: &ComponentDescriptor,
@@ -311,26 +300,4 @@ fn insert_expected_operation<'a>(
             ))
         }
     }
-}
-
-pub(super) fn ensure_component_package_matches(
-    component: &AdmittedComponent,
-    package: &wamn_package::PackageCoordinate,
-) -> anyhow::Result<()> {
-    if &component.target.package_id != package.package_id()
-        || &component.target.package_version != package.package_version()
-    {
-        return Err(ComponentProjectionError::new(
-            ComponentProjectionErrorType::PackageCoordinateMismatch,
-            format!(
-                "declaration names {}@{} but package directory names {}@{}",
-                component.target.package_id,
-                component.target.package_version,
-                package.package_id(),
-                package.package_version()
-            ),
-        )
-        .into());
-    }
-    Ok(())
 }

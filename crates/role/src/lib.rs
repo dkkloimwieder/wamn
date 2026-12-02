@@ -8,14 +8,10 @@ pub use role::RoleName;
 
 /// Application statements.
 pub const APP_ROLE: &str = "wamn_app";
-/// Dynamic SQL reads.
-pub const QUERY_ROLE: &str = "wamn_query";
 /// Host platform work and retention.
 pub const PLATFORM_ROLE: &str = "wamn_platform";
 /// Application login in a project database.
 pub const APP_LOGIN: &str = "wamn_app_login";
-/// Read-only login in a project database.
-pub const QUERY_LOGIN: &str = "wamn_query_login";
 /// Platform login in a project database.
 pub const PLATFORM_LOGIN: &str = "wamn_platform_login";
 /// Replication login in a project database.
@@ -30,9 +26,9 @@ pub const SYSTEM_READER_ROLE: &str = "wamn_system_reader";
 pub const APPLY_ROLE: &str = "wamn_apply";
 /// Identity issuer.
 pub const IDENTITY_ISSUER_ROLE: &str = "wamn_identity_issuer";
+/// Identity service login on the system database.
+pub const IDENTITY_ISSUER_LOGIN: &str = "wamn_identity_issuer_login";
 /// Organization control login prefix.
 pub const CONTROL_ROLE: &str = "wamn_control";
-/// System migration login prefix.
-pub const SYSTEM_MIGRATION_ROLE: &str = "wamn_platform_sql";
 /// PostgreSQL checkpoint privilege used by CDC.
 pub const CHECKPOINT_ROLE: &str = "pg_checkpoint";

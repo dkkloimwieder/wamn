@@ -22,9 +22,9 @@ use wamn_number_pattern::Policy;
 
 use crate::OperationHost;
 use crate::invocation::{AuthorizedInvocation, InvocationRequest};
-use crate::write_log::Claim;
+use crate::operation_sql::Claim;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::session_identity::SessionIdentity;
+use wamn_postgres::SessionIdentity;
 /// One set of one counter of a number sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CounterSet {
@@ -266,7 +266,7 @@ async fn set_in_transaction(
         return Err(error);
     }
     transaction
-        .commit()
+        .commit(postgres.scopes.execution(scope))
         .await
         .map_err(|error| with_source("commit the set", error.into()))?;
     Ok(set.value)

@@ -1,10 +1,9 @@
-# The edge device package: the device operation that an edge box runs on each
-# frame. The generator compiles this file to generated/wamn.json.
+# The edge device runs this package's operation on each frame.
+# The build writes apps/target/wamn/edge_device/wamn.json.
 import manifest
 
 manifest.Package {
     package = {id = "edge_device", version = "2.1.1"}
-    required_platform_policy_contract = {id = "edge_device_data_access", state = "satisfied"}
     models = {}
     custom_operations = {
         "sample.read" = manifest.Command("sample.read") {
@@ -13,12 +12,12 @@ manifest.Package {
             automatic_retry = None
             idempotent_by = "stateless"
             label = "Read a sample"
-            description = "The device operation of an edge box. It turns one frame from the serial device into the sample that the box stores and forwards. It declares no SQL."
+            description = "The edge device turns one serial frame into a sample that it stores and can forward. This operation declares no SQL."
             input: {
                 request_id = "request_id"
                 labels = {
                     "frame" = {"label" = "Frame", "description" = "The frame that the device sent, without its line ending."}
-                    "captured_at" = {"label" = "Captured at", "description" = "When the edge box read the frame."}
+                    "captured_at" = {"label" = "Captured at", "description" = "When the edge device read the frame."}
                 }
             }
         }

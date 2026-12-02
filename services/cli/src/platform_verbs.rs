@@ -1,9 +1,12 @@
 //! Thin platform command adapters.
 
-use std::path::PathBuf;
+use std::future::pending;
+use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
+use tokio::signal::unix::{SignalKind, signal};
 use wamn_kubernetes::Target;
 use wamn_platform_install::{
     platform_install::{app_chart_reference, registry_egress},
@@ -15,9 +18,6 @@ use wamn_platform_install::{
 pub enum ProductPlatformCommand {
     /// Install or upgrade the shared Kubernetes platform.
     Deploy(DeployArgs),
-    /// Inspect or apply project platform SQL through control.
-    #[command(subcommand)]
-    Schema(PlatformSchemaCommand),
 }
 
 #[derive(Debug, Args)]
@@ -38,65 +38,15 @@ enum DeployChart {
     Platform,
 }
 
-#[derive(Debug, Subcommand)]
-pub enum PlatformSchemaCommand {
-    /// Read initialization and migration state without changing SQL.
-    Diff(PlatformSchemaArgs),
-    /// Apply pending platform SQL without changing service releases.
-    Apply(PlatformSchemaArgs),
+pub async fn run_product(
+    command: ProductPlatformCommand,
+    registry_auth_file: Option<&Path>,
+) -> anyhow::Result<()> {
+    let ProductPlatformCommand::Deploy(args) = command;
+    interruptible(pin!(deploy(&args, registry_auth_file)), None).await
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum PlatformSchemaTarget {
-    Project,
-}
-
-#[derive(Debug, Args)]
-pub struct PlatformSchemaArgs {
-    /// The project database target.
-    #[arg(long, value_enum)]
-    target: PlatformSchemaTarget,
-    /// The environment document.
-    #[arg(long)]
-    env: PathBuf,
-}
-
-pub async fn run_product(command: ProductPlatformCommand) -> anyhow::Result<()> {
-    let mut signals = signals()?;
-    let command = match command {
-        ProductPlatformCommand::Deploy(args) => {
-            return interruptible(&mut signals, deploy(&args)).await;
-        }
-        ProductPlatformCommand::Schema(command) => command,
-    };
-    let (args, apply) = match command {
-        PlatformSchemaCommand::Diff(args) => (args, false),
-        PlatformSchemaCommand::Apply(args) => (args, true),
-    };
-    let target = match args.target {
-        PlatformSchemaTarget::Project => "project",
-    };
-    let document = wamn_env::env::document::EnvFile::compile(&args.env)?;
-    let projects: Vec<_> = document
-        .projects
-        .into_iter()
-        .map(|project| project.name)
-        .collect();
-    let control = crate::operation_verbs::ControlHost::from_env()?;
-    interruptible(
-        &mut signals,
-        control.platform_schema(serde_json::json!({
-            "target": target,
-            "projects": projects,
-            "org": document.org,
-            "env": document.env,
-            "apply": apply,
-        })),
-    )
-    .await
-}
-
-async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
+async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let values = args
         .values
         .canonicalize()
@@ -104,7 +54,8 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     let infrastructure = !matches!(args.only, Some(DeployChart::Platform));
     let platform = !matches!(args.only, Some(DeployChart::Infrastructure));
     let registry_egress = platform.then(|| registry_egress(&values)).transpose()?;
-    let chart = bundle::select(&args.chart)?;
+    let ca_paths = crate::package_verbs::registry_ca_paths();
+    let chart = bundle::select(&args.chart, registry_auth_file, &ca_paths, None).await?;
     let app_chart = app_chart_reference(&args.chart, chart.directory())?;
     let target = Target::developer("platform").await?;
     wamn_platform_install::install::install(
@@ -118,51 +69,36 @@ async fn deploy(args: &DeployArgs) -> anyhow::Result<()> {
     .await
 }
 
-struct Signals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-}
-
-fn signals() -> anyhow::Result<Signals> {
-    Ok(Signals {
-        #[cfg(unix)]
-        interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .context("listen for interruption")?,
-        #[cfg(unix)]
-        terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .context("listen for termination")?,
-    })
-}
-
-async fn interruptible<T>(
-    signals: &mut Signals,
-    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+pub(crate) async fn interruptible<T>(
+    mut operation: Pin<&mut impl Future<Output = anyhow::Result<T>>>,
+    shutdown: Option<tokio::sync::watch::Sender<bool>>,
 ) -> anyhow::Result<T> {
-    let interrupted = async {
-        #[cfg(unix)]
-        signals.interrupt.recv().await;
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c()
-            .await
-            .context("listen for interruption")?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let terminated = async {
-        #[cfg(unix)]
-        signals.terminate.recv().await;
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-    // Dropping the operation releases its kill-on-drop children and port-forwards.
-    tokio::select! {
-        biased;
-        result = interrupted => {
-            result?;
-            anyhow::bail!("platform command interrupted")
+    let mut interrupt = signal(SignalKind::interrupt()).context("listen for interruption")?;
+    let mut terminate = signal(SignalKind::terminate()).context("listen for termination")?;
+    let hangup = shutdown
+        .as_ref()
+        .map(|_| signal(SignalKind::hangup()).context("listen for hangup"))
+        .transpose()?;
+    let hung_up = async {
+        if let Some(mut signal) = hangup {
+            signal.recv().await;
+        } else {
+            pending::<()>().await;
         }
-        () = terminated => anyhow::bail!("platform command terminated"),
-        result = operation => result,
+    };
+
+    let reason = tokio::select! {
+        biased;
+        _ = interrupt.recv() => "interrupted",
+        _ = terminate.recv() => "terminated",
+        () = hung_up => "disconnected",
+        result = &mut operation => return result,
+    };
+
+    if let Some(shutdown) = shutdown {
+        shutdown.send_replace(true);
+        return operation.await;
     }
+    // Dropping the platform operation stops its child processes and port forwards.
+    anyhow::bail!("platform command {reason}")
 }

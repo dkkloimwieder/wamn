@@ -6,6 +6,7 @@ Run commands from the repository root unless a command changes directories.
 
 ## Run the tests
 
+Make sure that `WAMN_KCL` points to KCL or that `kcl` is on `PATH`. [KCL installation](building.md#package-manifests)
 Run these commands in this order:
 
 ```bash
@@ -23,32 +24,25 @@ The ignored run leaves out `wamn-journey-tests`, because all of its test targets
 `cargo xtask prepare-tests` builds the test inputs once, before the run.
 It builds every application under `apps/` that has a `wamn.k` file.
 It builds each base before its overlays, with the committed SQL describe evidence and no database.
-For the rollback variants, set `DATABASE_URL` to a PostgreSQL 18 superuser URL. The package build creates a temporary verification database and generates SQL describe evidence and history migrations in the staged variants.
-The output of each application goes to `apps/target/wamn/<package>`.
-If `WAMN_KCL` is not set, the command installs the pinned KCL compiler under `.tools/kcl/`.
-It also builds the pinned `ingress` guest from `apps/guests/ingress` and the workflow service from `apps/guests/workflow-service`.
+Set `DATABASE_URL` to a PostgreSQL 18 superuser URL for the rollback and installed-digest variants.
+The package build creates a temporary database and generates SQL describe evidence and history migrations for these variants.
+The regular application builds write to `apps/target/wamn/<package>`.
+It also builds the workflow service from `apps/guests/workflow-service`.
 
 The command then prints one `export` line for each prepared input.
 `eval` sets these variables in the current shell:
 
 | Variable | Prepared input |
 | --- | --- |
-| `WAMN_EFFECTIVE_RELEASE_BASE_COMPONENT_WASM` | `apps/target/wamn/platform_fixture/components/fixture.wasm` |
-| `WAMN_EFFECTIVE_RELEASE_OVERLAY_COMPONENT_WASM` | `apps/target/wamn/platform_fixture_overlay/components/fixture_overlay.wasm` |
-| `WAMN_EDGE_DEVICE_COMPONENT` | `apps/target/wamn/edge_device/components/device.wasm` |
-| `WAMN_INGRESS_COMPONENT` | The release build of the `ingress` guest |
 | `WAMN_WORKFLOW_SERVICE_COMPONENT` | The release build of the `workflow-service` guest |
-| `WAMN_ROLLBACK_FIXTURE_V1_SOURCE` | The original platform fixture source |
-| `WAMN_ROLLBACK_FIXTURE_V2_SOURCE` | The next healthy release of the platform fixture |
+| `WAMN_ROLLBACK_FIXTURE_SOURCE` | The original platform fixture source |
+| `WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE` | The next healthy release of the platform fixture |
 | `WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE` | The platform fixture release that cannot link on the host |
+| `WAMN_INSTALLED_DIGEST_A_SOURCE` | The platform fixture with the installed-digest version |
+| `WAMN_INSTALLED_DIGEST_B_SOURCE` | The same package and version with an added schema |
 
 A test whose prepared input is missing fails. It does not skip.
-After a source change to an application or to `ingress`, run `prepare-tests` again.
-
-After `prepare-tests`, run `cargo xtask helm-size`.
-For each application, it verifies the package and measures the Helm record of its release against the 1 MiB limit.
-It fails on a refused package and does not skip it.
-[Building](building.md#platform-version) describes the command.
+After a source change to an application or to the workflow service, run `prepare-tests` again.
 
 The apps workspace is a separate Cargo workspace.
 Run its tests per package, with the commands that [test-changes](#select-the-tests-for-a-change) prints.
@@ -59,12 +53,11 @@ Run `prepare-tests` first, because the apps workspace compiles the generated app
 Then run Clippy on the apps workspace:
 
 ```bash
-cargo clippy --manifest-path apps/Cargo.toml --locked --workspace \
-  --exclude connection-http-standard --all-targets -- -D warnings
+cargo clippy --manifest-path apps/Cargo.toml --locked --workspace --all-targets -- -D warnings
 ```
 
 `cargo xtask repo-lint run` runs this command and the other Clippy variants of both workspaces.
-It also runs formatting, cargo-deny and the policy checks in xtask.
+It also runs formatting, `cargo deny check bans`, and the environment schema check.
 It runs `cargo xtask machete` to check both workspaces for unused dependencies.
 `cargo xtask repo-lint dry-run` prints each command and runs none.
 
@@ -88,6 +81,7 @@ A changed file selects its owner.
 A selected package also selects its normal and build dependents, transitively.
 Then each package with a development dependency on a selected package is also selected.
 Dependents count across both workspaces.
+If selection includes the device guest, it also includes `wamn-edge` for the bundle digest test.
 
 A change to a `Cargo.toml` or a `Cargo.lock` selects every package of its workspace.
 A file that no package owns also selects every package of a workspace.
@@ -103,7 +97,6 @@ The command prints one line for each selected package. The fields are separated 
 4. the test command, `cargo test --manifest-path <manifest> -p <package>`
 5. the same command with `-- --ignored`
 
-A package whose test targets are all `_kind.rs` files gets no fifth field.
 Use the separate [kind procedure](#development-on-kind) for `wamn-journey-tests`.
 Run `prepare-tests` before the printed commands.
 
@@ -118,16 +111,16 @@ Roles belong to the whole server, so a private server keeps the fixed product ro
 
 | Helper | Image | Returns |
 | --- | --- | --- |
-| `wamn_test_infrastructure::containers::start_postgres()` | `postgres.image` | `Postgres` |
+| `wamn_test_infrastructure::containers::start_postgres()` | `deploy/charts/infrastructure/postgres-image` | `Postgres` |
 | `wamn_test_infrastructure::containers::start_nats(platform, operator_include)` | `nats.container.image.fullImageName` | `Nats` |
 
-At compile time, the helpers read the images from `deploy/charts/platform/values.yaml`.
-So the tests use the production digests:
+At compile time, the helpers read the same image references as the charts.
+The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
 
-`render_platform()` renders the platform chart with its default values through `helm template`, so `helm` is a required input.
+The tests call `render_platform_with` with the chart defaults. This function supplies the fixed Rust values and runs `helm template`.
 `start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.
 The operator Secret holds `operator_include`, the file that identity bootstrap returns.
 Each Certificate Secret holds a new self-signed certificate.
@@ -154,8 +147,10 @@ The server listens on a random port of `127.0.0.1`.
 - `admin_url()` gives the administrator URL of the `postgres` database.
 - `database_url(database, login, password)` gives a URL for an existing database and login.
 - `create_database(name)` creates an empty database and returns its administrator URL.
-- `create_system_role()` creates the `wamn_system` role that owns the control store.
-- `create_project_database(name)` creates the project roles and database, and returns the `wamn_migration` URL.
+
+The `wamn_test_infrastructure::database` module applies the rendered database charts.
+`bootstrap_system(postgres)` returns the system database administrator URL.
+`bootstrap_project(postgres, name)` returns the project migration login URL.
 
 The helper waits until a client connects.
 Over 10 runs one after another, the median start time of PostgreSQL is 1.05 seconds.
@@ -173,8 +168,8 @@ A target sits in the tier of its strongest resource.
 | Name | Need |
 | --- | --- |
 | `docker` | A running Docker daemon. The test starts its own containers. |
-| `bin:psql` | `psql` on `PATH`. The test runs the client on the host. |
 | `bin:helm` | `helm` on `PATH`. The test renders chart templates with `helm template`. |
+| `bin:cargo` | `cargo` on `PATH`. The test builds a guest workspace. |
 | `bin:docker` | The `docker` command on `PATH`. |
 | `cluster` | An installed platform on a kind cluster. |
 | `env:NAME` | The environment variable `NAME`, set to the input that the test reads. |
@@ -188,28 +183,12 @@ cargo test -p <package> --test <target> <test> -- --ignored --exact
 For a test in a library target, use `--lib` in place of `--test <target>`.
 An exact filter that matches no test still passes. Make sure that the result names one executed test.
 
-### Generated exclusion test
-
-The platform fixture test `data::error::tests::generated_update_exclusion_from_postgres` needs `env:WAMN_EXCLUSION_DIAGNOSTICS`.
-Run it through its example:
-
-```bash
-cargo build --locked --offline -p xtask
-cargo run --locked --offline -p wamn-test-infrastructure --example exclusion_diagnostics
-```
-
-The example copies the tracked application sources into a temporary directory.
-It starts PostgreSQL, applies the platform fixture migration and adds an exclusion constraint on `widget`.
-It captures the server diagnostics of a refused update, and generates the fixture code again in the copy.
-Then it runs the ignored test with the diagnostics, through `cargo xtask require-test-result`.
-The checkout does not change.
-
 ## Test helpers
 
 Shared test helpers live in `wamn-test-infrastructure`, at `test-support/infrastructure/`.
 It is a development dependency only.
 A helper that one crate uses lives in the `tests/common/` directory of that crate.
-For example, the deployment fixture of `app_routes_kind` lives in `tests/journeys/tests/common/`.
+For example, the deployment fixture of `app_routes_kind` lives in `tests/journey-tests/tests/common/`.
 No crate in either workspace defines a `test-util` feature.
 Tests use the production constructors with real inputs. Production code has no test-only constructor.
 
@@ -224,15 +203,14 @@ cargo test -p wamn-grant-tests -- --ignored
 ```
 
 Each test starts its own PostgreSQL server.
-It renders the database templates of the `project` or `platform` chart with `helm template`.
+It renders the database templates of the project or infrastructure chart with `helm template`.
 It applies the rendered Cluster and Database resources as CloudNativePG does.
 Then it installs the product SQL through the product functions.
 
 Each test logs in as the real login.
-The project logins are `wamn_migration`, `wamn_app_login`, `wamn_query_login`, `wamn_platform_login` and `wamn_cdc`.
-The system logins are `wamn_platform_sql_<digest>`, `wamn_identity_issuer_<digest>` and `wamn_pooler_auth`.
+The project logins are `wamn_migration`, `wamn_app_login`, `wamn_platform_login` and `wamn_cdc`.
+The system logins are `wamn_identity_issuer_login` and `wamn_pooler_auth`.
 The org login is `wamn_control_<digest>`. The environment worker login is `wamn_apply_env_<digest>`.
-Isolated SQL fixtures also use the org-wide `wamn_apply_<digest>` login.
 CloudNativePG gives these logins a client certificate. The test gives each one a password, because a grant depends on the role and not on the login method.
 
 The tests make sure of these facts for each login:
@@ -249,8 +227,9 @@ The `project` and `system` targets also hold the cross-org row policy tests, the
 
 `wamn_system_reader` is a group with no deployed login. Its test enters the group with `SET ROLE`.
 
-`credential_tables` makes sure that `wamn_app_login` and `wamn_query_login` have no grant on `platform.credential`, `platform.oauth_token` or `platform.oauth_authorization`.
-It also makes sure that `wamn_platform_login` can read `platform.credential_history` and that PostgreSQL refuses reads from app and query logins.
+`credential_tables` makes sure that `wamn_app_login` has no grant on credential metadata, encrypted credential values, or OAuth tables.
+It makes sure that `wamn_platform_login` can read `platform.credential_history`.
+It also makes sure that PostgreSQL refuses reads from `wamn_app_login`.
 `transaction_identity` binds identities with `wamn_postgres::bind_transaction_identity`. A bound identity holds for its own transaction only.
 The migration and platform logins resolve a seeded platform principal through `platform.login_principal`.
 
@@ -263,7 +242,6 @@ The expected value of the test does not come from the code under test.
 - No test compares diagnostics, source text, DDL text or file contents to a string.
 - Tests do not check test helpers with fabricated failures.
 - A byte or digest test stays only for a persisted or wire contract, with an independent expected value.
-- A source or repository policy test is a lint in `cargo xtask repo-lint`, not a test.
 - A schema rule is tested against the installed database: a refused write, a cascade or a `pg_catalog` fact.
 - A new live test does not repeat an existing one. If a rule has no other test, extend the existing test.
 
@@ -273,36 +251,34 @@ Exact text remains in the cases below, because the bytes or the literal are the 
 The linked assertions hold the exact vectors. Do not copy those vectors into another fixture.
 Do not use these exceptions for diagnostic wording.
 
-- [Record history projection](../../apps/crates/record-history/tests/fold.rs), `retained_columns_keep_their_raw_spelling_and_order` and `retained_timestamptz_columns_take_one_spelling_from_either_spelling`: retained JSON tokens keep their spelling and order.
 - [Catalog serialization](../../crates/schema/src/ir.rs), `catalog_without_views_keeps_canonical_bytes`: canonical persisted bytes define identity. [Durable JSON identity](../../crates/digest/src/lib.rs) keeps numeric spelling, signed zero and canonical key order.
 - [SHA-256 vectors](../../crates/digest/src/lib.rs) and [HMAC vectors](../../crates/http/src/authentication.rs): independent encoded vectors define the digest or the signature.
 - Frozen serialized variants, refusal codes, media types, SQLSTATEs, token prefixes and protocol identifiers remain literal comparisons. Their owners include [SQL values](../../crates/scalar/src/lib.rs) and [identity protocols](../../crates/identity-protocol/src).
 - [HTML escaping](../../services/control/src/control_route/oauth_callback.rs): `&lt;script&gt;&quot;&amp;&#39;` encodes the supplied attack text. The unescaped text stays absent.
 - [Manifest loading](../../services/edge/src/release_manifest.rs), `an_unsupported_format_refuses_with_the_frozen_literal`: the loader keeps the serialized refusal literal.
 - [The log viewer](../../apps/platform_ui/test/env.test.tsx) displays the supplied log bytes unchanged. The assertions read them from the recorded response.
-- [Descriptor limit observation](../../services/host/tests/native_descriptor_limits.rs): `Max open files` identifies the Linux process limit record. The test parses its two numeric values while the real host runs.
 
 Accessible control names select the action under test. They do not assert diagnostic wording, classes or geometry.
 Secret-redaction checks search for the actual supplied secret. Payload round trips compare the original value of the caller.
 
 ## Local application business tests
 
-The edge tests in `wamn-edge` read `WAMN_INGRESS_COMPONENT` and `WAMN_EDGE_DEVICE_COMPONENT` from `prepare-tests`.
-Each test binary builds the release bundle of [`apps/edge_device`](../../apps/edge_device/README.md) once.
-The `ingress` guest must match its pin in `apps/guests/ingress/ingress.wasm.sha256`.
+The edge application tests in `wamn-edge` use the committed edge bundle. [Edge bundle fixture](../../services/edge/tests/fixtures/edge-device)
+The fixture contains the `edge_device` and `ingress` guests and the documents that pin their bytes.
 
 ### Local saved-edit acceptance
 
 No automated test runs the saved-edit case.
-The `wamn dev` tests in `services/cli/tests/dev_command.rs` check only that the command refuses a missing or unreadable environment document.
 [Development loop](development-loop.md) gives the commands that build, publish and deploy one saved edit.
 
 ## Development on kind
 
 The journey tests in `wamn-journey-tests` run on a local kind cluster through product commands.
 The `smoke` and `waits` targets deploy the platform fixture.
-Each test has the marker `requires: cluster, bin:helm`.
-SQL only observes results, through a read-only login and a port-forward.
+Every journey requires the cluster and Helm.
+The `control_logins` target needs a kind node that reaches `https://example.com/`.
+Run `prepare-tests` and load its new exports before each `installed_digest` run.
+Read stored results through a read-only login and a port-forward.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.
 
@@ -328,14 +304,22 @@ It uses the bundle that `--chart <bundle>` names, or builds one under `target/jo
 It runs `wamn platform deploy` if the bundle changes or the admission binding needs `Deny` for the refusal journey.
 It records container restarts, and fails only on a platform pod that never becomes ready.
 Then it creates the read-only observer login on the system database.
-It writes `target/journey/kubeconfig` and `target/journey/cluster.json`.
-The tests read `cluster.json`. A missing file or entry fails the test.
+It replaces the `kubeconfig` and `observer-password` files for `wamn-local` with mode `0600` files.
+The files go in the mode `0700` folder `$XDG_RUNTIME_DIR/wamn-journey`.
+If `XDG_RUNTIME_DIR` is absent, it uses `~/.local/state/wamn-journey`.
+It records the paths in `target/journey/cluster.json`.
+A missing file or entry fails the test.
 
-Each test creates its own org with `wamn org create` and a unique owner email, and opens the owner session.
+Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace and its pull Secret.
+It creates its own org with `wamn org create` and a unique owner email, then opens the owner session.
+The test calls `journey-inputs` again to prepare the environment namespace, pull Secret, and OAuth key.
+The pull Secrets contain empty entries for the publishing and pod addresses.
 Then it provisions the environment with `wamn env create` and applies it with `wamn env apply`.
 At most 4 tests hold an org at one time.
 At the end of a test, `wamn env deactivate-project` tears down its project deployment and retains its data for recovery.
-If capture is enabled and a test fails, the suite saves evidence before it deactivates the project deployment.
+The suite runs all cleanup commands. A cleanup error makes the journey fail even when evidence capture is off.
+If the journey already failed, the suite keeps its original failure and reports the cleanup failure in the test output.
+If capture is enabled, the suite saves evidence before cleanup for a failed journey and after cleanup if only cleanup fails.
 The org stays.
 
 The `nats_outage` target stops the platform NATS server, so it must run alone.
@@ -343,22 +327,23 @@ Cargo runs the test targets one after another, so the command above runs it alon
 Do not run it beside another journey run.
 
 Before each group of journey targets, recreate `wamn-local` with the same bundle.
-The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next. [T16](../plan/review-restructure.md#t16-before-any-real-customer)
+The org and env pods keep their resource requests after deactivation, so each journey leaves less capacity for the next.
 
 ```bash
-cargo xtask kind-cluster-delete wamn-local
+kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
 ```
 
 ### Kind smoke run
 
-After preflight and cluster setup, run the web, authorization, and cross-org network cases.
+After preflight and cluster setup, run the smoke and cross-org network cases.
 
 ```bash
 cargo test --locked -p wamn-journey-tests --test smoke -- --ignored
 cargo test --locked -p wamn-journey-tests --test isolation envs_in_two_orgs_are_isolated -- --ignored --exact
 ```
 
+The certificate case makes sure that Bundles distribute public roots and that Helm records contain no CA private keys.
 The authorization case reviews access for every service account in the source org and its Helm namespace.
 It requires access to be denied in the other org and its Helm namespace.
 Record each executed case name and the ignored and filtered counts.
@@ -369,12 +354,32 @@ If a command runs zero cases, the smoke run is incomplete.
 [Deployment](deployment.md#local-platform) gives the `wamn platform deploy` and `wamn env apply` procedure for a local cluster.
 `cargo xtask kind-cluster-create` creates or reuses the `wamn-local` cluster and its registry on port 5001.
 
-### Removed application cluster coverage
-
-The RC runner and the separate identity and session cluster journey are removed.
-No test replaces their combinations of command histories, delivery, materialization and host restart.
-No journey covers a declared application Data change handler. The workflow journey covers a Data change workflow.
+The workflow journey covers a Data change workflow.
 Native application, identity, and session tests run at their own tiers.
+
+## Deployed queue recovery on wamn-dev
+
+Use the deployed wamn-dev environment for this manual case.
+Run a published workflow with a final Cloud Storage write and no SQL steps.
+Wait until the run shows `running`.
+Before the host writes the object, send SIGKILL to the `wamn-host` process from a node debug pod.
+Keep the pod in place so that Kubernetes can restart its container.
+
+Run this query once a second with a read-only login to observe the run and its queue row.
+
+```sql
+SELECT r.status, r.fail_type, r.updated_at,
+       q.lease_generation, q.attempts, q.lease_owner, q.lease_expires_at
+  FROM wamn_run.run AS r
+  LEFT JOIN wamn_run.run_queue AS q USING (run_id)
+ WHERE r.run_id = '<run id>';
+```
+
+The container restarts in the same pod. The run waits for its 30-second lease to expire.
+The restarted host leases the run with the next lease generation.
+Make sure that the run status is `completed` and that it has no failure type.
+Make sure that the queue row is gone and that the bucket holds one object for that run.
+The stopped attempt writes no object. Recovery needs no operator action.
 
 ## Capture a run
 
@@ -387,10 +392,10 @@ For a command that needs a result directory, create a temporary one:
 export WAMN_RESULTS="$(mktemp -d)"
 ```
 
-When a journey returns an error or panics, it creates its own folder under `WAMN_RESULTS`.
+The suite creates a folder under `WAMN_RESULTS` for each journey that returns an error, panics, or fails cleanup.
 It records pod logs, including the previous logs of restarted containers, and Kubernetes events.
 It also records WorkloadDeployment, WorkloadReplicaSet and CloudNativePG Cluster status.
-The capture covers the org, environment, project and platform namespaces.
+The capture covers the org, environment and project namespaces, plus `platform` and `kube-system`.
 Helm history contains revision, time, state, chart and app version.
 Helm status contains release name, namespace, revision, state and deployment times.
 The capture omits Helm notes, values, manifests and Kubernetes Secret data.
@@ -415,13 +420,11 @@ Keep credentials in private files and out of shared output.
 
 ### Acceptance runs
 
-Owner ruling 2026-11-05: the non-cluster selection of an acceptance run always runs to completion.
-It does not stop at the first failure. Every step runs.
+Run every non-cluster step in an acceptance run even if one fails.
 Report every failure together in one report, with its log lines.
 Do all the diagnosis that the failures need in the same pass, without further approval.
 This diagnosis includes single-case reruns that keep their artifacts, and builds of the same case at the base commit.
-The result is one run, one complete list of findings and one ruling session.
-A cluster stage still stops at its first failure.
+Stop a cluster stage at its first failure.
 
 ## Application generation and SQLx
 
@@ -497,7 +500,7 @@ If you change the table, run these tests.
 
 ### Platform UI
 
-`apps/platform_ui` owns the shared Solid 2 shell and the platform screens.
+`apps/platform_ui` owns the Solid 2 shell and screens for the org console.
 After the workspace install, run these commands from the repository root:
 
 ```bash
@@ -506,33 +509,20 @@ pnpm --filter @wamn/platform-ui test
 pnpm --filter @wamn/platform-ui build
 ```
 
-The live client tests start the native control and application HTTP handlers.
-Each test uses a private PostgreSQL container. Install Docker and the web
-packages before you run the tests. The application test uses Helm to render
-the database configuration locally.
+The live client test starts the native control HTTP handlers and uses a private PostgreSQL container.
+Install Docker and the web packages before you run the test.
+Make sure that `helm` is on `PATH`.
 
 ```bash
 pnpm --filter @wamn/platform-ui run generate:clients
 pnpm run wfe:build
 cargo test --locked --lib -p wamn-control generated_org_client_live -- --ignored --nocapture
-cargo test --locked --bin wamn-host -p wamn-host generated_app_client_live -- --ignored --nocapture
 ```
 
 ### Platform sign-in and application screens
 
 Browser sessions use the installed web, identity and control services.
 Use the [development loop](development-loop.md) to publish and deploy an application before you open its screens.
-
-### Shared Vite tooling and platform UI
-
-`web/shell` keeps the shared Vite helper and the Playwright dependency for browser tests.
-The platform UI owns the application shell and its tests.
-Use these commands to lint the helper and the platform UI.
-
-```bash
-pnpm --dir web/shell lint
-pnpm --dir apps/platform_ui lint
-```
 
 ## Cleanup
 
@@ -559,10 +549,9 @@ For a cluster, find the clusters that your run created with `kind get clusters`.
 Delete only those clusters:
 
 ```bash
-cargo xtask kind-cluster-delete <cluster>
+kind delete cluster --name <cluster>
 ```
 
-The command deletes the cluster. It fails on a container of that cluster that remains.
 Manual platform cleanup keeps the shared build registry, as [deployment](deployment.md#cleanup) describes.
 Never remove a cluster that another session created.
 Use explicit cluster names, kubeconfig paths and contexts for Kubernetes and Helm commands.

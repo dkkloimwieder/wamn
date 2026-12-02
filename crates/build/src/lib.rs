@@ -1,26 +1,30 @@
 //! Package and guest build orchestration shared by xtask and its command clients.
 mod components;
-pub mod composer;
+pub(crate) mod composer;
 pub mod dev;
 pub mod eject;
 #[cfg(target_os = "linux")]
 mod git_source;
 mod guest_workspace;
 mod inputs;
-pub mod kcl;
+pub mod integration;
 pub mod palette;
 pub mod source_build;
 pub mod source_deploy;
 #[cfg(target_os = "linux")]
 pub mod watch;
 use anyhow::{Context as _, Result};
-pub use components::{GuestTarget, build_guest, guest_rustflags};
+pub use components::{GuestTarget, build_guest};
 pub use inputs::paths as build_inputs;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use wamn_build_output::{
+    COMPILED_MANIFEST_NAME,
+    fingerprint::{self, Fingerprint},
+};
 pub use wamn_codegen::build::{
     BuildRequest, DescribeMode, PreparedSource, default_output_root, package_output,
 };
-use wamn_codegen::fingerprint::{self, Fingerprint};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
 
@@ -59,22 +63,14 @@ pub struct BuiltPackage {
     pub manifest_digest: Digest,
 }
 
-/// Install pinned KCL if needed and compile one frozen authored document.
-pub async fn prepare_source(root: &Path) -> Result<PreparedSource> {
-    if std::env::var_os(wamn_codegen::kcl::KCL_ENV).is_none() {
-        kcl::install(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .as_path(),
-        )
-        .await?;
-    }
+/// Compile and freeze one authored package.
+pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
     wamn_codegen::build::prepare_source(&root.canonicalize()?)
 }
 
 /// Build into the package workspace output.
 pub async fn build_package(request: &BuildRequest<'_>) -> Result<BuiltPackage> {
-    let source = prepare_source(&request.package_root).await?;
+    let source = prepare_source(&request.package_root)?;
     build_prepared(request, &source, BuildMode::Published).await
 }
 
@@ -84,20 +80,29 @@ pub async fn build_prepared(
     source: &PreparedSource,
     mode: BuildMode,
 ) -> Result<BuiltPackage> {
+    let paths = build_inputs(source)?;
+    build_with_inputs(request, source, &paths, mode).await
+}
+
+async fn build_with_inputs(
+    request: &BuildRequest<'_>,
+    source: &PreparedSource,
+    paths: &BTreeSet<PathBuf>,
+    mode: BuildMode,
+) -> Result<BuiltPackage> {
     let lock_root = request.output_root.clone();
     let _lock = tokio::task::spawn_blocking(move || fingerprint::lock(&lock_root)).await??;
     let output_root = request.output_root.canonicalize()?;
     let request = BuildRequest::new(source.root(), &output_root, request.describe);
     let output = package_output(&request.output_root, &source.package().id);
     let bases = components::base_components(&request.output_root, source, mode)?;
-    let paths = build_inputs(source)?;
-    let workspace = wamn_codegen::package_workspace(source.root());
+    let workspace = wamn_build_output::package_workspace(source.root());
     let (rustflags, toolchain) = if source.components().next().is_some() {
         components::guest_compiler(&workspace.join("..")).await?
     } else {
         (String::new(), String::new())
     };
-    let key = || inputs::digest(source, &paths, &bases.bytes, mode, &toolchain);
+    let key = || inputs::digest(source, paths, &bases.bytes, mode, &toolchain);
     source.validate_snapshot()?;
     let before = key()?;
     if matches!(request.describe, DescribeMode::Cached)
@@ -105,7 +110,7 @@ pub async fn build_prepared(
         && marker.input == before
     {
         let (bytes, manifest_digest) =
-            fingerprint::read_artifact(&output, &marker, Path::new("wamn.json"))?;
+            fingerprint::read_artifact(&output, &marker, Path::new(COMPILED_MANIFEST_NAME))?;
         let manifest = PackageManifest::from_slice(&bytes)?;
         return Ok(BuiltPackage {
             package: manifest.package,
@@ -158,7 +163,7 @@ pub async fn build_prepared(
         key()? == expected,
         "package inputs changed during build; retry"
     );
-    let manifest_digest = outputs[Path::new("wamn.json")];
+    let manifest_digest = outputs[Path::new(COMPILED_MANIFEST_NAME)];
     fingerprint::write(
         &output,
         &Fingerprint {
@@ -182,7 +187,7 @@ pub fn development_version(
         .split(['-', '+'])
         .next()
         .context("authored package version")?;
-    Ok(format!("{base}-dev.h{}", &digest.hex()[..12]).parse()?)
+    Ok(wamn_oci::package_artifact::development_tag(base, digest).parse()?)
 }
 
 /// Build the package's web client with Vite into `dist`.
@@ -216,13 +221,13 @@ pub async fn build_web_client(package_root: &Path, dist: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Local source directories in the selected Cargo packages' dependency closure.
+/// Local source directories in the selected Cargo packages' dependency set.
 /// Cargo supplies package and feature resolution; registry sources stay pinned by its lock file.
 pub fn source_dependencies(
     manifest: &Path,
     packages: &[String],
 ) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(manifest)
         .other_options(vec!["--offline".into()])

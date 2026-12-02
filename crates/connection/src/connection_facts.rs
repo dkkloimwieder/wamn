@@ -6,8 +6,14 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 
-use crate::connection_credentials::{ConnectionCredentials, ConnectionGeneration, Secret};
-use crate::connection_memory::{ConnectionFact, ConnectionMemory, EnvConnections};
+use crate::connection_credentials::{ConnectionCredentials, Secret};
+use crate::connection_memory::{ConnectionFact, EnvConnections};
+use crate::project_connections::store::{ConnectionGeneration, ConnectionStore};
+use wamn_authority::connection_authority::{
+    AuthorityError, HttpConnectionAuthority, parse_http_definition,
+};
+use wamn_connection_type::http_auth::AuthType;
+use wamn_connection_type::{BlobstoreDefinition, ConnectionDefinitionError, RequirementType};
 use wamn_postgres::WamnPostgres;
 
 /// The active connection facts and their generation.
@@ -15,15 +21,45 @@ use wamn_postgres::WamnPostgres;
 pub struct ConnectionAnswer {
     pub fact: ConnectionFact,
     pub generation: Arc<ConnectionGeneration>,
+    pub definition: ConnectionDefinition,
 }
 
-/// Access to the host's single project-lifetime cache.
+/// Parsed parameters for a host connection.
+#[derive(Debug)]
+pub enum ConnectionDefinition {
+    Http {
+        authority: Result<HttpConnectionAuthority, AuthorityError>,
+        auth: Result<AuthType, serde_json::Error>,
+    },
+    Blobstore(Result<BlobstoreDefinition, Arc<ConnectionDefinitionError>>),
+    Other,
+}
+
+impl ConnectionAnswer {
+    pub fn new(fact: ConnectionFact, generation: ConnectionGeneration) -> Self {
+        let parameters = &generation.parameters;
+        let definition = match RequirementType::for_integration(&generation.integration_type) {
+            Some(RequirementType::Http) => ConnectionDefinition::Http {
+                authority: parse_http_definition(parameters),
+                auth: AuthType::parse(&generation.auth_type, parameters.get("auth")),
+            },
+            Some(RequirementType::Blobstore) => ConnectionDefinition::Blobstore(
+                BlobstoreDefinition::parse_for(parameters, &generation.integration_type)
+                    .map_err(Arc::new),
+            ),
+            None => ConnectionDefinition::Other,
+        };
+        Self {
+            fact,
+            generation: Arc::new(generation),
+            definition,
+        }
+    }
+}
+
+/// Access to the host's cache for connection answers.
+/// Answers have a fixed 60-second lifetime, even when `revocation_seconds` is zero.
 pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
-    fn bind_app(
-        &self,
-        workload: &str,
-        app: &Arc<wamn_app::app_config::AppConfig>,
-    ) -> anyhow::Result<()>;
     fn get(
         &self,
         project: &wamn_registry::ProjectEnvKey,
@@ -36,26 +72,21 @@ pub trait ConnectionCache: std::fmt::Debug + Send + Sync {
         answer: Arc<ConnectionAnswer>,
     );
     fn invalidate(&self, project: &wamn_registry::ProjectEnvKey, id: &uuid::Uuid);
-    fn integration(
-        self: Arc<Self>,
-        workload: &str,
-        id: &uuid::Uuid,
-    ) -> anyhow::Result<Arc<ConnectionFacts>>;
-    fn project_facts(
-        self: Arc<Self>,
-        project: &wamn_registry::ProjectEnvKey,
-    ) -> anyhow::Result<Arc<ConnectionFacts>>;
-    fn facts(
-        self: Arc<Self>,
-        app: Arc<wamn_app::app_config::AppConfig>,
-    ) -> anyhow::Result<Arc<ConnectionFacts>>;
+}
+
+/// Selects where to read connection rows.
+#[derive(Debug)]
+pub enum ConnectionSource<'a> {
+    /// Read through the project platform pool.
+    Pool,
+    /// A platform session for the same project, with no open transaction.
+    Session(&'a mut sqlx::PgConnection),
 }
 
 /// Project-owned connection reader, also used by incoming authentication and file routes.
 #[derive(Debug)]
 pub struct ConnectionFacts {
     oauth_encryption: Option<Arc<wamn_envelope::encryption::Envelope>>,
-    memory: Arc<ConnectionMemory>,
     reader: ConnectionCredentials,
     project_env_key: wamn_registry::ProjectEnvKey,
     project: wamn_registry::ProjectId,
@@ -66,7 +97,6 @@ pub struct ConnectionFacts {
 
 impl ConnectionFacts {
     pub fn new(
-        memory: Arc<ConnectionMemory>,
         reader: Arc<ConnectionCredentials>,
         database: &Arc<WamnPostgres>,
         project_env_key: &wamn_registry::ProjectEnvKey,
@@ -76,7 +106,6 @@ impl ConnectionFacts {
         let database = Arc::downgrade(database);
         Self {
             oauth_encryption: None,
-            memory,
             reader: Arc::unwrap_or_clone(reader).with_project_database(database, project, env),
             project_env_key: project_env_key.to_owned(),
             project: project.to_owned(),
@@ -104,9 +133,6 @@ impl ConnectionFacts {
     pub fn oauth_encryption(&self) -> Option<Arc<wamn_envelope::encryption::Envelope>> {
         self.oauth_encryption.as_ref().map(Arc::clone)
     }
-    pub fn oauth_tokens(&self) -> Arc<crate::oauth_token::Cache> {
-        Arc::clone(&self.memory.oauth_tokens)
-    }
     pub fn env(&self) -> &wamn_registry::EnvName {
         &self.env
     }
@@ -119,17 +145,29 @@ impl ConnectionFacts {
     pub fn reader(&self) -> &ConnectionCredentials {
         &self.reader
     }
-    pub fn credential_handle(&self, name: &str, generation: i64) -> anyhow::Result<String> {
-        self.reader.connection_handle(name, generation)
-    }
-
     /// Read the live connection fact before reusing cached generation metadata.
     pub async fn answer(&self, id: &uuid::Uuid) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
-        let Some(fact) = self
-            .reader
-            .connection_fact(&self.project, &self.env, id)
-            .await?
-        else {
+        self.answer_from(id, &mut ConnectionSource::Pool).await
+    }
+
+    /// Read live connection metadata from the selected project session or pool.
+    pub async fn answer_from(
+        &self,
+        id: &uuid::Uuid,
+        source: &mut ConnectionSource<'_>,
+    ) -> anyhow::Result<Option<Arc<ConnectionAnswer>>> {
+        let fact = match source {
+            ConnectionSource::Pool => {
+                self.reader
+                    .connection_fact(&self.project, &self.env, id)
+                    .await?
+            }
+            ConnectionSource::Session(connection) => ConnectionStore::new(connection)
+                .fact(id)
+                .await
+                .context("read connection fact")?,
+        };
+        let Some(fact) = fact else {
             return Ok(None);
         };
         if let Some(answer) = self
@@ -140,18 +178,19 @@ impl ConnectionFacts {
         {
             return Ok(Some(answer));
         }
-        let generation = self
-            .reader
-            .connection_generation(&self.project, &self.env, id, fact.active_generation)
-            .await?
-            .context("connection generation unavailable")?;
-        self.memory
-            .oauth_tokens
-            .retain_generation(*id, Some(fact.active_generation));
-        let answer = Arc::new(ConnectionAnswer {
-            fact,
-            generation: Arc::new(generation),
-        });
+        let generation = match source {
+            ConnectionSource::Pool => {
+                self.reader
+                    .connection_generation(&self.project, &self.env, id, fact.active_generation)
+                    .await?
+            }
+            ConnectionSource::Session(connection) => ConnectionStore::new(connection)
+                .generation(id, fact.active_generation)
+                .await
+                .context("read connection generation")?,
+        }
+        .context("connection generation unavailable")?;
+        let answer = Arc::new(ConnectionAnswer::new(fact, generation));
         if answer.fact.status == crate::connection_memory::ConnectionStatus::Active
             && let Some(cache) = &self.cache
         {
@@ -196,13 +235,25 @@ impl ConnectionFacts {
         id: uuid::Uuid,
         rejected: Option<&Arc<Secret>>,
     ) -> anyhow::Result<Arc<Secret>> {
+        self.secret_from(id, rejected, &mut ConnectionSource::Pool)
+            .await
+    }
+
+    /// Read a credential using the selected source for its encrypted value.
+    pub async fn secret_from(
+        &self,
+        id: uuid::Uuid,
+        rejected: Option<&Arc<Secret>>,
+        source: &mut ConnectionSource<'_>,
+    ) -> anyhow::Result<Arc<Secret>> {
         self.reader
-            .credential_secret(
+            .credential_value(
                 &self.project_env_key,
                 &self.project,
                 &self.env,
                 id,
                 rejected,
+                source,
             )
             .await
     }

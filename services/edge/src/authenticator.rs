@@ -1,4 +1,4 @@
-//! Protected edge routes refuse requests pending the edge identity design.
+//! The edge authenticator refuses requests to protected HTTP routes.
 
 use wamn_app::ingress::{
     AuthRejection, AuthenticatedCaller, AuthenticationRequest, RouteAuthenticator,
@@ -11,6 +11,10 @@ pub struct EdgeAuthenticator;
 
 #[async_trait::async_trait]
 impl RouteAuthenticator for EdgeAuthenticator {
+    async fn inactive(&self, _target: &wamn_registry::ProjectEnvKey) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,

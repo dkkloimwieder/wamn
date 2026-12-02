@@ -1,7 +1,13 @@
 //! Portable connection definitions and runtime tags.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use wamn_registry::integration_code::IntegrationCode;
+
+pub mod http_auth;
 
 /// The runtime that executes an integration type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -55,6 +61,11 @@ enum DefinitionErrorType {
     Coordinates,
 }
 impl ConnectionDefinitionError {
+    /// Report an attempt to use a non-storage integration as storage.
+    pub fn not_storage_integration() -> Self {
+        Self::coordinates("not a storage integration")
+    }
+
     fn fields(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
             type_: DefinitionErrorType::Fields,
@@ -114,39 +125,63 @@ impl HttpConnectionDefinition {
 }
 
 /// The storage provider of a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobstoreProvider {
-    S3,
+    S3 { endpoint: url::Url },
     Gcs,
 }
 
 /// Validated coordinates shared by storage admission, health and dispatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct BlobstoreDefinition {
     pub provider: BlobstoreProvider,
-    pub endpoint: Option<String>,
-    pub container: String,
-    pub prefix: String,
+    pub container: Arc<str>,
+    pub prefix: Arc<str>,
     pub cdn_host: Option<url::Url>,
 }
+
+impl Clone for BlobstoreDefinition {
+    fn clone(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            container: Arc::clone(&self.container),
+            prefix: Arc::clone(&self.prefix),
+            cdn_host: self.cdn_host.clone(),
+        }
+    }
+}
+
 impl BlobstoreDefinition {
     /// Parse parameters using the provider selected by the integration.
     pub fn parse_for(
         value: &serde_json::Value,
-        provider: BlobstoreProvider,
+        integration_type: &IntegrationCode,
     ) -> Result<Self, ConnectionDefinitionError> {
+        #[derive(Deserialize, PartialEq, Eq)]
+        #[serde(rename_all = "lowercase")]
+        enum Provider {
+            S3,
+            Gcs,
+        }
+
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Definition {
+        struct Definition<'a> {
             #[serde(default)]
-            provider: Option<BlobstoreProvider>,
+            provider: Option<Provider>,
             endpoint: Option<String>,
-            container: String,
-            prefix: String,
+            #[serde(borrow)]
+            container: Cow<'a, str>,
+            #[serde(borrow)]
+            prefix: Cow<'a, str>,
             cdn_host: Option<String>,
         }
-        let definition: Definition =
+        let provider = match integration_type.as_str() {
+            "s3" => Provider::S3,
+            "gcs" => Provider::Gcs,
+            _ => return Err(ConnectionDefinitionError::not_storage_integration()),
+        };
+        let definition =
             Definition::deserialize(value).map_err(ConnectionDefinitionError::fields)?;
         if definition.container.is_empty() || definition.prefix.is_empty() {
             return Err(ConnectionDefinitionError::coordinates(
@@ -169,19 +204,30 @@ impl BlobstoreDefinition {
                 "storage provider mismatch",
             ));
         }
-        match (provider, definition.endpoint.as_deref()) {
-            (BlobstoreProvider::S3, None | Some("")) => {
-                return Err(ConnectionDefinitionError::coordinates(
-                    "s3 requires endpoint",
-                ));
+        let provider = match provider {
+            Provider::S3 => {
+                let endpoint = definition
+                    .endpoint
+                    .filter(|endpoint| !endpoint.is_empty())
+                    .ok_or_else(|| {
+                        ConnectionDefinitionError::coordinates("s3 requires endpoint")
+                    })?;
+                let endpoint =
+                    url::Url::parse(&endpoint).map_err(ConnectionDefinitionError::coordinates)?;
+                if !is_http_origin(&endpoint) {
+                    return Err(ConnectionDefinitionError::coordinates(
+                        "S3 endpoint must be an HTTP origin without a path, query, or credentials",
+                    ));
+                }
+                BlobstoreProvider::S3 { endpoint }
             }
-            (BlobstoreProvider::Gcs, _) if value.get("endpoint").is_some() => {
+            Provider::Gcs if value.get("endpoint").is_some() => {
                 return Err(ConnectionDefinitionError::coordinates(
                     "gcs takes no endpoint",
                 ));
             }
-            _ => {}
-        }
+            Provider::Gcs => BlobstoreProvider::Gcs,
+        };
         let cdn_host = definition
             .cdn_host
             .map(|host| -> Result<url::Url, ConnectionDefinitionError> {
@@ -191,14 +237,7 @@ impl BlobstoreDefinition {
                     format!("https://{host}")
                 };
                 let url = url::Url::parse(&origin).map_err(ConnectionDefinitionError::fields)?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host_str().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.path() != "/"
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
+                if !is_http_origin(&url) {
                     return Err(ConnectionDefinitionError::coordinates(
                         "cdn_host must be an HTTP origin without a path, query, or credentials",
                     ));
@@ -217,12 +256,21 @@ impl BlobstoreDefinition {
         }
         Ok(Self {
             provider,
-            endpoint: definition.endpoint,
-            container: definition.container,
-            prefix: definition.prefix,
+            container: Arc::from(definition.container.as_ref()),
+            prefix: Arc::from(definition.prefix.as_ref()),
             cdn_host,
         })
     }
+}
+
+fn is_http_origin(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// Parse an org handle without accepting ambiguous or empty coordinates.
@@ -342,7 +390,8 @@ mod tests {
     fn refuses_a_connection_definition_its_type_refuses() {
         let invalid = serde_json::json!("not an object");
         assert!(HttpConnectionDefinition::parse(&invalid).is_err());
-        assert!(BlobstoreDefinition::parse_for(&invalid, BlobstoreProvider::Gcs).is_err());
+        let integration = "gcs".parse().unwrap();
+        assert!(BlobstoreDefinition::parse_for(&invalid, &integration).is_err());
     }
 
     #[test]
@@ -360,13 +409,11 @@ mod tests {
 
     #[test]
     fn blobstore_cdn_host_is_optional_and_accepts_only_an_http_origin() {
-        for (provider, name) in [
-            (BlobstoreProvider::Gcs, "gcs"),
-            (BlobstoreProvider::S3, "s3"),
-        ] {
+        for name in ["gcs", "s3"] {
+            let integration = name.parse().unwrap();
             let mut definition =
                 serde_json::json!({"provider": name, "container": "files", "prefix": "app"});
-            if provider == BlobstoreProvider::S3 {
+            if name == "s3" {
                 definition["endpoint"] = "https://s3.example.com".into();
             }
             for field in definition
@@ -377,33 +424,46 @@ mod tests {
             {
                 let mut absent = definition.clone();
                 absent.as_object_mut().unwrap().remove(field);
-                assert!(BlobstoreDefinition::parse_for(&absent, provider).is_err());
+                assert!(BlobstoreDefinition::parse_for(&absent, &integration).is_err());
                 let mut empty = definition.clone();
                 empty[field] = "".into();
-                assert!(BlobstoreDefinition::parse_for(&empty, provider).is_err());
+                assert!(BlobstoreDefinition::parse_for(&empty, &integration).is_err());
             }
             let mut extra = definition.clone();
             extra["unused"] = "unused".into();
-            assert!(BlobstoreDefinition::parse_for(&extra, provider).is_err());
-            for origin in [
-                "cdn.example.com",
-                "https://cdn.example.com",
-                "http://localhost:9000/",
-            ] {
-                definition["cdn_host"] = origin.into();
-                BlobstoreDefinition::parse_for(&definition, provider).unwrap();
-            }
-            for origin in [
-                serde_json::json!(null),
-                serde_json::json!(42),
-                serde_json::json!(""),
-                serde_json::json!("https://cdn.example.com/path"),
-                serde_json::json!("https://user:pass@cdn.example.com"),
-                serde_json::json!("https://cdn.example.com?query"),
-                serde_json::json!("ftp://cdn.example.com"),
-            ] {
-                definition["cdn_host"] = origin;
-                assert!(BlobstoreDefinition::parse_for(&definition, provider).is_err());
+            assert!(BlobstoreDefinition::parse_for(&extra, &integration).is_err());
+            for field in ["cdn_host", "endpoint"] {
+                if field == "endpoint" && name != "s3" {
+                    continue;
+                }
+                let mut with_origin = definition.clone();
+                with_origin[field] = "storage.example.com".into();
+                assert_eq!(
+                    BlobstoreDefinition::parse_for(&with_origin, &integration).is_ok(),
+                    field == "cdn_host",
+                    "{name} {field} without a scheme"
+                );
+                for origin in ["https://storage.example.com", "http://localhost:9000/"] {
+                    with_origin[field] = origin.into();
+                    BlobstoreDefinition::parse_for(&with_origin, &integration).unwrap();
+                }
+                for origin in [
+                    serde_json::json!(null),
+                    serde_json::json!(42),
+                    serde_json::json!(""),
+                    serde_json::json!("https://storage.example.com/path"),
+                    serde_json::json!("https://user@storage.example.com"),
+                    serde_json::json!("https://storage.example.com?query"),
+                    serde_json::json!("https://storage.example.com#fragment"),
+                    serde_json::json!("ftp://storage.example.com"),
+                ] {
+                    with_origin[field] = origin;
+                    assert!(
+                        BlobstoreDefinition::parse_for(&with_origin, &integration).is_err(),
+                        "{name} {field} accepted {}",
+                        with_origin[field]
+                    );
+                }
             }
         }
     }

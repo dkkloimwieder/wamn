@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::operation_verbs::ControlHost;
 use crate::route_request::request as route_request;
 use anyhow::{Context as _, ensure};
 use clap::{Args, Subcommand};
@@ -11,12 +12,6 @@ use wamn_routes::{HostAttachment, HostRouteSet};
 /// A route request with a separate, write-only credential file.
 #[derive(Debug, Args)]
 pub struct ConfigurationArgs {
-    /// Base URL of the control host for the organization.
-    #[arg(long, env = "WAMN_CONTROL_URL", hide_env_values = true)]
-    pub host_url: String,
-    /// The caller's session token.
-    #[arg(long, env = "WAMN_TOKEN", hide_env_values = true)]
-    pub token: String,
     /// JSON request with project, name, environment, and route parameters.
     #[arg(long)]
     pub file: PathBuf,
@@ -36,12 +31,10 @@ pub struct ConnectionArgs {
 pub enum ConnectionCommand {
     Write(ConfigurationArgs),
     Test(ConfigurationArgs),
-    Copy(ConfigurationArgs),
     SetCredential(ConfigurationArgs),
     Authorize(ConfigurationArgs),
     Deactivate(ConfigurationArgs),
     Activate(ConfigurationArgs),
-    List(ConfigurationArgs),
     Get(ConfigurationArgs),
 }
 
@@ -76,7 +69,7 @@ pub fn route(operation: &str) -> anyhow::Result<&'static HostAttachment> {
         .attachments()
         .chain(HostRouteSet::App.attachments())
         .map(|(_, attachment)| attachment)
-        .find(|attachment| attachment.route.operation == operation)
+        .find(|attachment| attachment.route.operation.name() == operation)
         .with_context(|| format!("control route {operation} is absent"))
 }
 
@@ -114,18 +107,8 @@ fn request(args: &ConfigurationArgs, operation: &str) -> anyhow::Result<Value> {
 /// Call one route with the caller's token and print its response.
 pub async fn configuration(args: ConfigurationArgs, operation: &str) -> anyhow::Result<()> {
     let value = request(&args, operation)?;
-    call(&args.host_url, &args.token, operation, &value).await
-}
-
-/// Call a control route with an already assembled request value.
-pub(crate) async fn call(
-    host_url: &str,
-    token: &str,
-    operation: &str,
-    value: &Value,
-) -> anyhow::Result<()> {
-    let value = invoke(host_url, token, operation, value).await?;
-    println!("{value}");
+    let result = ControlHost::from_env(None)?.call(operation, &value).await?;
+    println!("{result}");
     Ok(())
 }
 
@@ -164,12 +147,10 @@ pub async fn connection(args: ConnectionArgs) -> anyhow::Result<()> {
     let (operation, args) = match args.command {
         ConnectionCommand::Write(args) => ("connection.write", args),
         ConnectionCommand::Test(args) => ("connection.test", args),
-        ConnectionCommand::Copy(args) => ("connection.copy", args),
         ConnectionCommand::SetCredential(args) => ("connection.set_credential", args),
         ConnectionCommand::Authorize(args) => ("connection.authorize", args),
         ConnectionCommand::Deactivate(args) => ("connection.deactivate", args),
         ConnectionCommand::Activate(args) => ("connection.activate", args),
-        ConnectionCommand::List(args) => ("connection.list", args),
         ConnectionCommand::Get(args) => ("connection.get", args),
     };
     configuration(args, operation).await
@@ -195,21 +176,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn args() -> ConfigurationArgs {
-        ConfigurationArgs {
-            host_url: "https://control.example".into(),
-            token: "session".into(),
-            file: PathBuf::from("/tmp/request.json"),
-            credential_file: None,
-        }
-    }
-
     #[test]
     fn reads_send_the_canonical_query_and_no_body() {
         let value = json!({"project":"app","env":"dev","name":"erp"});
         let request = route_request(
-            &args().host_url,
-            &args().token,
+            "https://control.example",
+            "session",
             route("connection.get").unwrap(),
             &value,
         )
@@ -234,8 +206,8 @@ mod tests {
     async fn writes_send_one_request_element_and_keep_credentials_out_of_the_url() {
         let value = json!({"project":"app","env":"dev","name":"erp","credential":"private-value"});
         let request = route_request(
-            &args().host_url,
-            &args().token,
+            "https://control.example",
+            "session",
             route("connection.set_credential").unwrap(),
             &value,
         )

@@ -2,111 +2,43 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use wamn_env::env::document::EnvFile;
-use wamn_registry::AppName;
-use wamn_release::release_package::RegistryPackagePublisher;
+use wamn_env::env::document::{EnvDocument, EnvFile};
 
-use super::{Deploy, WatchInputs};
-use crate::source_build::SourceBuilder;
+use super::WatchInputs;
+use crate::source_build::SourceInputs;
 use crate::source_deploy;
-use crate::watch::FilesystemInvalidationSource;
-use crate::{PreparedSource, build_inputs};
 
-/// The compiled first pass and the inputs used to prepare subsequent passes.
+/// The application and source inputs for one development pass.
 #[derive(Debug)]
-pub struct Development<'a> {
-    build: &'a SourceBuilder<'a>,
-    configuration: &'a Path,
-    root: &'a Path,
-    first: (AppName, Vec<PreparedSource>),
+pub struct Pass {
+    pub(crate) document: EnvDocument,
+    pub(crate) sources: Vec<SourceInputs>,
 }
 
-impl<'a> Development<'a> {
-    /// Read the selected application and prepare its source closure.
-    pub async fn prepare(
-        build: &'a SourceBuilder<'a>,
-        configuration: &'a Path,
-        root: &'a Path,
-    ) -> anyhow::Result<Self> {
-        let first = prepare(configuration, root).await?;
-        Ok(Self {
-            build,
-            configuration,
-            root,
-            first,
-        })
-    }
-
-    /// Inputs needed before the first pass starts.
-    pub fn watch_inputs(&self) -> anyhow::Result<WatchInputs> {
-        watch_inputs(&self.first.1, self.configuration)
-    }
-
-    /// Publish and deploy each selected source closure.
-    pub async fn run(
-        self,
-        source: Option<FilesystemInvalidationSource>,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-        publisher: &RegistryPackagePublisher<'_>,
-        deployer: &impl Deploy,
-        report_retry: impl Fn(&anyhow::Error),
-    ) -> anyhow::Result<()> {
-        let Self {
-            build,
-            configuration,
-            root,
-            first,
-        } = self;
-        let watching = source.is_some();
-        let mut first = Some(first);
-        super::run(source, shutdown, async |source| {
-            let result = async {
-                let (app, sources) = if let Some(pass) = first.take() {
-                    pass
-                } else {
-                    let pass = prepare(configuration, root).await?;
-                    if let Some(source) = source {
-                        source
-                            .replace_inputs(watch_inputs(&pass.1, configuration)?)
-                            .await?;
-                    }
-                    pass
-                };
-                let (app, digest) =
-                    source_deploy::publish_development(build, publisher, app, sources).await?;
-                deployer.deploy(configuration, app, digest).await
-            }
-            .await;
-            if watching && let Err(error) = &result {
-                report_retry(error);
-            }
-            result
-        })
-        .await
-    }
+/// Read the selected application and prepare its source dependencies.
+pub async fn prepare(configuration: &Path, root: &Path) -> anyhow::Result<Pass> {
+    let file = EnvFile::compile(configuration)?;
+    let app = file.only_app()?.clone();
+    let document = file.into_app(&app)?;
+    let sources = source_deploy::sources(root).await?;
+    Ok(Pass { document, sources })
 }
 
-async fn prepare(
-    configuration: &Path,
-    root: &Path,
-) -> anyhow::Result<(AppName, Vec<PreparedSource>)> {
-    let document = EnvFile::compile(configuration)?;
-    let app = document.only_app()?.clone();
-    let project = document.into_app(&app)?;
-    source_deploy::sources(&project, root).await
-}
-
-fn watch_inputs(sources: &[PreparedSource], configuration: &Path) -> anyhow::Result<WatchInputs> {
-    let mut inputs = BTreeSet::new();
-    for source in sources {
-        inputs.extend(build_inputs(source)?);
-    }
-    inputs.insert(configuration.canonicalize()?);
-    let (shared, files) = inputs.into_iter().partition(|path| path.is_dir());
+/// Collect source and configuration paths for the next pass.
+pub fn watch_inputs(pass: &Pass, configuration: &Path) -> anyhow::Result<WatchInputs> {
+    let configuration = configuration.canonicalize()?;
+    let mut inputs: BTreeSet<_> = pass
+        .sources
+        .iter()
+        .flat_map(|source| &source.paths)
+        .collect();
+    inputs.insert(&configuration);
+    let (shared, files) = inputs.into_iter().cloned().partition(|path| path.is_dir());
     Ok(WatchInputs {
-        roots: sources
+        roots: pass
+            .sources
             .iter()
-            .map(|source| source.root().to_owned())
+            .map(|inputs| inputs.source.root().to_owned())
             .collect(),
         shared,
         files,

@@ -1,6 +1,7 @@
 use wamn_scalar::SqlValueType;
 mod adapter;
 mod authored_feed;
+mod client_fields;
 mod component;
 mod data;
 mod numbering;
@@ -10,7 +11,7 @@ mod routes;
 mod rust;
 mod rust_source;
 mod typed_exports;
-mod validation;
+pub(crate) mod validation;
 mod wit;
 use operations::{emit_custom_operation, emit_model};
 use validation::{authored_sql_map, validate};
@@ -19,8 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
-use serde_json::{Value, json};
-use wamn_record_history::history_table_name;
+use wamn_package::record_history::history_table_name;
 use wamn_schema::ir::{
     CatalogIr, Column, Constraint, ConstraintType, Exclusion, ForeignKeyAction, Table,
 };
@@ -31,16 +31,26 @@ use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, CrudAction, CursorDirection, CustomOperationDeclaration,
     DeleteMode, ModelDeclaration, OperationDeclaration, OperationErrorDetailDeclaration,
-    RecordHistoryColumn, StaticSqlFetch, TombstoneColumn,
+    RecordHistoryColumn, SortKey, StaticSqlFetch, TombstoneColumn,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
 
-const QUERY_LIMIT: u32 = 100;
 const CURSOR_VERSION: u8 = 1;
-/// The create input field that carries the caller's idempotency key.
-pub(crate) const CREATE_KEY_FIELD: &str = "idempotency_key";
+/// Default page size and accepted page range.
+const PAGE_LIMIT: PageLimit = PageLimit {
+    default: 100,
+    minimum: 1,
+    maximum: 100,
+};
+
+struct PageLimit {
+    default: u32,
+    minimum: u32,
+    maximum: u32,
+}
+
 /// Insert the row and return it, including any database-generated key.
 const CREATE_STATEMENT: &str = "create";
 /// The change feed statement of a list read with a feed.
@@ -48,7 +58,7 @@ const CHANGES_STATEMENT: &str = "changes";
 
 /// One package-owned authored SQL source supplied without filesystem access.
 #[derive(Debug, Clone, Copy)]
-pub struct AuthoredSql<'a> {
+pub(crate) struct AuthoredSql<'a> {
     path: &'a str,
     bytes: &'a [u8],
 }
@@ -72,15 +82,14 @@ impl<'a> AuthoredSql<'a> {
 
 /// PostgreSQL statement descriptions keyed by corpus path.
 #[derive(Debug, Clone, Default)]
-pub struct StatementTransactionality {
+pub(crate) struct StatementTransactionality {
     pub(crate) described: BTreeMap<String, crate::describe::DescribedStatement>,
 }
 
-/// Complete pure input to [`generate`].
+/// The catalog, authored SQL, statement descriptions, and output paths.
 #[derive(Debug)]
-pub struct GenerationInput<'a> {
-    catalog: &'a CatalogIr,
-    manifest_json: &'a [u8],
+pub(crate) struct GenerationInput<'catalog, 'a> {
+    catalog: &'catalog CatalogIr,
     authored_sql: &'a [AuthoredSql<'a>],
     transactional: &'a StatementTransactionality,
     paths: OutputPaths<'a>,
@@ -92,18 +101,15 @@ pub(super) struct OutputPaths<'a> {
     authored: &'a Path,
 }
 
-impl<'a> GenerationInput<'a> {
+impl<'catalog, 'a> GenerationInput<'catalog, 'a> {
     /// Construct a generation input from exact in-memory artifacts.
-    /// Complete inherited declarations with [`derive_manifest`] before generation.
     pub fn new(
-        catalog: &'a CatalogIr,
-        manifest_json: &'a [u8],
+        catalog: &'catalog CatalogIr,
         authored_sql: &'a [AuthoredSql<'a>],
         transactional: &'a StatementTransactionality,
     ) -> Self {
         Self {
             catalog,
-            manifest_json,
             authored_sql,
             transactional,
             paths: OutputPaths {
@@ -125,7 +131,7 @@ impl<'a> GenerationInput<'a> {
 
 /// One generated package-relative artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GeneratedFile {
+pub(crate) struct GeneratedFile {
     path: Box<str>,
     bytes: Box<[u8]>,
 }
@@ -149,11 +155,11 @@ impl GeneratedFile {
     }
 }
 
-pub use wamn_package::OperationDescription;
+use wamn_package::OperationDescription;
 
 /// Generated package files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GeneratedPackage {
+pub(crate) struct GeneratedPackage {
     files: Box<[GeneratedFile]>,
     operations: BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription>,
 }
@@ -164,60 +170,13 @@ impl GeneratedPackage {
     ) -> BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription> {
         std::mem::take(&mut self.operations)
     }
-    /// Compiled descriptions keyed by local operation name.
-    pub fn operations(
-        &self,
-    ) -> &BTreeMap<wamn_package::local_operation::LocalOperation, OperationDescription> {
-        &self.operations
-    }
-
     /// Artifacts ordered by package-relative path.
     pub fn files(&self) -> &[GeneratedFile] {
         &self.files
     }
-
-    /// Find one generated artifact without touching the filesystem.
-    pub fn file(&self, path: &str) -> Option<&GeneratedFile> {
-        self.files
-            .binary_search_by_key(&path, |file| file.path())
-            .ok()
-            .map(|index| &self.files[index])
-    }
 }
 
-/// Compile an authored manifest: add the members that generation derives.
-///
-/// The author states no relation of a custom operation and no stamp column
-/// (docs/architecture/data-access.md#application-declarations). Each relation
-/// comes from the operation's statements over the catalog, and the compiled
-/// manifest that every reader reads carries it. The compiler writes the typed model once. A model's `enum_fields` are validated here: an authored
-/// list only narrows a CHECK's value set or names a set that no CHECK carries,
-/// and generation reads the rest from the CHECKs ([`generate`]).
-///
-/// Supply the resolved compiled bases for every inherited relation owner.
-///
-/// # Errors
-///
-/// When the manifest is invalid or states a derived member, when an authored
-/// statement is missing, when the SQL cannot be derived, or when a CHECK that
-/// carries a quoted value is not of the form `col IN ('a', ...)`.
-pub fn derive_manifest(
-    catalog: &CatalogIr,
-    manifest_json: &[u8],
-    authored_sql: &[AuthoredSql<'_>],
-    bases: &[PackageManifest],
-) -> Result<Vec<u8>, GenerateError> {
-    let mut manifest = PackageManifest::parse_authored(manifest_json)?;
-    derive_model(catalog, &mut manifest, authored_sql, bases)?;
-    serde_json::to_vec(&manifest).map_err(|source| {
-        GenerateError::with_source(
-            GenerateErrorType::InvalidManifest,
-            "serialize compiled facts",
-            source,
-        )
-    })
-}
-
+/// Resolve the inherited and derived facts that the compiled manifest carries.
 pub(crate) fn derive_model(
     catalog: &CatalogIr,
     manifest: &mut PackageManifest,
@@ -264,41 +223,33 @@ pub(crate) fn derive_model(
     Ok(())
 }
 
-/// Generate a package without filesystem, database, clock, or environment I/O.
-pub fn generate(input: &GenerationInput<'_>) -> Result<GeneratedPackage, GenerateError> {
-    let manifest = PackageManifest::from_slice(input.manifest_json)?;
-    manifest.validate()?;
-    generate_compiled(input, &manifest)
-}
-
 #[derive(Debug)]
-pub(crate) struct SqlCorpus {
+pub(crate) struct SqlCorpus<'a> {
+    validation: validation::ValidatedManifest<'a>,
     pub(crate) statements: BTreeMap<String, Vec<u8>>,
     model_paths:
         BTreeMap<wamn_package::manifest::source_name::SourceName, BTreeMap<String, Vec<String>>>,
-    custom_operations: BTreeMap<
-        wamn_package::local_operation::LocalOperation,
-        wamn_package::manifest::CustomOperationDeclaration,
-    >,
+    authored_feeds:
+        BTreeMap<wamn_package::local_operation::LocalOperation, authored_feed::PreparedFeed<'a>>,
 }
 
-pub(crate) fn sql_corpus(
-    input: &GenerationInput<'_>,
-    manifest: &PackageManifest,
-) -> Result<SqlCorpus, GenerateError> {
-    validate(input, manifest)?;
+pub(crate) fn sql_corpus<'a>(
+    input: &GenerationInput<'a, '_>,
+    manifest: &'a PackageManifest,
+) -> Result<SqlCorpus<'a>, GenerateError> {
+    let validation = validate(input, manifest)?;
     let mut statements = authored_sql_map(input.authored_sql)?;
     let mut model_paths = BTreeMap::new();
     for (name, model) in &manifest.models {
-        let table = relation(input.catalog, model).expect("validated relation");
+        let validated = &validation.models[name];
         let mut operations = BTreeMap::new();
-        for (action, operation) in &model.operations {
+        for (action, operation) in &validated.operations {
             operations.insert(
                 action.as_str().to_owned(),
                 operations::emit_operation_sql(
                     &mut statements,
                     name,
-                    table,
+                    validated,
                     *action,
                     operation,
                     model,
@@ -307,37 +258,45 @@ pub(crate) fn sql_corpus(
         }
         model_paths.insert(name.clone(), operations);
     }
-    let mut custom_operations = BTreeMap::new();
+    let mut authored_feeds = BTreeMap::new();
     for (name, operation) in &manifest.custom_operations {
         if let Some(prepared) =
-            authored_feed::prepare_sql(&mut statements, input.catalog, name, operation)
+            authored_feed::prepare_sql(&mut statements, input.catalog, name, operation)?
         {
-            custom_operations.insert(name.clone(), prepared);
+            authored_feeds.insert(name.clone(), prepared);
         }
     }
     Ok(SqlCorpus {
+        validation,
         statements,
         model_paths,
-        custom_operations,
+        authored_feeds,
     })
 }
 
-pub(crate) fn generate_compiled(
-    input: &GenerationInput<'_>,
-    manifest: &PackageManifest,
-) -> Result<GeneratedPackage, GenerateError> {
-    let corpus = sql_corpus(input, manifest)?;
-    generate_described(input, manifest, &corpus)
+#[derive(Debug)]
+struct GenerationContext<'a> {
+    paths: OutputPaths<'a>,
+    corpus: &'a SqlCorpus<'a>,
+    transactional: &'a StatementTransactionality,
+    catalog: &'a CatalogIr,
+    manifest: &'a PackageManifest,
 }
 
 pub(crate) fn generate_described(
-    input: &GenerationInput<'_>,
+    input: &GenerationInput<'_, '_>,
     manifest: &PackageManifest,
-    corpus: &SqlCorpus,
+    corpus: &SqlCorpus<'_>,
 ) -> Result<GeneratedPackage, GenerateError> {
     let mut files = BTreeMap::<String, Vec<u8>>::new();
-    let sql_corpus = &corpus.statements;
-    for (path, bytes) in sql_corpus {
+    let context = GenerationContext {
+        paths: input.paths,
+        corpus,
+        transactional: input.transactional,
+        catalog: input.catalog,
+        manifest,
+    };
+    for (path, bytes) in &corpus.statements {
         if path.starts_with("generated/") {
             insert_bytes(&mut files, path, bytes.clone())?;
         }
@@ -345,53 +304,37 @@ pub(crate) fn generate_described(
     let mut operations = BTreeMap::new();
 
     for (model_name, model) in &manifest.models {
-        let table = relation(input.catalog, model).expect("validation resolved every relation");
         emit_model(
             &mut files,
-            input.paths,
             &mut operations,
-            corpus,
-            input.transactional,
+            &context,
             &corpus.model_paths[model_name],
-            input.catalog,
-            manifest,
             model_name,
             model,
-            table,
+            &corpus.validation.models[model_name],
         )?;
     }
-    let custom = manifest
-        .custom_operations
-        .iter()
-        .map(|(name, operation)| {
-            (
-                name.clone(),
-                operations::compile_custom(
-                    operation,
-                    corpus
-                        .custom_operations
-                        .get(name.as_str())
-                        .unwrap_or(operation),
-                ),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    for operation_name in custom.keys() {
+    for (operation_name, operation) in &manifest.custom_operations {
+        let compiled = operations::compile_custom(
+            operation_name,
+            operation,
+            corpus.authored_feeds.get(operation_name),
+        )?;
         emit_custom_operation(
             &mut files,
-            input.paths,
             &mut operations,
-            corpus,
-            input.transactional,
-            input.catalog,
-            manifest,
+            &context,
             operation_name,
-            &custom,
+            compiled,
         )?;
     }
-    data::emit_package_data(&mut files, manifest)?;
+    data::emit_package_data(&mut files, manifest, &corpus.validation.sequence_patterns)?;
     component::emit_package_component(&mut files, manifest)?;
     publication::emit_package_publication(&mut files, manifest, &operations)?;
+    let operations = operations
+        .into_iter()
+        .map(|(name, operation)| (name, operation.description))
+        .collect();
 
     let files = files
         .into_iter()
@@ -405,7 +348,7 @@ pub(crate) fn generate_described(
 /// The schema and history table name of each logged model.
 ///
 /// A history table stays out of the catalog. Generation recognizes it by the
-/// history suffix, and its columns are [`wamn_record_history::HISTORY_COLUMNS`].
+/// history suffix, and its columns are [`wamn_package::record_history::HISTORY_COLUMNS`].
 pub(crate) fn logged_history_tables(
     manifest: &PackageManifest,
 ) -> impl Iterator<Item = (&str, String)> {
@@ -436,10 +379,7 @@ fn custom_operation_constraint_origin(
         {
             continue;
         }
-        let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == relation.schema && table.name() == relation.table)?;
+        let table = catalog.table(relation.schema.as_str(), relation.table.as_str())?;
         if let Some(constraint) = table
             .constraints()
             .iter()
@@ -458,7 +398,10 @@ fn custom_operation_constraint_origin(
     None
 }
 
-fn query_variants(operation: &OperationDeclaration) -> Vec<(&str, CursorDirection)> {
+fn query_variants<'a>(
+    operation: &'a OperationDeclaration,
+    default_sort: &'a SortKey,
+) -> Vec<(&'a str, CursorDirection)> {
     if let Some(authored) = &operation.authored_sql {
         return authored
             .variants
@@ -467,16 +410,7 @@ fn query_variants(operation: &OperationDeclaration) -> Vec<(&str, CursorDirectio
             .collect();
     }
     operation.sort.as_ref().map_or_else(
-        || {
-            let pagination = operation
-                .pagination
-                .as_ref()
-                .expect("query validation requires pagination");
-            vec![(
-                pagination.default_sort.field.as_str(),
-                pagination.default_sort.direction,
-            )]
-        },
+        || vec![(default_sort.field.as_str(), default_sort.direction)],
         |sort| {
             sort.fields
                 .iter()
@@ -764,7 +698,6 @@ fn update_can_violate(type_: &ConstraintType, writable_fields: &[String]) -> boo
 
 #[derive(Debug)]
 struct WamnApi {
-    statement_visibility: RustVisibility,
     mutation_constraints: Vec<MutationConstraintNames>,
     operation_rows: Vec<RustRow>,
     accessors: Vec<WamnAccessor>,
@@ -781,14 +714,12 @@ struct MutationConstraintNames {
 #[derive(Debug)]
 struct ConstraintNameSlice {
     constant: String,
-    visibility: RustVisibility,
     names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct RustRow {
     name: String,
-    visibility: RustVisibility,
     fields: Vec<RustMember>,
 }
 
@@ -809,7 +740,6 @@ struct AccessorBind {
 #[derive(Debug)]
 struct WamnAccessor {
     name: String,
-    visibility: RustVisibility,
     operation: CrudAction,
     statement_constant: String,
     sql_path: String,
@@ -839,24 +769,15 @@ enum AccessorFetch {
     One,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum RustVisibility {
-    Public,
-    Crate,
-}
-
 fn relation<'a>(catalog: &'a CatalogIr, model: &ModelDeclaration) -> Option<&'a Table> {
-    catalog
-        .tables()
-        .iter()
-        .find(|table| table.schema() == model.schema && table.name() == model.table)
+    catalog.table(model.schema.as_str(), model.table.as_str())
 }
 
 /// Give each model the value set of every text column whose CHECK has the form
 /// `col IN ('a', ...)`, unless the manifest states a list for that column.
 ///
-/// The compiled manifest carries the effective sets. Authored lists can narrow
-/// a database set but cannot repeat or widen it.
+/// The compiled manifest carries the effective sets. A list on the parsed
+/// model can match or narrow the CHECK set. Generation refuses a wider list.
 fn complete_enum_fields(
     catalog: &CatalogIr,
     manifest: &mut PackageManifest,
@@ -869,15 +790,13 @@ fn complete_enum_fields(
     Ok(())
 }
 
-/// The value set of each text column of the model's table, read from its
-/// CHECKs, with each authored list that narrows one.
+/// Read text value sets from the model table's CHECK constraints and parsed model.
 ///
 /// A CHECK that carries a quoted value is a value set, and it takes the form
 /// `col IN ('a', ...)`, which PostgreSQL stores as
 /// `(col = ANY (ARRAY['a'::text, ...]))`. Any other CHECK with a quoted value
-/// refuses with its name, and a CHECK without one is not a value set. An
-/// authored list equal to the CHECK's set is the derived set stated again, and
-/// one that names a value outside it widens it: both refuse.
+/// refuses with its name. A CHECK with no quoted value leaves the value set
+/// undefined. A list on the parsed model can match or narrow the CHECK's value set.
 fn model_enum_fields(
     model_name: &wamn_package::manifest::source_name::SourceName,
     model: &ModelDeclaration,
@@ -920,14 +839,6 @@ fn model_enum_fields(
         if let Some(derived) = values.get(field) {
             let derived_set = derived.iter().collect::<BTreeSet<_>>();
             let declared_set = declared.iter().collect::<BTreeSet<_>>();
-            if declared_set == derived_set {
-                return Err(GenerateError::new(
-                    GenerateErrorType::InvalidModel,
-                    format!(
-                        "{model_name}.{field} states enum_fields that its CHECK already carries; remove it"
-                    ),
-                ));
-            }
             if !declared_set.is_subset(&derived_set) {
                 return Err(GenerateError::new(
                     GenerateErrorType::InvalidModel,
@@ -1118,7 +1029,11 @@ fn omission_refused(column: &Column) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Column, Constraint, ForeignKeyAction, Table, model_enum_fields};
+    use super::{
+        CatalogIr, Column, Constraint, ForeignKeyAction, GenerationInput,
+        StatementTransactionality, Table, derive_model, generate_described, model_enum_fields,
+        sql_corpus,
+    };
     use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
     use wamn_package::manifest::ModelDeclaration;
     use wamn_package::schema::ForeignKeyColumn;
@@ -1130,9 +1045,9 @@ mod tests {
         use wamn_package::manifest::FieldRole;
         let base: PackageManifest = serde_json::from_value(serde_json::json!({
             "package": {"id": "base", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "base_access", "state": "satisfied"},
             "models": {"record": {
                 "schema": "records", "table": "record", "owner": "base",
+                "default_sort": {"field": "created_at", "direction": "ascending"},
                 "audit_log": {"columns": ["created_at", "created_by"], "retention": "none"},
                 "fields": {"created_by": {"role": "actor"}},
                 "operations": {"get": {"permission": "record.get", "result": "one"}}
@@ -1142,18 +1057,18 @@ mod tests {
         .unwrap();
         let authored = serde_json::to_vec(&serde_json::json!({
             "package": {"id": "overlay", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "overlay_access", "state": "satisfied"},
             "base_dependencies": {"base": {
                 "package": "base", "version": "1.0.0", "digest": (format!("sha256:{}", "a".repeat(64))).parse::<wamn_digest::Digest>().unwrap(),
                 "operations": ["record.get"]
             }},
             "models": {"record": {
                 "schema": "records", "table": "record", "owner": "base",
+                "default_sort": {"field": "created_at", "direction": "ascending"},
                 "operations": {"get": {"permission": "record.get", "result": "one"}}
             }},
             "connections": {}, "components": {"data": {}}
         })).unwrap();
-        let catalog = super::CatalogIr::new(vec![Table::new(
+        let catalog = CatalogIr::new(vec![Table::new(
             "records",
             "record",
             vec![
@@ -1175,21 +1090,20 @@ mod tests {
             ],
             Vec::new(),
         )]);
-        let bytes = super::derive_manifest(&catalog, &authored, &[], &[base]).unwrap();
-        let compiled = PackageManifest::from_slice(&bytes).unwrap();
+        let mut compiled = PackageManifest::parse_authored(&authored).unwrap();
+        derive_model(&catalog, &mut compiled, &[], &[base]).unwrap();
         assert_eq!(
             compiled.models["record"].fields["created_by"].role,
             Some(FieldRole::Actor)
         );
-        super::generate(&super::GenerationInput::new(
-            &catalog,
-            &bytes,
-            &[],
-            &super::StatementTransactionality::default(),
-        ))
-        .unwrap();
+        let transactions = StatementTransactionality::default();
+        let input = GenerationInput::new(&catalog, &[], &transactions);
+        let corpus = sql_corpus(&input, &compiled).unwrap();
+        generate_described(&input, &compiled, &corpus).unwrap();
+
+        let mut unresolved = PackageManifest::parse_authored(&authored).unwrap();
         assert_eq!(
-            super::derive_manifest(&catalog, &authored, &[], &[])
+            derive_model(&catalog, &mut unresolved, &[], &[])
                 .unwrap_err()
                 .error_type(),
             GenerateErrorType::InvalidModel
@@ -1215,6 +1129,7 @@ mod tests {
             "schema": "application",
             "table": "widget",
             "owner": "widgets",
+            "default_sort": {"field": "status", "direction": "ascending"},
             "operations": {},
         }))
         .expect("model");
@@ -1226,3 +1141,23 @@ mod tests {
 
 #[cfg(test)]
 mod sql_layout_tests;
+
+#[cfg(test)]
+#[path = "../tests/internal/codegen_sql_live.rs"]
+mod codegen_sql_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/generation.rs"]
+mod generation_tests;
+
+#[cfg(test)]
+#[path = "../tests/internal/numbering.rs"]
+mod numbering_tests;
+
+#[cfg(test)]
+#[path = "../tests/internal/platform_generation.rs"]
+mod platform_generation_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/generation.rs"]
+mod generation_fixture;

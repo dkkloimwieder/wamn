@@ -12,8 +12,9 @@ recovery: null
 backupSidecarResources:
   requests: {cpu: 100m, memory: 256Mi}
   limits: {memory: 2Gi}
-deleteData: false
+# Set the database and Cluster names for one instance to delete.
+deleteData: null
 databaseConfig: null
-credentials: null
+controlLogin: null
 networkPolicy:
   objectStorage: []

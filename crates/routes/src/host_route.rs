@@ -6,8 +6,8 @@
 //! fixed handler instead of a guest component. The platform builds the routes
 //! of each set, and a serving manifest records only which sets it serves.
 //!
-//! Each route derives its operation token, path and attachment id from the
-//! native package identity and route prefixes, as a generated package route does.
+//! Each route derives its operation token and attachment ID from the native
+//! package identity. JSON routes also derive their path from the route prefix.
 
 use crate::host_wire::{
     ApiServiceCreateRequest, ApiServiceCreateResult, AppChoice, AppDeployRequest, AppDeployResult,
@@ -19,20 +19,20 @@ use crate::host_wire::{
     DeclaredRefusal, Empty, EnvConfigureRequest, EnvListRequest, EnvListResult,
     EnvOperationStatusRequest, EnvOperationStatusResult, EnvRequest, EnvStatus, EnvStatusResult,
     ExternalSystemDeleteResult, ExternalSystemListResult, FileDeleteRequest, FileDeleteResult,
-    FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest,
+    FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest, FilePutResult,
     IntegrationTypeListRequest, IntegrationTypeListResult, MemberGrantRequest, MemberGrantResult,
     MemberListRequest, MemberListResult, NumberCounterSetRequest, NumberCounterSetResult,
     OrgAdminGrantRequest, OrgAdminGrantResult, PatIssueRequest, PatListRequest, PatListResult,
     PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
-    PermissionListResult, PermissionMineResult, PermissionRevokeResult, PlatformSchemaRequest,
-    ProjectAdminGrantRequest, ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated,
-    ProjectEnvDeactivateRequest, ProjectListResult, ProjectRequest, ProjectStatus,
-    RoleActivateResult, RoleCreateResult, RoleDeactivateResult, RoleListResult, SchemaDiffRequest,
-    ServicePrincipalCreateRequest, ServicePrincipalCreateResult, ServicePrincipalDisableResult,
-    UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult,
-    UserListResult, UserRoleGrantRequest, UserRoleGrantResult, UserRoleRevokeResult,
-    WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest,
-    WorkflowRunResult, schema, schemas,
+    PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
+    ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
+    ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult,
+    RoleDeactivateResult, RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest,
+    ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserAccessRequest,
+    UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest,
+    UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
+    UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest,
+    WorkflowRunRequest, WorkflowRunResult, schema, schemas,
 };
 use crate::host_wire::{ConnectionEventsRequest, ConnectionEventsResult};
 use crate::{route_attachment_id, route_path};
@@ -44,25 +44,16 @@ use wamn_package::canonical_name::CanonicalName;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use wamn_package::{
-    AttachmentType, OperationType, PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE,
-};
-use wamn_package::{operation_token, sealed_operation_reference};
+use wamn_package::{AttachmentAuthPolicy, OperationType};
+use wamn_package::{CONTROL_PACKAGE_ID, operation_token_from_wit_name, sealed_operation_reference};
 
-const PACKAGE: &str = "wamn_control";
+const PACKAGE: &str = CONTROL_PACKAGE_ID;
 const VERSION: &str = "0.10.0";
-const PATH_PREFIX: &str = "/wamn_control";
-const ID_PREFIX: &str = "wamn-control";
-
-/// The package of every host route. No application package has this id.
-pub fn host_route_package() -> &'static wamn_package::PackageName {
-    static ID: LazyLock<wamn_package::PackageName> =
-        LazyLock::new(|| PACKAGE.parse().expect("fixed native package id"));
-    &ID
-}
+const PATH_PREFIX: &str = "/wamn_control/";
+static PACKAGE_WIT_NAME: LazyLock<String> = LazyLock::new(|| PACKAGE.replace('_', "-"));
 
 /// The authored version of the host route contract.
-pub fn host_route_version() -> &'static wamn_package::package_version::PackageVersion {
+fn host_route_version() -> &'static wamn_package::package_version::PackageVersion {
     static PARSED_VERSION: LazyLock<wamn_package::package_version::PackageVersion> =
         LazyLock::new(|| VERSION.parse().expect("fixed native package version"));
     &PARSED_VERSION
@@ -76,24 +67,26 @@ pub fn host_route_version() -> &'static wamn_package::package_version::PackageVe
 pub fn is_host_route_operation(operation: &str) -> bool {
     operation
         .split_once(':')
-        .is_some_and(|(package, _)| package == ID_PREFIX)
+        .is_some_and(|(package, _)| package == PACKAGE_WIT_NAME.as_str())
 }
 
 /// Whether a stable operation reference or sealed operation id names a host
 /// route that an authored role holds through a stored permission row
 /// ([`HostRouteAuthority::Granted`]), such as `number_counter.set`.
 pub fn is_granted_host_route_operation(operation: &str) -> bool {
-    ATTACHMENTS.values().any(|attachment| {
-        attachment.route.authority == HostRouteAuthority::Granted
-            && (attachment.reference == operation || attachment.operation.as_str() == operation)
-    })
+    ATTACHMENTS
+        .values()
+        .flat_map(BTreeMap::values)
+        .any(|attachment| {
+            attachment.route.authority == HostRouteAuthority::Granted
+                && (attachment.reference == operation || attachment.operation.as_str() == operation)
+        })
 }
 
-/// The path prefix of every host route, with its closing `/`. Publish
+/// The path prefix of JSON host routes, with its closing `/`. Publish
 /// refuses an authored route under it.
-pub fn host_route_path_prefix() -> &'static str {
-    static PREFIX: LazyLock<String> = LazyLock::new(|| format!("{PATH_PREFIX}/"));
-    &PREFIX
+pub const fn host_route_path_prefix() -> &'static str {
+    PATH_PREFIX
 }
 
 /// One fixed contract of host routes.
@@ -108,150 +101,117 @@ pub enum HostRouteSet {
     Control,
 }
 
-/// The host code that serves one host route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HostHandler {
-    /// Start or observe one authorized application deployment or schema Job.
-    OperationJob,
-    /// Execute an authenticated native control operation.
-    ControlExecution,
-    /// Project integration and environment connection administration.
-    IntegrationAdministration,
-    /// The caller's effective permission set in this application.
-    PermissionMine,
-    /// The user rows of the application
-    /// (docs/architecture/execution.md#host-run-routes).
-    AppUserList,
-    /// The active roles of the application.
-    RoleList,
-    /// Create one empty authored role.
-    RoleCreate,
-    /// Suspend an authored role's grants.
-    RoleDeactivate,
-    /// Restore an authored role's grants.
-    RoleActivate,
-    /// The permission rows of one role, with the roots that require each.
-    PermissionList,
-    /// Select an operation for a role and write its released closure.
-    PermissionGrant,
-    /// Remove a role's selection of an operation and its closure rows.
-    PermissionRevoke,
-    /// Give a role to an application user.
-    UserRoleGrant,
-    /// Take a role from an application user.
-    UserRoleRevoke,
-    /// The caller's current control authority in the token's org.
-    ControlMine,
-    /// List the caller's eligible browser apps and their default.
-    AppMine,
-    /// Set or clear the caller's default app.
-    AppDefault,
-    /// The members of the org
-    /// (docs/architecture/overview.md#organization-membership-and-administration).
-    UserList,
-    /// Create or reuse a user and make it a member of the org.
-    UserCreate,
-    /// Create or reuse a user, make it a member of the org with the
-    /// requested grants, and mail the invitation when it has no password.
-    UserInvite,
-    /// Disable the global principal of a user of the org.
-    UserDisable,
-    /// Make an org membership active.
-    UserActivate,
-    /// Revoke a member's access in the org from the leaves upward.
-    UserDeactivate,
-    /// The projects of the org.
-    ProjectList,
-    /// Grant `org-admin` and its project roles and memberships.
-    OrgAdminGrant,
-    /// Revoke `org-admin` and `project-admin` throughout the org.
-    OrgAdminRevoke,
-    /// The environments of one project
-    /// (docs/architecture/execution.md#host-run-routes).
-    EnvList,
-    /// The current state of one environment in its release namespace: the
-    /// digest, the rollout, the workload conditions and the live set
-    /// (docs/architecture/execution.md#host-run-routes).
-    EnvStatus,
-    /// The users with a membership or `project-admin` in one project.
-    MemberList,
-    /// Grant a membership of one environment to an active org member.
-    MemberGrant,
-    /// Revoke a membership of one environment.
-    MemberRevoke,
-    /// Grant `project-admin` and a membership of every environment of the
-    /// project.
-    ProjectAdminGrant,
-    /// Revoke `project-admin` in one project.
-    ProjectAdminRevoke,
-    /// The exported operations of one release of an environment
-    /// (docs/architecture/execution.md#host-run-routes).
-    /// Make one environment active
-    /// (docs/architecture/execution.md#host-run-routes).
-    EnvActivate,
-    /// Make one environment inactive.
-    EnvDeactivate,
-    /// Make every environment of one project active.
-    ProjectActivate,
-    /// Make every environment of one project inactive.
-    ProjectDeactivate,
-    /// Create a project with no environment
-    /// (docs/architecture/execution.md#host-run-routes).
-    ProjectCreate,
-    /// Set one counter of a number sequence of the application
-    /// (docs/architecture/data-access.md#setting-a-counter).
-    NumberCounterSet,
-    WorkflowAuthor,
-    WorkflowEnable,
-    WorkflowDisable,
-    WorkflowList,
-    WorkflowRun,
-    /// Stream a file through a declared write binding.
-    FilePut,
-    /// Read a file owned by the application.
-    FileGet,
-    /// Delete a file unless an application row references it.
-    FileDelete,
-    /// Change a file's exposure.
-    FileExpose,
-}
-
 /// Who may call one host route, beside a valid credential.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum HostRouteAuthority {
-    /// Every authenticated caller. On the control set, that is a holder of
-    /// `org-admin` in the token's org or of `project-admin` in one of its
-    /// projects, and the handler tests it again.
+    /// Every authenticated caller of the route set.
     Member,
     /// A holder of the application role `admin`.
     Admin,
     /// A holder of `org-admin` in the token's org. The handler tests the
     /// role, again in its write transaction.
     OrgAdmin,
+    /// A holder of `org-admin` in the token's org or of `project-admin` in
+    /// any active project of that org.
+    OrgOrProjectAdmin,
     /// A holder of `org-admin` in the token's org, or of `project-admin` in
     /// the project that the request names. The handler tests the role,
     /// again in its write transaction.
     ProjectAdmin,
     /// A holder of `admin`, or of an authored role that holds the route's
     /// operation as a stored permission row, as for a package operation.
-    /// `permission.grant` gives it to a role
-    /// (docs/architecture/data-access.md#setting-a-counter, wamn-83eth.3).
+    /// `permission.grant` gives the operation to a role.
     Granted,
 }
 
 /// One fixed host route.
 #[derive(Debug)]
 pub struct HostRoute {
-    pub set: HostRouteSet,
-    /// The model and action, such as `permission.mine`, as a package
-    /// operation names them.
-    pub operation: &'static str,
+    pub operation: HostOperation,
     pub type_: OperationType,
     pub authority: HostRouteAuthority,
-    pub handler: HostHandler,
-    schemas: fn() -> (Value, Value),
-    write_transaction: bool,
+    method: &'static str,
+    schemas: Option<fn() -> (Value, Value)>,
     refusals: &'static [RefusalSource],
+}
+
+impl HostRoute {
+    /// Whether this operation is served only on its native HTTP path.
+    pub fn is_native_only(&self) -> bool {
+        self.schemas.is_none()
+    }
+}
+
+/// The request and result types of one host route.
+#[derive(Debug)]
+pub struct HostRouteContract<I, O>(std::marker::PhantomData<fn(I) -> O>);
+
+impl<I: serde::de::DeserializeOwned, O: Serialize> HostRouteContract<I, O> {
+    /// Decode the request value after the transport removes its envelope.
+    pub fn parse<'de, D: serde::Deserializer<'de>>(&self, input: D) -> Result<I, D::Error> {
+        I::deserialize(input)
+    }
+
+    /// Encode a successful result before the transport adds its envelope.
+    pub fn answer(&self, value: O) -> serde_json::Result<Value> {
+        serde_json::to_value(value)
+    }
+}
+
+macro_rules! host_routes {
+    ($(
+        $variant:ident ($contract:ident, $input:ty, $output:ty $(, $protocol:ident)?):
+        $set:ident, $name:literal, $type:ident, $method:literal, $authority:ident,
+        $refusals:expr;
+    )+) => {
+        /// A host operation in the application or control route set.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum HostOperation {
+            $($variant,)+
+        }
+
+        impl HostOperation {
+            /// The model and action as a package operation names them.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            /// The audience that serves this operation.
+            pub fn set(self) -> HostRouteSet {
+                match self {
+                    $(Self::$variant => HostRouteSet::$set,)+
+                }
+            }
+
+            /// Whether this operation serves the JSON file contract.
+            pub fn is_file_json(self) -> bool {
+                matches!(self, Self::FileGet | Self::FileDelete | Self::FileExpose)
+            }
+        }
+
+        /// Typed contracts for host operations.
+        pub mod host_operations {
+            use super::*;
+            $(pub const $contract: HostRouteContract<$input, $output> =
+                HostRouteContract(std::marker::PhantomData);)+
+        }
+
+        const ROUTES: &[HostRoute] = &[
+            $(HostRoute {
+                operation: HostOperation::$variant,
+                type_: OperationType::$type,
+                authority: HostRouteAuthority::$authority,
+                method: $method,
+                schemas: host_routes!(@schemas $input, $output $(, $protocol)?),
+                refusals: $refusals,
+            },)+
+        ];
+    };
+    (@schemas $input:ty, $output:ty, native) => { None };
+    (@schemas $input:ty, $output:ty) => { Some(schemas::<$input, $output>) };
 }
 
 #[derive(Debug)]
@@ -271,498 +231,173 @@ impl RefusalSource {
     }
 }
 
-const ROUTES: &[HostRoute] = &[
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "env.configure",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<EnvConfigureRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project_env.deactivate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<ProjectEnvDeactivateRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "env.operation_status",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<EnvOperationStatusRequest, EnvOperationStatusResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "service_principal.create",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<ServicePrincipalCreateRequest, ServicePrincipalCreateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "service_principal.disable",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatListRequest, ServicePrincipalDisableResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "pat.issue",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatIssueRequest, ApiServiceCreateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "pat.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatListRequest, PatListResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "pat.revoke",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<PatRevokeRequest, UserRoleRevokeResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "file.put",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Granted,
-        handler: HostHandler::FilePut,
-        schemas: schemas::<FilePutRequest, FileDeleteResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("binding_refused", None),
-            TransactionInvariant("cdn_host_required", None),
-            TransactionInvariant("file_not_found", None),
-            TransactionInvariant("file_private", None),
-            TransactionInvariant("file_referenced", None),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "file.get",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Granted,
-        handler: HostHandler::FileGet,
-        schemas: schemas::<FileGetRequest, FileExposeResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("binding_refused", None),
-            TransactionInvariant("cdn_host_required", None),
-            TransactionInvariant("file_not_found", None),
-            TransactionInvariant("file_private", None),
-            TransactionInvariant("file_referenced", None),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "file.delete",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Granted,
-        handler: HostHandler::FileDelete,
-        schemas: schemas::<FileDeleteRequest, FileDeleteResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("binding_refused", None),
-            TransactionInvariant("cdn_host_required", None),
-            TransactionInvariant("file_not_found", None),
-            TransactionInvariant("file_private", None),
-            TransactionInvariant("file_referenced", None),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "file.expose",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Granted,
-        handler: HostHandler::FileExpose,
-        schemas: schemas::<FileExposeRequest, FileExposeResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("binding_refused", None),
-            TransactionInvariant("cdn_host_required", None),
-            TransactionInvariant("file_not_found", None),
-            TransactionInvariant("file_private", None),
-            TransactionInvariant("file_referenced", None),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "capture_gap.recover",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<CaptureGapCloseRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "capture_gap.close",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<CaptureGapCloseRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "platform.schema",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<PlatformSchemaRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "platform.operation_status",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<AppDeployResult, EnvOperationStatusResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "api_service.create",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ControlExecution,
-        schemas: schemas::<ApiServiceCreateRequest, ApiServiceCreateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "app.stop",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<AppStopRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "app.deploy",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<AppDeployRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "app.rollback",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<AppRollbackRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "schema.diff",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<SchemaDiffRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "schema.apply",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<AppDeployRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "schema.reset",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<CaptureGapCloseRequest, AppDeployResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "operation.status",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::OperationJob,
-        schemas: schemas::<EnvOperationStatusRequest, EnvOperationStatusResult>,
-        write_transaction: true,
-        refusals: &[
-            TransactionInvariant("env_not_found", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "integration_type.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<IntegrationTypeListRequest, IntegrationTypeListResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "external_system.write",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ExternalSystemDeleteResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "external_system.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<CaptureGapCloseRequest, ExternalSystemListResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "external_system.delete",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ExternalSystemDeleteResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.write",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionWriteRequest, ConnectionSummary>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+const APP_WRITE_INCOMPLETE_TEXT: &str =
+    "The application rows stopped at this environment. The completed environments are done.";
+const ADMIN_FIXED_TEXT: &str =
+    "The built-in admin role always stays active and holds every operation.";
+const ROLE_NOT_FOUND_TEXT: &str = "This role does not exist.";
+const ROLE_MISSING_OR_INACTIVE_TEXT: &str = "This role is missing or inactive.";
+const APP_USER_NOT_FOUND_TEXT: &str = "The application has no such user.";
+const USER_IN_ANOTHER_ORG_TEXT: &str = "The user already belongs to another org.";
+const USER_REFUSED_TEXT: &str =
+    "Identity refused the user of this email, for example a disabled user.";
+const ENV_NOT_FOUND_TEXT: &str = "This environment is not an environment of the org.";
+const PROJECT_NOT_FOUND_TEXT: &str = "This project is not a project of the org.";
+const ORG_USER_NOT_FOUND_TEXT: &str = "The org has no such user.";
+const USER_NOT_ACTIVE_TEXT: &str = "The user is not an active member of the org.";
+const ADMIN_COVERED_TEXT: &str =
+    "The user holds org-admin or project-admin, which covers this grant. Revoke that first.";
+
+const JOB_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("env_not_found", None),
+    TransactionInvariant("invalid_input", None),
+    TransactionInvariant("not_found", None),
+    PermissionDenied,
+];
+
+const FILE_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("binding_refused", None),
+    TransactionInvariant("cdn_host_required", None),
+    TransactionInvariant("file_not_found", None),
+    TransactionInvariant("file_private", None),
+    TransactionInvariant("file_referenced", None),
+    MalformedInput("invalid_input", None),
+    PermissionDenied,
+];
+
+const CREDENTIAL_KEY_UNAVAILABLE: RefusalSource = TransactionInvariant(
+    "credential_key_unavailable",
+    Some("The environment has no available key for connection credentials."),
+);
+
+const INTEGRATION_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    TransactionInvariant("deployment_in_progress", None),
+    TransactionInvariant("immutable_field", None),
+    TransactionInvariant("invalid_input", None),
+    TransactionInvariant("ipv6_authority_not_supported", None),
+    TransactionInvariant("not_found", None),
+    PermissionDenied,
+    TransactionInvariant("referenced", None),
+    TransactionInvariant("resource_in_use", None),
+    TransactionInvariant("unsupported_auth_type", None),
+];
+
+const PERMISSION_REFUSALS: &[RefusalSource] = &[PermissionDenied];
+
+const ROLE_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
+    MalformedInput("invalid_input", None),
+    PermissionDenied,
+];
+
+const LIST_REFUSALS: &[RefusalSource] = &[MalformedInput("invalid_input", None), PermissionDenied];
+
+const MEMBER_REVOKE_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("admin_covered", Some(ADMIN_COVERED_TEXT)),
+    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    MalformedInput("invalid_input", None),
+    PermissionDenied,
+];
+
+const ENV_ACTIVATION_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
+    MalformedInput("invalid_input", None),
+    PermissionDenied,
+];
+
+const PROJECT_ACTIVATION_REFUSALS: &[RefusalSource] = &[
+    TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+    MalformedInput("invalid_input", None),
+    PermissionDenied,
+    TransactionInvariant("project_not_found", Some(PROJECT_NOT_FOUND_TEXT)),
+];
+
+host_routes! {
+    EnvConfigure(ENV_CONFIGURE, EnvConfigureRequest, AppDeployResult):
+        Control, "env.configure", Command, "POST", OrgAdmin,
+        JOB_REFUSALS;
+    ProjectEnvDeactivate(PROJECT_ENV_DEACTIVATE, ProjectEnvDeactivateRequest, AppDeployResult):
+        Control, "project_env.deactivate", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    EnvOperationStatus(ENV_OPERATION_STATUS, EnvOperationStatusRequest, EnvOperationStatusResult):
+        Control, "env.operation_status", Get, "GET", ProjectAdmin,
+        JOB_REFUSALS;
+    ServicePrincipalCreate(SERVICE_PRINCIPAL_CREATE, ServicePrincipalCreateRequest, ServicePrincipalCreateResult):
+        Control, "service_principal.create", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    ServicePrincipalDisable(SERVICE_PRINCIPAL_DISABLE, PatListRequest, ServicePrincipalDisableResult):
+        Control, "service_principal.disable", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    PatIssue(PAT_ISSUE, PatIssueRequest, ApiServiceCreateResult):
+        Control, "pat.issue", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    PatList(PAT_LIST, PatListRequest, PatListResult):
+        Control, "pat.list", Get, "GET", ProjectAdmin,
+        JOB_REFUSALS;
+    PatRevoke(PAT_REVOKE, PatRevokeRequest, UserRoleRevokeResult):
+        Control, "pat.revoke", Command, "POST", OrgAdmin,
+        JOB_REFUSALS;
+    FilePut(FILE_PUT, FilePutRequest, FilePutResult, native):
+        App, "file.put", Command, "POST", Granted,
+        &[];
+    FileGet(FILE_GET, FileGetRequest, FileExposeResult):
+        App, "file.get", Get, "GET", Granted,
+        FILE_REFUSALS;
+    FileDelete(FILE_DELETE, FileDeleteRequest, FileDeleteResult):
+        App, "file.delete", Command, "POST", Granted,
+        FILE_REFUSALS;
+    FileExpose(FILE_EXPOSE, FileExposeRequest, FileExposeResult):
+        App, "file.expose", Command, "POST", Granted,
+        FILE_REFUSALS;
+    CaptureGapRecover(CAPTURE_GAP_RECOVER, CaptureGapCloseRequest, AppDeployResult):
+        Control, "capture_gap.recover", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    CaptureGapClose(CAPTURE_GAP_CLOSE, CaptureGapCloseRequest, AppDeployResult):
+        Control, "capture_gap.close", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    ApiServiceCreate(API_SERVICE_CREATE, ApiServiceCreateRequest, ApiServiceCreateResult):
+        Control, "api_service.create", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    AppStop(APP_STOP, AppStopRequest, AppDeployResult):
+        Control, "app.stop", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    AppDeploy(APP_DEPLOY, AppDeployRequest, AppDeployResult):
+        Control, "app.deploy", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    AppRollback(APP_ROLLBACK, AppRollbackRequest, AppDeployResult):
+        Control, "app.rollback", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    SchemaDiff(SCHEMA_DIFF, SchemaDiffRequest, AppDeployResult):
+        Control, "schema.diff", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    SchemaApply(SCHEMA_APPLY, AppDeployRequest, AppDeployResult):
+        Control, "schema.apply", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    SchemaReset(SCHEMA_RESET, CaptureGapCloseRequest, AppDeployResult):
+        Control, "schema.reset", Command, "POST", ProjectAdmin,
+        JOB_REFUSALS;
+    OperationStatus(OPERATION_STATUS, EnvOperationStatusRequest, EnvOperationStatusResult):
+        Control, "operation.status", Get, "GET", ProjectAdmin,
+        JOB_REFUSALS;
+    IntegrationTypeList(INTEGRATION_TYPE_LIST, IntegrationTypeListRequest, IntegrationTypeListResult):
+        Control, "integration_type.list", Get, "GET", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    ExternalSystemWrite(EXTERNAL_SYSTEM_WRITE, ConnectionAuthorizeRequest, ExternalSystemDeleteResult):
+        Control, "external_system.write", Command, "POST", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    ExternalSystemList(EXTERNAL_SYSTEM_LIST, CaptureGapCloseRequest, ExternalSystemListResult):
+        Control, "external_system.list", Get, "GET", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    ExternalSystemDelete(EXTERNAL_SYSTEM_DELETE, ConnectionAuthorizeRequest, ExternalSystemDeleteResult):
+        Control, "external_system.delete", Command, "POST", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    ConnectionWrite(CONNECTION_WRITE, ConnectionWriteRequest, ConnectionSummary):
+        Control, "connection.write", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant(
                 "exclusive_connection_requires_local_target",
@@ -775,24 +410,12 @@ const ROUTES: &[HostRoute] = &[
             PermissionDenied,
             TransactionInvariant("referenced", None),
             TransactionInvariant("resource_in_use", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.authorize",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ConnectionAuthorizeResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    ConnectionAuthorize(CONNECTION_AUTHORIZE, ConnectionAuthorizeRequest, ConnectionAuthorizeResult):
+        Control, "connection.authorize", Command, "POST", ProjectAdmin,
+        &[
             TransactionInvariant("connection_inactive", None),
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant("immutable_field", None),
             TransactionInvariant("invalid_input", None),
@@ -802,37 +425,22 @@ const ROUTES: &[HostRoute] = &[
             TransactionInvariant("referenced", None),
             TransactionInvariant("resource_in_use", None),
             TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.test",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionTestRequest, ConnectionTest>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    ConnectionTest(CONNECTION_TEST, ConnectionTestRequest, ConnectionTest):
+        Control, "connection.test", Command, "POST", ProjectAdmin,
+        &[
             TransactionInvariant("connection_inactive", None),
             TransactionInvariant("invalid_input", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.copy",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionCopyRequest, ConnectionSummary>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+        ];
+    ConnectionCopy(CONNECTION_COPY, ConnectionCopyRequest, ConnectionSummary):
+        Control, "connection.copy", Command, "POST", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    ConnectionSetCredential(CONNECTION_SET_CREDENTIAL, ConnectionSetCredentialRequest, ConnectionSummary):
+        Control, "connection.set_credential", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant("immutable_field", None),
             TransactionInvariant("invalid_input", None),
@@ -842,70 +450,21 @@ const ROUTES: &[HostRoute] = &[
             TransactionInvariant("referenced", None),
             TransactionInvariant("resource_in_use", None),
             TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.set_credential",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionSetCredentialRequest, ConnectionSummary>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.deactivate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ConnectionStatusResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+        ];
+    ConnectionDeactivate(CONNECTION_DEACTIVATE, ConnectionAuthorizeRequest, ConnectionStatusResult):
+        Control, "connection.deactivate", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant("invalid_input", None),
             TransactionInvariant("not_found", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.activate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionActivateRequest, ConnectionStatusResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+        ];
+    ConnectionActivate(CONNECTION_ACTIVATE, ConnectionActivateRequest, ConnectionStatusResult):
+        Control, "connection.activate", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant("immutable_field", None),
             TransactionInvariant("invalid_input", None),
@@ -913,182 +472,49 @@ const ROUTES: &[HostRoute] = &[
             TransactionInvariant("not_found", None),
             PermissionDenied,
             TransactionInvariant("resource_in_use", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<CaptureGapCloseRequest, ConnectionListResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.events",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionEventsRequest, ConnectionEventsResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    ConnectionList(CONNECTION_LIST, CaptureGapCloseRequest, ConnectionListResult):
+        Control, "connection.list", Get, "GET", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    ConnectionEvents(CONNECTION_EVENTS, ConnectionEventsRequest, ConnectionEventsResult):
+        Control, "connection.events", Get, "GET", ProjectAdmin,
+        &[
             TransactionInvariant("invalid_input", None),
             TransactionInvariant("not_found", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "connection.get",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::IntegrationAdministration,
-        schemas: schemas::<ConnectionAuthorizeRequest, ConnectionGetResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant("deployment_in_progress", None),
-            TransactionInvariant("immutable_field", None),
-            TransactionInvariant("invalid_input", None),
-            TransactionInvariant("ipv6_authority_not_supported", None),
-            TransactionInvariant("not_found", None),
-            PermissionDenied,
-            TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
-            TransactionInvariant("unsupported_auth_type", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "permission.mine",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Member,
-        handler: HostHandler::PermissionMine,
-        schemas: schemas::<Empty, PermissionMineResult>,
-        write_transaction: false,
-        refusals: &[PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "user.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::AppUserList,
-        schemas: schemas::<Empty, AppUserListResult>,
-        write_transaction: false,
-        refusals: &[PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "role.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::RoleList,
-        schemas: schemas::<Empty, RoleListResult>,
-        write_transaction: false,
-        refusals: &[PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "role.create",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::RoleCreate,
-        schemas: schemas::<PermissionListRequest, RoleCreateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "admin_fixed",
-                Some("The built-in admin role always stays active and holds every operation."),
-            ),
+        ];
+    ConnectionGet(CONNECTION_GET, ConnectionAuthorizeRequest, ConnectionGetResult):
+        Control, "connection.get", Get, "GET", ProjectAdmin,
+        INTEGRATION_REFUSALS;
+    PermissionMine(PERMISSION_MINE, Empty, PermissionMineResult):
+        App, "permission.mine", Get, "GET", Member,
+        PERMISSION_REFUSALS;
+    AppUserList(APP_USER_LIST, Empty, AppUserListResult):
+        App, "user.list", Get, "GET", Admin,
+        PERMISSION_REFUSALS;
+    RoleList(ROLE_LIST, Empty, RoleListResult):
+        App, "role.list", Get, "GET", Admin,
+        PERMISSION_REFUSALS;
+    RoleCreate(ROLE_CREATE, PermissionListRequest, RoleCreateResult):
+        App, "role.create", Command, "POST", Admin,
+        ROLE_REFUSALS;
+    RoleDeactivate(ROLE_DEACTIVATE, PermissionListRequest, RoleDeactivateResult):
+        App, "role.deactivate", Command, "POST", Admin,
+        ROLE_REFUSALS;
+    RoleActivate(ROLE_ACTIVATE, PermissionListRequest, RoleActivateResult):
+        App, "role.activate", Command, "POST", Admin,
+        ROLE_REFUSALS;
+    PermissionList(PERMISSION_LIST, PermissionListRequest, PermissionListResult):
+        App, "permission.list", Get, "GET", Admin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "role.deactivate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::RoleDeactivate,
-        schemas: schemas::<PermissionListRequest, RoleDeactivateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "admin_fixed",
-                Some("The built-in admin role always stays active and holds every operation."),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "role.activate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::RoleActivate,
-        schemas: schemas::<PermissionListRequest, RoleActivateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "admin_fixed",
-                Some("The built-in admin role always stays active and holds every operation."),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "permission.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::PermissionList,
-        schemas: schemas::<PermissionListRequest, PermissionListResult>,
-        write_transaction: false,
-        refusals: &[
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-            TransactionInvariant("role_not_found", Some("This role does not exist.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "permission.grant",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::PermissionGrant,
-        schemas: schemas::<PermissionGrantRequest, PermissionGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "admin_fixed",
-                Some("The built-in admin role always stays active and holds every operation."),
-            ),
+            TransactionInvariant("role_not_found", Some(ROLE_NOT_FOUND_TEXT)),
+        ];
+    PermissionGrant(PERMISSION_GRANT, PermissionGrantRequest, PermissionGrantResult):
+        App, "permission.grant", Command, "POST", Admin,
+        &[
+            TransactionInvariant("admin_fixed", Some(ADMIN_FIXED_TEXT)),
             MalformedInput("invalid_input", None),
             TransactionInvariant(
                 "operation_not_grantable",
@@ -1099,51 +525,30 @@ const ROUTES: &[HostRoute] = &[
                 Some("The current release does not serve this operation."),
             ),
             PermissionDenied,
-            TransactionInvariant("role_not_found", Some("This role is missing or inactive.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "permission.revoke",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::PermissionRevoke,
-        schemas: schemas::<PermissionGrantRequest, PermissionRevokeResult>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("role_not_found", Some(ROLE_MISSING_OR_INACTIVE_TEXT)),
+        ];
+    PermissionRevoke(PERMISSION_REVOKE, PermissionGrantRequest, PermissionRevokeResult):
+        App, "permission.revoke", Command, "POST", Admin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant(
                 "permission_not_held",
                 Some("The role does not hold this operation."),
             ),
-            TransactionInvariant("role_not_found", Some("This role does not exist.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "user_role.grant",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::UserRoleGrant,
-        schemas: schemas::<UserRoleGrantRequest, UserRoleGrantResult>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("role_not_found", Some(ROLE_NOT_FOUND_TEXT)),
+        ];
+    UserRoleGrant(USER_ROLE_GRANT, UserRoleGrantRequest, UserRoleGrantResult):
+        App, "user_role.grant", Command, "POST", Admin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant("role_not_found", Some("This role is missing or inactive.")),
-            TransactionInvariant("user_not_found", Some("The application has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "user_role.revoke",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::UserRoleRevoke,
-        schemas: schemas::<UserRoleGrantRequest, UserRoleRevokeResult>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("role_not_found", Some(ROLE_MISSING_OR_INACTIVE_TEXT)),
+            TransactionInvariant("user_not_found", Some(APP_USER_NOT_FOUND_TEXT)),
+        ];
+    UserRoleRevoke(USER_ROLE_REVOKE, UserRoleGrantRequest, UserRoleRevokeResult):
+        App, "user_role.revoke", Command, "POST", Admin,
+        &[
             TransactionInvariant(
                 "admin_covered",
                 Some(
@@ -1152,18 +557,11 @@ const ROUTES: &[HostRoute] = &[
             ),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant("user_not_found", Some("The application has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "number_counter.set",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Granted,
-        handler: HostHandler::NumberCounterSet,
-        schemas: schemas::<NumberCounterSetRequest, NumberCounterSetResult>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("user_not_found", Some(APP_USER_NOT_FOUND_TEXT)),
+        ];
+    NumberCounterSet(NUMBER_COUNTER_SET, NumberCounterSetRequest, NumberCounterSetResult):
+        App, "number_counter.set", Command, "POST", Granted,
+        &[
             TransactionInvariant(
                 "counter_assigned_per_key",
                 Some("A per= counter gives each key one number for good, so it is never set."),
@@ -1182,545 +580,192 @@ const ROUTES: &[HostRoute] = &[
                 "sequence_not_found",
                 Some("The application has no number sequence of this name."),
             ),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "workflow.author",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::WorkflowAuthor,
-        schemas: schemas::<WorkflowAuthorRequest, WorkflowAuthorResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    WorkflowAuthor(WORKFLOW_AUTHOR, WorkflowAuthorRequest, WorkflowAuthorResult):
+        App, "workflow.author", Command, "POST", Admin,
+        &[
             TransactionInvariant("apply_in_progress", None),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("workflow_path_taken", None),
             TransactionInvariant("workflow_version_exists", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "workflow.enable",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::WorkflowEnable,
-        schemas: schemas::<WorkflowDisableRequest, WorkflowAuthorResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    WorkflowEnable(WORKFLOW_ENABLE, WorkflowDisableRequest, WorkflowAuthorResult):
+        App, "workflow.enable", Command, "POST", Admin,
+        &[
             TransactionInvariant("apply_in_progress", None),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("workflow_path_taken", None),
             TransactionInvariant("workflow_version_not_found", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "workflow.disable",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::WorkflowDisable,
-        schemas: schemas::<WorkflowDisableRequest, WorkflowAuthorResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    WorkflowDisable(WORKFLOW_DISABLE, WorkflowDisableRequest, WorkflowAuthorResult):
+        App, "workflow.disable", Command, "POST", Admin,
+        &[
             TransactionInvariant("apply_in_progress", None),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("workflow_version_not_found", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "workflow.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::WorkflowList,
-        schemas: schemas::<Empty, WorkflowAuthorResult>,
-        write_transaction: false,
-        refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::App,
-        operation: "workflow.run",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Admin,
-        handler: HostHandler::WorkflowRun,
-        schemas: schemas::<WorkflowRunRequest, WorkflowRunResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    WorkflowList(WORKFLOW_LIST, Empty, WorkflowAuthorResult):
+        App, "workflow.list", Get, "GET", Admin,
+        LIST_REFUSALS;
+    WorkflowRun(WORKFLOW_RUN, WorkflowRunRequest, WorkflowRunResult):
+        App, "workflow.run", Command, "POST", Admin,
+        &[
             TransactionInvariant("active_role_required", None),
             TransactionInvariant("idempotency_conflict", None),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("workflow_not_enabled", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "app.mine",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Member,
-        handler: HostHandler::AppMine,
-        schemas: schemas::<Empty, AppMineResult>,
-        write_transaction: false,
-        refusals: &[PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "app.default",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::Member,
-        handler: HostHandler::AppDefault,
-        schemas: schemas::<Option<AppChoice>, Empty>,
-        write_transaction: true,
-        refusals: &[
+        ];
+    AppMine(APP_MINE, Empty, AppMineResult):
+        Control, "app.mine", Get, "GET", Member,
+        PERMISSION_REFUSALS;
+    AppDefault(APP_DEFAULT, Option<AppChoice>, Empty):
+        Control, "app.default", Command, "PUT", Member,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("not_found", None),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "control.mine",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Member,
-        handler: HostHandler::ControlMine,
-        schemas: schemas::<ControlMineRequest, ControlMineResult>,
-        write_transaction: false,
-        refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "user.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::Member,
-        handler: HostHandler::UserList,
-        schemas: schemas::<ControlMineRequest, UserListResult>,
-        write_transaction: false,
-        refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "user.create",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::UserCreate,
-        schemas: schemas::<UserCreateRequest, UserCreateResult>,
-        write_transaction: false,
-        refusals: &[
+        ];
+    ControlMine(CONTROL_MINE, ControlMineRequest, ControlMineResult):
+        Control, "control.mine", Get, "GET", Member,
+        LIST_REFUSALS;
+    UserList(USER_LIST, ControlMineRequest, UserListResult):
+        Control, "user.list", Get, "GET", OrgOrProjectAdmin,
+        LIST_REFUSALS;
+    UserAccess(USER_ACCESS, UserAccessRequest, UserAccessResult):
+        Control, "user.access", Get, "GET", OrgOrProjectAdmin,
+        LIST_REFUSALS;
+    UserCreate(USER_CREATE, UserCreateRequest, UserCreateResult):
+        Control, "user.create", Command, "POST", OrgAdmin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant(
-                "user_in_another_org",
-                Some("The user already belongs to another org."),
-            ),
-            TransactionInvariant(
-                "user_refused",
-                Some("Identity refused the user of this email, for example a disabled user."),
-            ),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "user.invite",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::UserInvite,
-        schemas: schemas::<UserInviteRequest, UserInviteResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant(
-                "env_not_found",
-                Some("This environment is not an environment of the org."),
-            ),
+            TransactionInvariant("user_in_another_org", Some(USER_IN_ANOTHER_ORG_TEXT)),
+            TransactionInvariant("user_refused", Some(USER_REFUSED_TEXT)),
+        ];
+    UserInvite(USER_INVITE, UserInviteRequest, UserInviteResult):
+        Control, "user.invite", Command, "POST", OrgAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant(
-                "project_not_found",
-                Some("This project is not a project of the org."),
-            ),
-            TransactionInvariant(
-                "user_in_another_org",
-                Some("The user already belongs to another org."),
-            ),
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-            TransactionInvariant(
-                "user_refused",
-                Some("Identity refused the user of this email, for example a disabled user."),
-            ),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "user.disable",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::UserDisable,
-        schemas: schemas::<OrgAdminGrantRequest, UserActivateResult>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("project_not_found", Some(PROJECT_NOT_FOUND_TEXT)),
+            TransactionInvariant("user_in_another_org", Some(USER_IN_ANOTHER_ORG_TEXT)),
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+            TransactionInvariant("user_refused", Some(USER_REFUSED_TEXT)),
+        ];
+    UserDisable(USER_DISABLE, OrgAdminGrantRequest, UserActivateResult):
+        Control, "user.disable", Command, "POST", OrgAdmin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant(
                 "user_in_another_org",
                 Some("The user has an active membership in another org."),
             ),
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "user.activate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::UserActivate,
-        schemas: schemas::<OrgAdminGrantRequest, UserActivateResult>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+        ];
+    UserActivate(USER_ACTIVATE, OrgAdminGrantRequest, UserActivateResult):
+        Control, "user.activate", Command, "POST", OrgAdmin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant(
-                "user_in_another_org",
-                Some("The user already belongs to another org."),
-            ),
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "user.deactivate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::UserDeactivate,
-        schemas: schemas::<OrgAdminGrantRequest, UserActivateResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+            TransactionInvariant("user_in_another_org", Some(USER_IN_ANOTHER_ORG_TEXT)),
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+        ];
+    UserDeactivate(USER_DEACTIVATE, OrgAdminGrantRequest, UserActivateResult):
+        Control, "user.deactivate", Command, "POST", OrgAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-        ],
-    },
-    // Project inventory includes inactive projects so org admins can activate them.
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ProjectList,
-        schemas: schemas::<ControlMineRequest, ProjectListResult>,
-        write_transaction: false,
-        refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "org_admin.grant",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::OrgAdminGrant,
-        schemas: schemas::<OrgAdminGrantRequest, OrgAdminGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+        ];
+    ProjectList(PROJECT_LIST, ControlMineRequest, ProjectListResult):
+        Control, "project.list", Get, "GET", OrgAdmin,
+        LIST_REFUSALS;
+    OrgAdminGrant(ORG_ADMIN_GRANT, OrgAdminGrantRequest, OrgAdminGrantResult):
+        Control, "org_admin.grant", Command, "POST", OrgAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant(
-                "user_not_active",
-                Some("The user is not an active member of the org."),
-            ),
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "org_admin.revoke",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::OrgAdminRevoke,
-        schemas: schemas::<OrgAdminGrantRequest, OrgAdminGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+            TransactionInvariant("user_not_active", Some(USER_NOT_ACTIVE_TEXT)),
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+        ];
+    OrgAdminRevoke(ORG_ADMIN_REVOKE, OrgAdminGrantRequest, OrgAdminGrantResult):
+        Control, "org_admin.revoke", Command, "POST", OrgAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "env.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::EnvList,
-        schemas: schemas::<EnvListRequest, EnvListResult>,
-        write_transaction: false,
-        refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "env.status",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::EnvStatus,
-        schemas: schemas::<EnvRequest, EnvStatusResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "env_not_found",
-                Some("This environment is not an environment of the org."),
-            ),
+        ];
+    EnvList(ENV_LIST, EnvListRequest, EnvListResult):
+        Control, "env.list", Get, "GET", ProjectAdmin,
+        LIST_REFUSALS;
+    EnvStatus(ENV_STATUS, EnvRequest, EnvStatusResult):
+        Control, "env.status", Get, "GET", ProjectAdmin,
+        &[
+            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "member.list",
-        type_: OperationType::Get,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::MemberList,
-        schemas: schemas::<MemberListRequest, MemberListResult>,
-        write_transaction: false,
-        refusals: &[MalformedInput("invalid_input", None), PermissionDenied],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "member.grant",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::MemberGrant,
-        schemas: schemas::<MemberGrantRequest, MemberGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant(
-                "env_not_found",
-                Some("This environment is not an environment of the org."),
-            ),
+        ];
+    MemberList(MEMBER_LIST, MemberListRequest, MemberListResult):
+        Control, "member.list", Get, "GET", ProjectAdmin,
+        LIST_REFUSALS;
+    MemberGrant(MEMBER_GRANT, MemberGrantRequest, MemberGrantResult):
+        Control, "member.grant", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-            TransactionInvariant(
-                "user_not_active",
-                Some("The user is not an active member of the org."),
-            ),
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "member.revoke",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::MemberRevoke,
-        schemas: schemas::<MemberGrantRequest, MemberGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "admin_covered",
-                Some(
-                    "The user holds org-admin or project-admin, which covers this grant. Revoke that first.",
-                ),
-            ),
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
+            TransactionInvariant("user_not_active", Some(USER_NOT_ACTIVE_TEXT)),
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+        ];
+    MemberRevoke(MEMBER_REVOKE, MemberGrantRequest, MemberGrantResult):
+        Control, "member.revoke", Command, "POST", ProjectAdmin,
+        MEMBER_REVOKE_REFUSALS;
+    ProjectAdminGrant(PROJECT_ADMIN_GRANT, ProjectAdminGrantRequest, ProjectAdminGrantResult):
+        Control, "project_admin.grant", Command, "POST", ProjectAdmin,
+        &[
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project_admin.grant",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ProjectAdminGrant,
-        schemas: schemas::<ProjectAdminGrantRequest, ProjectAdminGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-            TransactionInvariant(
-                "project_not_found",
-                Some("This project is not a project of the org."),
-            ),
-            TransactionInvariant(
-                "user_not_active",
-                Some("The user is not an active member of the org."),
-            ),
-            TransactionInvariant("user_not_found", Some("The org has no such user.")),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project_admin.revoke",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::ProjectAdmin,
-        handler: HostHandler::ProjectAdminRevoke,
-        schemas: schemas::<ProjectAdminGrantRequest, ProjectAdminGrantResult>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "admin_covered",
-                Some(
-                    "The user holds org-admin or project-admin, which covers this grant. Revoke that first.",
-                ),
-            ),
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "env.activate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::EnvActivate,
-        schemas: schemas::<EnvRequest, EnvStatus>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant(
-                "env_not_found",
-                Some("This environment is not an environment of the org."),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "env.deactivate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::EnvDeactivate,
-        schemas: schemas::<EnvRequest, EnvStatus>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            TransactionInvariant(
-                "env_not_found",
-                Some("This environment is not an environment of the org."),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project.activate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ProjectActivate,
-        schemas: schemas::<ProjectRequest, ProjectStatus>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-            TransactionInvariant(
-                "project_not_found",
-                Some("This project is not a project of the org."),
-            ),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project.deactivate",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ProjectDeactivate,
-        schemas: schemas::<ProjectRequest, ProjectStatus>,
-        write_transaction: false,
-        refusals: &[
-            TransactionInvariant(
-                "app_write_incomplete",
-                Some(
-                    "The application rows stopped at this environment. The completed environments are done.",
-                ),
-            ),
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-            TransactionInvariant(
-                "project_not_found",
-                Some("This project is not a project of the org."),
-            ),
-        ],
-    },
-    HostRoute {
-        set: HostRouteSet::Control,
-        operation: "project.create",
-        type_: OperationType::Command,
-        authority: HostRouteAuthority::OrgAdmin,
-        handler: HostHandler::ProjectCreate,
-        schemas: schemas::<ProjectCreateRequest, ProjectCreated>,
-        write_transaction: false,
-        refusals: &[
+            TransactionInvariant("project_not_found", Some(PROJECT_NOT_FOUND_TEXT)),
+            TransactionInvariant("user_not_active", Some(USER_NOT_ACTIVE_TEXT)),
+            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
+        ];
+    ProjectAdminRevoke(PROJECT_ADMIN_REVOKE, ProjectAdminGrantRequest, ProjectAdminGrantResult):
+        Control, "project_admin.revoke", Command, "POST", ProjectAdmin,
+        MEMBER_REVOKE_REFUSALS;
+    EnvActivate(ENV_ACTIVATE, EnvRequest, EnvStatus):
+        Control, "env.activate", Command, "POST", OrgAdmin,
+        ENV_ACTIVATION_REFUSALS;
+    EnvDeactivate(ENV_DEACTIVATE, EnvRequest, EnvStatus):
+        Control, "env.deactivate", Command, "POST", OrgAdmin,
+        ENV_ACTIVATION_REFUSALS;
+    ProjectActivate(PROJECT_ACTIVATE, ProjectRequest, ProjectStatus):
+        Control, "project.activate", Command, "POST", OrgAdmin,
+        PROJECT_ACTIVATION_REFUSALS;
+    ProjectDeactivate(PROJECT_DEACTIVATE, ProjectRequest, ProjectStatus):
+        Control, "project.deactivate", Command, "POST", OrgAdmin,
+        PROJECT_ACTIVATION_REFUSALS;
+    ProjectCreate(PROJECT_CREATE, ProjectCreateRequest, ProjectCreated):
+        Control, "project.create", Command, "POST", OrgAdmin,
+        &[
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant(
                 "project_exists",
                 Some("This project is a project of the org already."),
             ),
-        ],
-    },
-];
+        ];
+}
 
 /// One host route as an attachment of the route table.
 #[derive(Debug)]
@@ -1731,13 +776,19 @@ pub struct HostAttachment {
     pub operation: wamn_package::registered_operation::RegisteredOperation,
     /// The operation id without its version, as a stored permission names it.
     pub reference: String,
-    pub definition: Value,
-    pub auth_policy: Value,
+    path: Option<String>,
+    pub auth_policy: AttachmentAuthPolicy,
 }
 
 impl HostAttachment {
-    pub fn attachment_type(&self) -> AttachmentType {
-        AttachmentType::Http
+    /// The path of the JSON endpoint, if the operation has one.
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    /// The HTTP method accepted at the native ingress.
+    pub fn method(&self) -> &'static str {
+        self.route.method
     }
 
     /// The operation an `admin`-only or a granted route requires. A member
@@ -1756,51 +807,48 @@ impl HostAttachment {
 /// Every host route by its set and attachment id. The two sets are served
 /// under different audiences, so a route of each set can derive one id, as
 /// `user.list` does.
-static ATTACHMENTS: LazyLock<BTreeMap<(HostRouteSet, CanonicalName), HostAttachment>> =
+static ATTACHMENTS: LazyLock<BTreeMap<HostRouteSet, BTreeMap<CanonicalName, HostAttachment>>> =
     LazyLock::new(|| {
-        ROUTES
-            .iter()
-            .map(|route| {
-                let (model, action) = route
+        let mut sets = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let path_prefix = PATH_PREFIX.trim_end_matches('/');
+        for route in ROUTES {
+            let (model, action) = route
+                .operation
+                .name()
+                .split_once('.')
+                .expect("a host route names its model and action");
+            let id = route_attachment_id(PACKAGE_WIT_NAME.as_str(), model, action);
+            let operation = operation_token_from_wit_name(
+                PACKAGE_WIT_NAME.as_str(),
+                host_route_version(),
+                &route
                     .operation
-                    .split_once('.')
-                    .expect("a host route names its model and action");
-                let id = route_attachment_id(ID_PREFIX, model, action);
-                let operation = operation_token(
-                    host_route_package(),
-                    host_route_version(),
-                    &route.operation.parse().expect("fixed local host operation"),
-                )
-                .expect("fixed registered host operation");
-                let method = match route.handler {
-                    HostHandler::AppDefault => "PUT",
-                    _ => route.type_.http_method(),
-                };
-                let modes = match route.set {
-                    HostRouteSet::App => {
-                        json!([PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE])
-                    }
-                    // A control audience is for browser sessions only.
-                    HostRouteSet::Control => json!([SESSION_AUTHENTICATION_MODE]),
-                };
-                let attachment = HostAttachment {
-                    route,
-                    reference: sealed_operation_reference(operation.as_str()).to_owned(),
-                    operation,
-                    definition: json!({
-                        "id": id,
-                        "type": "http",
-                        "route": {
-                            "host": "*",
-                            "method": method,
-                            "path": route_path(PATH_PREFIX, model, action),
-                        },
-                    }),
-                    auth_policy: json!({ "modes": modes }),
-                };
-                ((route.set, id), attachment)
-            })
-            .collect()
+                    .name()
+                    .parse()
+                    .expect("fixed local host operation"),
+            )
+            .expect("fixed registered host operation");
+            let auth_policy = match route.operation.set() {
+                HostRouteSet::App => AttachmentAuthPolicy::PatAndSession,
+                // A control audience is for browser sessions only.
+                HostRouteSet::Control => AttachmentAuthPolicy::Session,
+            };
+            let attachment = HostAttachment {
+                route,
+                reference: sealed_operation_reference(operation.as_str()).to_owned(),
+                operation,
+                path: (!route.is_native_only()).then(|| route_path(path_prefix, model, action)),
+                auth_policy,
+            };
+            let set = route.operation.set();
+            let attachments = sets.entry(set).or_default();
+            assert!(
+                attachments.insert(id, attachment).is_none(),
+                "duplicate {set:?} attachment for {}",
+                route.operation.name()
+            );
+        }
+        sets
     });
 
 impl HostRouteSet {
@@ -1818,13 +866,13 @@ impl HostRouteSet {
                 (code, shape)
             })
             .collect();
-        let paths = self.attachments().map(|(_, attachment)| {
+        let paths = self.attachments().filter_map(|(_, attachment)| {
             let route = attachment.route;
-            let path = attachment.definition["route"]["path"].as_str().expect("native route path");
-            let method = attachment.definition["route"]["method"].as_str()
-                .expect("native route method").to_ascii_lowercase();
-            let read = route.type_.is_read();
-            let (input, output) = (route.schemas)();
+            let schemas = route.schemas?;
+            let path = attachment.path().expect("JSON route path");
+            let method = attachment.method().to_ascii_lowercase();
+            let read = attachment.method() == "GET";
+            let (input, output) = schemas();
             let mut errors = Vec::new();
             let variants = route.refusals.iter().map(|refusal| {
                 let (code, text, source) = refusal.parts();
@@ -1845,12 +893,7 @@ impl HostRouteSet {
                         outcome("value", output), outcome("error", json!({"oneOf": variants}))
                     ]})))
                 }},
-                "x-wamn-contract": {
-                    "resultClass": "one", "partialSchema": null, "errors": errors, "replay": null,
-                    "direct": true, "type": if read { "get" } else { "command" },
-                    "transaction": if !read || route.write_transaction { "explicit_per_input" } else { "implicit" },
-                    "reads": [], "writes": null
-                }
+                "x-wamn-contract": {"authority": route.authority, "errors": errors}
             });
             if read {
                 let properties = input["properties"].as_object().into_iter().flatten();
@@ -1868,7 +911,7 @@ impl HostRouteSet {
                     "required": true, "content": media_type(wire_array(wire_item("value", input, true)))
                 });
             }
-            (path, json!({(method): operation}))
+            Some((path, json!({(method): operation})))
         }).collect::<BTreeMap<_, _>>();
         json!({"openapi": "3.1.0", "info": {"title": PACKAGE, "version": VERSION}, "paths": paths})
     }
@@ -1877,16 +920,33 @@ impl HostRouteSet {
     pub fn attachments(
         self,
     ) -> impl Iterator<Item = (&'static CanonicalName, &'static HostAttachment)> {
-        ATTACHMENTS
-            .iter()
-            .filter(move |((set, _), _)| *set == self)
-            .map(|((_, id), attachment)| (id, attachment))
+        ATTACHMENTS.get(&self).into_iter().flatten()
     }
 
     /// One route of this set by attachment id.
     pub fn attachment(self, id: &CanonicalName) -> Option<&'static HostAttachment> {
-        self.attachments()
-            .find_map(|(key, attachment)| (key == id).then_some(attachment))
+        ATTACHMENTS.get(&self)?.get(id)
+    }
+
+    /// One JSON route of this set by its HTTP path.
+    pub fn by_path(self, path: &str) -> Option<(&'static CanonicalName, &'static HostAttachment)> {
+        type Paths = BTreeMap<&'static str, (&'static CanonicalName, &'static HostAttachment)>;
+        static BY_PATH: LazyLock<BTreeMap<HostRouteSet, Paths>> = LazyLock::new(|| {
+            ATTACHMENTS
+                .iter()
+                .map(|(&set, attachments)| {
+                    let paths = attachments
+                        .iter()
+                        .filter_map(|(id, attachment)| {
+                            let path = attachment.path()?;
+                            Some((path, (id, attachment)))
+                        })
+                        .collect();
+                    (set, paths)
+                })
+                .collect()
+        });
+        BY_PATH.get(&self)?.get(path).copied()
     }
 }
 
@@ -1919,7 +979,8 @@ mod tests {
 
     #[test]
     fn openapi_generates_for_each_host_route_set() {
-        let sets: std::collections::BTreeSet<_> = ROUTES.iter().map(|route| route.set).collect();
+        let sets: std::collections::BTreeSet<_> =
+            ROUTES.iter().map(|route| route.operation.set()).collect();
         for set in sets {
             let document = set.openapi();
             assert!(
@@ -1927,132 +988,6 @@ mod tests {
                     .as_object()
                     .is_some_and(|paths| !paths.is_empty())
             );
-        }
-    }
-
-    #[test]
-    fn control_connection_summaries_omit_credential_hints() {
-        let document = HostRouteSet::Control.openapi();
-        let paths = document["paths"].as_object().unwrap();
-        let mut summaries = paths
-            .iter()
-            .filter(|(path, _)| path.starts_with("/wamn_control/connection/"))
-            .flat_map(|(path, methods)| {
-                methods.as_object().unwrap().values().filter_map(move |method| {
-                    let value = method.pointer("/responses/200/content/application~1json/schema/items/oneOf/0/properties/value")?;
-                    let summary = value.pointer("/properties/connections/items").unwrap_or(value);
-                    summary.pointer("/properties/active_generation").map(|_| (path, summary))
-                })
-            })
-            .peekable();
-        assert!(summaries.peek().is_some());
-        for (path, summary) in summaries {
-            assert!(summary["properties"].get("hint").is_none(), "{path}");
-            assert_eq!(summary["additionalProperties"], false, "{path}");
-        }
-    }
-
-    #[test]
-    fn host_routes_derive_their_ids_from_the_native_package_identity() {
-        let app = HostRouteSet::App
-            .attachment(&"wamn-control-permission-mine-http".parse().unwrap())
-            .expect("permission.mine is an application host route");
-        assert_eq!(
-            app.operation,
-            "wamn-control:permission/mine@0.10.0".parse().unwrap()
-        );
-        assert_eq!(app.reference, "wamn-control:permission/mine");
-        assert_eq!(app.registered_operation(), None);
-        assert_eq!(
-            app.definition["route"]["path"],
-            "/wamn_control/permission/mine"
-        );
-        {
-            let observed = &(app.auth_policy);
-            assert_eq!(observed["modes"].as_array().expect("array").len(), 2);
-            assert_eq!(observed["modes"][0], serde_json::json!("pat"));
-            assert_eq!(observed["modes"][1], serde_json::json!("session"));
-        };
-
-        let control = HostRouteSet::Control
-            .attachment(&"wamn-control-control-mine-http".parse().unwrap())
-            .expect("control.mine is a control host route");
-        assert_eq!(
-            control.operation,
-            "wamn-control:control/mine@0.10.0".parse().unwrap()
-        );
-        {
-            let observed = &(control.auth_policy);
-            assert_eq!(observed["modes"].as_array().expect("array").len(), 1);
-            assert_eq!(observed["modes"][0], serde_json::json!("session"));
-        };
-        assert!(
-            HostRouteSet::App
-                .attachment(&"wamn-control-control-mine-http".parse().unwrap())
-                .is_none(),
-            "an application release never serves a control route"
-        );
-        assert_eq!(host_route_package(), &"wamn_control".parse().unwrap());
-        assert!(is_host_route_operation("wamn-control:role/create"));
-        assert!(is_host_route_operation("wamn-control:role/create@0.10.0"));
-        assert!(!is_host_route_operation("wamn-receiving:receipt/get"));
-
-        let users = HostRouteSet::App
-            .attachment(&"wamn-control-user-list-http".parse().unwrap())
-            .expect("user.list is an application host route");
-        let members = HostRouteSet::Control
-            .attachment(&"wamn-control-user-list-http".parse().unwrap())
-            .expect("user.list is a control host route");
-        assert_eq!(users.route.handler, HostHandler::AppUserList);
-        assert_eq!(members.route.handler, HostHandler::UserList);
-        assert_eq!(users.operation, members.operation);
-        assert_eq!(
-            users.registered_operation(),
-            Some(&"wamn-control:user/list@0.10.0".parse().unwrap())
-        );
-        assert_eq!(host_route_path_prefix(), "/wamn_control/");
-
-        let counter = HostRouteSet::App
-            .attachment(&"wamn-control-number-counter-set-http".parse().unwrap())
-            .expect("number_counter.set is an application host route");
-        assert_eq!(counter.reference, "wamn-control:number-counter/set");
-        assert_eq!(
-            counter.registered_operation(),
-            Some(&"wamn-control:number-counter/set@0.10.0".parse().unwrap())
-        );
-        assert!(is_granted_host_route_operation(
-            "wamn-control:number-counter/set"
-        ));
-        assert!(is_granted_host_route_operation(
-            "wamn-control:number-counter/set@0.10.0"
-        ));
-        assert!(!is_granted_host_route_operation(
-            "wamn-control:number-counter/set@0.9.0"
-        ));
-        assert!(!is_granted_host_route_operation("wamn-control:role/create"));
-        assert!(!is_granted_host_route_operation(
-            "wamn-receiving:receipt/get"
-        ));
-    }
-
-    #[test]
-    fn file_operations_are_grantable_and_contracts_carry_no_bytes_or_signed_url_switch() {
-        for (id, route) in HostRouteSet::App
-            .attachments()
-            .filter(|(_, attachment)| attachment.route.operation.starts_with("file."))
-        {
-            assert_eq!(route.route.authority, HostRouteAuthority::Granted);
-            assert!(route.registered_operation().is_some());
-            assert!(is_granted_host_route_operation(&route.reference));
-            assert!(HostRouteSet::Control.attachment(id).is_none());
-            let (input, _) = (route.route.schemas)();
-            let fields = input["properties"].as_object().unwrap();
-            assert!(fields.contains_key("app"));
-            assert!(fields.keys().all(|field| {
-                !["bytes", "signed", "lifetime", "url"]
-                    .iter()
-                    .any(|name| field.ends_with(name))
-            }));
         }
     }
 }

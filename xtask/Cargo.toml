@@ -25,6 +25,9 @@ wamn-registry.workspace = true
 wamn-component-policy.workspace = true
 wamn-env.workspace = true
 wamn-postgres.workspace = true
+wamn-http-client.workspace = true
+hyper.workspace = true
+postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "json"] }
 wamn-build.workspace = true
 anyhow.workspace = true
@@ -32,9 +35,8 @@ futures-util.workspace = true
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 cargo_metadata = "0.23"
-flate2 = "1.1.10"
 base64.workspace = true
-clap = { workspace = true, features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -42,15 +44,16 @@ toml.workspace = true
 regex = "1"
 tempfile.workspace = true
 wamn-digest.workspace = true
-wamn-codegen.workspace = true
+wamn-build-output.workspace = true
 wamn-platform-install.workspace = true
 wamn-oci.workspace = true
-wamn-http.workspace = true
 wash-runtime = { workspace = true, features = ["oci"] }
-oci-client.workspace = true
 docker_credential = "=1.4.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "process", "io-util", "signal", "net"] }
 rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+wamn-test-infrastructure.workspace = true
 
 [lints]
 workspace = true

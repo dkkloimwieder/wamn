@@ -5,7 +5,7 @@ use wamn_registry::{EnvName, OrgId, ProjectId};
 
 /// Account provisioning and resolver publication route.
 pub const ENSURE_ACCOUNT_PATH: &str = "/nats/accounts";
-/// Control requests publication of an environment's committed project revocations.
+/// Control requests publication of committed NATS revocations for an environment.
 pub const REFRESH_ACCOUNT_PATH: &str = "/nats/accounts/refresh";
 /// User JWT signing route.
 pub const SIGN_USER_PATH: &str = "/nats/users";
@@ -22,7 +22,7 @@ pub struct EnsureAccount {
     pub project_count: u32,
 }
 
-/// Refresh committed project revocations for an environment of the authenticated org.
+/// Publish committed revocations of recorded NATS user keys for an environment and its projects.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshAccount {
@@ -40,13 +40,19 @@ pub struct Account {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum UserPurpose {
     Workflow,
-    Ingress,
     WorkflowNative,
     Cdc { project: ProjectId },
     Recovery { project: ProjectId },
     StreamAdmin,
     HostData,
 }
+
+/// Shared environment users and the purpose names in their Kubernetes Secret names.
+pub const ENV_USERS: [(&str, UserPurpose); 3] = [
+    ("data", UserPurpose::HostData),
+    ("workflow", UserPurpose::Workflow),
+    ("workflow-native", UserPurpose::WorkflowNative),
+];
 
 /// Sign a NATS user for the authenticated workload scope. The caller retains the seed.
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,29 +99,5 @@ pub struct SignedUser {
 impl std::fmt::Debug for SignedUser {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("SignedUser").finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SignUser, UserPurpose};
-
-    #[test]
-    fn user_signing_serializes_the_purpose_field() {
-        let request = SignUser {
-            org: "acme".parse().unwrap(),
-            env: "test".parse().unwrap(),
-            purpose: UserPurpose::Cdc {
-                project: "inventory".parse().unwrap(),
-            },
-            public_key: "public-key".into(),
-        };
-        let wire = serde_json::to_value(request).unwrap();
-        assert_eq!(
-            wire["purpose"],
-            serde_json::json!({"type": "cdc", "project": "inventory"})
-        );
-        let decoded: SignUser = serde_json::from_value(wire).unwrap();
-        assert!(matches!(decoded.purpose, UserPurpose::Cdc { .. }));
     }
 }

@@ -1,5 +1,6 @@
 //! Service principals and PAT administration in a project database.
 
+use crate::principal::{canonical_subject, require_display_name};
 use crate::service::{ServiceError, ServiceErrorType};
 use sqlx::FromRow as _;
 use sqlx::types::Uuid;
@@ -9,8 +10,6 @@ use wamn_identity_protocol::{
     PrincipalId, pat_prefix::PatPrefix, secret::PatToken, wire::PatResponse,
 };
 use wamn_registry::platform_domain::PlatformDomain;
-
-pub use super::user::{disable, write_service};
 
 /// The platform domain used in service principal email addresses.
 pub const PLATFORM_DOMAIN_SQL: &str = "SELECT platform_domain FROM registry.meta";
@@ -57,15 +56,83 @@ pub async fn active_service(
     })
 }
 
-/// The injected project writer used when creating a connection.
+/// Write a project service principal, reusing its active row on a retry.
+pub async fn write_service(
+    project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    domain: &PlatformDomain,
+    subject: &str,
+    display_name: &str,
+) -> Result<PrincipalId, ServiceError> {
+    let subject = canonical_subject(subject)
+        .ok()
+        .filter(|subject| !subject.contains('@'))
+        .ok_or_else(|| {
+            ServiceError::refusal(
+                ServiceErrorType::InvalidInput("subject"),
+                "invalid service subject",
+            )
+        })?;
+    let display_name = require_display_name(display_name)
+        .ok()
+        .filter(|display_name| !display_name.starts_with("wamn:"))
+        .ok_or_else(|| {
+            ServiceError::refusal(
+                ServiceErrorType::InvalidInput("display_name"),
+                "invalid service display name",
+            )
+        })?;
+    let id = sqlx::query_scalar::<_, Uuid>(
+        r#"INSERT INTO platform."user" (id, issuer, sub, type, email, display_name)
+           VALUES (uuidv7(), 'wamn', $1, 'service', $2, $3)
+           ON CONFLICT (issuer, sub) DO NOTHING RETURNING id"#,
+    )
+    .bind(&subject)
+    .bind(format!("{subject}@{domain}"))
+    .bind(display_name)
+    .fetch_optional(&mut **project)
+    .await
+    .map_err(|source| ServiceError::database("write the project service principal", source))?;
+    match id {
+        Some(id) => Ok(PrincipalId::from(id)),
+        None => active_service(project, &subject).await?.ok_or_else(|| {
+            ServiceError::refusal(
+                ServiceErrorType::NotFound("subject"),
+                "project service principal is disabled or unavailable",
+            )
+        }),
+    }
+}
+
+/// Disable a project service, retaining its PAT metadata.
+pub async fn disable(
+    project: &mut sqlx::PgConnection,
+    principal: &PrincipalId,
+) -> Result<(), ServiceError> {
+    sqlx::query_scalar(
+        r#"UPDATE platform."user" SET active=false
+           WHERE id=$1 AND issuer='wamn' AND type='service' RETURNING id"#,
+    )
+    .bind(Uuid::from(*principal))
+    .fetch_optional(project)
+    .await
+    .map_err(|source| ServiceError::database("disable the project service principal", source))?
+    .map(|_: Uuid| ())
+    .ok_or_else(|| {
+        ServiceError::refusal(
+            ServiceErrorType::NotFound("principal_id"),
+            "project service principal does not exist",
+        )
+    })
+}
+
+/// Write the service principal of a new connection.
 pub async fn write_connection_service(
-    system: &mut sqlx::PgConnection,
+    domain: &PlatformDomain,
     project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     subject: &str,
     display_name: &str,
-) -> anyhow::Result<PrincipalId> {
-    let domain = platform_domain(system).await?;
-    Ok(write_service(project, &domain, subject, display_name).await?)
+) -> Result<PrincipalId, ServiceError> {
+    write_service(project, domain, subject, display_name).await
 }
 
 /// Issue a token for an active service in the current project transaction.

@@ -1,11 +1,11 @@
 //! System and project databases installed by the product installers.
 
-use crate::containers::Postgres;
+use crate::containers::{Postgres, validate_database_name};
+use crate::database;
 
 /// Install the control store in a new `wamn_system` database and return its administrator URL.
 pub async fn system(postgres: &Postgres) -> url::Url {
-    postgres.create_system_role().await.unwrap();
-    let url = postgres.create_database("wamn_system").await.unwrap();
+    let url = database::bootstrap_system(postgres).await.unwrap();
     let mut admin = wamn_postgres::connect(url.as_str()).await.unwrap();
     wamn_platform_install::provision_system::install_control_store(&mut admin)
         .await
@@ -15,14 +15,21 @@ pub async fn system(postgres: &Postgres) -> url::Url {
 
 /// Install the project schemas in a new database `name` and return its administrator URL.
 pub async fn project(postgres: &Postgres, name: &str) -> url::Url {
-    let migration = postgres.create_project_database(name).await.unwrap();
-    let mut owner = wamn_postgres::connect(migration.as_str()).await.unwrap();
-    wamn_env::platform_migrations::install_project(&mut owner)
+    validate_database_name(name).unwrap();
+    database::install_project(postgres, name).await.unwrap();
+    database::database_admin_url(postgres, name).unwrap()
+}
+
+/// Resolve the fixed principal ID that a fixture uses.
+pub async fn platform_principal_id(
+    connection: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<wamn_identity_protocol::PrincipalId, sqlx::Error> {
+    sqlx::query_scalar::<_, sqlx::types::Uuid>("SELECT wamn_authority.platform_principal($1)")
+        .bind(name)
+        .fetch_one(connection)
         .await
-        .unwrap();
-    let mut url = url::Url::parse(postgres.admin_url()).unwrap();
-    url.set_path(name);
-    url
+        .map(wamn_identity_protocol::PrincipalId::from)
 }
 
 /// Begin a fixture write under its principal and operation.

@@ -2,20 +2,21 @@
 # lock file. The platform UI consumes wfe through workspace dependencies.
 packages:
   - web/runtime
-  - web/shell
   - apps/platform_ui
-  # wfe, the UI library, is the git submodule web/wfe pinned by commit (docs/plan/platform-ui-app.md D3).
+  # These wfe packages come from the pinned web/wfe Git submodule.
   - web/wfe/packages/components
   - web/wfe/packages/form
   - web/wfe/packages/generator
   - web/wfe/packages/shell
   - web/wfe/packages/sync
 
-# Install scripts that pnpm may run. esbuild places its platform binary for
-# Vite, and @parcel/watcher builds the file watcher of the Tailwind CLI.
+catalog:
+  solid-js: &solid-version 2.0.0-rc.18
+  "@solidjs/web": *solid-version
+
+# esbuild installs the platform binary that Vite uses.
 allowBuilds:
   esbuild: true
-  "@parcel/watcher": true
 
 minimumReleaseAgeExclude:
   - solid-js@2.0.0-rc.18
@@ -37,6 +38,6 @@ patchedDependencies:
 
 # Keep the Solid 2 runtime and compiler aligned with the wfe pin.
 overrides:
-  "@solidjs/compiler": 2.0.0-rc.18
-  "@solidjs/babel-plugin": 2.0.0-rc.18
-  "@solidjs/signals": 2.0.0-rc.18
+  "@solidjs/compiler": *solid-version
+  "@solidjs/babel-plugin": *solid-version
+  "@solidjs/signals": *solid-version

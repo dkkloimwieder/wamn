@@ -1,11 +1,10 @@
 //! Apply the declared authentication scheme to one authorized HTTP request.
 
-use std::collections::HashMap;
+use hyper::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, de::DeserializeOwned};
+use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
 
-use serde::Deserialize;
-use serde_json::Value;
-
-use super::{AuthorityDecision, ConnectionError, Request, outbound_headers, reserved_header};
+use super::{AuthorityDecision, ConnectionError, Request, outbound_headers};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,63 +24,115 @@ struct HmacCredential {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HmacParameters {
-    algorithm: String,
-    header: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Aws {
     access_key_id: String,
     secret_access_key: String,
 }
 
+pub(super) fn parse<T: DeserializeOwned>(material: &str) -> Result<T, ConnectionError> {
+    if !material.trim_start().starts_with('{') {
+        return Err(ConnectionError::CredentialUnavailable);
+    }
+    serde_json::from_str(material).map_err(|_| ConnectionError::CredentialUnavailable)
+}
+
+fn basic(material: &str) -> Result<Basic, ConnectionError> {
+    let value: Basic = parse(material)?;
+    if value.username.contains(':') {
+        return Err(ConnectionError::CredentialUnavailable);
+    }
+    Ok(value)
+}
+
+fn api_key(material: &str) -> Result<ApiKey, ConnectionError> {
+    let value: ApiKey = parse(material)?;
+    if value.key.is_empty() {
+        return Err(ConnectionError::CredentialUnavailable);
+    }
+    Ok(value)
+}
+
+fn hmac_secret(material: &str) -> Result<HmacCredential, ConnectionError> {
+    let value: HmacCredential = parse(material)?;
+    if value.secret.is_empty() {
+        return Err(ConnectionError::CredentialUnavailable);
+    }
+    Ok(value)
+}
+
+fn aws(material: &str) -> Result<Aws, ConnectionError> {
+    let value: Aws = parse(material)?;
+    if !valid_aws_header_field(&value.access_key_id) || value.secret_access_key.is_empty() {
+        return Err(ConnectionError::CredentialUnavailable);
+    }
+    Ok(value)
+}
+
+fn valid_aws_header_field(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+}
+
+pub(super) fn validate_aws_parameters(region: &str, service: &str) -> Result<(), ConnectionError> {
+    if !valid_aws_header_field(region) || !valid_aws_header_field(service) {
+        return Err(ConnectionError::CredentialUnavailable);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_credential(auth: &AuthType, material: &str) -> Result<(), ConnectionError> {
+    match auth {
+        AuthType::Basic => basic(material).map(drop),
+        AuthType::ApiKey(ApiKeyLocation::Header(_)) => {
+            header_value(api_key(material)?.key).map(drop)
+        }
+        AuthType::ApiKey(ApiKeyLocation::Query(_)) => api_key(material).map(drop),
+        AuthType::Hmac { .. } => hmac_secret(material).map(drop),
+        AuthType::AwsSigv4 { .. } => aws(material).map(drop),
+        AuthType::None | AuthType::OAuth(_) => Err(ConnectionError::CredentialUnavailable),
+    }
+}
+
+fn header_value(value: String) -> Result<HeaderValue, ConnectionError> {
+    HeaderValue::try_from(value).map_err(|_| ConnectionError::CredentialUnavailable)
+}
+
+pub(super) fn credential_header(
+    name: HeaderName,
+    value: String,
+) -> Result<HeaderMap, ConnectionError> {
+    Ok(HeaderMap::from_iter([(name, header_value(value)?)]))
+}
+
 pub(super) fn headers(
-    auth_type: &str,
-    parameters: &Value,
+    auth: &AuthType,
     material: Option<&str>,
     request: &Request,
     decision: &mut AuthorityDecision,
-) -> Result<HashMap<String, String>, ConnectionError> {
+) -> Result<HeaderMap, ConnectionError> {
     let unavailable = || ConnectionError::CredentialUnavailable;
-    if auth_type == "none" {
-        return Ok(HashMap::new());
+    if matches!(auth, AuthType::None) {
+        return Ok(HeaderMap::new());
     }
     let material = material.ok_or_else(unavailable)?;
-    match auth_type {
-        "http_basic" => {
+    match auth {
+        AuthType::Basic => {
             use base64::Engine as _;
-            let value: Basic = serde_json::from_str(material).map_err(|_| unavailable())?;
-            if value.username.contains(':') {
-                return Err(unavailable());
-            }
+            let value = basic(material)?;
             let value = base64::engine::general_purpose::STANDARD
                 .encode(format!("{}:{}", value.username, value.password));
-            Ok(HashMap::from([(
-                "authorization".into(),
-                format!("Basic {value}"),
-            )]))
+            credential_header(AUTHORIZATION, format!("Basic {value}"))
         }
-        "api_key" => {
-            let value: ApiKey = serde_json::from_str(material).map_err(|_| unavailable())?;
-            let name = parameters["name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(unavailable)?;
-            if value.key.is_empty() {
-                return Err(unavailable());
-            }
-            match parameters["in"].as_str() {
-                Some("header") => {
-                    let name = hyper::header::HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_| unavailable())?;
-                    if reserved_header(&name) {
-                        return Err(unavailable());
-                    }
-                    hyper::header::HeaderValue::from_str(&value.key).map_err(|_| unavailable())?;
-                    Ok(HashMap::from([(name.as_str().into(), value.key)]))
+        AuthType::ApiKey(location) => {
+            let value = api_key(material)?;
+            match location {
+                ApiKeyLocation::Header(name) => {
+                    credential_header(name.as_header_name().clone(), value.key)
                 }
-                Some("query") => {
+                ApiKeyLocation::Query(name) => {
+                    let name = name.as_str();
                     let mut url =
                         url::Url::parse(&decision.logical_url).map_err(|_| unavailable())?;
                     let query: Vec<_> = url
@@ -94,45 +145,23 @@ pub(super) fn headers(
                         .extend_pairs(query)
                         .append_pair(name, &value.key);
                     decision.logical_url = url.as_str().into();
-                    Ok(HashMap::new())
+                    Ok(HeaderMap::new())
                 }
-                _ => Err(unavailable()),
             }
         }
-        "hmac" => {
+        AuthType::Hmac { header } => {
             use hmac::{Hmac, KeyInit as _, Mac as _};
 
-            let credential: HmacCredential =
-                serde_json::from_str(material).map_err(|_| unavailable())?;
-            let parameters: HmacParameters =
-                serde_json::from_value(parameters.clone()).map_err(|_| unavailable())?;
-            let header = hyper::header::HeaderName::from_bytes(parameters.header.as_bytes())
-                .map_err(|_| unavailable())?;
-            if parameters.algorithm != "sha256"
-                || credential.secret.is_empty()
-                || reserved_header(&header)
-            {
-                return Err(unavailable());
-            }
+            let credential = hmac_secret(material)?;
             let mut mac = Hmac::<sha2::Sha256>::new_from_slice(credential.secret.as_bytes())
                 .map_err(|_| unavailable())?;
             mac.update(request.body.as_deref().unwrap_or_default());
             let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-            Ok(HashMap::from([(header.as_str().into(), signature)]))
+            credential_header(header.as_header_name().clone(), signature)
         }
-        "aws_sigv4" => {
-            let value: Aws = serde_json::from_str(material).map_err(|_| unavailable())?;
-            let region = parameters["region"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(unavailable)?;
-            let service = parameters["service"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(unavailable)?;
-            if value.access_key_id.is_empty() || value.secret_access_key.is_empty() {
-                return Err(unavailable());
-            }
+        AuthType::AwsSigv4 { region, service } => {
+            validate_aws_parameters(region, service)?;
+            let value = aws(material)?;
             let credential = object_store::aws::AwsCredential {
                 key_id: value.access_key_id,
                 secret_key: value.secret_access_key,
@@ -145,22 +174,18 @@ pub(super) fn headers(
                     request.body.clone().unwrap_or_default(),
                 ))
                 .map_err(|_| unavailable())?;
-            *signed.headers_mut() = outbound_headers(request, HashMap::new())?;
+            *signed.headers_mut() = outbound_headers(request, HeaderMap::new())?;
             signed.headers_mut().remove("authorization");
             object_store::aws::AwsAuthorizer::new(&credential, service, region)
                 .try_authorize(&mut signed, None)
                 .map_err(|_| unavailable())?;
-            signed
-                .headers()
-                .iter()
-                .filter(|(name, _)| name.as_str() != "host")
-                .map(|(name, value)| {
-                    Ok((
-                        name.as_str().into(),
-                        value.to_str().map_err(|_| unavailable())?.into(),
-                    ))
-                })
-                .collect()
+            signed.headers_mut().remove(hyper::header::HOST);
+            let mut headers = HeaderMap::new();
+            for (name, value) in signed.headers() {
+                value.to_str().map_err(|_| unavailable())?;
+                headers.insert(name.clone(), value.clone());
+            }
+            Ok(headers)
         }
         _ => Err(unavailable()),
     }
@@ -169,14 +194,27 @@ pub(super) fn headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use serde_json::json;
+
+    fn headers(
+        code: &str,
+        parameters: &serde_json::Value,
+        material: Option<&str>,
+        request: &Request,
+        decision: &mut AuthorityDecision,
+    ) -> Result<HeaderMap, ConnectionError> {
+        let auth = AuthType::parse(code, Some(parameters))
+            .map_err(|_| ConnectionError::CredentialUnavailable)?;
+        super::headers(&auth, material, request, decision)
+    }
 
     fn request() -> Request {
         Request {
             method: "POST".into(),
             path_and_query: "/notify".into(),
             headers: Vec::new(),
-            body: Some(b"message".to_vec()),
+            body: Some(Bytes::from_static(b"message")),
             idempotency_key: None,
         }
     }
@@ -297,7 +335,7 @@ mod tests {
     fn hmac_signs_exact_body_bytes_with_rfc_4231_vector() {
         let sign = |body: Option<&[u8]>| {
             let mut request = request();
-            request.body = body.map(<[u8]>::to_vec);
+            request.body = body.map(Bytes::copy_from_slice);
             headers(
                 "hmac",
                 &json!({"algorithm":"sha256","header":"x-signature"}),
@@ -321,7 +359,7 @@ mod tests {
         );
         assert_eq!(sign(None), sign(Some(b"")));
         let mut request = request();
-        request.body = Some(body.to_vec());
+        request.body = Some(Bytes::from_static(body));
         let result = outbound_headers(&request, signed).unwrap();
         assert!(result.contains_key("x-signature"));
         assert!(request.headers.is_empty());
@@ -420,8 +458,9 @@ mod tests {
             &mut decision(),
         )
         .unwrap();
-        assert!(signed["authorization"].starts_with("AWS4-HMAC-SHA256 Credential=AKID/"));
-        assert!(signed["authorization"].contains("/us-east-1/execute-api/aws4_request"));
+        let authorization = signed["authorization"].to_str().unwrap();
+        assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKID/"));
+        assert!(authorization.contains("/us-east-1/execute-api/aws4_request"));
         assert_eq!(
             signed["x-amz-content-sha256"],
             hex::encode(ring::digest::digest(&ring::digest::SHA256, b"message"))

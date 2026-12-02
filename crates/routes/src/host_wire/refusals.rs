@@ -31,6 +31,9 @@ pub enum DeclaredRefusal {
     ConnectionInactive {
         field: Value,
     },
+    CredentialKeyUnavailable {
+        field: Value,
+    },
     CounterAssignedPerKey {
         field: Value,
     },
@@ -64,6 +67,8 @@ pub enum DeclaredRefusal {
     },
     InvalidInput {
         field: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     Ipv6AuthorityNotSupported {
         field: Value,
@@ -125,7 +130,4 @@ pub enum DeclaredRefusal {
     },
     WorkflowVersionExists {},
     WorkflowVersionNotFound {},
-    WorkloadNotReady {
-        field: Value,
-    },
 }

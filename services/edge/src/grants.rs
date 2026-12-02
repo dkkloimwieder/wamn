@@ -1,9 +1,7 @@
-//! The grants file: the permissions of each role on the box.
+//! Read edge role permissions from the local bundle's `grants.json`.
 //!
-//! Publish writes `grants.json` into the edge release bundle, so the grants are
-//! a publish-time fact like the release itself. A verified session token's roles
-//! select permissions here until the token expires. The box keeps no session
-//! state and reads no user roles.
+//! The device principal gets its permissions from its configured role. The
+//! edge serves only anonymous HTTP routes and verifies no incoming tokens.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +9,7 @@ use wamn_edge_document::ServingManifest;
 use wamn_edge_document::edge_bundle::{EdgeGrants, GRANTS_FILE_NAME};
 use wamn_role::RoleName;
 
-use crate::release::{EdgeReleaseError, EdgeReleaseErrorType};
+use anyhow::Context as _;
 
 /// The permissions of each role, validated against one release.
 #[derive(Clone, Debug)]
@@ -24,12 +22,9 @@ impl Grants {
     ///
     /// Refuses a role that is not a canonical slug and a permission that no
     /// operation in the release requires.
-    pub fn parse(bytes: &[u8], manifest: &ServingManifest) -> Result<Self, EdgeReleaseError> {
-        let document: EdgeGrants = serde_json::from_slice(bytes).map_err(|error| {
-            rejected(format!(
-                "{GRANTS_FILE_NAME} is not a grants document: {error}"
-            ))
-        })?;
+    pub fn parse(bytes: &[u8], manifest: &ServingManifest) -> anyhow::Result<Self> {
+        let document: EdgeGrants =
+            serde_json::from_slice(bytes).with_context(|| format!("parse {GRANTS_FILE_NAME}"))?;
         let required: BTreeSet<&str> = manifest
             .components
             .iter()
@@ -38,20 +33,19 @@ impl Grants {
             .map(wamn_package::registered_operation::RegisteredOperation::as_str)
             .collect();
         for (role, permissions) in &document.roles {
-            if !role
-                .parse::<RoleName>()
-                .is_ok_and(|parsed| parsed.as_str() == role)
-            {
-                return Err(rejected(format!("{GRANTS_FILE_NAME} names role {role:?}")));
-            }
+            anyhow::ensure!(
+                role.parse::<RoleName>()
+                    .is_ok_and(|parsed| parsed.as_str() == role),
+                "{GRANTS_FILE_NAME} names invalid role {role:?}"
+            );
             if let Some(permission) = permissions
                 .iter()
                 .find(|permission| !required.contains(permission.as_str()))
             {
-                return Err(rejected(format!(
+                anyhow::bail!(
                     "{GRANTS_FILE_NAME} grants {permission} to {role}, and no operation in the \
                      release requires it"
-                )));
+                );
             }
         }
         Ok(Self {
@@ -68,8 +62,4 @@ impl Grants {
             .cloned()
             .collect()
     }
-}
-
-fn rejected(detail: String) -> EdgeReleaseError {
-    EdgeReleaseError::new(EdgeReleaseErrorType::Rejected, detail)
 }

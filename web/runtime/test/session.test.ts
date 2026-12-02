@@ -1,19 +1,11 @@
 /**
- * The cookie session: the carrier each transport mode sends, the login calls,
- * and the keeper that renews the session over a fake clock.
+ * The transport sends the session cookie. The login calls and session keeper use the same session.
  */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  keepSession,
-  renew,
-  signIn,
-  signOut,
-  type Clock,
-  type SessionState,
-} from "../src/session.js";
-import { createTransport, type BearerOptions, type CookieOptions, type TransportOptions } from "../src/transport.js";
+import { keepSession, renew, signIn, signOut, type SessionState } from "../src/session.js";
+import { createTransport } from "../src/transport.js";
 import type { ResponseContract } from "../src/wire.js";
 
 /** One call that a stub fetch saw. */
@@ -36,25 +28,13 @@ function stubFetch(replies: Array<() => Response>): {
   return { fetch, seen };
 }
 
-function headersOf(call: Seen | undefined): { [name: string]: string } {
-  return (call?.init.headers ?? {}) as { [name: string]: string };
-}
-
 function bodyOf(call: Seen | undefined): unknown {
   return JSON.parse(String(call?.init.body));
 }
 
-describe("the transport carrier", () => {
+describe("the session transport", () => {
   const contract: ResponseContract = {
-    resultClass: "one",
-    partialSchema: null,
     errors: [],
-    replay: null,
-    direct: true,
-    type: "get",
-    transaction: "implicit",
-    reads: [],
-    writes: null,
   };
   const request = {
     operation: "platform-fixture:widget/get@1.0.0",
@@ -65,60 +45,21 @@ describe("the transport carrier", () => {
   };
   const completed = (): Response => new Response('[{"request_id":"r1","value":{"id":"a"}}]', { status: 200 });
 
-  async function send(
-    options: Omit<BearerOptions, "baseUrl"> | Omit<CookieOptions, "baseUrl">,
-  ): Promise<Seen | undefined> {
+  it("lets the browser send the session cookie", async () => {
     const stub = stubFetch([completed]);
-    const transport = createTransport({
-      ...options,
-      baseUrl: "https://example.test",
-      fetch: stub.fetch,
-    } as TransportOptions);
-    {
-      const observed = await transport.invoke(request);
-      expect(observed).toHaveProperty(["status"], "completed");
-      expect(observed).toHaveProperty(["value", "id"], "a");
-    }
-    return stub.seen[0];
-  }
-
-  it("lets the browser carry the session in cookie mode", async () => {
-    const call = await send({ cookie: true });
+    const transport = createTransport({ baseUrl: "https://example.test", fetch: stub.fetch });
+    await transport.invoke(request);
+    const call = stub.seen[0];
     expect(call?.init.credentials).toBe("include");
     const headers = new Headers(call?.init.headers);
     expect(headers.get("content-type")).toBe("application/json");
     expect(headers.has("authorization")).toBe(false);
-    expect(headers.has("x-wamn-csrf")).toBe(false);
-  });
-
-  it("sends the bearer token and no cookies in bearer mode", async () => {
-    const call = await send({ credential: "token" });
-    expect(call?.init.credentials).toBeUndefined();
-    {
-      const observed = headersOf(call);
-      expect(observed).toHaveProperty(["content-type"], "application/json");
-      expect(observed).toHaveProperty(["authorization"], "Bearer token");
-    }
-  });
-
-  it("sends no credential when a bearer caller holds none", async () => {
-    const call = await send({});
-    expect(new Headers(call?.init.headers).has("authorization")).toBe(false);
-    expect(call?.init.credentials).toBeUndefined();
-    {
-      const observed = headersOf(call);
-      expect(observed).toHaveProperty(["content-type"], "application/json");
-    }
   });
 
   it("sends a read as a GET with its one item in the query and no body", async () => {
-    const stub = stubFetch([
-      () => new Response('[{"value":{"id":"a"}}]', { status: 200 }),
-      () => new Response('[{"request_id":"r1","value":{"id":"a"}}]', { status: 200 }),
-    ]);
+    const stub = stubFetch([() => new Response('[{"value":{"id":"a"}}]', { status: 200 })]);
     const transport = createTransport({
       baseUrl: "https://example.test",
-      cookie: true,
       fetch: stub.fetch,
     });
     const read = { ...request, method: "GET", items: [{ id: "a" }] };
@@ -131,12 +72,11 @@ describe("the transport carrier", () => {
     expect(call?.url).toBe("https://example.test/widget/get?id=%22a%22");
     expect(call?.init.method).toBe("GET");
     expect(call?.init.body).toBeUndefined();
+    expect(call?.init.cache).toBe("no-store");
     expect(call?.init.credentials).toBe("include");
     expect(new Headers(call?.init.headers).has("authorization")).toBe(false);
     const headers = new Headers(call?.init.headers);
     expect(headers.has("content-type")).toBe(false);
-    // A read carries no request identity, so an outcome with one matches nothing.
-    expect((await transport.invoke(read)).status).toBe("uncertain");
   });
 
   it("refuses to send a read with more than one item", async () => {
@@ -191,7 +131,6 @@ describe("the session calls", () => {
       expect(call.init.credentials).toBe("include");
       const headers = new Headers(call.init.headers);
       expect(headers.get("content-type")).toBe("application/json");
-      expect(headers.has("x-wamn-csrf")).toBe(false);
     }
   });
 
@@ -206,53 +145,18 @@ describe("the session calls", () => {
   });
 });
 
-/** A clock that moves only when the test moves it. */
-function fakeClock(start: number): Clock & { advance(to: number): void; pending(): number[] } {
-  let now = start;
-  const timers: Array<{ at: number; run: () => void; live: boolean }> = [];
-  return {
-    now: () => now,
-    after(delay, run) {
-      const timer = { at: now + delay, run, live: true };
-      timers.push(timer);
-      return () => {
-        timer.live = false;
-      };
-    },
-    advance(to) {
-      now = to;
-      for (const timer of timers) {
-        if (timer.live && timer.at <= now) {
-          timer.live = false;
-          timer.run();
-        }
-      }
-    },
-    pending: () => timers.filter((timer) => timer.live).map((timer) => timer.at),
-  };
-}
-
-/**
- * Let every pending continuation run.
- *
- * One macrotask turn drains the whole microtask queue, however many steps a
- * renewal takes. The fake clock uses no real timer, so nothing else runs here.
- */
-async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
 /**
  * A reply whose body reads in one microtask.
  *
  * A real `Response` reads its body through the platform stream, whose timing
- * depends on the runtime. The keeper reads only these three members.
+ * depends on the runtime.
  */
 function reply(status: number, document?: unknown): () => Response {
   return () =>
     ({
       ok: status >= 200 && status < 300,
       status,
+      headers: new Headers(),
       json: () => Promise.resolve(document),
     }) as Response;
 }
@@ -262,12 +166,22 @@ function times(expiresAt: number): () => Response {
 }
 
 describe("the session keeper", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it("renews on start and again a minute before the token expires", async () => {
-    const clock = fakeClock(100_000);
-    const stub = stubFetch([times(1_000), times(1_900)]);
+    vi.setSystemTime(100_000);
+    const stub = stubFetch([times(1_000), times(1_900), reply(401)]);
     const states: SessionState[] = [];
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: (state) => states.push(state) });
-    await settle();
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: (state) => states.push(state) });
+    await vi.advanceTimersByTimeAsync(0);
     {
       const observed = stub.seen.map((call) => call.url);
       expect(observed).toHaveProperty(["length"], 1);
@@ -281,17 +195,9 @@ describe("the session keeper", () => {
       expect(observed).toHaveProperty(["0", "expiresAt"], 1_000);
       expect(observed).toHaveProperty(["0", "loginExpiresAt"], 28_000);
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 940_000);
-    }
-
-    clock.advance(939_999);
-    await settle();
+    await vi.advanceTimersByTimeAsync(839_999);
     expect(stub.seen).toHaveLength(1);
-    clock.advance(940_000);
-    await settle();
+    await vi.advanceTimersByTimeAsync(1);
     expect(stub.seen).toHaveLength(2);
     {
       const observed = states.at(-1);
@@ -300,113 +206,88 @@ describe("the session keeper", () => {
       expect(observed).toHaveProperty(["expiresAt"], 1_900);
       expect(observed).toHaveProperty(["loginExpiresAt"], 28_000);
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 1_840_000);
-    }
+    await vi.advanceTimersByTimeAsync(899_999);
+    expect(stub.seen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stub.seen).toHaveLength(3);
   });
 
-  it("renews at once when less than a minute is left", async () => {
-    const clock = fakeClock(990_000);
-    const stub = stubFetch([times(1_000)]);
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: () => undefined });
-    await settle();
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 990_000);
-    }
+  it("waits at least five seconds to renew when less than a minute is left", async () => {
+    vi.setSystemTime(990_000);
+    const stub = stubFetch([times(1_000), reply(401)]);
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: () => undefined });
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(stub.seen).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stub.seen).toHaveLength(2);
   });
 
   it("stops after a refused renewal", async () => {
-    const clock = fakeClock(0);
     const stub = stubFetch([reply(401)]);
     const states: SessionState[] = [];
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: (state) => states.push(state) });
-    await settle();
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: (state) => states.push(state) });
+    await vi.advanceTimersByTimeAsync(0);
     {
       const observed = states;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "status"], "signedOut");
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 0);
-    }
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("keeps a new sign in and stops after sign out", async () => {
-    const clock = fakeClock(0);
-    const stub = stubFetch([reply(401), times(1_000), reply(204)]);
+    const stub = stubFetch([reply(401), times(1_000), times(1_900), reply(204)]);
     const states: SessionState[] = [];
     const keeper = keepSession({
       aud: "aud-1",
       fetch: stub.fetch,
-      clock,
       onState: (state) => states.push(state),
     });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     await keeper.signIn("me@example.test", "pw");
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 940_000);
-    }
+    await vi.advanceTimersByTimeAsync(939_999);
+    expect(stub.seen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
     await keeper.signOut();
     {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 0);
-    }
-    {
       const observed = stub.seen.map((call) => call.url);
-      expect(observed).toHaveProperty(["length"], 3);
+      expect(observed).toHaveProperty(["length"], 4);
       expect(observed).toHaveProperty(["0"], "/password/renew");
       expect(observed).toHaveProperty(["1"], "/password/session");
-      expect(observed).toHaveProperty(["2"], "/password/logout");
+      expect(observed).toHaveProperty(["2"], "/password/renew");
+      expect(observed).toHaveProperty(["3"], "/password/logout");
     }
     {
       const observed = states;
-      expect(observed).toHaveProperty(["length"], 3);
+      expect(observed).toHaveProperty(["length"], 4);
       expect(observed).toHaveProperty(["0", "status"], "signedOut");
       expect(observed).toHaveProperty(["1", "status"], "signedIn");
       expect(observed).toHaveProperty(["1", "userId"], "user-1");
       expect(observed).toHaveProperty(["1", "expiresAt"], 1_000);
       expect(observed).toHaveProperty(["1", "loginExpiresAt"], 28_000);
-      expect(observed).toHaveProperty(["2", "status"], "signedOut");
+      expect(observed).toHaveProperty(["2", "status"], "signedIn");
+      expect(observed).toHaveProperty(["2", "expiresAt"], 1_900);
+      expect(observed).toHaveProperty(["3", "status"], "signedOut");
     }
-    clock.advance(2_000_000);
-    await settle();
-    expect(stub.seen).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(2_000_000);
+    expect(stub.seen).toHaveLength(4);
   });
 
   it("keeps the session and retries when the renewal cannot reach the service", async () => {
-    const clock = fakeClock(100_000);
+    vi.setSystemTime(100_000);
     const offline = () => {
       throw new TypeError("Failed to fetch");
     };
-    const stub = stubFetch([times(1_000), offline, reply(503), times(1_900)]);
+    const stub = stubFetch([times(1_000), offline, reply(503), times(1_900), reply(401)]);
     const states: SessionState[] = [];
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: (state) => states.push(state) });
-    await settle();
-    clock.advance(940_000);
-    await settle();
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: (state) => states.push(state) });
+    await vi.advanceTimersByTimeAsync(840_000);
     expect(states).toHaveLength(1);
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 945_000);
-    }
-    clock.advance(945_000);
-    await settle();
+    expect(stub.seen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(states).toHaveLength(1);
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 955_000);
-    }
-    clock.advance(955_000);
-    await settle();
+    expect(stub.seen).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(stub.seen).toHaveLength(4);
     {
       const observed = states;
@@ -420,98 +301,64 @@ describe("the session keeper", () => {
       expect(observed).toHaveProperty(["1", "expiresAt"], 1_900);
       expect(observed).toHaveProperty(["1", "loginExpiresAt"], 28_000);
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 1_840_000);
-    }
+    await vi.advanceTimersByTimeAsync(884_999);
+    expect(stub.seen).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stub.seen).toHaveLength(5);
   });
 
   it("caps the wait between attempts at a minute", async () => {
-    const clock = fakeClock(0);
     const offline = () => {
       throw new TypeError("Failed to fetch");
     };
-    const stub = stubFetch([offline, offline, offline, offline, offline, offline]);
+    const stub = stubFetch([offline, offline, offline, offline, offline, offline, reply(401)]);
     const states: SessionState[] = [];
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: (state) => states.push(state) });
-    const waits: number[] = [];
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      await settle();
-      const [at] = clock.pending();
-      waits.push(at! - clock.now());
-      clock.advance(at!);
-    }
-    {
-      const observed = waits;
-      expect(observed).toHaveProperty(["length"], 6);
-      expect(observed).toHaveProperty(["0"], 5_000);
-      expect(observed).toHaveProperty(["1"], 10_000);
-      expect(observed).toHaveProperty(["2"], 20_000);
-      expect(observed).toHaveProperty(["3"], 40_000);
-      expect(observed).toHaveProperty(["4"], 60_000);
-      expect(observed).toHaveProperty(["5"], 60_000);
-    }
-    {
-      const observed = states;
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0", "status"], "unreachable");
-      expect(observed).toHaveProperty(["0", "reason"], expect.any(String));
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: (state) => states.push(state) });
+    for (const [attempt, delay] of [5_000, 10_000, 20_000, 40_000, 60_000, 60_000].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(stub.seen).toHaveLength(attempt + 1);
+      expect(states).toHaveLength(1);
+      expect(states[0]?.status).toBe("unreachable");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stub.seen).toHaveLength(attempt + 2);
     }
   });
 
   it("signs out when the service refuses a retried renewal", async () => {
-    const clock = fakeClock(0);
     const stub = stubFetch([reply(502), reply(401)]);
     const states: SessionState[] = [];
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: (state) => states.push(state) });
-    await settle();
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: (state) => states.push(state) });
+    await vi.advanceTimersByTimeAsync(0);
     {
       const observed = states;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "status"], "unreachable");
       expect(observed).toHaveProperty(["0", "reason"], expect.any(String));
     }
-    clock.advance(5_000);
-    await settle();
+    await vi.advanceTimersByTimeAsync(5_000);
     {
       const observed = states.at(-1);
       expect(observed).toHaveProperty(["status"], "signedOut");
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 0);
-    }
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("retries at once when the network returns", async () => {
-    const clock = fakeClock(0);
     const offline = () => {
       throw new TypeError("Failed to fetch");
     };
     const stub = stubFetch([offline, times(1_000)]);
-    let online: () => void = () => undefined;
+    vi.stubGlobal("window", new EventTarget());
     const states: SessionState[] = [];
     const keeper = keepSession({
       aud: "aud-1",
       fetch: stub.fetch,
-      clock,
-      online: (run) => {
-        online = run;
-        return () => {
-          online = () => undefined;
-        };
-      },
       onState: (state) => states.push(state),
     });
-    await settle();
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 5_000);
-    }
-    online();
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stub.seen).toHaveLength(1);
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(0);
     expect(stub.seen).toHaveLength(2);
     {
       const observed = states.at(-1);
@@ -520,38 +367,30 @@ describe("the session keeper", () => {
       expect(observed).toHaveProperty(["expiresAt"], 1_000);
       expect(observed).toHaveProperty(["loginExpiresAt"], 28_000);
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0"], 940_000);
-    }
-    // A return of the network while the session is current renews nothing.
-    online();
-    await settle();
+    // The session is current, so the next online event must leave it alone.
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stub.seen).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(stub.seen).toHaveLength(2);
     keeper.stop();
   });
 
   it("fails on an answer it cannot read", async () => {
-    const clock = fakeClock(0);
     const stub = stubFetch([reply(400)]);
     const states: SessionState[] = [];
-    keepSession({ aud: "aud-1", fetch: stub.fetch, clock, onState: (state) => states.push(state) });
-    await settle();
+    keepSession({ aud: "aud-1", fetch: stub.fetch, onState: (state) => states.push(state) });
+    await vi.advanceTimersByTimeAsync(0);
     {
       const observed = states;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "status"], "failed");
       expect(observed).toHaveProperty(["0", "reason"], expect.any(String));
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 0);
-    }
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("ignores a renewal that answers after sign out", async () => {
-    const clock = fakeClock(0);
     let answer: (response: Response) => void = () => undefined;
     const replies: Array<Promise<Response>> = [
       new Promise((resolve) => {
@@ -563,20 +402,16 @@ describe("the session keeper", () => {
     const keeper = keepSession({
       aud: "aud-1",
       fetch: () => replies.shift() ?? Promise.reject(new Error("no reply is queued")),
-      clock,
       onState: (state) => states.push(state),
     });
     await keeper.signOut();
     answer(times(1_000)());
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     {
       const observed = states;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "status"], "signedOut");
     }
-    {
-      const observed = clock.pending();
-      expect(observed).toHaveProperty(["length"], 0);
-    }
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

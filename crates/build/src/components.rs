@@ -4,11 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
+use cargo_metadata::{Metadata, MetadataCommand};
 use tokio::process::Command;
 
-const COMPILED_MANIFEST_NAME: &str = "wamn.json";
+use crate::guest_workspace::GuestWorkspace;
 use crate::{BuildMode, PreparedSource, package_output};
-use wamn_codegen::{COMPONENTS_DIRECTORY, component_path, fingerprint};
+use wamn_build_output::{
+    COMPILED_MANIFEST_NAME, COMPONENTS_DIRECTORY, component_path, fingerprint,
+};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256};
 use wamn_package::PackageName;
@@ -32,22 +35,6 @@ impl GuestTarget {
     }
 }
 
-/// One guest crate to build.
-struct Guest {
-    /// The Cargo manifest to build with.
-    manifest: PathBuf,
-    /// The Cargo package, when the manifest is a workspace root.
-    package: String,
-    target: GuestTarget,
-}
-
-/// One built guest.
-struct Built {
-    /// The Cargo package name.
-    /// The built guest.
-    file: PathBuf,
-}
-
 /// Compile only package-owned guests. Palette guests belong to the platform build.
 pub(crate) async fn compile_components(
     root: &Path,
@@ -56,7 +43,7 @@ pub(crate) async fn compile_components(
     bases: &[(PathBuf, Digest)],
     rustflags: &str,
 ) -> Result<BTreeMap<PathBuf, Digest>> {
-    let workspace = wamn_codegen::package_workspace(root);
+    let workspace = wamn_build_output::package_workspace(root);
     if !workspace.join("Cargo.toml").is_file() {
         ensure!(
             manifest.components.is_empty(),
@@ -65,25 +52,29 @@ pub(crate) async fn compile_components(
         return Ok(BTreeMap::new());
     }
     ensure!(
-        output == wamn_codegen::output_root(root),
+        output == wamn_build_output::output_root(root),
         "component include paths require the package workspace output root"
     );
-    let repository = workspace.join("..");
     let directory = output.join(COMPONENTS_DIRECTORY);
     fs::create_dir_all(&directory)?;
     let mut components = BTreeMap::new();
+    if manifest.components.is_empty() {
+        return Ok(components);
+    }
+    let repository = workspace.join("..").canonicalize()?;
+    let metadata = guest_metadata(&workspace.join("Cargo.toml"))?;
+    let workspace = GuestWorkspace::new(&repository, &metadata)?;
     for name in manifest.components.keys() {
-        let built = compile_guest(
+        let file = compile_guest(
             &repository,
+            &workspace,
+            &metadata,
             rustflags,
-            &Guest {
-                manifest: workspace.join("Cargo.toml"),
-                package: name.as_str().replace('_', "-"),
-                target: GuestTarget::WasiP2,
-            },
+            &name.as_str().replace('_', "-"),
+            GuestTarget::WasiP2,
         )
         .await?;
-        let bytes = fs::read(&built.file)?;
+        let bytes = fs::read(file)?;
         let bytes = crate::composer::compose(
             bytes,
             bases
@@ -108,7 +99,7 @@ pub(crate) async fn compile_components(
 }
 
 /// Derive guest path remapping from rustc and the current checkout.
-pub async fn guest_rustflags(repository: &Path) -> Result<String> {
+async fn guest_rustflags(repository: &Path) -> Result<String> {
     Ok(guest_compiler(repository).await?.0)
 }
 
@@ -152,32 +143,46 @@ pub async fn build_guest(
     package: &str,
     target: GuestTarget,
 ) -> Result<PathBuf> {
-    let rustflags = guest_rustflags(repository).await?;
-    let guest = Guest {
-        manifest: manifest.to_owned(),
-        package: package.to_owned(),
+    let repository = repository.canonicalize()?;
+    let rustflags = guest_rustflags(&repository).await?;
+    let metadata = guest_metadata(manifest)?;
+    let workspace = GuestWorkspace::new(&repository, &metadata)?;
+    compile_guest(
+        &repository,
+        &workspace,
+        &metadata,
+        &rustflags,
+        package,
         target,
-    };
-    let built = compile_guest(repository, &rustflags, &guest).await?;
-    Ok(built.file)
+    )
+    .await
+}
+
+fn guest_metadata(manifest: &Path) -> Result<Metadata> {
+    Ok(MetadataCommand::new()
+        .manifest_path(manifest)
+        .other_options(vec!["--offline".into(), "--locked".into()])
+        .exec()?)
 }
 
 /// Build one guest in its own Cargo invocation and test its bytes.
-async fn compile_guest(repository: &Path, rustflags: &str, guest: &Guest) -> Result<Built> {
-    let repository = repository.canonicalize()?;
-    let metadata = cargo_metadata::MetadataCommand::new()
-        .manifest_path(&guest.manifest)
-        .other_options(vec!["--offline".into(), "--locked".into()])
-        .exec()?;
+async fn compile_guest(
+    repository: &Path,
+    workspace: &GuestWorkspace,
+    metadata: &Metadata,
+    rustflags: &str,
+    name: &str,
+    target: GuestTarget,
+) -> Result<PathBuf> {
     let selected = metadata
         .packages
         .iter()
         .find(|package| {
-            package.name.as_str() == guest.package
-                && metadata.workspace_members.contains(&package.id)
+            package.name.as_str() == name && metadata.workspace_members.contains(&package.id)
         })
-        .context("guest package is absent from Cargo metadata")?;
-    let workspace = crate::guest_workspace::GuestWorkspace::new(&repository, &metadata)?;
+        .context("guest package is absent from Cargo metadata")?
+        .manifest_path
+        .as_std_path();
     let rustflags = format!(
         "{rustflags} --remap-path-prefix={}=/wamn",
         workspace.root().display()
@@ -192,27 +197,21 @@ async fn compile_guest(repository: &Path, rustflags: &str, guest: &Guest) -> Res
             "--offline",
             "--release",
             "--target",
-            guest.target.as_str(),
+            target.as_str(),
             "--message-format",
             "json-render-diagnostics",
             "--manifest-path",
         ])
         .arg(workspace.manifest());
-    command.args(["-p", &guest.package]);
+    command.args(["-p", name]);
     command.env("CARGO_TARGET_DIR", metadata.target_directory.as_std_path());
     let output = command.output().await.context("run cargo build")?;
-    let name = &guest.package;
     ensure!(
         output.status.success(),
         "cargo build of guest {name} failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let manifest = workspace.root().join(
-        selected
-            .manifest_path
-            .as_std_path()
-            .strip_prefix(&repository)?,
-    );
+    let manifest = workspace.root().join(selected.strip_prefix(repository)?);
     let mut artifact = None;
     for message in cargo_metadata::Message::parse_stream(std::io::Cursor::new(output.stdout)) {
         if let cargo_metadata::Message::CompilerArtifact(message) = message?
@@ -227,17 +226,11 @@ async fn compile_guest(repository: &Path, rustflags: &str, guest: &Guest) -> Res
         }
     }
     let file = artifact.context("cargo build gave no guest Wasm artifact")?;
-    require_guest(
-        &repository,
-        name,
-        &file,
-        selected.manifest_path.as_std_path(),
-    )?;
-    Ok(Built { file })
+    require_guest(repository, name, &file, selected)?;
+    Ok(file)
 }
 
-/// A built guest carries no local path, and it matches the pin beside its
-/// crate when the crate has one.
+/// Refuse the repository path, the Cargo home path, or a mismatched pin.
 fn require_guest(repository: &Path, name: &str, file: &Path, crate_manifest: &Path) -> Result<()> {
     let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
     ensure!(
@@ -251,15 +244,11 @@ fn require_guest(repository: &Path, name: &str, file: &Path, crate_manifest: &Pa
     );
     let repository = fs::canonicalize(repository)
         .with_context(|| format!("resolve {}", repository.display()))?;
-    for local in [
-        Path::new("/home/"),
-        cargo_home.as_path(),
-        repository.as_path(),
-    ] {
+    for local in [cargo_home.as_path(), repository.as_path()] {
         let local = local.as_os_str().as_encoded_bytes();
         ensure!(
             local.is_empty() || !bytes.windows(local.len()).any(|window| window == local),
-            "built guest {name} embeds a local path: {} (see xtask guest-rustflags)",
+            "built guest {name} embeds a local path: {}",
             file.display()
         );
     }
@@ -351,34 +340,16 @@ pub(crate) fn base_components(
 mod tests {
     use super::*;
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn scratch(name: &str) -> Scratch {
-        let root = std::env::temp_dir().join(format!(
-            "wamn-compiler-components-{}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create the scratch directory");
-        Scratch(root)
-    }
-
     #[test]
     fn a_guest_with_a_local_path_or_off_its_pin_is_refused() {
-        let scratch = scratch("guest");
-        let repository = scratch.0.join("repository");
+        let scratch = tempfile::tempdir().expect("create a guest test directory");
+        let repository = scratch.path().join("repository");
         let crate_directory = repository.join("guest");
         fs::create_dir_all(&crate_directory).unwrap();
         let manifest = crate_directory.join("Cargo.toml");
         fs::write(&manifest, "[package]\nname = \"guest-crate\"\n").unwrap();
 
-        let file = scratch.0.join("guest.wasm");
+        let file = scratch.path().join("guest.wasm");
         fs::write(&file, b"guest bytes").unwrap();
         require_guest(&repository, "guest", &file, &manifest).expect("a clean guest is accepted");
 

@@ -17,14 +17,11 @@
 //! * **A refused verb** is `other`, naming the verb and why. It is NOT
 //!   `access-denied`: nothing about this component's access is at issue — WAMN
 //!   does not implement the verb in that shape for anyone.
-//! * **A lost response body** is `other`, saying the object was found and
-//!   telling the guest to re-read. It is NOT `no-such-object`, which says the
-//!   object is gone when the store just found it, and it is NOT
-//!   `timeout`, which names a deadline that never elapsed (`wamn-b2m6.3`).
+//! * **A lost response body** is `other` with a fixed message. The guest can try to read again.
 
 use super::bindings::wasmcloud::blobstore::types::Error as WitError;
 use wamn_blobstore::intake::IntakeError;
-use wamn_blobstore::store::{BackendError, BackendErrorType, StoreError};
+use wamn_blobstore::store::{BackendError, ObjectErrorType, StoreError};
 
 /// Translate a store failure into the contract's error variant.
 ///
@@ -49,11 +46,11 @@ pub fn to_wit(error: &StoreError) -> WitError {
 
 fn backend_to_wit(error: &BackendError) -> WitError {
     match error.type_ {
-        BackendErrorType::NotFound => WitError::NoSuchObject,
-        BackendErrorType::AccessDenied => WitError::AccessDenied,
-        BackendErrorType::AlreadyExists => WitError::ContainerAlreadyExists,
-        BackendErrorType::Timeout => WitError::Timeout,
-        BackendErrorType::Other => WitError::Other(error.to_string()),
+        ObjectErrorType::NotFound => WitError::NoSuchObject,
+        ObjectErrorType::AccessDenied => WitError::AccessDenied,
+        ObjectErrorType::AlreadyExists => WitError::ContainerAlreadyExists,
+        ObjectErrorType::Timeout => WitError::Timeout,
+        ObjectErrorType::Other => WitError::Other(error.to_string()),
     }
 }
 
@@ -121,9 +118,7 @@ mod tests {
         );
     }
 
-    /// The store found the object and then stopped sending it. The
-    /// guest must be told to read again, and must not be told the object is
-    /// missing.
+    /// The store found the object and then stopped sending it.
     #[test]
     fn a_lost_body_is_other() {
         let error = to_wit(&StoreError::ResponseLost("stream closed".into()));
@@ -138,7 +133,7 @@ mod tests {
         ));
         assert!(matches!(
             to_wit(&StoreError::Backend(BackendError::new(
-                BackendErrorType::NotFound,
+                ObjectErrorType::NotFound,
                 "gone"
             ))),
             WitError::NoSuchObject
@@ -149,7 +144,7 @@ mod tests {
     fn a_denied_backend_is_access_denied() {
         assert!(matches!(
             to_wit(&StoreError::Backend(BackendError::new(
-                BackendErrorType::AccessDenied,
+                ObjectErrorType::AccessDenied,
                 "no"
             ))),
             WitError::AccessDenied

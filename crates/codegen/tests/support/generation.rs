@@ -1,7 +1,8 @@
-use serde_json::{Value, json};
-use wamn_codegen::{
-    AuthoredSql, GeneratedPackage, GenerationInput, StatementTransactionality, generate,
+use super::{
+    AuthoredSql, GeneratedPackage, GenerationInput, StatementTransactionality, derive_model,
+    generate_described, sql_corpus,
 };
+use serde_json::{Value, json};
 use wamn_component_policy::PackageManifest;
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_scalar::SqlValueType;
@@ -177,15 +178,12 @@ pub(super) fn replacing_table(catalog: &CatalogIr, replacement: Table) -> Catalo
 pub(super) fn manifest() -> Value {
     json!({
         "package": {"id": "platform_gadget", "version": "1.0.0"},
-        "required_platform_policy_contract": {
-            "id": "gadget_data_access",
-            "state": "unsatisfied"
-        },
         "models": {
             "gadget": {
                 "schema": "inventory",
                 "table": "gadget",
                 "owner": "platform_gadget",
+                "default_sort": {"field": "status", "direction": "descending"},
                 "server_owned_fields": [
                     "part_code", "status", "row_version"
                 ],
@@ -201,7 +199,7 @@ pub(super) fn manifest() -> Value {
                         "permission": "gadget.query",
 
                         "authored_sql": {
-                            "default": "query/open_gadget.sql",
+                            "default": "query/open_gadget_by_status_descending.sql",
                             "variants": [
                                 {"field": "part_code", "direction": "ascending", "path": "query/open_gadget_by_part_code_ascending.sql"},
                                 {"field": "part_code", "direction": "descending", "path": "query/open_gadget_by_part_code_descending.sql"},
@@ -218,15 +216,6 @@ pub(super) fn manifest() -> Value {
                         "sort": {
                             "fields": ["part_code", "status", "created_at"],
                             "directions": ["ascending", "descending"]
-                        },
-                        "pagination": {
-                            "default_sort": {"field": "created_at", "direction": "ascending"},
-                            "tie_breaker": {"field": "id"}
-                        },
-                        "limit": {
-                            "default": 100,
-                            "minimum": 1,
-                            "maximum": 100
                         },
                         "result": "page"
                     },
@@ -265,29 +254,25 @@ pub(super) fn run_with_bases(
         .iter()
         .map(|base| PackageManifest::from_slice(&serde_json::to_vec(base).unwrap()).unwrap())
         .collect::<Vec<_>>();
-    let bytes = wamn_codegen::derive_manifest(
-        catalog,
-        &serde_json::to_vec(manifest).unwrap(),
-        sources,
-        &bases,
-    )?;
-    generate(&GenerationInput::new(
-        catalog,
-        &bytes,
-        sources,
-        &StatementTransactionality::default(),
-    ))
+    let mut manifest = PackageManifest::parse_authored(&serde_json::to_vec(manifest).unwrap())?;
+    derive_model(catalog, &mut manifest, sources, &bases)?;
+    let transactionality = StatementTransactionality::default();
+    let input = GenerationInput::new(catalog, sources, &transactionality);
+    let corpus = sql_corpus(&input, &manifest)?;
+    generate_described(&input, &manifest, &corpus)
 }
 
 pub(super) fn description_json(package: &GeneratedPackage, local: &str, part: &str) -> Value {
-    serde_json::to_value(&package.operations()[local]).unwrap()[part].clone()
+    serde_json::to_value(&package.operations[local]).unwrap()[part].clone()
 }
 
 pub(super) fn published_input(package: &GeneratedPackage, local: &str) -> Value {
-    let identity = &package.operations()[local].operation.operation;
+    let identity = &package.operations[local].operation.operation;
     let attachments: Value = serde_json::from_slice(
         package
-            .file(wamn_codegen::publication::ATTACHMENTS)
+            .files()
+            .iter()
+            .find(|file| file.path() == super::publication::ATTACHMENTS)
             .unwrap()
             .bytes(),
     )

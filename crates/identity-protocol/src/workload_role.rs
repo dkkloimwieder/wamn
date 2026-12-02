@@ -6,20 +6,18 @@ use crate::AuthorityClass;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadRoleFamily {
     App,
-    Query,
     Migration,
     Platform,
 }
 
 impl WorkloadRoleFamily {
     /// Every family, in declaration order, for project login provisioning.
-    pub const ALL: [Self; 4] = [Self::App, Self::Query, Self::Migration, Self::Platform];
+    pub const ALL: [Self; 3] = [Self::App, Self::Migration, Self::Platform];
 
     /// Stable NOLOGIN group role inherited by this family.
     pub const fn acl_role(self) -> &'static str {
         match self {
             Self::App => AuthorityClass::GuestSql.acl_role(),
-            Self::Query => AuthorityClass::DynamicSql.acl_role(),
             Self::Migration | Self::Platform => wamn_role::PLATFORM_ROLE,
         }
     }
@@ -28,7 +26,6 @@ impl WorkloadRoleFamily {
     pub const fn login_name(self) -> &'static str {
         match self {
             Self::App => wamn_role::APP_LOGIN,
-            Self::Query => wamn_role::QUERY_LOGIN,
             Self::Migration => wamn_role::MIGRATION_ROLE,
             Self::Platform => wamn_role::PLATFORM_LOGIN,
         }
@@ -39,7 +36,7 @@ impl WorkloadRoleFamily {
         let role = match self {
             Self::App => return "guest-sql".to_owned(),
             Self::Migration => wamn_role::MIGRATION_ROLE,
-            _ => self.acl_role(),
+            Self::Platform => self.acl_role(),
         };
         role.trim_start_matches("wamn_").replace('_', "-")
     }

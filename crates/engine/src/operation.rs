@@ -25,6 +25,7 @@ use crate::invocation_trace::InvocationTrace;
 
 pub mod ambient_cli;
 pub mod json;
+pub mod logged;
 pub mod native_call;
 
 mod bindings {
@@ -37,6 +38,9 @@ mod bindings {
 }
 
 pub use bindings::wamn::node::types as node_types;
+
+/// The host plugin identifier for application operations.
+pub const OPERATION_ID: &str = "wamn-operation";
 
 impl From<ResultSigningError> for node_types::NodeError {
     fn from(ResultSigningError { code, message }: ResultSigningError) -> Self {
@@ -53,7 +57,6 @@ pub struct WamnOperation {
 
 struct Binding {
     workload: String,
-    ingress: bool,
     app: Arc<AppConfig>,
     targets: OnceLock<BTreeMap<String, ComponentTarget>>,
 }
@@ -124,42 +127,10 @@ impl WamnOperation {
             .await
     }
 
-    /// Verify the active component is the resolved ingress of this workload.
-    pub fn is_ingress_caller(&self, active: &str, workload: &str) -> bool {
-        self.binding(active).is_ok_and(|binding| {
-            binding.ingress
-                && binding
-                    .targets
-                    .get()
-                    .and_then(BTreeMap::first_key_value)
-                    .is_some_and(|(_, target)| target.dispatch.workload().id() == workload)
-        })
-    }
-
-    /// Deliver one event to the exact sibling under the admitted invocation scope.
-    pub async fn dispatch_data_change(
-        &self,
-        ingress: &str,
-        sibling: &str,
-        scopes: &InvocationScopes,
-        scope: Arc<str>,
-        event: String,
-    ) -> anyhow::Result<Result<(), String>> {
-        let binding = self.binding(ingress)?;
-        let deadline = Instant::now() + Duration::from_millis(bounded_node_deadline_ms(None));
-        binding
-            .target(sibling)?
-            .call(scopes, scope, deadline, move |call| DataChangeInvocation {
-                call,
-                event,
-            })
-            .await
-    }
-
     fn binding(&self, route: &str) -> anyhow::Result<Arc<Binding>> {
         self.bindings
             .read()
-            .expect("operation bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(route)
             .map(Arc::clone)
             .context("operation binding missing")
@@ -208,37 +179,22 @@ impl ComponentTarget {
         let execution = scopes
             .execution(&scope)
             .context("operation scope missing")?;
-        let deadline = execution.deadline();
-        let (reply, response) = oneshot::channel();
-        let retired = Arc::new(AtomicBool::new(false));
-        let call = guest_call(ScopedCall {
-            scope,
-            execution,
-            trace: InvocationTrace::capture(),
-            result: CallResult {
-                warm: self.warm,
-                reply,
-                retired: Arc::clone(&retired),
-            },
-        });
-        tokio::time::timeout_at(deadline, async {
-            let result = self.dispatch.dispatch(call).await;
-            if !retired.load(Ordering::SeqCst) {
-                result.context("dispatch application component")?;
-            }
-            response
-                .await
-                .context("component dispatch returned no result")
+        dispatch_guest_call(&self.dispatch, execution.deadline(), self.warm, |result| {
+            guest_call(ScopedCall {
+                scope,
+                execution,
+                trace: InvocationTrace::capture(),
+                result,
+            })
         })
         .await
-        .context("component dispatch deadline elapsed")?
     }
 }
 
 #[async_trait::async_trait]
 impl HostPlugin for WamnOperation {
     fn id(&self) -> &'static str {
-        "wamn-operation"
+        OPERATION_ID
     }
 
     fn world(&self) -> WitWorld {
@@ -259,12 +215,11 @@ impl HostPlugin for WamnOperation {
             };
             self.bindings
                 .write()
-                .expect("operation bindings lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     component.id().to_owned(),
                     Arc::new(Binding {
                         workload: component.workload_id().to_owned(),
-                        ingress: component.name() == "ingress",
                         app,
                         targets: OnceLock::new(),
                     }),
@@ -282,7 +237,7 @@ impl HostPlugin for WamnOperation {
         let binding = self
             .bindings
             .read()
-            .expect("operation bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(component_id)
             .map(Arc::clone);
         let Some(binding) = binding else {
@@ -330,7 +285,7 @@ impl HostPlugin for WamnOperation {
     ) -> anyhow::Result<()> {
         self.bindings
             .write()
-            .expect("operation bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, binding| binding.workload != workload_id);
         self.host.on_workload_unbind(workload_id, interfaces).await
     }
@@ -343,10 +298,39 @@ struct ScopedCall<T> {
     result: CallResult<T>,
 }
 
-struct CallResult<T> {
+/// The reply channel and instance retirement state for a guest call.
+#[derive(Debug)]
+pub struct CallResult<T> {
     warm: bool,
     reply: oneshot::Sender<T>,
     retired: Arc<AtomicBool>,
+}
+
+/// Dispatch a guest call and wait for its reply within the invocation deadline.
+pub async fn dispatch_guest_call<T: Send + 'static, C: GuestCall>(
+    target: &DispatchTarget,
+    deadline: Instant,
+    warm: bool,
+    guest_call: impl FnOnce(CallResult<T>) -> C,
+) -> anyhow::Result<T> {
+    let (reply, response) = oneshot::channel();
+    let retired = Arc::new(AtomicBool::new(false));
+    let call = guest_call(CallResult {
+        warm,
+        reply,
+        retired: Arc::clone(&retired),
+    });
+    tokio::time::timeout_at(deadline, async {
+        let result = target.dispatch(call).await;
+        if !retired.load(Ordering::SeqCst) {
+            result.context("dispatch application component")?;
+        }
+        response
+            .await
+            .context("component dispatch returned no result")
+    })
+    .await
+    .context("component dispatch deadline elapsed")?
 }
 
 impl<T> CallResult<T> {
@@ -355,6 +339,7 @@ impl<T> CallResult<T> {
             .send(answer)
             .map_err(|_| anyhow::anyhow!("guest response abandoned"))?;
         if self.warm && accessor.with(|mut access| !access.get().table.is_empty()) {
+            // Reusing the store can alias a retained guest handle to a new resource.
             let resources = accessor.with(|mut access| std::mem::take(&mut access.get().table));
             drop(resources);
             self.retired.store(true, Ordering::SeqCst);
@@ -371,19 +356,23 @@ struct OperationInvocation {
     input: String,
 }
 
-struct DataChangeInvocation {
-    call: ScopedCall<Result<(), String>>,
-    event: String,
-}
-
 /// Restore the native identity before an instance can serve another invocation.
-struct ActiveScope<'a> {
+pub struct ActiveScope<'a> {
     accessor: &'a Accessor<SharedCtx>,
     component: Arc<str>,
 }
 
+impl std::fmt::Debug for ActiveScope<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveScope")
+            .field("component", &self.component)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> ActiveScope<'a> {
-    fn enter(accessor: &'a Accessor<SharedCtx>, scope: Arc<str>) -> Self {
+    /// Set the component identity to the invocation scope.
+    pub fn enter(accessor: &'a Accessor<SharedCtx>, scope: Arc<str>) -> Self {
         let component = accessor
             .with(|mut access| std::mem::replace(&mut access.get().active_ctx.component_id, scope));
         Self {
@@ -391,12 +380,20 @@ impl<'a> ActiveScope<'a> {
             component,
         }
     }
+
+    /// Return the component identity from before the invocation.
+    pub fn component_id(&self) -> &str {
+        &self.component
+    }
 }
 
 impl Drop for ActiveScope<'_> {
     fn drop(&mut self) {
         self.accessor.with(|mut access| {
-            access.get().active_ctx.component_id = Arc::clone(&self.component);
+            std::mem::swap(
+                &mut access.get().active_ctx.component_id,
+                &mut self.component,
+            );
         });
     }
 }
@@ -432,98 +429,65 @@ impl GuestCall for OperationInvocation {
         } = call;
         Box::pin(trace.run(async move {
             let _active = ActiveScope::enter(accessor, scope);
-            let run = accessor.with(|mut access| {
-                let handler = instance
-                    .get_export_index(&mut access, None, operation.as_str())
-                    .context("component has no operation export")?;
-                let export = instance
-                    .get_export_index(&mut access, Some(&handler), "run")
-                    .context("operation has no run entrypoint")?;
-                instance
-                    .get_func(&mut access, export)
-                    .context("operation run is not a function")
-            })?;
-            let ty = accessor
-                .with(|mut access| run.ty(&mut access).params().nth(1).map(|(_, ty)| ty))
-                .context("operation has no input")?;
-            let input = if ty == wash_runtime::wasmtime::component::Type::String {
-                Ok(Val::String(input))
-            } else {
-                serde_json::from_str(&input)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|value| json::input(&ty, &value))
-            };
-            let outcome = match input {
-                Ok(input) => {
-                    let arguments = [native_call::context_value(context), input];
-                    let mut results = [Val::Bool(false)];
-                    execution
-                        .run(run.call_concurrent(accessor, &arguments, &mut results))
-                        .await
-                        .context("operation invocation ended")??;
-                    json::emission(&results[0])?
-                }
-                Err(error) => Err(node_types::NodeError::InvalidInput(
-                    node_types::ErrorDetail {
-                        code: Some("invalid_input".into()),
-                        message: error.to_string(),
-                    },
-                )),
-            };
-            let refused = outcome.is_err().then_some("handler");
-            result.send(accessor, outcome)?;
-            Ok(refused)
+            call_operation(
+                accessor, instance, &operation, context, input, &execution, result,
+            )
+            .await
         }))
     }
 }
 
-impl GuestCall for DataChangeInvocation {
-    fn describe(&self) -> &str {
-        wamn_package::DATA_CHANGE_EXPORT
-    }
-
-    fn deadline(&self) -> Duration {
-        self.call
-            .execution
-            .deadline()
-            .saturating_duration_since(Instant::now())
-    }
-
-    fn call(
-        self: Box<Self>,
-        accessor: &Accessor<SharedCtx>,
-        instance: Instance,
-    ) -> GuestCallFuture<'_> {
-        let Self { call, event } = *self;
-        let ScopedCall {
-            scope,
-            execution,
-            trace,
-            result,
-        } = call;
-        Box::pin(trace.run(async move {
-            let _active = ActiveScope::enter(accessor, scope);
-            let handle = accessor.with(|mut access| {
-                let interface = instance
-                    .get_export_index(&mut access, None, wamn_package::DATA_CHANGE_EXPORT)
-                    .context("component has no data change export")?;
-                let export = instance
-                    .get_export_index(&mut access, Some(&interface), "handle")
-                    .context("data change interface has no handle entrypoint")?;
-                instance
-                    .get_typed_func::<(String,), (Result<(), String>,)>(&mut access, export)
-                    .map_err(anyhow::Error::from)
-                    .context("data change handle has the wrong signature")
-            })?;
-            let (answer,) = execution
-                .run(handle.call_concurrent(accessor, (event,)))
+/// Call the operation export, send its result, and retire a warm instance that retained resources.
+pub async fn call_operation(
+    accessor: &Accessor<SharedCtx>,
+    instance: Instance,
+    operation: &CanonicalName,
+    context: node_types::NodeContext,
+    input: String,
+    execution: &InvocationExecution,
+    result: CallResult<Result<node_types::Emission, node_types::NodeError>>,
+) -> anyhow::Result<Option<&'static str>> {
+    let run = accessor.with(|mut access| {
+        let handler = instance
+            .get_export_index(&mut access, None, operation.as_str())
+            .context("component has no operation export")?;
+        let export = instance
+            .get_export_index(&mut access, Some(&handler), "run")
+            .context("operation has no run entrypoint")?;
+        instance
+            .get_func(&mut access, export)
+            .context("operation run is not a function")
+    })?;
+    let ty = accessor
+        .with(|mut access| run.ty(&mut access).params().nth(1).map(|(_, ty)| ty))
+        .context("operation has no input")?;
+    let input = if ty == wash_runtime::wasmtime::component::Type::String {
+        Ok(Val::String(input))
+    } else {
+        serde_json::from_str(&input)
+            .map_err(anyhow::Error::from)
+            .and_then(|value| json::input(&ty, &value))
+    };
+    let outcome = match input {
+        Ok(input) => {
+            let arguments = [native_call::context_value(context), input];
+            let mut results = [Val::Bool(false)];
+            execution
+                .run(run.call_concurrent(accessor, &arguments, &mut results))
                 .await
-                .context("data change invocation ended")??;
-            let refused = answer.is_err().then_some("handler");
-            result.send(accessor, answer)?;
-            Ok(refused)
-        }))
-    }
+                .context("operation invocation ended")??;
+            json::emission(&results[0])?
+        }
+        Err(error) => Err(node_types::NodeError::InvalidInput(
+            node_types::ErrorDetail {
+                code: Some("invalid_input".into()),
+                message: error.to_string(),
+            },
+        )),
+    };
+    let refused = outcome.is_err().then_some("handler");
+    result.send(accessor, outcome)?;
+    Ok(refused)
 }
 
 static NEXT_TARGET: AtomicU64 = AtomicU64::new(0);

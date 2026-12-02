@@ -3,12 +3,14 @@
 mod claims;
 mod monitor;
 
-use std::{collections::BTreeMap, error, fmt, time::SystemTime};
+use std::{collections::BTreeMap, error, fmt};
 
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
 use wamn_registry::{EnvName, OrgId, name};
 use zeroize::Zeroizing;
+
+use crate::session_token;
 
 pub(crate) use claims::{AccountRevision, account_revision};
 pub use claims::{
@@ -269,12 +271,14 @@ pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap
     let resolver_user = KeyPair::new_user();
     let resolver_user_id = resolver_user.public_key();
     let system_inbox = format!("_INBOX_wamn-identity-resolver.{resolver_user_id}");
+    let issued_at = session_token::unix_seconds()
+        .map_err(|source| Error::new("read NATS signing time", source))?;
     let jwt = claims::user(
         &system_signing.pair,
         Some(&system_id),
         &resolver_user_id,
         "wamn-identity-resolver",
-        (unix_seconds()?, None),
+        (issued_at, None),
         &permissions(
             [UPDATE_SUBJECT, LOOKUP_SUBJECT, STATZ_SUBJECT, JSZ_SUBJECT],
             [format!("{system_inbox}.>")],
@@ -338,12 +342,9 @@ impl Authority {
 
     /// Issue a scoped JWT for a host connection to PLATFORM.
     pub fn platform_user(&self, user: &User<'_>) -> Result<String, Error> {
-        sign_user(
-            &self.platform_signing,
-            &self.platform,
-            user,
-            unix_seconds()?,
-        )
+        let issued_at = session_token::unix_seconds()
+            .map_err(|source| Error::new("read NATS signing time", source))?;
+        sign_user(&self.platform_signing, &self.platform, user, issued_at)
     }
 }
 
@@ -387,12 +388,4 @@ fn permissions<const P: usize, const S: usize>(
         },
         resp: None,
     }
-}
-
-pub(crate) fn unix_seconds() -> Result<i64, Error> {
-    let elapsed = SystemTime::UNIX_EPOCH
-        .elapsed()
-        .map_err(|source| Error::new("read NATS signing time", source))?;
-    i64::try_from(elapsed.as_secs())
-        .map_err(|source| Error::new("convert NATS signing time", source))
 }

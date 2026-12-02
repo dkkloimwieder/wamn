@@ -5,8 +5,6 @@
 //! - [`engine`]: the production engine builder, its pooling and host-memory
 //!   budgets, and the socket policy every guest runs under.
 //! - [`lifecycle`]: bounded service shutdown and native liveness supervision.
-//! - [`HostPlugin`]: the plugin trait. It is wash-runtime's trait, re-exported.
-//!   The engine owns no plugin trait of its own.
 //! - [`ingress`]: HTTP authentication from workload configuration.
 //! - [`entry_operation`]: the generated host side of `wamn:operation`, the
 //!   entry-owned operation boundary of the ingress guest. Each host
@@ -15,7 +13,6 @@
 //!   release hostname as unavailable.
 //! - [`invocation_trace`]: restores host-captured tracing context when native
 //!   dispatch polls host callbacks.
-//! - [`component_imports`]: a compiled component's ordered world imports.
 //! - [`operation`]: the workload operation dispatch plugin and shared node types.
 //!
 //! This crate refuses to depend on:
@@ -31,8 +28,7 @@
 //! list is a cost the edge would pay.
 //! wash-runtime itself links `async-nats`, `redis`, `tonic`,
 //! `opentelemetry-otlp`, `hyper-util`, and `hyper-rustls` with every feature
-//! off. The owner accepted that list (finding `wamn-qt1t`), so the dependency
-//! test ignores what is reached only through wash-runtime and pins that list.
+//! off.
 
 pub mod app;
 pub mod engine;
@@ -45,27 +41,4 @@ pub mod lifecycle;
 pub mod operation;
 mod route_bindings;
 
-pub use engine::{
-    DEFAULT_CORE_INSTANCES, HostMemoryBudgets, MEMORY_CAP_BYTES, build_engine,
-    build_engine_with_host_memory, default_host_memory_budgets, host_memory_budgets,
-};
-pub use wash_runtime::plugin::HostPlugin;
-
-use wash_runtime::engine::Engine;
-use wash_runtime::wasmtime::component::Component;
-
-/// Compile a component and return the interface instance type of each top-level import, in order.
-pub fn component_imports(
-    engine: &Engine,
-    wasm: &[u8],
-    label: &str,
-) -> anyhow::Result<wamn_component_policy::ComponentImports> {
-    let component = Component::new(engine.inner(), wasm)
-        .map_err(|error| anyhow::anyhow!("compile {label}: {error}"))?;
-    let raw = component.engine();
-    let component_type = component.component_type();
-    let imports = component_type
-        .imports(raw)
-        .map(|(name, item)| wamn_component_policy::instance_type(name, item.implements).to_owned());
-    Ok(wamn_component_policy::ComponentImports::new(imports))
-}
+pub use engine::build_engine;

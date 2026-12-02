@@ -7,11 +7,65 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wamn_registry::{EnvName, ProjectId};
 
+use crate::{HostAttachment, HostOperation};
+
 mod refusals;
 mod types;
 
 pub use refusals::DeclaredRefusal;
 pub use types::*;
+
+/// Decode the single request element against the attachment's envelope rules.
+pub fn request_element(
+    payload: Value,
+    attachment: &HostAttachment,
+) -> Option<(Option<Value>, Value)> {
+    let Value::Array(elements) = payload else {
+        return None;
+    };
+    let [mut element] = <[Value; 1]>::try_from(elements).ok()?;
+    let read = attachment.method() == "GET";
+    // File handlers report invalid fields as declared refusals.
+    if attachment.route.operation.is_file_json() {
+        if read {
+            return Some((None, element));
+        }
+        let request_id = element
+            .get_mut("request_id")
+            .map_or(Value::Null, Value::take);
+        let value = element.get_mut("value").map_or(Value::Null, Value::take);
+        return Some((Some(request_id), value));
+    }
+    let Value::Object(mut element) = element else {
+        return None;
+    };
+    if read {
+        return Some((None, Value::Object(element)));
+    }
+    let Some(Value::String(request_id)) = element.remove("request_id") else {
+        return None;
+    };
+    let value = element
+        .remove("value")
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let valid_value = value.is_object()
+        || (attachment.route.operation == HostOperation::AppDefault && value.is_null());
+    (element.is_empty() && !request_id.is_empty() && valid_value)
+        .then_some((Some(Value::String(request_id)), value))
+}
+
+/// Encode one native operation outcome. Write outcomes echo the request ID.
+pub fn outcome_element(request_id: Option<Value>, result: Result<Value, Value>) -> Value {
+    let mut element = serde_json::Map::new();
+    if let Some(request_id) = request_id {
+        element.insert("request_id".to_owned(), request_id);
+    }
+    match result {
+        Ok(result) => element.insert("value".to_owned(), result),
+        Err(error) => element.insert("error".to_owned(), error),
+    };
+    Value::Array(vec![Value::Object(element)])
+}
 
 pub(super) fn schemas<I: JsonSchema, O: JsonSchema>() -> (Value, Value) {
     (schema::<I>(), schema::<O>())
@@ -24,6 +78,12 @@ pub(super) fn schema<T: JsonSchema>() -> Value {
         .expect("native JSON Schema serializes");
     openapi_schema(&mut schema);
     schema
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn nullable<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
@@ -186,10 +246,12 @@ pub struct ConnectionEventsResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionEventsRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     #[schemars(with = "String")]
     pub before: Option<String>,
 }

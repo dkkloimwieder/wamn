@@ -2,15 +2,13 @@
 
 use std::sync::Arc;
 
-use wamn_app::database::DatabaseTarget;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::WamnPostgres;
 use wamn_registry::{ProjectEnvKey, ProjectId};
 
+use super::operation_sql::{Claim, DatabaseTarget};
 use super::types::into_guest_error;
 use super::{OperationHost, PgError, operation_sql};
-
-pub use wamn_app::database::Claim;
 
 /// The complete success body of a generated delete, before request correlation.
 pub const DELETED_RESULT: &str = r#"{"value":{"outcome":"deleted"}}"#;

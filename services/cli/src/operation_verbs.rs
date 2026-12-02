@@ -1,11 +1,12 @@
 //! Deployment operations through the authenticated control host.
 
-use std::path::Path;
-use std::time::Duration;
+use std::{env::VarError, time::Duration};
 
 use anyhow::{Context as _, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use wamn_env::env::document::EnvDocument;
+use wamn_identity_protocol::records::AccessTokenClaims;
+use wamn_registry::{OrgId, name::org_audience};
 
 // The Job deadline is fifteen minutes. Allow time for scheduling and status delivery.
 const POLL_LIMIT: Duration = Duration::from_mins(16);
@@ -16,26 +17,44 @@ pub(crate) struct ControlHost {
 }
 
 impl ControlHost {
-    pub(crate) fn from_env() -> anyhow::Result<Self> {
-        let url = std::env::var("WAMN_CONTROL_URL").context("set WAMN_CONTROL_URL")?;
-        ensure!(!url.trim().is_empty(), "WAMN_CONTROL_URL is empty");
-        let token = std::env::var("WAMN_TOKEN").context("set WAMN_TOKEN for the control host")?;
-        ensure!(!token.trim().is_empty(), "WAMN_TOKEN is empty");
+    pub(crate) fn from_env(app_url: Option<String>) -> anyhow::Result<Self> {
+        let url = if let Some(url) = app_url {
+            url
+        } else {
+            let url = std::env::var("WAMN_CONTROL_URL").context("set WAMN_CONTROL_URL")?;
+            ensure!(!url.trim().is_empty(), "WAMN_CONTROL_URL is empty");
+            url
+        };
+        let token = std::env::var("WAMN_TOKEN").map_err(|error| match error {
+            VarError::NotPresent => anyhow::anyhow!("set WAMN_TOKEN for the control host"),
+            VarError::NotUnicode(_) => anyhow::anyhow!("WAMN_TOKEN must contain valid Unicode"),
+        })?;
+        ensure!(
+            !token.trim().is_empty(),
+            "the selected session token is empty"
+        );
         Ok(Self { url, token })
+    }
+
+    pub(crate) fn for_org_from_env(org: &OrgId) -> anyhow::Result<Self> {
+        let host = Self::from_env(None)?;
+        // Read the audience to check the selected org. Control verifies the token.
+        let claims: AccessTokenClaims = host
+            .token
+            .split_once('.')
+            .and_then(|(_, rest)| rest.split_once('.'))
+            .and_then(|(payload, _)| URL_SAFE_NO_PAD.decode(payload).ok())
+            .and_then(|payload| serde_json::from_slice(&payload).ok())
+            .context("read the org audience in the selected session token")?;
+        ensure!(
+            claims.aud == org_audience(org),
+            "the selected session token is for a different org than {org}"
+        );
+        Ok(host)
     }
 
     pub(crate) async fn call(&self, operation: &str, value: &Value) -> anyhow::Result<Value> {
         crate::component_verbs::invoke(&self.url, &self.token, operation, value).await
-    }
-
-    pub(crate) async fn run(
-        &self,
-        operation: &str,
-        coordinate: &wamn_registry::Triple,
-        value: Value,
-    ) -> anyhow::Result<()> {
-        self.project(operation, &coordinate.project, &coordinate.env, value)
-            .await
     }
 
     pub(crate) async fn project(
@@ -48,11 +67,6 @@ impl ControlHost {
         value["project"] = serde_json::json!(project);
         value["env"] = serde_json::json!(env);
         self.run_value(operation, value, "operation.status").await
-    }
-
-    pub(crate) async fn platform_schema(&self, value: Value) -> anyhow::Result<()> {
-        self.run_value("platform.schema", value, "platform.operation_status")
-            .await
     }
 
     pub(crate) async fn env(
@@ -116,22 +130,6 @@ impl ControlHost {
     }
 }
 
-/// Publish source with registry credentials and committed describe evidence.
-pub(crate) async fn publish(
-    document: &EnvDocument,
-    package: &Path,
-) -> anyhow::Result<(wamn_registry::AppName, wamn_digest::Digest)> {
-    wamn_build::source_deploy::publish_from_env(
-        &wamn_build::source_build::SourceBuilder {
-            describe: Ok(wamn_build::DescribeMode::Cached),
-        },
-        &crate::package_verbs::package_publisher(),
-        document,
-        package,
-    )
-    .await
-}
-
 /// Parse the existing org/env/project CLI coordinate.
 pub(crate) fn parse_coordinate(value: &str) -> anyhow::Result<wamn_registry::Triple> {
     let parts: Vec<_> = value.split('/').collect();
@@ -141,6 +139,6 @@ pub(crate) fn parse_coordinate(value: &str) -> anyhow::Result<wamn_registry::Tri
     let org = org.parse()?;
     let project = project.parse()?;
     let env = env.parse()?;
-    wamn_env::name::validate_project_env(&org, &project, &env)?;
+    wamn_registry::name::validate_project_env(&org, &project, &env)?;
     Ok(wamn_registry::Triple::new(org, env, project))
 }

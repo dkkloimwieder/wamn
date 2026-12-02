@@ -2,18 +2,17 @@ import manifest
 
 manifest.Package {
     package = {id = "rest_connector", version = "0.1.1"}
-    required_platform_policy_contract = {id = "rest_connector_data_access", state = "satisfied"}
     base_dependencies = {
         integration = {
             package = "wamn_integration"
-            version = "0.1.1"
-            digest = "sha256:1b69d4013f9a346eddfa66cbfa6d2394ff5bb1d649bf5a0a5f3192865e6100ed"
+            version = "0.1.2"
+            digest = "sha256:e83f95d53bc8b5d08f8e935e889eab54e337f85d832af419cb7d74ee19708220"
             operations = ["setting.read", "setting.write", "log.append"]
         }
         consumer = {
             package = "rest_consumer_fixture"
             version = "0.1.2"
-            digest = "sha256:1b636acaea2128d2cda5d3c1022bc9e0a1d9bf9fee5951f2296c0a568974d282"
+            digest = "sha256:fc11987120e1f32f5a5c71ed97d11c7d6e7c6c5cb4a5eed4fce1b2d20485a3d1"
             operations = ["item.record"]
         }
     }
@@ -22,11 +21,13 @@ manifest.Package {
         setting = manifest.Model("setting", "wamn_integration") {
             table = "setting"
             owner = "wamn_integration"
+            default_sort = {field = "key", direction = "ascending"}
             operations = {}
         }
         log = manifest.Model("log", "wamn_integration") {
             table = "log"
             owner = "wamn_integration"
+            default_sort = {field = "recorded_at", direction = "ascending"}
             operations = {}
         }
     }

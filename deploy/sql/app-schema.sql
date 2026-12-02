@@ -1,33 +1,17 @@
--- The per-project SYSTEM SCHEMA v1 (wamn-as5, docs/archive/platform-plan.md §2.4). The
--- application-facing auth/RBAC/config tables that live IN a project database:
--- user, role (+ the user↔role linkage, user_role), permission, and
--- environment, and the platform configuration tables of
--- docs/plan/platform-config.md (PLATFORM CONFIGURATION, at the end).
+-- A project environment database holds application access and configuration
+-- tables such as `user`, `role`, `user_role`, `permission`, and `env`.
 --
--- This is the AUTH/RBAC half of item 2.4. Package coordinates, immutable
--- migration tables, effective releases, and release membership are already
--- shipped by deploy/sql/catalog-schema.sql and are deliberately not redefined
--- here. A
--- `deployments` table is deferred — a live WorkloadDeployment is a K8s CR, so a
--- registry table would duplicate cluster state until there is a concrete reader
--- (follow-up bead).
---
--- DISTINCT FROM the T1 control-plane registry (deploy/sql/system-schema.sql,
--- wamn-q3n.3): that is the system database, owned by wamn_system. It holds
--- registry.org, registry.project, and registry.project_env.
--- THIS schema belongs to one project environment database. Its tables have no
--- row security. The catalog requires a protected caller identity. wamn_app's
--- WRITE authority is NOT uniform across these tables — see WRITE AUTHORITY
--- below. Different plane, different owner, different security model — hence a
--- different file, and deliberately NOT named system-schema.sql.
+-- `catalog.package` in deploy/sql/catalog-schema.sql records the applied SQL
+-- package. Kubernetes WorkloadDeployment resources hold live deployment state.
+-- Their `wamn.package-digest` annotation carries the selected release digest.
 --
 -- Project provisioning applies this schema after deploy/sql/catalog-schema.sql.
 -- The restricted wamn_app role must already exist.
 --
--- RECORD HISTORY: every table carries created_at, created_by, updated_at, and
+-- RECORD HISTORY: each stamped table carries created_at, created_by, updated_at, and
 -- updated_by as NOT NULL columns, and a wamn_record_history_stamp trigger that calls
--- wamn_history.stamp_row(). An applier installs deploy/sql/record-history.sql
--- first. CATALOG_SCHEMA_SQL carries it, so an applier that applies the catalog
+-- wamn_history.stamp_row(). An applier installs the record history schema
+-- first. The catalog bootstrap includes it, so an applier that applies the catalog
 -- schema first already has it.
 -- The tables listed in HISTORY TABLES keep an unlimited log. Its wamn_record_history_log trigger
 -- writes each row change to <table>_history.
@@ -38,33 +22,24 @@
 -- column, row policy, or project-key index. Shared catalog and run tables retain
 -- their existing project policies and use the authority functions below.
 --
--- WRITE AUTHORITY (R11): grants control which relations a caller can read or write.
+-- Grants control which relations a caller can read or write.
 --
---   PLATFORM-PROTECTED — user, role, user_role, permission, env,
---   and the platform configuration tables.
---   SELECT only. The trust chain consumes these rows as authorization INPUT. Author SQL
---   holding DML here could write itself the credential its own policies are then
---   evaluated against, and the compiler would faithfully enforce the forgery. A
---   project's authorization state is written BY the platform, never by the
---   project's own SQL. There is no wamn_app writer to lose today: the write path
---   is platform-pending — 4.2 (wamn-0xd) resolves the identity from these rows and
---   the first-party identity authority (wamn-ctc8) mints them, both on a
---   platform identity, not on this grant. The application advances
+--   The platform writes the account and configuration tables. It reads
+--   user, role, user_role, permission, and env to authorize requests.
+--   wamn_app can only read these tables. The application advances
 --   number_counter through platform.bump_counter, platform.assign_counter and
 --   platform.set_counter, the three routines it can EXECUTE in this schema.
 --
 --   WRITE LOG — write_log. INSERT, SELECT, UPDATE (result) and DELETE only.
 --   The engine claims the key of every create, update, delete and command here. It is outside
---   the project base grants and the record history: see THE WRITE LOG below.
+--   the project base grants and the record history. See the write log below.
 --
---   HISTORY: the <table>_history tables. No grant. The log trigger fires as
---   the writer, and wamn_app writes no table that has a history table.
+--   History triggers write to <table>_history as the table owner.
+--   The platform login can read history and delete entries for retention.
 --
--- TRUNCATE is not mentioned anywhere below because it was never granted to
--- wamn_app: only the table owner holds it.
+-- The table owner holds TRUNCATE.
 --
--- IDENTITY INTEGRATION (3.5 / 4.2): `user.id` is a `uuid` — the ownership target
--- row policies read through wamn_authority.current_identity() and its accessors.
+-- Row policies read the caller's `user.id` through the authority functions.
 -- The host inserts the caller before application SQL runs.
 
 CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION CURRENT_USER;
@@ -73,22 +48,20 @@ CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION CURRENT_USER;
 GRANT USAGE ON SCHEMA platform TO wamn_app;
 
 -- ---------------------------------------------------------------------------
--- User — application accounts. `id` (uuid) is org-issued at birth and has no
--- database default. Identity
--- only: no credential material lives here (auth is 4.2/8.1).
+-- Application accounts. The caller supplies the org-issued UUID as `id`.
+-- The table stores identity data without credentials.
 -- The host checks `active` when the account authenticates. Email is unique in
 -- the database.
 --
 -- `type` names the type of principal: a user, a service (a station or an
 -- integration), or a platform component. It has no default, so every insert
 -- names its type. A platform row carries its `wamn:<component>` name in
--- `display_name` and the id that `wamn-identity-protocol` derives from that name.
+-- `display_name` and the fixed ID from wamn_authority.platform_principal().
 -- `user_platform_principal_check` pins each (display_name, id) pair and
 -- refuses a `wamn:` name on any other type. The schema seeds
 -- the platform rows and the workflow service before installing their triggers.
 --
--- The database is the org boundary (owner ruling of 2026-10-23 on
--- wamn-83eth.6), so the table has no project_id or row policy.
+-- The project environment database isolates these accounts.
 -- ---------------------------------------------------------------------------
 CREATE TABLE platform."user" (
     id           uuid NOT NULL,
@@ -110,27 +83,28 @@ CREATE TABLE platform."user" (
     CONSTRAINT user_platform_principal_check
         CHECK (CASE WHEN type = 'platform'
                     THEN COALESCE((display_name, id) IN (
-                             ('wamn:provisioning', '770df186-ac15-579e-b46b-c297cae2011b'::uuid),
-                             ('wamn:apply-package', '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid),
-                             ('wamn:executor', 'd318d033-29ea-5cb0-ab56-24340413fbcc'::uuid),
-                             ('wamn:audit-retention', '34cbd151-990e-5800-93be-4fba8878b943'::uuid)),
+                             ('wamn:provisioning', wamn_authority.platform_principal('wamn:provisioning')),
+                             ('wamn:apply-package', wamn_authority.platform_principal('wamn:apply-package')),
+                             ('wamn:executor', wamn_authority.platform_principal('wamn:executor')),
+                             ('wamn:audit-retention', wamn_authority.platform_principal('wamn:audit-retention'))),
                          false)
                     ELSE display_name IS NULL OR display_name NOT LIKE 'wamn:%'
                END)
 );
 INSERT INTO platform."user"
     (id, issuer, sub, type, email, display_name, created_at, created_by, updated_at, updated_by)
-SELECT id::uuid, CASE WHEN type = 'service' THEN 'wamn' ELSE 'wamn:platform' END,
-       CASE WHEN type = 'service' THEN display_name ELSE id END, type, email, display_name,
-       transaction_timestamp(), '770df186-ac15-579e-b46b-c297cae2011b'::uuid,
-       transaction_timestamp(), '770df186-ac15-579e-b46b-c297cae2011b'::uuid
+SELECT id, CASE WHEN type = 'service' THEN 'wamn' ELSE 'wamn:platform' END,
+       CASE WHEN type = 'service' THEN display_name ELSE id::text END, type, email, display_name,
+       transaction_timestamp(), wamn_authority.platform_principal('wamn:provisioning'),
+       transaction_timestamp(), wamn_authority.platform_principal('wamn:provisioning')
 FROM (VALUES
-    ('770df186-ac15-579e-b46b-c297cae2011b', 'platform', 'provisioning@platform.invalid', 'wamn:provisioning'),
-    ('7695180f-4b9a-581f-84ef-d7e9cdbd2b77', 'platform', 'apply-package@platform.invalid', 'wamn:apply-package'),
-    ('d318d033-29ea-5cb0-ab56-24340413fbcc', 'platform', 'executor@platform.invalid', 'wamn:executor'),
-    ('34cbd151-990e-5800-93be-4fba8878b943', 'platform', 'audit-retention@platform.invalid', 'wamn:audit-retention'),
-    ('42b638ce-4892-52a4-95a9-316c4c0e820d', 'service', 'workflow@platform.invalid', 'workflow')
-) AS seed(id, type, email, display_name);
+    ('wamn:provisioning', 'platform', 'provisioning@platform.invalid'),
+    ('wamn:apply-package', 'platform', 'apply-package@platform.invalid'),
+    ('wamn:executor', 'platform', 'executor@platform.invalid'),
+    ('wamn:audit-retention', 'platform', 'audit-retention@platform.invalid'),
+    ('workflow', 'service', 'workflow@platform.invalid')
+) AS seed(display_name, type, email)
+CROSS JOIN LATERAL wamn_authority.platform_principal(seed.display_name) AS principal(id);
 
 -- Install stamp keys now that the project principals exist.
 ALTER TABLE platform."user"
@@ -154,6 +128,9 @@ ALTER TABLE platform.oauth_authorization
 ALTER TABLE platform.connection_generation
     ADD CONSTRAINT connection_generation_created_by_fkey FOREIGN KEY (created_by)
         REFERENCES platform."user" (id) ON DELETE RESTRICT;
+ALTER TABLE platform.connection_event
+    ADD CONSTRAINT connection_event_principal_id_fkey FOREIGN KEY (principal_id)
+        REFERENCES platform."user" (id) ON DELETE RESTRICT;
 ALTER TABLE catalog.workflow
     ADD CONSTRAINT workflow_created_by_fkey FOREIGN KEY (created_by)
         REFERENCES platform."user" (id) ON DELETE RESTRICT;
@@ -164,7 +141,13 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 GRANT SELECT ON platform."user" TO wamn_app;
 
--- Only the platform login reads or writes PATs and their history.
+-- Retain the projection version even when there is no user row.
+CREATE TABLE platform.user_authority_version (
+    principal_id uuid PRIMARY KEY,
+    version bigint NOT NULL CHECK (version >= 0)
+);
+
+-- The platform login reads and writes PATs. It reads their history.
 CREATE TABLE platform.pat (
     id         uuid PRIMARY KEY DEFAULT uuidv7(),
     user_id    uuid NOT NULL REFERENCES platform."user" (id) ON DELETE RESTRICT,
@@ -247,11 +230,10 @@ CREATE TRIGGER wamn_record_history_stamp
 GRANT SELECT ON platform.user_role TO wamn_app;
 
 -- ---------------------------------------------------------------------------
--- Permissions — the operations an authored role holds
--- (docs/plan/trx-pkg-plan.md, Authorization). `permission` is a stable
--- operation reference `<package>:<interface>/<operation>`, with no package
--- version. A caller holds exactly the rows of its roles; nothing derives
--- into them. A row that the serving release does not serve grants nothing.
+-- Permissions grant operations to an authored role. A permission names an
+-- operation as `<package>:<interface>/<operation>` without its version.
+-- A caller holds the permissions of its roles. A permission grants access
+-- only when the serving release provides the operation.
 -- `admin` has no rows. A permission prevents deletion of its role.
 -- ---------------------------------------------------------------------------
 CREATE TABLE platform.permission (
@@ -308,8 +290,8 @@ GRANT SELECT ON platform.env TO wamn_app;
 -- no project column or row policy. Each log keeps unlimited history.
 -- ---------------------------------------------------------------------------
 DO $history_tables$ BEGIN
-  PERFORM wamn_history.create_history_table('platform', 'user', false);
-  PERFORM wamn_history.create_history_table('platform', relation, false)
+  PERFORM wamn_history.create_history_table('platform', 'user');
+  PERFORM wamn_history.create_history_table('platform', relation)
      FROM unnest(ARRAY['role', 'user_role', 'permission', 'env', 'pat']) AS relation;
 END $history_tables$;
 
@@ -341,19 +323,17 @@ CREATE TRIGGER wamn_record_history_log
 CREATE TRIGGER wamn_record_history_log
     AFTER INSERT OR UPDATE OR DELETE ON platform.pat
     FOR EACH ROW
-    EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
+    EXECUTE FUNCTION wamn_history.log_row_change('unlimited', 'hash');
 
 -- ---------------------------------------------------------------------------
--- THE WRITE LOG (`docs/architecture/data-access.md#inputs-queries-and-transactions`, wamn-z7uv). One idempotency record
--- for every create and command in this database. For an operation with SQL,
--- the engine inserts the claim in the item's host transaction, the guest does
--- the work in it, and the engine stores the result and commits, so the row
--- commits with its result. A refused item rolls its claim back, so it leaves
--- no row. An operation without SQL claims in two steps
--- (`docs/plan/host-transaction.md` 4.3): the claim commits with a null
--- `result`, the finish stores it, and a refused item deletes its claim. A
--- committed row with a null `result` is a claim that began and never
--- finished, which is uncertain.
+-- The write log stores claims and results for idempotent operations that use
+-- claims. In a host transaction, the claim, guest writes, and result commit
+-- or roll back together. In a two-step operation, the claim first commits
+-- with a null `result`. Completion stores the result, and a refusal deletes
+-- the claim. If the host abandons the call, the committed claim can keep its
+-- null result. A matching retry of an unfinished claim returns `in-progress`
+-- until the claim age exceeds the host call limit plus clock skew.
+-- After that, it returns `outcome-unknown`.
 --
 -- The primary key is the operation and the key. `operation` is the contract
 -- operation without its @version, so a retry across a release answers the
@@ -381,21 +361,17 @@ GRANT UPDATE (result) ON platform.write_log TO wamn_app;
 GRANT DELETE ON platform.write_log TO wamn_app;
 
 -- ---------------------------------------------------------------------------
--- PLATFORM CONFIGURATION (docs/plan/platform-config.md, Tables and Numbering).
--- The platform writes these rows through its routes and the host, and the
--- application reads them: wamn_app holds SELECT on each table and EXECUTE on
--- the three counter functions of NUMBER COUNTERS below, and nothing else. An
+-- Platform configuration.
+-- The platform writes these rows through its routes and the host.
+-- wamn_app can read each table and call the three counter functions below. An
 -- integration is connector code, named here by its catalog code. A connection
 -- is a configured instance of an integration. An external system is the
 -- persistent identity that a group of connections reach. Credentials and
 -- targets stay in the control plane, so no table here holds them.
 --
--- The database is the org boundary (owner ruling of 2026-10-23 on
--- wamn-83eth.6), so these tables have no project_id or row policy.
--- Each table has the record history of the tables above.
--- number_counter is the one exception: it has no history table and no log
--- trigger, because one history entry per bump would double the writes of
--- every create, and the write log is the audit (owner ruling, wamn-aqd0m.1).
+-- The project environment database isolates these tables. The history log
+-- records file and sequence changes. Number counters have no history table
+-- or log trigger. The write log records the create that advances a counter.
 --
 -- Org and project ids are the text slugs of the system database, so target_id
 -- and project_id are text. A role target names a role by name, and an
@@ -415,8 +391,6 @@ CREATE TABLE platform.file (
     exposure              text NOT NULL DEFAULT 'app'
                               CHECK (exposure IN ('private', 'app', 'public')),
     url                   text,
-    width                 integer CHECK (width > 0),
-    height                integer CHECK (height > 0),
     created_at            timestamptz NOT NULL,
     created_by            uuid NOT NULL
         CONSTRAINT file_created_by_fkey
@@ -437,7 +411,7 @@ LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 BEGIN
     IF NOT EXISTS (
         SELECT FROM platform.connection
-        WHERE id = NEW.connection_id AND active AND integration_type IN ('gcs', 's3', 'disk')
+        WHERE id = NEW.connection_id AND active AND integration_type IN ('gcs', 's3')
     ) THEN
         RAISE EXCEPTION 'file_connection_requires_host_store' USING ERRCODE = '23514';
     END IF;
@@ -485,35 +459,13 @@ CREATE TABLE platform.number_counter (
         REFERENCES platform.number_sequence (id) ON DELETE RESTRICT
 );
 
--- Display and view settings, resolved from least to most specific target. A
--- locked row stops overrides at more specific targets.
-CREATE TABLE platform.setting (
-    target_type text NOT NULL,
-    target_id   text NOT NULL CHECK (target_id <> ''),
-    key        text NOT NULL CHECK (key <> ''),
-    value      jsonb NOT NULL,
-    locked     boolean NOT NULL DEFAULT false,
-    created_at timestamptz NOT NULL,
-    created_by uuid NOT NULL
-        CONSTRAINT setting_created_by_fkey
-        REFERENCES platform."user" (id) ON DELETE RESTRICT,
-    updated_at timestamptz NOT NULL,
-    updated_by uuid NOT NULL
-        CONSTRAINT setting_updated_by_fkey
-        REFERENCES platform."user" (id) ON DELETE RESTRICT,
-    PRIMARY KEY (target_type, target_id, key),
-    CONSTRAINT setting_target_type_check
-        CHECK (target_type IN ('org', 'project', 'app', 'role', 'user'))
-);
-
 GRANT SELECT ON platform.external_system, platform.connection TO wamn_app;
 
 -- The stamp trigger of each table, and the SELECT of wamn_app.
 DO $platform_configuration$
 DECLARE relation text;
 BEGIN
-  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence',
-                                  'number_counter', 'setting'] LOOP
+  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence', 'number_counter'] LOOP
     EXECUTE format('CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON platform.%I '
                    'FOR EACH ROW EXECUTE FUNCTION '
                    'wamn_history.stamp_row(''created_at'', ''created_by'', ''updated_at'', ''updated_by'')',
@@ -526,8 +478,8 @@ END $platform_configuration$;
 DO $platform_configuration_history$
 DECLARE relation text;
 BEGIN
-  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence', 'setting'] LOOP
-    PERFORM wamn_history.create_history_table('platform', relation, false);
+  FOREACH relation IN ARRAY ARRAY['file', 'number_sequence'] LOOP
+    PERFORM wamn_history.create_history_table('platform', relation);
     EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
                    'ON platform.%I FOR EACH ROW EXECUTE FUNCTION '
                    'wamn_history.log_row_change(''unlimited'')',
@@ -535,27 +487,8 @@ BEGIN
   END LOOP;
 END $platform_configuration_history$;
 
--- PostgreSQL owns timezone syntax, including abbreviations and POSIX expressions.
--- Report an invalid zone without aborting the caller's operation transaction.
-CREATE OR REPLACE FUNCTION platform.valid_timezone(zone text)
-RETURNS boolean
-LANGUAGE plpgsql STABLE STRICT
-SET search_path = pg_catalog
-AS $$
-BEGIN
-    PERFORM transaction_timestamp() AT TIME ZONE zone;
-    RETURN true;
-EXCEPTION WHEN invalid_parameter_value THEN
-    RETURN false;
-END;
-$$;
-REVOKE ALL ON FUNCTION platform.valid_timezone(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION platform.valid_timezone(text) TO wamn_app;
-
 -- ---------------------------------------------------------------------------
--- NUMBER COUNTERS (docs/plan/platform-config.md, Numbering and
--- Administration; owner rulings of wamn-83eth.2, wamn-83eth.3 and
--- wamn-83eth.6). The three platform functions that write number_counter.
+-- Three platform functions write `number_counter`.
 -- Each runs as its owner, the applier, so that wamn_app needs no write on
 -- number_counter. None knows a pattern or parses one; the guest renderer
 -- owns pattern parsing.

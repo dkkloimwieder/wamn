@@ -2,39 +2,103 @@
 
 use super::{
     AuthoredSql, BTreeMap, BTreeSet, CatalogIr, Column, Constraint, ConstraintType,
-    GenerationInput, QUERY_LIMIT, Table, column, contains_schema_qualified_reference,
+    GenerationInput, Table, column, contains_schema_qualified_reference,
     custom_operation_constraint_origin, logged_history_tables, relation, server_owned_fields,
     stamp_principal_key_column,
 };
+use crate::key::{ID_FIELD, KeyType};
+use crate::materialize::validate_authored_path;
+use pg_query::protobuf::KeywordKind;
 use wamn_component_policy::PackageManifest;
-use wamn_package::manifest::FilterMatch;
-use wamn_package::manifest::StaticSqlRelationDeclaration;
+use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
-    AuthoredSqlDeclaration, CrudAction, CursorDirection, CustomOperationDeclaration, DeleteMode,
-    ModelDeclaration, OperationDeclaration, RecordHistoryColumn, ResultClass, SortDeclaration,
-    TombstoneColumn, rust_identifier,
+    AuthoredSqlDeclaration, CrudAction, CustomOperationDeclaration, DeleteMode, ModelDeclaration,
+    OperationDeclaration, RecordHistoryColumn, ResultClass, SortDeclaration, SortKey,
+    StaticSqlRelationDeclaration, TombstoneColumn, rust_identifier,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
-use wamn_record_history::HISTORY_COLUMNS;
+use wamn_package::record_history::HISTORY_COLUMNS;
+use wamn_package::schema::FilterMatch;
 use wamn_scalar::SqlValueType;
 use wamn_schema::ir::ViewColumn;
 
-pub(super) fn validate(
-    input: &GenerationInput<'_>,
-    manifest: &PackageManifest,
-) -> Result<(), GenerateError> {
-    for (model_name, model) in &manifest.models {
-        validate_model(input.catalog, manifest, model_name, model)?;
+#[derive(Debug)]
+pub(crate) struct ValidatedModel<'a> {
+    pub name: &'a SourceName,
+    pub table: &'a Table,
+    pub(crate) key: Option<KeyType>,
+    pub revision: Option<&'a Column>,
+    pub tombstoned: bool,
+    pub(crate) operations: BTreeMap<CrudAction, ValidatedAction<'a>>,
+}
+
+impl<'a> ValidatedModel<'a> {
+    pub fn column(&self, name: &str) -> Result<&'a Column, GenerateError> {
+        validate_field(self.table, self.name, name)
     }
-    super::numbering::validate_numbering(input.catalog, manifest)?;
+
+    pub fn key(&self) -> Result<KeyType, GenerateError> {
+        self.key.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidModel,
+                format!("{} has no operation key", self.name),
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ValidatedAction<'a> {
+    pub declaration: &'a OperationDeclaration,
+    pub revision: Option<&'a Column>,
+    delete_mode: Option<DeleteMode>,
+}
+
+#[derive(Debug)]
+pub(super) struct ValidatedManifest<'a> {
+    pub models: BTreeMap<SourceName, ValidatedModel<'a>>,
+    pub sequence_patterns: BTreeMap<&'a SourceName, wamn_number_pattern::Pattern>,
+}
+
+impl<'a> ValidatedAction<'a> {
+    pub fn revision(&self) -> Result<&'a Column, GenerateError> {
+        self.revision.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidOperation,
+                "mutation requires a revision column",
+            )
+        })
+    }
+
+    pub fn delete_mode(&self) -> Result<DeleteMode, GenerateError> {
+        self.delete_mode.ok_or_else(|| {
+            GenerateError::new(
+                GenerateErrorType::InvalidOperation,
+                "delete requires a mode",
+            )
+        })
+    }
+}
+
+pub(super) fn validate<'a>(
+    input: &GenerationInput<'a, '_>,
+    manifest: &'a PackageManifest,
+) -> Result<ValidatedManifest<'a>, GenerateError> {
+    let models = manifest
+        .models
+        .iter()
+        .map(|(name, model)| {
+            validate_model(input.catalog, manifest, name, model).map(|model| (name.clone(), model))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let sequence_patterns = super::numbering::validate_numbering(&models, manifest)?;
     for (relation_name, relation) in &manifest.internal_relations {
-        if !input
+        if input
             .catalog
-            .tables()
-            .iter()
-            .any(|table| table.schema() == relation.schema && table.name() == relation.table)
+            .table(relation.schema.as_str(), relation.table.as_str())
+            .is_none()
         {
             return Err(GenerateError::for_object(
                 GenerateErrorType::UnknownRelation,
@@ -48,19 +112,30 @@ pub(super) fn validate(
     }
     validate_authored_sources(manifest, input.authored_sql)?;
     validate_authored_query_filters(manifest, input.authored_sql)?;
-    refuse_generator_owned_queries(input.catalog, manifest, input.authored_sql)?;
+    // Authored queries resolve unqualified tables through the host search path.
+    if let Some((name, _)) = manifest.models.iter().find(|(_, model)| {
+        model
+            .operations
+            .get(&CrudAction::Query)
+            .is_some_and(|query| query.authored_sql.is_some())
+    }) {
+        package_relations(input.catalog, manifest, &format!("{name}.query"))?;
+    }
     for (operation_name, operation) in &manifest.custom_operations {
         validate_custom_operation_sql(input.catalog, manifest, operation_name, operation)?;
     }
-    Ok(())
+    Ok(ValidatedManifest {
+        models,
+        sequence_patterns,
+    })
 }
 
-fn validate_model(
-    catalog: &CatalogIr,
+fn validate_model<'a>(
+    catalog: &'a CatalogIr,
     manifest: &PackageManifest,
-    model_name: &wamn_package::manifest::source_name::SourceName,
-    model: &ModelDeclaration,
-) -> Result<(), GenerateError> {
+    model_name: &'a SourceName,
+    model: &'a ModelDeclaration,
+) -> Result<ValidatedModel<'a>, GenerateError> {
     if let Some(query) = model.operations.get(&CrudAction::Query)
         && query.feed.unwrap_or(true)
     {
@@ -87,17 +162,85 @@ fn validate_model(
             format!("{}.{}", model.schema, model.table),
         )
     })?;
-    if let Some(column) = table
-        .columns()
-        .iter()
-        .find(|column| rust_identifier(column.name()).is_none())
-    {
-        return Err(GenerateError::for_object(
-            GenerateErrorType::InvalidIdentity,
-            "model column has no lossless Rust 2024 identifier spelling",
-            format!("{}.{}.{}", model.schema, model.table, column.name()),
-        ));
+    for column in table.columns() {
+        let name = column.name();
+        if !wamn_package::is_snake_name(name) || rust_identifier(name).is_none() {
+            return Err(GenerateError::for_object(
+                GenerateErrorType::InvalidIdentity,
+                "model column must use a snake_case name with a lossless Rust 2024 spelling",
+                format!("{}.{}.{name}", model.schema, model.table),
+            ));
+        }
+        let scanned = pg_query::scan(name).map_err(|error| {
+            GenerateError::with_source(
+                GenerateErrorType::InvalidIdentity,
+                format!(
+                    "cannot scan model column {}.{}.{name}",
+                    model.schema, model.table
+                ),
+                error,
+            )
+        })?;
+        if scanned.tokens.iter().any(|token| {
+            matches!(
+                token.keyword_kind(),
+                KeywordKind::ReservedKeyword | KeywordKind::TypeFuncNameKeyword
+            )
+        }) {
+            return Err(GenerateError::for_object(
+                GenerateErrorType::InvalidIdentity,
+                "model column name requires quotes in PostgreSQL",
+                format!("{}.{}.{name}", model.schema, model.table),
+            ));
+        }
     }
+    validate_sort_field(
+        table,
+        model_name,
+        model_name.as_str(),
+        &model.default_sort.field,
+    )?;
+    validate_ownership(manifest, model_name, model, table)?;
+    validate_field_sets(manifest, model_name, model, table)?;
+    validate_revisions(model_name, model)?;
+    let key = if model.operations.is_empty() {
+        None
+    } else {
+        let id = validate_field(table, model_name, ID_FIELD)?;
+        let key = crate::key::key_type(table)?;
+        if id.nullable() {
+            return Err(GenerateError::new(
+                GenerateErrorType::InvalidModel,
+                format!("{model_name}.id must be non-null"),
+            ));
+        }
+        Some(key)
+    };
+    let operations = model
+        .operations
+        .iter()
+        .map(|(action, operation)| {
+            validate_operation(model_name, model, table, *action, operation)
+                .map(|operation| (*action, operation))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let revision = operations.values().find_map(|operation| operation.revision);
+    Ok(ValidatedModel {
+        name: model_name,
+        table,
+        key,
+        revision,
+        tombstoned: model.delete_mode == Some(DeleteMode::Tombstone),
+        operations,
+    })
+}
+
+fn validate_ownership(
+    manifest: &PackageManifest,
+    model_name: &SourceName,
+    model: &ModelDeclaration,
+    table: &Table,
+) -> Result<(), GenerateError> {
     let admitted_owners = std::iter::once(&manifest.package.id)
         .chain(
             manifest
@@ -112,14 +255,6 @@ fn validate_model(
         &model.owner,
         &admitted_owners,
     )?;
-    if model.client_field_extensible && model.owner != manifest.package.id {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidModel,
-            format!(
-                "{model_name} may declare client field extensibility only for its own relation"
-            ),
-        ));
-    }
     for (field, owner) in &model.field_owners {
         validate_field(table, model_name, field)?;
         validate_definition_owner(model_name.as_str(), field, owner, &admitted_owners)?;
@@ -142,6 +277,15 @@ fn validate_model(
         }
         validate_definition_owner(model_name.as_str(), constraint, owner, &admitted_owners)?;
     }
+    Ok(())
+}
+
+fn validate_field_sets(
+    manifest: &PackageManifest,
+    model_name: &SourceName,
+    model: &ModelDeclaration,
+    table: &Table,
+) -> Result<(), GenerateError> {
     let mut seen = BTreeSet::new();
     for field in &model.server_owned_fields {
         if field == "id" && !crate::key::database_generated(table) {
@@ -201,6 +345,13 @@ fn validate_model(
         }
     }
 
+    Ok(())
+}
+
+fn validate_revisions(
+    model_name: &SourceName,
+    model: &ModelDeclaration,
+) -> Result<(), GenerateError> {
     // A get reads its revision from the model, so the model has one revision
     // column, whichever operations name it.
     let revisions = model
@@ -213,9 +364,6 @@ fn validate_model(
             GenerateErrorType::InvalidModel,
             format!("{model_name} operations name more than one revision field"),
         ));
-    }
-    for (action, operation) in &model.operations {
-        validate_operation(model_name, model, table, *action, operation)?;
     }
     Ok(())
 }
@@ -236,32 +384,14 @@ fn validate_definition_owner(
     }
 }
 
-fn validate_operation(
-    model_name: &wamn_package::manifest::source_name::SourceName,
+fn validate_operation<'a>(
+    model_name: &SourceName,
     model: &ModelDeclaration,
-    table: &Table,
+    table: &'a Table,
     action: CrudAction,
-    operation: &OperationDeclaration,
-) -> Result<(), GenerateError> {
+    operation: &'a OperationDeclaration,
+) -> Result<ValidatedAction<'a>, GenerateError> {
     let context = format!("{model_name}.{}", action.as_str());
-    if operation.append_only
-        && let Some(revision) = &operation.revision_field
-    {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!(
-                "{context} declares append_only = true with revision guard revision_field = {revision}"
-            ),
-        ));
-    }
-    let id = validate_field(table, model_name, "id")?;
-    crate::key::key_type(table)?;
-    if id.nullable() {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidModel,
-            format!("{model_name}.id must be non-null"),
-        ));
-    }
     if let Some(display_field) = &operation.display_field {
         if action != CrudAction::Query {
             return Err(GenerateError::new(
@@ -323,7 +453,7 @@ fn validate_operation(
         }
     }
 
-    if let Some(revision_field) = &operation.revision_field {
+    let revision = if let Some(revision_field) = &operation.revision_field {
         let column = validate_field(table, model_name, revision_field)?;
         // An application integer is int32 by default, and int64 is opt-in, so a
         // revision column carries either width.
@@ -343,8 +473,12 @@ fn validate_operation(
                 format!("{context} revision field cannot be writable"),
             ));
         }
-    }
+        Some(column)
+    } else {
+        None
+    };
 
+    let mut delete_mode = None;
     match action {
         CrudAction::Get => {
             require_result(
@@ -352,7 +486,7 @@ fn validate_operation(
                 operation.result,
                 &[ResultClass::One, ResultClass::OptionalOne],
             )?;
-            require_read_shape(&context, operation, false)?;
+            require_read_shape(&context, operation)?;
         }
         CrudAction::Query => {
             require_result(&context, operation.result, &[ResultClass::Page])?;
@@ -381,9 +515,19 @@ fn validate_operation(
                 ));
             }
             require_mutation_shape(&context, operation, true)?;
+            delete_mode = Some(model.delete_mode.ok_or_else(|| {
+                GenerateError::new(
+                    GenerateErrorType::InvalidModel,
+                    format!("{context} requires a delete mode"),
+                )
+            })?);
         }
     }
-    Ok(())
+    Ok(ValidatedAction {
+        declaration: operation,
+        revision,
+        delete_mode,
+    })
 }
 
 fn require_result(
@@ -404,15 +548,11 @@ fn require_result(
 fn require_read_shape(
     context: &str,
     operation: &OperationDeclaration,
-    allow_query_fields: bool,
 ) -> Result<(), GenerateError> {
     if !operation.writable_fields.is_empty()
-        || (!allow_query_fields
-            && (!operation.filters.is_empty()
-                || operation.search.is_some()
-                || operation.sort.is_some()
-                || operation.pagination.is_some()
-                || operation.limit.is_some()))
+        || !operation.filters.is_empty()
+        || operation.search.is_some()
+        || operation.sort.is_some()
         || operation.authored_sql.is_some()
     {
         return Err(GenerateError::new(
@@ -432,8 +572,6 @@ fn require_mutation_shape(
         || !operation.filters.is_empty()
         || operation.search.is_some()
         || operation.sort.is_some()
-        || operation.pagination.is_some()
-        || operation.limit.is_some()
         || revision_required != operation.revision_field.is_some()
         || (!revision_required && operation.writable_fields.is_empty())
         || (revision_required
@@ -614,14 +752,21 @@ fn validate_query(
     operation: &OperationDeclaration,
 ) -> Result<(), GenerateError> {
     let context = format!("{model_name}.query");
+    validate_filters(model, model_name, table, operation, &context)?;
+    validate_search(model_name, table, operation, &context)?;
+    validate_query_sort(model, model_name, table, operation, &context)
+}
+
+fn validate_filters(
+    model: &ModelDeclaration,
+    model_name: &SourceName,
+    table: &Table,
+    operation: &OperationDeclaration,
+    context: &str,
+) -> Result<(), GenerateError> {
     let mut filter_fields = BTreeSet::new();
     for filter in &operation.filters {
-        validate_field(table, model_name, &filter.field)?;
-        let column = table
-            .columns()
-            .iter()
-            .find(|column| column.name() == filter.field)
-            .expect("the filter field was validated");
+        let column = validate_field(table, model_name, &filter.field)?;
         // A value domain is matched whole, and only text holds a part. A range
         // orders numbers and times, and only a nullable column is ever empty.
         let takes = match filter.match_mode {
@@ -675,6 +820,15 @@ fn validate_query(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_search(
+    model_name: &SourceName,
+    table: &Table,
+    operation: &OperationDeclaration,
+    context: &str,
+) -> Result<(), GenerateError> {
     if let Some(search) = &operation.search {
         let mut fields = BTreeSet::new();
         if search.fields.is_empty() {
@@ -698,6 +852,16 @@ fn validate_query(
             }
         }
     }
+    Ok(())
+}
+
+fn validate_query_sort(
+    model: &ModelDeclaration,
+    model_name: &SourceName,
+    table: &Table,
+    operation: &OperationDeclaration,
+    context: &str,
+) -> Result<(), GenerateError> {
     if let Some(sort) = &operation.sort {
         if sort.fields.is_empty()
             || sort.directions.is_empty()
@@ -710,51 +874,19 @@ fn validate_query(
             ));
         }
         for field in &sort.fields {
-            validate_sort_field(table, model_name, &context, field)?;
+            if *field != model.default_sort.field {
+                validate_sort_field(table, model_name, context, field)?;
+            }
         }
     }
-    let limit = operation.limit.as_ref().ok_or_else(|| {
-        GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!("{context} requires an explicit limit contract"),
-        )
-    })?;
-    if limit.default != QUERY_LIMIT || limit.minimum != 1 || limit.maximum != QUERY_LIMIT {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!("{context} limit must default to 100 and accept exactly 1..=100"),
-        ));
-    }
-    let pagination = operation.pagination.as_ref().ok_or_else(|| {
-        GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!("{context} requires keyset pagination"),
-        )
-    })?;
-    if pagination.default_sort.field != "created_at"
-        || pagination.default_sort.direction != CursorDirection::Ascending
-        || pagination.tie_breaker.field != "id"
-        || operation.sort.as_ref().is_some_and(|sort| {
-            !sort.fields.iter().any(|field| field == "created_at")
-                || !sort.directions.contains(&CursorDirection::Ascending)
-        })
+    let default_sort = &model.default_sort;
+    if let Some(sort) = &operation.sort
+        && (!sort.fields.contains(&default_sort.field)
+            || !sort.directions.contains(&default_sort.direction))
     {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
-            format!("{context} requires opaque v1 cursor, created_at ASC, id tie-breaker"),
-        ));
-    }
-    let created_at = validate_field(table, model_name, "created_at")?;
-    let id = validate_field(table, model_name, "id")?;
-    if created_at.column_type() != SqlValueType::Timestamptz
-        || created_at.nullable()
-        || id.nullable()
-    {
-        return Err(GenerateError::new(
-            GenerateErrorType::InvalidOperation,
-            format!(
-                "{context} keyset fields must be a non-null timestamptz and a non-null primary key"
-            ),
+            format!("{context} default sort must be one of its declared sorts"),
         ));
     }
     if let Some(authored) = &operation.authored_sql {
@@ -764,7 +896,7 @@ fn validate_query(
                 format!("{context} authored variants require an explicit sort declaration"),
             )
         })?;
-        validate_authored_variants(&context, sort, authored)?;
+        validate_authored_variants(context, sort, default_sort, authored)?;
     }
     Ok(())
 }
@@ -776,14 +908,8 @@ fn validate_custom_operation_sql(
     declaration: &CustomOperationDeclaration,
 ) -> Result<(), GenerateError> {
     for relation in &declaration.relations {
-        let table = catalog
-            .tables()
-            .iter()
-            .find(|table| table.schema() == relation.schema && table.name() == relation.table);
-        let view = catalog
-            .views()
-            .iter()
-            .find(|view| view.schema() == relation.schema && view.name() == relation.table);
+        let table = catalog.table(relation.schema.as_str(), relation.table.as_str());
+        let view = catalog.view(relation.schema.as_str(), relation.table.as_str());
         // A history table has the fixed columns and no constraint that an operation maps.
         let (columns, constraints) = match (table, view) {
             (Some(table), _) => (
@@ -946,10 +1072,7 @@ pub(super) fn derive_relation_access(
                 || !access.update_fields.is_empty()
                 || access.delete
                 || access.lock)
-                && catalog
-                    .views()
-                    .iter()
-                    .any(|view| view.schema() == owners[table] && view.name() == table.as_str())
+                && catalog.view(&owners[table], table).is_some()
             {
                 return Err(GenerateError::for_path(
                     GenerateErrorType::InvalidOperation,
@@ -1102,22 +1225,16 @@ fn defining_relation<'a>(
     derived
         .iter_mut()
         .find(|(table, relation)| {
-            catalog
-                .tables()
-                .iter()
-                .find(|candidate| {
-                    candidate.schema() == relation.schema && candidate.name() == table.as_str()
-                })
-                .is_some_and(|table| {
-                    table
-                        .constraints()
+            catalog.table(&relation.schema, table).is_some_and(|table| {
+                table
+                    .constraints()
+                    .iter()
+                    .any(|constraint| constraint.name() == name)
+                    || table
+                        .exclusions()
                         .iter()
-                        .any(|constraint| constraint.name() == name)
-                        || table
-                            .exclusions()
-                            .iter()
-                            .any(|exclusion| exclusion.name() == name)
-                })
+                        .any(|exclusion| exclusion.name() == name)
+            })
         })
         .map(|(_, relation)| relation)
 }
@@ -1217,10 +1334,13 @@ fn validate_sort_field(
 fn validate_authored_variants(
     context: &str,
     sort: &SortDeclaration,
+    default_sort: &SortKey,
     authored: &AuthoredSqlDeclaration,
 ) -> Result<(), GenerateError> {
     let variant_count = sort.fields.len() * sort.directions.len();
-    if !safe_sql_path(&authored.default) || authored.variants.len() != variant_count {
+    if validate_authored_path(&authored.default).is_err()
+        || authored.variants.len() != variant_count
+    {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
             format!(
@@ -1237,7 +1357,7 @@ fn validate_authored_variants(
     for ((expected_field, expected_direction), variant) in expected.zip(&authored.variants) {
         if variant.field != expected_field
             || variant.direction != expected_direction
-            || !safe_sql_path(&variant.path)
+            || validate_authored_path(&variant.path).is_err()
             || !paths.insert(variant.path.as_str())
         {
             return Err(GenerateError::new(
@@ -1247,12 +1367,12 @@ fn validate_authored_variants(
         }
     }
     let default_variant = authored.variants.iter().find(|variant| {
-        variant.field == "created_at" && variant.direction == CursorDirection::Ascending
+        variant.field == default_sort.field && variant.direction == default_sort.direction
     });
     if default_variant.map(|variant| variant.path.as_str()) != Some(authored.default.as_str()) {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
-            format!("{context} default SQL must be the created_at ascending variant"),
+            format!("{context} default SQL must be the variant for the default sort"),
         ));
     }
     Ok(())
@@ -1262,10 +1382,17 @@ pub(super) fn validate_authored_sources(
     manifest: &PackageManifest,
     authored_sql: &[AuthoredSql<'_>],
 ) -> Result<(), GenerateError> {
-    let expected = authored_paths(manifest);
+    let expected = authored_paths(
+        &manifest.models,
+        manifest
+            .custom_operations
+            .values()
+            .flat_map(|operation| operation.statements.values())
+            .map(|statement| statement.path.as_str()),
+    );
     let mut supplied = BTreeSet::new();
     for source in authored_sql {
-        if !safe_sql_path(source.path) || !supplied.insert(source.path) {
+        if validate_authored_path(source.path).is_err() || !supplied.insert(source.path) {
             return Err(GenerateError::for_path(
                 GenerateErrorType::DuplicatePath,
                 "authored SQL path is unsafe or repeated",
@@ -1315,9 +1442,8 @@ pub(super) fn validate_authored_sources(
     Ok(())
 }
 
-/// Each authored query file implements the match mode that each filter of its
-/// operation declares (wamn-efxf). Filter `n` binds `$n`, as it does in a
-/// generated query.
+/// Each authored query must use the match modes that its operation declares.
+/// Filter `n` binds `$n` in both authored and generated queries.
 fn validate_authored_query_filters(
     manifest: &PackageManifest,
     authored_sql: &[AuthoredSql<'_>],
@@ -1371,74 +1497,24 @@ fn validate_authored_query_filters(
     Ok(())
 }
 
-/// Refuse authored SQL for a model query that generation writes itself.
-///
-/// Generation writes a model query from its filters, search and sort: one
-/// table, no aggregate and no window. Authored SQL whose every variant reads
-/// the model's table and no other, with no `GROUP BY` and no `OVER (`, is such a query,
-/// so the author states its sort and filters and no SQL. Authored SQL stays for
-/// a query that joins, aggregates or windows. A variant SQL analysis cannot read
-/// stays authored, because generation never rewrites SQL it did not write.
-fn refuse_generator_owned_queries(
-    catalog: &CatalogIr,
-    manifest: &PackageManifest,
-    authored_sql: &[AuthoredSql<'_>],
-) -> Result<(), GenerateError> {
-    for (model_name, model) in &manifest.models {
-        for (action, operation) in &model.operations {
-            let Some(authored) = &operation.authored_sql else {
-                continue;
-            };
-            let context = format!("{model_name}.{}", action.as_str());
-            let relations = package_relations(catalog, manifest, &context)?;
-            let generator_owned = authored.variants.iter().all(|variant| {
-                authored_sql
-                    .iter()
-                    .find(|source| source.path == variant.path)
-                    .is_some_and(|source| {
-                        !crate::sql_analysis::groups_or_windows(source.bytes)
-                            && crate::sql_analysis::relation_access(source.bytes, &relations.fields)
-                                .is_ok_and(|access| {
-                                    access.len() == 1 && access.contains_key(model.table.as_str())
-                                })
-                    })
-            });
-            if generator_owned {
-                return Err(GenerateError::for_path(
-                    GenerateErrorType::InvalidOperation,
-                    format!(
-                        "{context} authored_sql reads only {} with no GROUP BY and no window, so generation writes it from its sort and filters; remove authored_sql and its files",
-                        model.table
-                    ),
-                    authored.default.as_str(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn authored_paths(manifest: &PackageManifest) -> BTreeSet<&str> {
-    let mut paths = manifest
-        .models
+pub(crate) fn authored_paths<'a>(
+    models: &'a BTreeMap<SourceName, ModelDeclaration>,
+    statements: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<&'a str> {
+    models
         .values()
         .flat_map(|model| model.operations.values())
         .filter_map(|operation| operation.authored_sql.as_ref())
         .flat_map(|authored| {
-            authored
-                .variants
-                .iter()
-                .map(|variant| variant.path.as_str())
+            std::iter::once(authored.default.as_str()).chain(
+                authored
+                    .variants
+                    .iter()
+                    .map(|variant| variant.path.as_str()),
+            )
         })
-        .collect::<BTreeSet<_>>();
-    paths.extend(
-        manifest
-            .custom_operations
-            .values()
-            .flat_map(|operation| operation.statements.values())
-            .map(|statement| statement.path.as_str()),
-    );
-    paths
+        .chain(statements)
+        .collect()
 }
 
 pub(super) fn authored_sql_map(
@@ -1474,22 +1550,10 @@ fn validate_field<'a>(
     })
 }
 
-fn safe_sql_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && path
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| extension == "sql")
-        && !path.contains('\\')
-        && path
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
-}
-
 #[cfg(test)]
 mod tests {
     use super::{derive_relations, validate_custom_operation_sql};
-    use crate::AuthoredSql;
+    use crate::generate::AuthoredSql;
     use serde_json::json;
     use wamn_component_policy::PackageManifest;
     use wamn_scalar::SqlValueType;
@@ -1517,9 +1581,9 @@ mod tests {
         let mut manifest = PackageManifest::from_slice(
             &serde_json::to_vec(&json!({
                 "package": {"id": "view_fixture", "version": "1.0.0"},
-                "required_platform_policy_contract": {"id": "view_access", "state": "satisfied"},
                 "models": {"private_item": {
                     "schema": "inventory", "table": "private_item", "owner": "view_fixture",
+                    "default_sort": {"field": "id", "direction": "ascending"},
                     "operations": {}, "audit_log": {"columns": [], "retention": "none"}
                 }},
                 "components": {"inventory": {}},

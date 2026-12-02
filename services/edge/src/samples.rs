@@ -6,45 +6,20 @@ use sqlx::Row as _;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS sample (
-    id INTEGER PRIMARY KEY,
-    sample_key TEXT NOT NULL UNIQUE,
-    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id),
-    captured_at TEXT NOT NULL,
-    body TEXT NOT NULL,
-    forwarded_at INTEGER,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT,
-    refused_at INTEGER,
-    resolved_basis TEXT,
-    resolved_at INTEGER,
-    CHECK (forwarded_at IS NULL OR refused_at IS NULL),
-    CHECK (refused_at IS NULL OR last_error IS NOT NULL),
-    CHECK ((resolved_basis IS NULL) = (resolved_at IS NULL)),
-    CHECK (resolved_at IS NULL OR refused_at IS NOT NULL)
-) STRICT;
-";
-
-/// One stored sample.
+/// One sample that awaits forwarding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub sample_key: String,
-    pub claim: i64,
-    /// When the host read the frame, in RFC 3339.
-    pub captured_at: String,
     /// The `value` of the device operation's request element result.
     pub body: Value,
-    /// The forward attempts so far.
-    pub attempts: u32,
 }
 
-/// A sample that the platform refused and no operator resolved.
+/// A refused sample that an operator can resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedSample {
     pub sample_key: String,
     pub captured_at: String,
-    /// The platform's reason.
+    /// The error that ended forwarding for the sample.
     pub reason: String,
     pub attempts: u32,
 }
@@ -58,12 +33,11 @@ pub struct SampleStore {
 }
 
 impl SampleStore {
-    pub async fn open(store: EdgeStore) -> anyhow::Result<Self> {
-        sqlx::raw_sql(SCHEMA).execute(store.pool()).await?;
-        Ok(Self {
+    pub fn new(store: EdgeStore) -> Self {
+        Self {
             store,
             stored: Arc::default(),
-        })
+        }
     }
 
     pub(crate) fn notify_stored(&self) {
@@ -74,95 +48,180 @@ impl SampleStore {
     }
 
     pub async fn pending_count(&self) -> anyhow::Result<u32> {
-        Ok(sqlx::query_scalar(
-            "SELECT count(*) FROM sample WHERE forwarded_at IS NULL AND refused_at IS NULL",
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM sample WHERE refused_at IS NULL")
+                .fetch_one(self.store.pool())
+                .await?,
         )
-        .fetch_one(self.store.pool())
-        .await?)
     }
 
     pub async fn pending(&self, limit: u32) -> anyhow::Result<Vec<Sample>> {
-        sqlx::query("SELECT sample_key, claim_id, captured_at, body, attempts FROM sample WHERE forwarded_at IS NULL AND refused_at IS NULL ORDER BY id LIMIT ?")
-            .bind(limit).fetch_all(self.store.pool()).await?.into_iter().map(|row| Ok(Sample {
-                sample_key: row.try_get(0)?, claim: row.try_get(1)?, captured_at: row.try_get(2)?,
-                body: serde_json::from_str(row.try_get(3)?)?, attempts: row.try_get(4)?,
-            })).collect()
+        sqlx::query(
+            "SELECT sample_key, body FROM sample
+             WHERE refused_at IS NULL ORDER BY id LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(self.store.pool())
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(Sample {
+                sample_key: row.try_get(0)?,
+                body: serde_json::from_str(row.try_get(1)?)?,
+            })
+        })
+        .collect()
     }
 
     pub async fn forwarded(&self, key: &str) -> anyhow::Result<()> {
-        self.update(key, "UPDATE sample SET forwarded_at = ?, attempts = attempts + 1 WHERE sample_key = ? AND forwarded_at IS NULL AND refused_at IS NULL", None).await
+        let removed = self.remove(key, false).await?;
+        anyhow::ensure!(removed, "sample {key} is not pending");
+        Ok(())
     }
     pub async fn refused(&self, key: &str, reason: &str) -> anyhow::Result<()> {
-        self.update(key, "UPDATE sample SET refused_at = ?, last_error = ?, attempts = attempts + 1 WHERE sample_key = ? AND forwarded_at IS NULL AND refused_at IS NULL", Some(reason)).await
-    }
-    pub async fn attempt_failed(&self, key: &str, error: &str) -> anyhow::Result<()> {
-        let changed = sqlx::query("UPDATE sample SET last_error = ?, attempts = attempts + 1 WHERE sample_key = ? AND forwarded_at IS NULL AND refused_at IS NULL")
-            .bind(error).bind(key).execute(self.store.pool()).await?.rows_affected();
+        let changed = sqlx::query(
+            "UPDATE sample SET refused_at = ?, last_error = ?
+             WHERE sample_key = ? AND refused_at IS NULL",
+        )
+        .bind(now_ms()?)
+        .bind(reason)
+        .bind(key)
+        .execute(self.store.pool())
+        .await?
+        .rows_affected();
         anyhow::ensure!(changed == 1, "sample {key} is not pending");
         Ok(())
     }
-    async fn update(
+    /// Count a retryable reply and refuse the sample if it reaches the limit.
+    pub async fn retryable_failure(
         &self,
         key: &str,
-        sql: &'static str,
-        reason: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let query = sqlx::query(sql).bind(now_ms()?);
-        let query = match reason {
-            Some(reason) => query.bind(reason),
-            None => query,
-        };
-        let changed = query
-            .bind(key)
-            .execute(self.store.pool())
-            .await?
-            .rows_affected();
+        error: &str,
+        limit: u32,
+    ) -> anyhow::Result<bool> {
+        sqlx::query_scalar(
+            "UPDATE sample SET last_error = ?, attempts = attempts + 1,
+                refused_at = CASE WHEN attempts + 1 >= ? THEN ? END
+             WHERE sample_key = ? AND refused_at IS NULL
+             RETURNING refused_at IS NOT NULL",
+        )
+        .bind(error)
+        .bind(limit)
+        .bind(now_ms()?)
+        .bind(key)
+        .fetch_all(self.store.pool())
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("sample {key} is not pending"))
+    }
+    pub async fn record_error(&self, key: &str, error: &str) -> anyhow::Result<()> {
+        let changed = sqlx::query(
+            "UPDATE sample SET last_error = ?
+             WHERE sample_key = ? AND refused_at IS NULL",
+        )
+        .bind(error)
+        .bind(key)
+        .execute(self.store.pool())
+        .await?
+        .rows_affected();
         anyhow::ensure!(changed == 1, "sample {key} is not pending");
         Ok(())
     }
     pub async fn refused_samples(&self) -> anyhow::Result<Vec<RefusedSample>> {
-        Ok(sqlx::query("SELECT sample_key, captured_at, last_error, attempts FROM sample WHERE refused_at IS NOT NULL AND resolved_at IS NULL ORDER BY id")
-            .fetch_all(self.store.pool()).await?.into_iter().map(|row| RefusedSample {
-                sample_key: row.get(0), captured_at: row.get(1), reason: row.get(2), attempts: row.get(3),
-            }).collect())
+        Ok(sqlx::query(
+            "SELECT sample_key, captured_at, last_error, attempts FROM sample
+             WHERE refused_at IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(self.store.pool())
+        .await?
+        .into_iter()
+        .map(|row| RefusedSample {
+            sample_key: row.get(0),
+            captured_at: row.get(1),
+            reason: row.get(2),
+            attempts: row.get(3),
+        })
+        .collect())
     }
-    pub async fn resolve(&self, key: &str, basis: OperatorDecision) -> anyhow::Result<()> {
-        let changed = sqlx::query("UPDATE sample SET resolved_basis = ?, resolved_at = ? WHERE sample_key = ? AND refused_at IS NOT NULL AND resolved_at IS NULL")
-            .bind(basis.as_str()).bind(now_ms()?).bind(key).execute(self.store.pool()).await?.rows_affected();
-        anyhow::ensure!(changed == 1, "sample {key} is not refused and open");
+    pub async fn resolve(&self, key: &str) -> anyhow::Result<()> {
+        let removed = self.remove(key, true).await?;
+        anyhow::ensure!(removed, "sample {key} is not refused and open");
         Ok(())
+    }
+
+    /// Delete the claim and its sample in one statement.
+    async fn remove(&self, key: &str, refused: bool) -> anyhow::Result<bool> {
+        let changed = sqlx::query(
+            "DELETE FROM claim WHERE id = (
+                 SELECT claim_id FROM sample WHERE sample_key = ? AND (refused_at IS NOT NULL) = ?
+             )",
+        )
+        .bind(key)
+        .bind(refused)
+        .execute(self.store.pool())
+        .await?
+        .rows_affected();
+        Ok(changed == 1)
     }
 }
 
-/// The evidence an operator used to close a refused sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperatorDecision {
-    ExternalEvidence,
-    CounterpartyConfirmation,
-    OperatorJudgment,
-}
-impl OperatorDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ExternalEvidence => "external-evidence",
-            Self::CounterpartyConfirmation => "counterparty-confirmation",
-            Self::OperatorJudgment => "operator-judgment",
+#[cfg(test)]
+mod tests {
+    use super::SampleStore;
+    use crate::forward::SAMPLE_ATTEMPT_LIMIT;
+    use crate::store::{Claim, EdgeStore};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn retryable_failure_refuses_the_sample_at_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = EdgeStore::open(directory.path().join("edge.db"))
+            .await
+            .unwrap();
+        let closed = store.closed();
+        let key = "sample-key";
+        let Claim::New(id) = store
+            .claim(
+                &"partition".parse().unwrap(),
+                &"sample:device/read@1".parse().unwrap(),
+                key,
+                b"request",
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("new key is claimable");
+        };
+        store
+            .complete(id, key, Some(("2026-01-01T00:00:00Z", &json!({}))))
+            .await
+            .unwrap();
+        let samples = SampleStore::new(store);
+        let expected_attempt = 20;
+        for attempt in 1..expected_attempt {
+            assert!(
+                !samples
+                    .retryable_failure(key, "503", SAMPLE_ATTEMPT_LIMIT)
+                    .await
+                    .unwrap(),
+                "attempt {attempt} refused the sample before the limit"
+            );
+            assert!(samples.refused_samples().await.unwrap().is_empty());
         }
-    }
-}
-impl std::fmt::Display for OperatorDecision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-impl std::str::FromStr for OperatorDecision {
-    type Err = anyhow::Error;
-    fn from_str(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "external-evidence" => Ok(Self::ExternalEvidence),
-            "counterparty-confirmation" => Ok(Self::CounterpartyConfirmation),
-            "operator-judgment" => Ok(Self::OperatorJudgment),
-            _ => anyhow::bail!("unknown sample operator decision: {value}"),
-        }
+        assert!(
+            samples
+                .retryable_failure(key, "503", SAMPLE_ATTEMPT_LIMIT)
+                .await
+                .unwrap()
+        );
+        let refused = samples.refused_samples().await.unwrap();
+        let [sample] = refused.as_slice() else {
+            panic!("expected one refused sample, got {refused:?}");
+        };
+        assert_eq!(sample.sample_key, key);
+        assert_eq!(sample.attempts, expected_attempt);
+        drop(samples);
+        closed.wait().await.unwrap();
     }
 }

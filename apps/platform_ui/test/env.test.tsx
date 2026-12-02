@@ -1,12 +1,12 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { describe, expect, it } from "vitest";
-import { createTransport } from "@wamn/web-runtime";
+import { describe, expect, it, vi } from "vitest";
 import appOpenApi from "../../target/wamn/platform_ui/app.openapi.json";
 import controlOpenApi from "../../target/wamn/platform_ui/control.openapi.json";
-import { Environment } from "../src/env";
-import { controlHolds, Shell } from "../src/shell";
-import { controlSections, Project } from "../src/projects";
-import { CONTROL, identity, input } from "./fixtures";
+import { Shell } from "../src/shell";
+// Load the layout before the first render.
+import "../src/layout";
+import { controlSections } from "../src/projects";
+import { CONTROL, identity, input, renderControl } from "./fixtures";
 
 function fixture(initial: "active" | "inactive" = "active", digest: string | null = "sha256:release", refuse = false) {
   let state = initial;
@@ -56,41 +56,27 @@ function fixture(initial: "active" | "inactive" = "active", digest: string | nul
           : undefined;
     return new Response(JSON.stringify([{ value }]));
   };
-  return { fetch, calls, writes, transport: createTransport({ baseUrl: "/api", fetch }) };
+  return { fetch, calls, writes };
 }
 
 function mount(data: ReturnType<typeof fixture>, orgAdmin = true) {
-  render(() => (
-    <Environment
-      transport={data.transport}
-      holds={controlHolds({ org_admin: orgAdmin, projects: [{ project: "widgets", project_admin: true }] })}
-      params={{ aud: CONTROL, project: "widgets", env: "dev" }}
-      search={{}}
-      open={() => {}}
-      close={() => {}}
-    />
-  ));
+  renderControl("projects/widgets/dev", controlSections, data.fetch, {
+    org_admin: orgAdmin,
+    projects: [{ project: "widgets", project_admin: true }],
+  });
 }
 
 describe("Environment", () => {
   it("opens an environment from its project", async () => {
     const data = fixture();
-    let opened = "";
-    render(() => (
-      <Project
-        table="envs"
-        transport={data.transport}
-        holds={controlHolds({ org_admin: false, projects: [{ project: "widgets", project_admin: true }] })}
-        params={{ project: "widgets" }}
-        search={{}}
-        open={(path) => {
-          opened = path;
-        }}
-        close={() => {}}
-      />
-    ));
-    fireEvent.click(await screen.findByRole("link", { name: "dev" }));
-    expect(opened).toBe("projects/widgets/dev");
+    renderControl("projects/widgets/envs", controlSections, data.fetch, {
+      org_admin: false,
+      projects: [{ project: "widgets", project_admin: true }],
+    });
+    const table = await screen.findByRole("table", { name: "Environments" });
+    fireEvent.click(await within(table).findByRole("link", { name: "dev" }));
+    await screen.findByRole("region", { name: "Environment status" });
+    expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/dev`);
   });
 
   it("shows environment status", async () => {
@@ -105,22 +91,8 @@ describe("Environment", () => {
 
   it("expands workload details without changing the address", async () => {
     const data = fixture();
-    const session = identity(true);
     const base = `/${CONTROL}/projects/widgets/dev`;
-    window.history.pushState({}, "", base);
-    render(() => (
-      <Shell
-        title="WAMN"
-        org="acme"
-        sections={[]}
-        controlSections={controlSections}
-        fetch={(url, init) =>
-          String(url).includes("/api/wamn_control/") && !String(url).endsWith("/control/mine")
-            ? data.fetch(url, init)
-            : session.fetch(url, init)
-        }
-      />
-    ));
+    renderControl("projects/widgets/dev", controlSections, data.fetch);
     fireEvent.click(await screen.findByRole("link", { name: "Workloads" }));
     fireEvent.click(await screen.findByRole("button", { name: "Expand details for row http" }));
     const conditions = within(await screen.findByRole("table", { name: "Conditions for http" }));
@@ -139,49 +111,19 @@ describe("Environment", () => {
 
   it.each(["workloads", "live-releases"])("opens the saved table address %s", async (path) => {
     const data = fixture();
-    const session = identity(true);
-    window.history.pushState({}, "", `/${CONTROL}/projects/widgets/dev/${path}`);
-    render(() => (
-      <Shell
-        title="WAMN"
-        org="acme"
-        sections={[]}
-        controlSections={controlSections}
-        fetch={(url, init) =>
-          String(url).includes("/api/wamn_control/") && !String(url).endsWith("/control/mine")
-            ? data.fetch(url, init)
-            : session.fetch(url, init)
-        }
-      />
-    ));
+    renderControl(`projects/widgets/dev/${path}`, controlSections, data.fetch);
     await screen.findByRole("table");
     expect(screen.getAllByRole("table")).toHaveLength(1);
     const reads = data.calls.filter((call) => call.includes("/env/status")).length;
     fireEvent.click(screen.getByRole("button", { name: "Refresh results" }));
-    await waitFor(() =>
-      expect(data.calls.filter((call) => call.includes("/env/status"))).toHaveLength(reads + 1),
-    );
+    await waitFor(() => expect(data.calls.filter((call) => call.includes("/env/status"))).toHaveLength(reads + 1));
   });
 
   it.each(["workloads/missing", "roles/missing", "operations/missing"])(
     "rejects removed reference routes: %s",
     async (path) => {
       const data = fixture();
-      const session = identity(true);
-      window.history.pushState({}, "", `/${CONTROL}/projects/widgets/dev/${path}`);
-      render(() => (
-        <Shell
-          title="WAMN"
-          org="acme"
-          sections={[]}
-          controlSections={controlSections}
-          fetch={(url, init) =>
-            String(url).includes("/api/wamn_control/") && !String(url).endsWith("/control/mine")
-              ? data.fetch(url, init)
-              : session.fetch(url, init)
-          }
-        />
-      ));
+      renderControl(`projects/widgets/dev/${path}`, controlSections, data.fetch);
       await screen.findByRole("link", { name: "Go to audience home" });
       expect(screen.getAllByRole("heading")).toHaveLength(1);
       expect(screen.getAllByRole("link")).toHaveLength(1);
@@ -196,25 +138,13 @@ describe("Environment", () => {
 
   it("uses the standalone page when status confirms that an environment disappeared", async () => {
     const data = fixture();
-    const session = identity(true);
-    window.history.pushState({}, "", `/${CONTROL}/projects/widgets/dev`);
-    render(() => (
-      <Shell
-        title="WAMN"
-        org="acme"
-        sections={[]}
-        controlSections={controlSections}
-        fetch={(url, init) => {
-          if (String(url).includes("/env/status"))
-            return Promise.resolve(
-              new Response(JSON.stringify([{ error: { code: "env_not_found", detail: { field: "env" } } }])),
-            );
-          return String(url).includes("/api/wamn_control/") && !String(url).endsWith("/control/mine")
-            ? data.fetch(url, init)
-            : session.fetch(url, init);
-        }}
-      />
-    ));
+    renderControl("projects/widgets/dev", controlSections, (url, init) =>
+      String(url).includes("/env/status")
+        ? Promise.resolve(
+            new Response(JSON.stringify([{ error: { code: "env_not_found", detail: { field: "env" } } }])),
+          )
+        : data.fetch(url, init),
+    );
     await screen.findByRole("heading", { name: "No page here" });
   });
 
@@ -225,7 +155,9 @@ describe("Environment", () => {
       mount(data);
       const action = initial === "active" ? "Deactivate environment" : "Activate environment";
       const opposite = initial === "active" ? "Activate environment" : "Deactivate environment";
-      fireEvent.click(await screen.findByRole("button", { name: action }));
+      const toggle = await screen.findByRole("button", { name: action });
+      const reads = data.calls.filter((path) => path.includes("/env/list")).length;
+      fireEvent.click(toggle);
       await screen.findByRole("button", { name: opposite });
       expect(screen.queryByRole("button", { name: action })).toBeNull();
       {
@@ -234,7 +166,7 @@ describe("Environment", () => {
         expect(observed).toHaveProperty(["0", "project"], "widgets");
         expect(observed).toHaveProperty(["0", "env"], "dev");
       }
-      expect(data.calls.filter((path) => path.includes("/env/list"))).toHaveLength(2);
+      expect(data.calls.filter((path) => path.includes("/env/list"))).toHaveLength(reads + 1);
     },
   );
 
@@ -269,14 +201,13 @@ describe("Environment", () => {
   it.each(["", "/workloads", "/live-releases"])(
     "refuses an environment address outside the project admin's view: %s",
     async (path) => {
-      const session = identity(true, undefined, {
+      const session = identity(true, {
         org_admin: false,
         projects: [{ project: "widgets", project_admin: true }],
       });
       window.history.pushState({}, "", `/${CONTROL}/projects/other/dev${path}`);
-      render(() => (
-        <Shell title="WAMN" org="acme" sections={[]} controlSections={controlSections} fetch={session.fetch} />
-      ));
+      vi.stubGlobal("fetch", session.fetch);
+      render(() => <Shell title="WAMN" org="acme" controlSections={controlSections} />);
       await screen.findByRole("link", { name: "Go to audience home" });
       {
         const observed = session.state.calls;
@@ -295,7 +226,7 @@ const statusParameters = paths["/wamn_control/operation/status"].get.parameters
   .sort();
 const releaseDigest = `sha256:${"a".repeat(64)}`;
 
-function operationsFixture(options: { refuse?: boolean; states?: string[]; project?: string; admin?: boolean } = {}) {
+function operationsFixture(options: { refuse?: boolean; states?: string[] } = {}) {
   const base = fixture();
   const writes: { route: string; body: { request_id: string; value: Record<string, unknown> }[] }[] = [];
   const reads: { params: URLSearchParams; signal: AbortSignal | null | undefined }[] = [];
@@ -323,19 +254,10 @@ function operationsFixture(options: { refuse?: boolean; states?: string[]; proje
     }
     return base.fetch(url, init);
   };
-  const mounted = render(() => (
-    <Environment
-      transport={createTransport({ baseUrl: "/api", fetch })}
-      holds={controlHolds({
-        org_admin: false,
-        projects: [{ project: options.project ?? "widgets", project_admin: options.admin ?? true }],
-      })}
-      params={{ aud: CONTROL, project: "widgets", env: "dev" }}
-      search={{}}
-      open={() => {}}
-      close={() => {}}
-    />
-  ));
+  const mounted = renderControl("projects/widgets/dev", controlSections, fetch, {
+    org_admin: false,
+    projects: [{ project: "widgets", project_admin: true }],
+  });
   return { writes, reads, statuses, ...mounted };
 }
 
@@ -435,15 +357,6 @@ describe("environment operation controls", () => {
       expect(observed).toHaveProperty(["length"], 0);
     }
   });
-
-  it.each([{ project: "other" }, { admin: false }])(
-    "hides controls without authority for the target: %j",
-    async (options) => {
-      operationsFixture(options);
-      await screen.findByRole("region", { name: "Environment status" });
-      expect(screen.queryByRole("region", { name: "Deployment controls" })).toBeNull();
-    },
-  );
 
   it.each(["succeeded", "failed"])("polls pending and running to %s, then stops", async (terminal) => {
     const states = ["pending", "running", terminal];

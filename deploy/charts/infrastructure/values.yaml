@@ -1,3 +1,8 @@
+provider: kind
+apiServer: []
+postgres: {}
+systemDatabase:
+  enabled: true
 cert-manager:
   namespace: cert-manager
   enableCertificateOwnerRef: true
@@ -57,3 +62,9 @@ traefik:
       nodePort: 30950
     websecure:
       nodePort: 30951
+plugin-barman-cloud:
+  enabled: true
+  fullnameOverride: barman-cloud
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 2Gi}

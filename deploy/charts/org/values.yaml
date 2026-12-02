@@ -1,4 +1,6 @@
 org: ""
+controlName: ""
+controlAccount: ""
 base: ""
 provider: ""
 networkPolicy:
@@ -6,6 +8,7 @@ networkPolicy:
   registry: []
 registry: localhost:5001
 control:
+  credentialJobUid: ""
   image: ""
   resources:
     requests: {cpu: 100m, memory: 256Mi}

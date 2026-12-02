@@ -18,7 +18,6 @@ use sqlx::postgres::PgRow as Row;
 use sqlx::types::Uuid;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType};
 use wamn_identity_protocol::{PrincipalId, records::UserAccount};
-use wamn_role::RoleName;
 
 use wamn_authentication::identity_error::database_error;
 
@@ -31,12 +30,9 @@ pub mod org;
 pub mod password;
 pub mod password_login;
 pub mod session_keys;
-pub mod session_token;
+pub(crate) mod session_token;
 pub mod transaction;
 
-const INSERT_USER_SQL: &str = "INSERT INTO identity.principal \
-    (type, subject, email, display_name) VALUES ('user', $1, $2, $3) \
-    RETURNING id, type, subject, display_name, active";
 /// The user insert of [`create_or_reuse_user`]. An existing email or subject
 /// skips it.
 const INSERT_USER_IF_ABSENT_SQL: &str = "INSERT INTO identity.principal \
@@ -45,49 +41,19 @@ const INSERT_USER_IF_ABSENT_SQL: &str = "INSERT INTO identity.principal \
 const SELECT_USER_BY_EMAIL_SQL: &str = "SELECT p.id, p.active, EXISTS (\
     SELECT 1 FROM identity.password_credential c WHERE c.principal_id = p.id) \
     FROM identity.principal p WHERE p.type = 'user' AND p.email = $1";
-const SELECT_PRINCIPAL_BY_ID_SQL: &str = "SELECT id, type, subject, \
-    display_name, active FROM identity.principal WHERE id = $1";
+const SELECT_PRINCIPAL_BY_ID_SQL: &str = "SELECT id FROM identity.principal WHERE id = $1";
 const DISABLE_PRINCIPAL_SQL: &str = "UPDATE identity.principal \
     SET active = false \
-    WHERE id = $1 \
-    RETURNING id, type, subject, display_name, active";
+    WHERE id = $1";
 const ASSIGN_PROJECT_ROLE_SQL: &str = "INSERT INTO identity.project_role \
     (principal_id, org, project, role) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
-const SELECT_PROJECT_ROLES_SQL: &str = "SELECT role FROM identity.project_role \
-    WHERE principal_id = $1 AND org = $2 AND project = $3 ORDER BY role";
 const GRANT_PROJECT_ENV_MEMBERSHIP_SQL: &str = "INSERT INTO identity.project_env_membership \
     (principal_id, org, project, env) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
 
 const REVOKE_PROJECT_ENV_MEMBERSHIP_SQL: &str = "DELETE FROM identity.project_env_membership \
     WHERE principal_id = $1 AND org = $2 AND project = $3 AND env = $4";
-/// Create a passwordless user principal for an externally authenticated
-/// subject.
-///
-/// `email` is the user's deliverable address. It is separate from `subject`,
-/// which authenticates and carries no promise of delivery.
-/// `reconcile-run-plane` copies the email into the `platform."user"` user
-/// row of every project this user can write in (`wamn-0h0g.9.18`), so a user
-/// principal always has one.
-pub async fn create_user(
-    client: &mut sqlx::PgConnection,
-    subject: &str,
-    email: &str,
-    display_name: &str,
-) -> Result<Principal, IdentityError> {
-    let subject = canonical_subject(subject)?;
-    let email = require_email(email)?;
-    let display_name = require_display_name(display_name)?;
-    let row = sqlx::query(INSERT_USER_SQL)
-        .bind(&subject)
-        .bind(&email)
-        .bind(&display_name)
-        .fetch_one(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?;
-    decode_principal(&row)
-}
 
 /// Create the user principal of `email`, or reuse the user that has it.
 ///
@@ -140,7 +106,7 @@ pub async fn create_or_reuse_user(
 }
 
 /// Resolve a principal by its opaque ID without authenticating the caller.
-pub async fn resolve_principal(
+pub(crate) async fn resolve_principal(
     client: &mut sqlx::PgConnection,
     id: &PrincipalId,
 ) -> Result<Option<Principal>, IdentityError> {
@@ -155,19 +121,22 @@ pub async fn resolve_principal(
 }
 
 /// Disable a principal. Repeated calls are idempotent and retain identity data.
-pub async fn disable_principal(
+pub(crate) async fn disable_principal(
     client: &mut sqlx::PgConnection,
     id: &PrincipalId,
-) -> Result<Principal, IdentityError> {
-    let row = sqlx::query(DISABLE_PRINCIPAL_SQL)
+) -> Result<(), IdentityError> {
+    let result = sqlx::query(DISABLE_PRINCIPAL_SQL)
         .bind(Uuid::from(*id))
-        .fetch_optional(&mut *client)
+        .execute(&mut *client)
         .await
-        .map_err(|error| database_error(&error))?
-        .ok_or_else(|| {
-            IdentityError::new(IdentityErrorType::NotFound, "principal does not exist")
-        })?;
-    decode_principal(&row)
+        .map_err(|error| database_error(&error))?;
+    if result.rows_affected() == 0 {
+        return Err(IdentityError::new(
+            IdentityErrorType::NotFound,
+            "principal does not exist",
+        ));
+    }
+    Ok(())
 }
 
 async fn write_project_role(
@@ -190,37 +159,11 @@ async fn write_project_role(
     Ok(())
 }
 
-/// Read a principal's role slugs in stable lexical order for one project.
-pub async fn project_roles(
-    client: &mut sqlx::PgConnection,
-    principal_id: &PrincipalId,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-) -> Result<Vec<RoleName>, IdentityError> {
-    let rows = sqlx::query(SELECT_PROJECT_ROLES_SQL)
-        .bind(Uuid::from(*principal_id))
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .fetch_all(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?;
-    decode_project_roles(rows)
-}
-
-fn decode_project_roles(rows: Vec<Row>) -> Result<Vec<RoleName>, IdentityError> {
-    rows.into_iter()
-        .map(|row| {
-            let role: String = row.try_get(0).map_err(|error| database_error(&error))?;
-            Ok(role.parse()?)
-        })
-        .collect()
-}
-
 /// Grant a user principal membership in one registered project-environment.
 ///
 /// Repeated grants are harmless. The database rejects service principals and
 /// inactive or missing deployments. Membership does not create project users or assign roles.
-pub async fn grant_project_env_membership(
+pub(crate) async fn grant_project_env_membership(
     client: &mut sqlx::PgConnection,
     principal_id: &PrincipalId,
     org: &wamn_registry::OrgId,
@@ -242,7 +185,7 @@ pub async fn grant_project_env_membership(
 }
 
 /// Revoke membership, returning whether an explicit grant was removed.
-pub async fn revoke_project_env_membership(
+pub(crate) async fn revoke_project_env_membership(
     client: &mut sqlx::PgConnection,
     principal_id: &PrincipalId,
     org: &wamn_registry::OrgId,
@@ -263,17 +206,13 @@ pub async fn revoke_project_env_membership(
 }
 
 fn decode_principal(row: &Row) -> Result<Principal, IdentityError> {
-    let id = PrincipalId::from(
-        row.try_get::<Uuid, _>(0)
-            .map_err(|error| database_error(&error))?,
-    );
-    let type_: String = row.try_get(1).map_err(|error| database_error(&error))?;
-    let subject: String = row.try_get(2).map_err(|error| database_error(&error))?;
-    let display_name: String = row.try_get(3).map_err(|error| database_error(&error))?;
-    let active: bool = row.try_get(4).map_err(|error| database_error(&error))?;
-    Principal::from_storage(id, &type_, subject, display_name, active)
+    row.try_get::<Uuid, _>(0)
+        .map(|id| Principal(PrincipalId::from(id)))
+        .map_err(|error| database_error(&error))
 }
 
+#[cfg(test)]
+mod live;
 #[cfg(test)]
 mod password_live;
 #[cfg(test)]

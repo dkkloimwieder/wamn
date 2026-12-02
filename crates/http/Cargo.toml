@@ -1,13 +1,12 @@
 [package]
 name = "wamn-http"
-description = "Pinned HTTP transport, OAuth token exchanges and native HTTP bodies."
+description = "Pinned HTTP transport, OAuth token exchanges, and native JSON routes."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 wamn-app.workspace = true
-wamn-authentication.workspace = true
 async-trait.workspace = true
 anyhow = { workspace = true }
 base64 = { workspace = true }
@@ -20,11 +19,10 @@ hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 jsonwebtoken = { workspace = true }
 oauth2 = { workspace = true }
-object_store = { workspace = true, features = ["gcp"] }
+object_store.workspace = true
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ring = { workspace = true }
-rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -34,10 +32,14 @@ tower-service = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 url = { workspace = true }
+uuid.workspace = true
 wamn-authority = { workspace = true }
 wamn-connection = { workspace = true }
+wamn-connection-type.workspace = true
 wamn-identity-protocol.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
+wamn-package.workspace = true
+wamn-routes.workspace = true
 wash-runtime = { workspace = true }
 zeroize = { workspace = true }
 
@@ -45,14 +47,12 @@ zeroize = { workspace = true }
 hyper = { workspace = true, features = ["server"] }
 opentelemetry_sdk = { workspace = true, features = ["trace", "testing"] }
 rcgen = { workspace = true }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 wamn-engine.workspace = true
 wamn-plugin = { workspace = true }
 wamn-postgres.workspace = true
-wat = "=1.254.2"
 
 [lints]
 workspace = true

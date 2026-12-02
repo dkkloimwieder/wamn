@@ -1,8 +1,6 @@
 package wamn:ingress@0.1.0;
 
-/// Authoritative HTTP definition lookup and selected-policy authentication.
-///
-/// The provider projects routes from the process's loaded serving manifest.
+/// Look up HTTP routes and authenticate requests under the selected route policy.
 interface routing {
   record header {
     name: string,
@@ -18,6 +16,9 @@ interface routing {
   /// Opaque host-owned handle for one authenticated originating caller.
   resource authenticated-caller {}
 
+  /// Return the selected route definition as JSON.
+  lookup: async func(method: string, path: string) -> result<option<string>>;
+
   /// Authenticate the credential accepted by the selected route.
-  authenticate: async func(attachment-id: string, accepted: string, headers: list<header>, body: list<u8>) -> result<option<authenticated-caller>, auth-rejection>;
+  authenticate: async func(attachment-id: string, headers: list<header>, body: list<u8>) -> result<option<authenticated-caller>, auth-rejection>;
 }

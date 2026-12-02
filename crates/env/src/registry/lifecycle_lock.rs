@@ -6,8 +6,11 @@ use sqlx::{Connection as _, Row as _};
 use std::{sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
-use wamn_postgres::ENV_LOCK_SQL;
+use wamn_postgres::{ENV_LOCK_SQL, connect};
 use wamn_registry::{EnvName, OrgId, Triple};
+
+use crate::env::database::DatabaseConnection;
+use crate::env_sql_effects::{connect_for_delete, connect_project};
 
 /// The refusal when another operation holds the lock.
 pub const DEPLOYMENT_IN_PROGRESS: &str = "deployment in progress";
@@ -16,7 +19,7 @@ pub const DEPLOYMENT_IN_PROGRESS: &str = "deployment in progress";
 /// one-second heartbeat so PostgreSQL does not expire its idle session.
 pub struct LifecycleLock {
     client: Arc<tokio::sync::Mutex<Client>>,
-    guard: Option<LockGuard>,
+    guard: LockGuard,
 }
 
 struct LockGuard {
@@ -39,17 +42,56 @@ impl std::fmt::Debug for LifecycleLock {
 }
 
 impl LifecycleLock {
-    /// Take the lock of `triple` on an opened connection.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error or refuses when another session holds the lock.
-    pub async fn acquire(client: Client, triple: &Triple) -> anyhow::Result<Self> {
-        Self::acquire_env(client, &triple.org, &triple.env).await
+    pub(crate) async fn open(
+        connection: DatabaseConnection<'_>,
+        org: &OrgId,
+        env: &EnvName,
+    ) -> anyhow::Result<Self> {
+        match connection {
+            DatabaseConnection::Direct(input) => {
+                Self::acquire_env(connect(input).await?, org, env).await
+            }
+            DatabaseConnection::Wait { input, database } => {
+                let client =
+                    crate::platform_database::wait_project_connection(input, database).await?;
+                Self::acquire_env(client, org, env).await
+            }
+            DatabaseConnection::Delete { input, data } => {
+                let client = connect_for_delete(connect_project(input), data).await?;
+                Self::acquire_env(client, org, env).await
+            }
+        }
+    }
+
+    pub(crate) async fn hold<T>(
+        connection: DatabaseConnection<'_>,
+        triple: &Triple,
+        operation: impl AsyncFnOnce(&Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let lock = Self::open(connection, &triple.org, &triple.env).await?;
+        let result = lock.protect(operation(&lock)).await;
+        lock.release().await;
+        result
+    }
+
+    pub(crate) fn protect<T>(
+        &self,
+        operation: impl Future<Output = anyhow::Result<T>>,
+    ) -> impl Future<Output = anyhow::Result<T>> {
+        // Keep the guarded SQL futures out of the worker's stack frame.
+        let operation = Box::pin(operation);
+        async move {
+            let mut lost = self.guard.lost.clone();
+            tokio::select! {
+                biased;
+                _ = lost.wait_for(|lost| *lost) => anyhow::bail!("lifecycle lock lost; operation stopped"),
+                result = operation => result,
+            }
+        }
     }
 
     /// Take exclusive ownership of the host shared by an org and environment.
-    pub async fn acquire_env(client: Client, org: &OrgId, env: &EnvName) -> anyhow::Result<Self> {
+    async fn acquire_env(client: Client, org: &OrgId, env: &EnvName) -> anyhow::Result<Self> {
         let lock = Self::start(client).await?;
         if !lock
             .try_acquire(ENV_LOCK_SQL, &[org.as_str(), env.as_str()])
@@ -58,24 +100,6 @@ impl LifecycleLock {
             bail!("{DEPLOYMENT_IN_PROGRESS}: environment {org}/{env}");
         }
         Ok(lock)
-    }
-
-    /// Wait for active deployments before taking exclusive environment ownership.
-    pub async fn acquire_wait(client: Client, triple: &Triple) -> anyhow::Result<Self> {
-        let lock = Self::start(client).await?;
-        while !lock
-            .try_acquire(ENV_LOCK_SQL, &[triple.org.as_str(), triple.env.as_str()])
-            .await?
-        {}
-        Ok(lock)
-    }
-
-    /// Use transaction pooling when the companion Job already owns the lock.
-    pub(crate) fn under_companion_lock(client: Client) -> Self {
-        Self {
-            client: Arc::new(tokio::sync::Mutex::new(client)),
-            guard: None,
-        }
     }
 
     async fn start(mut client: Client) -> anyhow::Result<Self> {
@@ -100,7 +124,7 @@ impl LifecycleLock {
         });
         Ok(Self {
             client,
-            guard: Some(LockGuard { heartbeat, lost }),
+            guard: LockGuard { heartbeat, lost },
         })
     }
 
@@ -127,9 +151,7 @@ impl LifecycleLock {
 
     /// Release the lock before the verb returns, without waiting for session expiry.
     pub async fn release(self) {
-        let Some(guard) = &self.guard else {
-            return;
-        };
+        let guard = &self.guard;
         guard.heartbeat.abort();
         if *guard.lost.borrow() {
             return;
@@ -138,49 +160,6 @@ impl LifecycleLock {
             .execute(&mut *self.client.lock().await)
             .await
             .map(|result| result.rows_affected());
-    }
-
-    /// Run `verb` under the lock of `triple`, and release the lock when the
-    /// verb ends, with its result or its error.
-    ///
-    /// # Errors
-    ///
-    /// When the lock is held, or `verb` fails.
-    pub async fn hold<T>(
-        client: Client,
-        triple: &Triple,
-        verb: impl AsyncFnOnce(&Self) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        let lock = Self::acquire(client, triple).await?;
-        let result = lock.protect(verb(&lock)).await;
-        lock.release().await;
-        result
-    }
-
-    /// Subscribe to loss of the session holding the advisory locks.
-    pub(crate) fn loss_signal(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-        self.guard.as_ref().map(|guard| guard.lost.clone())
-    }
-
-    /// Cancel protected work when the session that owns its advisory locks is lost.
-    ///
-    /// # Errors
-    /// Returns the operation error, or an error when the lock session is lost.
-    pub fn protect<'a, T: 'a>(
-        &'a self,
-        work: impl std::future::Future<Output = anyhow::Result<T>> + 'a,
-    ) -> impl std::future::Future<Output = anyhow::Result<T>> + 'a {
-        let work = Box::pin(work);
-        async move {
-            let Some(mut lost) = self.loss_signal() else {
-                return work.await;
-            };
-            tokio::select! {
-                biased;
-                _ = lost.wait_for(|lost| *lost) => bail!("lifecycle lock lost; operation stopped"),
-                result = work => result,
-            }
-        }
     }
 
     /// Borrow the connection for SQL. A lock heartbeat waits for this guard.

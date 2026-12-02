@@ -6,27 +6,46 @@ mod test_util;
 
 use crate::platform_registry::require_host_tag;
 use anyhow::{Context as _, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use wamn_kubernetes::helm::run_text;
 
-/// Registry Service address for the local cluster.
-pub const POD_REGISTRY: &str = "wamn-registry.platform.svc.cluster.local:5000";
+/// The publishing address of a registry and the address that pods use.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PodRegistry {
+    pub publishing: String,
+    pub address: String,
+}
 
-/// Replace a loopback OCI registry authority with the registry reachable from pods.
-pub fn pod_registry_reference(reference: &str) -> Cow<'_, str> {
+/// Replace the publishing authority with the registry address that pods use.
+pub fn pod_registry_reference<'a>(
+    reference: &'a str,
+    pod_registry: Option<&PodRegistry>,
+) -> Cow<'a, str> {
     let (scheme, name) = match reference.strip_prefix("oci://") {
         Some(name) => ("oci://", name),
         None => ("", reference),
     };
-    if let Some((authority, path)) = name.split_once('/')
-        && wamn_registry::registry_is_loopback(authority)
+    let authority = name.split('/').next().unwrap_or(name);
+    if let Some(pod_registry) = pod_registry
+        && authority == pod_registry.publishing
+        && authority != pod_registry.address
     {
-        return Cow::Owned(format!("{scheme}{POD_REGISTRY}/{path}"));
+        let path = &name[authority.len()..];
+        return Cow::Owned(format!("{scheme}{}{path}", pod_registry.address));
     }
     Cow::Borrowed(reference)
+}
+
+/// Use HTTP for a loopback registry and its address inside the cluster.
+pub fn registry_uses_http(reference: &str, pod_registry: Option<&PodRegistry>) -> bool {
+    let name = reference.strip_prefix("oci://").unwrap_or(reference);
+    let authority = name.split('/').next().unwrap_or(name);
+    let publishing = pod_registry
+        .filter(|registry| authority == registry.address)
+        .map_or(authority, |registry| registry.publishing.as_str());
+    wamn_registry::registry_is_loopback(publishing)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -40,9 +59,7 @@ pub struct ImageSet {
     pub workflow: String,
 }
 
-/// The platform version: `version` in the `Chart.yaml` of the release chart
-/// directory `chart`. The chart is its one owner, so a binary does not change
-/// with the version (wamn-6qo7v).
+/// Read the platform version from `Chart.yaml` in the release chart directory.
 pub fn chart_version(chart: &Path) -> anyhow::Result<String> {
     read_platform_version(&chart.join("Chart.yaml"))
 }
@@ -98,34 +115,6 @@ pub fn stamp(chart: &Path, set: &ImageSet, out: &Path) -> anyhow::Result<PathBuf
     std::fs::write(&path, serde_yaml::to_string(&values)?)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(out.to_owned())
-}
-
-/// The default values of `chart`, with `helm show values`.
-async fn default_values(chart: &Path) -> anyhow::Result<Value> {
-    let shown = run_text(&["show".as_ref(), "values".as_ref(), chart.as_os_str()]).await?;
-    serde_yaml::from_str(&shown).context("parse the chart's values")
-}
-
-/// A stamped default of the chart, which must not be empty.
-fn stamped(value: &Value, name: &str) -> anyhow::Result<String> {
-    let text = value.as_str().unwrap_or_default();
-    ensure!(
-        !text.is_empty(),
-        "the chart's default {name} is not stamped"
-    );
-    Ok(text.to_owned())
-}
-
-/// Read the image set from the default values of `chart`.
-pub async fn image_set(chart: &Path) -> anyhow::Result<ImageSet> {
-    let values = default_values(chart).await?;
-    let host = stamped(&values["platform"]["host"]["image"], "host image")?;
-    let roles = &values["platform"]["roles"];
-    Ok(ImageSet {
-        host,
-        ingress: stamped(&roles["ingress"]["image"], "ingress image")?,
-        workflow: stamped(&values["platform"]["workflow"]["image"], "workflow image")?,
-    })
 }
 
 fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {

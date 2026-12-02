@@ -17,6 +17,12 @@ use super::{artifact_files, pack_archive};
 
 pub(super) const ARTIFACT_TYPE: &str = "application/vnd.wamn.platform-ui.v1";
 
+/// Return the artifact base and the Docker credential lookup host for a platform origin.
+pub fn registry_location(origin: &str) -> (String, &str) {
+    let (origin, credential_host) = wamn_registry::platform_registry_location(origin);
+    (format!("{origin}/wamn/platform-ui"), credential_host)
+}
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -86,11 +92,10 @@ pub(super) fn read_metadata(tar: &[u8]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use wamn_test_infrastructure::publish::artifact_fixture;
-    use wamn_test_infrastructure::scratch::ScratchRoot;
 
     #[test]
     fn publication_is_deterministic_and_contains_only_ui_files_and_metadata() {
-        let scratch = ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let first = scratch.path().join("first");
         let second = scratch.path().join("second");
         artifact_fixture(&first, false);

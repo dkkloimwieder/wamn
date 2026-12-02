@@ -4,10 +4,12 @@ use std::{sync::LazyLock, time::Duration};
 
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::{Method, Request, Response, StatusCode, header};
-use serde_json::json;
 use tokio::time::Instant;
-use wamn_app::ingress::{Header, RoutePolicy};
+use wamn_app::ingress::{self, Header, RoutePolicy};
+use wamn_app::native_routes::PERMISSION_DENIED;
 use wamn_engine::ingress::IngressRouting;
+use wamn_http::native_routes::error_response as error;
+use wamn_package::AttachmentAuthPolicy;
 use wamn_package::canonical_name::CanonicalName;
 use wasmtime_wasi_http::WasiBody;
 
@@ -20,7 +22,7 @@ static ATTACHMENT: LazyLock<CanonicalName> = LazyLock::new(|| {
         .parse()
         .expect("fixed attachment id")
 });
-static POLICY: LazyLock<serde_json::Value> = LazyLock::new(|| json!({"modes": ["pat", "session"]}));
+static POLICY: AttachmentAuthPolicy = AttachmentAuthPolicy::PatAndSession;
 
 impl Workflow {
     pub(in crate::host) async fn http(
@@ -33,10 +35,16 @@ impl Workflow {
         let deadline = Instant::now() + DEADLINE;
         tokio::time::timeout_at(deadline, async {
             if request.method() != Method::POST {
-                return error(StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed");
+                return error(
+                    StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+                    "method-not-allowed",
+                );
             }
             let Ok(state) = self.workload(workload) else {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "workflow-unavailable");
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    "workflow-unavailable",
+                );
             };
             let (parts, body) = request.into_parts();
             let Some(path) = parts
@@ -45,7 +53,7 @@ impl Workflow {
                 .strip_prefix(prefix)
                 .filter(|path| path.starts_with('/'))
             else {
-                return error(StatusCode::NOT_FOUND, "workflow-not-found");
+                return error(StatusCode::NOT_FOUND.as_u16(), "workflow-not-found");
             };
             let headers = parts
                 .headers
@@ -68,24 +76,20 @@ impl Workflow {
                 .await
             {
                 Ok(Some(caller)) => caller,
-                Ok(None) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
-                Err(rejection) => {
-                    return error(
-                        StatusCode::from_u16(rejection.status)
-                            .expect("authentication refusal status"),
-                        &rejection.code,
-                    );
+                result => {
+                    let rejection = result.err().unwrap_or_else(ingress::unauthorized);
+                    return error(rejection.status, &rejection.code);
                 }
             };
             let bytes = match Limited::new(body, MAX_BODY_BYTES).collect().await {
                 Ok(body) => body.to_bytes(),
                 Err(failure) if failure.is::<LengthLimitError>() => {
-                    return error(StatusCode::PAYLOAD_TOO_LARGE, "body-too-large");
+                    return error(StatusCode::PAYLOAD_TOO_LARGE.as_u16(), "body-too-large");
                 }
-                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid-body"),
+                Err(_) => return error(StatusCode::BAD_REQUEST.as_u16(), "invalid-body"),
             };
             let Ok(input) = serde_json::from_slice(&bytes) else {
-                return error(StatusCode::BAD_REQUEST, "malformed-json");
+                return error(StatusCode::BAD_REQUEST.as_u16(), "malformed-json");
             };
             match self
                 .call(RequestCall {
@@ -102,46 +106,25 @@ impl Workflow {
                         && serde_json::from_str::<serde::de::IgnoredAny>(&response.body_json)
                             .is_ok() =>
                 {
-                    let status =
-                        StatusCode::from_u16(response.status).expect("valid response status");
-                    answer(status, response.body_json)
+                    wamn_http::native_routes::response(response.status, response.body_json)
                 }
-                Ok(None) => error(StatusCode::NOT_FOUND, "workflow-not-found"),
+                Ok(None) => error(StatusCode::NOT_FOUND.as_u16(), "workflow-not-found"),
                 Err(Refusal::ActiveRoleRequired) => {
-                    error(StatusCode::FORBIDDEN, "active_role_required")
+                    error(StatusCode::FORBIDDEN.as_u16(), "active_role_required")
                 }
-                Err(Refusal::PermissionDenied) => error(StatusCode::FORBIDDEN, "permission-denied"),
+                Err(Refusal::PermissionDenied) => {
+                    error(StatusCode::FORBIDDEN.as_u16(), PERMISSION_DENIED)
+                }
                 Err(Refusal::DeadlineElapsed) => {
-                    error(StatusCode::GATEWAY_TIMEOUT, "deadline-elapsed")
+                    error(StatusCode::GATEWAY_TIMEOUT.as_u16(), "deadline-elapsed")
                 }
-                Ok(Some(_)) | Err(_) => {
-                    error(StatusCode::SERVICE_UNAVAILABLE, "workflow-unavailable")
-                }
+                Ok(Some(_)) | Err(_) => error(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    "workflow-unavailable",
+                ),
             }
         })
         .await
-        .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT, "deadline-elapsed"))
+        .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT.as_u16(), "deadline-elapsed"))
     }
-}
-
-fn error(status: StatusCode, code: &str) -> Response<WasiBody> {
-    answer(status, json!({"error": {"code": code}}).to_string())
-}
-
-fn answer(status: StatusCode, json: String) -> Response<WasiBody> {
-    let mut response = Response::new(
-        http_body_util::Full::new(bytes::Bytes::from(json))
-            .map_err(|never| match never {})
-            .boxed_unsync(),
-    );
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
 }

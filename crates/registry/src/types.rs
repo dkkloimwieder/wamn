@@ -35,32 +35,3 @@ pub struct Env {
     pub org: OrgId,
     pub env: crate::EnvName,
 }
-
-/// The status of a project environment
-/// (docs/architecture/execution.md#host-run-routes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvStatus {
-    /// Identity offers its audience and its host serves its routes.
-    Active,
-    /// Identity offers no audience and its host answers
-    /// `env-inactive`. CDC, data and grants stay.
-    Inactive,
-}
-
-impl EnvStatus {
-    /// The status literal used by the control routes.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Inactive => "inactive",
-        }
-    }
-}
-
-/// The environment row of the system database.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnvRow {
-    pub namespace: String,
-    pub disposable: bool,
-    pub instance_suffix: crate::instance_suffix::InstanceSuffix,
-}

@@ -1,6 +1,6 @@
 [package]
 name = "wamn-edge"
-description = "One application and one device loop on a small box, with the engine and no cloud plugin."
+description = "One application and one device loop on an edge device, with the engine and no cloud plugin."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,7 +18,7 @@ wamn-component-policy.workspace = true
 wamn-package.workspace = true
 wamn-routes.workspace = true
 wamn-http-client.workspace = true
-sqlx = { workspace = true, features = ["sqlite"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 wamn-digest.workspace = true
 # The edge links the engine without cloud service plugins.
 wamn-engine = { workspace = true }
@@ -26,10 +26,10 @@ wamn-engine = { workspace = true }
 wamn-identity-protocol = { workspace = true }
 wamn-role.workspace = true
 # The `sha256:<hex>` spelling of bundle, file and schema digests.
-# The project of the box's environment coordinate (R1).
+# The configured project and environment.
 wamn-registry = { workspace = true }
 # The plain host, its ingress and the route guest's workload. No `oci`.
-wash-runtime = { workspace = true, features = ["wasi-config", "wasm_component_model_implements"] }
+wash-runtime = { workspace = true, features = ["wasm_component_model_implements"] }
 # The host owns the serial port: raw mode and the baud rate, with no serial
 # crate.
 rustix = { workspace = true, features = ["termios"] }
@@ -38,8 +38,7 @@ toml = { workspace = true }
 # The sample key and the capture time of each frame.
 uuid = { workspace = true, features = ["v4"] }
 chrono = { workspace = true, features = ["clock"] }
-# The forward: HTTPS with rustls over aws-lc-rs, which wash-runtime links
-# already, so the forward adds no crate (spec 4.8).
+# The sample forwarder uses HTTPS with rustls and aws-lc-rs.
 bytes = { workspace = true }
 http-body-util = { workspace = true }
 # The status socket serves HTTP/1 over a Unix socket.
@@ -58,12 +57,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
-wamn-component-admission.workspace = true
-wamn-release.workspace = true
+tempfile.workspace = true
 wat = "=1.254.2"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
-# The device test writes frames into a pseudo-terminal pair.
-rustix = { workspace = true, features = ["pty"] }
+# The device tests use a pseudo-terminal. The device test stops the child with SIGTERM.
+rustix = { workspace = true, features = ["process", "pty"] }
 # The forward test serves an HTTPS platform with its own certificate authority.
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }

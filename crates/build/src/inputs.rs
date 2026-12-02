@@ -12,13 +12,12 @@ use wamn_digest::{Digest, Hasher, bytes_sha256, canonical_json_bytes, format_sha
 /// Source directories and configuration used by the package and its selected guests.
 pub fn paths(source: &PreparedSource) -> Result<BTreeSet<PathBuf>> {
     let root = source.root();
-    let workspace = wamn_codegen::package_workspace(root);
+    let workspace = wamn_build_output::package_workspace(root);
     let repository = workspace.parent().context("package workspace parent")?;
     let mut inputs = [
         root.to_owned(),
         repository.join("apps/guests"),
         repository.join("wit"),
-        repository.join("crates/authority/wit/deps"),
         workspace.join("Cargo.toml"),
         workspace.join("Cargo.lock"),
         repository.join("Cargo.toml"),
@@ -60,7 +59,7 @@ pub(crate) fn digest(
     mode: crate::BuildMode,
     toolchain: &str,
 ) -> Result<Digest> {
-    let workspace = wamn_codegen::package_workspace(source.root());
+    let workspace = wamn_build_output::package_workspace(source.root());
     let repository = workspace.parent().context("package workspace parent")?;
     let mut files = BTreeMap::new();
     for input in inputs {
@@ -82,7 +81,7 @@ pub(crate) fn digest(
         .collect::<Vec<_>>();
     let value = serde_json::json!([
         files,
-        source.document(),
+        source.manifest(),
         base_bytes,
         mode,
         wamn_codegen::build::GENERATOR_ID,

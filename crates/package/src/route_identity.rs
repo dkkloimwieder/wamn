@@ -12,13 +12,24 @@ pub fn operation_token(
     crate::registered_operation::RegisteredOperation,
     crate::registered_operation::ParseRegisteredOperationError,
 > {
+    operation_token_from_wit_name(&package.wit_name(), version, local)
+}
+
+/// Build a sealed operation token from a package name in WIT's kebab case.
+pub fn operation_token_from_wit_name(
+    package: &str,
+    version: &crate::package_version::PackageVersion,
+    local: &crate::local_operation::LocalOperation,
+) -> Result<
+    crate::registered_operation::RegisteredOperation,
+    crate::registered_operation::ParseRegisteredOperationError,
+> {
     let (module, action) = local
         .as_str()
         .split_once('.')
         .expect("a parsed local operation has one separator");
     format!(
-        "{}:{}/{}@{version}",
-        package.as_str().replace('_', "-"),
+        "{package}:{}/{}@{version}",
         module.replace('_', "-"),
         action.replace('_', "-")
     )
@@ -27,7 +38,7 @@ pub fn operation_token(
 
 /// A sealed operation id split at its last `@` into its reference and its
 /// version, or `None` when the id carries no version.
-pub fn split_sealed_operation(sealed: &str) -> Option<(&str, &str)> {
+fn split_sealed_operation(sealed: &str) -> Option<(&str, &str)> {
     sealed.rsplit_once('@')
 }
 
@@ -42,22 +53,11 @@ pub fn sealed_operation_reference(sealed: &str) -> &str {
 pub struct OperationDescription {
     pub operation: OperationContract,
     #[serde(default)]
-    pub input: serde_json::Value,
+    pub input: crate::operation_contract::InputDeclaration,
     #[serde(default)]
-    pub result: serde_json::Value,
+    pub result: Option<crate::manifest::CustomOperationResultDeclaration>,
     #[serde(default)]
-    pub errors: serde_json::Value,
-}
-
-/// Borrow one operation's compiled facts. Old documents carry no descriptions.
-pub fn operation_contract<'a>(
-    operations: &'a std::collections::BTreeMap<
-        crate::local_operation::LocalOperation,
-        OperationDescription,
-    >,
-    local: &crate::local_operation::LocalOperation,
-) -> Option<&'a OperationDescription> {
-    operations.get(local)
+    pub errors: crate::operation_contract::ErrorContract,
 }
 
 /// Build facts for one exported operation. Each consumer borrows this view.
@@ -67,30 +67,47 @@ pub struct OperationContract {
     pub operation: crate::registered_operation::RegisteredOperation,
     #[serde(rename = "type")]
     pub type_: crate::OperationType,
-    #[serde(default)]
-    pub visibility: Option<String>,
-    pub permission_token: Option<crate::local_operation::LocalOperation>,
-    pub grant: Option<crate::registered_operation::RegisteredOperation>,
+    pub visibility: crate::manifest::OperationVisibility,
     #[serde(default)]
     pub statements: Vec<StatementDescription>,
     #[serde(default)]
-    pub label: Option<String>,
+    pub lists: Option<crate::manifest::ListDeclaration>,
     #[serde(default)]
-    pub description: Option<String>,
+    pub result: Option<crate::manifest::ResultClass>,
     #[serde(default)]
-    pub lists: Option<serde_json::Value>,
+    pub relations:
+        Vec<crate::manifest::StaticSqlRelationDeclaration<crate::canonical_name::CanonicalName>>,
     #[serde(default)]
-    pub sync: bool,
-    #[serde(default)]
-    pub result: Option<String>,
-    #[serde(default)]
-    pub transaction: Option<String>,
-    #[serde(default)]
-    pub idempotent_by: Option<serde_json::Value>,
-    #[serde(default)]
-    pub relations: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub record: Option<serde_json::Value>,
+    pub record: Option<RecordContract>,
+    /// The request field where the caller supplies the idempotency key.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_idempotency_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idempotency_path: Option<crate::canonical_name::CanonicalName>,
+}
+
+fn deserialize_idempotency_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::canonical_name::CanonicalName>, D::Error> {
+    let path: Option<crate::canonical_name::CanonicalName> =
+        serde::Deserialize::deserialize(deserializer)?;
+    if path
+        .as_ref()
+        .is_some_and(|path| !crate::manifest::is_idempotency_key_path(path.as_str()))
+    {
+        return Err(serde::de::Error::custom("invalid idempotency key path"));
+    }
+    Ok(path)
+}
+
+/// The revision column used by an operation that works on a model record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordContract {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_field: Option<crate::canonical_name::CanonicalName>,
 }
 
 /// The described database interface of one statement.

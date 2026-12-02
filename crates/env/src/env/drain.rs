@@ -1,7 +1,8 @@
 //! Protect unfinished runs during application lifecycle changes.
 
 use super::Platform;
-use std::time::{Duration, Instant};
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use wamn_registry::AppName;
 use wamn_registry::EnvName;
 
@@ -24,46 +25,12 @@ pub(super) fn describe(unfinished: &[UnfinishedRun]) -> String {
 /// Uninstall an application's release, and refuse while the application has unfinished runs.
 pub(super) async fn stop(
     platform: &Platform,
-    project: &crate::env_sql_effects::PostgresSession,
+    project: &LifecycleLock,
     env: &EnvName,
     app: &AppName,
     release: &str,
 ) -> anyhow::Result<()> {
-    let unfinished = project.unfinished(env, Some(app)).await?;
+    let unfinished = env_sql_effects::unfinished_runs(project, env, Some(app)).await?;
     anyhow::ensure!(unfinished.is_empty(), "{}", describe(&unfinished));
     platform.cluster.uninstall(release).await
-}
-
-/// Wait only for a stopped host Deployment's pods to terminate.
-pub async fn wait_stopped(platform: &Platform, name: &str) -> anyhow::Result<()> {
-    let started = Instant::now();
-    let mut deadline = started + Duration::from_secs(15);
-    loop {
-        let pods = super::analyse::read_pods(platform, name).await?;
-        let live: Vec<_> = pods["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|pod| {
-                !matches!(
-                    pod["status"]["phase"].as_str(),
-                    Some("Succeeded" | "Failed")
-                )
-            })
-            .collect();
-        if live.is_empty() {
-            return Ok(());
-        }
-        let grace = live
-            .iter()
-            .filter_map(|pod| pod["spec"]["terminationGracePeriodSeconds"].as_u64())
-            .max()
-            .unwrap_or(0);
-        deadline = deadline.max(started + Duration::from_secs(grace.saturating_add(15)));
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "environment host {name} did not stop within its shutdown bound"
-        );
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
 }

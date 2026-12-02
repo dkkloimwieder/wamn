@@ -1,18 +1,13 @@
-import type { JSX } from "@solidjs/web";
-import { createEffect, Errored, Show, untrack } from "solid-js";
+import { Dynamic, type ComponentProps, type JSX } from "@solidjs/web";
+import { createEffect, Errored, Show, untrack, type Component } from "solid-js";
 import { Theme } from "@wfe/components";
 import type { ScreenProps } from "./shell";
 import { DashboardPanel, DashboardShell, EntryPanel, type DashboardShellProps } from "@wfe/components/layout";
 import "./page.css";
 
-export function Page(props: {
-  title?: string;
-  actions?: JSX.Element;
-  class?: string;
-  children?: JSX.Element;
-}): JSX.Element {
+export function Page(props: { title?: string; actions?: JSX.Element; children?: JSX.Element }): JSX.Element {
   return (
-    <DashboardPanel class={props.class}>
+    <DashboardPanel>
       <Show when={props.title}>
         {(title) => (
           <div class="ui-form-actions" style={{ "align-items": "center", "justify-content": "space-between" }}>
@@ -38,15 +33,25 @@ export function RecordLink(props: { screen: ScreenProps; path: string; children:
   );
 }
 
-export function NavigationLink(props: {
+type LinkProps = Pick<ComponentProps<"a">, "children" | "title" | "aria-current" | "onClick"> & {
   href: string;
-  navigate?: (path: string) => void;
-  children: JSX.Element;
-}): JSX.Element {
+  "data-ui-text"?: "system";
+};
+
+function AccentLink(props: LinkProps): JSX.Element {
+  return <a {...props} style={{ color: "var(--ui-accent)" }} />;
+}
+
+export function NavigationLink(
+  props: Omit<LinkProps, "onClick"> & { as?: "a" | Component<LinkProps>; navigate?: (path: string) => void },
+): JSX.Element {
   return (
-    <a
+    <Dynamic
+      component={props.as ?? AccentLink}
       href={props.href}
-      style={{ color: "var(--ui-accent)" }}
+      title={props.title}
+      aria-current={props["aria-current"]}
+      data-ui-text={props["data-ui-text"]}
       onClick={(event) => {
         if (!props.navigate) return;
         if (
@@ -63,7 +68,7 @@ export function NavigationLink(props: {
       }}
     >
       {props.children}
-    </a>
+    </Dynamic>
   );
 }
 

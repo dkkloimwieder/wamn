@@ -1,26 +1,83 @@
 //! Pinned HTTP transport, authentication, and candidate checks.
 
-use std::collections::HashMap;
-
+use bytes::Bytes;
+use hyper::header::{AUTHORIZATION, HeaderMap};
+use wamn_authority::CanonicalHttpTarget;
 use wamn_authority::connection::ConnectionError;
 use wamn_authority::connection_authority::{
-    AuthorityDecision, AuthorityError, HttpConnectionAuthority, bound_http_target,
+    AuthorityDecision, AuthorityError, HttpConnectionAuthority, HttpScheme, bound_http_target,
     bound_oauth_token, resolve_http_request,
 };
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Header, Request, Response};
-use wamn_connection::connection_facts::ConnectionFacts;
+use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionFacts};
+use wamn_connection_type::http_auth::{AuthType, OAuth, reserved_header};
 
-pub mod access_token;
 mod authentication;
 mod dns;
 mod jwt;
+pub mod native_routes;
 mod network_policy;
+pub use network_policy::permits_cloud_address;
 pub mod transport;
 pub mod wasm_authority;
 
-use crate::oauth::{Request as Oauth2Request, Response as Oauth2Token};
+use crate::oauth::Request as Oauth2Request;
 use dns::TokioDnsResolver;
 use transport::HttpTransport;
+
+/// The part of the HTTP authentication input that failed validation.
+#[derive(Debug)]
+pub enum CredentialValidationError {
+    Parameters,
+    Credential,
+}
+
+impl std::fmt::Display for CredentialValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parameters => formatter.write_str("invalid HTTP authentication parameters"),
+            Self::Credential => formatter.write_str("invalid HTTP credential"),
+        }
+    }
+}
+
+impl std::error::Error for CredentialValidationError {}
+
+/// Apply the HTTP authentication rules before control writes a connection.
+pub fn validate_credential(
+    auth_type: &str,
+    parameters: Option<&serde_json::Value>,
+    material: Option<&str>,
+) -> Result<(), CredentialValidationError> {
+    use CredentialValidationError::{Credential, Parameters};
+
+    let auth = AuthType::parse(auth_type, parameters).map_err(|_| Parameters)?;
+    if let AuthType::AwsSigv4 { region, service } = &auth {
+        authentication::validate_aws_parameters(region, service).map_err(|_| Parameters)?;
+    }
+    match auth {
+        AuthType::OAuth(
+            OAuth::ClientCredentials(parameters) | OAuth::AuthorizationCode(parameters),
+        ) => {
+            let parameters = parameters.map_err(|_| Parameters)?;
+            oauth::token_url(&parameters.client_id, parameters.token_url)
+                .map_err(|_| Parameters)?;
+            material.map_or(Ok(()), |value| oauth::parse_credential(value).map(drop))
+        }
+        AuthType::OAuth(OAuth::ClientAssertion(parameters)) => {
+            let parameters = parameters.map_err(|_| Parameters)?;
+            oauth::token_url(&parameters.client_id, parameters.token_url)
+                .map_err(|_| Parameters)?;
+            material.map_or(Ok(()), |value| {
+                jwt::validate_credential(&parameters.algorithm, value)
+            })
+        }
+        auth => material.map_or(Ok(()), |value| {
+            authentication::validate_credential(&auth, value)
+        }),
+    }
+    .map_err(|_| Credential)
+}
 
 #[async_trait::async_trait]
 impl BoundHttp for HttpTransport {
@@ -38,41 +95,37 @@ impl BoundHttp for HttpTransport {
         let transport = self.for_invocation(call.execution, call.target, call.host_policy);
         let target = wamn_authority::normalize_portable_http_target(&request.path_and_query)
             .map_err(|_| ConnectionError::AuthorityDenied)?;
-        let authority = wamn_authority::connection_authority::parse_http_definition(
-            &answer.generation.parameters,
-        )
-        .map_err(|_| ConnectionError::AuthorityDenied)?;
-        let mut decision = resolve_http_request(
-            &authority,
-            &target,
-            transport.host_policy(),
-            &|address| network_policy::allows(transport.addresses(), address),
-            &TokioDnsResolver,
-        )
-        .await
-        .map_err(|_| ConnectionError::AuthorityDenied)?;
-        let auth_type = answer.generation.auth_type.as_str();
-        let empty = serde_json::json!({});
-        let parameters = answer.generation.parameters.get("auth").unwrap_or(&empty);
-        let (headers, token) = if wamn_connection::oauth_token::is_oauth(auth_type) {
+        let ConnectionDefinition::Http { authority, auth } = &answer.definition else {
+            return Err(ConnectionError::AuthorityDenied);
+        };
+        let authority = authority
+            .as_ref()
+            .map_err(|_| ConnectionError::AuthorityDenied)?;
+        let mut decision = resolve(&transport, authority, &target)
+            .await
+            .map_err(|_| ConnectionError::AuthorityDenied)?;
+        let auth = auth
+            .as_ref()
+            .map_err(|_| ConnectionError::CredentialUnavailable)?;
+        let (headers, token) = if let AuthType::OAuth(auth) = auth {
             let principal = (call.principal)().ok_or(ConnectionError::AttestationInvalid)?;
             let token = oauth2_token(
                 call.facts,
                 principal,
-                &authority,
-                (auth_type, parameters, material),
-                &(call.connection, answer.fact.active_generation),
+                authority,
+                (auth, material),
+                (call.connection, answer.fact.active_generation),
                 rejected,
                 &transport,
             )
             .await?;
             (
-                HashMap::from([("authorization".into(), format!("Bearer {token}"))]),
+                authentication::credential_header(AUTHORIZATION, format!("Bearer {token}"))?,
                 Some(token),
             )
         } else {
             (
-                authentication::headers(auth_type, parameters, material, request, &mut decision)?,
+                authentication::headers(auth, material, request, &mut decision)?,
                 None,
             )
         };
@@ -87,36 +140,30 @@ async fn oauth2_token(
     facts: &ConnectionFacts,
     principal: wamn_identity_protocol::PrincipalId,
     authority: &HttpConnectionAuthority,
-    (auth_type, parameters, material): (&str, &serde_json::Value, Option<&str>),
-    key: &wamn_connection::oauth_token::CacheKey,
+    (auth, material): (&OAuth, Option<&str>),
+    (connection, generation): (uuid::Uuid, i64),
     rejected: Option<&str>,
     transport: &HttpTransport,
 ) -> Result<String, ConnectionError> {
-    let oauth2_cache = facts.oauth_tokens();
-    if rejected.is_none()
-        && let Some(token) = oauth2_cache.get(key)
-    {
-        return Ok(token);
-    }
-    oauth2_cache.remove(key);
     let envelope = facts
         .oauth_encryption()
         .ok_or(ConnectionError::CredentialUnavailable)?;
+    let authorization_code = matches!(auth, OAuth::AuthorizationCode(_));
     let available = wamn_connection::oauth_token::get(
         wamn_connection::oauth_token::Request {
             reader: facts.reader(),
             principal,
             project: facts.project(),
             env: facts.env(),
-            connection: key.0,
-            generation: key.1,
-            authorization_code: auth_type == "oauth2_authorization_code",
+            connection,
+            generation,
+            authorization_code,
             deadline: transport.deadline(),
             rejected,
         },
         &envelope,
         |old| async move {
-            let refresh = if auth_type == "oauth2_authorization_code" {
+            let refresh = if authorization_code {
                 Some(
                     old.and_then(|token| token.refresh_token)
                         .ok_or_else(|| anyhow::anyhow!("OAuth refresh token missing"))?,
@@ -124,16 +171,20 @@ async fn oauth2_token(
             } else {
                 None
             };
-            let request = oauth2_request(auth_type, parameters, material, refresh.as_deref())
+            let request = oauth2_request(auth, material, refresh.as_deref())
                 .map_err(|_| anyhow::anyhow!("OAuth credential unavailable"))?;
             let decision = token_endpoint(
                 authority,
-                request.token_authority.as_deref(),
-                &request.token_url,
+                request.token_authority,
+                request.token_url,
                 transport,
             )
             .await?;
-            let token = fetch_health_token(transport, decision, &request)
+            let token = request
+                .exchange(&oauth::Transport {
+                    http: transport,
+                    decision,
+                })
                 .await
                 .map_err(|_| anyhow::anyhow!("OAuth provider unavailable"))?;
             Ok(wamn_connection::oauth_token::Fetched {
@@ -159,7 +210,7 @@ async fn execute(
     transport: &HttpTransport,
     decision: wamn_authority::connection_authority::AuthorityDecision,
     request: &Request,
-    credentials: HashMap<String, String>,
+    credentials: HeaderMap,
 ) -> Result<Response, ConnectionError> {
     if request
         .body
@@ -187,7 +238,7 @@ async fn execute(
     let method = hyper::Method::from_bytes(request.method.as_bytes())
         .map_err(|_| ConnectionError::Incompatible)?;
     let headers = outbound_headers(request, credentials)?;
-    let body = request.body.as_deref().unwrap_or_default();
+    let body = request.body.clone().unwrap_or_default();
     let mut outbound = hyper::Request::builder()
         .method(method)
         .uri(decision.logical_url.as_ref())
@@ -200,9 +251,9 @@ async fn execute(
         .map_err(|error| {
             tracing::warn!(error = %error, "trusted HTTP transport failed");
             if error.is_before_dispatch() {
-                ConnectionError::Transport("connection-client-unavailable".to_owned())
+                ConnectionError::ClientUnavailable
             } else if error.is_response_lost() {
-                ConnectionError::Transport("connection-response-lost".into())
+                ConnectionError::ResponseLost
             } else if error.is_timeout() {
                 ConnectionError::Timeout
             } else {
@@ -218,7 +269,7 @@ async fn execute(
             value: value.as_bytes().to_vec(),
         })
         .collect();
-    let body = response.into_body().to_vec();
+    let body = Vec::from(response.into_body());
     Ok(Response {
         external_system: None,
         status,
@@ -227,16 +278,25 @@ async fn execute(
     })
 }
 
-fn oauth2_request(
-    auth_type: &str,
-    parameters: &serde_json::Value,
+fn oauth2_request<'a>(
+    auth: &'a OAuth,
     material: Option<&str>,
     refresh_token: Option<&str>,
-) -> Result<Oauth2Request, ConnectionError> {
-    if auth_type == "oauth2_client_credentials_jwt" {
-        jwt::request(parameters, material, chrono::Utc::now().timestamp())
-    } else {
-        Oauth2Request::credentials(auth_type, parameters, material, refresh_token)
+) -> Result<Oauth2Request<'a>, ConnectionError> {
+    let unavailable = |_| ConnectionError::CredentialUnavailable;
+    match auth {
+        OAuth::ClientAssertion(parameters) => jwt::request(
+            parameters.as_ref().map_err(unavailable)?,
+            material,
+            chrono::Utc::now().timestamp(),
+        ),
+        OAuth::ClientCredentials(parameters) | OAuth::AuthorizationCode(parameters) => {
+            Oauth2Request::credentials(
+                parameters.as_ref().map_err(unavailable)?,
+                material,
+                refresh_token,
+            )
+        }
     }
 }
 
@@ -248,42 +308,34 @@ pub(crate) async fn token_endpoint(
     transport: &HttpTransport,
 ) -> Result<AuthorityDecision, AuthorityError> {
     let (authority, target, endpoint) = bound_oauth_token(connection, token_authority, token_url)?;
-    let mut decision = resolve_http_request(
-        &authority,
-        &target,
-        transport.host_policy(),
-        &|address| network_policy::allows(transport.addresses(), address),
-        &TokioDnsResolver,
-    )
-    .await?;
+    let mut decision = resolve(transport, &authority, &target).await?;
     decision.logical_url = endpoint;
     Ok(decision)
 }
 
-fn reserved_header(name: &hyper::header::HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "host"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "keep-alive"
-            | "te"
-            | "trailer"
-            | "upgrade"
-            | "proxy-connection"
-            | "proxy-authorization"
-            | "idempotency-key"
-            | "x-http-method-override"
-            | "x-http-method"
+async fn resolve(
+    transport: &HttpTransport,
+    authority: &HttpConnectionAuthority,
+    target: &CanonicalHttpTarget,
+) -> Result<AuthorityDecision, AuthorityError> {
+    resolve_http_request(
+        authority,
+        target,
+        transport.host_policy(),
+        &|address| network_policy::allows(transport.addresses(), address),
+        &TokioDnsResolver {
+            deadline: transport.deadline(),
+            invocation: transport.invocation(),
+        },
     )
+    .await
 }
 
 fn outbound_headers(
     request: &Request,
-    credentials: HashMap<String, String>,
-) -> Result<hyper::header::HeaderMap, ConnectionError> {
-    let mut headers = hyper::header::HeaderMap::new();
+    credentials: HeaderMap,
+) -> Result<HeaderMap, ConnectionError> {
+    let mut headers = HeaderMap::new();
     for header in &request.headers {
         let name = hyper::header::HeaderName::from_bytes(header.name.as_bytes())
             .map_err(|_| ConnectionError::AuthorityDenied)?;
@@ -297,13 +349,7 @@ fn outbound_headers(
             .map_err(|_| ConnectionError::AuthorityDenied)?;
         headers.append(name, value);
     }
-    for (name, value) in credentials {
-        let name = hyper::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| ConnectionError::CredentialUnavailable)?;
-        let value = hyper::header::HeaderValue::from_str(&value)
-            .map_err(|_| ConnectionError::CredentialUnavailable)?;
-        headers.insert(name, value);
-    }
+    headers.extend(credentials);
     if let Some(key) = &request.idempotency_key {
         let value =
             hyper::header::HeaderValue::from_str(key).map_err(|_| ConnectionError::Incompatible)?;
@@ -342,22 +388,8 @@ impl opentelemetry::propagation::Injector for TraceContextHeaders<'_> {
     }
 }
 
-/// [12.6] Put the running `wamn.connection_http` span on the wire.
-///
-/// Without this the only traceparent leaving the process was whatever the guest
-/// happened to forward, so a downstream service parented to the host's caller
-/// and never saw the effect at all.
-///
-/// The span is read through `tracing`, never `opentelemetry::global::tracer`:
-/// the runtime's `initialize_observability` installs a `tracing-opentelemetry`
-/// layer and a propagator but NO global tracer provider, so the global tracer
-/// silently answers with a no-op span.
-///
-/// Public because the `trace-test` condition drives THIS function rather than a
-/// copy of it (`wamn-k9ea`): the condition's whole assertion is that what crosses the
-/// process boundary is what production injects, so a reimplementation there
-/// does not test this one.
-pub fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
+/// Use the propagator to add the current `tracing` span's context to the headers.
+fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
     let context = tracing::Span::current().context();
@@ -366,17 +398,32 @@ pub fn inject_trace_context(headers: &mut hyper::header::HeaderMap) {
     });
 }
 
-async fn fetch_health_token(
-    transport: &HttpTransport,
-    decision: AuthorityDecision,
-    request: &Oauth2Request,
-) -> Result<Oauth2Token, ConnectionError> {
-    request
-        .send(&crate::oauth::Transport {
-            http: transport,
-            decision,
-        })
-        .await
+/// A refusal from a candidate HTTP connection test.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HealthError {
+    NeedsAuthorizedToken,
+    Status(u16),
+    Unavailable,
+}
+
+impl std::fmt::Display for HealthError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsAuthorizedToken => formatter.write_str("needs an authorized token"),
+            Self::Status(status) => write!(formatter, "{status}"),
+            Self::Unavailable => formatter.write_str("HTTP health failed"),
+        }
+    }
+}
+
+impl std::error::Error for HealthError {}
+
+/// Refuse tests that require a token from an authorization callback.
+pub fn check_health_authentication(auth_type: &str) -> Result<(), HealthError> {
+    if auth_type == "oauth2_authorization_code" {
+        return Err(HealthError::NeedsAuthorizedToken);
+    }
+    Ok(())
 }
 
 /// Test candidate HTTP parameters without writing connection facts.
@@ -385,20 +432,17 @@ pub async fn health(
     parameters: &serde_json::Value,
     auth_type: &str,
     credential: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), HealthError> {
+    check_health_authentication(auth_type)?;
     async {
-        let authority = wamn_authority::connection_authority::parse_http_definition(parameters)?;
-        let url = url::Url::parse(authority.canonical_base_url())?;
-        anyhow::ensure!(url.scheme() == "https", "HTTP health requires TLS");
-        let (target, endpoint) = bound_http_target(&authority, authority.canonical_base_url())?;
-        let mut decision = resolve_http_request(
-            &authority,
-            &target,
-            transport.host_policy(),
-            &|address| network_policy::allows(transport.addresses(), address),
-            &TokioDnsResolver,
-        )
-        .await?;
+        let authority =
+            wamn_authority::connection_authority::parse_http_definition(parameters).ok()?;
+        if authority.authority().scheme() != HttpScheme::Https {
+            return None;
+        }
+        let (target, endpoint) =
+            bound_http_target(&authority, authority.canonical_base_url()).ok()?;
+        let mut decision = resolve(transport, &authority, &target).await.ok()?;
         decision.logical_url = endpoint;
         let request = Request {
             method: "HEAD".into(),
@@ -407,60 +451,63 @@ pub async fn health(
             body: None,
             idempotency_key: None,
         };
-        let auth = parameters
-            .get("auth")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        let headers = if matches!(
-            auth_type,
-            "oauth2_client_credentials" | "oauth2_client_credentials_jwt"
-        ) {
-            let token_request = oauth2_request(auth_type, &auth, credential, None)
-                .map_err(|_| anyhow::anyhow!("HTTP authentication unavailable"))?;
+        let auth = AuthType::parse(auth_type, parameters.get("auth")).ok()?;
+        let headers = if let AuthType::OAuth(
+            auth @ (OAuth::ClientCredentials(_) | OAuth::ClientAssertion(_)),
+        ) = &auth
+        {
+            let token_request = oauth2_request(auth, credential, None).ok()?;
             let token_decision = token_endpoint(
                 &authority,
-                token_request.token_authority.as_deref(),
-                &token_request.token_url,
+                token_request.token_authority,
+                token_request.token_url,
                 transport,
             )
-            .await?;
-            let token = fetch_health_token(transport, token_decision, &token_request)
+            .await
+            .ok()?;
+            let token = token_request
+                .exchange(&oauth::Transport {
+                    http: transport,
+                    decision: token_decision,
+                })
                 .await
-                .map_err(|_| anyhow::anyhow!("HTTP authentication unavailable"))?;
-            HashMap::from([(
-                "authorization".into(),
+                .ok()?;
+            authentication::credential_header(
+                AUTHORIZATION,
                 format!("Bearer {}", token.access_token),
-            )])
+            )
+            .ok()?
         } else {
-            authentication::headers(auth_type, &auth, credential, &request, &mut decision)
-                .map_err(|_| anyhow::anyhow!("HTTP authentication unavailable"))?
+            authentication::headers(&auth, credential, &request, &mut decision).ok()?
         };
-        let headers = outbound_headers(&request, headers)
-            .map_err(|_| anyhow::anyhow!("HTTP authentication unavailable"))?;
+        let headers = outbound_headers(&request, headers).ok()?;
         let mut outbound = hyper::Request::builder()
             .method("HEAD")
             .uri(decision.logical_url.as_ref())
-            .body(&[] as &[u8])?;
+            .body(Bytes::new())
+            .ok()?;
         *outbound.headers_mut() = headers;
-        let response = transport
-            .send_once(&decision, outbound)
-            .await
-            .map_err(|_| anyhow::anyhow!("HTTP health request failed"))?;
-        health_status(response.status().as_u16())
+        let response = transport.send_once(&decision, outbound).await.ok()?;
+        Some(response.status().as_u16())
     }
     .await
-    .map_err(|error: anyhow::Error| error.to_string())
+    .ok_or(HealthError::Unavailable)
+    .and_then(health_status)
 }
 
-fn health_status(status: u16) -> anyhow::Result<()> {
-    anyhow::ensure!(!matches!(status, 401 | 403 | 500..=599), "{status}");
-    Ok(())
+fn health_status(status: u16) -> Result<(), HealthError> {
+    if matches!(status, 401 | 403 | 500..=599) {
+        Err(HealthError::Status(status))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use wamn_connection::bound_http::Target;
 
@@ -469,7 +516,102 @@ mod tests {
     mod oauth2_tests;
     mod outside_call_tests;
 
-    /// The hash of the fixture workflow graph, the one the manifest carries.
+    #[test]
+    fn credential_validation_distinguishes_parameters_from_material() {
+        use CredentialValidationError::{Credential, Parameters};
+        use serde_json::json;
+
+        // This PEM contains only the RSA version field.
+        let unsigned_jwt_pem =
+            "-----BEGIN RSA PRIVATE KEY-----\nMAMCAQA=\n-----END RSA PRIVATE KEY-----\n";
+        jsonwebtoken::EncodingKey::from_rsa_pem(unsigned_jwt_pem.as_bytes())
+            .expect("the PEM fixture parses before signing");
+        let unsigned_jwt_material = json!({"private_key": unsigned_jwt_pem}).to_string();
+
+        for (auth_type, parameters, valid_parameters, invalid_material) in [
+            (
+                "api_key",
+                json!({"in": "header", "name": "host"}),
+                json!({"in": "header", "name": "x-api-key"}),
+                r#"{"key":"\n"}"#,
+            ),
+            (
+                "api_key",
+                json!({"in": "path", "name": "key"}),
+                json!({"in": "query", "name": "key"}),
+                r#"{"key":""}"#,
+            ),
+            (
+                "hmac",
+                json!({"algorithm": "sha1", "header": "x-signature"}),
+                json!({"algorithm": "sha256", "header": "x-signature"}),
+                r#"{"secret":""}"#,
+            ),
+            (
+                "aws_sigv4",
+                json!({"region": "region\n", "service": "s3"}),
+                json!({"region": "us-east-1", "service": "s3"}),
+                r#"{"access_key_id":"\n","secret_access_key":" "}"#,
+            ),
+            (
+                "oauth2_client_credentials",
+                json!({"client_id": "client", "token_url": "/token", "scopes": []}),
+                json!({"client_id": "client", "token_url": "https://oauth.example/token", "scopes": []}),
+                r#"{"client_secret":""}"#,
+            ),
+            (
+                "oauth2_authorization_code",
+                json!({
+                    "client_id": "client",
+                    "authorize_url": "https://oauth.example/authorize",
+                    "token_url": "/token",
+                    "scopes": [],
+                }),
+                json!({
+                    "client_id": "client",
+                    "authorize_url": "https://oauth.example/authorize",
+                    "token_url": "https://oauth.example/token",
+                    "scopes": [],
+                }),
+                r#"{"client_secret":""}"#,
+            ),
+            (
+                "oauth2_client_credentials_jwt",
+                json!({"client_id": "client", "token_url": "/token", "key_id": "test", "algorithm": "RS256"}),
+                json!({"client_id": "client", "token_url": "https://oauth.example/token", "key_id": "test", "algorithm": "RS256"}),
+                unsigned_jwt_material.as_str(),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_credential(auth_type, Some(&parameters), None),
+                    Err(Parameters)
+                ),
+                "{auth_type} parameters"
+            );
+            assert!(
+                matches!(
+                    validate_credential(auth_type, Some(&valid_parameters), Some(invalid_material)),
+                    Err(Credential)
+                ),
+                "{auth_type} material"
+            );
+        }
+
+        for auth_type in ["none", "http_basic"] {
+            assert!(
+                validate_credential(auth_type, None, None).is_ok(),
+                "{auth_type}"
+            );
+            assert!(
+                matches!(
+                    validate_credential(auth_type, None, Some("{}")),
+                    Err(Credential)
+                ),
+                "{auth_type} material"
+            );
+        }
+    }
 
     #[test]
     fn guest_headers_cannot_supply_transport_or_proxy_authority() {
@@ -490,7 +632,7 @@ mod tests {
                     }])
                 };
                 assert!(matches!(
-                    outbound_headers(&request, HashMap::new()),
+                    outbound_headers(&request, HeaderMap::new()),
                     Err(ConnectionError::AuthorityDenied)
                 ));
             }
@@ -508,7 +650,7 @@ mod tests {
                 },
             ])
         };
-        let headers = outbound_headers(&request, HashMap::new()).unwrap();
+        let headers = outbound_headers(&request, HeaderMap::new()).unwrap();
         assert!(!headers.contains_key("x-http-method"));
         assert!(!headers.contains_key("x-http-method-override"));
         assert_eq!(request.method, "POST");
@@ -549,7 +691,7 @@ mod tests {
                     })
                     .collect(),
             );
-            let headers = outbound_headers(&request, HashMap::new()).unwrap();
+            let headers = outbound_headers(&request, HeaderMap::new()).unwrap();
             assert!(!headers.contains_key("tracestate"));
             let fields: HashMap<String, String> = headers
                 .iter()
@@ -572,12 +714,15 @@ mod tests {
 #[cfg(test)]
 mod connection_mode_tests {
     #[test]
-    fn health_accepts_only_the_ruled_statuses() {
+    fn health_refuses_auth_and_server_error_statuses() {
         for status in [200, 204, 301, 400, 404, 429] {
             super::health_status(status).unwrap();
         }
         for status in [401, 403, 500, 503, 599] {
-            super::health_status(status).expect_err("unhealthy status");
+            assert_eq!(
+                super::health_status(status),
+                Err(super::HealthError::Status(status))
+            );
         }
     }
 }

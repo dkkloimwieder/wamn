@@ -1,61 +1,51 @@
 use std::cell::Cell;
 
 use wamn_authentication::administration::AppTarget;
-use wamn_identity::identity::{create_user, org};
+use wamn_identity::identity::{create_or_reuse_user, org};
+use wamn_identity_protocol::records::MemberGrants;
 use wamn_platform_install::provision_org::create_org_control_login;
-use wamn_platform_install::provision_system::SYSTEM_DATABASE;
+use wamn_registry::name::SYSTEM_DATABASE;
+use wamn_test_infrastructure::database::PASSWORD;
 use wamn_test_infrastructure::identity as common;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn maintenance_copies_current_authority_past_an_unreachable_database() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let mut cluster = wamn_postgres::connect(postgres.admin_url()).await?;
-    // CloudNativePG creates the apply group before system installation.
-    sqlx::raw_sql("CREATE ROLE wamn_apply NOLOGIN NOINHERIT")
-        .execute(&mut cluster)
-        .await?;
     let system = common::system(&postgres).await;
     let mut authority = wamn_postgres::connect(system.as_str()).await?;
     let org = "fill".parse()?;
     let project = "fixture".parse()?;
     let prod = "prod".parse()?;
-    let control = create_org_control_login(&mut authority, &org, SYSTEM_DATABASE).await?;
+    let control = create_org_control_login(&mut authority, &org).await?;
     let control =
         postgres.database_url(SYSTEM_DATABASE, control.login.as_str(), &control.password)?;
     let control = wamn_postgres::pool(control.as_str(), 1).await?;
-    let actor = wamn_identity_protocol::PlatformComponent::Provisioning.principal_id();
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut authority,
+        &wamn_identity_protocol::PlatformComponent::Provisioning.principal_name(),
+    )
+    .await?;
     let mut tx = common::transaction(&mut authority, &actor, "admin:project-authority").await?;
     sqlx::raw_sql(
         "INSERT INTO registry.project (org,id) VALUES ('fill','fixture');
          SELECT registry.provision_env('fill','dev');
          SELECT registry.provision_env('fill','prod');
-         INSERT INTO registry.project_env (org,project,env,secret_name,instance_suffix)
-         VALUES ('fill','fixture','dev','secret-dev','aaaaaaa1'),
-                ('fill','fixture','prod','secret-prod','aaaaaaa2');",
+         INSERT INTO registry.project_env (org,project,env,instance_suffix)
+         VALUES ('fill','fixture','dev','aaaaaaa1'),
+                ('fill','fixture','prod','aaaaaaa2');",
     )
     .execute(&mut *tx)
     .await?;
-    let member = *create_user(
-        &mut tx,
-        "member@example.invalid",
-        "member@example.invalid",
-        "Member",
-    )
-    .await?
-    .id();
-    org::activate_org_membership(&mut tx, &member, &org).await?;
+    let member = create_or_reuse_user(&mut tx, "member@example.invalid", "Member")
+        .await?
+        .principal_id;
+    org::invite_member(&mut tx, &member, &org, &MemberGrants::default()).await?;
     org::grant_project_admin(&mut tx, &member, &org, &project).await?;
     tx.commit().await?;
 
     let database = common::project(&postgres, "fixture_prod").await;
     let mut target = wamn_postgres::connect(database.as_str()).await?;
-    sqlx::raw_sql(
-        "CREATE ROLE wamn_platform_login LOGIN IN ROLE wamn_platform PASSWORD 'test-only';
-         GRANT CONNECT ON DATABASE fixture_prod TO wamn_platform_login;",
-    )
-    .execute(&mut target)
-    .await?;
     let issuer = "https://identity.example.invalid";
     wamn_env::env_fill::fill(
         &mut authority,
@@ -86,21 +76,27 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     tx.commit().await?;
 
     // The pass sees dev first. This database does not exist on the live server.
-    let dev_login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, "test-only")?;
-    let prod_login =
-        postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, "test-only")?;
+    let dev_login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let prod_login = postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
     let attempted_dev = Cell::new(false);
-    super::identities(&control, &org, issuer, |triple, _| {
-        let url = match triple.env.as_str() {
-            "dev" => {
-                attempted_dev.set(true);
-                &dev_login
-            }
-            "prod" => &prod_login,
-            _ => panic!("unexpected fixture environment"),
-        };
-        std::future::ready((triple, url.as_str().parse().map_err(anyhow::Error::from)))
-    })
+    super::identities(
+        &control,
+        &org,
+        issuer,
+        &mut super::HistoryPositions::default(),
+        |triple, instance| {
+            let url = match triple.env.as_str() {
+                "dev" => {
+                    attempted_dev.set(true);
+                    &dev_login
+                }
+                "prod" => &prod_login,
+                _ => panic!("unexpected fixture environment"),
+            };
+            let login = url.as_str().parse().map_err(anyhow::Error::from);
+            std::future::ready((triple, instance, login))
+        },
+    )
     .await?;
     assert!(attempted_dev.get());
 
@@ -112,5 +108,92 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     .fetch_all(&mut target)
     .await?;
     assert_eq!(roles, [authored_role]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn retention_deletes_only_values_with_a_successor_at_least_five_minutes_old()
+-> anyhow::Result<()> {
+    use uuid::Uuid;
+    use wamn_connection::connection_credentials::read_encrypted_credential;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_test_infrastructure::database;
+
+    let database = database::project().await?;
+    let mut admin = database.admin().await?;
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    let connection: Uuid = sqlx::query_scalar(
+        "INSERT INTO platform.connection
+             (name,integration_type,auth_type,target_id,active_generation,service_principal_id)
+         VALUES ('retention','http','api_key',uuidv7(),4,uuidv7()) RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE platform.connection_generation DISABLE TRIGGER wamn_record_history_stamp",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let [expired, recent, active] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    sqlx::query(
+        "WITH credentials AS (
+             INSERT INTO platform.credential(id,connection_id)
+             SELECT unnest(ARRAY[$2,$3,$4]::uuid[]),$1 RETURNING id
+         )
+         INSERT INTO platform.credential_value(credential_id,ciphertext,nonce,wrapped_key,key_id)
+         SELECT id,'','','','fixture' FROM credentials",
+    )
+    .bind(connection)
+    .bind(expired)
+    .bind(recent)
+    .bind(active)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO platform.connection_generation
+             (connection_id,generation,credential_id,created_at,created_by)
+         SELECT $1,generation,credential,now() - age,wamn_authority.current_principal_id()
+         FROM (VALUES (1,$2::uuid,interval '20 minutes'),(2,$2,interval '15 minutes'),
+                      (3,$3,interval '6 minutes'),(4,$4,interval '4 minutes')) generations(generation,credential,age)",
+    )
+    .bind(connection)
+    .bind(expired)
+    .bind(recent)
+    .bind(active)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE platform.connection_generation ENABLE TRIGGER wamn_record_history_stamp",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let login = database.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let mut platform = wamn_postgres::connect(login.as_str()).await?;
+    super::prune_identities(&mut platform).await?;
+
+    assert!(
+        read_encrypted_credential(&mut platform, expired)
+            .await?
+            .is_none()
+    );
+    assert!(
+        read_encrypted_credential(&mut platform, recent)
+            .await?
+            .is_some()
+    );
+    assert!(
+        read_encrypted_credential(&mut platform, active)
+            .await?
+            .is_some()
+    );
+    let retained: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM platform.credential WHERE id=$1)")
+            .bind(expired)
+            .fetch_one(&mut platform)
+            .await?;
+    assert!(retained);
     Ok(())
 }

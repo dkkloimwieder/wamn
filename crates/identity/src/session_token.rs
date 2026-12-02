@@ -1,11 +1,11 @@
 //! RFC 9068 access-token claims and signing.
 
 use std::{
-    fmt,
+    fmt, io,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use wamn_identity_protocol::records::AccessTokenClaims;
+use wamn_identity_protocol::records::{AccessTokenClaims, WEB_CLIENT_ID};
 
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType};
 
@@ -40,10 +40,7 @@ impl fmt::Debug for IssuedSessionToken {
 }
 
 /// Bound signing to the original validation start, never the resume time.
-pub fn signing_times(
-    validation_started_at: i64,
-    signing_at: i64,
-) -> Result<(i64, i64), IdentityError> {
+fn signing_times(validation_started_at: i64, signing_at: i64) -> Result<(i64, i64), IdentityError> {
     let expires_at = validation_started_at
         .checked_add(MAXIMUM_LIFETIME)
         .ok_or_else(refused)?;
@@ -58,7 +55,7 @@ pub fn validate_claims(claims: &AccessTokenClaims) -> Result<(), IdentityError> 
     if claims.iss.trim().is_empty()
         || claims.aud.is_empty()
         || claims.jti.is_empty()
-        || claims.client_id != "wamn-web"
+        || claims.client_id != WEB_CLIENT_ID
     {
         return Err(refused());
     }
@@ -73,7 +70,7 @@ pub fn sign_session_token(
     kid: &str,
     key: &jsonwebtoken::EncodingKey,
 ) -> Result<IssuedSessionToken, IdentityError> {
-    let now = unix_seconds()?;
+    let now = unix_seconds().map_err(|_| refused())?;
     (claims.iat, claims.exp) = signing_times(validation_started_at, now)?;
     if let Some(deadline) = absolute_expiry {
         claims.exp = claims.exp.min(deadline);
@@ -86,19 +83,24 @@ pub fn sign_session_token(
     header.kid = Some(kid.into());
     let token = jsonwebtoken::encode(&header, &claims, key).map_err(|_| corrupt_key())?;
     // A delayed commit must not deliver an already-expired exchange result.
-    if unix_seconds()? >= claims.exp {
+    if unix_seconds().map_err(|_| refused())? >= claims.exp {
         return Err(refused());
     }
     Ok(IssuedSessionToken { token, claims })
 }
 
-fn unix_seconds() -> Result<i64, IdentityError> {
+/// Read the current Unix time in whole seconds.
+///
+/// # Errors
+///
+/// Returns an error if the time precedes the Unix epoch or exceeds `i64`.
+pub fn unix_seconds() -> io::Result<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| refused())?
+        .map_err(io::Error::other)?
         .as_secs()
         .try_into()
-        .map_err(|_| refused())
+        .map_err(io::Error::other)
 }
 
 fn refused() -> IdentityError {
@@ -110,4 +112,25 @@ pub fn corrupt_key() -> IdentityError {
         IdentityErrorType::CorruptData,
         "stored session signing key is invalid",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signing_times;
+
+    #[test]
+    fn delayed_signing_keeps_original_deadline_and_refuses_late_results() {
+        assert_eq!(signing_times(1000, 1000).unwrap(), (1000, 1900));
+        assert_eq!(signing_times(1000, 1800).unwrap(), (1800, 1900));
+        assert_eq!(signing_times(1000, 1899).unwrap(), (1899, 1900));
+        for (started, now) in [
+            (1000, 1900),
+            (1000, 1901),
+            (1000, 999),
+            (i64::MAX, i64::MAX),
+            (-1, 0),
+        ] {
+            assert!(signing_times(started, now).is_err());
+        }
+    }
 }

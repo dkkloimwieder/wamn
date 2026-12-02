@@ -1,7 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Breadcrumbs, DropdownMenu, Theme } from "@wfe/components";
-import { SidebarContextSwitcher } from "@wfe/components/layout";
 import { ControlNavigation } from "./control-navigation";
 import type { Transport } from "@wamn/web-runtime";
 import { defineShell, ShellView } from "@wfe/shell";
@@ -13,29 +12,17 @@ import type { ScreenProps, ShellSection } from "./shell";
 export default function Layout(props: {
   title: string;
   aud: string;
-  org: string;
-  mount?: string | undefined;
   sections: readonly ShellSection[];
   holds: ScreenProps["holds"];
   address: Address;
   controlMine?: ScreenProps["controlMine"];
   transport: Transport;
   signOut: () => Promise<void>;
+  signOutError?: string;
   routes: readonly ShellSection[];
 }): JSX.Element {
-  const app = () => {
-    if (props.mount === undefined) return undefined;
-    const [, project, name] = props.mount.split("/");
-    return { project: project!, name: name! };
-  };
-  const projectPath = () => `/urn:wamn:org:${props.org}/projects/${encodeURIComponent(app()!.project)}`;
-  const base = () => props.mount ?? `/${props.aud}/`;
-  const follow = (path: string, close?: () => void) => (event: MouseEvent) => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    props.address.navigate(path);
-    close?.();
-  };
+  const root = () => `/${props.aud}`;
+  const base = () => `${root()}/`;
   const path = () => props.address.url().pathname.slice(base().length);
   const selected = createMemo(() => {
     for (const section of props.routes)
@@ -43,7 +30,7 @@ export default function Layout(props: {
         const params = matchPath(route.path, path());
         if (!params || !props.holds(route.operation, params.project)) continue;
         params.aud = props.aud;
-        return { route, home: section.screens[0], params };
+        return { route, params };
       }
     return undefined;
   });
@@ -72,46 +59,21 @@ export default function Layout(props: {
           </NavigationLink>
         </Page>
       );
-    const { route, home, params } = current;
-    const open = (path: string) => props.address.navigate(`${base()}${path}`, false, true);
-    const close = () =>
-      window.history.state?.opened === true
-        ? window.history.back()
-        : props.address.navigate(
-            `${base()}${home && props.holds(home.operation) ? home.path : (props.sections[0]?.screens[0]?.path ?? "")}`,
-            true,
-          );
+    const { route, params } = current;
     return (
       <route.component
-        actions={(route.actions ?? [])
-          .filter((action) => props.holds(action.operation))
-          .map((action) => ({
-            ...action,
-            path: action.path.replace(/:(\w+)/g, (_, name: string) => encodeURIComponent(params[name] ?? "")),
-          }))}
         transport={props.transport}
         holds={(operation, project) => props.holds(operation, project ?? params.project)}
         controlMine={props.controlMine}
         params={params}
         search={queryValues(props.address.url().searchParams)}
-        open={open}
-        close={close}
+        open={(path) => props.address.navigate(`${base()}${path}`)}
       />
     );
   }
-  const roleName = () => (app() ? selected()?.params.role : undefined);
-  const rolePath = () => `${base()}administration/roles/${encodeURIComponent(roleName()!)}`;
   const scroll = () => selected()?.route.scroll ?? "main";
   const breadcrumbs = () => {
-    const root = props.mount ?? `/${props.aud}`;
-    const config = app();
-    const entries = config
-      ? [
-          { label: props.org, href: `/urn:wamn:org:${props.org}/projects` },
-          { label: config.project, href: projectPath() },
-          { label: config.name, href: root },
-        ]
-      : [{ label: props.title, href: root }];
+    const entries = [{ label: props.title, href: root() }];
     const parts = path().split("/").filter(Boolean);
     const routes = props.sections.flatMap((section) => [...section.screens, ...(section.routes ?? [])]);
     const selected = routes.find((route) => matchPath(route.path, parts.join("/")));
@@ -137,7 +99,7 @@ export default function Layout(props: {
         const params = matchPath(route.path, path)!;
         entries.push({
           label: label ?? params[segment.slice(1)] ?? parts[index]!,
-          href: `${base()}${path}${config && segment === ":role" ? "/permissions" : ""}`,
+          href: `${base()}${path}`,
         });
       } else if (index === parts.length - 1) {
         entries.push({ label: "No page here", href: `${base()}${path}` });
@@ -155,7 +117,7 @@ export default function Layout(props: {
             route: () => props.address.url().pathname,
             href: (route) => route,
             views: { page: Destination },
-            onAudienceChange: () => props.address.navigate(props.mount ?? `/${props.aud}`),
+            onAudienceChange: () => props.address.navigate(root()),
             onNavigate: props.address.navigate,
           }}
           style={{ height: "100dvh" }}
@@ -176,9 +138,14 @@ export default function Layout(props: {
                             <Breadcrumbs.Current data-ui-text="system">{entry.label.toUpperCase()}</Breadcrumbs.Current>
                           }
                         >
-                          <Breadcrumbs.Link href={entry.href} onClick={follow(entry.href)} data-ui-text="system">
+                          <NavigationLink
+                            as={Breadcrumbs.Link}
+                            href={entry.href}
+                            navigate={props.address.navigate}
+                            data-ui-text="system"
+                          >
                             {entry.label.toUpperCase()}
-                          </Breadcrumbs.Link>
+                          </NavigationLink>
                         </Show>
                       </Breadcrumbs.Item>
                     )}
@@ -186,6 +153,7 @@ export default function Layout(props: {
                 </Breadcrumbs.List>
               </Breadcrumbs>
               <div class="ui-dashboard-header-actions">
+                <Show when={props.signOutError}>{(text) => <p role="alert">{text()}</p>}</Show>
                 <DropdownMenu>
                   <DropdownMenu.Trigger aria-label="User menu">
                     User
@@ -203,116 +171,18 @@ export default function Layout(props: {
             </>
           }
           navigation={
-            props.sections.length
+            props.sections.length && props.controlMine
               ? (navigation) => (
-                  <Show
-                    when={
-                      props.controlMine &&
-                      props.sections.some((section) =>
-                        section.screens.some((screen) => screen.path === "projects" || screen.path === "users"),
-                      )
-                    }
-                    fallback={
-                      <div class="ui-dashboard-menu">
-                        <Show when={app()}>
-                          {(config) => (
-                            <SidebarContextSwitcher
-                              value={
-                                roleName()
-                                  ? { id: rolePath(), kind: "Role", name: roleName()! }
-                                  : {
-                                      id: base(),
-                                      kind: "Application",
-                                      name: `${config().project}/${config().name}`,
-                                    }
-                              }
-                              options={[]}
-                              parent={
-                                roleName()
-                                  ? {
-                                      id: `${base()}administration/roles`,
-                                      kind: "Application",
-                                      name: `${config().project}/${config().name}`,
-                                    }
-                                  : { id: projectPath(), kind: "Project", name: config().project }
-                              }
-                              compact={navigation.compact()}
-                              onValueChange={(context) => {
-                                props.address.navigate(context.id);
-                                navigation.close();
-                              }}
-                            />
-                          )}
-                        </Show>
-                        <Show
-                          when={!roleName()}
-                          fallback={
-                            <For
-                              each={[
-                                { path: "permissions", label: "Permissions" },
-                                { path: "users", label: "Users" },
-                              ]}
-                            >
-                              {(item) => (
-                                <a
-                                  href={`${rolePath()}/${item.path}`}
-                                  data-ui-text="system"
-                                  aria-current={
-                                    props.address.url().pathname === `${rolePath()}/${item.path}` ||
-                                    props.address.url().pathname.startsWith(`${rolePath()}/${item.path}/`) ||
-                                    (item.path === "permissions" && props.address.url().pathname === rolePath())
-                                      ? "page"
-                                      : undefined
-                                  }
-                                  onClick={follow(`${rolePath()}/${item.path}`, navigation.close)}
-                                >
-                                  {item.label}
-                                </a>
-                              )}
-                            </For>
-                          }
-                        >
-                          <For each={props.sections}>
-                            {(section) => (
-                              <For each={section.screens}>
-                                {(item) => (
-                                  <a
-                                    href={`${base()}${item.path}`}
-                                    data-ui-text="system"
-                                    aria-current={
-                                      props.address.url().pathname === `${base()}${item.path}` ||
-                                      props.address.url().pathname.startsWith(`${base()}${item.path}/`) ||
-                                      (item === section.screens[0] &&
-                                        section.routes?.some((route) => {
-                                          const params = matchPath(route.path, path());
-                                          return params && props.holds(route.operation, params.project);
-                                        }))
-                                        ? "page"
-                                        : undefined
-                                    }
-                                    onClick={follow(`${base()}${item.path}`, navigation.close)}
-                                  >
-                                    {section.screens.length === 1 ? section.label : `${section.label}: ${item.label}`}
-                                  </a>
-                                )}
-                              </For>
-                            )}
-                          </For>
-                        </Show>
-                      </div>
-                    }
-                  >
-                    <ControlNavigation
-                      org={props.title}
-                      aud={props.aud}
-                      mine={props.controlMine!}
-                      holds={props.holds}
-                      params={selected()?.params ?? {}}
-                      address={props.address}
-                      transport={props.transport}
-                      navigation={navigation}
-                    />
-                  </Show>
+                  <ControlNavigation
+                    org={props.title}
+                    aud={props.aud}
+                    mine={props.controlMine!}
+                    holds={props.holds}
+                    params={selected()?.params ?? {}}
+                    address={props.address}
+                    transport={props.transport}
+                    navigation={navigation}
+                  />
                 )
               : false
           }

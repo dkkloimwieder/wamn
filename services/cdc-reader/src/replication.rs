@@ -12,15 +12,25 @@ use pg_walstream::{
     RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData, StreamingMode,
 };
 use postgres_protocol::escape::escape_identifier;
-use sqlx::{ConnectOptions as _, Connection as _, Row as _};
+use sqlx::{
+    ConnectOptions as _, Connection as _, PgConnection, Row as _, postgres::PgConnectOptions,
+};
 use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
-use wamn_event::{Image, Op, UnavailableColumn};
+use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
+use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
+use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
+
+const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
+const FEEDBACK_INTERVAL: Duration = Duration::from_secs(5);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
-    connection: String,
+    options: PgConnectOptions,
+    replication_url: String,
     name: String,
     last_advance_ms: AtomicI64,
 }
@@ -35,8 +45,8 @@ impl fmt::Debug for ReplicationSource {
 
 impl ReplicationSource {
     /// Wait for the provisioned replication position and prepare its connection.
-    pub async fn prepare(input: &str, name: String) -> anyhow::Result<Self> {
-        let options = wait_for_replication(input, &name).await?;
+    pub async fn prepare(config: &ConnectionConfig, name: String) -> anyhow::Result<Self> {
+        let options = wait_for_replication(config, &name).await?;
         let mut input = options.to_url_lossy();
         // SQLx adds a certificate-file prefix and a statement-cache setting.
         // The replication client expects libpq connection options.
@@ -60,10 +70,15 @@ impl ReplicationSource {
             input.set_query(Some(&query.replace('+', "%20")));
         }
         Ok(Self {
-            connection: input.into(),
+            options,
+            replication_url: input.into(),
             name,
             last_advance_ms: AtomicI64::new(0),
         })
+    }
+
+    async fn connect(&self) -> anyhow::Result<PgConnection> {
+        wamn_postgres::connect(ConnectionInput::Options(Box::new(self.options.clone()))).await
     }
 
     pub fn name(&self) -> &str {
@@ -71,20 +86,12 @@ impl ReplicationSource {
     }
 
     /// Monitor WAL retention on a separate query connection until cancelled.
-    pub fn start_monitor(
-        self: &Arc<Self>,
-        interval: Duration,
-        warn_minimum: i64,
-        token: CancellationToken,
-    ) {
+    pub fn start_monitor(self: &Arc<Self>, token: CancellationToken) {
         self.note_progress();
-        if interval.is_zero() {
-            return;
-        }
         let source = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                if let Err(error) = poll_retention(&source, warn_minimum).await {
+                if let Err(error) = poll_retention(&source).await {
                     tracing::warn!(
                         target: "wamn::event_reader",
                         { "slot" = %source.name, error = %error },
@@ -93,7 +100,7 @@ impl ReplicationSource {
                 }
                 tokio::select! {
                     () = token.cancelled() => return,
-                    () = tokio::time::sleep(interval) => {}
+                    () = tokio::time::sleep(RETENTION_POLL_INTERVAL) => {}
                 }
             }
         });
@@ -107,12 +114,9 @@ impl ReplicationSource {
     /// Open a session on the existing publication and replication position.
     pub async fn open(
         &self,
-        feedback_interval: Duration,
         token: CancellationToken,
     ) -> Result<ReplicationSession<'_>, SessionFailure> {
-        open_session(self, feedback_interval, token)
-            .await
-            .map_err(session_failure)
+        open_session(self, token).await.map_err(session_failure)
     }
 }
 
@@ -208,10 +212,11 @@ impl ReplicationInput for ReplicationSession<'_> {
                 EventType::Begin {
                     transaction_id,
                     commit_timestamp,
-                    ..
+                    final_lsn,
                 } => ReplicationFrame::Begin {
                     txid: transaction_id,
                     commit_ts: commit_timestamp,
+                    commit_lsn: final_lsn.value(),
                 },
                 EventType::Commit {
                     commit_lsn,
@@ -307,7 +312,7 @@ impl ReplicationInput for ReplicationSession<'_> {
         schema: &str,
         relation_oid: u32,
     ) -> Result<RelationClassification, SessionFailure> {
-        resolve_relation_classification(&self.source.connection, schema, relation_oid)
+        resolve_relation_classification(self.source, schema, relation_oid)
             .await
             .map_err(session_failure)
     }
@@ -316,7 +321,7 @@ impl ReplicationInput for ReplicationSession<'_> {
         // pgoutput marks the replica identity, which can use a different index
         // from the primary key. It does not mark generated identity columns.
         let lookup = async {
-            let mut client = wamn_postgres::connect(&self.source.connection).await?;
+            let mut client = self.source.connect().await?;
             let columns = sqlx::query_scalar(
                 "SELECT attribute.attname::text FROM pg_catalog.pg_attribute AS attribute
                  WHERE attribute.attrelid = $1 AND attribute.attnum > 0 AND NOT attribute.attisdropped
@@ -331,12 +336,16 @@ impl ReplicationInput for ReplicationSession<'_> {
             .await?;
             anyhow::Ok(columns)
         };
-        lookup.await.map_err(|source| SessionFailure {
-            fate: SessionFate::Reopen,
-            source: source.context(format!(
-                "read CDC key columns for relation OID {relation_oid}"
-            )),
-        })
+        tokio::time::timeout(QUERY_TIMEOUT, lookup)
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten()
+            .map_err(|source| SessionFailure {
+                fate: SessionFate::Reopen,
+                source: source.context(format!(
+                    "read CDC key columns for relation OID {relation_oid}"
+                )),
+            })
     }
 
     fn decode_row(
@@ -396,14 +405,13 @@ fn classify(e: &ReplicationError) -> SessionFate {
 /// Resolve one WAL relation OID against the two closed package classifications:
 /// a publishable entity or an explicitly excluded internal relation.
 fn relation_classification_lookup_sql(schema: &str) -> String {
+    let schema = escape_identifier(schema);
     format!(
         "SELECT entity.package_id AS entity_package_id, entity.entity_id, \
                 excluded.package_id AS excluded_package_id, excluded.relation_id \
            FROM (SELECT $1::oid AS relation_oid) AS lookup \
-           LEFT JOIN {}.wamn_entity AS entity USING (relation_oid) \
-           LEFT JOIN {}.wamn_cdc_exclusion AS excluded USING (relation_oid)",
-        escape_identifier(schema),
-        escape_identifier(schema),
+           LEFT JOIN {schema}.{ENTITY_TABLE} AS entity USING (relation_oid) \
+           LEFT JOIN {schema}.{CDC_EXCLUSION_TABLE} AS excluded USING (relation_oid)",
     )
 }
 
@@ -414,26 +422,35 @@ const UNMAPPED_MANAGED_RELATION_REFUSAL: &str = "cdc-unmapped-managed-relation";
 const UNMAPPED_MANAGED_RELATION_REMEDY: &str =
     "reconcile the installed package relation classifications before resuming CDC publication";
 
-/// Resolve one relation OID to its package-owned CDC classification over a
-/// short-lived SQL connection (the CDC role's
-/// grants cover both maps). An absent row or map is a non-retryable typed refusal;
-/// connection/query failure remains transient and reopens the session.
+/// Resolve one relation OID to its package-owned CDC classification.
+/// The CDC role can read both maps through a short-lived SQL connection.
+/// A missing row or map returns a typed refusal.
+/// A connection or query timeout causes a session reopen.
 async fn resolve_relation_classification(
-    connection: &str,
+    source: &ReplicationSource,
     schema: &str,
     relation_oid: u32,
 ) -> Result<RelationClassification, ReplicationError> {
-    let mut client = wamn_postgres::connect(connection)
+    let lookup = async {
+        let mut client = source.connect().await.map_err(|e| {
+            ReplicationError::TransientConnection(format!("relation-map connect: {e}"))
+        })?;
+        Ok::<_, ReplicationError>(
+            sqlx::query(sqlx::AssertSqlSafe(relation_classification_lookup_sql(
+                schema,
+            )))
+            .bind(sqlx::postgres::types::Oid(relation_oid))
+            .fetch_one(&mut client)
+            .await,
+        )
+    };
+    match tokio::time::timeout(QUERY_TIMEOUT, lookup)
         .await
-        .map_err(|e| ReplicationError::TransientConnection(format!("relation-map connect: {e}")))?;
-
-    match sqlx::query(sqlx::AssertSqlSafe(relation_classification_lookup_sql(
-        schema,
-    )))
-    .bind(sqlx::postgres::types::Oid(relation_oid))
-    .fetch_one(&mut client)
-    .await
-    {
+        .map_err(|_| {
+            ReplicationError::TransientConnection(format!(
+                "CDC relation map lookup timed out for relation OID {relation_oid}"
+            ))
+        })?? {
         Ok(row) => {
             let entity_package = row
                 .try_get::<Option<String>, _>("entity_package_id")
@@ -443,7 +460,17 @@ async fn resolve_relation_classification(
                 .map_err(|error| {
                     ReplicationError::Config(format!("decode entity_package_id: {error}"))
                 })?;
-            let entity_id = row.get::<Option<String>, _>("entity_id");
+            let entity_id = row
+                .try_get::<Option<String>, _>("entity_id")
+                .map_err(|error| ReplicationError::Config(error.to_string()))?;
+            if entity_id
+                .as_deref()
+                .is_some_and(|id| !valid_subject_token(id))
+            {
+                return Err(ReplicationError::Config(format!(
+                    "invalid CDC entity ID for relation OID {relation_oid}"
+                )));
+            }
             let excluded_package = row
                 .try_get::<Option<String>, _>("excluded_package_id")
                 .map_err(|error| ReplicationError::Config(error.to_string()))?
@@ -452,7 +479,9 @@ async fn resolve_relation_classification(
                 .map_err(|error| {
                     ReplicationError::Config(format!("decode excluded_package_id: {error}"))
                 })?;
-            let excluded_relation = row.get::<Option<String>, _>("relation_id");
+            let excluded_relation = row
+                .try_get::<Option<String>, _>("relation_id")
+                .map_err(|error| ReplicationError::Config(error.to_string()))?;
             match (
                 entity_package,
                 entity_id,
@@ -496,16 +525,11 @@ async fn resolve_relation_classification(
     }
 }
 
-/// pgoutput text row → the envelope's column→value map. Values stay in text
-/// representation (string or null). The relation metadata identifies unchanged
-/// TOAST columns, which are already absent from `RowData`.
+/// Convert a pgoutput row to a map of column names to JSON strings or nulls.
+/// The relation metadata identifies unchanged TOAST columns omitted from `RowData`.
 ///
-/// The v3 wire carries each value as a JSON string, so it must be valid UTF-8.
-/// A non-UTF-8 value means the source database is not UTF-8-encoded — refuse it
-/// LOUDLY (a `Config` error, classified `Fatal`: non-retryable, the reader
-/// exits and PostgreSQL retains WAL) rather than corrupt it with a lossy `U+FFFD`
-/// substitution (R19). Postgres validates text on input, so a UTF-8 source
-/// never reaches this path; hitting it requires the operator to fix the encoding.
+/// A value with invalid UTF-8 causes a fatal configuration error.
+/// The reader exits and leaves the replication position unchanged.
 fn row_to_map(
     row: &RowData,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ReplicationError> {
@@ -516,9 +540,8 @@ fn row_to_map(
             other => {
                 let s = std::str::from_utf8(other.as_bytes()).map_err(|e| {
                     ReplicationError::Config(format!(
-                        "non-UTF-8 value in column {name} ({e}) — the v3 wire carries \
-                         pgoutput text as JSON strings; refusing rather than corrupting \
-                         it (R19). The source database encoding must be UTF-8."
+                        "non-UTF-8 value in column {name} ({e}). Change data capture requires \
+                         UTF-8 text. Check the source database encoding."
                     ))
                 })?;
                 serde_json::Value::String(s.to_owned())
@@ -530,13 +553,13 @@ fn row_to_map(
 }
 
 async fn wait_for_replication(
-    input: &str,
+    config: &ConnectionConfig,
     name: &str,
-) -> anyhow::Result<sqlx::postgres::PgConnectOptions> {
+) -> anyhow::Result<PgConnectOptions> {
     let timeout = Duration::from_secs(120);
     let wait = async {
-        let options = wamn_postgres::connect_options(input).await?;
-        let mut client = sqlx::PgConnection::connect_with(&options).await?;
+        let options = wamn_postgres::connect_options(config).await?;
+        let mut client = PgConnection::connect_with(&options).await?;
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
         )
@@ -561,26 +584,30 @@ async fn wait_for_replication(
 
 async fn open_session(
     source: &ReplicationSource,
-    feedback_interval: Duration,
     token: CancellationToken,
 ) -> Result<ReplicationSession<'_>, ReplicationError> {
-    let url =
-        replication_url(&source.connection).map_err(|e| ReplicationError::Config(e.to_string()))?;
+    let url = replication_url(&source.replication_url)
+        .map_err(|e| ReplicationError::Config(e.to_string()))?;
     let cfg = ReplicationStreamConfig::new(
         source.name.clone(),
         source.name.clone(),
         2,
-        // Off: whole transactions, post-commit, in commit order — nothing
-        // uncommitted is ever published (giant txns spill server-side).
+        // PostgreSQL sends only committed transactions and spills large ones
+        // to disk. Begin gives the reader the position for each event ID.
         StreamingMode::Off,
-        feedback_interval,
+        FEEDBACK_INTERVAL,
         Duration::from_secs(30),
         Duration::from_secs(30),
-        RetryConfig::default(),
+        RetryConfig {
+            max_attempts: 5,
+            initial_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+            multiplier: 2.0,
+            max_duration: Duration::from_secs(300),
+            jitter: true,
+        },
     )
-    // Deliver logical-decoding Message frames (the `wamn.causation` stamp the
-    // wamn:postgres plugin emits per run-owned txn — wamn-l5i9.12): off by
-    // default, so the reader must opt in for `drain` to see them.
+    // Deliver the `wamn.causation` message that the plugin emits before rows.
     .with_messages(true)
     .with_existing_slot_required(true);
     let mut stream = LogicalReplicationStream::new(&url, cfg).await?;
@@ -597,37 +624,28 @@ async fn open_session(
     })
 }
 
-/// WAL-retention headroom, derived from `pg_replication_slots` (E2
-/// backstop). The ladder maps onto Postgres' own `wal_status` semantics plus a
-/// `safe_wal_size` early-warning minimum so the alert fires BEFORE the status
-/// leaves `reserved`.
+/// WAL retention health from `pg_replication_slots`.
+/// A low `safe_wal_size` warns while `wal_status` is still `reserved`.
 #[derive(Debug, PartialEq, Eq)]
 enum RetentionHealth {
     /// `reserved` with headroom above the warn minimum.
     Healthy,
-    /// Still `reserved` but `safe_wal_size` fell below the warn minimum — the
-    /// early warning before the status degrades.
+    /// The remaining WAL budget is low or the retention status is unknown.
     HeadroomLow,
-    /// `extended`: past `max_wal_size`, retained only by `max_slot_wal_keep_size`.
+    /// `extended` means PostgreSQL retains WAL beyond `max_wal_size`.
     Extended,
-    /// `unreserved`: WAL may be removed at the next checkpoint — gap imminent.
+    /// `unreserved` means PostgreSQL can remove WAL at the next checkpoint.
     Unreserved,
-    /// `lost`: capture is invalidated — the v3 §11 capture-gap incident.
+    /// `lost` means the replication slot can no longer capture changes.
     Lost,
 }
 
-/// Map `wal_status` + `safe_wal_size` to a health level. A NULL/unknown
-/// status is treated conservatively as `HeadroomLow` (surfaced, never silently
-/// healthy). `safe_wal_size` is NULL once the status is not `reserved`, so the
-/// minimum test only applies on the `reserved` branch.
-fn classify_retention(
-    wal_status: &str,
-    safe_wal_size: Option<i64>,
-    warn_minimum_bytes: i64,
-) -> RetentionHealth {
+/// Classify WAL retention by `wal_status`.
+/// Check the `safe_wal_size` threshold while the status is `reserved`.
+fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> RetentionHealth {
     match wal_status {
         "reserved" => match safe_wal_size {
-            Some(n) if n < warn_minimum_bytes => RetentionHealth::HeadroomLow,
+            Some(n) if n < RETENTION_WARNING_MINIMUM_BYTES => RetentionHealth::HeadroomLow,
             _ => RetentionHealth::Healthy,
         },
         "extended" => RetentionHealth::Extended,
@@ -637,28 +655,30 @@ fn classify_retention(
     }
 }
 
-/// Seconds since the reader last advanced its confirmed LSN — the
-/// `confirmed_lsn_age_seconds` gauge (E2). Clamped at 0.
+/// Report whole seconds since the last confirmed position advance.
+/// Before the first confirmation, measure from monitor startup. The minimum is zero.
 fn confirmed_lsn_age_seconds(last_lsn_advance_ms: &AtomicI64) -> i64 {
     let last = last_lsn_advance_ms.load(Ordering::Relaxed);
     (chrono::Utc::now().timestamp_millis() - last).max(0) / 1000
 }
 
 /// Poll WAL retention over a query connection and emit its health and progress.
-async fn poll_retention(source: &ReplicationSource, warn_minimum: i64) -> anyhow::Result<()> {
-    let mut client = wamn_postgres::connect(source.connection.as_str())
+async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
+    let lookup = async {
+        let mut client = source.connect().await.context("slot-monitor connect")?;
+        sqlx::query(
+            "SELECT wal_status::text, safe_wal_size, \
+                 (pg_current_wal_lsn() - restart_lsn)::bigint \
+                 FROM pg_replication_slots WHERE slot_name = $1",
+        )
+        .bind(&source.name)
+        .fetch_optional(&mut client)
         .await
-        .context("slot-monitor connect")?;
-
-    let row = sqlx::query(
-        "SELECT wal_status::text, safe_wal_size, \
-             (pg_current_wal_lsn() - restart_lsn)::bigint \
-             FROM pg_replication_slots WHERE slot_name = $1",
-    )
-    .bind(&source.name)
-    .fetch_optional(&mut client)
-    .await
-    .context("slot-monitor query")?;
+        .context("slot-monitor query")
+    };
+    let row = tokio::time::timeout(QUERY_TIMEOUT, lookup)
+        .await
+        .context("WAL retention poll timed out")??;
     let confirmed_lsn_age_seconds = confirmed_lsn_age_seconds(&source.last_advance_ms);
     let Some(row) = row else {
         tracing::error!(
@@ -666,7 +686,7 @@ async fn poll_retention(source: &ReplicationSource, warn_minimum: i64) -> anyhow
             event = "CDC_SLOT_MISSING",
             "slot" = source.name.as_str(),
             confirmed_lsn_age_seconds,
-            "slot vanished under the reader — capture gap imminent (v3 §11)"
+            "replication slot missing. Start CDC capture gap recovery."
         );
         return Ok(());
     };
@@ -674,7 +694,7 @@ async fn poll_retention(source: &ReplicationSource, warn_minimum: i64) -> anyhow
     let safe_wal_size: Option<i64> = row.get(1);
     let lag_bytes: Option<i64> = row.get(2);
     let status = wal_status.as_deref().unwrap_or("unknown");
-    match classify_retention(status, safe_wal_size, warn_minimum) {
+    match classify_retention(status, safe_wal_size) {
         RetentionHealth::Healthy => tracing::info!(
             target: "wamn::event_reader", event = "cdc_slot_health", "slot" = source.name.as_str(), wal_status = status,
             slot_safe_wal_bytes = ?safe_wal_size, slot_wal_lag_bytes = ?lag_bytes,
@@ -696,12 +716,13 @@ async fn poll_retention(source: &ReplicationSource, warn_minimum: i64) -> anyhow
             target: "wamn::event_reader", event = "CDC_SLOT_WAL_UNRESERVED", "slot" = source.name.as_str(), wal_status = status,
             slot_safe_wal_bytes = ?safe_wal_size, slot_wal_lag_bytes = ?lag_bytes,
             confirmed_lsn_age_seconds,
-            "slot WAL no longer safe — invalidation imminent; fix JetStream, do NOT drop the slot (v3 §11)"
+            "PostgreSQL can remove WAL needed by the replication slot at the next checkpoint. \
+             Restore change capture and preserve the slot."
         ),
         RetentionHealth::Lost => tracing::error!(
             target: "wamn::event_reader", event = "CDC_SLOT_INVALIDATED", "slot" = source.name.as_str(), wal_status = status,
             confirmed_lsn_age_seconds,
-            "slot invalidated — capture GAP (v3 §11)"
+            "replication slot invalidated. Start CDC capture gap recovery."
         ),
     }
     Ok(())
@@ -763,7 +784,7 @@ mod tests {
             classify(&ReplicationError::TransientConnection("reset".into())),
             Reopen
         );
-        // Invalidation keywords win regardless of variant (v3 §11 incident).
+        // Invalidation messages classify the failure as a capture gap.
         assert_eq!(
             classify(&ReplicationError::ReplicationConnection(
                 "ERROR: this slot has been invalidated because of wal_removed".into()
@@ -780,10 +801,7 @@ mod tests {
 
     #[test]
     fn row_to_map_refuses_non_utf8_rather_than_corrupting() {
-        // A non-UTF-8 value (a non-UTF-8 source database) cannot be a JSON
-        // string on the frozen v3 wire. The reader REFUSES loudly — a `Config`
-        // error, classified `Fatal` (non-retryable) — instead of the old lossy
-        // `U+FFFD` substitution (R19).
+        // Invalid UTF-8 causes a fatal configuration error.
         let row = RowData::from_pairs(vec![
             ("id", ColumnValue::text("7")),
             (

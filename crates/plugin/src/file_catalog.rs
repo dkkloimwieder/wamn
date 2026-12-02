@@ -2,44 +2,154 @@
 
 use sqlx::Row as _;
 use uuid::Uuid;
-use wamn_blobstore::file_route::{
-    Exposure, FileError, FileExposure, FileInsert, FileRecord, FileRefusal, failed, refused,
-    valid_media_type,
-};
-use wamn_identity_protocol::{AuthorityClass, PrincipalId};
+use wamn_connection::connection_facts::ConnectionSource;
+use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::{AppName, ProjectId};
 
-use wamn_postgres::WamnPostgres;
+use wamn_postgres::{BoundIdentity, Object, WamnPostgres};
 
-use crate::operation_sql::administration_transaction;
+use crate::blobstore::file_route::{
+    Exposure, FileError, FileRefusal, failed, refused, valid_media_type,
+};
+use crate::operation_sql::{
+    administration_transaction, prepare_administration, run_administration_transaction,
+};
 
-const FILE_COLUMNS: &str =
-    "id::text, connection_id::text, media_type, size, exposure, url, blob_key";
+const FILE_COLUMNS: &str = "id::text, connection_id, media_type, size, exposure, url, blob_key";
 
-/// Hold a file's session lock on the configured platform login until drop.
+/// Metadata returned by the short catalog read.
+#[derive(Debug, Clone)]
+pub(crate) struct FileRecord {
+    pub(crate) id: Uuid,
+    pub(crate) connection_id: Uuid,
+    pub(crate) media_type: String,
+    pub(crate) size: i64,
+    pub(crate) exposure: Exposure,
+    pub(crate) url: Option<String>,
+    pub(crate) blob_key: String,
+}
+
+/// Metadata for the row inserted after an upload is staged.
+#[derive(Debug)]
+pub(crate) struct FileInsert<'a> {
+    pub(crate) id: Uuid,
+    pub(crate) app: &'a AppName,
+    pub(crate) connection_id: Uuid,
+    pub(crate) name: &'a str,
+    pub(crate) media_type: &'a str,
+    pub(crate) size: i64,
+    pub(crate) sha256: &'a wamn_digest::Digest,
+    pub(crate) blob_key: &'a str,
+}
+
+/// Exposure and URL to write for one file.
+#[derive(Debug)]
+pub(crate) struct FileExposure<'a> {
+    pub(crate) app: &'a AppName,
+    pub(crate) id: Uuid,
+    pub(crate) exposure: Exposure,
+    pub(crate) url: Option<&'a str>,
+}
+
+/// Holds the pooled platform session for a file mutation.
+#[derive(Debug)]
+pub(crate) struct FileLock {
+    connection: Option<Object>,
+    identity: BoundIdentity,
+    key: String,
+}
+
+/// Take the session lock before reading or changing the file.
 pub(crate) async fn lock(
     postgres: &WamnPostgres,
-    project: &wamn_registry::ProjectId,
-    id: uuid::Uuid,
-) -> Result<Box<dyn Send>, FileError> {
-    let (connection, policy) = postgres
-        .checkout_platform(project, AuthorityClass::Platform)
-        .await
-        .map_err(|error| failed("administration", anyhow::anyhow!(error.to_string())))?;
-    // A session lock must never return to a pool still holding its lock.
-    let mut connection = connection.detach();
-    sqlx::query("SELECT set_config('lock_timeout', $1, false)")
-        .bind(format!("{}ms", policy.statement_timeout_ms))
-        .execute(&mut connection)
+    project: &ProjectId,
+    principal: &PrincipalId,
+    operation: &CanonicalName,
+    id: Uuid,
+) -> Result<FileLock, FileError> {
+    let (connection, identity) = prepare_administration(postgres, project, principal, operation)
         .await
         .map_err(|error| failed("administration", error))?;
+    let mut lock = FileLock {
+        connection: Some(connection.into_connection()),
+        identity,
+        key: format!("wamn:file:{id}"),
+    };
+    // The platform pool sets statement_timeout, which also bounds the lock wait.
+    let connection = lock
+        .connection
+        .as_deref_mut()
+        .expect("file lock owns its session");
     sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-        .bind(format!("wamn:file:{id}"))
-        .execute(&mut connection)
+        .bind(&lock.key)
+        .execute(connection)
         .await
         .map_err(|error| failed("administration", error))?;
-    Ok(Box::new(connection))
+    Ok(lock)
+}
+
+impl FileLock {
+    /// Use the locked session for storage authority reads.
+    pub(crate) fn source(&mut self) -> ConnectionSource<'_> {
+        ConnectionSource::Session(
+            self.connection
+                .as_deref_mut()
+                .expect("file lock owns its session"),
+        )
+    }
+
+    /// Return the session after PostgreSQL confirms that it released the lock.
+    pub(crate) async fn unlock(mut self) {
+        let Some(connection) = self.connection.as_deref_mut() else {
+            return;
+        };
+        let result =
+            sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                .bind(&self.key)
+                .fetch_one(connection)
+                .await;
+        let connection = self.connection.take().expect("file lock owns its session");
+        if !matches!(result, Ok(true)) {
+            tracing::warn!(lock = %self.key, ?result, "file session unlock failed");
+            drop(connection.detach());
+        }
+    }
+
+    async fn transaction<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, FileError>,
+    ) -> Result<Result<T, FileError>, FileError> {
+        let connection = self
+            .connection
+            .as_deref_mut()
+            .expect("file lock owns its session");
+        let result = run_administration_transaction(connection, &self.identity, work).await;
+        if result.is_err()
+            && let Some(mut connection) = self.connection.take()
+        {
+            connection.close_on_drop();
+        }
+        result.map_err(|error| failed("catalog", error))
+    }
+
+    pub(crate) async fn record(
+        &mut self,
+        app: &AppName,
+        id: Uuid,
+    ) -> Result<FileRecord, FileError> {
+        self.transaction(async |client| read_record(client, app, id).await)
+            .await?
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Cancellation can leave the session locked or a transaction open.
+        if let Some(connection) = &mut self.connection {
+            connection.close_on_drop();
+        }
+    }
 }
 
 pub(crate) async fn record(
@@ -50,20 +160,28 @@ pub(crate) async fn record(
     app: &wamn_registry::AppName,
     id: Uuid,
 ) -> Result<FileRecord, FileError> {
-    let sql =
-        format!("SELECT {FILE_COLUMNS} FROM platform.file WHERE id = $1::text::uuid AND app = $2");
     administration_transaction(postgres, project, principal, operation, async |client| {
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id.to_string())
-            .bind(app.as_str())
-            .fetch_optional(client)
-            .await
-            .map_err(file_sql_error)?
-            .ok_or_else(|| refused(FileRefusal::NotFound, "file_id"))?;
-        decode_record(&row)
+        read_record(client, app, id).await
     })
     .await
     .map_err(|error| failed("catalog", error))?
+}
+
+async fn read_record(
+    client: &mut sqlx::PgConnection,
+    app: &AppName,
+    id: Uuid,
+) -> Result<FileRecord, FileError> {
+    let sql =
+        format!("SELECT {FILE_COLUMNS} FROM platform.file WHERE id = $1::text::uuid AND app = $2");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id.to_string())
+        .bind(app.as_str())
+        .fetch_optional(client)
+        .await
+        .map_err(file_sql_error)?
+        .ok_or_else(|| refused(FileRefusal::NotFound, "file_id"))?;
+    decode_record(&row)
 }
 
 pub(crate) async fn insert(
@@ -75,7 +193,7 @@ pub(crate) async fn insert(
 ) -> Result<(), FileError> {
     administration_transaction(postgres, project, principal, operation, async |client| {
         sqlx::query(
-            "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3::text::uuid,$4,$5,$6,$7,$8,'app')",
+            "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3,$4,$5,$6,$7,$8,'app')",
         )
         .bind(file.id.to_string())
         .bind(file.app.as_str())
@@ -94,15 +212,8 @@ pub(crate) async fn insert(
     .map_err(|error| failed("catalog", error))?
 }
 
-pub(crate) async fn delete(
-    postgres: &WamnPostgres,
-    project: &ProjectId,
-    principal: &PrincipalId,
-    operation: &CanonicalName,
-    app: &AppName,
-    id: Uuid,
-) -> Result<(), FileError> {
-    administration_transaction(postgres, project, principal, operation, async |client| {
+pub(crate) async fn delete(lock: &mut FileLock, app: &AppName, id: Uuid) -> Result<(), FileError> {
+    lock.transaction(async |client| {
         let deleted =
             sqlx::query("DELETE FROM platform.file WHERE id = $1::text::uuid AND app = $2")
                 .bind(id.to_string())
@@ -115,25 +226,18 @@ pub(crate) async fn delete(
         }
         Ok(())
     })
-    .await
-    .map_err(|error| failed("catalog", error))?
+    .await?
 }
 
 pub(crate) async fn set_exposure(
-    postgres: &WamnPostgres,
-    project: &ProjectId,
-    principal: &PrincipalId,
-    operation: &CanonicalName,
+    lock: &mut FileLock,
     file: FileExposure<'_>,
 ) -> Result<Result<(), FileError>, FileError> {
-    administration_transaction(postgres, project, principal, operation, async |client| {
+    lock.transaction(async |client| {
         sqlx::query("UPDATE platform.file SET exposure = $3, url = $4 WHERE id = $1::text::uuid AND app = $2 AND (exposure IS DISTINCT FROM $3 OR url IS DISTINCT FROM $4)")
             .bind(file.id.to_string())
             .bind(file.app.as_str())
-            .bind(match file.exposure {
-                Exposure::App => "app",
-                other => other.literal(),
-            })
+            .bind(file.exposure.literal())
             .bind(file.url)
             .execute(client)
             .await
@@ -141,7 +245,6 @@ pub(crate) async fn set_exposure(
         Ok(())
     })
     .await
-    .map_err(|error| failed("catalog", error))
 }
 
 fn file_sql_error(error: sqlx::Error) -> FileError {

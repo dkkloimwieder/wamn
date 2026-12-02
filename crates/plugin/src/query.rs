@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use futures_util::stream::BoxStream;
 use tracing::Instrument as _;
-use wamn_app::database::{DatabaseTarget, SqlError, SqlRows, SqlValue as DatabaseValue};
+use wamn_postgres::SqlError;
 use wash_runtime::engine::ctx::SharedCtx;
 use wash_runtime::wasmtime::StoreContextMut;
 use wash_runtime::wasmtime::component::{
@@ -14,7 +14,7 @@ use wash_runtime::wasmtime::component::{
     VecBuffer,
 };
 
-use super::operation_sql::Transaction;
+use super::operation_sql::{SqlRows, SqlValue as DatabaseValue, Transaction};
 use super::resources::{PgStatementTransaction, db_span_for_project, plugin_of, record_query_ms};
 use super::scope_registry;
 use super::types::{into_database_value, into_guest_error, into_guest_value};
@@ -31,53 +31,6 @@ pub(super) type QueryResult = WasmResult<
         PgError,
     >,
 >;
-
-pub(super) async fn dynamic_query<T: 'static + Send>(
-    accessor: &Accessor<T, SharedCtx>,
-    sql: String,
-    params: Vec<SqlValue>,
-) -> QueryResult {
-    let (plugin, component, trace) = accessor.with(|mut access| {
-        let mut ctx = access.get();
-        let trace = wamn_engine::invocation_trace::invocation_trace(&mut ctx);
-        Ok::<_, wash_runtime::wasmtime::Error>((
-            plugin_of(&ctx)?,
-            ctx.component_id.to_string(),
-            trace,
-        ))
-    })?;
-    let opened = trace
-        .run(async {
-            let project = scope_registry::project_for(&plugin.scopes, &component);
-            let span = db_span_for_project(&plugin, &component, &project, "query");
-            let started = std::time::Instant::now();
-            let result = async {
-                let identity = scope_registry::require_sql_identity(&plugin.scopes, &component)?;
-                let target = DatabaseTarget {
-                    project: &project,
-                    env: identity
-                        .project_env_key
-                        .as_ref()
-                        .expect("required SQL identity"),
-                };
-                crate::operation_sql::read(
-                    &plugin.store,
-                    target,
-                    &identity,
-                    sql,
-                    params.into_iter().map(into_database_value).collect(),
-                )
-                .await
-                .map_err(into_guest_error)
-            }
-            .instrument(span)
-            .await;
-            record_query_ms("query", &project, started.elapsed());
-            result
-        })
-        .await;
-    into_guest_stream(accessor, opened)
-}
 
 pub(super) async fn transaction_query<T: 'static + Send>(
     accessor: &Accessor<T, SharedCtx>,
@@ -99,11 +52,19 @@ pub(super) async fn transaction_query<T: 'static + Send>(
     })?;
     let opened = trace
         .run(async {
+            let execution = plugin
+                .scopes
+                .execution(&component)
+                .ok_or(PgError::ConnectionUnavailable)?;
             let project = scope_registry::project_for(&plugin.scopes, &component);
             let span = db_span_for_project(&plugin, &component, &project, "statement.txn.run");
             let started = std::time::Instant::now();
             let result = transaction
-                .query(sql, params.into_iter().map(into_database_value).collect())
+                .query(
+                    execution,
+                    sql,
+                    params.into_iter().map(into_database_value).collect(),
+                )
                 .instrument(span)
                 .await
                 .map_err(into_guest_error);
@@ -127,17 +88,6 @@ fn transaction_session<T: 'static>(
         );
         Ok(handle.transaction.upgrade())
     })
-}
-
-pub(super) async fn transaction_batch<T: 'static + Send>(
-    accessor: &Accessor<T, SharedCtx>,
-    rep: &Resource<PgStatementTransaction>,
-    sql: String,
-) -> WasmResult<Result<(), PgError>> {
-    let Some(transaction) = transaction_session(accessor, rep)? else {
-        return Ok(Err(into_guest_error(SqlError::closed_transaction())));
-    };
-    Ok(transaction.query_batch(sql).await.map_err(into_guest_error))
 }
 
 fn into_guest_stream<T: 'static + Send>(

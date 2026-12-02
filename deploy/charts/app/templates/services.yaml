@@ -6,6 +6,8 @@ kind: Service
 metadata:
   name: {{ $name }}
   namespace: {{ $namespace | quote }}
+  labels:
+    wamn.dev/web-release: "true"
   annotations:
     {{- include "app.annotations" . | nindent 4 }}
     wamn.dev/web-release: {{ dict "digest" .Values.release.manifestDigest "project" (required "project is required" .Values.project) "app" (required "app is required" (keys .Values.apps | first)) "client" .Values.client | toJson | quote }}
@@ -14,5 +16,5 @@ spec:
   ports:
     - name: http
       port: 80
-      targetPort: 9191
+      targetPort: {{ required "Set workloadNetwork.hostHttpPort." .Values.workloadNetwork.hostHttpPort }}
       protocol: TCP

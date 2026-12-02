@@ -2,8 +2,8 @@
 //!
 //! Callers bind their actor in the transaction and test current environment
 //! authority before issuance or rotation. Lock the principal before verifying
-//! a password, then create the login in that same transaction. Commit a refused
-//! rotation: consumed-credential replay revokes the family as part of refusal.
+//! a password, then create the login in that same transaction. Commit a renewal
+//! refusal because replay of a consumed credential revokes the family.
 //! A successful rotation and access-token signing share one transaction.
 
 use crate::authentication_event::{Event, Outcome};
@@ -13,6 +13,7 @@ use sqlx::Row as _;
 use sqlx::postgres::PgRow as Row;
 use sqlx::types::Uuid;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType};
+use wamn_digest::Digest;
 use wamn_identity_protocol::{
     PrincipalId,
     secret::{SecretToken, SecretType},
@@ -103,13 +104,18 @@ struct RenewalState {
     refusal: Option<Outcome>,
 }
 
+pub(crate) struct LockedLogin {
+    login: Login,
+    digest: Digest,
+}
+
 // Lookup before locking reveals only the principal to lock. Every credential
 // fact is re-read in a separate statement after the principal lock is held.
 async fn lookup(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     issuer: &str,
     audience: &str,
-    digest: &wamn_digest::Digest,
+    digest: &Digest,
 ) -> Result<Result<RenewalState, Outcome>, IdentityError> {
     let digest = digest.to_string();
     let Some(principal) = sqlx::query_scalar::<_, Uuid>("SELECT l.principal_id FROM identity.renewal_credential c JOIN identity.password_login l ON l.id=c.login_id \
@@ -152,10 +158,12 @@ pub(crate) async fn renewal_principal(
     let Ok(token) = SecretToken::parse(SecretType::Renewal, secret) else {
         return Ok(Err(Outcome::TokenMalformed));
     };
-    let actor = wamn_identity_protocol::PlatformComponent::IdentityService.principal_id();
-    let mut transaction = super::transaction::read_connection(connection, &actor)
-        .await
-        .map_err(|error| database(&error))?;
+    let mut transaction = super::transaction::read_platform_connection(
+        connection,
+        wamn_identity_protocol::PlatformComponent::IdentityService,
+    )
+    .await
+    .map_err(|error| database(&error))?;
     let login = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT l.principal_id, l.id FROM identity.renewal_credential c JOIN identity.password_login l ON l.id=c.login_id WHERE c.token_hash=$1 AND l.issuer=$2 AND l.audience=$3")
         .bind(token.digest().to_string()).bind(issuer).bind(audience)
         .fetch_optional(&mut *transaction).await.map_err(|error| database(&error))?;
@@ -176,7 +184,7 @@ pub(crate) async fn authenticate_renewal(
     audience: &str,
     secret: &str,
     event: &mut Event,
-) -> Result<Option<AuthenticatedPrincipal>, IdentityError> {
+) -> Result<Option<(AuthenticatedPrincipal, LockedLogin)>, IdentityError> {
     wamn_postgres::bind_transaction_identity(tx, principal, "", "", None, None)
         .await
         .map_err(|error| database(&error))?;
@@ -208,33 +216,21 @@ pub(crate) async fn authenticate_renewal(
     if principal.is_none() {
         event.outcome = Some(Outcome::PrincipalInactive);
     }
-    Ok(principal.map(AuthenticatedPrincipal::admitted))
+    Ok(principal.map(|principal| {
+        (
+            AuthenticatedPrincipal::admitted(principal),
+            LockedLogin { login, digest },
+        )
+    }))
 }
 
 /// Consume a credential once and create its replacement in the same transaction.
 ///
-/// Commit a refusal to retain replay revocation.
-/// On success, authorize current environment access and sign before committing.
-pub(crate) async fn rotate_login_decision(
+/// Authorize current environment access and sign before committing.
+pub(crate) async fn rotate_login(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    issuer: &str,
-    audience: &str,
-    secret: &str,
-) -> Result<Result<Renewal, Outcome>, IdentityError> {
-    let Ok(token) = SecretToken::parse(SecretType::Renewal, secret) else {
-        return Ok(Err(Outcome::TokenMalformed));
-    };
-    let digest = token.digest();
-    let RenewalState { login, refusal } = match lookup(tx, issuer, audience, &digest).await? {
-        Ok(state) => state,
-        Err(outcome) => return Ok(Err(outcome)),
-    };
-    if refusal == Some(Outcome::RenewalReused) {
-        revoke_family(tx, &login).await?;
-    }
-    if let Some(outcome) = refusal {
-        return Ok(Err(outcome));
-    }
+    LockedLogin { login, digest }: LockedLogin,
+) -> Result<Renewal, IdentityError> {
     sqlx::query(
         "UPDATE identity.renewal_credential SET consumed_at=clock_timestamp() WHERE token_hash=$1",
     )
@@ -244,7 +240,7 @@ pub(crate) async fn rotate_login_decision(
     .map(|result| result.rows_affected())
     .map_err(|error| database(&error))?;
     sqlx::query("UPDATE identity.password_login SET renewal_expires_at=LEAST(expires_at,clock_timestamp()+($2::bigint*interval '1 second')) WHERE id=$1::text::uuid").bind(&login.id).bind(INACTIVITY_LIFETIME).execute(&mut **tx).await.map(|result| result.rows_affected()).map_err(|error| database(&error))?;
-    Ok(Ok(credential(tx, login).await?))
+    credential(tx, login).await
 }
 async fn revoke_family(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

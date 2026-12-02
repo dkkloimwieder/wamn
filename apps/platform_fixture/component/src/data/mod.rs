@@ -4,13 +4,10 @@
 //! package, and this crate authors no SQL. The generated operations are
 //! generated whole, in [`generated`]. The custom operations are authored here.
 
-mod error;
 mod scalar;
 mod statements;
 pub mod widget;
 pub mod widget_maker;
-
-pub use error::AccessError;
 
 /// Count the records present when a sequence-only command runs.
 ///
@@ -39,6 +36,10 @@ pub async fn hold(
 }
 
 /// The generated operations, one module for each model, and their refusal.
+#[expect(
+    dead_code,
+    reason = "generated data includes accessors for every declared sequence"
+)]
 #[expect(
     unused_imports,
     reason = "generated data exposes row types for every declared operation"

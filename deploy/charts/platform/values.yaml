@@ -1,9 +1,7 @@
-# Project operation admission. Choose Deny before serving customers.
-projectOperationAdmission: Warn
-
 provider: kind
 platformDomain: wamn.localhost
 registry: localhost:5001
+podRegistry: null
 registryEndpoint: null
 registryEgress: []
 # Populated by wamn platform deploy from the Kubernetes API Service and endpoints.
@@ -193,11 +191,6 @@ nats:
           memory: 16Mi
         limits:
           memory: 64Mi
-plugin-barman-cloud:
-  fullnameOverride: barman-cloud
-  resources:
-    requests: {cpu: 100m, memory: 256Mi}
-    limits: {memory: 2Gi}
 opentelemetry-collector:
   mode: deployment
   fullnameOverride: otel-collector
@@ -258,9 +251,6 @@ edge:
   image: ""
   trustedProxyHops: 1
   neg: false
-  service:
-    type: ClusterIP
-    nodePort: null
   resources:
     requests:
       cpu: 50m
@@ -274,7 +264,8 @@ systemSql:
     limits: {memory: 2Gi}
 appChart: ""
 postgres:
-  image: ghcr.io/cloudnative-pg/postgresql:18.6@sha256:899d3ed526b659d77935dde0e6bf2d69dbbf17d3d8c6486ca8cfd04bd3c18533
+  # Set endpoint, bucket, and secret to configure the project backup destination.
+  backup: null
   pooler:
     maxClientConnections: 4096
     resources:

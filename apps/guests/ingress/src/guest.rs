@@ -9,8 +9,9 @@ use wit_bindgen::rt::async_support::{
 };
 
 use super::{
-    AdapterLimits, AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse,
-    OperationRequest, ProviderError, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
+    AuthRejection, Backend, BodyReadError, BodyReader, Header, HttpResponse, OperationRequest,
+    ProviderError, RequestHead, RouteDefinition, SchemaInvalid, handle_request,
+    validate_read_limits,
 };
 
 #[path = "entry.rs"]
@@ -28,32 +29,29 @@ impl Guest for Component {
             trailers: None,
             result: None,
         };
-        let response =
-            handle_request(&mut backend, &mut body, &head, AdapterLimits::default()).await;
+        let response = handle_request(&mut backend, &mut body, &head).await;
         drop(body);
         Ok(send_response(response))
     }
 }
 
-mod data_change;
-
 bindings::export!(Component with_types_in bindings);
 
-#[derive(Default)]
 struct GuestBackend;
 impl Backend for GuestBackend {
     type AuthenticatedCaller = bindings::wamn::ingress::routing::AuthenticatedCaller;
-    fn routes(
+    async fn lookup(
         &mut self,
         method: &str,
-        _authority: &str,
-    ) -> Result<Vec<RouteDefinition>, ProviderError> {
-        let data = bindings::wasi::config::store::get("wamn.http.routes")
-            .map_err(|_| ProviderError)?
-            .ok_or(ProviderError)?;
-        let routes: Vec<RouteDefinition> =
-            serde_json::from_str(&data).map_err(|_| ProviderError)?;
-        Ok(routes.into_iter().filter(|r| r.method == method).collect())
+        path: &str,
+    ) -> Result<Option<RouteDefinition>, ProviderError> {
+        bindings::wamn::ingress::routing::lookup(method.to_owned(), path.to_owned())
+            .await
+            .map_err(|()| ProviderError)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| ProviderError)
     }
     async fn authenticate(
         &mut self,
@@ -61,10 +59,8 @@ impl Backend for GuestBackend {
         headers: &[Header],
         body: &[u8],
     ) -> Result<Option<Self::AuthenticatedCaller>, AuthRejection> {
-        let policy = route.auth_policy.to_string();
         bindings::wamn::ingress::routing::authenticate(
             route.attachment_id.clone(),
-            policy,
             headers.to_vec(),
             body.to_vec(),
         )
@@ -75,7 +71,7 @@ impl Backend for GuestBackend {
         route: &RouteDefinition,
         payload: &str,
     ) -> Result<(), SchemaInvalid> {
-        entry::validate_read_limits(route, payload)
+        validate_read_limits(route, payload)
     }
     async fn invoke(
         &mut self,
@@ -172,7 +168,7 @@ fn send_response(response: HttpResponse) -> Response {
         let _ = headers.set(name, &[value.into_bytes()]);
     }
     if !response.body.is_empty() {
-        let _ = headers.set("content-type", &[response.content_type.as_bytes().to_vec()]);
+        let _ = headers.set("content-type", &[b"application/json".to_vec()]);
     }
     let (mut writer, reader) = bindings::wit_stream::new::<u8>();
     let (trailers, trailer_reader) = bindings::wit_future::new(|| Ok(None));

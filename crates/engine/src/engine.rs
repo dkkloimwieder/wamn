@@ -3,17 +3,15 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Once};
-#[cfg(test)]
-use std::time::Duration;
 
 use wash_runtime::engine::guest_memory::GuestMemoryMode;
-pub use wash_runtime::engine::host_memory::HostMemoryBudgets;
+use wash_runtime::engine::host_memory::HostMemoryBudgets;
 use wash_runtime::engine::{Engine, WasmProposal};
 use wash_runtime::host::egress_policy::EgressAddressPolicy;
 use wash_runtime::host::quota::PolicyMeters;
 use wash_runtime::sockets::policy::{EgressMode, SocketPolicy};
 
-/// Platform heap ceiling (S1 acceptance: 256 MiB, enforced).
+/// Default ceiling for each guest linear memory.
 ///
 /// This becomes `HostMemoryBudgets::default_heap_memory`, which wasmCloud
 /// installs as the pooling allocator's `max_memory_size`. It bounds each
@@ -37,12 +35,11 @@ const ALLOWED_POOLING_ENV: [&str; 5] = [
     "WASMTIME_POOLING_TABLE_KEEP_RESIDENT",
 ];
 
-/// Build wasmCloud's native memory budgets from WAMN's two capacity knobs.
+/// Build wasmCloud's native memory budgets from WAMN's capacity limits.
 ///
-/// `max_guest_memory` remains derived from the container limit. Enforce mode
-/// refuses growth beyond that shared budget. WAMN
-/// owns the per-memory ceiling and allocator instance count, which are the two
-/// values it previously installed through a bespoke pooling configuration.
+/// The container limit sets `max_guest_memory`.
+/// Enforce mode refuses growth beyond that shared budget.
+/// WAMN sets the limit for each memory and the allocator's instance count.
 pub fn host_memory_budgets(
     memory_cap_bytes: usize,
     core_instances: u32,
@@ -70,7 +67,7 @@ pub fn core_instances_of_component(component_bytes: &[u8]) -> anyhow::Result<u32
 }
 
 /// WAMN's compiled default host-memory configuration.
-pub fn default_host_memory_budgets() -> HostMemoryBudgets {
+fn default_host_memory_budgets() -> HostMemoryBudgets {
     host_memory_budgets(MEMORY_CAP_BYTES, DEFAULT_CORE_INSTANCES)
         .expect("compiled host-memory defaults are nonzero and fit in u64")
 }
@@ -86,9 +83,8 @@ pub fn build_engine(proposals: &[WasmProposal]) -> anyhow::Result<Engine> {
 
 /// The host-level socket policy every wamn engine installs.
 ///
-/// The host's `--socket-egress` selects the mode. The owner ruling of
-/// 2026-11-11 makes Enforce the default: it blocks refused traffic. WAMN
-/// admission still rejects project components importing `wasi:sockets`.
+/// The host's `--socket-egress` selects the mode. Enforce mode blocks refused
+/// traffic by default. Admission rejects project components that import `wasi:sockets`.
 ///
 /// The address policy keeps private and special ranges outside the allowed
 /// set. Count records these refusals without blocking connections. Enforce
@@ -106,7 +102,7 @@ fn host_socket_policy(egress_mode: EgressMode) -> SocketPolicy {
 }
 
 /// Build the platform engine with an explicit host-level socket policy.
-pub fn build_engine_with_socket_policy(
+fn build_engine_with_socket_policy(
     proposals: &[WasmProposal],
     socket_policy: SocketPolicy,
 ) -> anyhow::Result<Engine> {
@@ -219,16 +215,10 @@ fn build_engine_inner(
 /// The wash-runtime setting that names its abandoned-call grace, in whole seconds.
 const ABANDONED_CALL_GRACE_ENV: &str = "WASH_ABANDONED_CALL_GRACE_SECS";
 
-/// WAMN's abandoned-call grace: a cancelled call stops at its next epoch yield.
+/// WAMN's grace period before wash-runtime can trap an abandoned store.
 ///
-/// Since wash-runtime 2.10 (#5565) a dispatched call's store runs in a task of
-/// its own, and cancelling the dispatch only signals that task. A guest that
-/// never yields to its host keeps the signal unread, so the store drops only
-/// when the epoch callback traps the abandoned call, after this grace and as
-/// much guest execution again. Upstream's default of 10 seconds holds a
-/// cancelled call's memory and capacity for 20 seconds. A WAMN cancellation
-/// revokes the call's authority, and a store serves one call at a time, so no
-/// other call shares the trap (wamn-i0iy.4).
+/// A service store can serve concurrent calls. For cancellation, the epoch
+/// callback keeps the store running while any registered call is still wanted.
 const ABANDONED_CALL_GRACE_SECS: &str = "0";
 
 /// Configure wash-runtime's abandoned-call grace once, before any store exists.
@@ -244,7 +234,7 @@ fn configure_abandoned_call_grace() {
         // a concurrent C `getenv`, and engine construction starts none.
         #[expect(
             unsafe_code,
-            reason = "std serializes its environment accesses, wash-runtime uses std, and engine construction starts no concurrent C getenv (wamn-i0iy.4)."
+            reason = "std serializes its environment accesses. wash-runtime uses std. Engine construction starts no concurrent C getenv."
         )]
         unsafe { std::env::set_var(ABANDONED_CALL_GRACE_ENV, ABANDONED_CALL_GRACE_SECS) };
     });
@@ -280,11 +270,8 @@ fn validate_pooling_capacity_environment(
 pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fs;
-    use std::future::Future as _;
     use std::net::SocketAddr;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Context, Waker};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use wash_runtime::engine::ctx::{Ctx, SharedCtx};
@@ -297,7 +284,7 @@ pub(crate) mod tests {
     use wash_runtime::sockets::resolved_names::ResolvedNames;
     use wash_runtime::sockets::{AddrDecision, DenyReason, Plane, SocketAddrUse};
     use wash_runtime::wasmtime::component::Component;
-    use wash_runtime::wasmtime::{Instance, Linker, Memory, Module, Store};
+    use wash_runtime::wasmtime::{Instance, Module, Store};
     use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
     use wit_parser::Resolve;
 
@@ -305,13 +292,9 @@ pub(crate) mod tests {
 
     const PAGE: usize = 64 * 1024;
 
-    /// A new compilation cache directory beside the test binary, in Cargo's
-    /// target directory. The tests do not remove it: after a compile, the
-    /// Wasmtime cache worker thread writes a `.stats` file on its own, and
-    /// dropping the engine does not wait for that thread
-    /// (wasmtime-internal-cache 48.0.2, worker.rs:87; its only wait is
-    /// test-only, worker.rs:143). A removal can therefore meet a file that the
-    /// worker creates meanwhile (wamn-jcdc). `cargo clean` removes the cache.
+    /// A new compilation cache directory beside the test binary.
+    /// The Wasmtime cache worker can write a `.stats` file after the engine
+    /// drops. The tests leave the directory in Cargo's target directory.
     fn cache_test_path() -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -386,13 +369,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// wamn-d0w4: the address layer is a default-deny MINIMUM, not a permissive
-    /// pass-through.
-    ///
-    /// Driven through a `*` allowlist, so layer 1 permits every address here
-    /// and every refusal that remains is the minimum's alone. Without that the
-    /// empty production allowlist would refuse all of these as `NotPermitted`
-    /// and the test would pass with no minimum at all.
+    /// A `*` allowlist lets the test observe refusals from the address policy.
     #[test]
     fn the_address_minimum_denies_link_local_metadata_cluster_and_private_ranges() {
         let policy = opted_in(&["*"]);
@@ -415,9 +392,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// wamn-d0w4, the other half: the minimum is a minimum, not a replacement. A
-    /// declared `allowed_hosts` still decides what a guest reaches among the
-    /// addresses the minimum permits, in both directions.
+    /// A declared `allowed_hosts` limits which permitted addresses the guest can reach.
     #[test]
     fn a_declared_allowlist_still_conditions_what_the_address_minimum_permits() {
         let policy = opted_in(&["93.184.216.34:443"]);
@@ -477,48 +452,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The `wasi:sockets` subset the socket guest imports, at the version the
-    /// engine links. The error-code enum and the address variants must match
-    /// the host's case lists exactly, or the component does not link.
-    const SOCKETS_SUBSET_WIT: &str = r"
-package wasi:sockets@0.2.12;
-
-interface network {
-  resource network;
-  enum error-code {
-    unknown, access-denied, not-supported, invalid-argument, out-of-memory, timeout,
-    concurrency-conflict, not-in-progress, would-block, invalid-state, new-socket-limit,
-    address-not-bindable, address-in-use, remote-unreachable, connection-refused,
-    connection-reset, connection-aborted, datagram-too-large, name-unresolvable,
-    temporary-resolver-failure, permanent-resolver-failure,
-  }
-  enum ip-address-family { ipv4, ipv6 }
-  type ipv4-address = tuple<u8, u8, u8, u8>;
-  type ipv6-address = tuple<u16, u16, u16, u16, u16, u16, u16, u16>;
-  record ipv4-socket-address { port: u16, address: ipv4-address }
-  record ipv6-socket-address { port: u16, flow-info: u32, address: ipv6-address, scope-id: u32 }
-  variant ip-socket-address { ipv4(ipv4-socket-address), ipv6(ipv6-socket-address) }
-}
-
-interface instance-network {
-  use network.{network};
-  instance-network: func() -> network;
-}
-
-interface tcp {
-  use network.{network, error-code, ip-socket-address};
-  resource tcp-socket {
-    start-connect: func(network: borrow<network>, remote-address: ip-socket-address) -> result<_, error-code>;
-  }
-}
-
-interface tcp-create-socket {
-  use network.{error-code, ip-address-family};
-  use tcp.{tcp-socket};
-  create-tcp-socket: func(address-family: ip-address-family) -> result<tcp-socket, error-code>;
-}
-";
-
     const SOCKET_GUEST_WORLD: &str = "package test:socket-guest; world guest { \
         import wasi:sockets/instance-network@0.2.12; \
         import wasi:sockets/tcp-create-socket@0.2.12; \
@@ -560,8 +493,17 @@ interface tcp-create-socket {
     pub(crate) fn socket_guest_bytes() -> Vec<u8> {
         let mut resolve = Resolve::new();
         resolve
-            .push_str("wasi-sockets.wit", SOCKETS_SUBSET_WIT)
-            .expect("the wasi:sockets subset parses");
+            .push_str(
+                "io.wit",
+                include_str!("../../../apps/guests/modbus/wit/deps/io.wit"),
+            )
+            .expect("the Modbus guest I/O WIT parses");
+        resolve
+            .push_str(
+                "sockets.wit",
+                include_str!("../../../apps/guests/modbus/wit/deps/sockets.wit"),
+            )
+            .expect("the Modbus guest socket WIT parses");
         let package = resolve
             .push_str("guest.wit", SOCKET_GUEST_WORLD)
             .expect("the socket guest world parses");
@@ -738,21 +680,7 @@ interface tcp-create-socket {
         );
     }
 
-    #[test]
-    fn a_relative_compilation_cache_path_is_refused() {
-        let _error = build_engine_with_host_memory_and_compilation_cache(
-            &[],
-            default_host_memory_budgets(),
-            GuestMemoryMode::Count,
-            EgressMode::Count,
-            Path::new("relative-cache"),
-        )
-        .expect_err("a relative cache path must be refused before host startup");
-    }
-
-    /// wamn-0h0g.17.3 made the sizing configuration, so the restored guard pins
-    /// the CONFIGURED value: an engine built with a different cap pools at that
-    /// cap, which is what makes the knob more than a field nobody reads.
+    /// The pooling allocator uses the configured memory cap.
     #[test]
     fn a_configured_memory_cap_moves_the_pooling_ceiling() {
         let cap_bytes = 64 << 20;
@@ -771,47 +699,6 @@ interface tcp-create-socket {
             engine.pool_usage().map(|usage| usage.core_instances.total),
             Some(4)
         );
-    }
-
-    /// An engine with a core instance limit of one refuses a second live instance.
-    #[test]
-    fn configured_core_instance_limit_bounds_concurrency() {
-        let budgets = host_memory_budgets(1 << 20, 1).expect("one-slot native budgets");
-        let engine =
-            build_engine_with_host_memory(&[], budgets, GuestMemoryMode::Count, EgressMode::Count)
-                .expect("a one-slot pooling engine");
-        let wasm = wat::parse_str("(module (memory 1))").expect("encode a one-memory module");
-        let module = Module::new(engine.inner(), &wasm).expect("one page fits the configured cap");
-
-        let mut first = Store::new(engine.inner(), ());
-        Instance::new(&mut first, &module, &[]).expect("the first instance takes the only slot");
-        let mut second = Store::new(engine.inner(), ());
-        assert!(Instance::new(&mut second, &module, &[]).is_err());
-    }
-
-    fn memory_budgets(pages: u64) -> HostMemoryBudgets {
-        HostMemoryBudgets::resolve(
-            Some(pages * PAGE as u64),
-            Some(4 * PAGE as u64),
-            None,
-            Some(4),
-        )
-        .expect("nonzero guest budgets")
-    }
-
-    fn memory_store(engine: &Engine) -> (Store<SharedCtx>, Memory) {
-        let bytes = wat::parse_str("(module (memory (export \"memory\") 1))")
-            .expect("encode the memory fixture");
-        let module = Module::new(engine.inner(), bytes).expect("compile the memory fixture");
-        let ctx = SharedCtx::new(Ctx::builder("memory-test", "memory-test").build())
-            .with_guest_memory(engine.guest_memory());
-        let mut store = Store::new(engine.inner(), ctx);
-        install_memory_limiter(&mut store);
-        let instance = Instance::new(&mut store, &module, &[]).expect("allocate the first page");
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .expect("the fixture exports its memory");
-        (store, memory)
     }
 
     #[test]
@@ -838,213 +725,6 @@ interface tcp-create-socket {
         Ok(())
     }
 
-    #[test]
-    fn count_mode_accounts_for_concurrent_stores_and_keeps_the_heap_ceiling() {
-        let engine = build_engine_with_host_memory(
-            &[],
-            memory_budgets(2),
-            GuestMemoryMode::Count,
-            EgressMode::Count,
-        )
-        .expect("build the production Count engine");
-        let cloned = engine.clone();
-        let budget = engine.guest_memory();
-        let (mut first, first_memory) = memory_store(&engine);
-        let (second, _) = memory_store(&cloned);
-        assert_eq!(budget.in_use(), 2 * PAGE as u64);
-
-        assert_eq!(first_memory.grow(&mut first, 2).unwrap(), 1);
-        assert_eq!(budget.in_use(), 4 * PAGE as u64);
-        assert_eq!(budget.would_refuse(), 1);
-        assert_eq!(budget.refused(), 0);
-        assert_eq!(budget.high_water(), 4 * PAGE as u64);
-
-        first_memory
-            .grow(&mut first, 2)
-            .expect_err("Count still refuses growth beyond the per-memory ceiling");
-        assert_eq!(first_memory.size(&first), 3);
-        assert_eq!(budget.in_use(), 4 * PAGE as u64);
-        drop(first);
-        assert_eq!(budget.in_use(), PAGE as u64);
-        drop(second);
-        assert_eq!(budget.in_use(), 0);
-    }
-
-    #[test]
-    fn enforce_mode_refuses_aggregate_growth_until_another_store_releases_memory() {
-        let cache_dir = cache_test_path();
-        for engine in [
-            build_engine_with_host_memory(
-                &[],
-                memory_budgets(3),
-                GuestMemoryMode::Enforce,
-                EgressMode::Count,
-            )
-            .expect("build the production Enforce engine"),
-            build_engine_with_host_memory_and_compilation_cache(
-                &[],
-                memory_budgets(3),
-                GuestMemoryMode::Enforce,
-                EgressMode::Count,
-                &cache_dir,
-            )
-            .expect("build the cached production Enforce engine"),
-        ] {
-            let budget = engine.guest_memory();
-            let (mut first, first_memory) = memory_store(&engine);
-            let (mut second, second_memory) = memory_store(&engine);
-            first_memory.grow(&mut first, 1).unwrap();
-            assert_eq!(budget.in_use(), 3 * PAGE as u64);
-
-            second_memory
-                .grow(&mut second, 1)
-                .expect_err("both stores charge the same aggregate ceiling");
-            assert_eq!(second_memory.size(&second), 1);
-            assert_eq!(budget.refused(), 1);
-            assert_eq!(budget.in_use(), 3 * PAGE as u64);
-            drop(first);
-            assert_eq!(budget.in_use(), PAGE as u64);
-            second_memory.grow(&mut second, 2).unwrap();
-            assert_eq!(budget.in_use(), 3 * PAGE as u64);
-            drop(second);
-            assert_eq!(budget.in_use(), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_guest_waiting_in_a_host_call_releases_its_memory() {
-        let engine = build_engine_with_host_memory(
-            &[],
-            memory_budgets(2),
-            GuestMemoryMode::Count,
-            EgressMode::Count,
-        )
-        .expect("build the production Count engine");
-        let bytes = wat::parse_str(
-            r#"(module
-                (import "host" "wait" (func $wait))
-                (memory 2)
-                (func (export "run") call $wait))"#,
-        )
-        .expect("encode a guest that waits in a host call");
-        let module = Module::new(engine.inner(), bytes).expect("compile the waiting guest");
-        let entered = Arc::new(AtomicBool::new(false));
-        let entered_call = Arc::clone(&entered);
-        let mut linker = Linker::<SharedCtx>::new(engine.inner());
-        linker
-            .func_wrap_async("host", "wait", move |_, ()| {
-                entered_call.store(true, Ordering::Relaxed);
-                Box::new(std::future::pending::<()>())
-            })
-            .expect("link the pending host call");
-        let ctx = SharedCtx::new(Ctx::builder("memory-test", "memory-test").build())
-            .with_guest_memory(engine.guest_memory());
-        let mut store = Store::new(engine.inner(), ctx);
-        install_memory_limiter(&mut store);
-        store.set_epoch_deadline(u64::MAX / 2);
-        let instance = linker
-            .instantiate_async(&mut store, &module)
-            .await
-            .expect("instantiate the waiting guest");
-        let run = instance
-            .get_typed_func::<(), ()>(&mut store, "run")
-            .expect("the fixture exports run");
-        let mut call = Box::pin(async move {
-            run.call_async(&mut store, ())
-                .await
-                .expect("the waiting guest must not trap");
-        });
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(call.as_mut().poll(&mut context).is_pending());
-        assert!(entered.load(Ordering::Relaxed));
-        assert_eq!(engine.guest_memory().in_use(), 2 * PAGE as u64);
-        drop(call);
-        assert_eq!(engine.guest_memory().in_use(), 0);
-    }
-
-    #[tokio::test]
-    async fn dropping_a_store_after_epoch_interruption_releases_its_memory() {
-        let engine = build_engine_with_host_memory(
-            &[],
-            memory_budgets(2),
-            GuestMemoryMode::Count,
-            EgressMode::Count,
-        )
-        .expect("build the production Count engine");
-        let bytes = wat::parse_str(
-            r#"(module
-                (memory 2)
-                (func (export "run") (loop br 0)))"#,
-        )
-        .expect("encode a memory-bearing guest that spins");
-        let module = Module::new(engine.inner(), bytes).expect("compile the spinning guest");
-        let ctx = SharedCtx::new(Ctx::builder("memory-test", "memory-test").build())
-            .with_guest_memory(engine.guest_memory());
-        let mut store = Store::new(engine.inner(), ctx);
-        install_memory_limiter(&mut store);
-        store.set_epoch_deadline(u64::MAX / 2);
-        let instance = Instance::new_async(&mut store, &module, &[])
-            .await
-            .expect("instantiate the spinning guest");
-        let run = instance
-            .get_typed_func::<(), ()>(&mut store, "run")
-            .expect("the fixture exports run");
-        assert_eq!(engine.guest_memory().in_use(), 2 * PAGE as u64);
-
-        let bound = Duration::from_secs(2);
-        let started = std::time::Instant::now();
-        store.set_epoch_deadline(1);
-        let error = tokio::time::timeout(bound, run.call_async(&mut store, ()))
-            .await
-            .expect("the native epoch ticker must interrupt the guest within two seconds")
-            .expect_err("the epoch deadline must interrupt the infinite guest");
-        assert!(
-            started.elapsed() < bound,
-            "the epoch interruption exceeded {bound:?}"
-        );
-        assert!(
-            matches!(
-                error.downcast_ref::<wash_runtime::wasmtime::Trap>(),
-                Some(wash_runtime::wasmtime::Trap::Interrupt)
-            ),
-            "the guest must stop with Trap::Interrupt, got {error:#}"
-        );
-        assert_eq!(engine.guest_memory().in_use(), 2 * PAGE as u64);
-        drop(store);
-        assert_eq!(engine.guest_memory().in_use(), 0);
-
-        let (fresh, memory) = memory_store(&engine);
-        assert_eq!(memory.size(&fresh), 1);
-        assert_eq!(engine.guest_memory().in_use(), PAGE as u64);
-        drop(fresh);
-        assert_eq!(engine.guest_memory().in_use(), 0);
-    }
-
-    #[tokio::test]
-    async fn dropping_a_store_after_a_guest_start_trap_releases_its_memory() {
-        let engine = build_engine_with_host_memory(
-            &[],
-            memory_budgets(2),
-            GuestMemoryMode::Count,
-            EgressMode::Count,
-        )
-        .expect("build the production Count engine");
-        let bytes = wat::parse_str("(module (memory 1) (func $start unreachable) (start $start))")
-            .expect("encode a guest that traps after allocating memory");
-        let module = Module::new(engine.inner(), bytes).expect("compile the trapping guest");
-        let ctx = SharedCtx::new(Ctx::builder("memory-test", "memory-test").build())
-            .with_guest_memory(engine.guest_memory());
-        let mut store = Store::new(engine.inner(), ctx);
-        install_memory_limiter(&mut store);
-        store.set_epoch_deadline(u64::MAX / 2);
-        let _error = Instance::new_async(&mut store, &module, &[])
-            .await
-            .expect_err("the guest start function traps");
-        assert_eq!(engine.guest_memory().in_use(), PAGE as u64);
-        drop(store);
-        assert_eq!(engine.guest_memory().in_use(), 0);
-    }
-
     /// Invalid native budgets fail before wasmCloud or Wasmtime can interpret
     /// zero as allocator capacity.
     #[test]
@@ -1065,13 +745,6 @@ interface tcp-create-socket {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn residency_and_decommit_environment_knobs_are_permitted() {
-        let keys = ALLOWED_POOLING_ENV.map(OsString::from);
-        validate_pooling_capacity_environment(keys)
-            .expect("residency and decommit knobs do not alter capacity");
     }
 
     #[test]

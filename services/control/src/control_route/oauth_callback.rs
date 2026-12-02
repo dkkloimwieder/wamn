@@ -1,7 +1,6 @@
 //! Public control callback pages. The pending state supplies all authority.
 
 use crate::body::{HttpBody, oauth_callback_page as page};
-use sqlx::Connection as _;
 
 use super::oauth_authorization::{Authorization, callback_target};
 
@@ -25,25 +24,23 @@ pub async fn response(
     let Ok(login) = logins.options(&project, &env).await else {
         return page(503, "callback database unavailable");
     };
-    let Ok(namespace) = logins.namespace(&env).await else {
-        return page(503, "callback database unavailable");
-    };
     let local;
     let envelope = if let Some(envelope) = oauth.shared_envelope() {
-        envelope
+        envelope.as_ref()
     } else {
+        let Ok(namespace) = logins.namespace(&env).await else {
+            return page(503, "callback database unavailable");
+        };
         let Ok(key) = logins.oauth_key(&namespace).await else {
             return page(503, "callback key unavailable");
         };
         local = key;
         &local
     };
-    let Ok(database) = sqlx::PgConnection::connect_with(&login).await else {
+    let Ok(database) = wamn_postgres::connect(login.clone()).await else {
         return page(503, "callback database unavailable");
     };
-    let result = oauth
-        .callback(&login, database, envelope, &namespace, query)
-        .await;
+    let result = oauth.callback(&login, database, envelope, query).await;
     match result {
         Ok(()) => page(200, "Authorization succeeded. You can close this page."),
         Err(error) => page(400, &error.reason),

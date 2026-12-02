@@ -1,17 +1,16 @@
-{{- if not .Values.recovery }}
+{{- if and (not .Values.deleteData) (not .Values.recovery) }}
 {{- with .Values.cluster }}
-{{- $namespace := include "project.namespace" $ | quote }}
+{{- $namespace := include "project.namespace" $ }}
 {{- $cluster := .name }}
 {{- $root := printf "%s-login-ca" $cluster }}
 {{- $selfSigned := printf "%s-self-signed" $cluster }}
+{{- $server := include "project.serverCertificate" $cluster }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   name: {{ $selfSigned }}
-  namespace: {{ $namespace }}
-  {{- if not $.Values.deleteData }}
+  namespace: {{ $namespace | quote }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   selfSigned: {}
 ---
@@ -19,10 +18,8 @@ apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: {{ $root }}
-  namespace: {{ $namespace }}
-  {{- if not $.Values.deleteData }}
+  namespace: {{ $namespace | quote }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   secretName: {{ $root }}
   commonName: {{ $root }}
@@ -36,13 +33,32 @@ apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   name: {{ $root }}
-  namespace: {{ $namespace }}
-  {{- if not $.Values.deleteData }}
+  namespace: {{ $namespace | quote }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   ca:
     secretName: {{ $root }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $server }}
+  namespace: {{ $namespace | quote }}
+  annotations: {helm.sh/resource-policy: keep}
+spec:
+  secretName: {{ $server }}
+  secretTemplate:
+    labels: {cnpg.io/reload: "true"}
+  dnsNames:
+    {{- range list "rw" "ro" "r" }}
+    {{- $service := printf "%s-%s" $cluster . }}
+    - {{ $service }}
+    - {{ $service }}.{{ $namespace }}
+    - {{ $service }}.{{ $namespace }}.svc
+    - {{ $service }}.{{ $namespace }}.svc.cluster.local
+    {{- end }}
+  usages: [digital signature, key encipherment, server auth]
+  issuerRef: {kind: Issuer, name: {{ $root }}}
 {{- $replication := dict "name" "streaming_replica" "certificateSecret" (include "project.replicationCertificate" $cluster) }}
 {{- range append .roles $replication }}
 ---
@@ -50,10 +66,8 @@ apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: {{ .certificateSecret }}
-  namespace: {{ $namespace }}
-  {{- if not $.Values.deleteData }}
+  namespace: {{ $namespace | quote }}
   annotations: {helm.sh/resource-policy: keep}
-  {{- end }}
 spec:
   secretName: {{ .certificateSecret }}
   {{- if eq .name "streaming_replica" }}

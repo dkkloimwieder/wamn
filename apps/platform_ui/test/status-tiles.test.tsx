@@ -100,7 +100,7 @@ describe("Control splash", () => {
               JSON.stringify([
                 {
                   value: {
-                    projects: [...envs.keys()].map((name) => ({ name, state: "active" })),
+                    projects: [...envs.keys()].map((name) => ({ name, active: true })),
                   },
                 },
               ]),
@@ -149,7 +149,6 @@ describe("Control splash", () => {
           params={{ aud: CONTROL }}
           search={{}}
           open={(path) => opened.push(path)}
-          close={() => {}}
         />
       ));
       const widgets = within(await screen.findByRole("region", { name: "widgets" }));

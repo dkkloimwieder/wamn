@@ -1,5 +1,5 @@
 
-RETURNS trigger
+CREATE FUNCTION __SCHEMA__.reject_immutable_row_change() RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
@@ -8,5 +8,5 @@ BEGIN
         MESSAGE = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME || ' is immutable';
 END
 $$;
-REVOKE ALL ON FUNCTION catalog.reject_immutable_row_change() FROM PUBLIC;
+REVOKE ALL ON FUNCTION __SCHEMA__.reject_immutable_row_change() FROM PUBLIC;
 

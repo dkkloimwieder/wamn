@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::IpAddr, path::PathBuf, time::Duration};
 use wamn_kubernetes::{Target, helm, job, org_resources};
 use wamn_kubernetes_client::client::{ready, resource, wait_named};
-use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR};
+use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
@@ -16,9 +16,13 @@ use crate::{
 
 pub(crate) const PLATFORM: &str = "platform";
 const ORG_INPUTS: &str = "wamn-org-inputs";
-const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
+/// The release that owns the org namespace.
+pub const ORG_RELEASE: &str = "wamn-org";
+/// The ConfigMap that supplies the system SQL Job configuration.
+pub(crate) const SYSTEM_SQL_CONFIG: &str = "wamn-system-sql";
 pub(crate) const PROVISION_JOB: &str = "wamn-provision-org";
-const SQL_CONFIG_PATH: &str = "/etc/wamn/system-sql/database.json";
+/// Path to the mounted system database configuration.
+pub const SQL_CONFIG_PATH: &str = "/etc/wamn/system-sql/database.json";
 pub(crate) const DEADLINE: Duration = Duration::from_secs(300);
 
 /// The org chart and the cluster selected by the administrator.
@@ -65,32 +69,28 @@ impl OrgInstaller {
     }
 
     pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
-        let target = &self.target;
+        let storage = helm::org_release_namespace(org.as_str());
+        if org_resources::namespace_exists(&self.target, &storage).await? {
+            helm::recover_pending(&self.target, &storage, ORG_RELEASE, helm::Wait::None).await?;
+        }
+        self.upgrade_release(&storage, values).await
+    }
+
+    async fn upgrade_release(&self, storage: &str, values: &Value) -> anyhow::Result<()> {
         let values_file =
             tempfile::NamedTempFile::new().context("create a file for public org values")?;
         serde_json::to_writer(values_file.as_file(), values).context("write public org values")?;
 
-        let storage = helm::org_release_namespace(org.as_str());
-        org_resources::ensure_helm_storage_namespace(target, &storage).await?;
-        helm::recover_pending(target, &storage, "wamn-org", helm::Wait::None).await?;
         helm::upgrade(
-            target,
-            &storage,
+            &self.target,
+            storage,
             &self.chart,
-            "wamn-org",
+            ORG_RELEASE,
             &[values_file.path()],
             helm::Wait::None,
-            helm::Install::ExistingNamespace,
+            helm::Install::CreateNamespace,
         )
         .await
-    }
-
-    pub(crate) async fn write_registry_credentials(
-        &self,
-        org: &OrgId,
-        credentials: &[u8],
-    ) -> anyhow::Result<()> {
-        org_resources::write_registry_credentials(&self.target, org, credentials).await
     }
 
     pub(crate) async fn provision_logins(
@@ -132,9 +132,15 @@ impl OrgInstaller {
     pub(crate) async fn reload_control(
         &self,
         org: &OrgId,
+        values: &Value,
         sql_job_uid: &str,
     ) -> anyhow::Result<()> {
-        org_resources::reload_control(&self.target, org, sql_job_uid, DEADLINE).await
+        // Control reads the mounted login at startup.
+        let mut values = values.clone();
+        values["control"]["credentialJobUid"] = sql_job_uid.into();
+        let storage = helm::org_release_namespace(org.as_str());
+        self.upgrade_release(&storage, &values).await?;
+        org_resources::wait_control_rollout(&self.target, org, sql_job_uid, DEADLINE).await
     }
 
     pub(crate) async fn invite_owner(
@@ -143,13 +149,15 @@ impl OrgInstaller {
         image: &str,
         owner: &str,
     ) -> anyhow::Result<()> {
-        org_resources::run_job(
+        job::run(
             &self.target,
-            org,
+            org.as_str(),
             &invitation_job(org, image, owner),
-            DEADLINE,
+            DEADLINE + Duration::from_secs(30),
+            || format!("start invitation Job in {org}"),
         )
-        .await
+        .await?;
+        Ok(())
     }
 }
 
@@ -229,13 +237,7 @@ pub fn env_provision_job(
         EnvSqlStep::Record => "provision-env",
         EnvSqlStep::PublishWorker => "provision-env-worker",
     };
-    let mut args = vec![
-        verb,
-        org.as_str(),
-        env.as_str(),
-        "--database",
-        SQL_CONFIG_PATH,
-    ];
+    let mut args = vec![verb, org.as_str(), env.as_str()];
     if prod {
         args.push("--prod");
     }
@@ -252,12 +254,7 @@ pub fn env_provision_job(
 }
 
 fn sql_job(org: &OrgId, image: &str, database: &ConnectionConfig, verb: &str) -> Value {
-    let mut job = platform_sql_job(
-        SQL_ACCOUNT,
-        image,
-        database,
-        &[verb, org.as_str(), "--database", SQL_CONFIG_PATH],
-    );
+    let mut job = platform_sql_job(SQL_ACCOUNT, image, database, &[verb, org.as_str()]);
     job["metadata"] = json!({"name": PROVISION_JOB});
     job
 }
@@ -285,7 +282,7 @@ fn platform_sql_job(
     ]);
     spec["containers"][0]["volumeMounts"] = json!([
         {"name": "configuration", "mountPath": "/etc/wamn/system-sql", "readOnly": true},
-        {"name": "database", "mountPath": DATABASE_DIR, "readOnly": true},
+        {"name": "database", "mountPath": database.credential_root, "readOnly": true},
     ]);
     sql
 }
@@ -315,64 +312,14 @@ pub fn invitation_job(org: &OrgId, image: &str, owner: &str) -> Value {
 }
 
 fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
-    json!({
-        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"generateName": format!("{account}-")},
-        "spec": {
-            "activeDeadlineSeconds": DEADLINE.as_secs(), "ttlSecondsAfterFinished": 3600,
-            "backoffLimit": 0,
-            "template": {
-                "metadata": {"labels": {"app.kubernetes.io/component": account}},
-                "spec": {
-                    "serviceAccountName": account, "automountServiceAccountToken": false,
-                    "restartPolicy": "Never",
-                    "securityContext": job::pod_security_context(),
-                    "containers": [{
-                        "name": account, "image": image, "args": args,
-                        "securityContext": job::container_security_context(),
-                        "resources": job::container_resources(),
-                    }],
-                },
-            },
-        },
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{invitation_job, provision_job};
-    use wamn_kubernetes::job;
-    use wamn_postgres::database::configuration;
-
-    #[test]
-    fn org_jobs_use_the_wamn_job_security_contexts_and_resources() -> anyhow::Result<()> {
-        let org = "acme".parse()?;
-        let image = "registry.example/control";
-        let database = configuration(
-            "platform",
-            "database",
-            "database".into(),
-            5432,
-            "system".into(),
-            "postgres".parse()?,
-            "database-login".into(),
-        );
-
-        for manifest in [
-            provision_job(&org, image, &database),
-            invitation_job(&org, image, "owner@example.com"),
-        ] {
-            let pod = &manifest["spec"]["template"]["spec"];
-            assert_eq!(pod["securityContext"], job::pod_security_context());
-            let containers = pod["containers"].as_array().expect("Job containers");
-            assert!(!containers.is_empty());
-            for container in containers {
-                assert_eq!(
-                    container["securityContext"],
-                    job::container_security_context()
-                );
-                assert_eq!(container["resources"], job::container_resources());
-            }
-        }
-        Ok(())
-    }
+    let mut manifest = job::manifest(account, image, &[], args);
+    manifest["metadata"] = json!({"generateName": format!("{account}-")});
+    manifest["spec"]["suspend"] = false.into();
+    manifest["spec"]["activeDeadlineSeconds"] = DEADLINE.as_secs().into();
+    manifest["spec"]["ttlSecondsAfterFinished"] = job::JOB_TTL.into();
+    let template = &mut manifest["spec"]["template"];
+    template["metadata"]["labels"]["app.kubernetes.io/component"] = account.into();
+    template["spec"]["serviceAccountName"] = account.into();
+    job::container(&mut manifest)["name"] = account.into();
+    manifest
 }

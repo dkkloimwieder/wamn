@@ -1,4 +1,4 @@
-//! Envelope encryption for signing keys, OAuth tokens, and pending PKCE verifiers.
+//! Envelope encryption for signing keys, connection credentials, and OAuth state.
 
 use std::{collections::VecDeque, fmt};
 
@@ -14,11 +14,12 @@ const CACHE_ENTRIES: usize = 1024;
 /// Byte length of each AES-GCM nonce.
 pub const NONCE_BYTES: usize = 12;
 
-/// Deployment configuration shared by signing and OAuth consumers.
+/// Deployment configuration for signing keys, connection credentials, and OAuth state.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Configuration {
-    /// Read the envelope key from WAMN_OAUTH_KEY_FILE.
+    /// The host and identity service read mounted key files.
+    /// Control reads the environment's Kubernetes Secret through `ProjectLogins::oauth_key`.
     Local,
     /// Use the regional wamn/oauth-token Cloud KMS key and pod identity.
     Gcp { project: String, region: String },

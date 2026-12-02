@@ -1,11 +1,11 @@
 //! Package SQLx history and schema lifecycle inputs.
 
 use super::super::{
-    Platform, analyse,
-    document::{DeclaredRelease, EnvDocument, SchemaMode},
+    analyse,
+    document::{EnvDocument, SchemaMode},
 };
 use crate::env_sql_effects;
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_package::package_schema::{AppliedPackage, PackageDirectory};
@@ -46,51 +46,16 @@ pub struct Diff {
     pub app: wamn_registry::AppName,
     pub release: Option<wamn_digest::Digest>,
     pub mode: SchemaMode,
-    pub disposable: Option<bool>,
     pub packages: BTreeMap<wamn_package::PackageName, PackageDiff>,
     pub reset_sources: BTreeMap<wamn_package::PackageName, SchemaSource>,
     pub affected_apps: BTreeSet<wamn_registry::AppName>,
-    pub missing_reset_sources: BTreeSet<wamn_package::PackageName>,
-    pub unknowns: Vec<String>,
 }
 
 #[derive(Debug)]
 pub struct State {
-    pub disposable: Option<bool>,
     pub packages: BTreeMap<wamn_package::PackageName, AppliedPackage>,
-    pub unknowns: Vec<String>,
-    database_url: Option<String>,
+    database_url: String,
     project_env_key: wamn_registry::ProjectEnvKey,
-}
-
-pub async fn state(platform: &Platform, document: &EnvDocument) -> anyhow::Result<State> {
-    let Some(row) =
-        env_sql_effects::env_row(&platform.system_transaction_url, &document.triple()).await?
-    else {
-        return Ok(State {
-            disposable: None,
-            packages: BTreeMap::new(),
-            unknowns: Vec::new(),
-            database_url: None,
-            project_env_key: wamn_registry::project_env_key(
-                &document.settings.org,
-                &document.settings.project,
-                &document.settings.env,
-            ),
-        });
-    };
-    let url = analyse::project_url(document, &row)?;
-    let mut state = database_state(
-        &url,
-        &wamn_registry::project_env_key(
-            &document.settings.org,
-            &document.settings.project,
-            &document.settings.env,
-        ),
-    )
-    .await?;
-    state.disposable = Some(row.disposable);
-    Ok(state)
 }
 
 pub async fn database_state(
@@ -100,10 +65,8 @@ pub async fn database_state(
     let packages = env_sql_effects::package_baselines(url).await?;
     Ok(State {
         packages,
-        database_url: Some(url.to_owned()),
+        database_url: url.to_owned(),
         project_env_key: project_env_key.to_owned(),
-        disposable: None,
-        unknowns: Vec::new(),
     })
 }
 
@@ -116,8 +79,12 @@ pub async fn plan(
     state: &State,
 ) -> anyhow::Result<Diff> {
     analyse::select_app(document, Some(app))?;
-    let mut migration_reader =
-        env_sql_effects::package_migrations(state.database_url.as_deref()).await?;
+    let mode = document
+        .settings
+        .schema
+        .mode
+        .context("applied configuration has no schema mode")?;
+    let mut migration_reader = env_sql_effects::package_migrations(&state.database_url).await?;
     let mut packages = BTreeMap::new();
     let mut reset_sources = state
         .packages
@@ -169,23 +136,12 @@ pub async fn plan(
         );
     }
     let affected_apps = document.apps.keys().cloned().collect();
-    let missing_reset_sources = document
-        .apps
-        .values()
-        .filter(|selection| selection.current != DeclaredRelease::None)
-        .flat_map(|selection| &selection.packages)
-        .filter(|id| !reset_sources.contains_key(*id))
-        .cloned()
-        .collect();
     Ok(Diff {
         app: app.clone(),
         release,
-        mode: document.schema_mode(state.disposable),
-        disposable: state.disposable,
+        mode,
         packages,
         reset_sources,
         affected_apps,
-        missing_reset_sources,
-        unknowns: state.unknowns.clone(),
     })
 }

@@ -2,15 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
 use crate::bindings::wamn::workflow::run::{FailureType, Workflow};
 use crate::walk::WalkError;
-
-#[path = "../../../../crates/package/src/row_operation.rs"]
-mod row_operation;
-use row_operation::RowOperation;
 
 pub(crate) const MAIN: &str = "main";
 pub(crate) const ERROR: &str = "error";
@@ -39,21 +35,21 @@ pub(crate) enum Node {
 pub(crate) enum Trigger {
     Request {
         #[serde(rename = "path")]
-        _path: String,
+        _path: IgnoredAny,
     },
     Schedule {
         #[serde(rename = "cron")]
-        _cron: String,
+        _cron: IgnoredAny,
     },
     DataChange {
         #[serde(rename = "package")]
-        _package: String,
+        _package: IgnoredAny,
         #[serde(rename = "entity")]
-        _entity: String,
+        _entity: IgnoredAny,
         #[serde(rename = "ops")]
-        _ops: Vec<RowOperation>,
+        _ops: IgnoredAny,
         #[serde(rename = "condition")]
-        _condition: Option<String>,
+        _condition: Option<IgnoredAny>,
     },
 }
 

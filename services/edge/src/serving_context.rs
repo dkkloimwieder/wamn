@@ -2,13 +2,9 @@
 
 use std::sync::Arc;
 use wamn_component_policy::{AdmittedComponent, verify_stored_effect_projection};
-use wamn_edge_document::ServingManifest;
+use wamn_edge_document::{AdmittedServingManifest, ServingManifest};
 
-/// The project and environment a host serves, from the host configuration.
-///
-/// The serving manifest carries neither of them (R1). The host derives the
-/// project from its `(org, project, environment)` coordinate, and every reader
-/// takes it from here.
+/// The project environment key and environment name from the edge configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseTarget {
     /// The composed `org--env--project` key of the project environment.
@@ -27,42 +23,36 @@ impl ReleaseTarget {
     }
 }
 
-/// Manifest facts retained until their owning readers leave the release document.
+/// The admitted manifest and component facts for one project environment.
 #[derive(Debug)]
 pub struct ServingContext {
-    manifest: ServingManifest,
+    pub(crate) admitted_manifest: AdmittedServingManifest,
     target: ReleaseTarget,
     components: Arc<[AdmittedComponent]>,
-    release: CarriedRelease,
-}
-
-/// The content identity of the serving manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CarriedRelease {
-    pub manifest_digest: wamn_digest::Digest,
 }
 
 impl ServingContext {
     /// Bind an admitted manifest to its deployment coordinate.
-    pub fn new(manifest: ServingManifest, target: ReleaseTarget) -> anyhow::Result<Self> {
-        let components = manifest.admitted_components(&target.project_env_key)?;
+    pub fn new(
+        admitted_manifest: AdmittedServingManifest,
+        target: ReleaseTarget,
+    ) -> anyhow::Result<Self> {
+        let components = admitted_manifest
+            .manifest()
+            .admitted_components(&target.project_env_key)?;
         for component in &components {
             verify_stored_effect_projection(component)?;
         }
-        let release = CarriedRelease {
-            manifest_digest: manifest.digest(),
-        };
         Ok(Self {
-            manifest,
+            admitted_manifest,
             target,
             components: components.into(),
-            release,
         })
     }
 
     /// The manifest retained by this reader.
     pub fn manifest(&self) -> &ServingManifest {
-        &self.manifest
+        self.admitted_manifest.manifest()
     }
     /// The deployment coordinate.
     pub fn target(&self) -> &ReleaseTarget {
@@ -71,9 +61,5 @@ impl ServingContext {
     /// The component facts admitted once for this context.
     pub fn components(&self) -> &Arc<[AdmittedComponent]> {
         &self.components
-    }
-    /// The manifest content identity retained by deferred readers.
-    pub fn release(&self) -> &CarriedRelease {
-        &self.release
     }
 }

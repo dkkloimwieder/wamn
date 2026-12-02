@@ -19,7 +19,9 @@ use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::nats::{
     ENSURE_ACCOUNT_PATH, REFRESH_ACCOUNT_PATH, SIGN_HOST_USER_PATH, SIGN_USER_PATH,
 };
-use wamn_identity_protocol::wire::{PrincipalRequest, UserRequest, UserResponse};
+use wamn_identity_protocol::wire::{
+    IdentityRefusalCode, PrincipalRequest, UserRequest, UserResponse,
+};
 use wamn_registry::OrgId;
 
 use crate::{
@@ -27,8 +29,10 @@ use crate::{
     mail::Mailer,
     nats,
     password::{admission_reply, refusal, throttled},
-    response, unavailable, workload,
+    refusal_response, response, unavailable, workload,
 };
+
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) async fn respond(
     inner: &Arc<Inner>,
@@ -43,11 +47,9 @@ pub(super) async fn respond(
             throttled()
         }
         Ok(permit) => {
-            if let Ok(reply) = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                handle(inner, request, source, &mut event, permit),
-            )
-            .await
+            if let Ok(reply) =
+                tokio::time::timeout(REQUEST_TIMEOUT, handle(inner, request, &mut event, permit))
+                    .await
             {
                 reply
             } else {
@@ -56,7 +58,7 @@ pub(super) async fn respond(
                 {
                     event.outcome = Some(Outcome::TimedOut);
                 }
-                unavailable()
+                unavailable!(limit = ?REQUEST_TIMEOUT, "identity workload timed out")
             }
         }
     };
@@ -75,7 +77,6 @@ fn set_outcome(event: &mut Option<Event>, outcome: Outcome) {
 async fn handle(
     inner: &Inner,
     request: Request<Incoming>,
-    source: ClientAddress,
     event: &mut Option<Event>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<Full<Bytes>> {
@@ -85,6 +86,7 @@ async fn handle(
         return forbidden();
     };
     let Some(api) = &inner.kubernetes else {
+        tracing::warn!("identity Kubernetes client is unavailable");
         return unavailable();
     };
     let route = parts.uri.path();
@@ -114,8 +116,9 @@ async fn handle(
             event.outcome = Some(Outcome::RequestInvalid);
             return invalid();
         };
-        let Ok(mut db) = connect_database(&inner.connection).await else {
-            return unavailable();
+        let mut db = match connect_database(&inner.connection).await {
+            Ok(db) => db,
+            Err(error) => return unavailable!(%error),
         };
         db.workload_slot = Some(permit);
         let mapping = match workload_identity::mapped_env(&mut db.client, &account.namespace).await
@@ -161,8 +164,9 @@ async fn handle(
             event.org = Some(org.clone());
         }
     }
-    let Ok(mut db) = connect_database(&inner.connection).await else {
-        return unavailable();
+    let mut db = match connect_database(&inner.connection).await {
+        Ok(db) => db,
+        Err(error) => return unavailable!(%error),
     };
     db.workload_slot = Some(permit);
     match Issuer(&mut db.client).org_activity(&org).await {
@@ -175,14 +179,14 @@ async fn handle(
             set_outcome(event, Outcome::OrgUnknown);
             return forbidden();
         }
-        Err(_) => return unavailable(),
+        Err(_) => return unavailable!("read identity org activity failed"),
     }
     if route != REFRESH_ACCOUNT_PATH
         && let Some(reply) = admission_reply(
             &password_requests::admit(
                 &mut Issuer(&mut db.client),
                 &inner.issuer,
-                Attempt::Source(source.ip()),
+                Attempt::Control(&org),
             )
             .await,
             event.as_mut(),
@@ -266,24 +270,22 @@ async fn disable(
     principal: &PrincipalId,
 ) -> Response<Full<Bytes>> {
     let Ok(mut tx) = begin_user_write(client).await else {
+        tracing::warn!("begin user disable failed");
         return unavailable();
     };
     if let Err(error) = wamn_identity::identity::org::disable_user(&mut tx, principal, org).await {
         return match error.refusal() {
-            Some(IdentityRefusal::UserNotFound) => response(
-                StatusCode::NOT_FOUND,
-                "application/json",
-                br#"{"error":"user_not_found"}"#.to_vec(),
-            ),
-            Some(IdentityRefusal::UserInAnotherOrg) => response(
-                StatusCode::CONFLICT,
-                "application/json",
-                br#"{"error":"user_in_another_org"}"#.to_vec(),
-            ),
-            _ => unavailable(),
+            Some(IdentityRefusal::UserNotFound) => {
+                refusal_response(StatusCode::NOT_FOUND, IdentityRefusalCode::UserNotFound)
+            }
+            Some(IdentityRefusal::UserInAnotherOrg) => {
+                refusal_response(StatusCode::CONFLICT, IdentityRefusalCode::UserInAnotherOrg)
+            }
+            _ => unavailable!("disable identity user failed"),
         };
     }
     if tx.commit().await.is_err() {
+        tracing::warn!("commit user disable failed");
         return unavailable();
     }
     response(StatusCode::NO_CONTENT, "application/json", Vec::new())
@@ -313,7 +315,7 @@ async fn invite(
             event.outcome = Some(Outcome::password(&error));
             return refusal(&error, &email);
         }
-        Err(DeliveryFailure::Unavailable) => return unavailable(),
+        Err(DeliveryFailure::Unavailable) => return unavailable!("read invite recipient failed"),
     };
     let accepted = mail
         .invite(
@@ -323,6 +325,7 @@ async fn invite(
             invitation.token.expires_at(),
         )
         .await
+        .inspect_err(|error| tracing::warn!(%error, "send identity invitation failed"))
         .is_ok();
     if authentication_event::finish_delivery(database, invitation.token, accepted, event).await {
         response(
@@ -339,6 +342,7 @@ async fn invite(
 /// with the principal and whether it has a password credential.
 async fn create_user(client: &mut Client, request: &UserRequest) -> Response<Full<Bytes>> {
     let Ok(mut tx) = begin_user_write(client).await else {
+        tracing::warn!("begin user creation failed");
         return unavailable();
     };
     let account = match create_or_reuse_user(&mut tx, &request.email, &request.display_name).await {
@@ -347,13 +351,13 @@ async fn create_user(client: &mut Client, request: &UserRequest) -> Response<Ful
             let status = match error.error_type() {
                 IdentityErrorType::InvalidInput => StatusCode::BAD_REQUEST,
                 IdentityErrorType::Conflict => StatusCode::CONFLICT,
-                _ => return unavailable(),
+                _ => return unavailable!("create identity user failed"),
             };
-            let body = serde_json::json!({ "error": error.to_string() });
-            return response(status, "application/json", body.to_string().into_bytes());
+            return refusal_response(status, error.to_string());
         }
     };
     if tx.commit().await.is_err() {
+        tracing::warn!("commit user creation failed");
         return unavailable();
     }
     let body = UserResponse {
@@ -389,23 +393,19 @@ mod tests {
     use crate::password::tests::demo_members;
     use wamn_identity::identity::password::issue_invitation;
     use wamn_identity_protocol::PlatformComponent;
-    use wamn_test_infrastructure::containers::start_postgres;
+    use wamn_test_infrastructure::database::system;
 
     #[tokio::test]
-    #[ignore = "requires: docker"]
+    #[ignore = "requires: docker, bin:helm"]
     async fn failed_delivery_consumes_only_the_new_invitation() {
-        let postgres = start_postgres().await.unwrap();
-        let (mut admin, url, members) = demo_members(
-            &postgres,
-            "https://invitation-fixture.invalid",
-            &[("alice", "alice@example.invalid", "Alice")],
-        )
-        .await;
-        let principal = *members[0].id();
+        let system = system().await.unwrap();
+        let (mut admin, url, members) =
+            demo_members(&system, &[("alice", "alice@example.invalid", "Alice")]).await;
+        let principal = members[0];
         let mut issuer = connect_database(url.as_str()).await.unwrap();
         let earlier = issue_invitation(
             &mut issuer.client,
-            &PlatformComponent::IdentityService.principal_id(),
+            PlatformComponent::IdentityService,
             &principal,
         )
         .await

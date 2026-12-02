@@ -11,13 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 use wamn_event::{Causation, SourceEvent, matching};
 use wamn_identity_protocol::PrincipalId;
-use wamn_identity_protocol::workflow_user_id;
-use wamn_plugin::admission::{RunAdmission, RunAdmitted, RunTrigger};
 use wamn_plugin::operation_sql::executor_write;
-use wamn_plugin::persistence::{LeaseTurn, ProductionLeaseResult};
-use wamn_plugin::run_store::PostgresRunStore;
 use wamn_plugin::run_store::{
-    ProductionCompletion, ProductionCompletionResult, ProductionLeaseError, ProductionLeaseRenewal,
+    CheckpointResult, Completion, CompletionResult, LeaseError, LeaseRenewal, LeaseResult,
+    LeaseTurn, PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_plugin::workflow::admission::{self as stored, Definition};
 use wash_runtime::wasmtime::component::Accessor;
@@ -33,6 +30,7 @@ pub(super) fn wit_definition(definition: Definition) -> wit_run::Workflow {
 pub(super) struct Delivery<'a> {
     pub trigger: RunTrigger,
     pub principal: PrincipalId,
+    pub is_workflow_user: bool,
     pub role: &'a str,
     pub invoked_by: &'a str,
     pub invoker: Option<&'a PrincipalId>,
@@ -69,11 +67,11 @@ pub(super) enum Admission {
 }
 
 impl Admission {
-    fn winner(self) -> Result<Option<Admitted>, ProductionLeaseError> {
+    fn winner(self) -> Result<Option<Admitted>, LeaseError> {
         match self {
             Self::Leased(run) => Ok(Some(*run)),
             Self::Existing(_) => Ok(None),
-            Self::Conflict => Err(ProductionLeaseError::contract(
+            Self::Conflict => Err(LeaseError::contract(
                 "admit workflow",
                 "idempotency conflict",
             )),
@@ -87,12 +85,12 @@ impl Workload {
         connection: &mut sqlx::PgConnection,
         definition: Definition,
         delivery: Delivery<'_>,
-    ) -> Result<Admission, ProductionLeaseError> {
+    ) -> Result<Admission, LeaseError> {
         let depth = delivery.parent.map(|parent| parent.depth.saturating_add(1));
         let stored_depth = depth
             .map(i32::try_from)
             .transpose()
-            .map_err(|error| ProductionLeaseError::invalid("convert workflow depth", error))?;
+            .map_err(|error| LeaseError::invalid("convert workflow depth", error))?;
         let run = PostgresRunStore::new(connection)
             .admit_run(
                 &RunAdmission {
@@ -132,6 +130,7 @@ impl Workload {
                         version: definition.version.unsigned_abs(),
                         hash: definition.hash,
                         principal: delivery.principal,
+                        is_workflow_user: delivery.is_workflow_user,
                         role: String::from(delivery.role),
                         generation: Some(generation),
                         request_deadline: None,
@@ -161,12 +160,12 @@ impl Workflow {
             let mut admitted = Vec::new();
             for row in rows {
                 let schedule = row.schedule()?;
-                if !wamn_workflow_graph::schedule::is_due(schedule, due.naive_utc()).map_err(
-                    |error| ProductionLeaseError::invalid("match workflow schedule", error),
-                )? {
+                if !wamn_workflow_graph::schedule::is_due(schedule, due.naive_utc())
+                    .map_err(|error| LeaseError::invalid("match workflow schedule", error))?
+                {
                     continue;
                 }
-                let definition = row.definition()?;
+                let (definition, principal) = row.definition()?;
                 let role = row.role()?;
                 if let Some(run) = workload
                     .admit(
@@ -175,7 +174,8 @@ impl Workflow {
                         Delivery {
                             trigger: RunTrigger::Schedule,
                             invoked_by: "schedule",
-                            principal: workflow_user_id(),
+                            principal,
+                            is_workflow_user: true,
                             role,
                             invoker: None,
                             key: &key,
@@ -214,7 +214,8 @@ impl Workflow {
                 tracing::warn!(%error, "read enabled data-change consumers");
                 Refusal::Unavailable
             })?;
-        let stream = wamn_event::stream_name(&app.org, &app.project, &app.env);
+        workload.conditions.retain_enabled(&workflows);
+        let stream = wamn_registry::name::stream_name(&app.org, &app.project, &app.env);
         Ok(workflows
             .into_iter()
             .map(|id| wit_run::DataChangeConsumer {
@@ -255,7 +256,14 @@ impl Workflow {
             let row = stored::data_change(connection, app, &message.workflow_id, &envelope).await?;
             let Some(row) = row else { return Ok(None) };
             let condition = row.condition()?;
-            if !matching::matches(&envelope, condition, &workload.project_key)
+            if !workload
+                .conditions
+                .matches(
+                    &envelope,
+                    &workload.project_key,
+                    &message.workflow_id,
+                    condition,
+                )
                 .map_err(event_error)?
             {
                 return Ok(None);
@@ -263,7 +271,7 @@ impl Workflow {
             let actor = PostgresRunStore::new(connection)
                 .history_actor(&envelope)
                 .await?;
-            let definition = row.definition()?;
+            let (definition, principal) = row.definition()?;
             let role = row.role()?;
             workload
                 .admit(
@@ -272,7 +280,8 @@ impl Workflow {
                     Delivery {
                         trigger: RunTrigger::DataChange,
                         invoked_by: &format!("event:{}", source_id.as_str()),
-                        principal: workflow_user_id(),
+                        principal,
+                        is_workflow_user: true,
                         role,
                         invoker: actor.as_ref(),
                         key: source_id.as_str(),
@@ -281,27 +290,31 @@ impl Workflow {
                     },
                 )
                 .await
-                .and_then(Admission::winner)
+                .map(Some)
         })
         .await
         .map_err(|error| storage_error(&error))?;
-        Ok(result.map(|run| run.issue(workload)))
+        match result {
+            Some(Admission::Leased(run)) => Ok(Some(run.issue(workload))),
+            Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict),
+            Some(Admission::Existing(_)) | None => Ok(None),
+        }
     }
 
     async fn take(&self, workload: &Workload) -> Result<Option<wit_run::LeasedRun>, Refusal> {
         let app = &workload.app;
         let result = executor_write(&self.database, &app.project, async |connection| {
             let mut runs = PostgresRunStore::new(connection);
-            runs.reap_exhausted(&app.app, &app.env, 0).await?;
+            runs.reap_exhausted(&app.app, &app.env).await?;
             let turn = runs
                 .lease_next(&workload.runner, &app.app, &app.env, LEASE_MS)
                 .await?;
             let outcome = match turn {
                 LeaseTurn::GrantRefused(error) => return Ok(Err(error)),
-                LeaseTurn::Leased(ProductionLeaseResult::Empty) => return Ok(Ok(None)),
+                LeaseTurn::Leased(LeaseResult::Empty) => return Ok(Ok(None)),
                 LeaseTurn::Leased(outcome) => outcome,
             };
-            let ProductionLeaseResult::Ready {
+            let LeaseResult::Ready {
                 run_id,
                 input_json,
                 checkpoint_json,
@@ -335,6 +348,7 @@ impl Workflow {
                     version: graph_version.unsigned_abs(),
                     hash: workflow.graph_hash,
                     principal: workflow.execution_principal_id,
+                    is_workflow_user: workflow.is_workflow_user,
                     role: workflow.execution_role,
                     generation: Some(lease_generation),
                     request_deadline: None,
@@ -352,21 +366,21 @@ impl Workflow {
     }
 }
 
-fn event_error(error: matching::MatchError) -> ProductionLeaseError {
+fn event_error(error: matching::MatchError) -> LeaseError {
     let operation = error.operation();
     if std::error::Error::source(&error).is_some() {
-        ProductionLeaseError::invalid(operation, error)
+        LeaseError::invalid(operation, error)
     } else {
-        ProductionLeaseError::contract(operation, error.to_string())
+        LeaseError::contract(operation, error.to_string())
     }
 }
 
-fn completion(outcome: wit_run::Completion) -> Result<ProductionCompletion, serde_json::Error> {
+fn completion(outcome: wit_run::Completion) -> Result<Completion, serde_json::Error> {
     use wamn_plugin::FailType;
     use wit_run::FailureType;
     Ok(match outcome {
         wit_run::Completion::Completed(result) => {
-            ProductionCompletion::completed(serde_json::from_str(&result)?)
+            Completion::completed(serde_json::from_str(&result)?)
         }
         wit_run::Completion::Failed(failure) => {
             let failure_type = match failure.failure_type {
@@ -375,11 +389,9 @@ fn completion(outcome: wit_run::Completion) -> Result<ProductionCompletion, serd
                 FailureType::InvalidInput => FailType::InvalidInput,
                 FailureType::RunawayBudget => FailType::RunawayBudget,
                 FailureType::UnresolvableName => FailType::UnresolvableName,
-                FailureType::HashInvalidBytes => FailType::HashInvalidBytes,
                 FailureType::ForeignRevision => FailType::ForeignRevision,
-                FailureType::IncompatibleContract => FailType::IncompatibleContract,
             };
-            ProductionCompletion::failed(serde_json::from_str(&failure.result_json)?, failure_type)
+            Completion::failed(serde_json::from_str(&failure.result_json)?, failure_type)
         }
     })
 }
@@ -453,14 +465,14 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             )
             .await
             .map_err(|error| storage_error(&error))?;
-            if outcome != ProductionLeaseRenewal::Renewed {
+            if outcome != LeaseRenewal::Renewed {
                 workload.remove_authority(&handle);
                 return Err(Refusal::LeaseLost);
             }
             if let Some(entry) = workload
                 .authorities
                 .lock()
-                .expect("workflow authority lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(&handle)
             {
                 entry.expires = Instant::now() + LEASE_TTL;
@@ -480,7 +492,7 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             let (plugin, workload, authority, generation) = lease(service, &handle)?;
             let state = serde_json::from_str(&state_json)
                 .map_err(|_| Refusal::InvalidInput("invalid checkpoint JSON".into()))?;
-            let stored = executor_write(
+            let result = executor_write(
                 &plugin.database,
                 &workload.app.project,
                 async |connection| {
@@ -491,11 +503,16 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             )
             .await
             .map_err(|error| storage_error(&error))?;
-            if stored {
-                authority.responded.store(true, Ordering::Release);
-                Ok(())
-            } else {
-                Err(Refusal::LeaseLost)
+            match result {
+                CheckpointResult::Recorded => {
+                    authority.responded.store(true, Ordering::Release);
+                    Ok(())
+                }
+                CheckpointResult::AlreadyTerminal => Err(Refusal::InvalidAuthority),
+                CheckpointResult::LeaseLost | CheckpointResult::NotFound => Err(Refusal::LeaseLost),
+                CheckpointResult::CheckpointDiffers => Err(Refusal::InvalidInput(
+                    "checkpoint differs from stored state".into(),
+                )),
             }
         }
         .await)
@@ -524,11 +541,8 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             .map_err(|error| storage_error(&error))?;
             workload.remove_authority(&handle);
             match finished {
-                ProductionCompletionResult::Terminalized
-                | ProductionCompletionResult::AlreadyTerminal(_) => Ok(()),
-                ProductionCompletionResult::LeaseLost | ProductionCompletionResult::NotFound => {
-                    Err(Refusal::LeaseLost)
-                }
+                CompletionResult::Terminalized | CompletionResult::AlreadyTerminal(_) => Ok(()),
+                CompletionResult::LeaseLost | CompletionResult::NotFound => Err(Refusal::LeaseLost),
             }
         }
         .await)

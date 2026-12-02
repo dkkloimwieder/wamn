@@ -1,30 +1,14 @@
-//! Application selection, installed project state, and workload lookups.
+//! Application selection and workload lookups.
 
-use crate::env_sql_effects::PostgresSession;
-pub(super) mod plan;
-pub(crate) use plan::project_url;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, ensure};
-use serde_json::Value;
 
 use super::Platform;
 use super::document::EnvDocument;
-
-/// One installed package in the project database.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Installed {
-    /// The published artifact that supplied the installed schema.
-    pub artifact_digest: Option<wamn_digest::Digest>,
-}
-
-/// What the project database holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectState {
-    pub installed: BTreeMap<wamn_package::PackageName, Installed>,
-    pub schema_report: Option<crate::migrations::SchemaReport>,
-}
 
 /// Select one application's inputs while preserving shared configuration.
 pub fn select_app(
@@ -46,7 +30,7 @@ pub fn select_app(
         drain_bound_seconds: document.drain_bound_seconds,
         revocation_seconds: document.revocation_seconds,
         apps: BTreeMap::from([(name.to_owned(), selection.clone())]),
-        settings: wamn_registry::configuration::EnvSettings {
+        settings: crate::registry::configuration::EnvSettings {
             org: document.settings.org.clone(),
             project: document.settings.project.clone(),
             env: document.settings.env.clone(),
@@ -71,24 +55,24 @@ pub fn select_app(
 /// Derive app release names from active declarations and observed workloads.
 pub(crate) async fn app_releases(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     triple: &wamn_registry::Triple,
 ) -> anyhow::Result<BTreeMap<wamn_registry::AppName, String>> {
-    let mut apps = system.app_names(triple).await?;
+    let mut apps = env_sql_effects::app_names(system, triple).await?;
     apps.extend(platform.cluster.apps(triple).await?);
-    apps.into_iter()
+    if !apps.is_empty() {
+        wamn_registry::name::validate_project_env(&triple.org, &triple.project, &triple.env)?;
+    }
+    Ok(apps
+        .into_iter()
         .map(|app| {
-            let release = crate::release_chart::release_name(
+            let release = wamn_registry::resource_names::app_release_name(
                 &triple.org,
                 &triple.project,
                 &triple.env,
                 &app,
-            )?;
-            Ok((app, release))
+            );
+            (app, release)
         })
-        .collect()
-}
-
-pub(crate) async fn read_pods(platform: &Platform, release_name: &str) -> anyhow::Result<Value> {
-    platform.cluster.host_pods(release_name).await
+        .collect())
 }

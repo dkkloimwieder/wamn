@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use wamn_app::database::{Claim, CommitFailure, DatabaseTarget};
+use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
 
-use super::operation_sql::Transaction;
+use super::operation_sql::{Claim, CommitFailure, DatabaseTarget, Transaction};
 use super::types::into_guest_error;
 use super::{OperationHost, PgError};
 use super::{operation_sql, scope_registry};
@@ -72,9 +72,12 @@ impl OperationTransaction {
         self.session.wal_position().await.map_err(into_guest_error)
     }
 
-    pub async fn commit(&self) -> Result<(), PgCommitFailure> {
+    pub async fn commit(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), PgCommitFailure> {
         self.session
-            .commit()
+            .commit(execution)
             .await
             .map_err(|failure| match failure {
                 CommitFailure::RolledBack(error) => {
@@ -111,7 +114,7 @@ impl OperationHost {
         } else {
             scope_registry::current_run_for(&self.scopes, scope)
         };
-        let session = operation_sql::begin(&self.store, scope, target, &identity, read, causation)
+        let session = operation_sql::begin(&self.store, target, &identity, read, causation)
             .await
             .map_err(into_guest_error)?;
         Ok(OperationTransaction {

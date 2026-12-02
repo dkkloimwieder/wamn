@@ -11,11 +11,11 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use wamn_app::app_config::check_authored_workflow;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_identity_protocol::{PrincipalId, workflow_user_id};
-use wamn_plugin::admission::RunTrigger;
+use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::operation_sql::executor_write;
-use wamn_plugin::run_store::ProductionLeaseError;
+use wamn_plugin::run_store::{LeaseError, RunTrigger};
 use wamn_plugin::workflow::admission::{self as stored, Definition};
+use wamn_routes::host_wire::WorkflowRunAs;
 use wash_runtime::engine::dispatch::{GuestCall, GuestCallFuture};
 use wash_runtime::wasmtime::component::{Accessor, Instance};
 
@@ -28,20 +28,12 @@ pub(crate) struct RequestCall<'a> {
     pub deadline: Instant,
 }
 
-/// Admin-selected principal for an immediate durable run.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RunAs {
-    Admin,
-    Workflow,
-}
-
 /// Facts selected by the native run-now route.
 pub(crate) struct RunNow<'a> {
     pub workload: &'a str,
     pub workflow_id: &'a str,
     pub caller: &'a AuthenticatedCaller,
-    pub run_as: RunAs,
+    pub run_as: WorkflowRunAs,
     pub input: &'a Value,
     pub idempotency_key: &'a str,
 }
@@ -56,30 +48,33 @@ impl Workflow {
         let app = &workload.app;
         let prepare = executor_write(&self.database, &app.project, async |connection| {
             let definition = stored::request_workflow(connection, app, request.path).await?;
-            let Some(definition) = definition else {
+            let Some((definition, workflow_principal)) = definition else {
                 return Ok(Ok(None));
             };
             let permission = wamn_routes::workflow_permission(&app.app, definition.id.as_str());
             if !request.caller.permits(&permission) {
                 return Ok(Err(Refusal::PermissionDenied));
             }
-            let (principal, role) =
-                match request_identity(request.caller, definition.role.as_deref()) {
+            let (principal, role) = match definition.role.as_deref() {
+                Some(role) => (workflow_principal, role),
+                None => match request_identity(request.caller) {
                     Ok(identity) => identity,
                     Err(error) => return Ok(Err(error)),
-                };
+                },
+            };
+            let is_workflow_user = principal == workflow_principal;
             let json = serde_json::from_str(&definition.graph)
-                .map_err(|error| ProductionLeaseError::invalid("decode Request workflow", error))?;
+                .map_err(|error| LeaseError::invalid("decode Request workflow", error))?;
             let graph = wamn_workflow_graph::WorkflowGraph::parse(&json)
-                .map_err(|error| ProductionLeaseError::invalid("parse Request workflow", error))?;
+                .map_err(|error| LeaseError::invalid("parse Request workflow", error))?;
             if graph.graph_hash() != definition.hash {
-                return Err(ProductionLeaseError::contract(
+                return Err(LeaseError::contract(
                     "load Request workflow",
                     "graph hash mismatch",
                 ));
             }
             let checked = check_authored_workflow(app, &graph, definition.role.as_deref())
-                .map_err(|error| ProductionLeaseError::invalid("check Request workflow", error))?;
+                .map_err(|error| LeaseError::invalid("check Request workflow", error))?;
             let key = uuid::Uuid::new_v4().to_string();
             if checked.can_write {
                 let role = String::from(role);
@@ -91,6 +86,7 @@ impl Workflow {
                             trigger: RunTrigger::Request,
                             invoked_by: "request",
                             principal,
+                            is_workflow_user,
                             role: &role,
                             invoker: Some(request.caller.principal_id()),
                             key: &key,
@@ -100,7 +96,7 @@ impl Workflow {
                     )
                     .await?
                 else {
-                    return Err(ProductionLeaseError::contract(
+                    return Err(LeaseError::contract(
                         "admit Request workflow",
                         "duplicate request identity",
                     ));
@@ -114,6 +110,7 @@ impl Workflow {
                 version: definition.version.unsigned_abs(),
                 hash: definition.hash,
                 principal,
+                is_workflow_user,
                 role: String::from(role),
                 generation: None,
                 request_deadline: Some(request.deadline),
@@ -186,16 +183,17 @@ impl Workflow {
         let app = &workload.app;
         let admitted = executor_write(&self.database, &app.project, async |connection| {
             let definition = stored::run_now_workflow(connection, app, request.workflow_id).await?;
-            let Some(definition) = definition else {
+            let Some((definition, workflow_principal)) = definition else {
                 return Ok(Ok(None));
             };
             let identity = match request.run_as {
-                RunAs::Admin => request_identity(request.caller, None),
-                RunAs::Workflow => definition
-                    .role
-                    .as_deref()
-                    .map(|role| (workflow_user_id(), role))
-                    .ok_or_else(|| Refusal::InvalidInput("workflow has no execution role".into())),
+                WorkflowRunAs::Admin => request_identity(request.caller),
+                WorkflowRunAs::Workflow => match definition.role.as_deref() {
+                    Some(role) => Ok((workflow_principal, role)),
+                    None => Err(Refusal::InvalidInput(
+                        "workflow has no execution role".into(),
+                    )),
+                },
             };
             let (principal, role) = match identity {
                 Ok(identity) => identity,
@@ -211,6 +209,7 @@ impl Workflow {
                             trigger: RunTrigger::RunNow,
                             invoked_by: "manual",
                             principal,
+                            is_workflow_user: principal == workflow_principal,
                             role: &role,
                             invoker: Some(request.caller.principal_id()),
                             key: request.idempotency_key,
@@ -251,13 +250,7 @@ enum Prepared {
     Durable(Box<super::admission::Admitted>),
 }
 
-fn request_identity<'a>(
-    caller: &'a AuthenticatedCaller,
-    role: Option<&'a str>,
-) -> Result<(PrincipalId, &'a str), Refusal> {
-    if let Some(role) = role {
-        return Ok((workflow_user_id(), role));
-    }
+fn request_identity(caller: &AuthenticatedCaller) -> Result<(PrincipalId, &str), Refusal> {
     let role = caller.active_role().ok_or(Refusal::ActiveRoleRequired)?;
     Ok((*caller.principal_id(), role))
 }

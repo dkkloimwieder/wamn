@@ -7,14 +7,44 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-fn exchange(listener: &TcpListener, status: u16, answer: Value) -> anyhow::Result<()> {
+fn fixture_session(org: &str) -> String {
+    let claims = json!({
+        "iss": "https://identity.example.test",
+        "sub": "00112233-4455-6677-8899-aabbccddeeff",
+        "aud": wamn_registry::name::org_audience(&org.parse().unwrap()),
+        "exp": 2,
+        "iat": 1,
+        "jti": "fixture",
+        "client_id": wamn_identity_protocol::records::WEB_CLIENT_ID,
+    });
+    format!(
+        "fixture.{}.signature",
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
+struct Request {
+    method: String,
+    path: String,
+    value: Value,
+}
+
+fn exchange(
+    listener: &TcpListener,
+    authorization: &str,
+    status: u16,
+    answer: Value,
+) -> anyhow::Result<Option<Request>> {
     let (mut stream, _) = listener.accept()?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = std::io::BufReader::new(&mut stream);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().context("HTTP method")?.to_owned();
     let path = parts.next().context("HTTP path")?.to_owned();
@@ -31,13 +61,13 @@ fn exchange(listener: &TcpListener, status: u16, answer: Value) -> anyhow::Resul
             length = value.trim().parse()?;
         }
         if name.eq_ignore_ascii_case("authorization") {
-            authorized = value.trim() == "Bearer caller-session";
+            authorized = value.trim() == authorization;
         }
     }
     assert!(authorized);
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let _value = if method == "GET" {
+    let value = if method == "GET" {
         assert!(body.is_empty());
         let query = path.split_once('?').context("read query")?.1;
         Value::Object(
@@ -48,9 +78,8 @@ fn exchange(listener: &TcpListener, status: u16, answer: Value) -> anyhow::Resul
                 .collect::<Result<_, _>>()?,
         )
     } else {
-        let [mut element]: [Value; 1] = serde_json::from_slice(&body)?;
-        assert!(element["request_id"].is_string());
-        element.as_object_mut().unwrap().remove("value").unwrap()
+        let mut request: Value = serde_json::from_slice(&body)?;
+        request[0]["value"].take()
     };
     let body = serde_json::to_vec(&[answer])?;
     write!(
@@ -59,12 +88,14 @@ fn exchange(listener: &TcpListener, status: u16, answer: Value) -> anyhow::Resul
         body.len()
     )?;
     stream.write_all(&body)?;
-    Ok(())
+    Ok(Some(Request {
+        method,
+        path,
+        value,
+    }))
 }
 
 fn command(root: &Path, url: &str, arguments: &[&str]) -> anyhow::Result<Command> {
-    // A declared application stays a published selection even when its name is a directory.
-    std::fs::create_dir_all(root.join("a"))?;
     let file = root.join("env.yaml");
     std::fs::write(
         &file,
@@ -90,23 +121,31 @@ fn control_command(root: &Path, url: &str) -> Command {
         .stdin(Stdio::null())
         .env_clear()
         .env("WAMN_CONTROL_URL", url)
-        .env("WAMN_TOKEN", "caller-session");
+        .env("WAMN_TOKEN", fixture_session("acme"));
     command
 }
 
 fn run(
     root: &Path,
     arguments: &[&str],
+    session_org: &str,
     responses: Vec<(u16, Value)>,
-) -> anyhow::Result<(Output, Vec<()>)> {
+) -> anyhow::Result<(Output, Vec<Request>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}", listener.local_addr()?);
     let mut command = command(root, &url, arguments)?;
-    let server = std::thread::spawn(move || -> anyhow::Result<Vec<()>> {
-        responses
-            .into_iter()
-            .map(|(status, answer)| exchange(&listener, status, answer))
-            .collect()
+    let token = fixture_session(session_org);
+    let authorization = format!("Bearer {token}");
+    command.env("WAMN_TOKEN", token);
+    let server = std::thread::spawn(move || -> anyhow::Result<Vec<Request>> {
+        let mut requests = Vec::new();
+        for (status, answer) in responses {
+            let Some(request) = exchange(&listener, &authorization, status, answer)? else {
+                break;
+            };
+            requests.push(request);
+        }
+        Ok(requests)
     });
     let output = command.output()?;
     // A failed child must not leave the server waiting for an expected request.
@@ -120,7 +159,7 @@ fn run(
 
 #[test]
 fn route_denials_and_failed_jobs_exit_nonzero() -> anyhow::Result<()> {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     let digest = (format!("sha256:{}", "a".repeat(64)))
         .parse::<wamn_digest::Digest>()
         .unwrap();
@@ -139,12 +178,54 @@ fn route_denials_and_failed_jobs_exit_nonzero() -> anyhow::Result<()> {
             ),
         ],
     ] {
-        let (output, _) = run(
+        let response_count = responses.len();
+        let (output, requests) = run(
             scratch.path(),
             &["deploy", "--app", "a", "--release", &digest.to_string()],
+            "acme",
             responses,
         )?;
+        assert_eq!(requests.len(), response_count);
         assert!(!output.status.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn membership_posts_the_environment_from_the_file() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let principal = "00112233-4455-6677-8899-aabbccddeeff";
+    for (verb, path) in [
+        ("grant-project-env-membership", "/wamn_control/member/grant"),
+        (
+            "revoke-project-env-membership",
+            "/wamn_control/member/revoke",
+        ),
+    ] {
+        let arguments = [verb, "--project", "apps", "--principal-id", principal];
+        let (output, requests) = run(
+            scratch.path(),
+            &arguments,
+            "acme",
+            vec![(200, json!({"value": {}}))],
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        let [request] = requests.as_slice() else {
+            anyhow::bail!("expected one membership request");
+        };
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, path);
+        assert_eq!(request.value["project"], "apps");
+        assert_eq!(request.value["env"], "dev");
+        assert_eq!(request.value["principal_id"], principal);
+        let (output, requests) = run(
+            scratch.path(),
+            &arguments,
+            "other",
+            vec![(200, json!({"value": {}}))],
+        )?;
+        assert!(!output.status.success());
+        assert!(requests.is_empty());
     }
     Ok(())
 }
@@ -161,7 +242,7 @@ fn assert_refuses(command: &mut Command, expected: &str) -> anyhow::Result<()> {
 
 #[test]
 fn env_data_deletion_confirmation_without_terminal() -> anyhow::Result<()> {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     for (confirmation, expected) in [
         (&[][..], "data deletion requires a terminal confirmation"),
         (
@@ -192,7 +273,7 @@ fn env_data_deletion_confirmation_without_terminal() -> anyhow::Result<()> {
 
 #[test]
 fn schema_reset_confirmation_without_terminal() -> anyhow::Result<()> {
-    let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+    let scratch = tempfile::tempdir()?;
     for (confirmation, expected) in [
         (&[][..], "schema reset requires a terminal confirmation"),
         (

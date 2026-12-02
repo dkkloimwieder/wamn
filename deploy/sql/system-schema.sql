@@ -1,66 +1,34 @@
--- The T1 control-plane REGISTRY storage schema (wamn-q3n.3). The tables that
--- PERSIST the identity/placement model defined by crates/registry — orgs,
--- environments, projects, and the provisioned (org, env, project) databases.
+-- The system database stores control-plane state for the platform. The registry
+-- tracks orgs, environments, projects, and provisioned project databases.
+-- Project databases install their catalog from deploy/sql/catalog-schema.sql.
 --
--- This is the schema that fills the EMPTY wamn_system DB the T1 cluster
--- (deploy/gcp/cnpg-cluster.yaml) bootstraps: registry-model → registry
--- tables. Project databases independently install the package/effective-release
--- catalog from deploy/sql/catalog-schema.sql.
---
--- PLATFORM-GLOBAL, NOT PROJECT-OWNED — the sharpest difference from
--- catalog-schema.sql: the system DB is the platform's own single-project
--- control-plane state. There are no per-project RLS base grants,
--- NO NULLIF/CHECK(project_id <> '') pattern here. The top-level key is `org_id`;
--- access is the `wamn_system` owner role (from wamn-q3n.2). The control-plane
--- families get their grants from `stable_surface_sql` in wamn-postgres.
---
--- APPLY AS THE `wamn_system` OWNER (it owns the system DB, so it can CREATE
--- SCHEMA): the registry is then owned by — and usable by — that role, which is
--- what .6 provision-org connects as. A superuser driving the apply `SET ROLE
--- wamn_system` first.
+-- Apply this schema as the `wamn_system` database owner.
+-- If you connect as a superuser, first run `SET ROLE wamn_system`.
 --
 -- RECORD HISTORY: stamped registry and identity relations carry created_at,
 -- created_by, updated_at, and updated_by as NOT NULL columns, and a
 -- wamn_record_history_stamp trigger that calls wamn_history.stamp_row(). An applier
--- installs deploy/sql/record-history.sql first. The SYSTEM_SCHEMA_SQL
--- composition in wamn-platform-install carries it. The system database owner,
+-- installs record history first. The system schema renderer in
+-- wamn-platform-install includes it. The system database owner,
 -- wamn_system, owns its record history helpers. Every write to these relations
 -- binds a transaction principal. The identity issuer binds wamn:identity-service
 -- for service writes. Provisioning binds wamn:provisioning. Logged relations
 -- keep unlimited row images with the actor and operation.
 --
--- THE FOUR INVARIANTS for T1, and how this schema
--- encodes / makes each testable:
---   (1) control-plane authority: project workloads cannot connect here.
---       Authorized identity readers perform fresh PAT authentication.
---       The separate identity issuer has explicit key, credential, and throttle grants.
---   (2) no project-database credentials (R8b) — `registry.project_env` stores a Secret
---       *reference* (secret_name + optional secret_namespace) and NO project DB
---       credential column (no url/password/dsn). First-party user login hashes
---       live separately under `identity`. Session signing keys are the explicit
---       authority-only exception: only wamn-identity receives their private part.
---   (3) no project data — the only tables here are the control-plane set below
---       (registry + provisioning + first-party platform identity). No catalogs,
---       run state, payloads, or per-project application users. The live-apply
---       condition asserts the exact table set.
---   (4) dev ≠ prod recovery domain — under D18 this is enforced by the DERIVATION
---       plus crates/registry validate(), not a per-org DB CHECK: two
---       own-domain envs (dev, prod) derive distinct clusters (<org>-dev vs
---       <org>-prod) by construction, so they never collapse; `canary` collapsing
---       onto prod is an INTENTIONAL `recovery-domain: {shared-with: prod}` policy,
---       and `canary` isolated (T4) is `recovery-domain: own` (→ <org>-canary).
+-- Project workloads cannot connect to this database. Project PAT
+-- authentication reads `platform.pat` through the project database login.
+-- The identity issuer has grants for keys, credentials, and throttling.
+-- The identity service alone reads private session signing keys.
 --
 -- Identifier validators refuse invalid coordinates before resource creation.
 -- Stored coordinates also enforce their character and length constraints.
 -- ---------------------------------------------------------------------------
--- Schemas. `registry` = the org/project placement model (wamn-q3n.1);
--- `provisioning` = operations state; `identity` = first-party platform principals,
--- local user credential hashes, project-role assignments (wamn-ctc8.6), and
--- Distinct schemas keep each control-plane subsystem namespaced.
--- Owned by the `wamn_system` role the T1 cluster bootstraps (wamn-q3n.2).
+-- `registry` stores org and project placement. `provisioning` stores operation
+-- state. `identity` stores platform principals, credentials, and role assignments.
+-- `wamn_system` owns the schemas.
 -- ---------------------------------------------------------------------------
 INSERT INTO platform.login_principal(login, principal_id)
-VALUES ('wamn_system', '770df186-ac15-579e-b46b-c297cae2011b')
+VALUES ('wamn_system', wamn_authority.platform_principal('wamn:provisioning'))
 ON CONFLICT (login) DO NOTHING;
 
 CREATE SCHEMA registry AUTHORIZATION wamn_system;
@@ -88,9 +56,8 @@ CREATE TABLE registry.integration_type_version (
 );
 CREATE TABLE registry.auth_type (
     code              text PRIMARY KEY,
-    credential_schema jsonb NOT NULL,
-    parameter_schema  jsonb NOT NULL,
-    http_only         boolean NOT NULL
+    credential_schema jsonb,
+    parameter_schema  jsonb NOT NULL
 );
 CREATE TABLE registry.integration_type_auth (
     integration_type text NOT NULL REFERENCES registry.integration_type (code),
@@ -102,23 +69,18 @@ CREATE TABLE registry.target (
     id uuid PRIMARY KEY DEFAULT uuidv7(),
     name text NOT NULL UNIQUE,
     type text NOT NULL CHECK (type IN ('local', 'cloud')),
-    active boolean NOT NULL DEFAULT true,
-    last_seen_at timestamptz
+    active boolean NOT NULL DEFAULT true
 );
 
 -- ---------------------------------------------------------------------------
 -- Platform configuration shared by all orgs.
 --
--- `platform_domain` is the deployment's platform principal email domain: every
--- project's `platform."user"` platform row carries `<component>@<domain>`
--- (wamn-0h0g.9.15). It belongs to the deployment and not to an org, so it sits
--- on this singleton. It starts NULL because static SQL cannot read deployment
--- configuration; the bootstrap that applies this file sets it, and
--- `reconcile-run-plane` refuses to create a project's platform rows while it is
--- unset. The CHECK carries the same shape and the same two length limits that
--- `wamn_registry::platform_domain::PlatformDomain` enforces: dot-separated
--- labels of lowercase letters, digits and inner hyphens, each label at most 63
--- bytes and the whole name at most 253.
+-- `platform_domain` holds the deployment's shared platform principal email
+-- domain. Project platform principals use `<component>@<domain>`. Bootstrap
+-- sets the domain from deployment configuration. The CHECK uses the same format
+-- and limits as `wamn_registry::platform_domain::PlatformDomain`.
+-- Each dot-separated label has at most 63 bytes and uses lowercase letters,
+-- digits and inner hyphens. The whole name has at most 253 bytes.
 -- ---------------------------------------------------------------------------
 CREATE TABLE registry.meta (
     id              boolean PRIMARY KEY DEFAULT true CHECK (id),
@@ -185,8 +147,7 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
 -- ---------------------------------------------------------------------------
--- First-party platform identity (wamn-ctc8.6). This is platform-plane
--- authentication state, distinct from per-project `platform` identities.
+-- Authentication state for first-party platform identities.
 -- Service principals and their PATs live in project databases.
 -- Role slugs are opaque: permission meaning belongs to the management
 -- authorization boundary.
@@ -194,29 +155,15 @@ CREATE TRIGGER wamn_record_history_stamp
 -- `type` is user or platform. A platform row names a platform
 -- component that writes in this database. The row carries its
 -- `wamn:<component>` name in `subject` and in `display_name`,
--- and the id that `wamn-identity-protocol` derives from that name.
+-- and the fixed ID from wamn_authority.platform_principal().
 -- `principal_platform_principal_check` pins the subject, display name, and id
 -- of each platform row, and it refuses a `wamn:` display name on another type.
--- The subject pattern refuses a colon on another type. PostgreSQL has no
--- UUIDv5, so a Rust test compares the literal with the derivation. A platform
--- principal cannot authenticate.
+-- The subject pattern refuses a colon on another type. A platform principal
+-- cannot authenticate.
 --
--- `email` is the deliverable address of a user. `reconcile-run-plane` copies
--- it into the `platform."user"` user row of every project the user can write
--- in (wamn-0h0g.9.18). Only a user carries one: `principal_email_check`
--- refuses an email on another type and refuses a user without one. `subject`
--- is email-shaped by its own CHECK, but it is an authentication token, so
--- nothing reads it as an address.
---
--- `UNIQUE (email)` says the rule plainly: an address names one user. It needs
--- no `type`, because `principal_email_check` already forces NULL on every
--- other type, and PostgreSQL treats repeated NULLs as distinct. So the
--- constraint touches no platform row.
---
--- The refusal belongs here, where the address is entered.
--- `platform."user"` is `UNIQUE (project_id, email)`, so without this the two
--- users collide inside a project instead. That failure stops a whole
--- `reconcile-run-plane` run, unrelated schema repair included.
+-- `email` is the unique deliverable address of a user. `principal_email_check`
+-- requires an address for users and requires NULL for platform principals.
+-- `subject` identifies the principal for authentication.
 -- ---------------------------------------------------------------------------
 CREATE TABLE identity.principal (
     id           uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -248,9 +195,9 @@ CREATE TABLE identity.principal (
     CONSTRAINT principal_platform_principal_check
         CHECK (CASE WHEN type = 'platform'
                     THEN (subject, display_name, id) IN (
-                             ('wamn:provisioning', 'wamn:provisioning', '770df186-ac15-579e-b46b-c297cae2011b'::uuid),
-                             ('wamn:identity-service', 'wamn:identity-service', '63082942-c2ba-5970-9b32-e86ed5c3eb79'::uuid),
-                             ('wamn:apply-package', 'wamn:apply-package', '7695180f-4b9a-581f-84ef-d7e9cdbd2b77'::uuid))
+                             ('wamn:provisioning', 'wamn:provisioning', wamn_authority.platform_principal('wamn:provisioning')),
+                             ('wamn:identity-service', 'wamn:identity-service', wamn_authority.platform_principal('wamn:identity-service')),
+                             ('wamn:apply-package', 'wamn:apply-package', wamn_authority.platform_principal('wamn:apply-package')))
                     ELSE display_name NOT LIKE 'wamn:%'
                END)
 );
@@ -282,9 +229,8 @@ CREATE TRIGGER wamn_record_history_stamp
 
 -- ---------------------------------------------------------------------------
 
--- A user's membership of one org (docs/plan/platform-ui.md §2.7). The
--- principal stays global, and the membership's active flag is org-local: an
--- inactive member keeps the row and holds no access in the org.
+-- A user's membership in one org. The principal is global.
+-- An inactive member keeps the row and loses access to the org.
 CREATE TABLE identity.org_membership (
     principal_id   uuid NOT NULL,
     principal_type text NOT NULL DEFAULT 'user',
@@ -340,7 +286,7 @@ CREATE TRIGGER check_org_membership
     AFTER INSERT OR UPDATE OF principal_id, org, active ON identity.org_membership
     FOR EACH ROW EXECUTE FUNCTION identity.check_org_membership();
 
--- A user's administrative role in one org (docs/plan/platform-ui.md §4.4).
+-- A user's administrative role in one org.
 -- A role needs the user's membership of the org. Membership deactivation
 -- revokes the role explicitly.
 CREATE TABLE identity.org_role (
@@ -362,8 +308,9 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- Password enrollment (wamn-a045.1). Only user principals can enroll.
--- Password credentials keep stamps and row images. Password tokens keep stamps.
+-- Password enrollment is for user principals only.
+-- Password credentials keep stamps and row images without hashes.
+-- Password tokens keep stamps.
 -- The identity library serializes enrollment on the principal row and consumes
 -- all outstanding invitations in the same transaction as password creation.
 -- Authorized issuer grants belong to the password endpoint implementation.
@@ -533,14 +480,6 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
-DO $identity_issuer_grants$ BEGIN
-    IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION platform.prune_tx_identity() TO wamn_identity_issuer;
-        GRANT SELECT, INSERT ON identity.nats_key TO wamn_identity_issuer;
-        GRANT UPDATE (project_count, issued_at, claim_limits, reserved_disk_bytes, published) ON identity.nats_key TO wamn_identity_issuer;
-    END IF;
-END $identity_issuer_grants$;
-
 CREATE TABLE identity.session_signing_state (
     issuer     text PRIMARY KEY CHECK (btrim(issuer) <> ''),
     active_kid uuid,
@@ -557,32 +496,22 @@ CREATE TRIGGER wamn_record_history_stamp
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
 -- ---------------------------------------------------------------------------
--- Project-envs — the registry LEAF: one provisioned (org, project, env)
--- database, keyed by the identity triple, with a REFERENCE to its credential
--- Secret. `env` is a validated slug.
---
--- INVARIANT 2 (no credentials, R8b): `secret_name` (+ optional
--- `secret_namespace`) is a REFERENCE — the actual credential material lives in a
--- K8s Secret resolved by a component holding the matching RBAC. There is NO
--- url/password/dsn column here; compromise of this DB yields the org/placement
--- *list*, never the keys to any org's data.
+-- `registry.project_env` records each provisioned database by org, project,
+-- and environment. `env` is a validated slug.
 --
 -- `instance_suffix` identifies one provisioning of the triple. Physical
 -- names include the suffix so a new provisioning uses new resources.
 -- Deactivation retains the row. Re-adding the project replaces the suffix
 -- and the prior suffix remains in row history.
 --
--- `disposable` marks an environment whose admitted facts a development loop may
--- REPLACE (wamn-10yt.38). `wamn dev up` provisions its own target with it true;
--- every other provisioning leaves the `false` default, which is what keeps every
--- existing environment's admitted component fact immutable BY CONSTRUCTION
--- rather than by a caller remembering to withhold a flag. The condition is
--- anchored in THIS row, never in a CLI argument or a stage: the target decides.
+-- Each environment apply writes `disposable` from the environment file.
+-- A value of `true` permits schema reset.
 -- Lifecycle state belongs to registry.env. Project database state belongs to its deployment.
 --
--- The active flag controls admission (docs/plan/platform-ui.md §5.4). Identity
--- offers no audience of an inactive environment, and its host serves none of
--- its routes. CDC, data and grants stay as they are.
+-- The active flag controls admission. Identity excludes inactive environments
+-- from its audience list. The host stops serving their routes. Identity
+-- revokes the recorded NATS user keys for the environment and its projects.
+-- An issued StreamAdmin credential expires at its Job deadline.
 -- ---------------------------------------------------------------------------
 -- An environment owns the readiness budget, drain bound, project fact cache lifetime, and lifecycle of its project deployments.
 CREATE TABLE registry.env (
@@ -593,7 +522,7 @@ CREATE TABLE registry.env (
         AND octet_length('wamn-db-' || namespace || '--p--00000000') <= 63),
     readiness_budget_seconds int NOT NULL DEFAULT 600 CHECK (readiness_budget_seconds > 0),
     drain_bound_seconds int NOT NULL DEFAULT 300 CHECK (drain_bound_seconds > 0),
-    revocation_seconds int NOT NULL DEFAULT 60 CHECK (revocation_seconds BETWEEN 0 AND 3600),
+    revocation_seconds int NOT NULL DEFAULT 60 CHECK (revocation_seconds BETWEEN 0 AND 60),
     active boolean NOT NULL DEFAULT true,
     disposable boolean NOT NULL DEFAULT false,
     prod boolean NOT NULL DEFAULT false,
@@ -644,19 +573,29 @@ CREATE TABLE registry.env_quota (
 CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON registry.env_quota
     FOR EACH ROW EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- The hash binds the worker to one environment and database. The prefix keeps
--- worker logins distinct from the org apply logins used by SQL fixtures.
+-- Prefix each UTF-8 field with its byte length to keep field boundaries distinct.
+CREATE FUNCTION registry.login_hash(VARIADIC parts text[]) RETURNS text
+LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+    SELECT left(encode(sha256(string_agg(
+        int8send(octet_length(bytes)::bigint) || bytes, ''::bytea ORDER BY position
+    )), 'hex'), 40)
+    FROM unnest(parts) WITH ORDINALITY AS part(value, position)
+    CROSS JOIN LATERAL (SELECT convert_to(value, 'UTF8') AS bytes) AS encoded
+$$;
+REVOKE ALL ON FUNCTION registry.login_hash(text[]) FROM PUBLIC;
+
+CREATE FUNCTION registry.control_login(org_id text) RETURNS text
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT 'wamn_control_' || registry.login_hash(
+        'wamn.control.identity.v0.1', 'org', org_id, 'database', current_database()::text)
+$$;
+REVOKE ALL ON FUNCTION registry.control_login(text) FROM PUBLIC;
+
+-- The hash binds the worker to one environment and database.
 CREATE FUNCTION registry.env_worker_login(org_id text, env_name text, database_name text) RETURNS text
 LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
-    SELECT 'wamn_apply_env_' || left(encode(sha256(
-        int8send(28) || convert_to('wamn.apply.env.identity.v0.1', 'UTF8')
-        || int8send(3) || convert_to('org', 'UTF8')
-        || int8send(octet_length(convert_to(org_id, 'UTF8'))::bigint) || convert_to(org_id, 'UTF8')
-        || int8send(3) || convert_to('env', 'UTF8')
-        || int8send(octet_length(convert_to(env_name, 'UTF8'))::bigint) || convert_to(env_name, 'UTF8')
-        || int8send(8) || convert_to('database', 'UTF8')
-        || int8send(octet_length(convert_to(database_name, 'UTF8'))::bigint) || convert_to(database_name, 'UTF8')
-    ), 'hex'), 40)
+    SELECT 'wamn_apply_env_' || registry.login_hash(
+        'wamn.apply.env.identity.v0.1', 'org', org_id, 'env', env_name, 'database', database_name)
 $$;
 REVOKE ALL ON FUNCTION registry.env_worker_login(text, text, text) FROM PUBLIC;
 
@@ -679,8 +618,8 @@ BEGIN
             USING ERRCODE = '23505', CONSTRAINT = 'env_one_prod_per_org';
     END IF;
     IF stored_prod IS DISTINCT FROM requested_prod THEN
-        RAISE EXCEPTION 'env %/% was first provisioned %. Retry with the same choice.', org_id, env_name,
-            CASE WHEN stored_prod THEN 'with --prod' ELSE 'without --prod' END
+        RAISE EXCEPTION 'env %/% was first provisioned with prod=%. Retry with the same value in the environment file.',
+            org_id, env_name, stored_prod
             USING ERRCODE = '55000', CONSTRAINT = 'env_prod_immutable';
     END IF;
     RETURN registry.env_worker_login(org_id, env_name, current_database());
@@ -702,19 +641,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
     SELECT org FROM registry.worker_coordinate()
     UNION ALL
     SELECT o.id FROM registry.org o
-    CROSS JOIN (VALUES
-        ('wamn_control_', 'wamn.control.identity.v0.1'),
-        ('wamn_apply_', 'wamn.apply.identity.v0.1')
-    ) AS family(prefix, domain)
-    WHERE o.active AND starts_with(session_user::text, prefix)
-      AND session_user::text = prefix || left(encode(sha256(
-          int8send(octet_length(convert_to(domain, 'UTF8'))::bigint) || convert_to(domain, 'UTF8')
-          || int8send(3) || convert_to('org', 'UTF8')
-          || int8send(octet_length(convert_to(o.id, 'UTF8'))::bigint) || convert_to(o.id, 'UTF8')
-          || int8send(8) || convert_to('database', 'UTF8')
-          || int8send(octet_length(convert_to(current_database(), 'UTF8'))::bigint)
-          || convert_to(current_database(), 'UTF8')
-      ), 'hex'), 40)
+    WHERE o.active AND starts_with(session_user::text, 'wamn_control_')
+      AND session_user::text = registry.control_login(o.id)
 $$;
 REVOKE ALL ON FUNCTION registry.login_org() FROM PUBLIC;
 
@@ -777,15 +705,7 @@ CREATE INDEX platform_event_command_id ON provisioning.platform_event (command_i
 CREATE INDEX platform_event_org_env_occurred_at ON provisioning.platform_event (org, env, occurred_at);
 CREATE INDEX platform_event_org_project_occurred_at ON provisioning.platform_event (org, project, occurred_at);
 
-CREATE FUNCTION provisioning.reject_immutable_row_change() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    RAISE EXCEPTION USING
-        ERRCODE = '55000',
-        MESSAGE = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME || ' is immutable';
-END
-$$;
-REVOKE ALL ON FUNCTION provisioning.reject_immutable_row_change() FROM PUBLIC;
+-- Include reject-immutable-row-change.sql for provisioning.
 CREATE TRIGGER platform_event_immutable
     BEFORE UPDATE OR DELETE ON provisioning.platform_event
     FOR EACH ROW EXECUTE FUNCTION provisioning.reject_immutable_row_change();
@@ -897,10 +817,6 @@ BEGIN
     IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
         CREATE POLICY issuer_append ON identity.authentication_event
             FOR INSERT TO wamn_identity_issuer WITH CHECK (true);
-        GRANT INSERT (event_type, outcome, principal_id, attempted_email,
-                      ip_address, ip_source, peer_ip_address, org, failure_summary,
-                      login_id, session_jti, workload)
-            ON identity.authentication_event TO wamn_identity_issuer;
     END IF;
 END
 $authentication_event$;
@@ -909,11 +825,10 @@ CREATE TABLE registry.project_env (
     org              text NOT NULL,
     env              text NOT NULL,
     project          text NOT NULL,
-    secret_name      text NOT NULL,
-    secret_namespace text,
     instance_suffix  text NOT NULL,
     active boolean NOT NULL DEFAULT true,
     schema_mode text CHECK (schema_mode IN ('reset', 'migrate')),
+    applied jsonb,
     created_at timestamptz NOT NULL,
     created_by uuid NOT NULL,
     updated_at timestamptz NOT NULL,
@@ -929,26 +844,21 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- Project user subjects are public NKeys. The issuer never receives a user seed.
+-- User subjects are public NKeys. The issuer never receives a user seed.
 CREATE TABLE identity.nats_user (
     issuer text NOT NULL,
     org text NOT NULL,
     env text NOT NULL,
-    project text NOT NULL,
+    project text,
     public_key text NOT NULL,
-    instance_suffix text NOT NULL,
+    instance_suffix text,
     issued_at bigint NOT NULL,
     revoked_at bigint,
     PRIMARY KEY (issuer, org, env, public_key),
+    CHECK ((project IS NULL) = (instance_suffix IS NULL)),
+    FOREIGN KEY (org, env) REFERENCES registry.env (org, env) ON DELETE RESTRICT,
     FOREIGN KEY (org, env, project) REFERENCES registry.project_env (org, env, project) ON DELETE RESTRICT
 );
-DO $nats_user_grants$ BEGIN
-    IF to_regrole('wamn_identity_issuer') IS NOT NULL THEN
-        GRANT SELECT, INSERT ON identity.nats_user TO wamn_identity_issuer;
-        GRANT UPDATE (issued_at, revoked_at) ON identity.nats_user TO wamn_identity_issuer;
-    END IF;
-END $nats_user_grants$;
-
 -- Applied settings belong to the project deployment.
 -- Helm revisions record deployment attempts and supply rollback history.
 CREATE TABLE registry.env_app (
@@ -989,10 +899,9 @@ CREATE TABLE registry.env_app_connection (
         REFERENCES registry.env_integration (org, env, name)
 );
 
--- User project access is an explicit grant to one project-environment
--- (wamn-ctc8.19). Keep the platform-issued principal UUID: platform."user"
--- uses that same UUID for the environment's roles and permissions. Management
--- project roles do not grant membership, and services use their existing
+-- User project access is an explicit grant to one project environment.
+-- `platform."user"` uses the same principal UUID for roles and permissions.
+-- Management project roles do not grant membership, and services use their existing
 -- environment-bound authentication. Deactivation removes the grants so a
 -- later provisioning of the same triple starts without explicit memberships.
 CREATE TABLE identity.project_env_membership (
@@ -1037,55 +946,118 @@ CREATE TRIGGER project_env_membership_require_active
     AFTER INSERT OR UPDATE OF org, env, project ON identity.project_env_membership
     FOR EACH ROW EXECUTE FUNCTION identity.require_active_project_env();
 
+-- Keep the version after the membership and grants are gone.
+CREATE TABLE identity.project_authority_version (
+    principal_id uuid NOT NULL,
+    org text NOT NULL,
+    version bigint NOT NULL CHECK (version > 0),
+    PRIMARY KEY (principal_id, org)
+);
+
+CREATE FUNCTION identity.advance_project_authority(principal uuid, org_id text)
+RETURNS void LANGUAGE sql SET search_path = pg_catalog AS $$
+    INSERT INTO identity.project_authority_version AS stored (principal_id, org, version)
+    VALUES (principal, org_id, 1)
+    ON CONFLICT (principal_id, org) DO UPDATE SET version = stored.version + 1
+$$;
+REVOKE ALL ON FUNCTION identity.advance_project_authority(uuid,text) FROM PUBLIC;
+
+CREATE FUNCTION identity.advance_grant_authority() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF TG_OP = 'DELETE' OR
+       (TG_OP = 'UPDATE' AND (OLD.principal_id, OLD.org) <> (NEW.principal_id, NEW.org)) THEN
+        PERFORM identity.advance_project_authority(OLD.principal_id, OLD.org);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM identity.advance_project_authority(NEW.principal_id, NEW.org);
+    END IF;
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION identity.advance_grant_authority() FROM PUBLIC;
+
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.org_membership
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.org_role
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.project_role
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+CREATE TRIGGER project_authority_version
+    AFTER INSERT OR UPDATE OR DELETE ON identity.project_env_membership
+    FOR EACH ROW EXECUTE FUNCTION identity.advance_grant_authority();
+
+CREATE FUNCTION identity.advance_principal_authority() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    WITH version_rows AS MATERIALIZED (
+        SELECT principal_id, org FROM identity.project_authority_version
+        WHERE principal_id = NEW.id ORDER BY principal_id, org FOR NO KEY UPDATE
+    )
+    UPDATE identity.project_authority_version AS stored SET version = stored.version + 1
+    FROM version_rows AS locked
+    WHERE (stored.principal_id, stored.org) = (locked.principal_id, locked.org);
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION identity.advance_principal_authority() FROM PUBLIC;
+
+CREATE TRIGGER project_authority_version
+    AFTER UPDATE OF active ON identity.principal
+    FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active)
+    EXECUTE FUNCTION identity.advance_principal_authority();
+
+CREATE FUNCTION identity.advance_project_env_authority() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    WITH version_rows AS MATERIALIZED (
+        SELECT principal_id, org FROM identity.project_authority_version
+        WHERE org = NEW.org ORDER BY principal_id FOR NO KEY UPDATE
+    )
+    UPDATE identity.project_authority_version AS stored SET version = stored.version + 1
+    FROM version_rows AS locked
+    WHERE (stored.principal_id, stored.org) = (locked.principal_id, locked.org);
+    RETURN NULL;
+END
+$$;
+REVOKE ALL ON FUNCTION identity.advance_project_env_authority() FROM PUBLIC;
+
+CREATE TRIGGER project_authority_version
+    AFTER UPDATE OF active ON registry.project_env
+    FOR EACH ROW WHEN (OLD.active IS DISTINCT FROM NEW.active)
+    EXECUTE FUNCTION identity.advance_project_env_authority();
+
 -- ---------------------------------------------------------------------------
--- Event readers — the CDC capture registrations (D19 v3, wamn-l5i9.9). One row
--- per project-env with CDC enabled: the publication + failover replication slot
--- the reader streams from (the `wamn_cdc_…` Postgres objects the
--- environment provisioning creates), the JetStream stream envelopes
--- land in (one stream per organization, project, and environment), and a
--- REFERENCE to the reader's
--- replication-credential Secret (`wamn-cdc-<org>--<project>--<env>`).
---
--- INVARIANT 2 (no credentials, R8b): `replication_secret_name` (+ optional
--- namespace) is a reference only — the replication credential is its own tier
--- ABOVE the wamn_app query credential, and its material lives in a K8s Secret,
--- never here. Keyed by the identity triple; FK to the project-env it captures
--- through the same project-env identity. Reserving a new generation clears its
--- previous registration. The reader configuration comes from a mounted JSON
--- file. Control uses the active deployment's registration to locate the
--- source stream and slot during recovery.
---
--- `schema` records the application schemas covered by the publication.
--- Environment provisioning owns that declaration. The reader does not read
--- registrations or compare the publication shape. Control stops the reader
--- for capture recovery and restarts it after resynchronization.
+-- Each project deployment records its first CDC reader registration time.
+-- Recovery uses this time if the source stream holds no CDC event.
+-- Reserving a new deployment generation clears the previous registration.
 -- ---------------------------------------------------------------------------
 CREATE TABLE registry.event_reader (
-    org                          text NOT NULL,
-    project                      text NOT NULL,
-    env                          text NOT NULL,
-    publication                  text NOT NULL,
-    schema                       text[],
-    slot                         text NOT NULL,
-    stream                       text NOT NULL,
-    replication_secret_name      text NOT NULL,
-    replication_secret_namespace text,
-    enabled                      boolean NOT NULL DEFAULT true,
-    created_at                   timestamptz NOT NULL DEFAULT now(),
-    updated_at                   timestamptz NOT NULL DEFAULT now(),
+    org        text NOT NULL,
+    project    text NOT NULL,
+    env        text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (org, env, project),
     FOREIGN KEY (org, env, project)
         REFERENCES registry.project_env (org, env, project) ON DELETE RESTRICT
 );
 
 -- ---------------------------------------------------------------------------
--- Capture gaps (wamn-59z6, docs/operations/gcp.md#57-cdc-slot-lost): one row
--- per lost slot of a CDC reader registration. `wamn recover-capture-gap`
--- writes it, and `wamn close-capture-gap` sets `resync_at`. The reader
--- exits on a lost slot. Control stops its Deployment before recovery and
--- restarts it after the operator closes the gap. `slot` keeps the lost slot's name. A null `start_lsn`
--- means "from registration": the source stream held no event. `created_at` is
--- the time of the recovery verb.
+-- A capture gap records a lost replication slot for a CDC reader.
+-- See docs/operations/backup-and-recovery.md#recover-a-lost-cdc-slot.
+-- The reader exits on a lost slot. `wamn recover-capture-gap` records the gap.
+-- `wamn close-capture-gap` sets `resync_at`.
+-- Control stops the reader Deployment before recovery and restarts it after
+-- the operator closes the gap. `slot` names the lost slot. For a missing slot,
+-- `start_lsn` uses the last valid event's position if available. For an
+-- invalidated slot, it uses the slot's confirmed position if available.
+-- `start_at` gives the earliest time to resync. It uses the last valid event's
+-- commit time or the reader registration time when no valid event exists.
+-- `end_lsn` records the replacement slot's first position.
+-- `created_at` records when recovery began.
 -- ---------------------------------------------------------------------------
 CREATE TABLE registry.capture_gap (
     org        text NOT NULL,
@@ -1095,7 +1067,7 @@ CREATE TABLE registry.capture_gap (
     start_lsn  pg_lsn,
     start_at   timestamptz NOT NULL,
     reason     text NOT NULL,
-    end_lsn    pg_lsn NOT NULL,
+    end_lsn    pg_lsn,
     resync_at  timestamptz,
     created_at timestamptz NOT NULL,
     created_by uuid NOT NULL,
@@ -1123,7 +1095,7 @@ END;
 $$;
 REVOKE ALL ON FUNCTION identity.lock_password_principal(uuid) FROM PUBLIC;
 
--- Fixed-window password admission shared by every identity replica.
+-- Fixed-window request admission shared by every identity replica.
 CREATE TABLE identity.password_attempt (
     bucket text PRIMARY KEY CHECK (octet_length(bucket) <= 160),
     started_at timestamptz NOT NULL,
@@ -1171,12 +1143,6 @@ END $$;
 
 ALTER FUNCTION registry.configure_integration_type(text,text,jsonb) OWNER TO wamn_system;
 REVOKE ALL ON FUNCTION registry.configure_integration_type(text,text,jsonb) FROM PUBLIC;
-DO $integration_type_acl$ BEGIN
-    IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT USAGE ON SCHEMA registry TO wamn_control;
-        GRANT EXECUTE ON FUNCTION registry.configure_integration_type(text,text,jsonb) TO wamn_control;
-    END IF;
-END $integration_type_acl$;
 
 CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON identity.password_attempt
@@ -1188,18 +1154,20 @@ DO $record_history$
 DECLARE source record;
 BEGIN
     FOR source IN
-        SELECT schemaname, tablename FROM pg_catalog.pg_tables
+        SELECT schemaname, tablename, NULL::text AS excluded_column FROM pg_catalog.pg_tables
         WHERE schemaname = 'registry'
         UNION ALL
-        SELECT 'identity', unnest(ARRAY[
-            'principal', 'org_membership', 'org_role', 'project_role',
-            'project_env_membership', 'password_credential'
-        ])
+        SELECT 'identity', relation, excluded_column FROM (VALUES
+            ('principal', NULL), ('org_membership', NULL), ('org_role', NULL),
+            ('project_role', NULL), ('project_env_membership', NULL),
+            ('password_credential', 'password_hash')
+        ) AS relations(relation, excluded_column)
     LOOP
-        PERFORM wamn_history.create_history_table(source.schemaname, source.tablename, false);
+        PERFORM wamn_history.create_history_table(source.schemaname, source.tablename);
         EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
-                       'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited'')',
-                       source.schemaname, source.tablename);
+                       'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited''%s)',
+                       source.schemaname, source.tablename,
+                       ', ' || quote_literal(source.excluded_column));
         IF to_regrole('wamn_platform') IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON %I.%I FROM wamn_platform',
                            source.schemaname, source.tablename || '_history');
@@ -1220,28 +1188,30 @@ INSERT INTO registry.integration_type_version
      '{"type":"object","properties":{"provider":{"type":"string","enum":["gcs"],"immutable":true},"container":{"type":"string","minLength":1,"immutable":true},"prefix":{"type":"string","minLength":1,"immutable":true},"cdn_host":{"type":"string","minLength":1}},"required":["container","prefix","provider"]}', 'wasmcloud:blobstore/imports@0.1.0', ARRAY['wasmcloud:blobstore/types@0.1.0','wasmcloud:blobstore/container@0.1.0','wasmcloud:blobstore/blobstore@0.1.0'], '{}', transaction_timestamp()),
     ('s3', 1, NULL,
      '{"type":"object","properties":{"provider":{"type":"string","enum":["s3"],"immutable":true},"container":{"type":"string","minLength":1,"immutable":true},"prefix":{"type":"string","minLength":1,"immutable":true},"cdn_host":{"type":"string","minLength":1},"endpoint":{"type":"string","minLength":1,"immutable":true}},"required":["container","prefix","endpoint"]}', 'wasmcloud:blobstore/imports@0.1.0', ARRAY['wasmcloud:blobstore/types@0.1.0','wasmcloud:blobstore/container@0.1.0','wasmcloud:blobstore/blobstore@0.1.0'], '{}', transaction_timestamp()),
-    ('modbus', 1, 'sha256:37c3fc98df0a7b1cdf230dfa16956d34e832b6f1198a04293932170674e0d682',
-     '{"type":"object","properties":{},"additionalProperties":false}', 'wamn:modbus/client@1.0.0', ARRAY['wamn:modbus/read@1.0.0','wamn:modbus/write@1.0.0','wamn:integration/health@0.1.0'], ARRAY['wamn:modbus/write@1.0.0'], transaction_timestamp());
+    ('modbus', 1, 'sha256:c98237193ce69f49f8b0adb51216eddbce00eae10376da54eec4d62d870cee04',
+     '{"type":"object","properties":{},"additionalProperties":false}', 'wamn:modbus/client@1.0.0', ARRAY['wamn:modbus/read@1.0.0','wamn:modbus/write@1.0.0'], ARRAY['wamn:modbus/write@1.0.0'], transaction_timestamp());
 
-INSERT INTO registry.auth_type (code, credential_schema, parameter_schema, http_only) VALUES
-    ('http_basic', '{"type":"object","properties":{"username":{"type":"string"},"password":{"type":"string"}},"required":["username","password"]}',
-     '{"type":"object","properties":{},"additionalProperties":false}', true),
-    ('api_key', '{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}',
-     '{"type":"object","properties":{"in":{"type":"string","enum":["header","query"]},"name":{"type":"string"}},"required":["in","name"],"additionalProperties":false}', true),
-    ('hmac', '{"type":"object","properties":{"secret":{"type":"string","minLength":1}},"required":["secret"],"additionalProperties":false}',
-     '{"type":"object","properties":{"algorithm":{"type":"string","enum":["sha256"]},"header":{"type":"string","minLength":1}},"required":["algorithm","header"],"additionalProperties":false}', true),
-    ('oauth2_client_credentials', '{"type":"object","properties":{"client_secret":{"type":"string"}},"required":["client_secret"]}',
-     '{"type":"object","properties":{"client_id":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","token_url","scopes"],"additionalProperties":false}', true),
-    ('oauth2_client_credentials_jwt', '{"type":"object","properties":{"private_key":{"type":"string"}},"required":["private_key"],"additionalProperties":false}',
-     '{"type":"object","properties":{"client_id":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}},"key_id":{"type":"string"},"algorithm":{"type":"string","enum":["PS256","ES256","RS256"]},"scope_separator":{"type":"string","enum":[" ",","],"default":" "}},"required":["client_id","token_url","key_id","algorithm"],"additionalProperties":false}', true),
-    ('oauth2_authorization_code', '{"type":"object","properties":{"client_secret":{"type":"string"}},"required":["client_secret"]}',
-     '{"type":"object","properties":{"client_id":{"type":"string"},"authorize_url":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","authorize_url","token_url","scopes"],"additionalProperties":false}', true),
-    ('aws_sigv4', '{"type":"object","properties":{"access_key_id":{"type":"string"},"secret_access_key":{"type":"string"}},"required":["access_key_id","secret_access_key"]}',
-     '{"type":"object","properties":{"region":{"type":"string"},"service":{"type":"string"}},"required":["region","service"],"additionalProperties":false}', true),
+INSERT INTO registry.auth_type (code, credential_schema, parameter_schema) VALUES
+    ('http_basic', NULL,
+     '{"type":"object","properties":{},"additionalProperties":false}'),
+    ('api_key', NULL,
+     '{"type":"object","properties":{"in":{"type":"string","enum":["header","query"]},"name":{"type":"string"}},"required":["in","name"],"additionalProperties":false}'),
+    ('hmac', NULL,
+     '{"type":"object","properties":{"algorithm":{"type":"string","enum":["sha256"]},"header":{"type":"string","minLength":1}},"required":["algorithm","header"],"additionalProperties":false}'),
+    ('oauth2_client_credentials', NULL,
+     '{"type":"object","properties":{"client_id":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","token_url","scopes"],"additionalProperties":false}'),
+    ('oauth2_client_credentials_jwt', NULL,
+     '{"type":"object","properties":{"client_id":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}},"key_id":{"type":"string"},"algorithm":{"type":"string","enum":["PS256","ES256","RS256"]},"scope_separator":{"type":"string","enum":[" ",","],"default":" "}},"required":["client_id","token_url","key_id","algorithm"],"additionalProperties":false}'),
+    ('oauth2_authorization_code', NULL,
+     '{"type":"object","properties":{"client_id":{"type":"string"},"authorize_url":{"type":"string"},"token_url":{"type":"string"},"token_authority":{"type":"string","minLength":1},"scopes":{"type":"array","items":{"type":"string"}}},"required":["client_id","authorize_url","token_url","scopes"],"additionalProperties":false}'),
+    ('aws_sigv4', NULL,
+     '{"type":"object","properties":{"region":{"type":"string"},"service":{"type":"string"}},"required":["region","service"],"additionalProperties":false}'),
+    ('s3', '{"type":"object","properties":{"ACCESS_KEY_ID":{"type":"string"},"ACCESS_SECRET_KEY":{"type":"string"}},"required":["ACCESS_KEY_ID","ACCESS_SECRET_KEY"],"additionalProperties":false}',
+     '{"type":"object","properties":{},"additionalProperties":false}'),
     ('custom', '{"type":"object"}',
-     '{"type":"object","properties":{},"additionalProperties":false}', false),
-    ('none', '{"type":"object","properties":{},"additionalProperties":false}',
-     '{"type":"object","properties":{},"additionalProperties":false}', false);
+     '{"type":"object","properties":{},"additionalProperties":false}'),
+    ('none', NULL,
+     '{"type":"object","properties":{},"additionalProperties":false}');
 
 INSERT INTO registry.integration_type_auth (integration_type, auth_type) VALUES
     ('http', 'http_basic'),
@@ -1253,7 +1223,7 @@ INSERT INTO registry.integration_type_auth (integration_type, auth_type) VALUES
     ('http', 'aws_sigv4'),
     ('http', 'none'),
     ('gcs', 'custom'),
-    ('s3', 'custom'),
+    ('s3', 's3'),
     ('modbus', 'none');
 
 INSERT INTO registry.target (name, type) VALUES ('cloud', 'cloud');
@@ -1261,12 +1231,12 @@ INSERT INTO registry.target (name, type) VALUES ('cloud', 'cloud');
 -- The system owner stamps the platform principals as wamn:provisioning.
 DO $provisioning$ BEGIN
   INSERT INTO identity.principal (id, type, subject, display_name)
-  VALUES ('770df186-ac15-579e-b46b-c297cae2011b', 'platform',
-          'wamn:provisioning', 'wamn:provisioning'),
-         ('63082942-c2ba-5970-9b32-e86ed5c3eb79', 'platform',
-          'wamn:identity-service', 'wamn:identity-service'),
-         ('7695180f-4b9a-581f-84ef-d7e9cdbd2b77', 'platform',
-          'wamn:apply-package', 'wamn:apply-package');
+  SELECT wamn_authority.platform_principal(name), 'platform', name, name
+  FROM (VALUES
+    ('wamn:provisioning'),
+    ('wamn:identity-service'),
+    ('wamn:apply-package')
+  ) AS seed(name);
 END $provisioning$;
 
 -- Install stamp keys after the system principals are seeded.
@@ -1376,20 +1346,6 @@ DO $meta$ BEGIN
   INSERT INTO registry.meta DEFAULT VALUES;
 END $meta$;
 
-DO $control_surface$ BEGIN
-  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'wamn_control') THEN
-    EXECUTE format('GRANT CONNECT ON DATABASE %I TO wamn_control', current_database());
-    REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; REVOKE ALL PRIVILEGES ON SCHEMA "identity", "provisioning", "registry" FROM "wamn_control"; GRANT USAGE ON SCHEMA "identity", "registry" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."org_role" TO "wamn_control"; GRANT SELECT ON TABLE "identity"."password_login" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE ON TABLE "identity"."principal" TO "wamn_control"; GRANT SELECT (platform_domain) ON registry.meta TO wamn_control; GRANT SELECT ON registry.integration_type, registry.integration_type_version, registry.integration_type_auth, registry.auth_type TO wamn_control; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_env_membership" TO "wamn_control"; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "identity"."project_role" TO "wamn_control"; GRANT SELECT ON TABLE "registry"."project_env", "registry"."env_app", "registry"."env_app_connection", "registry"."env_integration", "registry"."target" TO "wamn_control"; GRANT SELECT, INSERT ON TABLE "registry"."project" TO "wamn_control"; GRANT UPDATE ("active") ON TABLE "registry"."env", "registry"."project" TO "wamn_control";
-    GRANT SELECT (id, active) ON registry.org TO wamn_control;
-    GRANT USAGE ON SCHEMA wamn_history TO wamn_control;
-    GRANT EXECUTE ON FUNCTION wamn_history.row_image(record) TO wamn_control;
-    GRANT INSERT ON identity.principal_history, identity.org_membership_history,
-        identity.org_role_history, identity.project_role_history,
-        identity.project_env_membership_history, registry.project_history,
-        registry.env_history TO wamn_control;
-  END IF;
-END $control_surface$;
-
 CREATE FUNCTION registry.login_principal(principal uuid) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
     SELECT EXISTS (SELECT FROM identity.org_membership m WHERE m.principal_id=principal AND m.org=registry.login_org())
@@ -1402,14 +1358,6 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
     FROM identity.org_membership m WHERE m.principal_id = principal
 $$;
 REVOKE ALL ON FUNCTION identity.principal_in_login_org_only(uuid) FROM PUBLIC;
-
-DO $identity_membership_read$ BEGIN
-    IF to_regrole('wamn_system_reader') IS NOT NULL THEN
-        GRANT SELECT (principal_id, org, active) ON identity.org_membership TO wamn_system_reader;
-        GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(),
-            registry.login_principal(uuid) TO wamn_system_reader;
-    END IF;
-END $identity_membership_read$;
 
 DO $control_security$
 DECLARE
@@ -1434,7 +1382,8 @@ BEGIN
         'registry.env_integration', 'registry.event_reader',
         'registry.capture_gap',
         'identity.org_membership', 'identity.org_role',
-        'identity.project_role', 'identity.project_env_membership'
+        'identity.project_role', 'identity.project_env_membership',
+        'identity.project_authority_version'
     ] LOOP
         predicate := CASE relation_name
           WHEN 'registry.org' THEN 'id = (SELECT registry.login_org())'
@@ -1469,14 +1418,6 @@ BEGIN
                         org_login);
     EXECUTE format('CREATE POLICY login_org ON identity.password_login FOR ALL
                     USING (%s) WITH CHECK (%s)', predicate, predicate);
-
-    IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(), registry.login_principal(uuid),
-            identity.principal_in_login_org_only(uuid) TO wamn_control;
-        GRANT SELECT ON registry.env TO wamn_control;
-        GRANT USAGE ON SCHEMA provisioning TO wamn_control;
-        GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wamn_control;
-    END IF;
 END
 $control_security$;
 
@@ -1530,16 +1471,3 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
     AND identity.project_access_grant(principal,org_id,env_name,project_id)
 $$;
 REVOKE ALL ON FUNCTION identity.has_project_access(uuid,text,text,text) FROM PUBLIC;
-DO $authority_grants$
-DECLARE reader text;
-BEGIN
-    FOREACH reader IN ARRAY ARRAY['wamn_system_reader','wamn_identity_issuer','wamn_control','wamn_system','wamn_apply'] LOOP
-        IF to_regrole(reader) IS NOT NULL THEN
-            EXECUTE format('GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text), identity.has_project_access(uuid,text,text,text) TO %I',reader);
-        END IF;
-    END LOOP;
-    IF to_regrole('wamn_control') IS NOT NULL THEN
-        GRANT EXECUTE ON FUNCTION identity.project_admin_grant(uuid,text,text),
-            identity.project_access_grant(uuid,text,text,text) TO wamn_control;
-    END IF;
-END $authority_grants$;

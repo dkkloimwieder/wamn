@@ -8,9 +8,7 @@ license.workspace = true
 [dependencies]
 hex.workspace = true
 postgres-protocol.workspace = true
-sha2.workspace = true
-url.workspace = true
-sqlx = { workspace = true, features = ["migrate", "postgres", "runtime-tokio", "tls-rustls", "uuid"] }
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "uuid"] }
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 tempfile.workspace = true
@@ -21,16 +19,19 @@ ring.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true
-tokio = { workspace = true, features = ["time", "fs", "io-util", "macros"] }
+tokio = { workspace = true, features = ["fs", "macros"] }
 wamn-digest.workspace = true
+wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true
 wamn-principal.workspace = true
 wamn-registry.workspace = true
 
 [dev-dependencies]
-wamn-env.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-wamn-identity-protocol.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+kube.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 wamn-test-infrastructure.workspace = true
 
 [lints]

@@ -1,134 +1,49 @@
 //! Kubernetes operations for platform and org installation.
 
 use anyhow::Context as _;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use k8s_openapi::api::{
     admissionregistration::v1::ValidatingWebhookConfiguration,
     apps::v1::{Deployment, ReplicaSet},
-    batch::v1::Job,
-    core::v1::{ConfigMap, Namespace, Pod, Secret, Service},
+    core::v1::{ConfigMap, Namespace, Pod, Service},
     discovery::v1::EndpointSlice,
 };
-use kube::{
-    Api, ResourceExt as _,
-    api::{ListParams, Patch, PatchParams, PostParams},
-    core::Selector,
-};
-use serde::Deserialize as _;
-use serde_json::{Value, json};
+use kube::{Api, ResourceExt as _, api::ListParams, core::Selector};
+use serde_json::Value;
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
-use wamn_kubernetes_client::client::{APPLY_MANAGER, wait_named};
-use wamn_registry::{OrgId, name::REGISTRY_PULL};
+use wamn_kubernetes_client::client::wait_named;
+use wamn_registry::OrgId;
 
-use crate::{Target, job};
+use crate::Target;
 
 const CREDENTIAL_JOB: &str = "wamn.dev/control-credential-job";
 const REVISION: &str = "deployment.kubernetes.io/revision";
 
-pub async fn ensure_helm_storage_namespace(target: &Target, storage: &str) -> anyhow::Result<()> {
-    apply_namespace(target, storage, &helm_storage_namespace(storage))
-        .await
-        .context("create the org Helm storage namespace")
-}
-
-/// Create or update a Namespace by applying the supplied manifest.
-///
-/// # Errors
-///
-/// Returns an error if the Kubernetes API rejects the apply.
-pub async fn apply_namespace(target: &Target, name: &str, manifest: &Value) -> anyhow::Result<()> {
-    let apply = PatchParams::apply(APPLY_MANAGER);
+/// Return whether Helm release storage can be queried in the namespace.
+pub async fn namespace_exists(target: &Target, name: &str) -> anyhow::Result<bool> {
     let namespaces = Api::<Namespace>::all(target.client.client());
-    namespaces
-        .patch(name, &apply, &Patch::Apply(manifest))
-        .await
-        .with_context(|| format!("apply Namespace/{name}"))?;
-    Ok(())
+    let namespace = tokio::time::timeout(
+        wamn_kubernetes_client::client::REQUEST_TIMEOUT,
+        namespaces.get_opt(name),
+    )
+    .await??;
+    Ok(namespace.is_some())
 }
 
-/// Build the Namespace that holds an org's Helm release records.
-pub fn helm_storage_namespace(storage: &str) -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Namespace",
-        "metadata": {"name": storage, "labels": {"app.kubernetes.io/part-of": "wamn"}},
-    })
-}
-
-pub async fn write_registry_credentials(
-    target: &Target,
-    org: &OrgId,
-    credentials: &[u8],
-) -> anyhow::Result<()> {
-    write_registry_credentials_in(target, org.as_str(), credentials).await
-}
-
-/// Apply the local image-pull Secret in the supplied namespace.
-pub async fn write_registry_credentials_in(
-    target: &Target,
-    namespace: &str,
-    credentials: &[u8],
-) -> anyhow::Result<()> {
-    let secrets = Api::<Secret>::namespaced(target.client.client(), namespace);
-    secrets
-        .patch(
-            REGISTRY_PULL,
-            &PatchParams::apply(APPLY_MANAGER),
-            &Patch::Apply(registry_secret(namespace, credentials)),
-        )
-        .await
-        .with_context(|| format!("apply {REGISTRY_PULL} in {namespace}"))?;
-    Ok(())
-}
-
-/// Build the org's image-pull Secret from its Docker configuration bytes.
-pub fn registry_credentials(org: &OrgId, credentials: &[u8]) -> Value {
-    registry_secret(org.as_str(), credentials)
-}
-
-fn registry_secret(namespace: &str, credentials: &[u8]) -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
-        "metadata": {"name": REGISTRY_PULL, "namespace": namespace},
-        "data": {".dockerconfigjson": STANDARD.encode(credentials)},
-    })
-}
-
-pub async fn reload_control(
+/// Wait for the pod template for this credential Job to finish rolling out.
+pub async fn wait_control_rollout(
     target: &Target,
     org: &OrgId,
     sql_job_uid: &str,
     deadline: Duration,
 ) -> anyhow::Result<()> {
     let client = &target.client;
-    // Control loads the mounted credentials at startup.
     let control = wamn_registry::name::control_resource(org);
-    let restart = json!({
-        "spec": {"template": {"metadata": {"annotations": {
-            (CREDENTIAL_JOB): sql_job_uid,
-        }}}},
-    });
     let deployments = Api::<Deployment>::namespaced(client.client(), org.as_str());
-    let patched = deployments
-        .patch(&control, &PatchParams::default(), &Patch::Merge(restart))
-        .await
-        .context("reload the org database logins")?;
-    let generation = patched
-        .metadata
-        .generation
-        .context("control Deployment has no generation")?;
-    let selector = Selector::try_from(
-        patched
-            .spec
-            .context("control Deployment has no spec")?
-            .selector,
-    )
-    .context("read the control Deployment selector")?;
-    let params = ListParams::default().labels_from(&selector);
     let replicas = Api::<ReplicaSet>::namespaced(client.client(), org.as_str());
     let pods = Api::<Pod>::namespaced(client.client(), org.as_str());
     tokio::time::timeout(deadline, async {
         loop {
-            let deployment = wait_named(&deployments, &control, deadline, |object| {
+            let mut deployment = wait_named(&deployments, &control, deadline, |object| {
                 Ok(object.filter(|deployment| {
                     let Some((spec, status)) =
                         deployment.spec.as_ref().zip(deployment.status.as_ref())
@@ -140,9 +55,7 @@ pub async fn reload_control(
                         .metadata
                         .generation
                         .zip(status.observed_generation)
-                        .is_some_and(|(current, observed)| {
-                            current >= generation && observed >= current
-                        })
+                        .is_some_and(|(current, observed)| observed >= current)
                         && spec
                             .template
                             .metadata
@@ -157,6 +70,15 @@ pub async fn reload_control(
                 }))
             })
             .await?;
+            let selector = Selector::try_from(
+                deployment
+                    .spec
+                    .take()
+                    .context("control Deployment has no spec")?
+                    .selector,
+            )
+            .context("read the control Deployment selector")?;
+            let params = ListParams::default().labels_from(&selector);
             let uid = deployment
                 .metadata
                 .uid
@@ -297,23 +219,4 @@ pub async fn api_addresses(client: kube::Client) -> anyhow::Result<BTreeSet<(IpA
         }
     }
     Ok(destinations)
-}
-
-pub async fn run_job(
-    target: &Target,
-    org: &OrgId,
-    manifest: &Value,
-    deadline: Duration,
-) -> anyhow::Result<()> {
-    let jobs = Api::<Job>::namespaced(target.client.client(), org.as_str());
-    let job = Job::deserialize(manifest).context("decode invitation Job")?;
-    let created = jobs
-        .create(&PostParams::default(), &job)
-        .await
-        .with_context(|| format!("start invitation Job in {org}"))?;
-    let name = created
-        .metadata
-        .name
-        .context("Kubernetes did not return a Job name")?;
-    job::wait(&jobs, &name, deadline + Duration::from_secs(30)).await
 }

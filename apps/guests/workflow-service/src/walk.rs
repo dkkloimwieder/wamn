@@ -15,7 +15,7 @@ use crate::retry::RetryPolicy;
 
 const NANOS_PER_MS: u64 = 1_000_000;
 
-// The old router's per-delivery cap. Each retry also spends a hop.
+// Each delivery has a hop limit. Each retry counts as a hop.
 const HOP_LIMIT: u64 = 10_000;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -260,7 +260,8 @@ impl Walk {
             if attempt + 1 >= policy.attempts {
                 return Err(WalkError::node(FailureType::RetryExhausted, detail).at(&token.node));
             }
-            let delay = retry_after_ms.unwrap_or_else(|| policy.backoff_ms(attempt));
+            let delay = retry_after_ms
+                .map_or_else(|| policy.backoff_ms(attempt), |ms| ms.min(policy.cap_ms));
             monotonic_clock::wait_for(delay.saturating_mul(NANOS_PER_MS)).await;
             attempt += 1;
         }
@@ -363,7 +364,7 @@ impl WalkError {
         response: Option<&Response>,
     ) -> Result<Option<Completion>, serde_json::Error> {
         let Some(failure_type) = self.failure_type else {
-            // As in the router, cancellation leaves the lease for recovery.
+            // Cancellation leaves the lease for recovery.
             return Ok(None);
         };
         let error = ErrorDetail {

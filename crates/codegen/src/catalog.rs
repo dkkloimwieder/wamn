@@ -9,7 +9,7 @@ use sqlx::postgres::PgRow as Row;
 use sqlx::{
     AssertSqlSafe, Executor as _, PgPool as Client, Row as _, SqlSafeStr as _, Statement as _,
 };
-use wamn_record_history::is_history_table_name;
+use wamn_package::record_history::is_history_table_name;
 use wamn_schema::ir::authored_object_name;
 
 use wamn_package::schema::ForeignKeyColumn;
@@ -22,7 +22,7 @@ use wamn_schema::ir::{
 
 /// Stable class of PostgreSQL catalog refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PostgresIntrospectionErrorType {
+enum PostgresIntrospectionErrorType {
     Database,
     MissingSchema,
     UnsupportedRelation,
@@ -50,7 +50,7 @@ impl PostgresIntrospectionErrorType {
 
 /// Contextual refusal at the PostgreSQL catalog boundary.
 #[derive(Debug)]
-pub struct PostgresIntrospectionError {
+pub(crate) struct PostgresIntrospectionError {
     type_: PostgresIntrospectionErrorType,
     schema: Option<Box<str>>,
     object: Option<Box<str>>,
@@ -60,23 +60,9 @@ pub struct PostgresIntrospectionError {
 
 impl PostgresIntrospectionError {
     /// Stable refusal class.
-    pub const fn error_type(&self) -> PostgresIntrospectionErrorType {
+    #[cfg(test)]
+    const fn error_type(&self) -> PostgresIntrospectionErrorType {
         self.type_
-    }
-
-    /// Configured schema involved in the refusal, if any.
-    pub fn schema(&self) -> Option<&str> {
-        self.schema.as_deref()
-    }
-
-    /// Unqualified catalog object involved in the refusal, if any.
-    pub fn object(&self) -> Option<&str> {
-        self.object.as_deref()
-    }
-
-    /// Stable contextual detail supplied by the reader.
-    pub fn detail(&self) -> &str {
-        &self.detail
     }
 }
 
@@ -1229,6 +1215,8 @@ fn table_parts<'a>(
         })
 }
 
+pub(crate) const PLATFORM_REFERENCE_TABLES: [&str; 3] = ["external_system", "file", "user"];
+
 fn platform_reference_is_permitted(
     schema: &str,
     table: &str,
@@ -1236,7 +1224,7 @@ fn platform_reference_is_permitted(
     attributes: &BTreeMap<AttributeKey, String>,
 ) -> bool {
     schema == "platform"
-        && matches!(table, "external_system" | "file" | "user")
+        && PLATFORM_REFERENCE_TABLES.contains(&table)
         && columns.len() == 1
         && attributes
             .get(&(schema.to_owned(), table.to_owned(), columns[0]))
@@ -1259,163 +1247,11 @@ fn map_constraints(
             continue;
         }
 
-        let columns = names_for_attributes(
-            PostgresIntrospectionErrorType::UnsupportedConstraint,
-            &row.schema,
-            &row.table,
-            &row.name,
-            &row.columns,
-            attributes,
-        )?;
+        let columns = constraint_columns(row, attributes)?;
         let constraint = match row.type_.as_str() {
-            "p" => {
-                if columns.is_empty() {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "primary key has no columns",
-                    ));
-                }
-                validate_authored_name(
-                    PostgresIntrospectionErrorType::UnsupportedConstraint,
-                    &row.schema,
-                    &row.table,
-                    &row.name,
-                    "pkey",
-                    &row.columns,
-                    attributes,
-                )?;
-                validate_constraint_index(row)?;
-                Constraint::primary_key(row.name.clone(), columns)
-                    .map_err(|error| ir_error(&row.schema, &row.name, &error))?
-            }
-            "u" => {
-                if columns.is_empty() {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "unique constraint has no columns",
-                    ));
-                }
-                validate_authored_name(
-                    PostgresIntrospectionErrorType::UnsupportedConstraint,
-                    &row.schema,
-                    &row.table,
-                    &row.name,
-                    "key",
-                    &row.columns,
-                    attributes,
-                )?;
-                validate_constraint_index(row)?;
-                Constraint::unique(row.name.clone(), columns)
-                    .map_err(|error| ir_error(&row.schema, &row.name, &error))?
-            }
-            "f" => {
-                if columns.is_empty() || columns.len() != row.referenced_columns.len() {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "foreign key has missing or mismatched column pairs",
-                    ));
-                }
-                if row.match_type != "s" || row.delete_column_subset {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "only MATCH SIMPLE foreign keys acting on every local column are supported",
-                    ));
-                }
-                let Some(referenced_schema) = &row.referenced_schema else {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "foreign key has no referenced schema",
-                    ));
-                };
-                let Some(referenced_table) = &row.referenced_table else {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "foreign key has no referenced table",
-                    ));
-                };
-                let provenance = platform_reference_is_permitted(
-                    referenced_schema,
-                    referenced_table,
-                    &row.referenced_columns,
-                    attributes,
-                );
-                if !provenance
-                    && !attributes.keys().any(|(schema, table, _)| {
-                        schema == referenced_schema && table == referenced_table
-                    })
-                {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "foreign keys must reference an ordinary table in the configured schemas",
-                    ));
-                }
-                let referenced_columns = names_for_attributes(
-                    PostgresIntrospectionErrorType::UnsupportedConstraint,
-                    referenced_schema,
-                    referenced_table,
-                    &row.name,
-                    &row.referenced_columns,
-                    attributes,
-                )?;
-                validate_authored_name(
-                    PostgresIntrospectionErrorType::UnsupportedConstraint,
-                    &row.schema,
-                    &row.table,
-                    &row.name,
-                    "fkey",
-                    &row.columns,
-                    attributes,
-                )?;
-                let pairs = columns
-                    .into_iter()
-                    .zip(referenced_columns)
-                    .map(|(column, referenced)| ForeignKeyColumn::new(column, referenced))
-                    .collect();
-                Constraint::foreign_key(
-                    row.name.clone(),
-                    pairs,
-                    referenced_schema.clone(),
-                    referenced_table.clone(),
-                    foreign_key_action(row, &row.on_update)?,
-                    foreign_key_action(row, &row.on_delete)?,
-                )
-                .map_err(|error| ir_error(&row.schema, &row.name, &error))?
-            }
-            "c" => {
-                let Some(expression) = &row.expression else {
-                    return Err(refusal(
-                        PostgresIntrospectionErrorType::UnsupportedConstraint,
-                        Some(&row.schema),
-                        Some(&row.name),
-                        "check constraint has no server expression",
-                    ));
-                };
-                validate_authored_name(
-                    PostgresIntrospectionErrorType::UnsupportedConstraint,
-                    &row.schema,
-                    &row.table,
-                    &row.name,
-                    "check",
-                    &row.columns,
-                    attributes,
-                )?;
-                Constraint::check(row.name.clone(), expression.clone())
-                    .map_err(|error| ir_error(&row.schema, &row.name, &error))?
-            }
+            "p" | "u" => map_key_constraint(row, attributes, columns)?,
+            "f" => map_authored_foreign_key(row, attributes, columns)?,
+            "c" => map_check(row, attributes)?,
             unsupported => {
                 return Err(refusal(
                     PostgresIntrospectionErrorType::UnsupportedConstraint,
@@ -1429,6 +1265,188 @@ fn map_constraints(
         table_parts(tables, row)?.constraints.push(constraint);
     }
     Ok(())
+}
+
+fn constraint_columns(
+    row: &ConstraintRow,
+    attributes: &BTreeMap<AttributeKey, String>,
+) -> Result<Vec<String>, PostgresIntrospectionError> {
+    names_for_attributes(
+        PostgresIntrospectionErrorType::UnsupportedConstraint,
+        &row.schema,
+        &row.table,
+        &row.name,
+        &row.columns,
+        attributes,
+    )
+}
+
+fn map_key_constraint(
+    row: &ConstraintRow,
+    attributes: &BTreeMap<AttributeKey, String>,
+    columns: Vec<String>,
+) -> Result<Constraint, PostgresIntrospectionError> {
+    let primary = row.type_ == "p";
+    let (description, suffix) = if primary {
+        ("primary key", "pkey")
+    } else {
+        ("unique constraint", "key")
+    };
+    if columns.is_empty() {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            format!("{description} has no columns"),
+        ));
+    }
+    validate_authored_name(
+        PostgresIntrospectionErrorType::UnsupportedConstraint,
+        &row.schema,
+        &row.table,
+        &row.name,
+        suffix,
+        &row.columns,
+        attributes,
+    )?;
+    validate_constraint_index(row)?;
+    let constraint = if primary {
+        Constraint::primary_key(row.name.as_str(), columns)
+    } else {
+        Constraint::unique(row.name.as_str(), columns)
+    };
+    constraint.map_err(|error| ir_error(&row.schema, &row.name, &error))
+}
+
+fn map_authored_foreign_key(
+    row: &ConstraintRow,
+    attributes: &BTreeMap<AttributeKey, String>,
+    columns: Vec<String>,
+) -> Result<Constraint, PostgresIntrospectionError> {
+    if columns.is_empty() || columns.len() != row.referenced_columns.len() {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            "foreign key has missing or mismatched column pairs",
+        ));
+    }
+    if row.match_type != "s" || row.delete_column_subset {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            "only MATCH SIMPLE foreign keys acting on every local column are supported",
+        ));
+    }
+    let Some(referenced_schema) = &row.referenced_schema else {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            "foreign key has no referenced schema",
+        ));
+    };
+    let Some(referenced_table) = &row.referenced_table else {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            "foreign key has no referenced table",
+        ));
+    };
+    let provenance = platform_reference_is_permitted(
+        referenced_schema,
+        referenced_table,
+        &row.referenced_columns,
+        attributes,
+    );
+    if !provenance
+        && !attributes
+            .keys()
+            .any(|(schema, table, _)| schema == referenced_schema && table == referenced_table)
+    {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            "foreign keys must reference an ordinary table in the configured schemas",
+        ));
+    }
+    let target = (referenced_schema.as_str(), referenced_table.as_str());
+    let referenced_columns = foreign_key_columns(row, target, attributes)?;
+    validate_authored_name(
+        PostgresIntrospectionErrorType::UnsupportedConstraint,
+        &row.schema,
+        &row.table,
+        &row.name,
+        "fkey",
+        &row.columns,
+        attributes,
+    )?;
+    map_foreign_key(row, target, columns, referenced_columns)
+}
+
+fn foreign_key_columns(
+    row: &ConstraintRow,
+    (schema, table): (&str, &str),
+    attributes: &BTreeMap<AttributeKey, String>,
+) -> Result<Vec<String>, PostgresIntrospectionError> {
+    names_for_attributes(
+        PostgresIntrospectionErrorType::UnsupportedConstraint,
+        schema,
+        table,
+        &row.name,
+        &row.referenced_columns,
+        attributes,
+    )
+}
+
+fn map_foreign_key(
+    row: &ConstraintRow,
+    (schema, table): (&str, &str),
+    columns: Vec<String>,
+    referenced_columns: Vec<String>,
+) -> Result<Constraint, PostgresIntrospectionError> {
+    let pairs = columns
+        .into_iter()
+        .zip(referenced_columns)
+        .map(|(column, referenced)| ForeignKeyColumn::new(column, referenced))
+        .collect();
+    Constraint::foreign_key(
+        row.name.as_str(),
+        pairs,
+        schema,
+        table,
+        foreign_key_action(row, &row.on_update)?,
+        foreign_key_action(row, &row.on_delete)?,
+    )
+    .map_err(|error| ir_error(&row.schema, &row.name, &error))
+}
+
+fn map_check(
+    row: &ConstraintRow,
+    attributes: &BTreeMap<AttributeKey, String>,
+) -> Result<Constraint, PostgresIntrospectionError> {
+    let Some(expression) = &row.expression else {
+        return Err(refusal(
+            PostgresIntrospectionErrorType::UnsupportedConstraint,
+            Some(&row.schema),
+            Some(&row.name),
+            "check constraint has no server expression",
+        ));
+    };
+    validate_authored_name(
+        PostgresIntrospectionErrorType::UnsupportedConstraint,
+        &row.schema,
+        &row.table,
+        &row.name,
+        "check",
+        &row.columns,
+        attributes,
+    )?;
+    Constraint::check(row.name.as_str(), expression.as_str())
+        .map_err(|error| ir_error(&row.schema, &row.name, &error))
 }
 
 fn map_indexes(
@@ -1527,7 +1545,8 @@ fn map_indexes(
 }
 
 /// Read explicitly configured application schemas from PostgreSQL 18.
-pub async fn read_catalog(
+#[cfg(test)]
+async fn read_catalog(
     client: &Client,
     app_schemas: &[&str],
 ) -> Result<CatalogIr, PostgresIntrospectionError> {
@@ -1538,7 +1557,7 @@ pub async fn read_catalog(
 /// host-owned relations from the package IR.
 ///
 /// The reader skips history tables and the host-owned relations that the caller names.
-pub async fn read_catalog_excluding_relations(
+pub(crate) async fn read_catalog_excluding_relations(
     client: &Client,
     app_schemas: &[&str],
     excluded_relations: &[(&str, &str)],
@@ -1562,63 +1581,45 @@ pub async fn read_catalog_excluding_relations(
     let columns = load_columns(client, &schemas).await?;
     let mut attributes = map_columns(columns, excluded_relations, &mut tables)?;
     // These platform identity keys are public references outside application schemas.
-    for row in sqlx::query(AssertSqlSafe(("SELECT c.relname::text, a.attnum FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'platform' AND c.relname IN ('external_system', 'file', 'user') AND c.relkind = 'r' AND a.attname = 'id' AND a.atttypid = 'uuid'::regtype AND NOT a.attisdropped").to_owned()).into_sql_str()).fetch_all(client).await.map_err(|error| database_error("read the platform reference keys", error))? {
+    let platform_keys = sqlx::query(
+        "SELECT c.relname::text, a.attnum
+           FROM pg_catalog.pg_attribute a
+           JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'platform' AND c.relname::text = ANY($1)
+            AND c.relkind = 'r' AND a.attname = 'id'
+            AND a.atttypid = 'uuid'::regtype AND NOT a.attisdropped",
+    )
+    .bind(PLATFORM_REFERENCE_TABLES.as_slice())
+    .fetch_all(client)
+    .await
+    .map_err(|error| database_error("read the platform reference keys", error))?;
+    for row in platform_keys {
         attributes.insert(("platform".into(), row.get(0), row.get(1)), "id".into());
     }
     let all_constraints = load_constraints(client, &schemas).await?;
     let mut referencing_constraints = Vec::new();
     for row in &all_constraints {
-        if row.type_ != "f"
-            || !relation_is_excluded(excluded_relations, &row.schema, &row.table)
-            || !row
-                .referenced_schema
-                .as_ref()
-                .zip(row.referenced_table.as_ref())
-                .is_some_and(|(schema, table)| {
-                    tables.contains_key(&(schema.clone(), table.clone()))
-                })
-        {
+        if row.type_ != "f" || !relation_is_excluded(excluded_relations, &row.schema, &row.table) {
             continue;
         }
-        let columns = names_for_attributes(
-            PostgresIntrospectionErrorType::UnsupportedConstraint,
-            &row.schema,
-            &row.table,
-            &row.name,
-            &row.columns,
-            &attributes,
-        )?;
-        let schema = row
+        let Some((schema, table)) = row
             .referenced_schema
-            .as_deref()
-            .expect("selected foreign key target");
-        let table = row
-            .referenced_table
-            .as_deref()
-            .expect("selected foreign key target");
-        let referenced = names_for_attributes(
-            PostgresIntrospectionErrorType::UnsupportedConstraint,
-            schema,
-            table,
-            &row.name,
-            &row.referenced_columns,
-            &attributes,
-        )?;
-        referencing_constraints.push(
-            Constraint::foreign_key(
-                row.name.clone(),
-                columns
-                    .into_iter()
-                    .zip(referenced)
-                    .map(|(column, referenced)| ForeignKeyColumn::new(column, referenced))
-                    .collect(),
-                schema,
-                table,
-                foreign_key_action(row, &row.on_update)?,
-                foreign_key_action(row, &row.on_delete)?,
-            )
-            .map_err(|error| ir_error(&row.schema, &row.name, &error))?,
-        );
+            .as_ref()
+            .zip(row.referenced_table.as_ref())
+        else {
+            continue;
+        };
+        if !tables.contains_key(&(schema.clone(), table.clone())) {
+            continue;
+        }
+        let target = (schema.as_str(), table.as_str());
+        referencing_constraints.push(map_foreign_key(
+            row,
+            target,
+            constraint_columns(row, &attributes)?,
+            foreign_key_columns(row, target, &attributes)?,
+        )?);
     }
     let constraints = all_constraints
         .into_iter()
@@ -1660,7 +1661,7 @@ mod file_reference_tests {
     #[test]
     fn platform_tables_expose_only_approved_identity_keys() {
         let mut attributes = BTreeMap::new();
-        for table in ["file", "external_system", "user", "connection"] {
+        for table in PLATFORM_REFERENCE_TABLES.into_iter().chain(["connection"]) {
             attributes.insert(
                 ("platform".to_owned(), table.to_owned(), 1),
                 "id".to_owned(),
@@ -1670,7 +1671,7 @@ mod file_reference_tests {
                 "name".to_owned(),
             );
         }
-        for table in ["file", "external_system", "user"] {
+        for table in PLATFORM_REFERENCE_TABLES {
             assert!(platform_reference_is_permitted(
                 "platform",
                 table,
@@ -1710,3 +1711,15 @@ mod file_reference_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/catalog_live.rs"]
+mod catalog_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/file_reference_live.rs"]
+mod file_reference_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/provenance_live.rs"]
+mod provenance_live;

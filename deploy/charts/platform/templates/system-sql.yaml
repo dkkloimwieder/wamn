@@ -2,24 +2,15 @@
 {{- $namespace := $system.namespace -}}
 {{- $ca := $system.serverTls -}}
 {{- $admin := $system.adminTlsSecret -}}
-{{- $migration := $system.migrationTlsSecret -}}
-{{- $name := printf "%s-system-sql" .Release.Name -}}
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-data:
-  database.json: {{ dict "host" $system.host "port" $system.port "database" $system.name "username" "postgres" "credentials" (dict "namespace" $namespace "name" $admin) "server_ca" (dict "namespace" $namespace "name" $ca) | toJson | quote }}
-  {{- if and (eq .Values.provider "kind") (hasKey .Values "envDefaultCpuMillicores") }}
-  env-default-cpu-millicores: {{ .Values.envDefaultCpuMillicores | quote }}
-  {{- end }}
----
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ $name }}
+  name: {{ $system.sqlName }}
   namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-weight: "0"
   labels:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
@@ -27,11 +18,8 @@ spec:
   podReplacementPolicy: Failed
   template:
     metadata:
-      annotations:
-        # The immutable pod template prevents a concurrent upgrade from reusing this Job.
-        wamn.dev/platform-release-revision: {{ .Release.Revision | quote }}
       labels:
-        app.kubernetes.io/component: wamn-system-sql
+        app.kubernetes.io/component: {{ $system.sqlName }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -53,29 +41,25 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - provision-system
-            - --database
-            - /etc/wamn/system-sql/database.json
             - --platform-domain
             - {{ required "Set platformDomain to the platform email domain." .Values.platformDomain | quote }}
           volumeMounts:
             - {name: configuration, mountPath: /etc/wamn/system-sql, readOnly: true}
-            - {name: database, mountPath: /etc/wamn/db, readOnly: true}
+            - {name: database, mountPath: {{ $system.credentialRoot | quote }}, readOnly: true}
       volumes:
         - name: configuration
           configMap:
-            name: {{ $name }}
+            name: {{ $system.sqlName }}
         - name: database
           projected:
             defaultMode: 0400
             sources:
-              {{- range list $admin $migration }}
               - secret:
-                  name: {{ . | quote }}
+                  name: {{ $admin | quote }}
                   items:
-                    - {key: tls.crt, path: {{ printf "%s/tls.crt" . | quote }}}
-                    - {key: tls.key, path: {{ printf "%s/tls.key" . | quote }}}
+                    - {key: tls.crt, path: {{ printf "%s/tls.crt" $admin | quote }}}
+                    - {key: tls.key, path: {{ printf "%s/tls.key" $admin | quote }}}
               - secret:
                   name: {{ $ca | quote }}
                   items:
-                    - {key: ca.crt, path: {{ printf "%s/ca.crt" . | quote }}}
-              {{- end }}
+                    - {key: ca.crt, path: {{ printf "%s/ca.crt" $admin | quote }}}

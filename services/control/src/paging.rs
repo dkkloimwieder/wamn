@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use wamn_authentication::identity_error::{IdentityError, IdentityErrorType, IdentityRefusal};
 use wamn_digest::canonical_json_bytes;
 use wamn_identity_protocol::PrincipalId;
@@ -71,26 +71,20 @@ fn parse_key(order: Order, key: &Value) -> Result<Option<PrincipalId>, IdentityE
 }
 
 impl ListPage {
-    /// Parse opt-in paging. Explicit nulls and malformed cursors refuse.
+    /// Validate limits and cursors for opt-in paging.
     pub fn new(
-        input: &Value,
+        limit: Option<i32>,
+        cursor: Option<&str>,
         operation: &str,
         binding: Value,
         order: Order,
     ) -> Result<Self, IdentityError> {
-        let limit = input.get("limit");
-        let cursor = input.get("cursor");
         let paged = limit.is_some() || cursor.is_some();
         let limit = match limit {
-            Some(value) => Some(
-                usize::try_from(
-                    value
-                        .as_u64()
-                        .filter(|limit| (1..=100).contains(limit))
-                        .ok_or_else(|| invalid("limit"))?,
-                )
-                .expect("limit is at most 100"),
-            ),
+            Some(limit) if (1..=100).contains(&limit) => {
+                Some(usize::try_from(limit).expect("limit is between 1 and 100"))
+            }
+            Some(_) => return Err(invalid("limit")),
             None => paged.then_some(100),
         };
         let expected = Cursor {
@@ -103,12 +97,8 @@ impl ListPage {
         let (cursor, after_principal) = match cursor {
             None => (expected, None),
             Some(value) => {
-                let encoded = value
-                    .as_str()
-                    .filter(|text| !text.is_empty())
-                    .ok_or_else(|| invalid("cursor"))?;
                 let bytes = URL_SAFE_NO_PAD
-                    .decode(encoded)
+                    .decode(value)
                     .map_err(|_| invalid("cursor"))?;
                 let decoded: Cursor =
                     serde_json::from_slice(&bytes).map_err(|_| invalid("cursor"))?;
@@ -118,7 +108,7 @@ impl ListPage {
                     || decoded.order != order
                     || URL_SAFE_NO_PAD.encode(canonical_json_bytes(
                         &serde_json::to_value(&decoded).expect("cursor serializes"),
-                    )) != encoded
+                    )) != value
                 {
                     return Err(invalid("cursor"));
                 }
@@ -131,6 +121,14 @@ impl ListPage {
             cursor,
             after_principal,
         })
+    }
+
+    /// Start the first page with a new binding and keep the validated limit.
+    pub(crate) fn restart(mut self, binding: Value) -> Self {
+        self.cursor.binding = binding;
+        self.cursor.key = Value::Null;
+        self.after_principal = None;
+        self
     }
 
     /// The extra row establishes whether another page exists. Null means all rows.
@@ -149,13 +147,12 @@ impl ListPage {
         self.after_principal.as_ref()
     }
 
-    /// Trim the lookahead row and attach metadata beside the existing row wrapper.
-    pub fn answer<T: Serialize>(
+    /// Trim the lookahead row and return the page metadata.
+    pub fn answer<T>(
         &self,
-        name: &str,
         mut rows: Vec<T>,
         key: impl FnOnce(&T) -> Value,
-    ) -> Value {
+    ) -> (Vec<T>, Option<String>, Option<i32>) {
         let more = self.limit.is_some_and(|limit| rows.len() > limit);
         if let Some(limit) = self.limit {
             rows.truncate(limit);
@@ -179,6 +176,6 @@ impl ListPage {
         } else {
             None
         };
-        json!({name: rows, "next_cursor": next_cursor, "total": total})
+        (rows, next_cursor, total)
     }
 }

@@ -1,47 +1,43 @@
 //! Application host routes served on the workload's native ingress.
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use wamn_routes::HostAttachment;
-use wamn_routes::HostHandler;
+use wamn_routes::HostOperation;
 use wamn_routes::HostRouteSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{
-    DeliveryError, DeliveryOutcome, DeliveryReport, DeliveryRequest, Source,
-    resolve_authorized_host_route,
-};
+use wamn_app::native_routes::{Refusal, parse_route};
 use wamn_authentication::authorization::Authorization;
 use wamn_plugin::OperationHost;
+use wamn_plugin::blobstore::file_route::{FileRefusal, FileRoutes};
+use wamn_routes::host_operations as routes;
+use wamn_routes::host_wire::{DeclaredRefusal, PermissionMineResult};
 
 use super::app_route::AppRoutes;
-use super::route_refusal::Refusal;
 use super::workflow::{self, Workflow};
 
 pub(super) struct HostRouteDelivery {
+    pub(super) files: Arc<FileRoutes>,
     postgres: Arc<OperationHost>,
     authorization: Arc<Authorization>,
-    config: Arc<AppConfig>,
     project_env_key: wamn_registry::ProjectEnvKey,
 }
 
 impl HostRouteDelivery {
     pub(super) fn new(
+        files: Arc<FileRoutes>,
         postgres: Arc<OperationHost>,
         authorization: Arc<Authorization>,
-        config: Arc<AppConfig>,
     ) -> Self {
-        let project_env_key =
-            wamn_registry::project_env_key(&config.org, &config.project, &config.env);
+        let app = files.app_config();
+        let project_env_key = wamn_registry::project_env_key(&app.org, &app.project, &app.env);
         Self {
+            files,
             postgres,
             authorization,
-            config,
             project_env_key,
         }
     }
@@ -53,26 +49,28 @@ impl HostRouteDelivery {
         attachment: &HostAttachment,
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
-        payload: &str,
+        payload: Value,
     ) -> Result<Value, Refusal> {
-        match attachment.route.handler {
-            HostHandler::PermissionMine => {
+        let app = self.files.app_config();
+        match attachment.route.operation {
+            HostOperation::PermissionMine => {
+                parse_route(&routes::PERMISSION_MINE, &payload)?;
                 let held = self
                     .authorization
                     .user_operation_permissions(
-                        &self.config.project,
+                        &app.project,
                         &self.project_env_key,
                         caller.principal_id(),
                     )
                     .await?;
                 let enabled = workflow
                     .database
-                    .executor_read(&self.config.project, async |connection| {
-                        Ok(workflow::lifecycle::permissions(connection, &self.config).await?)
+                    .executor_read(&app.project, async |connection| {
+                        Ok(workflow::lifecycle::permissions(connection, app).await?)
                     })
                     .await?;
                 let permissions = if held.admin {
-                    let mut served = served_references(&self.config);
+                    let mut served = served_references(app);
                     served.extend(enabled);
                     served
                 } else {
@@ -83,28 +81,135 @@ impl HostRouteDelivery {
                     });
                     references
                 };
-                Ok(json!({ "admin": held.admin, "permissions": permissions }))
+                Ok(routes::PERMISSION_MINE
+                    .answer(PermissionMineResult {
+                        admin: held.admin,
+                        permissions: permissions.into_iter().collect(),
+                    })
+                    .map_err(anyhow::Error::from)?)
             }
-            HostHandler::WorkflowAuthor
-            | HostHandler::WorkflowEnable
-            | HostHandler::WorkflowDisable
-            | HostHandler::WorkflowList
-            | HostHandler::WorkflowRun => {
+            HostOperation::WorkflowAuthor
+            | HostOperation::WorkflowEnable
+            | HostOperation::WorkflowDisable
+            | HostOperation::WorkflowList
+            | HostOperation::WorkflowRun => {
                 workflow
-                    .administer(workload, attachment, &caller, payload)
+                    .administer(workload, attachment, &caller, &payload)
                     .await
             }
-            _ => {
+            HostOperation::FileGet | HostOperation::FileDelete | HostOperation::FileExpose => self
+                .files
+                .handle(attachment, &caller, &payload)
+                .await
+                .map_err(|error| {
+                    let refusal = match error.refusal {
+                        Some(FileRefusal::InvalidInput) => DeclaredRefusal::InvalidInput {
+                            field: error.field.into(),
+                            message: None,
+                        },
+                        Some(FileRefusal::PermissionDenied) => DeclaredRefusal::PermissionDenied {
+                            operation: attachment.reference.as_str().into(),
+                        },
+                        Some(FileRefusal::NotFound) => DeclaredRefusal::FileNotFound {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::Private) => DeclaredRefusal::FilePrivate {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::BindingRefused) => DeclaredRefusal::BindingRefused {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::Referenced) => DeclaredRefusal::FileReferenced {
+                            field: error.field.into(),
+                        },
+                        Some(FileRefusal::CdnHostRequired) => DeclaredRefusal::CdnHostRequired {
+                            field: error.field.into(),
+                        },
+                        None => return Refusal::Failed(error.into()),
+                    };
+                    refusal.into()
+                }),
+            HostOperation::AppUserList
+            | HostOperation::RoleList
+            | HostOperation::RoleCreate
+            | HostOperation::RoleDeactivate
+            | HostOperation::RoleActivate
+            | HostOperation::PermissionList
+            | HostOperation::PermissionGrant
+            | HostOperation::PermissionRevoke
+            | HostOperation::UserRoleGrant
+            | HostOperation::UserRoleRevoke
+            | HostOperation::NumberCounterSet => {
                 AppRoutes {
                     postgres: &self.postgres,
                     pools: &workflow.database,
-                    project: &self.config.project,
-                    config: &self.config,
+                    project: &app.project,
+                    config: app,
                     project_env_key: &self.project_env_key,
                 }
-                .handle(attachment, caller, request_id, payload)
+                .handle(attachment, caller, request_id, &payload)
                 .await
             }
+            HostOperation::EnvConfigure
+            | HostOperation::ProjectEnvDeactivate
+            | HostOperation::EnvOperationStatus
+            | HostOperation::ServicePrincipalCreate
+            | HostOperation::ServicePrincipalDisable
+            | HostOperation::PatIssue
+            | HostOperation::PatList
+            | HostOperation::PatRevoke
+            | HostOperation::ApiServiceCreate
+            | HostOperation::CaptureGapRecover
+            | HostOperation::CaptureGapClose
+            | HostOperation::AppStop
+            | HostOperation::AppDeploy
+            | HostOperation::AppRollback
+            | HostOperation::SchemaDiff
+            | HostOperation::SchemaApply
+            | HostOperation::SchemaReset
+            | HostOperation::OperationStatus
+            | HostOperation::IntegrationTypeList
+            | HostOperation::ExternalSystemWrite
+            | HostOperation::ExternalSystemList
+            | HostOperation::ExternalSystemDelete
+            | HostOperation::ConnectionWrite
+            | HostOperation::ConnectionAuthorize
+            | HostOperation::ConnectionTest
+            | HostOperation::ConnectionCopy
+            | HostOperation::ConnectionSetCredential
+            | HostOperation::ConnectionDeactivate
+            | HostOperation::ConnectionActivate
+            | HostOperation::ConnectionList
+            | HostOperation::ConnectionEvents
+            | HostOperation::ConnectionGet
+            | HostOperation::AppMine
+            | HostOperation::AppDefault
+            | HostOperation::ControlMine
+            | HostOperation::UserList
+            | HostOperation::UserAccess
+            | HostOperation::UserCreate
+            | HostOperation::UserInvite
+            | HostOperation::UserDisable
+            | HostOperation::UserActivate
+            | HostOperation::UserDeactivate
+            | HostOperation::ProjectList
+            | HostOperation::OrgAdminGrant
+            | HostOperation::OrgAdminRevoke
+            | HostOperation::EnvList
+            | HostOperation::EnvStatus
+            | HostOperation::MemberList
+            | HostOperation::MemberGrant
+            | HostOperation::MemberRevoke
+            | HostOperation::ProjectAdminGrant
+            | HostOperation::ProjectAdminRevoke
+            | HostOperation::EnvActivate
+            | HostOperation::EnvDeactivate
+            | HostOperation::ProjectActivate
+            | HostOperation::ProjectDeactivate
+            | HostOperation::ProjectCreate
+            | HostOperation::FilePut => Err(Refusal::Failed(anyhow::anyhow!(
+                "the application host does not serve this operation here"
+            ))),
         }
     }
 }
@@ -125,111 +230,6 @@ fn served_references(config: &AppConfig) -> BTreeSet<String> {
     registered.chain(host).collect()
 }
 
-/// The one request element of a host route request: its request id and its input. A
-/// read carries its input as the request element, and a write carries a request id and
-/// its input under `value`, as every generated route takes them. Any other
-/// payload is `None`.
-fn request_element(payload: &str, read: bool) -> Option<(Option<String>, Value)> {
-    let Ok(Value::Array(request_elements)) = serde_json::from_str::<Value>(payload) else {
-        return None;
-    };
-    let [Value::Object(mut request_element)] = <[Value; 1]>::try_from(request_elements).ok()?
-    else {
-        return None;
-    };
-    if read {
-        return Some((None, Value::Object(request_element)));
-    }
-    let Some(Value::String(request_id)) = request_element.remove("request_id") else {
-        return None;
-    };
-    let value = request_element
-        .remove("value")
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    (request_element.is_empty() && !request_id.is_empty() && value.is_object())
-        .then_some((Some(request_id), value))
-}
-
-fn report(outcome: Result<DeliveryOutcome, DeliveryError>) -> DeliveryReport {
-    DeliveryReport {
-        outcome,
-        deadline_adjustments: Vec::new(),
-        etag: None,
-    }
-}
-
-impl HostRouteDelivery {
-    async fn deliver(
-        &self,
-        workflow: &Workflow,
-        workload: &str,
-        request: DeliveryRequest,
-        caller: Option<AuthenticatedCaller>,
-    ) -> DeliveryReport {
-        let resolved = match &request.source {
-            Source::Attachment(id) => {
-                resolve_authorized_host_route(HostRouteSet::App, id, caller.as_ref())
-            }
-            Source::Registration(_) => None,
-        };
-        let Some(resolved) = resolved else {
-            return report(Err(DeliveryError::SourceNotFound));
-        };
-        let attachment = match resolved {
-            Ok(attachment) => attachment,
-            Err(error) => return report(Err(error)),
-        };
-        if request.delivery_id.is_empty() {
-            return report(Err(DeliveryError::InvalidRequest));
-        }
-        let caller = caller.expect("a resolved host route has its caller");
-        let read = attachment.route.type_.is_read();
-        let Some((request_id, input)) = request_element(&request.payload, read) else {
-            return report(Err(DeliveryError::InvalidPayload));
-        };
-        // The answer is the one outcome of the one request element, as a generated
-        // route answers. A read carries no request id and echoes none.
-        let outcome = |member: &str, value: Value| {
-            let mut request_element = serde_json::Map::new();
-            if let Some(request_id) = &request_id {
-                request_element.insert("request_id".to_owned(), json!(request_id));
-            }
-            request_element.insert(member.to_owned(), value);
-            report(Ok(
-                Value::Array(vec![Value::Object(request_element)]).to_string()
-            ))
-        };
-        match self
-            .handle(
-                workflow,
-                workload,
-                attachment,
-                caller,
-                request_id.as_deref(),
-                &input.to_string(),
-            )
-            .await
-        {
-            Ok(result) => outcome("value", result),
-            Err(Refusal::Declared { code, detail }) => {
-                let mut error = serde_json::Map::new();
-                error.insert("code".to_owned(), json!(code));
-                error.insert("detail".to_owned(), detail);
-                outcome("error", Value::Object(error))
-            }
-            Err(Refusal::Delivery(error)) => report(Err(error)),
-            Err(Refusal::Failed(error)) => {
-                tracing::warn!(
-                    error = %error,
-                    reference = attachment.reference,
-                    "host route failed"
-                );
-                report(Err(DeliveryError::ExecutionFailed))
-            }
-        }
-    }
-}
-
 impl HostRouteDelivery {
     /// Serve a platform endpoint through native ingress.
     pub async fn http(
@@ -239,128 +239,27 @@ impl HostRouteDelivery {
         workload: &str,
         request: hyper::Request<wasmtime_wasi_http::WasiBody>,
     ) -> hyper::Response<wasmtime_wasi_http::WasiBody> {
-        use http_body_util::BodyExt as _;
-        let answer = |status: u16, body: Value| {
-            let body = http_body_util::Full::new(bytes::Bytes::from(body.to_string()))
-                .map_err(|never| match never {})
-                .boxed_unsync();
-            let mut response = hyper::Response::new(body);
-            *response.status_mut() =
-                hyper::StatusCode::from_u16(status).expect("native HTTP status");
-            response.headers_mut().insert(
-                "content-type",
-                hyper::header::HeaderValue::from_static("application/json"),
-            );
-            response.headers_mut().insert(
-                "cache-control",
-                hyper::header::HeaderValue::from_static("no-store"),
-            );
-            response
-        };
-        let Some((id, attachment)) = HostRouteSet::App.attachments().find(|(_, attachment)| {
-            attachment.definition["route"]["path"].as_str() == Some(request.uri().path())
-        }) else {
-            return answer(404, json!({"error":{"code":"route-not-found"}}));
-        };
-        if attachment.route.type_.http_method() != request.method().as_str() {
-            return answer(405, json!({"error":{"code":"method-not-allowed"}}));
-        }
-        let headers = request
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                value.to_str().ok().map(|value| wamn_app::ingress::Header {
-                    name: name.to_string(),
-                    value: value.to_owned(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let query = request.uri().query().unwrap_or_default().to_owned();
-        let read = attachment.route.type_.is_read();
-        let maximum = attachment.definition["raw-body-bytes"]["maximum"]
-            .as_u64()
-            .unwrap_or(1024 * 1024);
-        let mut body = request.into_body();
-        let mut bytes = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let Ok(frame) = frame else {
-                return answer(400, json!({"error":{"code":"invalid-body"}}));
-            };
-            if let Ok(data) = frame.into_data() {
-                if bytes.len().saturating_add(data.len()) as u64 > maximum {
-                    return answer(413, json!({"error":{"code":"body-too-large"}}));
-                }
-                bytes.extend_from_slice(&data);
-            }
-        }
-        let authentication = routing
-            .authenticate_policy(
-                &self.project_env_key,
-                id,
-                wamn_app::ingress::RoutePolicy {
-                    policy: &attachment.auth_policy,
-                },
-                &headers,
-                &bytes,
-            )
-            .await;
-        let caller = match authentication {
-            Ok(caller) => caller,
-            Err(error) => return answer(error.status, json!({"error":{"code":error.code}})),
-        };
-        let payload = if read {
-            let parsed = wamn_routes::read_query::decode_read_query(&query);
-            match parsed {
-                Ok(input) => json!([input]),
-                Err(_) => return answer(400, json!({"error":{"code":"invalid-query"}})),
-            }
-        } else {
-            match serde_json::from_slice::<Value>(&bytes) {
-                Ok(input) => input,
-                Err(_) => return answer(400, json!({"error":{"code":"malformed-json"}})),
-            }
-        };
-        if let Some(schema) = attachment.definition.get("input-schema") {
-            let mut schemas = boon::Schemas::new();
-            let mut compiler = boon::Compiler::new();
-            let location = "https://wamn.invalid/platform-input";
-            let valid = compiler.add_resource(location, schema.clone()).is_ok()
-                && compiler
-                    .compile(location, &mut schemas)
-                    .is_ok_and(|index| schemas.validate(&payload, index).is_ok());
-            if !valid {
-                return answer(400, json!({"error":{"code":"invalid-input"}}));
-            }
-        }
-        let report = self
-            .deliver(
-                workflow,
-                workload,
-                DeliveryRequest {
-                    source: Source::Attachment(id.to_owned()),
-                    caller: None,
-                    delivery_id: uuid::Uuid::new_v4().to_string(),
-                    payload: payload.to_string(),
-                    trace: None,
-                    parent_causation: None,
-                    if_none_match: None,
-                },
-                caller,
-            )
-            .await;
-        match report.outcome {
-            Ok(body) => match serde_json::from_str(&body) {
-                Ok(body) => answer(200, body),
-                Err(_) => answer(503, json!({"error":{"code":"execution-failed"}})),
+        wamn_http::native_routes::respond(
+            HostRouteSet::App,
+            request,
+            async |id, attachment, headers, bytes| {
+                routing
+                    .authenticate_policy(
+                        &self.project_env_key,
+                        id,
+                        wamn_app::ingress::RoutePolicy {
+                            policy: &attachment.auth_policy,
+                        },
+                        headers,
+                        bytes,
+                    )
+                    .await
             },
-            Err(
-                DeliveryError::PermissionDenied(denial)
-                | DeliveryError::FreshCredentialRequired(denial),
-            ) => answer(
-                403,
-                json!({"error":{"code":"permission-denied", "operation": denial.operation}}),
-            ),
-            _ => answer(503, json!({"error":{"code":"execution-failed"}})),
-        }
+            async |attachment, caller, request_id, payload| {
+                self.handle(workflow, workload, attachment, caller, request_id, payload)
+                    .await
+            },
+        )
+        .await
     }
 }

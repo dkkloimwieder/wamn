@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt as _, stream::BoxStream};
+use object_store::client::{HttpError, HttpErrorKind};
 use object_store::{
     Attribute, AttributeValue, Attributes, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt as _,
     PutMultipartOptions, PutOptions, WriteMultipart, path::Path, signer,
@@ -41,7 +42,7 @@ impl Deref for ObjectPath {
 
 /// The transport failure categories used by a bound container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectErrorKind {
+pub enum ObjectErrorType {
     NotFound,
     AccessDenied,
     AlreadyExists,
@@ -78,16 +79,16 @@ impl ObjectError {
     }
 
     /// Classify the transport failure without losing its source.
-    pub fn kind(&self) -> ObjectErrorKind {
+    pub fn type_(&self) -> ObjectErrorType {
         match &self.0 {
-            object_store::Error::NotFound { .. } => ObjectErrorKind::NotFound,
+            object_store::Error::NotFound { .. } => ObjectErrorType::NotFound,
             object_store::Error::PermissionDenied { .. }
-            | object_store::Error::Unauthenticated { .. } => ObjectErrorKind::AccessDenied,
-            object_store::Error::AlreadyExists { .. } => ObjectErrorKind::AlreadyExists,
+            | object_store::Error::Unauthenticated { .. } => ObjectErrorType::AccessDenied,
+            object_store::Error::AlreadyExists { .. } => ObjectErrorType::AlreadyExists,
             object_store::Error::Generic { source, .. } if is_timeout(source.as_ref()) => {
-                ObjectErrorKind::Timeout
+                ObjectErrorType::Timeout
             }
-            _ => ObjectErrorKind::Other,
+            _ => ObjectErrorType::Other,
         }
     }
 
@@ -99,8 +100,17 @@ impl ObjectError {
 
 // The client reports transport timeouts through its generic error source.
 fn is_timeout(source: &(dyn Error + 'static)) -> bool {
-    let rendered = source.to_string().to_ascii_lowercase();
-    rendered.contains("timed out") || rendered.contains("timeout")
+    let mut cause = Some(source);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<HttpError>()
+            .is_some_and(|error| error.kind() == HttpErrorKind::Timeout)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// An object-store client scoped to one bucket.
@@ -145,8 +155,8 @@ impl Objects {
         &self,
         path: &ObjectPath,
         range: Range<u64>,
-    ) -> Result<Vec<u8>, ObjectError> {
-        Ok(self.0.get_range(path, range).await?.to_vec())
+    ) -> Result<Bytes, ObjectError> {
+        Ok(self.0.get_range(path, range).await?)
     }
 
     /// Delete one object.

@@ -10,7 +10,7 @@ fn event_type(operation: &str) -> Option<EventType> {
         "project_env.deactivate" => EventType::ProjectEnvDeactivate,
         "app.deploy" => EventType::Deploy,
         "app.rollback" => EventType::Rollback,
-        "schema.apply" | "platform.schema" => EventType::SchemaApply,
+        "schema.apply" => EventType::SchemaApply,
         "schema.reset" => EventType::SchemaReset,
         "capture_gap.recover" | "capture_gap.close" => EventType::CaptureGapRepair,
         _ => return None,
@@ -20,26 +20,17 @@ fn event_type(operation: &str) -> Option<EventType> {
 pub(crate) fn command(
     operation: &str,
     principal_id: PrincipalId,
-    payload: &str,
+    input: &serde_json::Value,
 ) -> Option<Command> {
     let event_type = event_type(operation)?;
-    let input: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
-    if operation == "platform.schema" && input["apply"] != true {
-        return None;
-    }
-    let project = input["project"].as_str().or_else(|| {
-        // Platform schema apply can operate on an entire environment.
-        let [project] = input["projects"].as_array()?.as_slice() else {
-            return None;
-        };
-        project.as_str()
-    });
     Some(Command {
         id: uuid::Uuid::new_v4(),
         event_type,
         principal_id,
         env: input["env"].as_str().and_then(|env| env.parse().ok()),
-        project: project.and_then(|project| project.parse().ok()),
+        project: input["project"]
+            .as_str()
+            .and_then(|project| project.parse().ok()),
         app: input["app"].as_str().and_then(|app| app.parse().ok()),
         package_digest: input["release"]
             .as_str()

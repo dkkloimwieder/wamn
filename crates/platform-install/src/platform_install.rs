@@ -1,53 +1,119 @@
 //! Helm installation of the shared platform.
 
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{io::Write, net::IpAddr, path::Path, time::Duration};
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
-use wamn_kubernetes::{Target, helm, job, org_resources};
+use wamn_kubernetes::{Target, helm, org_resources};
+use wamn_registry::configuration::HOST_HTTP_PORT;
+
+use crate::org_install::{ENV_SQL_COMPONENT, SYSTEM_SQL_CONFIG};
+use crate::provision_org::SQL_ACCOUNT;
 
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const CERT_MANAGER_WEBHOOK: &str = "wamn-infrastructure-cert-manager-webhook";
+const CNPG_WEBHOOK: &str = "cnpg-validating-webhook-configuration";
 const TRUST_MANAGER_WEBHOOK: &str = "trust-manager";
 const PLATFORM_RELEASE: &str = "wamn";
-const SYSTEM_SQL_JOB: &str = "wamn-system-sql";
 const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(16);
+const EXCLUDED_IPV4_RANGES: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
 
-/// Build the Namespace that the platform installer owns.
-pub fn platform_namespace(name: &str) -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Namespace",
-        "metadata": {"name": name, "labels": {
-            "pod-security.kubernetes.io/enforce": "restricted",
-            "pod-security.kubernetes.io/warn": "restricted",
-        }},
-    })
+fn set_platform_sql_names(values: &mut Value) {
+    values["systemSqlName"] = SYSTEM_SQL_CONFIG.into();
+    values["orgSqlAccount"] = SQL_ACCOUNT.into();
+}
+
+/// Set the fixed values for the platform chart.
+pub(crate) fn set_platform_values(values: &mut Value) {
+    set_platform_sql_names(values);
+    values["workloadNetwork"] = json!({
+        "hostHttpPort": HOST_HTTP_PORT,
+        "excludedIpv4Ranges": EXCLUDED_IPV4_RANGES,
+    });
+}
+
+/// Build the infrastructure overrides for the selected install phase.
+pub(crate) fn infrastructure_values(api_server: &[Value], enabled: bool) -> Value {
+    let mut values = json!({
+        "apiServer": api_server,
+        "trust-manager": {"enabled": enabled},
+        "plugin-barman-cloud": {"enabled": enabled},
+        "systemDatabase": {"enabled": enabled},
+        "envSqlComponent": ENV_SQL_COMPONENT,
+    });
+    set_platform_sql_names(&mut values);
+    values
+}
+
+/// Inputs for the chart values of an install phase.
+#[derive(Debug)]
+pub enum ChartPhase<'a> {
+    /// Install the infrastructure operators before their webhooks are ready.
+    InfrastructureOperators(&'a [Value]),
+    /// Install the full infrastructure release after the webhooks are ready.
+    Infrastructure(&'a [Value]),
+    /// Install the shared platform with its deployment overrides.
+    Platform(Value),
+}
+
+/// Write the resolved Helm values for an install phase as JSON.
+///
+/// # Errors
+/// Returns an error if the values cannot be written.
+pub fn write_chart_values(phase: ChartPhase<'_>, output: impl Write) -> anyhow::Result<()> {
+    let values = match phase {
+        ChartPhase::InfrastructureOperators(api_server) => infrastructure_values(api_server, false),
+        ChartPhase::Infrastructure(api_server) => infrastructure_values(api_server, true),
+        ChartPhase::Platform(mut overrides) => {
+            set_platform_values(&mut overrides);
+            overrides
+        }
+    };
+    serde_json::to_writer(output, &values).context("write resolved Helm values")
 }
 
 pub(crate) async fn install_infrastructure(
     target: &Target,
     charts: &Path,
     values: &Path,
+    api_server: &[Value],
 ) -> anyhow::Result<()> {
     let infrastructure = charts.join("infra");
-    let trust_values = tempfile::NamedTempFile::new().context("create trust-manager values")?;
-    let set_trust_manager = |enabled: bool| {
-        std::fs::write(
-            trust_values.path(),
-            format!("trust-manager:\n  enabled: {enabled}\n"),
-        )
-        .context("write trust-manager values")
+    let chart_values =
+        tempfile::NamedTempFile::new().context("create resolved infrastructure values")?;
+    let write_values = |phase| {
+        let file = std::fs::File::create(chart_values.path())
+            .context("open resolved infrastructure values")?;
+        write_chart_values(phase, file)
     };
-    let values = &[values, trust_values.path()];
-    // The trust-manager Certificate is admitted by cert-manager's webhook.
-    // On a fresh cluster, finish the cert-manager startup check first.
-    if !org_resources::webhook_configured(target, CERT_MANAGER_WEBHOOK).await? {
-        set_trust_manager(false)?;
+    let values = &[values, chart_values.path()];
+    let (cert_manager_configured, cnpg_configured) = tokio::try_join!(
+        org_resources::webhook_configured(target, CERT_MANAGER_WEBHOOK),
+        org_resources::webhook_configured(target, CNPG_WEBHOOK),
+    )?;
+    // Helm resolves resource types before it applies the release. Install the
+    // Certificate and Cluster definitions and their webhooks in the first pass.
+    if !cert_manager_configured || !cnpg_configured {
+        write_values(ChartPhase::InfrastructureOperators(api_server))?;
         upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
-        org_resources::wait_for_webhook_ca(target, CERT_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
+        tokio::try_join!(
+            org_resources::wait_for_webhook_ca(target, CERT_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT),
+            org_resources::wait_for_webhook_ca(target, CNPG_WEBHOOK, ROLLOUT_TIMEOUT),
+        )?;
     }
-    // Explicitly enable it even when Helm would carry forward the bootstrap values.
-    set_trust_manager(true)?;
+    write_values(ChartPhase::Infrastructure(api_server))?;
     upgrade(target, &infrastructure, INFRASTRUCTURE_RELEASE, values).await?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await
 }
@@ -56,14 +122,12 @@ pub(crate) async fn install_platform(
     target: &Target,
     charts: &Path,
     values: &Path,
-    overrides: &Value,
+    overrides: Value,
 ) -> anyhow::Result<()> {
     let chart_values =
         tempfile::NamedTempFile::new().context("create a file for the resolved platform values")?;
-    serde_json::to_writer(chart_values.as_file(), overrides)
-        .context("write the resolved platform values")?;
+    write_chart_values(ChartPhase::Platform(overrides), chart_values.as_file())?;
     org_resources::wait_for_webhook_ca(target, TRUST_MANAGER_WEBHOOK, ROLLOUT_TIMEOUT).await?;
-    job::remove_previous_in_target(target, SYSTEM_SQL_JOB, ROLLOUT_TIMEOUT).await?;
     upgrade(
         target,
         &charts.join("platform"),
@@ -156,7 +220,11 @@ async fn upgrade(
             timeout: ROLLOUT_TIMEOUT,
             jobs: release == PLATFORM_RELEASE,
         },
-        helm::Install::ExistingNamespace,
+        if release == INFRASTRUCTURE_RELEASE {
+            helm::Install::CreateNamespace
+        } else {
+            helm::Install::ExistingNamespace
+        },
     )
     .await
     .with_context(|| format!("install or upgrade {release}"))

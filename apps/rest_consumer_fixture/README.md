@@ -16,7 +16,6 @@ The result retains `request_id`, which lets the integration carry its schedule d
 
 Publish this package beside `rest_connector` and its `wamn_integration` base in one release.
 The integration calls this command through its pinned workflow dependency.
-The integration's event registration reads this package's item inserts.
-Change data capture (CDC) includes this schema alone.
+The integration's data change workflow starts on inserts into `rest_consumer_fixture.item`.
 
 Build with `target/debug/wamn build apps/rest_consumer_fixture` after you set the [build database URL](../../docs/operations/building.md#wamn-build).

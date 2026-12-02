@@ -1,96 +1,30 @@
-//! The one identity vocabulary every host-plugin effect span carries, and the
-//! one body that records an effect's duration.
+//! Shared fields and duration metrics for host effect spans.
 //!
-//! # Why the shared thing is a macro and not a function
+//! Each host interface chooses a span name. The `tracing::info_span!` macro
+//! requires a constant name, so [`effect_span`] takes a string literal.
 //!
-//! Every guest-visible effect this host performs — a DB call, an outbound HTTP
-//! request, a JetStream publish or ack — leaves the guest and touches
-//! something outside it. Before `wamn-0h0g.24.3`, only `wamn:postgres` recorded
-//! these calls in spans.
+//! The host supplies `wamn.project_env_key`, `wamn.project`, and `wamn.component`.
+//! An empty string means that the host has no value. During a scoped call,
+//! `wamn.component` records the invocation scope ID.
 //!
-//! Each span records the project environment key, project, and component from the host.
-//! Each surface uses its own span name, including `wamn.postgres` for PostgreSQL.
+//! The HTTP connection, blobstore, and PostgreSQL plugins use [`record_graph`]
+//! to record the eight fields from a bound invocation. `wamn.component_name`
+//! names the component in the catalog. `wamn.operation` names the node
+//! operation. `effect.operation` names the host service method.
 //!
-//! A shared *function* cannot do that. `tracing::info_span!` puts the span name
-//! into a `static META` (tracing 0.1 `callsite2!`), so the name must be a const
-//! expression and can never be a `&'static str` parameter. [`effect_span`] is
-//! therefore a `macro_rules!` taking `$name:literal`: one definition of the
-//! shared field block, a per-surface constant name at each call site. This is
-//! M-MACRO-LAST-RESORT's actual last resort — the limitation is the language's,
-//! not a preference.
+//! The PostgreSQL plugin reads `wamn.run_id` from the bound invocation scope.
+//! It records `wamn.requirement` as empty. [`record_run`] leaves both fields
+//! unset without a run.
 //!
-//! What the shared block does NOT buy is enrichment for free. `wamn-0h0g.24.12`
-//! was filed on the premise that widening this block enriches all four surfaces
-//! at once, and an owner ruling refuted that for three of them on 2026-08-26:
-//! DECLARING a field here is one edit, but FILLING it is one per surface, and
-//! only a surface that can SOURCE the fact may fill it. So [`EffectGraph`] is
-//! declared here once and filled surface by surface, each on its own bead.
-//! `wamn.connection_http` (`wamn-0h0g.24.12`), `wamn.blobstore` and
-//! `wamn:postgres` (`wamn-0h0g.24.14`) each read back a host-bound
-//! `ConnectionInvocation` and fill all eight keys.
-//!
-//! # The vocabulary
-//!
-//! - `wamn.project_env_key` / `wamn.project` / `wamn.component` — the executing
-//!   component's identity, resolved HOST-side from bind-time identity maps and
-//!   frozen plugin config. The guest supplies none of them and cannot spoof
-//!   them. An empty string means the surface holds no such fact.
-//! - `wamn.package_id` / `wamn.graph_id` / `wamn.graph_version` /
-//!   `wamn.node_id` / `wamn.occurrence` / `wamn.component_digest` /
-//!   `wamn.component_name` / `wamn.operation` — the
-//!   host-attested invocation the effect was raised under, declared `Empty` and
-//!   filled by [`record_graph`] on a surface holding one. The five coordinates
-//!   `wamn.component.invoke` also carries are spelled exactly as that parent
-//!   spells them, never a second vocabulary for the same position.
-//!   `wamn.package_id` and `wamn.occurrence` come from the same bound
-//!   invocation. The parent carries neither, so an effect span is the first
-//!   place a reader finds them (`wamn-b2m6.2`).
-//!   `wamn.component_name` names the executing component the way the catalog
-//!   admitted it. It is NOT `wamn.component`, which every surface fills with the
-//!   per-request pooled instance id. That id and it changes on
-//!   every call, so it names no component a reader can look up
-//!   (`wamn-b2m6.7`).
-//! - `wamn.run_id` / `wamn.requirement` — declared `Empty`,
-//!   filled by [`record_run`] on the surfaces whose contract carries run
-//!   coordinates. `wamn:postgres` is the one that holds them: the router driver
-//!   binds the run's causation onto the plugin before the pooled instance runs,
-//!   and the effect reads it back (`wamn-0h0g.7.9`, `wamn-0h0g.24.14`). It
-//!   records `wamn.requirement` empty, because a DB call is admitted by its
-//!   statement set and not by a named connection requirement. A surface that
-//!   passes `None` records neither key, which is [`record_run`]'s own
-//!   convention and not [`record_graph`]'s.
-//! - `effect.outcome` — what the platform says happened to the effect. One of
-//!   six words and never a seventh, declared `Empty` and filled by
-//!   [`EffectOutcomeGuard`] on the surfaces that run their effect through it.
-//!   [`EffectOutcome`] states what each word states (`wamn-b2m6.3`).
-//!
-//! Each surface adds its own leading fields — `db.system` / `db.operation` for
-//! `wamn:postgres` (OTel DB semantic conventions, frozen), `effect.operation`
-//! for the rest, whose span name already names the surface.
-//!
-//! # Why resolved strings and not a plugin handle
-//!
-//! [`EffectIdentity`] takes the resolved strings so plugins keep their
-//! identity APIs private.
-//!
-//! The EXECUTING COMPONENT IDENTITY and the NODE OPERATION arrive the same way,
-//! and a reader has to know what each one answers. `ConnectionInvocation`, the
-//! record the router driver binds per pooled instance, carries the admitted
-//! component name and the operation the driver called (`wamn-b2m6.7`). Before
-//! that widening an effect span named its component only by
-//! `wamn.component_digest`, which is a manifest key, and named its call only by
-//! `effect.operation`, which is the host service method. Neither answers "which
-//! component, running which node operation, raised this effect".
+//! [`EffectOutcomeGuard`] records `effect.outcome` as an [`EffectOutcome`] label.
+//! PostgreSQL adds `db.system` and `db.operation`. Other host interfaces add
+//! `effect.operation`.
 
 use std::time::Duration;
 
 use crate::EffectOutcome;
 
 /// Host-resolved identity of the component performing one effect.
-///
-/// Every field is a fact the platform registered at workload bind or froze
-/// into the plugin at construction; an empty string means "this surface holds
-/// no such fact", never "the guest declined to send one".
 #[derive(Clone, Copy, Debug)]
 pub struct EffectIdentity<'a> {
     pub project_env_key: Option<&'a wamn_registry::ProjectEnvKey>,
@@ -98,27 +32,14 @@ pub struct EffectIdentity<'a> {
     pub component: &'a str,
 }
 
-/// The graph position one effect was raised at, and the package that executed
-/// it.
+/// The graph position, package, component, and node operation for an effect.
 ///
-/// Host-attested: copied down from the invocation the router driver bound before
-/// entering the pooled component, never from anything the guest sent. An empty
-/// field means "this effect holds no such fact" — the same convention
-/// [`EffectIdentity`] follows.
-///
-/// `package_id` and `occurrence` sit beside the position because a reader
-/// attributes an effect to one CALL. A graph id is package-owned, so two
-/// packages name a graph alike, and one walk visits the same node more than
-/// once. Without these two fields those calls record identical spans
-/// (`wamn-b2m6.2`).
-///
-/// `component_name` and `operation` say WHO ran the effect and WHICH node
-/// operation raised it. The digest names the component by the key its manifest
-/// stores it under, and `effect.operation` names the host service method
-/// (`wamn-b2m6.7`).
+/// The host reads these fields from the bound invocation. The package ID
+/// distinguishes graphs with the same ID in different packages. The occurrence
+/// distinguishes repeated visits to the same node.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectGraph<'a> {
-    pub source: EffectSource<'a>,
+    pub package_id: &'a wamn_package::PackageName,
     pub graph_id: &'a str,
     pub graph_version: u32,
     pub node_id: &'a str,
@@ -128,30 +49,9 @@ pub struct EffectGraph<'a> {
     pub operation: &'a str,
 }
 
-/// The typed identity written to the published `wamn.package_id` trace field.
-#[derive(Clone, Copy, Debug)]
-pub enum EffectSource<'a> {
-    Package(&'a wamn_package::PackageName),
-    App(&'a wamn_registry::AppName),
-}
-
-impl<'a> EffectSource<'a> {
-    fn as_str(self) -> &'a str {
-        match self {
-            Self::Package(name) => name.as_str(),
-            Self::App(name) => name.as_str(),
-        }
-    }
-}
-
-/// The run coordinates of one effect, for a surface whose contract carries them.
+/// Trace labels for the run and connection requirement of an effect.
 ///
-/// Guest-supplied, and therefore only ever a trace label — the authority tests
-/// that make these coordinates load-bearing live in the plugin, not here.
-///
-/// `node_id` and `occurrence` are NOT here: one coordinate has one owner, and
-/// the owner is [`EffectGraph`], which the host attests rather than the guest
-/// asserts (`wamn-0h0g.24.12`, `wamn-b2m6.2`).
+/// [`EffectGraph`] holds the node ID and occurrence.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectRun<'a> {
     pub run_id: &'a str,
@@ -199,20 +99,7 @@ impl Drop for EffectOutcomeGuard {
     }
 }
 
-/// [9.8] The duration histogram of each surface `wamn-0h0g.24.3` newly
-/// instrumented, one per surface so the instrument name identifies it exactly as
-/// the older `wamn.postgres.query.duration_ms` does. Nothing consumed these
-/// surfaces before, so unlike the postgres one they carry no frozen contract.
-///
-/// They live HERE rather than beside their plugins because `cargo xtask repo-lint`
-/// refuses ANY `static` / `LazyLock` / `OnceLock` in `connection_http.rs` — a
-/// deliberately coarse rule that keeps a credentialed HTTP client from ever
-/// being cached process-wide. Keeping them together honours it without
-/// weakening it: that file still holds no process-wide cell of any type.
-///
-/// `$instrument` is an expression, not a literal, so an instrument whose name is
-/// itself a published identifier can be declared from the `const` that pins it
-/// instead of repeating the string.
+/// Define a duration histogram with a metric name for one host interface.
 macro_rules! effect_histogram {
     ($ident:ident, $meter:literal, $instrument:expr, $description:literal) => {
         pub static $ident: std::sync::LazyLock<opentelemetry::metrics::Histogram<f64>> =
@@ -256,24 +143,14 @@ pub fn record_run(span: &tracing::Span, run: Option<EffectRun<'_>>) {
     }
 }
 
-/// Copy one bound invocation onto the fields [`effect_span`] declared `Empty`,
-/// so an effect span answers "which package, which graph, which node, which
-/// visit" on its own instead of only through its `wamn.component.invoke` parent.
+/// Record the graph fields that [`effect_span`] declares.
 ///
-/// Called by the surface AFTER the macro rather than from inside it. The macro
-/// takes no graph argument on purpose: widening its arity would force the two
-/// surfaces that cannot source these coordinates to pass a placeholder they have
-/// no way to compute, which is exactly the premise `wamn-0h0g.24.12`'s owner
-/// ruling refuted.
-///
-/// `None` records the eight keys EMPTY rather than leaving them unfilled,
-/// following [`EffectIdentity`]'s convention: one span shape per surface, where
-/// an empty value reads as "this effect holds no such fact" and never as "the
-/// enrichment was dropped".
+/// The caller supplies the bound invocation. If the invocation is absent,
+/// record empty strings and zeros.
 pub fn record_graph(span: &tracing::Span, graph: Option<EffectGraph<'_>>) {
     span.record(
         "wamn.package_id",
-        graph.map_or("", |graph| graph.source.as_str()),
+        graph.map_or("", |graph| graph.package_id.as_str()),
     );
     span.record("wamn.graph_id", graph.map_or("", |graph| graph.graph_id));
     span.record(
@@ -295,8 +172,7 @@ pub fn record_graph(span: &tracing::Span, graph: Option<EffectGraph<'_>>) {
     span.record("wamn.operation", graph.map_or("", |graph| graph.operation));
 }
 
-/// [9.1] Open one effect span: a per-surface constant name, that surface's own
-/// leading fields, then the shared identity vocabulary.
+/// Open an effect span with the interface fields first and shared fields after them.
 ///
 /// ```text
 /// effect_span!(
@@ -322,11 +198,8 @@ pub fn record_graph(span: &tracing::Span, graph: Option<EffectGraph<'_>>) {
 /// (`future.instrument(span).await`); entering it around a synchronous prelude
 /// would not cover the await that is the effect.
 ///
-/// The span is emitted through the process's global `tracing` subscriber, which
-/// the runtime's `initialize_observability` bridges to OTel and exports over OTLP
-/// when `OTEL_*` is set — so it nests under whatever span is current and threads
-/// into that trace. Enriching a host-created span keeps 9.1 wamn-side, with no
-/// runtime patch.
+/// The process tracing subscriber exports the span through OpenTelemetry when
+/// configured. The span inherits the current span as its parent.
 #[macro_export]
 macro_rules! effect_span {
     (

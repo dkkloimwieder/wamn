@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::oauth_token::{Available, Error, Fetch, Refresh, Token};
+use crate::oauth_token::{Available, DEFAULT_TOKEN_LIFETIME, Error, Fetch, Refresh, Token};
 use anyhow::Context as _;
 use sqlx::{Connection as _, PgConnection, Postgres, Row as _, Transaction};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -322,7 +322,7 @@ async fn refresh(
     .await;
     if result.is_err() {
         let record = async {
-            let mut guard = database.oauth_connection().await?;
+            let mut guard = database.platform_connection().await?;
             lease
                 .record_failure(guard.connection(), &event, EventOutcome::Failed)
                 .await?;
@@ -457,7 +457,10 @@ async fn fetch_and_encrypt(
     let mut fetched = fetch(old)
         .await
         .map_err(|_| anyhow::anyhow!("OAuth provider unavailable"))?;
-    let seconds = std::time::Duration::from_secs(fetched.expires_in.unwrap_or(0)).as_secs_f64();
+    let seconds = fetched
+        .expires_in
+        .map_or(DEFAULT_TOKEN_LIFETIME, Duration::from_secs)
+        .as_secs_f64();
     if fetched.token.refresh_token.is_none() {
         fetched.token.refresh_token = previous_refresh;
     }

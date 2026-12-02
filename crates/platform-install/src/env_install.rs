@@ -1,33 +1,36 @@
-//! Provision a kind environment with the platform operator's kubeconfig.
+//! Provision an environment on kind with the platform operator's kubeconfig.
 
 use anyhow::{Context as _, bail, ensure};
-use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::ErrorKind, path::Path};
-use wamn_kubernetes::{Target, env_resources, helm, job, org_resources};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use wamn_identity_protocol::nats::ENV_USERS;
+use wamn_kubernetes::deployment_components::{
+    POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PostgresSettings,
+};
+use wamn_kubernetes::{Target, env_resources, helm, job};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
-    org::{
-        LOCAL_PROVIDER, OrgInputs, control_image, field, internal_registry, registry_destinations,
-    },
+    org::{OrgInputs, Provider, control_image, field, org_values},
     org_install::{
-        DEADLINE, ENV_SQL_RESULT_PATH, PLATFORM, env_provision_job, provisioning_inputs,
+        DEADLINE, ENV_SQL_COMPONENT, ENV_SQL_RESULT_PATH, PLATFORM, env_provision_job,
+        env_sql_account, provisioning_inputs,
     },
     platform_database::lock_env_login,
-    platform_registry::docker_configuration,
     provision_org::{
         APPLY_SECRET, OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, create_env_worker_login, record_env,
     },
     provision_system::connect_system_database,
+    release_chart::bundle,
 };
 
-mod manifest;
-
-pub use manifest::{ENV_ACCOUNT, ENV_LABEL, ORG_NAME_LABEL, Quota, sql_prerequisites};
-use manifest::{boundary, namespaces, network_policies};
+/// The ServiceAccount used for environment-wide Jobs.
+pub use wamn_registry::name::ENV_WORKER_ACCOUNT as ENV_ACCOUNT;
 
 /// Optional file in the platform SQL Job's mounted ConfigMap.
 pub const ENV_DEFAULT_CPU_MILLICORES_FILE: &str = "env-default-cpu-millicores";
@@ -35,9 +38,15 @@ pub const ENV_DEFAULT_CPU_MILLICORES_FILE: &str = "env-default-cpu-millicores";
 /// Provision the env mapping, quota, worker login and Kubernetes boundary.
 ///
 /// # Errors
-/// Returns an error if the platform is not kind, SQL refuses the request, or Kubernetes apply fails.
-/// Retry with the same prod choice to finish a partial apply.
-pub async fn create(org: &OrgId, env: &EnvName, prod: bool) -> anyhow::Result<()> {
+/// Returns an error if the platform is not kind, SQL refuses the request, or installation fails.
+/// Retry with the same prod choice to finish a partial installation.
+pub async fn create(
+    org: &OrgId,
+    env: &EnvName,
+    prod: bool,
+    registry_auth_file: Option<&Path>,
+    registry_ca_paths: &[PathBuf],
+) -> anyhow::Result<()> {
     validate_names(org, env)?;
     let target = Target::developer(PLATFORM).await?;
     let OrgInputs {
@@ -46,76 +55,81 @@ pub async fn create(org: &OrgId, env: &EnvName, prod: bool) -> anyhow::Result<()
         api_server,
     } = provisioning_inputs(&target).await?;
     let inputs = &values["data"];
+    let provider = Provider::from_inputs(inputs)?;
     ensure!(
-        field(inputs, "provider")? == LOCAL_PROVIDER,
+        provider == Provider::Kind,
         "env create requires a kind platform"
     );
     let encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
-    let registry = field(inputs, "registry")?;
-    let credentials = docker_configuration(registry, &internal_registry(registry))?;
-    let registry = registry_destinations(inputs)?;
-    let apply_poolers = [
-        field(inputs, "applyDatabaseHost")?,
-        field(inputs, "applyTransactionDatabaseHost")?,
-    ];
-
-    let image = control_image(inputs)?;
     let namespace = name::env_key(org, env);
+    if encryption["provider"] == "local" {
+        let mut api = target.client.clone();
+        api.namespace.clone_from(&namespace);
+        let secret = api
+            .secret(OAUTH_SECRET)
+            .await
+            .with_context(|| format!("read operator OAuth Secret {namespace}/{OAUTH_SECRET}"))?;
+        ensure!(
+            secret
+                .data
+                .and_then(|mut data| data.remove("key"))
+                .is_some_and(|key| key.0.len() == 32),
+            "operator OAuth Secret {namespace}/{OAUTH_SECRET} needs a 32-byte key"
+        );
+    }
+    let mut values = chart_inputs(org, env, inputs, &database, &api_server)?;
+    let chart_reference = field(inputs, "appChart")?;
+    let bundle = bundle::select(
+        Path::new(chart_reference),
+        registry_auth_file,
+        registry_ca_paths,
+        None,
+    )
+    .await
+    .context("load the platform's pinned chart bundle")?;
+    let chart = bundle.directory().join("platform/env-boundary");
+    let image = control_image(inputs)?;
     let sql_job = env_provision_job(org, env, prod, image, &database, EnvSqlStep::Record);
-    let (committed, _) = run_sql_job(&target, &sql_job)
+    let (committed, login) = run_sql_job(&target, &sql_job)
         .await
         .with_context(|| format!("provision env {org}/{env} in the platform SQL Job"))?;
-    ensure!(
-        committed.namespace == namespace,
-        "SQL Job returned another env namespace"
-    );
     let namespace = namespace.as_str();
     async {
-        for object in manifests(
+        set_chart_settings(&mut values, &committed, &login)?;
+        let values_file =
+            tempfile::NamedTempFile::new().context("create a file for env chart values")?;
+        serde_json::to_writer(values_file.as_file(), &values).context("write env chart values")?;
+        let storage = helm::org_release_namespace(org.as_str());
+        let release = boundary_release(env);
+        helm::recover_pending(&target, &storage, &release, helm::Wait::None).await?;
+        // Helm records a pending release before it changes the boundary.
+        helm::upgrade(
+            &target,
+            &storage,
+            &chart,
+            &release,
+            &[values_file.path()],
+            helm::Wait::None,
+            helm::Install::ExistingNamespace,
+        )
+        .await?;
+        let worker_job = env_provision_job(
             org,
             env,
-            apply_poolers,
-            database.port,
-            &api_server,
-            &registry,
-            &committed,
-        )? {
-            if object["kind"] == "Namespace" {
-                let name = object["metadata"]["name"]
-                    .as_str()
-                    .context("env Namespace has no name")?;
-                org_resources::apply_namespace(&target, name, &object).await?;
-            } else {
-                env_resources::apply(&target, &object).await?;
-            }
-        }
-        for object in sql_prerequisites(namespace) {
-            if object["kind"] == "Secret" {
-                env_resources::create_secret(&target, &object).await?;
-            } else {
-                env_resources::apply(&target, &object).await?;
-            }
-        }
-        let worker_job = env_provision_job(org, env, committed.prod, image, &database, EnvSqlStep::PublishWorker);
-        let (_, login) = run_sql_job(&target, &worker_job).await?;
-        for object in worker_configuration(inputs, &database, org, namespace, &login, &api_server)? {
-            env_resources::apply(&target, &object).await?;
-        }
-        org_resources::write_registry_credentials_in(&target, namespace, &credentials).await?;
-        if encryption["provider"] == "local" {
-            let mut key = [0_u8; 32];
-            SystemRandom::new()
-                .fill(&mut key)
-                .map_err(|_| anyhow::anyhow!("generate the OAuth encryption key for {org}/{env}"))?;
-            env_resources::ensure_oauth_key(&target, namespace, OAUTH_SECRET, &key).await?;
-        }
+            committed.prod,
+            image,
+            &database,
+            EnvSqlStep::PublishWorker,
+        );
+        run_sql_job(&target, &worker_job).await?;
         crate::org_install::wait_for_trust(&target, namespace).await
     }
     .await
     .with_context(|| {
-        let prod_arg = if committed.prod { " --prod" } else { "" };
-        format!("env {org}/{env} is recorded. Run wamn env create {org}/{env}{prod_arg} again to finish provisioning")
+        format!(
+            "env {org}/{env} is recorded. Run wamn env create again with the same environment file"
+        )
     })
 }
 
@@ -130,79 +144,98 @@ async fn run_sql_job(
     }
 }
 
-/// Build the settings and PostgreSQL inputs mounted or read by env Jobs.
-pub fn worker_configuration(
+/// Name the boundary release in the org's Helm storage namespace.
+pub fn boundary_release(env: &EnvName) -> String {
+    format!("env-boundary-{env}")
+}
+
+/// Prepare the environment chart values that come from the platform.
+///
+/// # Errors
+/// Returns an error if the platform inputs lack a valid worker setting.
+pub fn chart_inputs(
+    org: &OrgId,
+    env: &EnvName,
     inputs: &Value,
     database: &wamn_postgres::database::ConnectionConfig,
-    org: &OrgId,
-    namespace: &str,
-    login: &wamn_role::LoginName,
     api_server: &[Value],
-) -> anyhow::Result<[Value; 2]> {
-    let mut values = crate::org::org_values(inputs, database, org, api_server)?;
+) -> anyhow::Result<Value> {
+    let namespace = name::env_key(org, env);
+    let provider = Provider::from_inputs(inputs)?;
+    let mut values = org_values(inputs, provider, database, org, api_server)?;
+    let base = field(inputs, "base")?;
+    let apply_host = field(inputs, "applyDatabaseHost")?;
+    let transaction_host = field(inputs, "applyTransactionDatabaseHost")?;
     let mut configuration = values["control"]["configuration"].take();
     configuration
         .as_object_mut()
         .context("missing worker settings")?
         .remove("database");
-    configuration["public_origin"] = format!("https://{org}.{}", field(inputs, "base")?).into();
-    configuration["apply_transaction_host"] = field(inputs, "applyTransactionDatabaseHost")?.into();
+    configuration["public_origin"] = format!("https://{org}.{base}").into();
+    configuration["apply_transaction_host"] = transaction_host.into();
     configuration["apply_database"] = json!({
-        "host":field(inputs, "applyDatabaseHost")?,
-        "port":database.port,
-        "database":database.database,
-        "username":login,
-        "credentials":{"namespace":namespace,"name":APPLY_SECRET},
-        "server_ca":{"namespace":namespace,"name":crate::org::SYSTEM_DATABASE_CA},
+        "host": apply_host,
+        "port": database.port,
+        "database": database.database,
+        "credential_root": wamn_postgres::database::DATABASE_DIR,
+        "credentials": {"namespace": namespace, "name": APPLY_SECRET},
+        "server_ca": {"namespace": namespace, "name": crate::org::SYSTEM_DATABASE_CA},
     });
-    let config_map = |name: &str, file: &str, value: &Value| {
-        json!({"apiVersion":"v1","kind":"ConfigMap",
-            "metadata":{"name":name,"namespace":namespace},
-            "data":{(file):value.to_string()},
-        })
+    let nats_user_secrets: Vec<_> = ENV_USERS
+        .into_iter()
+        .map(|(purpose, _)| purpose)
+        .chain(["cdc"])
+        .map(|purpose| name::env_nats_secret(org, env, purpose))
+        .collect();
+    let postgres = PostgresSettings {
+        image: field(inputs, "postgresImage")?.to_owned(),
+        backup: inputs
+            .get("postgresBackup")
+            .map(|_| {
+                serde_json::from_str(field(inputs, "postgresBackup")?)
+                    .context("decode platform PostgreSQL backup settings")
+            })
+            .transpose()?,
     };
-    Ok([
-        config_map(
-            &format!("{}-settings", name::control_resource(org)),
-            "settings.json",
-            &configuration,
-        ),
-        config_map(
-            "wamn-platform",
-            "postgres.json",
-            &json!({"image": field(inputs, "postgresImage")?}),
-        ),
-    ])
+    Ok(json!({
+        "org": org,
+        "namespace": namespace,
+        "storageNamespace": helm::org_release_namespace(&namespace),
+        "platformNamespace": PLATFORM,
+        "hostGroup": name::env_host_name(org, env),
+        "natsUserSecrets": nats_user_secrets,
+        "workerAccount": ENV_ACCOUNT,
+        "controlAccount": name::control_service_account(org),
+        "oauthSecret": OAUTH_SECRET,
+        "sqlRole": ENV_SQL_COMPONENT,
+        "sqlAccount": env_sql_account(&namespace),
+        "workerSettingsName": name::control_settings(org),
+        "workerSettings": configuration,
+        "postgresSettingsName": POSTGRES_SETTINGS_CONFIG_MAP,
+        "postgresSettings": {POSTGRES_SETTINGS_KEY: serde_json::to_string(&postgres)?},
+        "poolers": [service_name(apply_host)?, service_name(transaction_host)?],
+        "databasePort": database.port,
+        "networkPolicy": values["networkPolicy"].take(),
+    }))
 }
 
-/// Render the env's namespaces and admission, access and network rules.
-pub fn manifests(
-    org: &OrgId,
-    env: &EnvName,
-    apply_pooler_hosts: [&str; 2],
-    database_port: u16,
-    api_server: &[Value],
-    registry: &[Value],
+/// Add the values that the environment SQL Job committed.
+///
+/// # Errors
+/// Returns an error if SQL returns a different namespace or the quota cannot be encoded.
+pub fn set_chart_settings(
+    values: &mut Value,
     settings: &EnvSettings,
-) -> anyhow::Result<Vec<Value>> {
-    let namespace = name::env_key(org, env);
-    let storage = helm::org_release_namespace(&namespace);
-    let (workloads, releases) = namespaces(org, env, &namespace, &storage, settings.prod);
-    let [session_pooler, transaction_pooler] = apply_pooler_hosts;
-    let apply_poolers = [
-        service_name(session_pooler)?,
-        service_name(transaction_pooler)?,
-    ];
-    let mut objects = vec![workloads, releases];
-    objects.extend(boundary(org, &namespace, &storage, &settings.quota));
-    objects.extend(network_policies(
-        &namespace,
-        apply_poolers,
-        database_port,
-        api_server,
-        registry,
-    ));
-    Ok(objects)
+    login: &wamn_role::LoginName,
+) -> anyhow::Result<()> {
+    ensure!(
+        values["namespace"] == settings.namespace,
+        "SQL Job returned another env namespace"
+    );
+    values["prod"] = settings.prod.into();
+    values["quota"] = serde_json::to_value(&settings.quota)?;
+    values["workerSettings"]["apply_database"]["username"] = login.as_str().into();
+    Ok(())
 }
 
 fn validate_names(org: &OrgId, env: &EnvName) -> anyhow::Result<()> {
@@ -216,7 +249,7 @@ fn validate_names(org: &OrgId, env: &EnvName) -> anyhow::Result<()> {
         );
     }
     // Use the shortest project slug. Actual projects check their own names on apply.
-    crate::env::validate_project_env_cdc(org, &"p".parse()?, env).with_context(|| {
+    wamn_registry::name::validate_project_env_cdc(org, &"p".parse()?, env).with_context(|| {
         format!("env {org}/{env} leaves no room for a project in the database or CDC names")
     })?;
     Ok(())
@@ -257,9 +290,9 @@ pub async fn read_env_default_cpu_millicores(database: &Path) -> anyhow::Result<
 /// The two platform SQL Jobs that provision an env.
 #[derive(Debug, Clone, Copy)]
 pub enum EnvSqlStep {
-    /// Record the environment before the operator applies its Namespace.
+    /// Record the environment before Helm installs its boundary chart.
     Record,
-    /// Rotate and publish the worker login after the operator prepares its Secret.
+    /// Rotate and publish the worker login after the `env-boundary` chart creates its Secret.
     PublishWorker,
 }
 
@@ -326,7 +359,11 @@ async fn publish_worker(
         worker.login.as_str(),
         &worker.password,
     )
-    .await?;
+    .await
+    .context(
+        "The Secret update failed. The environment worker login is unusable until the provisioning Job succeeds. \
+         Run `wamn env create --env <file>` again with the same environment file.",
+    )?;
     Ok((worker.login, worker.settings))
 }
 
@@ -346,9 +383,29 @@ pub struct EnvSettings {
     pub(crate) quota: Quota,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Quota {
+    pods: i32,
+    jobs: i32,
+    persistent_volume_claims: i32,
+    secrets: i32,
+    config_maps: i32,
+    services: i32,
+    clusters: i32,
+    workload_deployments: i32,
+    storage_bytes: i64,
+    cpu_millicores: i64,
+    memory_request_bytes: i64,
+    memory_limit_bytes: i64,
+    default_cpu_millicores: i64,
+    default_memory_request_bytes: i64,
+    default_memory_limit_bytes: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use wamn_postgres::database::{ConnectionConfig, DATABASE_DIR, SecretRef};
 
     use super::*;
 
@@ -362,19 +419,22 @@ mod tests {
     }
 
     #[test]
-    fn env_sql_uses_the_platform_job_and_only_its_worker_secret() -> anyhow::Result<()> {
+    fn env_sql_uses_the_platform_job() -> anyhow::Result<()> {
         let org: OrgId = "acme".parse()?;
         let env = "dev".parse()?;
-        let namespace = name::env_key(&org, &env);
-        let database = wamn_postgres::database::configuration(
-            PLATFORM,
-            "database",
-            "database".into(),
-            5432,
-            "system".into(),
-            "postgres".parse()?,
-            "database-login".into(),
-        );
+        let credentials = SecretRef {
+            namespace: PLATFORM.into(),
+            name: "database-login".into(),
+        };
+        let database = ConnectionConfig {
+            host: "database".into(),
+            port: 5432,
+            database: "system".into(),
+            username: "postgres".parse()?,
+            credential_root: DATABASE_DIR.into(),
+            server_ca: credentials.clone(),
+            credentials,
+        };
         let image = "registry.example/control";
         let record_job = env_provision_job(&org, &env, true, image, &database, EnvSqlStep::Record);
         let record_pod = &record_job["spec"]["template"]["spec"];
@@ -407,155 +467,6 @@ mod tests {
         }
         assert_eq!(env_pod["volumes"][1], org_pod["volumes"][1]);
         assert_eq!(env_container["terminationMessagePath"], ENV_SQL_RESULT_PATH);
-
-        let [account, secret, role, binding] = sql_prerequisites(&namespace);
-        assert_eq!(env_pod["serviceAccountName"], account["metadata"]["name"]);
-        assert_eq!(binding["subjects"][0]["name"], account["metadata"]["name"]);
-        assert_eq!(binding["subjects"][0]["namespace"], PLATFORM);
-        assert_eq!(binding["roleRef"]["name"], role["metadata"]["name"]);
-        assert_eq!(
-            role["metadata"]["namespace"],
-            secret["metadata"]["namespace"]
-        );
-        assert!(secret["data"]["password"].is_null());
-        assert_eq!(
-            role["rules"],
-            json!([{
-                "apiGroups":[""], "resources":["secrets"],
-                "resourceNames":[secret["metadata"]["name"]], "verbs":["get","update","patch"],
-            }])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn prod_label_only_marks_the_prod_workload_namespace() -> anyhow::Result<()> {
-        let org: OrgId = "acme".parse()?;
-        let env: EnvName = "blue".parse()?;
-        let namespace = name::env_key(&org, &env);
-        let storage = helm::org_release_namespace(&namespace);
-        for prod in [false, true] {
-            let (workloads, releases) = namespaces(&org, &env, &namespace, &storage, prod);
-            let label = prod.then(|| json!("true"));
-            assert_eq!(
-                workloads["metadata"]["labels"].get("wamn.dev/prod"),
-                label.as_ref()
-            );
-            assert!(
-                releases["metadata"]["labels"]
-                    .get("wamn.dev/prod")
-                    .is_none()
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn env_boundary_applies_committed_budgets_and_namespaced_access() -> anyhow::Result<()> {
-        let org: OrgId = "acme".parse()?;
-        let env = "dev".parse()?;
-        let namespace = name::env_key(&org, &env);
-        let quota = serde_json::from_value(json!({
-            "pods": 23, "jobs": 11, "persistent_volume_claims": 12,
-            "secrets": 81, "config_maps": 29, "services": 13,
-            "clusters": 6, "workload_deployments": 9, "storage_bytes": 1 << 30,
-            "cpu_millicores": 9000, "memory_request_bytes": 4_i64 << 30,
-            "memory_limit_bytes": 8_i64 << 30, "default_cpu_millicores": 120,
-            "default_memory_request_bytes": 128 << 20, "default_memory_limit_bytes": 512 << 20
-        }))?;
-        let settings = EnvSettings {
-            namespace,
-            prod: false,
-            quota,
-        };
-        let namespace = settings.namespace.as_str();
-        let storage = helm::org_release_namespace(namespace);
-        let manifests = manifests(
-            &org,
-            &env,
-            ["pooler.platform.svc", "pooler-transaction.platform.svc"],
-            5432,
-            &[],
-            &[],
-            &settings,
-        )?;
-        let find = |kind, name: &str| {
-            manifests
-                .iter()
-                .find(|object| object["kind"] == kind && object["metadata"]["name"] == name)
-                .with_context(|| format!("find {kind}/{name}"))
-        };
-
-        for name in [namespace, storage.as_ref()] {
-            let labels = &find("Namespace", name)?["metadata"]["labels"];
-            assert_eq!(labels[ENV_LABEL], "true");
-            assert_eq!(labels[ORG_NAME_LABEL], org.as_str());
-            assert_eq!(labels["pod-security.kubernetes.io/enforce"], "restricted");
-            assert_eq!(labels["pod-security.kubernetes.io/warn"], "restricted");
-        }
-        assert!(
-            find("Namespace", &storage)?["metadata"]["labels"]["wamn.dev/org-workloads"].is_null()
-        );
-        let worker_egress = find("NetworkPolicy", "allow-worker-to-platform")?["spec"]["egress"]
-            .as_array()
-            .context("worker egress rules")?;
-        for pooler in ["pooler", "pooler-transaction"] {
-            assert!(worker_egress.iter().any(|rule| {
-                rule["to"][0]["podSelector"]["matchLabels"]["cnpg.io/poolerName"] == pooler
-            }));
-        }
-        assert_eq!(
-            find("Namespace", namespace)?["metadata"]["labels"][manifest::ENV_HOST_GROUP_LABEL],
-            name::env_host_name(&org, &env)
-        );
-        let deny = &find("NetworkPolicy", "default-deny")?["spec"];
-        assert_eq!(deny["podSelector"], json!({}));
-        assert_eq!(deny["policyTypes"], json!(["Ingress", "Egress"]));
-        assert!(deny["ingress"].is_null() && deny["egress"].is_null());
-
-        let hard = &find("ResourceQuota", "wamn-env")?["spec"]["hard"];
-        assert_eq!(hard["count/pods"], "23");
-        assert_eq!(hard["requests.cpu"], "9000m");
-        assert_eq!(hard["requests.memory"], "4294967296");
-        assert_eq!(hard["limits.memory"], "8589934592");
-        let limits = &find("LimitRange", "wamn-env")?["spec"]["limits"][0];
-        assert_eq!(
-            limits["defaultRequest"],
-            json!({"cpu":"120m","memory":"134217728"})
-        );
-        assert_eq!(limits["default"], json!({"memory":"536870912"}));
-
-        let account = &find("ServiceAccount", ENV_ACCOUNT)?["metadata"];
-        let role = find("Role", ENV_ACCOUNT)?;
-        let binding = find("RoleBinding", ENV_ACCOUNT)?;
-        assert_eq!(role["metadata"]["namespace"], account["namespace"]);
-        assert_eq!(binding["roleRef"]["name"], role["metadata"]["name"]);
-        assert_eq!(binding["subjects"][0]["name"], account["name"]);
-        assert_eq!(binding["subjects"][0]["namespace"], account["namespace"]);
-        let rules = role["rules"]
-            .as_array()
-            .context("the env Role has no rules")?;
-        assert!(!rules.iter().any(
-            |rule| rule["resources"].as_array().is_some_and(|resources| {
-                resources
-                    .iter()
-                    .any(|resource| resource == "pods/exec" || resource == "*")
-            })
-        ));
-        let releases = find("Role", "wamn-helm-releases")?;
-        assert_eq!(releases["metadata"]["namespace"], storage.as_ref());
-        assert_eq!(releases["rules"][0]["resources"], json!(["secrets"]));
-        assert_eq!(
-            releases["rules"][0]["verbs"],
-            json!(["get", "list", "create", "update", "delete"])
-        );
-        for object in manifests
-            .iter()
-            .filter(|object| object["kind"] != "Namespace")
-        {
-            let namespace_label = &object["metadata"]["namespace"];
-            assert!(namespace_label == namespace || namespace_label == storage.as_ref());
-        }
         Ok(())
     }
 }

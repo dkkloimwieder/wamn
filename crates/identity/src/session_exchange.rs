@@ -1,15 +1,15 @@
 //! Password sessions and renewal under the issuer's transaction.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ring::rand::{SecureRandom as _, SystemRandom};
 use wamn_envelope::encryption::Envelope;
-use wamn_identity_protocol::{PrincipalId, records::AccessTokenClaims};
+use wamn_identity_protocol::records::{AccessTokenClaims, WEB_CLIENT_ID};
 
 use crate::authentication_event::{Event, Outcome, commit_success};
 use crate::control_admission::org_audience_org;
 use crate::identity::{
-    issuer::Issuer,
+    issuer::{Issuer, membership_refusal},
     password_login,
     session_keys::{ActiveSessionKey, read_active_session_key},
     session_token::sign_session_token_in_transaction,
@@ -17,11 +17,9 @@ use crate::identity::{
 use crate::password::{Password, PasswordError, PasswordWork};
 use crate::password_login::Renewal;
 use crate::principal::AuthenticatedPrincipal;
-use crate::session_token::IssuedSessionToken;
+use crate::session_token::{self, IssuedSessionToken};
 use sqlx::{Postgres, Transaction};
-use uuid::Uuid;
-use wamn_authentication::identity_error::{IdentityError, database_error};
-use wamn_registry::OrgId;
+use wamn_authentication::identity_error::IdentityError;
 
 /// The default signing key rotation interval.
 pub const DEFAULT_KEY_ROTATION: Duration = Duration::from_hours(30 * 24);
@@ -95,14 +93,20 @@ pub async fn renewal(
     secret: &str,
     event: &mut Event,
 ) -> Result<Option<Session>, ExchangeFailure> {
-    let absent = || match action {
-        RenewalAction::Logout => Ok(None),
-        RenewalAction::Renew | RenewalAction::LogoutAll => Err(ExchangeFailure::Unauthorized),
+    let (signing_key, logout_this_session) = match action {
+        RenewalAction::Renew => (
+            Some(read_active_session_key(store.0, exchange.issuer, exchange.envelope).await),
+            false,
+        ),
+        RenewalAction::Logout => (None, true),
+        RenewalAction::LogoutAll => (None, false),
     };
-    let signing_key = if matches!(action, RenewalAction::Renew) {
-        Some(read_active_session_key(store.0, exchange.issuer, exchange.envelope).await)
-    } else {
-        None
+    let absent = || {
+        if logout_this_session {
+            Ok(None)
+        } else {
+            Err(ExchangeFailure::Unauthorized)
+        }
     };
     let Some((mut tx, actor)) = store
         .begin_renewal(exchange.issuer, exchange.audience, secret, event)
@@ -111,7 +115,7 @@ pub async fn renewal(
     else {
         return absent();
     };
-    let Some(principal) = password_login::authenticate_renewal(
+    let Some((principal, login)) = password_login::authenticate_renewal(
         &mut tx,
         &actor,
         exchange.issuer,
@@ -128,43 +132,18 @@ pub async fn renewal(
             .map_err(|_| ExchangeFailure::Unavailable)?;
         return absent();
     };
-    let outcome = match action {
-        RenewalAction::Renew => {
-            let renewal = match password_login::rotate_login_decision(
-                &mut tx,
-                exchange.issuer,
-                exchange.audience,
-                secret,
-            )
+    if let Some(signing_key) = signing_key {
+        let renewal = password_login::rotate_login(&mut tx, login)
             .await
-            .map_err(|_| ExchangeFailure::Unavailable)?
-            {
-                Ok(renewal) => renewal,
-                Err(outcome) => {
-                    tx.commit()
-                        .await
-                        .map_err(|_| ExchangeFailure::Unavailable)?;
-                    event.outcome = Some(outcome);
-                    return Err(ExchangeFailure::Unauthorized);
-                }
-            };
-            return finish_session(
-                tx,
-                &principal,
-                exchange,
-                renewal,
-                signing_key.expect("renewal reads the signing key before opening the transaction"),
-                Some(event),
-            )
+            .map_err(|_| ExchangeFailure::Unavailable)?;
+        return finish_session(tx, &principal, exchange, renewal, signing_key, Some(event))
             .await
             .map(Some);
-        }
-        RenewalAction::Logout => {
-            password_login::revoke_login(&mut tx, exchange.issuer, exchange.audience, secret).await
-        }
-        RenewalAction::LogoutAll => {
-            password_login::revoke_all(&mut tx, principal.principal().id()).await
-        }
+    }
+    let outcome = if logout_this_session {
+        password_login::revoke_login(&mut tx, exchange.issuer, exchange.audience, secret).await
+    } else {
+        password_login::revoke_all(&mut tx, principal.principal().id()).await
     };
     outcome.map_err(|_| ExchangeFailure::Unavailable)?;
     tx.commit()
@@ -210,7 +189,7 @@ async fn finish_session(
         exp: 0,
         iat: 0,
         jti: hex::encode(random),
-        client_id: "wamn-web".into(),
+        client_id: WEB_CLIENT_ID.into(),
     };
     // Earlier refusals keep their own outcomes even when the signing key is unavailable.
     let token = match signing_key {
@@ -238,56 +217,9 @@ async fn finish_session(
     commit_success(tx, event, Outcome::Succeeded, Some(&token.claims().jti))
         .await
         .map_err(|_| ExchangeFailure::Unavailable)?;
-    if unix_seconds().is_none_or(|now| now >= token.claims().exp) {
+    let now = session_token::unix_seconds().map_err(|_| ExchangeFailure::Unavailable)?;
+    if now >= token.claims().exp {
         return Err(ExchangeFailure::Unavailable);
     }
     Ok(Session { token, renewal })
-}
-
-async fn membership_refusal(
-    client: &mut sqlx::PgConnection,
-    principal: &PrincipalId,
-    org: &OrgId,
-) -> Result<Option<Outcome>, IdentityError> {
-    let (org_active, member_active, user_active): (Option<bool>, Option<bool>, Option<bool>) =
-        sqlx::query_as(
-            "SELECT o.active, m.active, p.active FROM (VALUES ($1::uuid, $2::text)) request(principal, org)
-             LEFT JOIN registry.org o ON o.id = request.org
-             LEFT JOIN identity.org_membership m ON m.org = o.id AND m.principal_id = request.principal
-             LEFT JOIN identity.principal p ON p.id = request.principal AND p.type = 'user'",
-        )
-        .bind(Uuid::from(*principal))
-        .bind(org.as_str())
-        .fetch_one(client)
-        .await
-        .map_err(|error| database_error(&error))?;
-    Ok(
-        org_membership_refusal(org_active, member_active).or(match user_active {
-            Some(true) => None,
-            Some(false) => Some(Outcome::PrincipalInactive),
-            None => Some(Outcome::PrincipalUnknown),
-        }),
-    )
-}
-
-pub(crate) fn org_membership_refusal(
-    org_active: Option<bool>,
-    member_active: Option<bool>,
-) -> Option<Outcome> {
-    match (org_active, member_active) {
-        (None, _) => Some(Outcome::OrgUnknown),
-        (Some(false), _) => Some(Outcome::OrgInactive),
-        (_, None) => Some(Outcome::MembershipMissing),
-        (_, Some(false)) => Some(Outcome::MembershipInactive),
-        (Some(true), Some(true)) => None,
-    }
-}
-
-pub fn unix_seconds() -> Option<i64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs()
-        .try_into()
-        .ok()
 }

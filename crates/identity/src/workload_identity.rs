@@ -69,7 +69,6 @@ pub fn user_allowed(env: &Env, account: &str, request: &SignUser, project_active
         }
         UserPurpose::Cdc { .. } => project_active && account == name::ENV_WORKER_ACCOUNT,
         UserPurpose::Workflow
-        | UserPurpose::Ingress
         | UserPurpose::WorkflowNative
         | UserPurpose::StreamAdmin
         | UserPurpose::HostData => account == name::ENV_WORKER_ACCOUNT,
@@ -111,7 +110,6 @@ pub fn host(env: &Env, account: &str, pod: Option<&str>) -> Option<String> {
 }
 
 pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions) {
-    let mut subscribe = vec![format!("{inbox}.>")];
     let workload = || {
         [
             "$JS.API.STREAM.INFO.*",
@@ -126,10 +124,6 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
     };
     let (name_prefix, publish) = match &request.purpose {
         UserPurpose::Workflow => ("workflow".into(), workload()),
-        UserPurpose::Ingress => {
-            subscribe.push("_nats_push.>".into());
-            ("ingress".into(), workload())
-        }
         UserPurpose::WorkflowNative => ("workflow-native".into(), workload()),
         UserPurpose::Cdc { project } => (
             format!("cdc-{project}"),
@@ -174,7 +168,7 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
             allow: publish,
         },
         sub: SubjectPermission {
-            allow: subscribe,
+            allow: vec![format!("{inbox}.>")],
             deny: Vec::new(),
         },
         resp: None,

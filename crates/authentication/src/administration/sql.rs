@@ -49,10 +49,10 @@ pub async fn require_platform_rows(client: &mut sqlx::PgConnection) -> Result<()
 /// Write the combined project and env status that the host reads for admission.
 pub async fn write_env_status(
     client: &mut sqlx::PgConnection,
-    status: wamn_registry::EnvStatus,
+    active: bool,
 ) -> Result<(), IdentityError> {
     sqlx::query(ENV_STATUS_ROW_SQL)
-        .bind(status == wamn_registry::EnvStatus::Active)
+        .bind(active)
         .execute(&mut *client)
         .await
         .map(|result| result.rows_affected())
@@ -311,40 +311,44 @@ pub struct ProjectAuthority {
     pub admin: bool,
 }
 
+/// The authority read and its version from one system snapshot.
+#[derive(Debug)]
+pub struct VersionedProjectAuthority {
+    pub version: i64,
+    pub authority: Option<ProjectAuthority>,
+}
+
 /// Read retained grants for projection, including grants in an inactive project.
 /// The caller locks membership before this read.
 pub async fn read_project_authority(
     system: &mut PgConnection,
     coordinate: AppTarget<'_>,
     principal: &PrincipalId,
-) -> Result<Option<ProjectAuthority>, IdentityError> {
+) -> Result<VersionedProjectAuthority, IdentityError> {
     let row = sqlx::query(
-        "SELECT p.type, p.active, p.email, p.display_name, \
-         EXISTS (SELECT 1 FROM identity.org_membership m WHERE m.principal_id=p.id AND m.org=$2 AND m.active), \
-         identity.project_access_grant(p.id,$2,$4,$3), \
-         identity.project_admin_grant(p.id,$2,$3) \
-         FROM identity.principal p WHERE p.id=$1",
+        "SELECT COALESCE(v.version, 0), p.email, p.display_name, identity.project_admin_grant(p.id,$2,$3)
+         FROM (SELECT $1::uuid AS id) requested
+         LEFT JOIN identity.project_authority_version v ON v.principal_id=requested.id AND v.org=$2
+         LEFT JOIN identity.principal p ON p.id=requested.id AND p.type='user' AND p.active
+              AND identity.project_access_grant(p.id,$2,$4,$3)",
     )
     .bind(Uuid::from(*principal))
     .bind(coordinate.org.as_str())
     .bind(coordinate.project.as_str())
     .bind(coordinate.env.as_str())
-    .fetch_optional(system)
+    .fetch_one(system)
     .await
     .map_err(|error| database_error(&error))?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let type_: String = row.get(0);
-    let active = row.get::<bool, _>(1);
-    if type_ != "user" || !active || !row.get::<bool, _>(4) || !row.get::<bool, _>(5) {
-        return Ok(None);
-    }
-    Ok(Some(ProjectAuthority {
-        email: row.get(2),
-        display_name: row.get(3),
-        admin: row.get(6),
-    }))
+    Ok(VersionedProjectAuthority {
+        version: row.get(0),
+        authority: row
+            .get::<Option<String>, _>(1)
+            .map(|email| ProjectAuthority {
+                email,
+                display_name: row.get(2),
+                admin: row.get(3),
+            }),
+    })
 }
 
 /// Mirror the system administrator decision in the project transaction.

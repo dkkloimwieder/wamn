@@ -208,8 +208,6 @@ impl pushed::Guest for Component {
                         idempotency_key: format!("{}:{}", context.delivery_id, request.record_id),
                         delivery_id: context.delivery_id.clone(),
                         record_id: request.record_id,
-                        outcome: append::OutcomeValue::Pushed,
-                        detail: None,
                     }),
                 }],
             )
@@ -233,6 +231,8 @@ impl pushed::Guest for Component {
 
 #[cfg(test)]
 mod tests {
+    use wamn_jsonata::evaluate_with_parameters;
+
     use super::*;
 
     #[test]
@@ -252,29 +252,25 @@ mod tests {
         }
     }
 
-    fn evaluate(expression: &str, input: &Value) -> Value {
-        let ast = jsonata_core::parser::parse(expression).unwrap();
-        let data = jsonata_core::value::JValue::from(input.clone());
-        let result = jsonata_core::evaluator::Evaluator::new()
-            .evaluate(&ast, &data)
-            .unwrap();
-        serde_json::from_str(&result.to_json_string().unwrap()).unwrap()
-    }
-
     #[test]
-    fn the_authored_mapping_preserves_due_even_without_items() {
+    fn the_authored_mapping_preserves_due_and_provenance_even_without_items() {
         let graph: Value =
             serde_json::from_str(include_str!("../../tests/workflows/rest_item.json")).unwrap();
         let due = "2026-10-21T12:00:00Z";
+        let external_system_id = "11111111-1111-4111-8111-111111111111";
         for items in [json!([]), json!([{"id": "1", "name": "one"}])] {
-            let mapped = evaluate(
+            let result = evaluate_with_parameters(
                 graph["nodes"]["rows"]["call"]["params"]["expression"]
                     .as_str()
                     .unwrap(),
-                &json!({"carry": due, "external_system_id": "11111111-1111-4111-8111-111111111111", "items": items}),
-            );
+                &json!({"carry": due, "external_system_id": external_system_id, "items": items}),
+                &json!({"external_system_id": "00000000-0000-4000-8000-00000000bad1"}),
+            )
+            .unwrap();
+            let mapped: Value = serde_json::from_str(&result).unwrap();
             assert_eq!(mapped.as_array().unwrap().len(), 1);
             assert_eq!(mapped[0]["request_id"], due);
+            assert_eq!(mapped[0]["value"]["external_system_id"], external_system_id);
             assert_eq!(
                 mapped[0]["value"]["items"].as_array().unwrap().len(),
                 items.as_array().unwrap().len()

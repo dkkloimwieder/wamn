@@ -9,14 +9,15 @@ pub mod platform_env;
 pub mod web_release;
 pub mod worker_mounts;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use kube::{
     Config,
     config::{KubeConfigOptions, Kubeconfig},
 };
-use wamn_kubernetes_client::{Error, client::KubernetesApi};
+use serde_json::json;
+use wamn_kubernetes_client::{Error, client::KubernetesApi, failure};
 
 /// A selected cluster and namespace for command line operations.
 #[derive(Clone, Debug)]
@@ -28,16 +29,20 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn in_cluster(
-        kubeconfig: PathBuf,
-        context: &str,
-        namespace: String,
-    ) -> Result<Self, Error> {
+    /// Use the mounted service account and write the Helm configuration.
+    ///
+    /// # Errors
+    /// Returns an error if the client or its Helm configuration cannot be set up.
+    pub fn in_cluster(namespace: &str) -> Result<Self, Error> {
+        let kubeconfig = PathBuf::from("/work/kubeconfig");
+        let context = "operation";
+        let client = KubernetesApi::in_cluster_with_body_limit(usize::MAX)?;
+        write_kubeconfig(&kubeconfig, context, namespace)?;
         Ok(Self {
             kubeconfig,
             context: context.to_owned(),
-            namespace,
-            client: KubernetesApi::in_cluster_with_body_limit(usize::MAX)?,
+            namespace: namespace.to_owned(),
+            client,
         })
     }
 
@@ -65,4 +70,24 @@ impl Target {
             client: KubernetesApi::from_config_with_body_limit(config, usize::MAX)?,
         })
     }
+}
+
+fn write_kubeconfig(path: &Path, context: &str, namespace: &str) -> Result<(), Error> {
+    let host = std::env::var("KUBERNETES_SERVICE_HOST")
+        .map_err(|source| failure("read service host", namespace, source))?;
+    let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let account = "/var/run/secrets/kubernetes.io/serviceaccount";
+    let value = json!({"apiVersion":"v1","kind":"Config","current-context":context,
+        "clusters":[{"name":"cluster","cluster":{"server":format!("https://{host}:{port}"),"certificate-authority":format!("{account}/ca.crt")}}],
+        "users":[{"name":"worker","user":{"tokenFile":format!("{account}/token")}}],
+        "contexts":[{"name":context,"context":{"cluster":"cluster","user":"worker","namespace":namespace}}]});
+    let contents = serde_json::to_vec(&value)
+        .map_err(|source| failure("encode kubeconfig", &path.to_string_lossy(), source))?;
+    std::fs::write(path, contents)
+        .map_err(|source| failure("write kubeconfig", &path.to_string_lossy(), source))
 }

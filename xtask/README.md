@@ -1,32 +1,24 @@
 # Repository tasks
 
-Run `cargo xtask --help` from the repository root. The `justfile` calls these commands.
+Run `cargo xtask --help` from the repository root. The `justfile` provides shortcuts for some tasks.
 
-| Former entry point | Command |
+| Purpose | Commands for `cargo xtask` |
 | --- | --- |
-| `wamn-ctl build-platform` | `cargo xtask build-platform` |
-| `test-changes` | `cargo xtask test-changes` |
-| `require-test-result` | `cargo xtask require-test-result` |
-| `repo-lint` | `cargo xtask repo-lint` |
-| `compile-packages-alone` | `cargo xtask compile-packages-alone` |
-| `contract-diff` | `cargo xtask contract-diff` |
-| `wasmcloud-release-tests` | `cargo xtask wasmcloud-release-tests` |
-| `dev-collector` | `cargo xtask dev-collector` |
-| `kind-cluster-delete` | `cargo xtask kind-cluster-delete` |
-| `lane-start` | `cargo xtask lane-start` |
-| `cargo-cranelift` | `cargo xtask cranelift` |
-| Package builds | `cargo xtask build-package`, `cargo xtask install-kcl`, `cargo xtask guest-rustflags` |
-| Installers for Helm, OpenTofu, wash, and cargo-deny | `mise install` |
+| Platform build and deployment | `build-platform`, `platform-ui-openapi`, `preflight` |
+| Repository policy and schema | `repo-lint`, `env-schema`, `machete` |
+| Tests | `prepare-tests`, `test-changes`, `require-test-result`, `netsuite-live` |
+| Local worktrees and clusters | `checkout-env`, `kind-cluster-create`, `journey-cluster`, `journey-inputs` |
 
-BuildKit imports and exports the image caches. The build command no longer hashes input files, copies old image tags, scans processes, or submits Cloud Build jobs.
+Run `mise install` to install KCL, Helm, OpenTofu, and cargo-deny.
+
+BuildKit imports and exports the image caches.
 A failed publication stops at that step. Earlier successful pushes remain published.
 The package builder owns both role component builds. The HTTP role then uses the existing control-entry composer.
 Use task commands to check their external behavior. Publication needs external resources.
 
-The `wamn-build` library under `xtask/build` owns guest compilation and package orchestration.
+The `wamn-build` library in [crates/build](../crates/build/) compiles guests and coordinates package builds.
 The CLI and dev loop call that library. The compiler returns generated artifacts and build facts.
-Platform builds publish palette components once and write their artifact pins and declarations to `palette.json` beside the chart.
+Platform builds publish palette components with their declarations in the OCI manifest annotations.
 
-`cargo xtask repo-lint` runs repository policy checks directly in xtask.
-`deny.toml` keeps the single-version rules for Wasmtime and async-nats.
-The command also runs `cargo deny check bans`. `mise install` provisions the pinned cargo-deny binary.
+`cargo xtask repo-lint` runs formatting, Clippy, dependency, and environment schema checks.
+It uses `cargo deny check bans` to apply the version rules in `deny.toml`.

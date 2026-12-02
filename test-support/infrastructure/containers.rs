@@ -18,11 +18,13 @@ use testcontainers::{
 };
 use url::Url;
 
+/// The platform chart directory used by the test fixtures.
+pub const PLATFORM_CHART: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/platform");
 const PLATFORM_VALUES: &str = include_str!("../../deploy/charts/platform/values.yaml");
+const POSTGRES_IMAGE: &str = include_str!("../../deploy/charts/infrastructure/postgres-image");
 const POSTGRES_PORT: u16 = 5432;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
-/// The name and namespace of the platform release.
-const PLATFORM_RELEASE: (&str, &str) = ("wamn-platform", "platform");
 /// The Secret and key to which identity-service writes the bootstrap operator include.
 const OPERATOR_SECRET: (&str, &str) = ("wamn-nats-operator", "operator.conf");
 
@@ -52,14 +54,7 @@ exec postgres -D "$data" -h '*' -k '' \
 #[derive(Deserialize)]
 struct PlatformValues<'a> {
     #[serde(borrow)]
-    postgres: PostgresValues<'a>,
-    #[serde(borrow)]
     nats: NatsValues<'a>,
-}
-
-#[derive(Deserialize)]
-struct PostgresValues<'a> {
-    image: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +124,6 @@ impl fmt::Debug for Postgres {
 
 /// Start a fresh Postgres server and authenticate over verified TLS.
 pub async fn start_postgres() -> Result<Postgres> {
-    let values: PlatformValues<'_> = serde_yaml::from_str(PLATFORM_VALUES)?;
     let password = random_password()?;
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
     let certificate_pem = certificate.cert.pem();
@@ -137,7 +131,7 @@ pub async fn start_postgres() -> Result<Postgres> {
     let cert_path = cert_directory.path().join("server.crt");
     std::fs::write(&cert_path, &certificate_pem).context("write Postgres trust certificate")?;
 
-    let image = pinned_image(values.postgres.image)?
+    let image = pinned_image(POSTGRES_IMAGE.trim())?
         .with_entrypoint("/bin/sh")
         .with_wait_for(WaitFor::message_on_stderr(
             "database system is ready to accept connections",
@@ -201,9 +195,9 @@ impl Postgres {
 
     /// Create an empty database and return its administrator URL.
     pub async fn create_database(&self, name: &str) -> Result<Url> {
-        let name_sql = database_identifier(name)?;
+        validate_database_name(name)?;
         let mut admin = PgConnection::connect(self.admin_url()).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name_sql}")))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&mut admin)
             .await
             .context("create the test database")?;
@@ -211,58 +205,25 @@ impl Postgres {
         set_database(&mut url, name);
         Ok(url)
     }
-
-    /// Create the restricted role that owns the control store after installation.
-    pub async fn create_system_role(&self) -> Result<()> {
-        let mut admin = PgConnection::connect(self.admin_url()).await?;
-        sqlx::raw_sql("CREATE ROLE wamn_system NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS")
-            .execute(&mut admin)
-            .await
-            .context("create the control store owner role")?;
-        Ok(())
-    }
-
-    /// Create the project roles and database, then return the direct migration login URL.
-    pub async fn create_project_database(&self, name: &str) -> Result<Url> {
-        let name_sql = database_identifier(name)?;
-        let password = random_password()?;
-        let mut admin = PgConnection::connect(self.admin_url()).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE ROLE wamn_app NOLOGIN NOINHERIT; \
-             CREATE ROLE wamn_query NOLOGIN NOINHERIT; \
-             CREATE ROLE wamn_platform NOLOGIN NOINHERIT; \
-             CREATE ROLE wamn_migration LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'; \
-             GRANT wamn_platform TO wamn_migration;"
-        )))
-        .execute(&mut admin)
-        .await
-        .context("create the project database roles")?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE {name_sql} OWNER wamn_migration"
-        )))
-        .execute(&mut admin)
-        .await
-        .context("create the migration-owned test database")?;
-        self.database_url(name, "wamn_migration", &password)
-    }
 }
 
-/// Render the platform chart and its subcharts with the default values.
-///
-/// Rendering runs `helm`, which is a required input.
-pub fn render_platform() -> Result<Vec<Value>> {
-    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/platform");
+/// Render the platform release with values and optional template paths.
+pub fn render_platform_with(values: Value, show_only: &[&str]) -> Result<Vec<Value>> {
+    use wamn_platform_install::platform_install::{ChartPhase, write_chart_values};
+
+    let chart = Path::new(PLATFORM_CHART);
     let metadata: Value = serde_yaml::from_slice(
         &std::fs::read(chart.join("Chart.yaml")).context("read the platform chart metadata")?,
     )?;
-    let (name, namespace) = PLATFORM_RELEASE;
-    wamn_kubernetes::helm::template(&json!({
+    let mut resolved = Vec::new();
+    write_chart_values(ChartPhase::Platform(values), &mut resolved)?;
+    let entry = json!({
         "chart": chart,
         "version": metadata["version"],
-        "name": name,
-        "namespace": namespace,
-        "values": {},
-    }))
+        "name": "wamn",
+        "namespace": "platform",
+    });
+    crate::helm::template_with_values(&entry, &resolved, show_only)
 }
 
 /// A private NATS server with the rendered platform configuration, removed on drop.
@@ -472,7 +433,7 @@ fn set_database(url: &mut Url, name: &str) {
         .push(name);
 }
 
-fn database_identifier(name: &str) -> Result<String> {
+pub(crate) fn validate_database_name(name: &str) -> Result<()> {
     ensure!(
         name.len() <= 63
             && name.starts_with(|letter: char| letter.is_ascii_lowercase())
@@ -481,10 +442,10 @@ fn database_identifier(name: &str) -> Result<String> {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
         "the test database name must be a lowercase SQL identifier"
     );
-    Ok(format!("\"{name}\""))
+    Ok(())
 }
 
-fn random_password() -> Result<String> {
+pub(crate) fn random_password() -> Result<String> {
     let random = ring::rand::generate::<[u8; 24]>(&ring::rand::SystemRandom::new())
         .map_err(|_| anyhow!("generate test database password"))?;
     Ok(hex::encode(random.expose()))

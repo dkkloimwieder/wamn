@@ -1,8 +1,11 @@
 //! Compile generated SQL accessors against the guest library in both output layouts.
 
-use super::{AuthoredSql, GenerationInput, StatementTransactionality, generate};
+use super::{
+    AuthoredSql, GenerationInput, StatementTransactionality, generate_described, sql_corpus,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use wamn_component_policy::PackageManifest;
 
 /// The guest library and the directories of every library Cargo built with it.
 ///
@@ -67,20 +70,13 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         "location",
         vec![
             Column::new("id", wamn_scalar::SqlValueType::Uuid, false, None, None),
-            Column::new(
-                "created_at",
-                wamn_scalar::SqlValueType::Timestamptz,
-                false,
-                Some("CURRENT_TIMESTAMP".into()),
-                None,
-            ),
+            Column::new("label", wamn_scalar::SqlValueType::Text, false, None, None),
         ],
         vec![Constraint::primary_key("location_pkey", ["id"]).unwrap()],
         Vec::new(),
     )]);
     let manifest = serde_json::to_vec(&serde_json::json!({
         "package": {"id": "sql_layout", "version": "1.0.0"},
-        "required_platform_policy_contract": {"id": "sql_access", "state": "satisfied"},
         "custom_operations": {"location.lookup": {
             "type": "projection", "visibility": "public", "permission": "location.lookup",
             "connection": "postgres", "input": {"fields": []},
@@ -93,10 +89,18 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         }},
         "models": {"location": {
             "schema": "warehouse", "table": "location", "owner": "sql_layout",
-            "audit_log": {"columns": ["created_at"], "retention": "none"},
-            "operations": {"get": {"permission": "location.get", "result": "one"}}
+            "default_sort": {"field": "label", "direction": "descending"},
+            "audit_log": {"columns": [], "retention": "none"},
+            "operations": {
+                "get": {"permission": "location.get", "result": "one"},
+                "query": {
+                    "permission": "location.query", "result": "page", "feed": false
+                }
+            }
         }}, "components": {"data": {}}, "connections": {}
     })).unwrap();
+    let manifest = PackageManifest::from_authored_slice(&manifest).unwrap();
+    manifest.validate().unwrap();
     let sources = [AuthoredSql::new(
         "query/location.sql",
         b"SELECT 1::integer AS value",
@@ -110,9 +114,10 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         (build.as_path(), build.as_path()),
         (unpacked.join("generated").as_path(), unpacked.as_path()),
     ] {
-        let input = GenerationInput::new(&catalog, &manifest, &sources, &transactionality)
+        let input = GenerationInput::new(&catalog, &sources, &transactionality)
             .with_output_paths(generated_root, authored_root);
-        let package = generate(&input).unwrap();
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let package = generate_described(&input, &manifest, &corpus).unwrap();
         for file in package.files() {
             let path =
                 generated_root.join(Path::new(file.path()).strip_prefix("generated").unwrap());

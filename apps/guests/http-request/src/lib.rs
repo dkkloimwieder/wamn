@@ -8,12 +8,16 @@
 use std::collections::BTreeMap;
 
 use bindings::exports::wamn::node::async_handler::{Emission, Guest, NodeContext, NodeError};
-use bindings::wamn::connection::http::{ConnectionError, Header, Request, Response};
-use bindings::wamn::node::types::{ErrorDetail, RateLimitDetail};
+use bindings::wamn::connection::http::{Request, Response};
+use http_common::{
+    classify_connection_error, classify_status, configured_headers, push_header_unless_present,
+    required_string,
+};
+use node_errors::{invalid_config, parse_config, parse_input, terminal};
 
 #[allow(
     clippy::same_length_and_capacity,
-    reason = "wit-bindgen 0.61 emits Vec::from_raw_parts with equal length and capacity"
+    reason = "wit-bindgen emits Vec::from_raw_parts with equal length and capacity"
 )]
 mod bindings {
     wit_bindgen::generate!({
@@ -31,14 +35,19 @@ mod bindings {
     });
 }
 
+#[path = "../../http-common.rs"]
+mod http_common;
+#[path = "../../node-errors.rs"]
+mod node_errors;
+
 struct Component;
 
 impl Guest for Component {
     async fn run(context: NodeContext, input: String) -> Result<Emission, NodeError> {
-        let value = serde_json::from_str::<serde_json::Value>(&input)
-            .map_err(|error| invalid_input(format!("input is not JSON: {error}")))?;
-        let config = serde_json::from_str::<serde_json::Value>(&context.config)
-            .map_err(|error| terminal("invalid-config", format!("config is not JSON: {error}")))?;
+        let value = parse_input(&input, |error| format!("input is not JSON: {error}"))?;
+        let config = parse_config(&context.config, |error| {
+            format!("config is not JSON: {error}")
+        })?;
         let requirement = required_string(&config, "requirement")?;
         let method = required_string(&config, "method")?.to_ascii_uppercase();
         let path_and_query = request_path(&config, &value)?;
@@ -101,8 +110,7 @@ fn request_path(
         None => required_string(config, "path-and-query")?,
     };
     if !path.starts_with('/') || path.starts_with("//") {
-        return Err(terminal(
-            "invalid-config",
+        return Err(invalid_config(
             "path-and-query must be a relative absolute-path",
         ));
     }
@@ -120,140 +128,29 @@ fn request_body(
     })
 }
 
-fn required_string(config: &serde_json::Value, field: &str) -> Result<String, NodeError> {
-    config
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| terminal("invalid-config", format!("{field} must be a string")))
-}
-
-fn configured_headers(config: &serde_json::Value) -> Result<Vec<Header>, NodeError> {
-    let Some(headers) = config.get("headers") else {
-        return Ok(Vec::new());
-    };
-    let headers = headers
-        .as_object()
-        .ok_or_else(|| terminal("invalid-config", "headers must be an object of strings"))?;
-    headers
-        .iter()
-        .map(|(name, value)| {
-            let value = value.as_str().ok_or_else(|| {
-                terminal(
-                    "invalid-config",
-                    format!("header {name:?} must be a string"),
-                )
-            })?;
-            Ok(Header {
-                name: name.to_ascii_lowercase(),
-                value: value.as_bytes().to_vec(),
-            })
-        })
-        .collect()
-}
-
-fn push_header_unless_present(headers: &mut Vec<Header>, name: &str, value: Vec<u8>) {
-    if !headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case(name))
-    {
-        headers.push(Header {
-            name: name.to_string(),
-            value,
-        });
-    }
-}
-
 fn classify_response(response: Response) -> Result<Emission, NodeError> {
-    if response.status == 429 {
-        return Err(NodeError::RateLimited(RateLimitDetail {
-            detail: response_error(&response),
-            retry_after_ms: retry_after_ms(&response.headers),
-        }));
-    }
-    match response.status {
-        408 | 500..=599 => Err(NodeError::Retryable(response_error(&response))),
-        400..=499 => Err(NodeError::Terminal(response_error(&response))),
-        _ => {
-            let headers: BTreeMap<_, _> = response
-                .headers
-                .into_iter()
-                .map(|header| {
-                    (
-                        header.name.to_ascii_lowercase(),
-                        String::from_utf8_lossy(&header.value).into_owned(),
-                    )
-                })
-                .collect();
-            let body =
-                serde_json::from_slice::<serde_json::Value>(&response.body).unwrap_or_else(|_| {
-                    serde_json::Value::String(String::from_utf8_lossy(&response.body).into_owned())
-                });
-            let payload = serde_json::json!({
-                "status": response.status,
-                "headers": headers,
-                "body": body,
-            });
-            Ok(Emission {
-                payload: payload.to_string(),
-                port: None,
-            })
-        }
-    }
-}
-
-fn response_error(response: &Response) -> ErrorDetail {
-    ErrorDetail {
-        message: format!("upstream answered HTTP {}", response.status),
-        code: Some(format!("HTTP_{}", response.status)),
-    }
-}
-
-fn retry_after_ms(headers: &[Header]) -> Option<u64> {
-    headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("retry-after"))
-        .and_then(|header| core::str::from_utf8(&header.value).ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .and_then(|seconds| seconds.checked_mul(1_000))
-}
-
-fn classify_connection_error(error: ConnectionError) -> NodeError {
-    match error {
-        ConnectionError::CredentialUnavailable | ConnectionError::Timeout => retryable(
-            "connection-unavailable",
-            format!("connection failed: {error:?}"),
-        ),
-        ConnectionError::Transport(detail) => retryable("http-transport", detail),
-        ConnectionError::Unbound
-        | ConnectionError::Incompatible
-        | ConnectionError::AuthorityDenied
-        | ConnectionError::AttestationInvalid
-        | ConnectionError::Unauthorized => terminal(
-            "connection-denied",
-            format!("connection refused: {error:?}"),
-        ),
-    }
-}
-
-fn invalid_input(message: String) -> NodeError {
-    NodeError::InvalidInput(ErrorDetail {
-        message,
-        code: Some("invalid-json".to_string()),
-    })
-}
-
-fn retryable(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Retryable(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
-    })
-}
-
-fn terminal(code: &str, message: impl Into<String>) -> NodeError {
-    NodeError::Terminal(ErrorDetail {
-        message: message.into(),
-        code: Some(code.to_string()),
+    classify_status(&response)?;
+    let headers: BTreeMap<_, _> = response
+        .headers
+        .into_iter()
+        .map(|header| {
+            (
+                header.name.to_ascii_lowercase(),
+                String::from_utf8_lossy(&header.value).into_owned(),
+            )
+        })
+        .collect();
+    let body = serde_json::from_slice::<serde_json::Value>(&response.body).unwrap_or_else(|_| {
+        serde_json::Value::String(String::from_utf8_lossy(&response.body).into_owned())
+    });
+    let payload = serde_json::json!({
+        "status": response.status,
+        "headers": headers,
+        "body": body,
+    });
+    Ok(Emission {
+        payload: payload.to_string(),
+        port: None,
     })
 }
 

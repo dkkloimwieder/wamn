@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,7 @@ pub enum ReplicationFrame<R> {
     Begin {
         txid: u32,
         commit_ts: chrono::DateTime<chrono::Utc>,
+        commit_lsn: u64,
     },
     Commit {
         commit_lsn: u64,
@@ -160,15 +162,9 @@ fn merge_relation_counts(committed: &mut BTreeMap<String, u64>, pending: BTreeMa
     }
 }
 
-/// Decode a logical-decoding `Message` frame into a causation stamp, or `None`
-/// when it isn't our contract (wamn-l5i9.12). Two conditions: the frame must be
-/// **transactional** (`flags & 1`) — the unforgeable property rides on the
-/// commit, so a rolled-back txn's message never reaches us and a
-/// non-transactional emit is deliberately ignored — and the prefix must be
-/// exactly `wamn.causation` (the plugin's own emit is the only legitimate
-/// writer). A payload that doesn't parse as a `Causation` (malformed, or
-/// smuggling extra fields past `deny_unknown_fields`) is logged and dropped,
-/// never a crash — a bad message must not sever the session.
+/// Read causation from a transactional `Message` frame with the prefix `wamn.causation`.
+/// PostgreSQL delivers transactional messages from committed transactions.
+/// The reader logs and skips payloads that fail to parse as `Causation`.
 fn parse_causation(flags: u8, prefix: &str, content: &[u8]) -> Option<Causation> {
     if flags & 1 == 0 || prefix != "wamn.causation" {
         return None;
@@ -185,45 +181,24 @@ fn parse_causation(flags: u8, prefix: &str, content: &[u8]) -> Option<Causation>
 /// A received TRUNCATE is reported and skipped.
 const TRUNCATE_INCIDENT_EVENT: &str = "CDC_TRUNCATE_RECEIVED";
 
-/// One transaction, held until its `Commit`: the metadata every row shares,
-/// the causation stamp (if the `wamn:postgres` plugin emitted one —
-/// wamn-l5i9.12), and the row events BUFFERED until the commit.
+/// Metadata and the current publish batch for one committed transaction.
 ///
-/// Buffer-per-txn is what makes causation robust to frame order: a
-/// transactional `wamn.causation` message rides the stream at its own LSN
-/// within `Begin`..`Commit` and may arrive BEFORE or AFTER a row event, so
-/// nothing can be published as it arrives — the whole txn is collected and
-/// every row publishes at `Commit` with the stamp (if any) attached. The
-/// confirmed LSN still advances only after every row of the txn is acked.
-struct Txn {
+/// PostgreSQL sends the commit position in `Begin` and the plugin emits
+/// causation before any captured row. The reader confirms progress at
+/// `Commit`, after the broker settles every batch.
+struct Txn<Ack> {
     txid: u32,
     commit_ts: chrono::DateTime<chrono::Utc>,
+    commit_lsn: u64,
+    system_id: u64,
+    timeline: u32,
     causation: Option<Causation>,
-    rows: Vec<PendingRow>,
+    publish: PublishState<Ack>,
     next_ordinal: u64,
     excluded_by_relation: BTreeMap<String, u64>,
 }
 
-/// A decoded row event awaiting its transaction's `Commit`. Entity resolution
-/// happens at arrival (keeping the per-session OID cache warm); only the
-/// causation stamp and the publish are deferred to the commit.
-struct PendingRow {
-    op: Op,
-    old: Option<RowImage>,
-    new: Option<RowImage>,
-    unavailable: Vec<UnavailableColumn>,
-    replica_key: Arc<[Arc<str>]>,
-    relation_oid: u32,
-    package_id: PackageName,
-    entity_id: String,
-    table: String,
-    ordinal: u64,
-}
-
-/// What a drained session produced. `commits` is the R11 productivity signal —
-/// the shared ladder resets the fast-flap streak only when a session committed
-/// at least one transaction, so an open-then-sever session that never commits
-/// keeps counting toward the cap.
+/// Totals that the reader logs at the end of a replication session.
 #[derive(Default)]
 struct DrainSummary {
     commits: u64,
@@ -296,17 +271,34 @@ async fn drain_frames<I: ReplicationInput>(
     wait_to_retry: &impl AsyncFn(Duration) -> bool,
     summary: &mut DrainSummary,
 ) -> Result<(), SessionFailure> {
-    let mut txn: Option<Txn> = None;
+    let mut txn = None;
     // OIDs survive renames, so a resolution stays correct for this session.
     let mut relation_classifications: HashMap<u32, RelationClassification> = HashMap::new();
     while let Some(frame) = input.next_frame().await? {
         let (op, old, new, schema, table, relation_oid, replica_key, unavailable) = match frame {
-            ReplicationFrame::Begin { txid, commit_ts } => {
+            ReplicationFrame::Begin {
+                txid,
+                commit_ts,
+                commit_lsn,
+            } => {
+                let (system_id, timeline) = input.origin(commit_lsn);
                 txn = Some(Txn {
                     txid,
                     commit_ts,
+                    commit_lsn,
+                    system_id,
+                    timeline,
                     causation: None,
-                    rows: Vec::new(),
+                    publish: PublishState {
+                        messages: Vec::new(),
+                        acks: Vec::new(),
+                        tally: PublishTally::default(),
+                        first_failure: None,
+                        retries: 0,
+                        retry_delay: Duration::from_millis(500),
+                        batch_stalled: false,
+                        settled_stall_time: None,
+                    },
                     next_ordinal: 0,
                     excluded_by_relation: BTreeMap::new(),
                 });
@@ -316,87 +308,29 @@ async fn drain_frames<I: ReplicationInput>(
                 commit_lsn,
                 end_lsn,
             } => {
-                let Some(frame) = txn.take() else {
+                let Some(transaction) = txn.take() else {
                     return Err(SessionFailure::reopen(anyhow::anyhow!(
                         "Protocol parsing error: Commit outside a Begin frame"
                     )));
                 };
-                // Buffer-per-txn: build the whole transaction's wire messages
-                // NOW, the causation stamp (if the plugin emitted one) attached
-                // to every row — robust to whether the message arrived before or
-                // after these rows.
-                let mut msgs = Vec::with_capacity(frame.rows.len());
-                let (system_id, timeline) = input.origin(commit_lsn);
-                for row in frame.rows {
-                    let envelope = Envelope {
-                        op: row.op,
-                        old: row.old,
-                        new: row.new,
-                        unavailable: row.unavailable,
-                        package_id: row.package_id,
-                        entity: row.entity_id,
-                        table: row.table,
-                        identity: CdcIdentity {
-                            system_id,
-                            timeline,
-                            commit_lsn,
-                            row_ordinal: row.ordinal,
-                        },
-                        txid: frame.txid,
-                        commit_ts: frame.commit_ts,
-                        causation: frame.causation.clone(),
-                    };
-                    let subject = subject(
-                        &args.target.org,
-                        &args.target.project,
-                        &args.target.env,
-                        envelope.entity_segment(),
-                        row.op,
-                    );
-                    let id = msg_id(&args.target.project, &args.target.env, &envelope.identity);
-                    let limit = publisher.payload_limit(&id);
-                    msgs.push(
-                        prepare_message(
-                            input,
-                            row.relation_oid,
-                            envelope,
-                            subject,
-                            id,
-                            limit,
-                            &row.replica_key,
-                        )
-                        .await?,
-                    );
+                if commit_lsn != transaction.commit_lsn {
+                    return Err(SessionFailure::reopen(anyhow::anyhow!(
+                        "Protocol parsing error: Begin and Commit disagree on the commit position"
+                    )));
                 }
-                // E1: pipeline the txn's publishes — sent without awaiting, the
-                // ack futures held in publish order, ALL settled here before the
-                // LSN advances (the v3 §4 per-txn invariant, unchanged).
-                let has_exclusions = !frame.excluded_by_relation.is_empty();
-                let Some(tally) = publish_txn(
+                if commit_transaction(
+                    input,
+                    args,
                     publisher,
-                    is_stopping,
-                    wait_to_retry,
-                    &msgs,
-                    args.stall_threshold,
+                    transaction,
+                    end_lsn,
+                    (is_stopping, wait_to_retry),
+                    summary,
                 )
                 .await?
-                else {
+                .is_break()
+                {
                     return Ok(());
-                };
-                summary.published += tally.published;
-                summary.deduped += tally.deduped;
-                merge_relation_counts(
-                    &mut summary.excluded_by_relation,
-                    frame.excluded_by_relation,
-                );
-                input.confirm(end_lsn);
-                summary.commits += 1;
-                if has_exclusions {
-                    tracing::info!(
-                        target: "wamn::event_reader",
-                        excluded_by_relation = ?summary.excluded_by_relation,
-                        "CDC exclusions committed"
-                    );
                 }
                 continue;
             }
@@ -405,18 +339,20 @@ async fn drain_frames<I: ReplicationInput>(
                 prefix,
                 content,
             } => {
-                // The wamn:postgres causation stamp for the open txn
-                // (wamn-l5i9.12). A transactional message always rides inside a
-                // Begin/Commit; one outside a frame is a protocol surprise —
-                // log and ignore, never crash the session.
-                if let Some(c) = parse_causation(flags, &prefix, &content) {
-                    if let Some(frame) = txn.as_mut() {
-                        frame.causation = Some(c);
-                    } else {
-                        tracing::warn!(
+                if let Some(causation) = parse_causation(flags, &prefix, &content) {
+                    match txn.as_mut() {
+                        Some(frame) if frame.next_ordinal != 0 || frame.causation.is_some() => {
+                            tracing::warn!(
+                                target: "wamn_cdc_reader",
+                                txid = frame.txid,
+                                "ignored late or repeated wamn.causation"
+                            );
+                        }
+                        Some(frame) => frame.causation = Some(causation),
+                        None => tracing::warn!(
                             target: "wamn_cdc_reader",
-                            "transactional wamn.causation message outside a txn frame — ignored"
-                        );
+                            "ignored transactional wamn.causation outside Begin and Commit"
+                        ),
                     }
                 }
                 continue;
@@ -441,10 +377,8 @@ async fn drain_frames<I: ReplicationInput>(
                 unavailable,
             ),
             ReplicationFrame::Truncate { tables } => {
-                // The declared publication omits `truncate`, so a TRUNCATE
-                // frame proves the publication drifted after this session
-                // opened. Count it and alert; the event plane still carries
-                // insert/update/delete only (wamn-0h0g.19.19).
+                // Count and report unexpected TRUNCATE frames. Publish events
+                // only for inserts, updates, and deletes.
                 summary.truncates += 1;
                 tracing::error!(
                     target: "wamn::event_reader",
@@ -474,54 +408,69 @@ async fn drain_frames<I: ReplicationInput>(
         if CONTROL_OWNED_RELATION_TABLES.contains(&table.as_ref()) {
             continue;
         }
-        let classification = match relation_classifications.entry(relation_oid) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let resolved = input.relation_classification(&schema, relation_oid).await?;
-                match &resolved {
-                    RelationClassification::Entity {
-                        package_id,
-                        entity_id,
-                    } => tracing::info!(
-                        target: "wamn_cdc_reader",
-                        %table,
-                        relation_oid,
-                        package_id = package_id.as_str(),
-                        entity = entity_id.as_str(),
-                        "entity resolved"
-                    ),
-                    RelationClassification::Excluded {
-                        package_id,
-                        relation_id,
-                    } => tracing::info!(
-                        target: "wamn_cdc_reader",
-                        %table,
-                        relation_oid,
-                        package_id = package_id.as_str(),
-                        relation = relation_id.as_str(),
-                        "CDC exclusion resolved"
-                    ),
-                }
-                entry.insert(resolved)
-            }
-        };
+        let classification = classify_relation(
+            input,
+            &mut relation_classifications,
+            &schema,
+            relation_oid,
+            &table,
+        )
+        .await?;
         match classification {
             RelationClassification::Entity {
                 package_id,
                 entity_id,
             } => {
-                frame.rows.push(PendingRow {
+                let envelope = Envelope {
                     op,
-                    old: old.as_ref().map(I::decode_row).transpose()?,
-                    new: new.as_ref().map(I::decode_row).transpose()?,
+                    old: old.map(|row| I::decode_row(&row)).transpose()?,
+                    new: new.map(|row| I::decode_row(&row)).transpose()?,
                     unavailable,
-                    replica_key,
-                    relation_oid,
                     package_id: package_id.clone(),
-                    entity_id: entity_id.clone(),
+                    entity: entity_id.clone(),
                     table: table.to_string(),
-                    ordinal,
-                });
+                    identity: CdcIdentity {
+                        system_id: frame.system_id,
+                        timeline: frame.timeline,
+                        commit_lsn: frame.commit_lsn,
+                        row_ordinal: ordinal,
+                    },
+                    txid: frame.txid,
+                    commit_ts: frame.commit_ts,
+                    causation: frame.causation.clone(),
+                };
+                let subject = subject(
+                    &args.target.org,
+                    &args.target.project,
+                    &args.target.env,
+                    &envelope.entity,
+                    op,
+                );
+                let id = msg_id(&args.target.project, &args.target.env, &envelope.identity);
+                let limit = publisher.payload_limit(&id);
+                let message = prepare_message(
+                    input,
+                    relation_oid,
+                    envelope,
+                    subject,
+                    id,
+                    limit,
+                    &replica_key,
+                )
+                .await?;
+                if publish_rows(
+                    publisher,
+                    is_stopping,
+                    wait_to_retry,
+                    &mut frame.publish,
+                    Some(message),
+                    args.stall_threshold,
+                )
+                .await?
+                .is_break()
+                {
+                    return Ok(());
+                }
             }
             RelationClassification::Excluded {
                 package_id,
@@ -535,8 +484,95 @@ async fn drain_frames<I: ReplicationInput>(
     Ok(())
 }
 
-/// The E1 in-flight publish bound: at most this many un-acked publishes are held
-/// before the pipeline settles them mid-transaction.
+async fn commit_transaction<P: EventPublisher>(
+    input: &mut impl ReplicationInput,
+    args: &ReaderConfig,
+    publisher: &P,
+    mut txn: Txn<P::Ack>,
+    end_lsn: u64,
+    (is_stopping, wait_to_retry): (&impl Fn() -> bool, &impl AsyncFn(Duration) -> bool),
+    summary: &mut DrainSummary,
+) -> Result<ControlFlow<()>, SessionFailure> {
+    if publish_rows(
+        publisher,
+        is_stopping,
+        wait_to_retry,
+        &mut txn.publish,
+        None,
+        args.stall_threshold,
+    )
+    .await?
+    .is_break()
+    {
+        return Ok(ControlFlow::Break(()));
+    }
+    summary.published += txn.publish.tally.published;
+    summary.deduped += txn.publish.tally.deduped;
+    let has_exclusions = !txn.excluded_by_relation.is_empty();
+    merge_relation_counts(&mut summary.excluded_by_relation, txn.excluded_by_relation);
+    input.confirm(end_lsn);
+    summary.commits += 1;
+    if let Some(stall_time) = txn.publish.settled_stall_time {
+        tracing::info!(
+            target: "wamn::event_reader",
+            event = "CDC_PUBLISH_RECOVERED",
+            publish_retries = txn.publish.retries,
+            publish_stall_seconds = stall_time.as_secs(),
+            "JetStream publish recovered"
+        );
+    }
+    if has_exclusions {
+        tracing::info!(
+            target: "wamn::event_reader",
+            excluded_by_relation = ?summary.excluded_by_relation,
+            "CDC exclusions committed"
+        );
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+async fn classify_relation<'a>(
+    input: &mut impl ReplicationInput,
+    cache: &'a mut HashMap<u32, RelationClassification>,
+    schema: &str,
+    relation_oid: u32,
+    table: &str,
+) -> Result<&'a RelationClassification, SessionFailure> {
+    let classification = match cache.entry(relation_oid) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let resolved = input.relation_classification(schema, relation_oid).await?;
+            match &resolved {
+                RelationClassification::Entity {
+                    package_id,
+                    entity_id,
+                } => tracing::info!(
+                    target: "wamn_cdc_reader",
+                    %table,
+                    relation_oid,
+                    package_id = package_id.as_str(),
+                    entity = entity_id.as_str(),
+                    "entity resolved"
+                ),
+                RelationClassification::Excluded {
+                    package_id,
+                    relation_id,
+                } => tracing::info!(
+                    target: "wamn_cdc_reader",
+                    %table,
+                    relation_oid,
+                    package_id = package_id.as_str(),
+                    relation = relation_id.as_str(),
+                    "CDC exclusion resolved"
+                ),
+            }
+            entry.insert(resolved)
+        }
+    };
+    Ok(classification)
+}
+
+/// Maximum number of encoded events in one batch awaiting acknowledgement.
 const MAX_IN_FLIGHT: usize = 256;
 
 /// One row event's wire form, prepared once and re-published as-is on a retry
@@ -642,25 +678,35 @@ fn encode(payload: &mut Vec<u8>, value: &impl serde::Serialize) -> Result<(), Se
     })
 }
 
-/// Running publish/dedupe counts for one transaction, folded into the
-/// `DrainSummary` once the whole txn has settled.
+/// Pending events and stall tracking for one transaction.
+struct PublishState<Ack> {
+    messages: Vec<PreparedMsg>,
+    acks: Vec<Ack>,
+    tally: PublishTally,
+    first_failure: Option<Instant>,
+    retries: u64,
+    retry_delay: Duration,
+    batch_stalled: bool,
+    settled_stall_time: Option<Duration>,
+}
+
+/// Counts folded into the session summary after the transaction settles.
 #[derive(Default)]
 struct PublishTally {
     published: u64,
     deduped: u64,
 }
 
-/// Where one publish's retry sits relative to the stall threshold (E2).
+/// Publish retry states based on the configured stall threshold.
 #[derive(Debug, PartialEq, Eq)]
 enum StallLevel {
-    /// Under the threshold — an ordinary retry warn.
+    /// Log a retry warning below the threshold.
     Retrying,
-    /// At or past the threshold — emit the distinct `CDC_PUBLISH_STALLED` alert.
+    /// Emit `CDC_PUBLISH_STALLED` at or above the threshold.
     Stalled,
 }
 
-/// Classify how long a single publish has been holding the LSN. At/past the
-/// threshold the stall is a first-class alert; below it, an ordinary retry.
+/// Classify a retry by the time since publishing first failed for this batch.
 fn stall_level(stall: Duration, threshold: Duration) -> StallLevel {
     if stall >= threshold {
         StallLevel::Stalled
@@ -669,55 +715,36 @@ fn stall_level(stall: Duration, threshold: Duration) -> StallLevel {
     }
 }
 
-/// Publish one whole transaction's messages and settle every server ack —
-/// retrying transient failures until shutdown. JetStream down ⇒ we hold here ⇒
-/// the LSN holds ⇒ WAL is retained: delayed, never lost. But a held LSN silently
-/// freezes WAL retention on the source DB, so once the retries pass
-/// `stall_threshold` this escalates from ordinary warns to a distinct
-/// `CDC_PUBLISH_STALLED` alert event (E2 — the interlock that makes "delayed,
-/// never lost" observable). The publishes are PIPELINED (E1): sent without
-/// awaiting, held in order, settled in bounded batches; the whole set is acked
-/// before the caller advances the LSN.
-///
-/// A failed ack retries the transaction from the FIRST UNACKED row — the
-/// JetStream duplicate window absorbs the already-landed prefix, and the
-/// workflow's run key + `ON CONFLICT` absorbs anything past the window.
-/// `first_unacked` advances only as acks settle durably, so a retry never
-/// re-settles (or double-counts) a row the server already acked.
-async fn publish_txn(
-    publisher: &impl EventPublisher,
+/// Send each row as it arrives. Settle acknowledgements at the limit or commit.
+async fn publish_rows<P: EventPublisher>(
+    publisher: &P,
     is_stopping: &impl Fn() -> bool,
     wait_to_retry: &impl AsyncFn(Duration) -> bool,
-    msgs: &[PreparedMsg],
+    state: &mut PublishState<P::Ack>,
+    message: Option<PreparedMsg>,
     stall_threshold: Duration,
-) -> Result<Option<PublishTally>, SessionFailure> {
-    let mut tally = PublishTally::default();
-    let mut first_unacked = 0usize;
-    let mut delay = Duration::from_millis(500);
-    let first_attempt = Instant::now();
-    let mut publish_retries: u64 = 0;
-    let mut stalled = false;
+) -> Result<ControlFlow<()>, SessionFailure> {
+    let settle = if let Some(message) = message {
+        state.messages.push(message);
+        state.messages.len() == MAX_IN_FLIGHT
+    } else {
+        true
+    };
+    if is_stopping() {
+        return Ok(ControlFlow::Break(()));
+    }
+    if state.messages.is_empty() {
+        return Ok(ControlFlow::Continue(()));
+    }
+    let mut first_unacked = 0;
     loop {
-        if is_stopping() {
-            return Ok(None);
-        }
-        match publish_pass(publisher, is_stopping, msgs, &mut first_unacked, &mut tally).await {
-            PassOutcome::Complete => {
-                if stalled {
-                    tracing::info!(
-                        target: "wamn::event_reader",
-                        event = "CDC_PUBLISH_RECOVERED",
-                        publish_retries,
-                        publish_stall_seconds = first_attempt.elapsed().as_secs(),
-                        "JetStream publish recovered — the LSN can advance again"
-                    );
-                }
-                return Ok(Some(tally));
-            }
-            PassOutcome::Cancelled => return Ok(None),
+        match publish_pass(publisher, is_stopping, state, &mut first_unacked, settle).await {
+            PassOutcome::Complete => return Ok(ControlFlow::Continue(())),
+            PassOutcome::Cancelled => return Ok(ControlFlow::Break(())),
             PassOutcome::Failed { index, source: e } => {
+                state.acks.clear();
                 if publisher.is_payload_error(&e) {
-                    let msg = &msgs[index];
+                    let msg = &state.messages[index];
                     return Err(SessionFailure {
                         fate: SessionFate::Fatal,
                         source: e.context(format!(
@@ -726,118 +753,97 @@ async fn publish_txn(
                         )),
                     });
                 }
-                publish_retries += 1;
-                let stall = first_attempt.elapsed();
-                // The retry restart point — the row alerts should bind to.
-                let subject = msgs[first_unacked].subject.as_str();
-                let id = msgs[first_unacked].id.as_str();
+                state.retries += 1;
+                let first_failure = state.first_failure.get_or_insert_with(Instant::now);
+                let stall = first_failure.elapsed();
+                let subject = state.messages[first_unacked].subject.as_str();
+                let id = state.messages[first_unacked].id.as_str();
                 match stall_level(stall, stall_threshold) {
                     StallLevel::Retrying => tracing::warn!(
                         target: "wamn::event_reader",
                         subject,
                         id,
-                        publish_retries,
+                        publish_retries = state.retries,
                         publish_stall_seconds = stall.as_secs(),
                         error = %format_args!("{e:#}"),
                         "publish unacked — holding the LSN; retrying from the first unacked row"
                     ),
                     StallLevel::Stalled => {
-                        stalled = true;
+                        state.batch_stalled = true;
                         tracing::error!(
                             target: "wamn::event_reader",
                             event = "CDC_PUBLISH_STALLED",
                             subject,
                             id,
-                            publish_retries,
+                            publish_retries = state.retries,
                             publish_stall_seconds = stall.as_secs(),
                             error = %format_args!("{e:#}"),
-                            "JetStream publish STALLED past threshold — LSN held, WAL retention frozen on the source DB; fix JetStream, do NOT drop the slot (v3 §11)"
+                            "JetStream publish stalled. The reader holds the replication position and PostgreSQL retains WAL. \
+                             Restore JetStream publishing and preserve the slot."
                         );
                     }
                 }
-                if wait_to_retry(delay).await {
-                    return Ok(None);
+                if wait_to_retry(state.retry_delay).await || is_stopping() {
+                    return Ok(ControlFlow::Break(()));
                 }
-                delay = (delay * 2).min(Duration::from_secs(10));
+                state.retry_delay = (state.retry_delay * 2).min(Duration::from_secs(10));
             }
         }
     }
 }
 
-/// One pass of the pipeline: publish `msgs[*first_unacked..]` without awaiting,
-/// holding the ack futures in publish order, draining (settling) them whenever
-/// the in-flight set reaches `MAX_IN_FLIGHT`, and settling the remainder at the
-/// end. `first_unacked` advances as each ack settles durably. A `send` or
-/// `settle` failure ends the pass at `Failed` (its held futures dropped — the
-/// broker client releases their permits), leaving `first_unacked`
-/// at the first row whose ack has NOT settled.
 enum PassOutcome {
     Complete,
     Cancelled,
     Failed { index: usize, source: anyhow::Error },
 }
 
-async fn publish_pass(
-    publisher: &impl EventPublisher,
+async fn publish_pass<P: EventPublisher>(
+    publisher: &P,
     is_stopping: &impl Fn() -> bool,
-    msgs: &[PreparedMsg],
+    state: &mut PublishState<P::Ack>,
     first_unacked: &mut usize,
-    tally: &mut PublishTally,
+    settle: bool,
 ) -> PassOutcome {
-    // (row index, held ack future) in publish order — index strictly ascending.
-    let mut held = Vec::new();
-    for (idx, msg) in msgs.iter().enumerate().skip(*first_unacked) {
+    let first_unsent = *first_unacked + state.acks.len();
+    for (idx, msg) in state.messages.iter().enumerate().skip(first_unsent) {
         if is_stopping() {
             return PassOutcome::Cancelled;
         }
         match publisher.send(&msg.subject, &msg.id, &msg.payload).await {
-            Ok(ack) => held.push((idx, ack)),
+            Ok(ack) => state.acks.push(ack),
             Err(source) => return PassOutcome::Failed { index: idx, source },
         }
-        if held.len() >= MAX_IN_FLIGHT {
-            // In-flight bound hit mid-transaction: settle the held batch, then
-            // keep publishing. The LSN hold is unaffected.
-            if let Err(source) = settle_all(publisher, msgs, first_unacked, &mut held, tally).await
-            {
-                return PassOutcome::Failed {
-                    index: *first_unacked,
-                    source,
-                };
-            }
-        }
     }
-    // Settle any remaining held acks BEFORE the caller advances the LSN.
-    match settle_all(publisher, msgs, first_unacked, &mut held, tally).await {
-        Ok(()) => PassOutcome::Complete,
-        Err(source) => PassOutcome::Failed {
-            index: *first_unacked,
-            source,
-        },
+    if !settle {
+        return PassOutcome::Complete;
     }
-}
 
-/// Settle held acks in publish order. Each durable ack advances `first_unacked`
-/// (and the tally); the FIRST failure stops the drain and returns, dropping the
-/// still-held futures — `first_unacked` is left AT the failed row so the retry
-/// restarts there and never re-settles a durably-acked prefix.
-async fn settle_all<P: EventPublisher>(
-    publisher: &P,
-    msgs: &[PreparedMsg],
-    first_unacked: &mut usize,
-    held: &mut Vec<(usize, P::Ack)>,
-    tally: &mut PublishTally,
-) -> anyhow::Result<()> {
-    for (idx, ack) in held.drain(..) {
-        let duplicate = publisher.settle(ack).await?;
-        debug_assert_eq!(idx, *first_unacked, "acks settle strictly in publish order");
-        *first_unacked = idx + 1;
-        tally.published += 1;
+    for ack in state.acks.drain(..) {
+        let idx = *first_unacked;
+        let duplicate = match publisher.settle(ack).await {
+            Ok(duplicate) => duplicate,
+            Err(source) => return PassOutcome::Failed { index: idx, source },
+        };
+        *first_unacked += 1;
+        state.tally.published += 1;
         if duplicate {
-            tally.deduped += 1;
-            tracing::debug!(target: "wamn_cdc_reader", id = msgs[idx].id, "redelivery deduped by the stream");
+            state.tally.deduped += 1;
+            tracing::debug!(
+                target: "wamn_cdc_reader",
+                id = state.messages[idx].id,
+                "redelivery deduped by the stream"
+            );
         }
     }
-    Ok(())
+    state.messages.clear();
+    if let Some(first_failure) = state.first_failure.take()
+        && std::mem::take(&mut state.batch_stalled)
+    {
+        state.settled_stall_time =
+            Some(state.settled_stall_time.unwrap_or_default() + first_failure.elapsed());
+    }
+    PassOutcome::Complete
 }
 
 #[cfg(test)]
@@ -847,12 +853,13 @@ mod tests {
     use std::future::{poll_fn, ready};
     use std::pin::pin;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::task::{Context, Poll, Waker};
 
     struct Input<'a> {
         frames: VecDeque<ReplicationFrame<RowImage>>,
         confirmed: &'a AtomicU64,
+        commit_ready: Option<&'a AtomicBool>,
     }
 
     impl ReplicationInput for Input<'_> {
@@ -862,7 +869,14 @@ mod tests {
             &mut self,
         ) -> impl Future<Output = Result<Option<ReplicationFrame<Self::Row>>, SessionFailure>> + Send
         {
-            ready(Ok(self.frames.pop_front()))
+            poll_fn(|_| {
+                if matches!(self.frames.front(), Some(ReplicationFrame::Commit { .. }))
+                    && self.commit_ready.is_some_and(|ready| !ready.load(Relaxed))
+                {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(self.frames.pop_front()))
+            })
         }
 
         fn relation_classification(
@@ -902,10 +916,17 @@ mod tests {
 
     #[derive(Default)]
     struct Publisher {
-        sent: Mutex<Vec<u64>>,
+        sent: Mutex<Vec<SentRow>>,
+        settled: AtomicUsize,
+        retry_ordinal: Option<u64>,
         last_failed: AtomicBool,
         last_ready: AtomicBool,
         refuse_payload: bool,
+    }
+
+    struct SentRow {
+        ordinal: u64,
+        causation: Option<Causation>,
     }
 
     const PAYLOAD_LIMIT: usize = 1024 * 1024;
@@ -925,11 +946,15 @@ mod tests {
             &self,
             _: &str,
             id: &str,
-            _: &Bytes,
+            payload: &Bytes,
         ) -> impl Future<Output = anyhow::Result<Self::Ack>> + Send {
             let (_, ordinal) = id.rsplit_once(':').unwrap();
             let ordinal = ordinal.parse().unwrap();
-            self.sent.lock().unwrap().push(ordinal);
+            let SourceEvent::Cdc(event) = SourceEvent::decode(payload).unwrap();
+            self.sent.lock().unwrap().push(SentRow {
+                ordinal,
+                causation: event.causation,
+            });
             ready(if self.refuse_payload {
                 Err(anyhow::anyhow!("payload refused"))
             } else {
@@ -938,7 +963,7 @@ mod tests {
         }
 
         async fn settle(&self, ack: Self::Ack) -> anyhow::Result<bool> {
-            if ack == 1 {
+            if self.retry_ordinal == Some(ack) {
                 anyhow::ensure!(self.last_failed.swap(true, Relaxed), "ack unavailable");
                 poll_fn(|_| {
                     if self.last_ready.load(Relaxed) {
@@ -949,15 +974,13 @@ mod tests {
                 })
                 .await;
             }
+            self.settled.fetch_add(1, Relaxed);
             Ok(false)
         }
     }
 
-    #[test]
-    fn confirmation_waits_for_every_ack_and_retry_resumes_at_first_unacked_row() {
-        let confirmed = AtomicU64::new(1);
-        let commit_end = 42;
-        let row = || ReplicationFrame::Row {
+    fn row() -> ReplicationFrame<RowImage> {
+        ReplicationFrame::Row {
             op: Op::Insert,
             schema: "orders".into(),
             table: "orders".into(),
@@ -966,33 +989,60 @@ mod tests {
             new: Some(RowImage::new()),
             replica_key: Arc::default(),
             unavailable: Vec::new(),
-        };
-        let mut input = Input {
-            frames: [
-                ReplicationFrame::Begin {
-                    txid: 1,
-                    commit_ts: chrono::DateTime::UNIX_EPOCH,
-                },
-                row(),
-                ReplicationFrame::Keepalive { wal_end: 35 },
-                row(),
-                ReplicationFrame::Commit {
-                    commit_lsn: 41,
-                    end_lsn: commit_end,
-                },
-            ]
-            .into(),
-            confirmed: &confirmed,
-        };
-        let config = ReaderConfig {
+        }
+    }
+
+    fn begin(commit_lsn: u64) -> ReplicationFrame<RowImage> {
+        ReplicationFrame::Begin {
+            txid: 1,
+            commit_ts: chrono::DateTime::UNIX_EPOCH,
+            commit_lsn,
+        }
+    }
+
+    fn reader_config() -> ReaderConfig {
+        ReaderConfig {
             target: Triple::new(
                 "acme".parse().unwrap(),
                 "dev".parse().unwrap(),
                 "orders".parse().unwrap(),
             ),
             stall_threshold: Duration::from_secs(30),
+        }
+    }
+
+    #[test]
+    fn confirmation_waits_for_every_ack_and_retry_resumes_at_first_unacked_row() {
+        assert_confirmation_after_retry(2, 0);
+        assert_confirmation_after_retry(MAX_IN_FLIGHT + 1, MAX_IN_FLIGHT);
+    }
+
+    fn assert_confirmation_after_retry(row_count: usize, settled_before_commit: usize) {
+        let confirmed = AtomicU64::new(1);
+        let commit_ready = AtomicBool::new(false);
+        let commit_end = 42;
+        let last_ordinal = (row_count - 1) as u64;
+        let mut input = Input {
+            frames: [
+                begin(41),
+                row(),
+                ReplicationFrame::Keepalive { wal_end: 35 },
+            ]
+            .into_iter()
+            .chain((1..row_count).map(|_| row()))
+            .chain([ReplicationFrame::Commit {
+                commit_lsn: 41,
+                end_lsn: commit_end,
+            }])
+            .collect(),
+            confirmed: &confirmed,
+            commit_ready: Some(&commit_ready),
         };
-        let publisher = Publisher::default();
+        let config = reader_config();
+        let publisher = Publisher {
+            retry_ordinal: Some(last_ordinal),
+            ..Publisher::default()
+        };
         let retry = async |_| {
             assert_eq!(confirmed.load(Relaxed), 1);
             false
@@ -1000,7 +1050,29 @@ mod tests {
         let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
         let mut context = Context::from_waker(Waker::noop());
         assert!(reader.as_mut().poll(&mut context).is_pending());
-        assert_eq!(*publisher.sent.lock().unwrap(), [0, 1, 1]);
+        assert_eq!(publisher.settled.load(Relaxed), settled_before_commit);
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.ordinal)
+                .eq(0..=last_ordinal)
+        );
+        assert_eq!(confirmed.load(Relaxed), 1);
+
+        commit_ready.store(true, Relaxed);
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.ordinal)
+                .eq((0..=last_ordinal).chain([last_ordinal]))
+        );
         assert_eq!(confirmed.load(Relaxed), 1);
 
         publisher.last_ready.store(true, Relaxed);
@@ -1011,11 +1083,75 @@ mod tests {
         assert_eq!(confirmed.load(Relaxed), commit_end);
     }
 
+    #[test]
+    fn mismatched_commit_reopens_without_confirmation() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: [
+                begin(40),
+                ReplicationFrame::Commit {
+                    commit_lsn: 41,
+                    end_lsn: 42,
+                },
+            ]
+            .into(),
+            confirmed: &confirmed,
+            commit_ready: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher::default();
+        let retry = async |_| panic!("a mismatched commit cannot be retried");
+        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
+            panic!("a mismatched commit must end the session");
+        };
+        assert_eq!(outcome.result.unwrap_err().fate, SessionFate::Reopen);
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn late_causation_does_not_stamp_later_rows() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: [
+                begin(41),
+                row(),
+                ReplicationFrame::Message {
+                    flags: 1,
+                    prefix: "wamn.causation".into(),
+                    content: Bytes::from_static(br#"{"run":"parent","root":"root","depth":3}"#),
+                },
+                row(),
+                ReplicationFrame::Commit {
+                    commit_lsn: 41,
+                    end_lsn: 42,
+                },
+            ]
+            .into(),
+            confirmed: &confirmed,
+            commit_ready: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher::default();
+        let retry = async |_| panic!("publishing must succeed");
+        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
+            panic!("the reader must finish");
+        };
+        outcome.result.unwrap();
+        let sent = publisher.sent.lock().unwrap();
+        let later_row = sent.iter().find(|row| row.ordinal == 1).unwrap();
+        assert!(later_row.causation.is_none());
+    }
+
     fn prepare_test_message(envelope: Envelope, replica_key: &[Arc<str>]) -> PreparedMsg {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: VecDeque::new(),
             confirmed: &confirmed,
+            commit_ready: None,
         };
         let mut prepared = pin!(prepare_message(
             &mut input,
@@ -1119,6 +1255,7 @@ mod tests {
                     ReplicationFrame::Begin {
                         txid: 1,
                         commit_ts: chrono::DateTime::UNIX_EPOCH,
+                        commit_lsn: 41,
                     },
                     ReplicationFrame::Row {
                         op: Op::Insert,
@@ -1141,15 +1278,9 @@ mod tests {
                 ]
                 .into(),
                 confirmed: &confirmed,
+                commit_ready: None,
             };
-            let config = ReaderConfig {
-                target: Triple::new(
-                    "acme".parse().unwrap(),
-                    "dev".parse().unwrap(),
-                    "orders".parse().unwrap(),
-                ),
-                stall_threshold: Duration::from_secs(30),
-            };
+            let config = reader_config();
             let publisher = Publisher {
                 refuse_payload,
                 ..Publisher::default()
@@ -1164,7 +1295,7 @@ mod tests {
             assert_eq!(confirmed.load(Relaxed), 1);
             let sent = publisher.sent.lock().unwrap();
             if refuse_payload {
-                assert_eq!(*sent, [0]);
+                assert!(sent.iter().map(|row| row.ordinal).eq([0]));
             } else {
                 assert!(sent.is_empty());
             }

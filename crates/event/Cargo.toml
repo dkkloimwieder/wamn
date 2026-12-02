@@ -7,9 +7,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 bytes.workspace = true
-jmespath.workspace = true
+jmespath = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 wamn-package.workspace = true
 wamn-registry = { workspace = true }

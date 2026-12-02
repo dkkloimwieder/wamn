@@ -18,6 +18,7 @@ use wamn_connection::connection_credentials::Secret;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionFacts};
 use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_engine::invocation_scope::InvocationScopes;
+use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -29,11 +30,11 @@ mod bindings {
         path: [
             "../../wit/wamn-connection",
             "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres-0.4",
+            "../../wit/wamn-postgres",
             "../../wit/wamn-node",
-            "../../wit/wamn-operation-0.1",
+            "../../wit/wamn-operation",
             "../../wit/wasmcloud-blobstore",
-            "../authority/wit",
+            "wit",
         ],
         world: "wamn:host/connection-http-plugin@0.1.0",
         imports: { default: async | trappable | tracing },
@@ -91,7 +92,7 @@ impl ConnectionHttp {
             let apps = self
                 .apps
                 .read()
-                .expect("HTTP application bindings poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let app = self
                 .component
                 .as_ref()
@@ -146,7 +147,7 @@ impl ConnectionHttp {
                     value: header.value,
                 })
                 .collect(),
-            body: request.body,
+            body: request.body.map(bytes::Bytes::from),
             idempotency_key: request.idempotency_key,
         };
         let principal = || {
@@ -200,9 +201,6 @@ impl ConnectionHttp {
         if !matches!(first.status, 401 | 403) {
             return Ok(first);
         }
-        facts
-            .oauth_tokens()
-            .remove(&(id, answer.fact.active_generation));
         let fresh = facts
             .read_again(&id)
             .await
@@ -236,14 +234,7 @@ impl ConnectionHttp {
             )
             .await;
         match result {
-            Ok((response, _)) => {
-                if matches!(response.status, 401 | 403) {
-                    facts
-                        .oauth_tokens()
-                        .remove(&(id, fresh.fact.active_generation));
-                }
-                Ok(response)
-            }
+            Ok((response, _)) => Ok(response),
             Err(_) if rejected_token.is_some() => Ok(first),
             Err(error) => Err(error),
         }
@@ -303,7 +294,7 @@ impl HostPlugin for ConnectionHttp {
         let components = components.read().await;
         let route = components
             .values()
-            .find(|component| component.name() == "ingress")
+            .find(|component| component.name() == INGRESS_COMPONENT)
             .context("ingress missing")?;
         let app = wamn_engine::app::bound_app_config(&self.scopes, route.id())
             .context("wamn.app missing")?;
@@ -314,7 +305,7 @@ impl HostPlugin for ConnectionHttp {
         {
             self.apps
                 .write()
-                .expect("HTTP application bindings poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     component_id.to_owned(),
                     AppBinding {
@@ -328,7 +319,7 @@ impl HostPlugin for ConnectionHttp {
     async fn on_workload_unbind(&self, workload: &str, _: WitInterfaces<'_>) -> anyhow::Result<()> {
         self.apps
             .write()
-            .expect("HTTP application bindings poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, binding| binding.workload != workload);
         Ok(())
     }
@@ -387,18 +378,17 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
                 let outcome = match &result {
                     Ok(_) => EffectOutcome::Responded,
                     Err(ConnectionError::Timeout) => EffectOutcome::Timeout,
-                    Err(ConnectionError::Transport(detail))
-                        if detail == "connection-client-unavailable" =>
-                    {
-                        EffectOutcome::RefusedBeforeDispatch
-                    }
-                    Err(ConnectionError::Transport(detail))
-                        if detail == "connection-response-lost" =>
-                    {
-                        EffectOutcome::ResponseLost
-                    }
+                    Err(ConnectionError::ResponseLost) => EffectOutcome::ResponseLost,
                     Err(ConnectionError::Transport(_)) => EffectOutcome::EffectUncertain,
-                    Err(_) => EffectOutcome::RefusedBeforeDispatch,
+                    Err(
+                        ConnectionError::ClientUnavailable
+                        | ConnectionError::Unbound
+                        | ConnectionError::Incompatible
+                        | ConnectionError::AuthorityDenied
+                        | ConnectionError::AttestationInvalid
+                        | ConnectionError::CredentialUnavailable
+                        | ConnectionError::Unauthorized,
+                    ) => EffectOutcome::RefusedBeforeDispatch,
                 };
                 observed.settle(outcome);
                 Ok(result.map_err(wit_error))
@@ -414,6 +404,12 @@ fn wit_error(error: ConnectionError) -> http::ConnectionError {
         ConnectionError::AttestationInvalid => http::ConnectionError::AttestationInvalid,
         ConnectionError::CredentialUnavailable => http::ConnectionError::CredentialUnavailable,
         ConnectionError::Timeout => http::ConnectionError::Timeout,
+        ConnectionError::ClientUnavailable => {
+            http::ConnectionError::Transport("connection-client-unavailable".into())
+        }
+        ConnectionError::ResponseLost => {
+            http::ConnectionError::Transport("connection-response-lost".into())
+        }
         ConnectionError::Transport(detail) => http::ConnectionError::Transport(detail),
         ConnectionError::Unauthorized => http::ConnectionError::Unauthorized,
     }

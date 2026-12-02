@@ -38,7 +38,7 @@ class Session:
         self.state = None
         self.generation = 0
 
-    def get(self, url):
+    def get(self, url, *, timeout):
         if url == STATE:
             if self.state is None:
                 return Response(404)
@@ -46,7 +46,7 @@ class Session:
         self.calls.append(("GET", url, None))
         return Response(self.cluster_status, {"nodePools": [{"name": name} for name in self.pools]})
 
-    def post(self, url, json=None, data=None, headers=None):
+    def post(self, url, json=None, data=None, headers=None, *, timeout):
         if url.startswith(UPLOAD):
             if url != f"{UPLOAD}&ifGenerationMatch={self.generation}":
                 return Response(412)
@@ -56,7 +56,7 @@ class Session:
         self.calls.append(("POST", url, json))
         return Response(200)
 
-    def put(self, url, json):
+    def put(self, url, json, *, timeout):
         self.calls.append(("PUT", url, json))
         return Response(200, {"billingEnabled": False})
 
@@ -148,8 +148,9 @@ class Replay(unittest.TestCase):
         session.state = json.dumps({"interval": OCTOBER, "threshold": 0.0})
         session.generation = 3
         stale = session.get
-        session.get = lambda url: (
-            Response(200, {"interval": OCTOBER, "threshold": 0.0}, {"x-goog-generation": "2"}) if url == STATE else stale(url)
+        session.get = lambda url, *, timeout: (
+            Response(200, {"interval": OCTOBER, "threshold": 0.0}, {"x-goog-generation": "2"})
+            if url == STATE else stale(url, timeout=timeout)
         )
         with self.assertRaises(RuntimeError):
             run(budget(75.0, 0.5), session)

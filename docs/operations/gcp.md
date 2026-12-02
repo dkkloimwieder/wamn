@@ -1,6 +1,6 @@
 # Google Cloud
 
-GCP deployment support is unfinished. This page preserves external cloud prerequisites and operations for project `wamn-dev`.
+This page describes cloud prerequisites and operations for project `wamn-dev`.
 See [the deployment boundary](#4-platform-deployment-boundary) before deployment.
 
 Set these variables before each command on this page.
@@ -33,7 +33,7 @@ The owner supplies these external cloud inputs.
      --dimensions region=us-central1 --preferred-value 200
    ```
 
-3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. The secret and the Secret Manager API are project resources, so a teardown keeps them, but deployment integration that writes the cluster Secret remains unfinished. The owner enables the API, makes the secret once and grants the agent read access on that one secret. Write the key to a mode 0600 file. Identity refuses whitespace in the key (`Resend configuration refused`), so the third command removes all whitespace:
+3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. A teardown keeps the secret and the Secret Manager API because they belong to the project. The owner enables the API, creates the secret, and grants the agent read access to it. Write the key to a file with mode `0600`. The third command removes whitespace because identity refuses a key that contains it (`Resend configuration refused`).
 
    ```bash
    gcloud services enable secretmanager.googleapis.com --project wamn-dev
@@ -64,6 +64,36 @@ The owner supplies these external cloud inputs.
    POOL="principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns"
    ```
 
+   Set the Cloud KMS project and region to the values in `identity.oauthEncryption`.
+   Enable the Cloud KMS API in that project.
+   If the `wamn` key ring or the `oauth-token` key is missing, create the missing resource.
+
+   ```bash
+   KMS_PROJECT=wamn-dev
+   KMS_REGION=us-central1
+   gcloud services enable cloudkms.googleapis.com --project "$KMS_PROJECT"
+   gcloud kms keyrings create wamn --project "$KMS_PROJECT" --location "$KMS_REGION"
+   gcloud kms keys create oauth-token --project "$KMS_PROJECT" --location "$KMS_REGION" \
+     --keyring wamn --purpose encryption
+   ```
+
+   Grant encrypt and decrypt access on this key to control, the host, and identity.
+   Apply the identity grant before you deploy the platform.
+   Apply the control and host grants before they use the key.
+   Control saves and reads credentials and OAuth state. The host reads credentials and refreshes tokens. Identity saves and reads signing keys.
+
+   ```bash
+   for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE" platform/identity
+   do
+     gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
+       --location "$KMS_REGION" --keyring wamn \
+       --member "$POOL/${ACCOUNT%/*}/sa/${ACCOUNT#*/}" \
+       --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
+   done
+   ```
+
+   [Cloud KMS key creation](https://docs.cloud.google.com/kms/docs/create-key) and [key permissions](https://docs.cloud.google.com/kms/docs/iam) describe these commands.
+
    Grant registry reads to the accounts that read OCI artifacts:
 
    ```bash
@@ -73,13 +103,6 @@ The owner supplies these external cloud inputs.
      gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
        --member "$POOL/${ACCOUNT%/*}/sa/${ACCOUNT#*/}" --role roles/artifactregistry.reader
    done
-   ```
-
-   Grant labels access only to the environment host that uses the labels connection:
-
-   ```bash
-   gcloud storage buckets add-iam-policy-binding gs://wamn-dev-labels \
-     --member "$POOL/$ENV_NAMESPACE/sa/wamn-host-$ENV_NAMESPACE" --role roles/storage.objectAdmin
    ```
 
    For another target, use its configured repositories and buckets.
@@ -106,7 +129,7 @@ The owner supplies these external cloud inputs.
 
 6. The approval of the teardown of section 3. The teardown deletes every database.
 
-7. The OpenTofu state bucket `gs://wamn-dev-tofu-state` in `us-central1`. State records the resources that OpenTofu manages. The bucket uses uniform bucket-level access and object versioning. Uniform bucket-level access applies permissions to the whole bucket. Object versioning keeps earlier versions of the state. A teardown keeps it, because it is a bucket.
+7. The cost guard state bucket `gs://wamn-dev-tofu-state` in `us-central1`.
 
    If the bucket is missing, the owner creates it:
 
@@ -115,37 +138,24 @@ The owner supplies these external cloud inputs.
      --uniform-bucket-level-access
    ```
 
-   Enable object versioning on the bucket:
+8. Read access to `gcp.buckets.web` for the Rust edge.
+   The edge chart renders the Kubernetes service account `hosts/wamn-edge`.
+   Grant that account `roles/storage.objectViewer` on the web bucket through Workload Identity.
+   If the grant is missing, the owner runs these commands.
 
    ```bash
-   gcloud storage buckets update gs://wamn-dev-tofu-state --project wamn-dev --versioning
+   NUMBER=$(gcloud projects describe wamn-dev --format 'value(projectNumber)')
+   gcloud storage buckets add-iam-policy-binding gs://wamn-dev-web \
+     --member "principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns/hosts/sa/wamn-edge" \
+     --role roles/storage.objectViewer
    ```
 
-8. Read access to `buckets.web` for the Rust edge.
-    The edge chart renders the Kubernetes service account `hosts/wamn-edge`.
-    Workload Identity authenticates Kubernetes workloads to Google Cloud.
-    Grant that account `roles/storage.objectViewer` on the web bucket through Workload Identity.
-    If the grant is missing, the owner runs these commands.
+   For another project, use its project number, `gcp.projectId`, and `gcp.buckets.web`.
+   The direct grant uses the Kubernetes service account identity. [GKE workload authentication](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)
 
-    ```bash
-    NUMBER=$(gcloud projects describe wamn-dev --format 'value(projectNumber)')
-    gcloud storage buckets add-iam-policy-binding gs://wamn-dev-web \
-      --member "principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns/hosts/sa/wamn-edge" \
-      --role roles/storage.objectViewer
-    ```
+9. The firewall rule for edge health probes. It allows TCP port 8080 from `35.191.0.0/16` and `130.211.0.0/22` to the cluster nodes.
 
-    For another project, use its project number, `project_id`, and `buckets.web`.
-    The direct grant uses the Kubernetes service account identity. [GKE workload authentication](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)
-
-14. The edge Service `hosts/wamn-edge` creates the network endpoint group (NEG), which lists the load balancer's backend endpoints.
-    Its annotation names the group `wamn-edge`.
-    OpenTofu reads that group in the cluster's `zone` from `deploy/gcp/project.k`.
-    DNS for every route host must point to the global address that OpenTofu creates.
-    The owner supplies a firewall rule for TCP port 8080 from `35.191.0.0/16` and `130.211.0.0/22` to the cluster nodes.
-    Platform deployment creates the Service before OpenTofu plans the load balancer.
-    The load balancer uses its own Google-managed certificate from Certificate Manager.
-
-15. Read and create access to `buckets.web` for web uploads.
+10. Read and create access to `gcp.buckets.web` for web uploads.
     The uploader reads the completion index and existing objects before it writes.
     The agent runs `wamn web upload`. Control operation Jobs do not upload web artifacts.
     Grant the agent both roles:
@@ -162,22 +172,21 @@ Cloud artifact production uses these owner inputs and never creates their grants
 
 ## 2. Project resources
 
-The teardown keeps these resources for later cloud integration. The owner makes them once, with the commands below:
+The teardown keeps these project resources. The owner sets them up once.
 
-- The APIs, the quotas and the daily guard that sets every pool to 0 nodes at 03:00 New York time (07:00 UTC).
-- The project custom role `wamnAgentTofuRead`, bound to `wamn-agent@wamn-dev` with no condition. It holds only `dns.managedZones.get` and `storage.buckets.getIamPolicy`, so that the agent's `tofu plan` can read the DNS zone and the IAM policy of the state bucket. It grants no write.
-- The direct `roles/storage.objectViewer` grant on `gs://wamn-dev-web` for `hosts/wamn-edge` (section 1, item 13).
+- The APIs, quotas, and daily guard that sets every pool to zero nodes at 03:00 New York time.
+- The direct `roles/storage.objectViewer` grant on `gs://wamn-dev-web` for `hosts/wamn-edge` (owner input 8).
 - The cost guard `wamn-guard` acts once when a budget message crosses a threshold. At 50 percent it only logs, at 90 percent it sets every pool to 0 nodes, and at 100 percent it unlinks billing. It keeps the last threshold of the month in `gs://wamn-dev-tofu-state/guard/state.json`. The first message of a new month resets it.
 - The Artifact Registry repository configured by the target holds platform images and product artifacts.
   The layout is `<registry>/wamn/{packages,components,releases}`.
   In `wamn-dev`, the registry is `us-central1-docker.pkg.dev/wamn-dev/wamn`.
   The separate `wamn-kind` repository expires tags after seven days for local test artifacts.
   The repositories were set up with immutable tags. Replacing a package tag requires a registry that permits tag updates.
-- The buckets `wamn-dev-web`, `wamn-dev-backups` and `wamn-dev-labels`.
+- The buckets `wamn-dev-web` and `wamn-dev-backups`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
-- The Cloud DNS zone `wamn-dev` and its records. `project.k` declares the zone. OpenTofu does not own the records.
-- The direct worker grants on `wamn`, `gs://wamn-dev-labels` and `gs://wamn-dev-web` (section 1, items 4 and 15).
-- The firewall rule that permits ingress traffic to the Rust web front on TCP port 8080. The project document declares the load balancer objects.
+- The Cloud DNS zone `wamn-dev` and its records.
+- The registry grants for worker accounts and the web bucket grants for the agent (owner inputs 4 and 10).
+- The firewall rule that permits ingress traffic to the Rust web front on TCP port 8080.
 
 Run every command as the project owner, with `--project wamn-dev`. The default project of the gcloud configuration can be another project, so a command without `--project` acts on the wrong one.
 
@@ -189,8 +198,7 @@ gcloud services enable --project wamn-dev \
   artifactregistry.googleapis.com iam.googleapis.com cloudquotas.googleapis.com \
   billingbudgets.googleapis.com cloudbilling.googleapis.com pubsub.googleapis.com \
   cloudfunctions.googleapis.com run.googleapis.com cloudbuild.googleapis.com \
-  eventarc.googleapis.com cloudscheduler.googleapis.com logging.googleapis.com \
-  certificatemanager.googleapis.com
+  eventarc.googleapis.com cloudscheduler.googleapis.com logging.googleapis.com
 ```
 
 Set the quota caps. Google refuses a decrease of more than 10 percent without `--allow-high-percentage-quota-decrease`. Owner input 2 sets the SSD quota:
@@ -211,14 +219,21 @@ gcloud beta quotas preferences list --project wamn-dev --format="value(quotaId,q
 
 To change a cap, run `gcloud beta quotas preferences update` with the same preference id.
 
-Make the network and the node service account. `deploy/gcp/project.k` names both.
+Make the network and the node service account.
 GKE uses `wamn-nodes` to [pull container images](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), including Job images.
-OpenTofu enables the GKE metadata server on each node pool for workload requests inside containers.
+Enable the GKE metadata server on each node pool for Workload Identity.
+
+For GCP envelope encryption, provision the key and grants in [Owner inputs](#1-owner-inputs).
+Enable Private Google Access on the node subnet.
+Configure private DNS so that `cloudkms.googleapis.com` resolves to the restricted Google API addresses in `199.36.153.4/30`.
+The control and host network policies allow HTTPS to those addresses and HTTP to the GKE metadata server.
+[Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe these settings.
 
 ```bash
 gcloud compute networks create wamn --project wamn-dev --subnet-mode=custom
 gcloud compute networks subnets create wamn-us-central1 --project wamn-dev \
   --network wamn --region us-central1 --range 10.10.0.0/24 \
+  --enable-private-ip-google-access \
   --secondary-range pods=10.20.0.0/16,services=10.30.0.0/20
 gcloud iam service-accounts create wamn-nodes --project wamn-dev --display-name="wamn GKE nodes"
 NSA=wamn-nodes@wamn-dev.iam.gserviceaccount.com
@@ -230,14 +245,14 @@ gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --l
   --member serviceAccount:$NSA --role roles/artifactregistry.reader
 ```
 
-Make the firewall rule for the load balancer health tests (owner input 14):
+Create the firewall rule for edge health probes (owner input 9).
 
 ```bash
 gcloud compute firewall-rules create wamn-edge-health-probe --project wamn-dev --network wamn --direction INGRESS \
   --allow tcp:8080 --source-ranges 35.191.0.0/16,130.211.0.0/22
 ```
 
-Make the registry and the buckets. The labels bucket has no public read:
+Create the registry and the buckets.
 
 ```bash
 gcloud artifacts repositories create wamn --project wamn-dev --location us-central1 \
@@ -246,31 +261,11 @@ gcloud storage buckets create gs://wamn-dev-web --project wamn-dev \
   --location us-central1 --uniform-bucket-level-access
 gcloud storage buckets create gs://wamn-dev-backups --project wamn-dev \
   --location us-central1 --uniform-bucket-level-access
-gcloud storage buckets create gs://wamn-dev-labels --project wamn-dev --location us-central1 \
-  --uniform-bucket-level-access --public-access-prevention \
-  --lifecycle-file=deploy/gcp/file-bucket-lifecycle.json
 ```
 
-The [file bucket policy](../../deploy/gcp/file-bucket-lifecycle.json) aborts incomplete multipart uploads after one day.
-The bucket creation command installs it through [`--lifecycle-file`](https://docs.cloud.google.com/sdk/gcloud/reference/storage/buckets/create#--lifecycle-file).
-The collector handles completed staging objects, because cleanup depends on their metadata rows.
-For an existing file bucket, apply the policy once:
+If the owner applies the file bucket policy, it aborts incomplete multipart uploads after one day. [File bucket policy](../../deploy/gcp/file-bucket-lifecycle.json)
 
-```bash
-gcloud storage buckets update gs://wamn-dev-labels --project wamn-dev \
-  --lifecycle-file=deploy/gcp/file-bucket-lifecycle.json
-```
-
-Grant each rendered worker access with the commands in section 1, items 4 and 15.
-
-Make the read-only role of the agent's OpenTofu plan, and bind it to `wamn-agent`:
-
-```bash
-gcloud iam roles create wamnAgentTofuRead --project wamn-dev --title="wamn agent tofu read" \
-  --permissions=dns.managedZones.get,storage.buckets.getIamPolicy --stage=GA
-gcloud projects add-iam-policy-binding wamn-dev --member=serviceAccount:wamn-agent@wamn-dev.iam.gserviceaccount.com \
-  --role=projects/wamn-dev/roles/wamnAgentTofuRead --condition=None
-```
+Apply the registry and web bucket grants in owner inputs 4, 8, and 10.
 
 Make the cost guard. The source is in `deploy/gcp/guard`, and its `config.json` names the project, the zone, the cluster and the state bucket. Run its test first:
 
@@ -293,7 +288,12 @@ gcloud projects add-iam-policy-binding wamn-dev --member=serviceAccount:$SA \
   --role=roles/billing.projectManager --condition=None
 ```
 
-The guard reads and writes `guard/state.json` in the state bucket, so give `$SA` the role `roles/storage.objectUser` on `gs://wamn-dev-tofu-state`, with the condition `guard-state` that admits only objects under `guard/`. `project.k` declares this binding. The state bucket stays out of OpenTofu, because it holds the state of OpenTofu. Deploy the function. The Pub/Sub trigger calls it as the same service account, which needs the invoker role on the function. The grant takes about a minute to apply, and until then the log shows `403` answers:
+The guard reads and writes `guard/state.json` in `gs://wamn-dev-tofu-state`.
+Grant `$SA` the `roles/storage.objectUser` role on that bucket.
+Use the `guard-state` condition to limit access to objects under `guard/`.
+Deploy the function.
+The Pub/Sub trigger calls it as the same service account, which needs the invoker role on the function.
+The grant takes about a minute to apply. Until then, the log shows `403` responses.
 
 ```bash
 gcloud functions deploy wamn-guard --gen2 --project wamn-dev --region us-central1 \
@@ -331,58 +331,14 @@ Make sure that they exist:
 gcloud artifacts repositories list --project wamn-dev --location us-central1
 gcloud storage buckets list --project wamn-dev --format="value(name)"
 gcloud compute networks subnets list --project wamn-dev --network wamn
-gcloud compute backend-services list --project wamn-dev
 ```
 
 ## 3. Teardown
 
-The teardown deletes the cluster `wamn` and every object in it, the CloudNativePG databases included. Run it only with the approval of the owner.
+Get the owner's approval before teardown because it deletes `wamn` and all of its databases.
+Keep the project resources from sections 1 and 2.
 
-First remove the resources that the full OpenTofu apply creates in section 4.
-These load balancer and certificate resources are project resources, not cluster resources.
-A cluster delete leaves them in place, and the forwarding rule and the reserved address continue to bill.
-Use the directory, state bucket, and state prefix from that apply.
-Keep the cluster running until this step finishes because OpenTofu reads its network endpoint group.
-
-The rendered `main.tf.json` names the resources below.
-The CDN backend is `google_compute_backend_service.edge_https` with `enable_cdn = true`.
-OpenTofu orders the deletes from their references.
-It removes the forwarding rule before its proxy and address, then the URL map, backend, and health test.
-It removes the certificate map entry before the map and certificate, then the DNS authorization.
-
-```bash
-cd <existing OpenTofu directory>
-tofu init
-tofu output -raw edge_dns_authorization_name
-tofu output -raw edge_dns_authorization_data
-tofu plan -destroy \
-  -target=google_compute_global_forwarding_rule.edge \
-  -target=google_compute_target_https_proxy.edge \
-  -target=google_compute_url_map.edge \
-  -target=google_compute_backend_service.edge_https \
-  -target=google_compute_health_check.edge \
-  -target=google_compute_global_address.edge \
-  -target=google_certificate_manager_certificate_map_entry.edge \
-  -target=google_certificate_manager_certificate_map.edge \
-  -target=google_certificate_manager_certificate.edge \
-  -target=google_certificate_manager_dns_authorization.edge \
-  -out=teardown.tfplan
-```
-
-Make sure that the plan deletes only those resources.
-Apply the saved plan after the owner approves it:
-
-```bash
-tofu apply teardown.tfplan
-```
-
-The DNS owner removes the authorization CNAME printed above and the route records that point to the released `wamn-edge` address.
-Keep the DNS zone and the separate cert-manager challenge record.
-Keep all section 1 inputs, including buckets, IAM grants, APIs, quota preferences, secrets, and budgets.
-The targets also leave the kind registry and the guard state binding intact.
-Do not run an untargeted destroy.
-
-Next list the disks. Write down the names of the `pvc-*` disks of the cluster:
+List the disks. Write down the names of the `pvc-*` disks of the cluster.
 
 ```bash
 gcloud compute disks list --project wamn-dev --format="table(name,sizeGb,users.basename(),description)"
@@ -400,30 +356,41 @@ gcloud compute disks delete <pvc disk name> --project wamn-dev --zone us-central
 ```
 
 If the network endpoint group `wamn-edge` remains after cluster deletion, delete it by name.
-The OpenTofu step already removes the backend service that references it.
 
 ```bash
 gcloud compute network-endpoint-groups delete wamn-edge --zone us-central1-a --project wamn-dev --quiet
 ```
 
 Last, make sure that no load balancer resource remains.
-Each line must show an empty list:
+Any load balancer resource left in the project can continue to incur charges.
+Each line must show an empty list.
+The check lists Certificate Manager resources only if its API is enabled.
 
 ```bash
-for r in "compute forwarding-rules" "compute target-https-proxies" "compute url-maps" \
-  "compute backend-services" "compute health-checks" "compute addresses" \
-  "compute network-endpoint-groups" "certificate-manager certificates" \
-  "certificate-manager maps" "certificate-manager dns-authorizations"; do
-  echo "$r: $(gcloud $r list --project wamn-dev --format='value(name)')"
-done
+(
+  certificate_manager_api=$(gcloud services list --enabled --project wamn-dev \
+    --filter='config.name=certificatemanager.googleapis.com' --format='value(config.name)') || exit $?
+  resources=("compute forwarding-rules" "compute target-https-proxies" "compute url-maps"
+    "compute backend-services" "compute health-checks" "compute addresses"
+    "compute network-endpoint-groups")
+  if [[ -n "$certificate_manager_api" ]]; then
+    resources+=("certificate-manager certificates" "certificate-manager maps"
+      "certificate-manager dns-authorizations")
+  fi
+  for entry in "${resources[@]}"; do
+    read -r group resource <<< "$entry"
+    names=$(gcloud "$group" "$resource" list --project wamn-dev --format='value(name)') || exit $?
+    printf '%s: %s\n' "$entry" "$names"
+  done
+)
 ```
 
 ## 4. Platform deployment boundary
 
 GCP and kind use the same platform artifact set and prepared chart contract.
-`cargo xtask build-platform` builds and pins the shared images, including `ctl`, and the role components.
+`cargo xtask build-platform` builds and pins the shared images and the role components.
 The GCP values file names the web bucket. BuildKit runs on the calling machine.
-The prepared chart supplies the pinned `ctl` image for control operation Jobs in namespace `platform`.
+The prepared chart supplies the pinned control image for the system SQL Job in namespace `platform`.
 
 Use the target's configured registry for artifact production and publication.
 Loopback registries use HTTP.
@@ -431,104 +398,33 @@ Loopback registries use HTTP.
 
 [Deployment](deployment.md#local-platform) describes prepared chart deployment, status, access, and cleanup on kind.
 Public ingress, web uploads, telemetry, and production policies still need cloud verification.
-The deployment sequence below requires the Epic 10 `platform` chart and the external cloud credentials described above.
-`wamn platform deploy --only` returns with that chart.
+Use the prepared chart bundle and the cloud credentials described above.
 
-Use the existing infrastructure and platform owners in this order.
-
-1. Render `deploy/gcp/project.k` with `cargo xtask project render FILE --state-bucket BUCKET --state-prefix PREFIX DIRECTORY`.
-   Use the existing state bucket and prefix for this project.
-   Initialize OpenTofu in that directory.
-   For a fresh cluster, target the node pool resource addresses from `main.tf.json`.
-   Their dependencies include the cluster.
-   Save the plan and apply it after approval.
-   OpenTofu resource targeting includes each target's dependencies. [OpenTofu plan](https://opentofu.org/docs/cli/commands/plan/)
-2. Deploy the platform with the Epic 10 installation path.
-   The platform owner deploys cert-manager and the edge Service.
-   GKE creates the NEG from the Service annotation.
-3. Run a full `tofu plan` in the same directory and apply the approved saved plan.
-   OpenTofu reads the Service-owned NEG and creates the HTTPS load balancer, address, CDN, and Google-managed certificate.
-   The DNS owner publishes the certificate authorization CNAME from the OpenTofu outputs.
-   The DNS owner points each route host at the global address `wamn-edge`.
-
-### Former GKE verification procedure
-
-The repository no longer contains the `control_operations_gke` test.
-
-Get owner approval for one run and the section 3 teardown before you start.
-Complete the section 1 prerequisites with the dedicated cloud login and kubeconfig.
-Use a fresh disposable platform with no `journey` project.
-Prepare the GCP chart and images with [building](building.md#platform-artifacts).
-Upload its `platformUi` digest with `wamn web upload --platform-ui` as [web upload](web-upload.md#platform-ui) describes.
-
-Build `wamn` and `wamn` beside the test executable in `$CARGO_TARGET_DIR/debug`.
-Install the pinned KCL compiler, gcloud, `gke-gcloud-auth-plugin`, kubectl, Helm, OpenSSL, and `script`.
-Keep Git, Cargo, the `wasm32-wasip2` toolchain, and offline build dependencies available for fixture publication.
-Set these inputs:
-
-- `PATH` with the `debug` directory of `$CARGO_TARGET_DIR`.
-- `CLOUDSDK_CONFIG` and `KUBECONFIG` from this page.
-- `WAMN_RELEASE_CHART` and `WAMN_KCL` as absolute paths to the prepared chart and pinned compiler.
-- `WAMN_TEST_OWNER_PASSWORD` as the enrolled owner's password from your secret store.
-- For a describe refresh or check, set `DATABASE_URL` to a PostgreSQL 18 server with permission to create and drop databases.
-- `WAMN_INGRESS_COMPONENT` as the absolute path to the raw pinned `ingress.wasm`.
-- `WAMN_REGISTRY_AUTH_FILE` as a private credential file with Artifact Registry write access.
-  Its `auths` entry must supply `username` and `password` for `us-central1-docker.pkg.dev`.
-  Refresh this publishing credential before the run.
-
-Grant the section 1 worker permissions for organization `dkk`, project `journey`, and environment `dev` before the run.
-The environment coordinate is `e-dev-` followed by the first 20 hexadecimal SHA-256 digits of `dkk/journey/dev`.
-Use that coordinate for the code and SQL service accounts.
-The test creates those accounts through product provisioning and creates no IAM grants.
-It derives all artifact repository bases from the registry in the GCP values file.
-
-Run these steps in order:
-
-1. Follow the OpenTofu order above with the existing directory and state prefix.
-   Render the project and apply the approved node pool targets first.
-2. Deploy the platform with the Epic 10 installation path.
-   This creates the edge Service and its network endpoint group.
-3. Apply the approved full OpenTofu plan.
-   Publish the certificate authorization CNAME and point the route host at the load balancer address.
-   Wait for the edge and load balancer certificates to become valid.
-4. Enroll the owner through the hosted UI and load its password into `WAMN_TEST_OWNER_PASSWORD`.
-   Record disposable consent with `kubectl annotate namespace platform wamn.dev/disposable=true` in the dedicated kubeconfig.
-5. The former procedure ran `control_operations_gke`.
-
-6. Run section 3 after success or failure.
-   Remove the load balancer and certificate resources before the cluster, while its network endpoint group still exists.
-   Then delete the cluster, retained PVC disks, and any remaining network endpoint group.
-
-The case has a 90-minute bound.
-It reapplies the platform chart and requires readiness.
-It reuses `ControlOperations` for authenticated deploy, rollback, and schema apply through the public HTTPS control route.
-It makes one public HTTPS GET and requires the UI document with certificate validation enabled.
-Send app requests through the TLS port-forward at `/<project>/<app>/`. Use the environment host, or the org apex for prod.
-The GKE body omits the kind-only outsider enrollment from the local mail file.
-
-The case attempts project deactivation and PAT revocation after operation success or failure.
-It removes its temporary publishing checkout and local private files.
-It leaves the platform running for section 3.
-Cluster deletion removes the project row, operation Jobs, and partial resources that product cleanup cannot remove.
-Fixture publication adds package and component images to the configured registry.
-Section 3 keeps that registry, the uploaded UI, buckets, IAM grants, and other project inputs.
+Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
+The infrastructure chart installs cert-manager. The platform chart creates the edge Service with an annotation.
+GKE uses the annotation to create the `wamn-edge` network endpoint group, which lists the endpoints that serve edge traffic.
 
 ## 5. Operations
 
-### 5.1 Pool after the daily guard
+### Restore node pools after the daily guard
 
-The guard scales each pool to zero at 03:00 New York time. Restore the approved pool sizes through the infrastructure configuration. Wait for `wamn-pg-1` and `wamn-nats` to be ready after the pools resume. Reopen port-forwards after pod replacement.
+The guard scales each pool to zero at 03:00 New York time.
+Restore the approved node pool sizes in GKE.
+After the pools resume, wait for `wamn-pg-1` and `wamn-nats` to be ready.
+After pod replacement, reopen port-forwards.
 
-### 5.2 Pause
+### Pause
 
-Use the infrastructure configuration to scale the pools to zero. The PostgreSQL volume keeps its data.
+Scale the node pools to zero in GKE. The PostgreSQL volume keeps its data.
 
 ### Application operations
 
 Control sends invitations through `user.invite`. If identity uses local mail, it writes the invitation to its local file.
-GCP invitation delivery remains part of unfinished cloud integration.
+For Resend delivery, set `identity.resendSecret` and `identity.resendFrom` in the platform values.
+The named Kubernetes Secret in `platform` must contain the Resend key under `api-key`.
 [Deployment](deployment.md) describes separate application and invitation commands.
-The removed installer no longer creates a local `platform.sh` credential file.
+
+See [Recover a lost CDC slot](backup-and-recovery.md#recover-a-lost-cdc-slot).
 
 ### Rotate the Resend key
 
@@ -539,86 +435,11 @@ Add it as a Secret Manager version:
 tr -d '[:space:]' < <file> | gcloud secrets versions add identity-resend --project wamn-dev --data-file=-
 ```
 
-Secret Manager updates do not update the running identity service.
-GCP deployment integration for this step remains unfinished.
+Update the Kubernetes Secret that `identity.resendSecret` names.
+Restart the identity pods so that each pod reads the new key at startup.
 Keep the old key active until the replacement serves a successful recovery request.
 
-### 5.5 Deactivate a project deployment
+### Deactivate a project deployment
 
 `wamn env deactivate-project ORG/ENV/PROJECT` uninstalls releases and removes credentials, streams, and replication slots. It marks the registry deployment inactive and removes its project env memberships.
 Pass `--data` to also remove the retained database and its roles.
-
-### 5.7 CDC slot lost
-
-If a CDC reader is down while the WAL passes `max_slot_wal_keep_size` (4 GB), Postgres invalidates its slot. The reader logs `CDC_CAPTURE_GAP` and exits with an error. Look at the slots:
-
-```bash
-kubectl -n platform exec wamn-pg-1 -c postgres -- psql -U postgres -Atc \
-  "select slot_name, active, wal_status, invalidation_reason from pg_replication_slots"
-```
-
-`recover-capture-gap` drops the lost slot, makes it again under the same name and writes the open gap row. It calls authenticated control, which selects the capture login and starts a recovery Job.
-
-```bash
-$CARGO_TARGET_DIR/debug/wamn recover-capture-gap --project wms --env dev
-```
-
-After the resync, or on the owner's word while no resync exists, run `close-capture-gap`. Control restarts the reader:
-
-```bash
-$CARGO_TARGET_DIR/debug/wamn close-capture-gap --project wms --env dev
-```
-
-The reader exits when its slot is missing or invalidated. It never creates a slot.
-Recovery stops the reader Deployment before repairing the slot and recording the gap.
-Keep that Deployment stopped while resynchronizing the application data.
-Closing the gap records `resync_at` and starts the reader Deployment again.
-The reader loads its publication and slot names from its JSON configuration file.
-It has no system database login and does not poll the registry.
-
-The gap record is one row per gap in `registry.capture_gap`. Its key is the `registry.event_reader` row (`org`, `project`, `env`) and its own `created_at`. That `created_at` carries the time of the recovery verb. Its fields:
-
-| Field | Value |
-| --- | --- |
-| `slot` | The name of the lost slot. |
-| `start_lsn` | The invalidated slot's `confirmed_flush_lsn`. For a missing slot, the LSN in the `Nats-Msg-Id` of the last CDC event on the source stream. A stream with no CDC event gives null, which means "from registration". |
-| `start_at` | The `commit_ts` of the last CDC event on the source stream. When the stream has no CDC event, the `created_at` of the `registry.event_reader` row. |
-| `reason` | `missing`, or the `invalidation_reason`. |
-| `end_lsn` | The first position of the new slot. |
-| `resync_at` | Null until `close-capture-gap` sets it. |
-
-The recovery reader verifies the event envelope against its `Nats-Msg-Id`.
-The id carries the Postgres system identifier, the timeline containing the commit LSN,
-the commit LSN and the row ordinal. Recovery uses that commit LSN.
-It skips records with an invalid CDC envelope or message ID.
-
-After issue 1, the confirmed position can sit past the last commit, so `start_at` is an earlier bound than the true gap start. The resync then reads more rows than the gap changed, and misses none.
-
-Two verbs write the row with the control credential:
-
-- `wamn recover-capture-gap --project PROJECT --env ENV` drops the lost slot and creates it again under the same name, `cdc_object_name(org, project, env, instance)`. The publication and the replication role keep that name and stay untouched. The Job pauses the reader through the project chart, repairs the slot, and writes its end position. The recovery Job reads the last CDC event with a NATS JWT from identity that expires at the Job deadline. It selects the system owner and the recorded capture login. It refuses a healthy slot, an active slot, and a connection to any database other than the project-env database.
-- `wamn close-capture-gap --project PROJECT --env ENV` sets `resync_at` on the newest row and starts the reader through the project chart. It refuses when no row exists. Retrying a closed gap restarts the reader and retains the original `resync_at`. Until the resync exists, the operator runs it on the owner's word.
-
-- A lost slot is not recoverable. A new slot starts at the current WAL position, and the WAL between the old confirmed position and that point is removed. The rows written in that interval produce no events.
-
-- The reader never creates a slot. Environment provisioning creates it with `create_failover_capture_sql` (`crates/env/src/capture_sql.rs`).
-
-- No automatic re-slot. No component creates a slot again without an operator.
-
-- On invalidation the reader stops, reports the gap boundaries, and requires a full resync of the materialized set before capture resumes.
-
-- Keeping a slot alive is never an operator's job. The reader keeps its slot moving, and the limit covers only a reader that is down.
-
-The fix has two parts. The fork `dkkloimwieder/pg-walstream` changes only so that `next_event` returns a keepalive as an event with its `wal_end`. The reader applies the rule, because only the reader knows that every publish was acknowledged. With no transaction open and the last returned commit acknowledged, the reader confirms the keepalive's `wal_end`. Up to that position, the reader published every change of this database. The rule "the position advances only past acknowledged events" therefore still holds. One live test: an idle environment's slot follows the writes of another database.
-
-When Postgres stops or moves, as on 2026-09-28 in `wamn-fwzc`, the slot stays on the volume and no WAL is written. The replication session fails to connect, the reader exits, and Kubernetes restarts it with a back-off of up to 5 minutes. When Postgres returns, the reader resumes at `confirmed_flush_lsn`, and no row is lost. The only cost is delay. On 2026-09-28 both slots survived the full disk and the volume resize.
-
-A true gap has one of three causes: a slot limit passed, a slot dropped by hand, or a restore that does not carry the slot. In each case the slot is missing or invalidated. The reader tells the two apart already. A connection failure is a restart, and a missing or invalidated slot is `CAPTURE GAP`. The reader reports the gap and stops capture. A reader that restarts after a Postgres move does not report a gap.
-
-- The gap row (2026-09-29): `start_lsn` and `start_at` come as the gap record states, with a null `start_lsn` only for an empty stream. No `detected_at`: the reader's event carries the detection time, and the row's `created_at` carries the verb's time. The reader holds no control database credential. The row is keyed by the `registry.event_reader` row and keeps the lost slot's name as a field. A lost slot emits `CDC_CAPTURE_GAP` and ends the process.
-
-- The slot name (2026-09-29): the slot keeps `cdc_object_name(org, project, env, instance)`, which the publication and the role share. The row stays keyed by the `registry.event_reader` row and keeps the slot name as a field, because an instance change renames the slot.
-
-- The keepalive confirm is split (2026-09-29). The fork returns a keepalive from `next_event` as an event with its `wal_end`, and nothing more. The reader applies the confirm rule. The new fork rev is pinned in `Cargo.toml`. A reader that raises its flushed position while idle and relies on the library's cap is out.
-
-- The verbs (2026-09-29). `start_lsn` and `start_at` come from the newest CDC event, and a `derived:<hash>` event is skipped. The verb reads the stream with the observer credential, because reading a stream is the observer's job. Provisioning gets no new permission. Environment provisioning supplies the reader configuration. Recovery validates the request before stopping the Deployment and repairing the slot. Each refusal names its reason on one line.

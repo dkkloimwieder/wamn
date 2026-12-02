@@ -1,4 +1,15 @@
-use wamn_registry::{Triple, deployment::Registration, instance_suffix::InstanceSuffix};
+use wamn_identity::identity::org::lock_org_memberships;
+use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
+
+/// Values recorded when provisioning a project deployment.
+#[derive(Debug)]
+pub(crate) struct Registration<'a> {
+    pub triple: &'a Triple,
+    pub instance_suffix: &'a InstanceSuffix,
+    pub prod: bool,
+    pub disposable: bool,
+    pub target_id: &'a str,
+}
 
 /// Read the stored instance suffix, if the project deployment is active.
 pub async fn instance_suffix(
@@ -44,25 +55,6 @@ pub async fn drain_bound_seconds(
         .await
 }
 
-/// Read the active projects in an environment, ordered by project name.
-pub async fn projects(
-    connection: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-    env: &wamn_registry::EnvName,
-) -> Result<Vec<wamn_registry::ProjectId>, sqlx::Error> {
-    let projects = sqlx::query_scalar::<_, String>(
-        "SELECT project FROM registry.project_env WHERE org=$1 AND env=$2 AND active ORDER BY project",
-    )
-    .bind(org.as_str())
-    .bind(env.as_str())
-    .fetch_all(&mut *connection)
-    .await?;
-    projects
-        .into_iter()
-        .map(|value| wamn_postgres::decode_text(value, 0))
-        .collect()
-}
-
 /// Read whether the project deployment's environment permits a database reset.
 pub async fn disposable(
     connection: &mut sqlx::PgConnection,
@@ -72,33 +64,21 @@ pub async fn disposable(
         .bind(triple.org.as_str()).bind(triple.project.as_str()).bind(triple.env.as_str()).fetch_one(&mut *connection).await
 }
 
-/// Read whether the project deployment is active.
-pub async fn exists(
-    connection: &mut sqlx::PgConnection,
-    triple: &Triple,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM registry.project_env WHERE org=$1 AND project=$2 AND env=$3 AND active)",
-    )
-    .bind(triple.org.as_str())
-    .bind(triple.project.as_str())
-    .bind(triple.env.as_str())
-    .fetch_one(&mut *connection)
-    .await
-}
-
-/// Record a project without replacing its existing definition.
-pub async fn record_project(
+/// Record a project and return whether it was inserted.
+pub(crate) async fn record_project(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(upsert_project_sql())
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .execute(&mut *connection)
-        .await?;
-    Ok(())
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO registry.project (org, id) VALUES ($1, $2) \
+         ON CONFLICT (org, id) DO NOTHING",
+    )
+    .bind(org.as_str())
+    .bind(project.as_str())
+    .execute(connection)
+    .await?;
+    Ok(result.rows_affected() != 0)
 }
 
 /// Find a deployment target by name.
@@ -114,7 +94,7 @@ pub async fn target_id(
 
 /// Reserve a deployment in a provisioned env, retaining the suffix on an active retry.
 /// Re-add starts a new generation with no applied schema or capture registration.
-pub async fn record(
+pub(crate) async fn record(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     registration: &Registration<'_>,
 ) -> Result<InstanceSuffix, sqlx::Error> {
@@ -123,14 +103,14 @@ pub async fn record(
         .bind(r.triple.org.as_str())
         .bind(r.triple.project.as_str())
         .bind(r.triple.env.as_str())
-        .bind(r.secret_name)
-        .bind(r.secret_namespace)
         .bind(r.instance_suffix.as_str())
         .bind(r.disposable)
         .bind(r.target_id)
+        .bind(r.prod)
         .fetch_one(&mut **transaction)
         .await?;
     if reactivated {
+        super::configuration::write_applied(transaction, r.triple, None).await?;
         // The gap rows reference the registration. History preserves their old images.
         sqlx::query("DELETE FROM registry.capture_gap WHERE org=$1 AND project=$2 AND env=$3")
             .bind(r.triple.org.as_str())
@@ -152,7 +132,8 @@ pub async fn record(
 pub async fn deactivate(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     triple: &Triple,
-) -> Result<(), sqlx::Error> {
+) -> anyhow::Result<()> {
+    lock_org_memberships(transaction, &triple.org).await?;
     let updated = sqlx::query(
         "UPDATE registry.project_env SET active=false WHERE org=$1 AND project=$2 AND env=$3 AND active",
     )
@@ -184,24 +165,14 @@ pub async fn deactivate(
     Ok(())
 }
 
-/// Upsert a project row into `registry.project` (idempotent). Params: `$1` org,
-/// `$2` id. `ON CONFLICT (org, id) DO NOTHING` — a project carries no mutable
-/// placement of its own (placement is per-env), so re-provisioning is a no-op.
-fn upsert_project_sql() -> &'static str {
-    "INSERT INTO registry.project (org, id) VALUES ($1, $2) \
-     ON CONFLICT (org, id) DO NOTHING"
-}
-
-/// Update the provisioned environment, then record its project database. Parameters follow the caller's
-/// org, project, environment, Secret, namespace, suffix, disposable, and target values.
+/// Update the environment and record its project database if the prod value agrees.
 fn upsert_project_env_sql() -> &'static str {
-    "WITH parent AS (UPDATE registry.env SET disposable=COALESCE($7,disposable), \
-       target_id=$8::text::uuid WHERE org=$1 AND env=$3 RETURNING org,env) \
+    "WITH parent AS (UPDATE registry.env SET disposable=$5, target_id=$6::text::uuid \
+       WHERE org=$1 AND env=$3 AND prod=$7 RETURNING org,env) \
      INSERT INTO registry.project_env AS deployment \
-       (org,env,project,secret_name,secret_namespace,instance_suffix) \
-       SELECT org,env,$2,$4,$5,$6 FROM parent \
-       ON CONFLICT (org,env,project) DO UPDATE SET secret_name=EXCLUDED.secret_name, \
-         secret_namespace=EXCLUDED.secret_namespace, active=true, \
+       (org,env,project,instance_suffix) \
+       SELECT org,env,$2,$4 FROM parent \
+       ON CONFLICT (org,env,project) DO UPDATE SET active=true, \
          instance_suffix=CASE WHEN deployment.active THEN deployment.instance_suffix ELSE EXCLUDED.instance_suffix END, \
          schema_mode=CASE WHEN deployment.active THEN deployment.schema_mode END \
        RETURNING new.instance_suffix, old.active IS FALSE"

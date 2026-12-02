@@ -15,12 +15,13 @@ export default tseslint.config(
       "web/wfe/**",
       "target/**",
       "apps/target/**",
-      // The generated clients, which `wamn build` writes and Git ignores.
+      // In apps/platform_ui, `pnpm generate:clients` runs openapi-ts to write these TypeScript clients.
+      // Git ignores the generated clients.
       "apps/platform_ui/src/generated/**",
     ],
   },
   {
-    files: ["web/**/*.{ts,tsx}", "apps/*/web/**/*.{ts,tsx}", "apps/platform_ui/**/*.{ts,tsx}"],
+    files: ["web/**/*.{ts,tsx}", "apps/platform_ui/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended, solid],
     languageOptions: {
       globals: { ...globals.browser, ...globals.node },

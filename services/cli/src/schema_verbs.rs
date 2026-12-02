@@ -1,4 +1,4 @@
-//! Product adapters for independent schema publication, inspection, and SQL execution.
+//! Product commands for schema inspection and SQL execution.
 
 use std::{io::IsTerminal as _, path::PathBuf};
 
@@ -11,15 +11,13 @@ use crate::operation_verbs::ControlHost;
 
 #[derive(Debug, Subcommand)]
 pub enum SchemaCommand {
-    /// Compare published SQL or built source with records without changing code or data.
+    /// Compare published application SQL with the applied schema.
     Diff(SchemaArgs),
     /// Apply SQL for one published package digest without selecting code.
     #[command(
         long_about = "Apply pending SQL for the published package selected by --release. To clear a disposable project database, use schema reset."
     )]
     Apply(SchemaArgs),
-    /// Build and publish a candidate without installing it in the target database.
-    Publish(PublishArgs),
     /// Discard data for every application in the selected disposable project database.
     #[command(
         long_about = "Stop users, drop migration-owned objects, clear application catalog state, runs, queued events and authored workflows, then reapply migrations. Platform schemas, credentials and CDC objects remain. The environment must be disposable."
@@ -42,27 +40,18 @@ pub struct ResetArgs {
 
 #[derive(Debug, Args)]
 pub struct SchemaArgs {
-    /// The declared application or source directory. Source diff needs current build output.
+    /// The declared application.
     pub app: wamn_registry::AppName,
     /// The target environment file.
     #[arg(long)]
     pub env: PathBuf,
-    /// Select published application SQL instead of the configured current release. Conflicts with source input.
+    /// Select a published package digest. Diff defaults to the deployed package.
     #[arg(long)]
     pub release: Option<wamn_digest::Digest>,
 }
 
-#[derive(Debug, Args)]
-pub struct PublishArgs {
-    /// The source package to build and publish without installing SQL or selecting code.
-    pub package: PathBuf,
-    #[arg(long)]
-    pub env: PathBuf,
-}
-
 pub async fn run(command: SchemaCommand) -> anyhow::Result<()> {
     let (args, apply) = match command {
-        SchemaCommand::Publish(args) => return publish(args).await,
         SchemaCommand::Reset(args) => {
             let document = EnvFile::compile(&args.env)?.into_project(&args.project)?;
             let answer = if let Some(confirm) = args.confirm {
@@ -81,8 +70,13 @@ pub async fn run(command: SchemaCommand) -> anyhow::Result<()> {
                 answer.trim() == args.project.as_str(),
                 "project confirmation differs"
             );
-            return ControlHost::from_env()?
-                .run("schema.reset", &document.triple(), json!({}))
+            return ControlHost::from_env(None)?
+                .project(
+                    "schema.reset",
+                    &document.settings.project,
+                    &document.settings.env,
+                    json!({}),
+                )
                 .await;
         }
         SchemaCommand::Diff(args) => (args, false),
@@ -93,35 +87,13 @@ pub async fn run(command: SchemaCommand) -> anyhow::Result<()> {
         !apply || args.release.is_some(),
         "schema apply requires --release"
     );
-    let source = std::path::Path::new(args.app.as_str());
-    let (triple, app, release) = match file.app_project(&args.app) {
-        Ok(project) => (file.triple(project), args.app, args.release),
-        Err(error) if apply || !source.is_dir() => return Err(error),
-        Err(_) => {
-            ensure!(
-                args.release.is_none(),
-                "a source schema operation does not select --release"
-            );
-            let app = file.only_app()?.clone();
-            let document = file.into_app(&app)?;
-            let (_, digest) = crate::operation_verbs::publish(&document, source).await?;
-            (document.triple(), app, Some(digest))
-        }
-    };
-    let host = ControlHost::from_env()?;
-    host.run(
+    let triple = file.triple(file.app_project(&args.app)?);
+    let host = ControlHost::from_env(None)?;
+    host.project(
         if apply { "schema.apply" } else { "schema.diff" },
-        &triple,
-        json!({"app":app,"release":release}),
+        &triple.project,
+        &triple.env,
+        json!({"app":args.app,"release":args.release}),
     )
     .await
-}
-
-async fn publish(args: PublishArgs) -> anyhow::Result<()> {
-    let file = EnvFile::compile(&args.env)?;
-    let app = file.only_app()?.clone();
-    let document = file.into_app(&app)?;
-    let (app, digest) = crate::operation_verbs::publish(&document, &args.package).await?;
-    println!("{}", json!({"app":app, "release":digest}));
-    Ok(())
 }

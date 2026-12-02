@@ -2,7 +2,7 @@
 
 use proc_macro2::{Ident, TokenStream};
 use quote::format_ident;
-use wamn_package::manifest::binding_identifier;
+use wamn_package::manifest::rust_identifier;
 
 use super::{BTreeMap, GenerateError, GenerateErrorType, insert_bytes};
 
@@ -17,13 +17,7 @@ fn rust_name(name: &str) -> String {
     if name == "union" {
         return name;
     }
-    binding_identifier(&name).unwrap_or_else(|| [name.as_str(), "_"].concat())
-}
-
-pub(super) fn check_column_name(model: &str, column: &str) -> Result<(), GenerateError> {
-    syn::parse_str::<Ident>(&rust_name(column))
-        .map(drop)
-        .map_err(|error| syntax_error(&format!("model {model} column {column}"), &error))
+    rust_identifier(&name).unwrap_or_else(|| [name.as_str(), "_"].concat())
 }
 
 pub(super) fn insert_rust(

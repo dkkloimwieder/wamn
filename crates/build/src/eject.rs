@@ -3,14 +3,16 @@ use anyhow::{Context as _, Result};
 use quote::quote;
 use std::{fs, io::Write as _, path::Path};
 use syn::{Item, spanned::Spanned as _};
+use wamn_build_output::COMPILED_MANIFEST_NAME;
 
 /// Replace an empty action implementation with its current generated default.
 /// The operation's types, SQL and validation continue to come from the compiler.
 pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
     let (model, action) = local.split_once('.').context("use model.action")?;
-    let output = wamn_codegen::output_root(package);
-    let manifest =
-        wamn_component_policy::PackageManifest::from_slice(&fs::read(output.join("wamn.json"))?)?;
+    let output = wamn_build_output::output_root(package);
+    let manifest = wamn_component_policy::PackageManifest::from_slice(&fs::read(
+        output.join(COMPILED_MANIFEST_NAME),
+    )?)?;
     let declaration = manifest
         .models
         .get(model)
@@ -30,7 +32,7 @@ pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
                 .flatten()
         })
         .context("action has no component owner")?;
-    let workspace = wamn_codegen::package_workspace(package);
+    let workspace = wamn_build_output::package_workspace(package);
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(workspace.join("Cargo.toml"))
         .no_deps()
@@ -104,35 +106,54 @@ pub fn action(package: &Path, local: &str) -> Result<std::path::PathBuf> {
         };
         impl crate::generated::#model_id::#action_id::Action for crate::Component { #function }
     };
+    let span: proc_macro2::Span = implementation.span();
+    // Syn skips the byte order mark when it assigns spans.
+    let span_source = original.strip_prefix('\u{feff}').unwrap_or(&original);
+    let prefix_len = original.len() - span_source.len();
+    let offset = |line: usize, column: usize| -> Result<usize> {
+        let mut lines = span_source.split_inclusive('\n');
+        let start = lines.by_ref().take(line - 1).map(str::len).sum::<usize>();
+        let line = lines.next().context("action span line is absent")?;
+        let column = line
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(line.len()))
+            .nth(column)
+            .context("action span column is absent")?;
+        Ok(prefix_len + start + column)
+    };
+    let range = offset(span.start().line, span.start().column)?
+        ..offset(span.end().line, span.end().column)?;
+    let mut authored = original;
+    authored.replace_range(range, &format!("mod {module};"));
     let destination = source.with_file_name(format!("{module}.rs"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&destination)?;
     file.write_all(owned.to_string().as_bytes())?;
+    drop(file);
     let formatting = std::process::Command::new("rustfmt")
         .args(["--edition", "2024"])
         .arg(&destination)
-        .output()?;
-    anyhow::ensure!(
-        formatting.status.success(),
-        "format ejected action: {}",
-        String::from_utf8_lossy(&formatting.stderr)
-    );
-    let span: proc_macro2::Span = implementation.span();
-    let offset = |line: usize, column: usize| {
-        original
-            .split_inclusive('\n')
-            .take(line - 1)
-            .map(str::len)
-            .sum::<usize>()
-            + column
-    };
-    let range =
-        offset(span.start().line, span.start().column)..offset(span.end().line, span.end().column);
-    let mut authored = original;
-    authored.replace_range(range, &format!("mod {module};"));
-    fs::write(source, authored)?;
+        .output()
+        .context("run rustfmt on the ejected action")
+        .and_then(|output| {
+            anyhow::ensure!(
+                output.status.success(),
+                "format ejected action: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        });
+    let update = formatting.and_then(|()| {
+        fs::write(source, authored).with_context(|| format!("write {}", source.display()))
+    });
+    if let Err(error) = update {
+        fs::remove_file(&destination)
+            .with_context(|| format!("{error:#}. Remove {}", destination.display()))?;
+        return Err(error);
+    }
     Ok(destination)
 }
 
@@ -185,12 +206,11 @@ mod tests {
             ",
         )
         .unwrap();
-        let output = wamn_codegen::output_root(&package);
+        let output = wamn_build_output::output_root(&package);
         fs::create_dir_all(output.join("component")).unwrap();
-        fs::write(output.join("wamn.json"), serde_json::to_vec(&serde_json::json!({
+        fs::write(output.join(COMPILED_MANIFEST_NAME), serde_json::to_vec(&serde_json::json!({
             "package": {"id": "package", "version": "1.0.0"},
-            "required_platform_policy_contract": {"id": "access", "state": "satisfied"},
-            "models": {"thing": {"schema": "data", "table": "thing", "owner": "package", "audit_log": {"columns": [], "retention": "none"}, "operations": {"get": {"permission": "thing.get", "result": "one"}}}},
+            "models": {"thing": {"schema": "data", "table": "thing", "owner": "package", "default_sort": {"field": "id", "direction": "ascending"}, "audit_log": {"columns": [], "retention": "none"}, "operations": {"get": {"permission": "thing.get", "result": "one"}}}},
             "connections": {}, "components": {"component": {}}
         })).unwrap()).unwrap();
         fs::write(output.join("component/thing.rs"), "pub mod get { pub async fn default_handle(request: contract::GetRequest) -> contract::GetResult { let _row = model::Row; let _error: Option<Error> = None; request } }").unwrap();

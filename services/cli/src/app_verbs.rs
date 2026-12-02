@@ -5,7 +5,8 @@ use clap::Args;
 use serde_json::json;
 use std::path::PathBuf;
 use wamn_build::source_build::SourceBuilder;
-use wamn_env::env::{self, document::EnvFile};
+use wamn_env::env::document::{EnvDocument, EnvFile};
+use wamn_registry::AppName;
 
 use crate::build_verbs::RefreshDescribeArgs;
 use crate::operation_verbs::ControlHost;
@@ -48,38 +49,46 @@ pub struct StatusArgs {
     pub env: PathBuf,
 }
 
-pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
+pub async fn deploy(args: DeployArgs, registry_auth_file: Option<PathBuf>) -> anyhow::Result<()> {
     anyhow::ensure!(
         args.package.is_some() || !args.describe.refresh_describe,
         "--refresh-describe requires a source package"
     );
-    let host = ControlHost::from_env()?;
-    let file = EnvFile::compile(&args.env)?;
-    let triple = file.triple(file.app_project(&args.app)?);
+    let host = ControlHost::from_env(None)?;
+    let document = EnvFile::compile(&args.env)?.into_app(&args.app)?;
     let digest = match args.package {
         Some(package) => {
-            let document =
-                env::analyse::select_app(&file.into_project(&triple.project)?, Some(&args.app))?;
-            let describe = args.describe.mode(false)?;
-            let published = wamn_build::source_deploy::publish_from_env(
-                &SourceBuilder {
-                    describe: Ok(describe),
-                },
+            let database_url = std::env::var("DATABASE_URL").ok();
+            let describe = args.describe.mode(database_url.as_deref(), false)?;
+            let (registry, component_base) =
+                crate::package_verbs::package_registry(registry_auth_file)?;
+            wamn_build::source_deploy::publish_from_env(
+                &SourceBuilder { describe },
                 &crate::package_verbs::package_publisher(),
-                &document,
+                &registry,
+                &component_base,
                 &package,
             )
-            .await?;
-            published.1
+            .await?
         }
         None => args
             .release
             .context("select a source package or --release")?,
     };
-    host.run(
+    deploy_release(&host, &document, &args.app, digest).await
+}
+
+pub(crate) async fn deploy_release(
+    host: &ControlHost,
+    document: &EnvDocument,
+    app: &AppName,
+    release: wamn_digest::Digest,
+) -> anyhow::Result<()> {
+    host.project(
         "app.deploy",
-        &triple,
-        json!({"release":digest,"app":args.app}),
+        &document.settings.project,
+        &document.settings.env,
+        json!({"release":release,"app":app}),
     )
     .await
 }
@@ -87,10 +96,11 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<()> {
 pub async fn rollback(args: RollbackArgs) -> anyhow::Result<()> {
     let document = EnvFile::compile(&args.env)?;
     let triple = document.triple(document.app_project(&args.app)?);
-    ControlHost::from_env()?
-        .run(
+    ControlHost::from_env(None)?
+        .project(
             "app.rollback",
-            &triple,
+            &triple.project,
+            &triple.env,
             json!({"app":args.app,"revision":args.revision}),
         )
         .await
@@ -106,7 +116,7 @@ pub async fn status(args: StatusArgs) -> anyhow::Result<()> {
             .map(|project| &project.name)
             .collect(),
     };
-    let host = ControlHost::from_env()?;
+    let host = ControlHost::from_env(None)?;
     let mut statuses = Vec::with_capacity(projects.len());
     let mut failed = false;
     for project in projects {

@@ -1,16 +1,19 @@
 {{- if .Values.control.image }}
 {{- $namespace := .Values.org }}
-{{- $name := printf "c-%s" $namespace }}
+{{- $name := required "Set controlName." .Values.controlName }}
 {{- $host := include "org.controlHost" . }}
 {{- $digest := required "Set control.image to an image pinned by digest when publishing its route." (regexFind "sha256:[a-f0-9]{64}$" .Values.control.image) }}
-{{- $account := printf "wamn-control-%s" $namespace }}
+{{- $account := required "Set controlAccount." .Values.controlAccount }}
 {{- $configuration := .Values.control.configuration }}
 {{- $_ := required "Set control.configuration.identity_issuer to the platform identity issuer." $configuration.identity_issuer }}
 {{- $_ := required "Set control.configuration.nats_url to the platform NATS address." $configuration.nats_url }}
-{{- $settings := merge (dict "public_origin" (printf "https://%s" $host)) $configuration | toJson }}
 {{- $database := $configuration.database }}
-{{- $login := required "Set control.configuration.database.credentials.name." $database.credentials.name }}
+{{- $databaseRoot := "/etc/wamn/db" }}
+{{- $login := include "org.controlLoginSecret" . }}
+{{- $_ := set $database.credentials "name" $login }}
+{{- $_ := set $database "credential_root" $databaseRoot }}
 {{- $ca := required "Set control.configuration.database.server_ca.name." $database.server_ca.name }}
+{{- $settings := merge (dict "public_origin" (printf "https://%s" $host)) $configuration | toJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,6 +43,9 @@ spec:
       labels: {app.kubernetes.io/name: {{ $name }}, app.kubernetes.io/component: wamn-control}
       annotations:
         checksum/settings: {{ $settings | sha256sum | quote }}
+        {{- with .Values.control.credentialJobUid }}
+        wamn.dev/control-credential-job: {{ . | quote }}
+        {{- end }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -60,15 +66,15 @@ spec:
               drop: [ALL]
           image: {{ .Values.control.image | quote }}
           resources: {{- toYaml .Values.control.resources | nindent 12 }}
-          args: [--settings, /etc/wamn/control/settings.json, platform]
+          args: [platform]
           ports: [{name: http, containerPort: 8080}]
           env:
             - {name: DOCKER_CONFIG, value: /credentials/registry}
           volumeMounts:
             - {name: configuration, mountPath: /etc/wamn/control, readOnly: true}
             - {name: work, mountPath: /work}
-            - {name: database, mountPath: /etc/wamn/db, readOnly: true}
-            - {name: identity-ca, mountPath: /etc/identity-ca, readOnly: true}
+            - {name: database, mountPath: {{ $databaseRoot | quote }}, readOnly: true}
+            - {name: identity-ca, mountPath: "/etc/identity-ca", readOnly: true}
             - {name: identity-token, mountPath: /var/run/secrets/wamn-identity, readOnly: true}
             - {name: registry, mountPath: /credentials/registry, readOnly: true}
       volumes:
@@ -88,7 +94,10 @@ spec:
                   name: {{ $ca | quote }}
                   items:
                     - {key: ca.crt, path: {{ printf "%s/ca.crt" $login | quote }}}
-        - {name: identity-ca, configMap: {name: identity-ca}}
+        - name: identity-ca
+          configMap:
+            name: identity-ca
+            items: [{key: ca.crt, path: "ca.crt"}]
         - name: identity-token
           projected:
             sources:
@@ -109,6 +118,8 @@ kind: Service
 metadata:
   name: {{ $name }}-http
   namespace: {{ $namespace | quote }}
+  labels:
+    wamn.dev/web-release: "true"
   annotations:
     wamn.dev/web-release: {{ dict "digest" $digest "platformUi" .Values.control.platformUi | toJson | quote }}
 spec:

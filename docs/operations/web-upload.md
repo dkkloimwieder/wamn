@@ -13,13 +13,14 @@ It does not build files or change edge routing.
 First, run `wamn build` for that package to generate its contract and client bindings.
 Run `pnpm install` at the repository root before the web build.
 Set `PACKAGE_DIR` to the application source directory.
+Set `WAMN_REGISTRY` to the org registry origin.
+Set `WAMN_REGISTRY_AUTH_FILE` to the credential file path.
+If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
 Run these commands from the repository root.
 
 ```bash
 wamn web build --package "$PACKAGE_DIR"
-wamn web push --package "$PACKAGE_DIR" \
-  --artifact-base registry.example/wamn/packages \
-  --registry-auth-file /path/to/dockerconfig.json
+wamn web push --package "$PACKAGE_DIR"
 ```
 
 The build writes `apps/target/wamn/<package>/web-artifact/dist/` and `web.json` beside it.
@@ -45,13 +46,13 @@ The OCI artifact type is `application/vnd.wamn.web.v1`.
 The layer media type is `application/vnd.wamn.web.v1.tar`, and the configuration is the OCI empty JSON object.
 The artifact digest is the SHA-256 of the canonical OCI image manifest.
 
-The tag is `<package id>-web-<web version>` under `--artifact-base`.
+The tag is `<package id>-web-<web version>` in `<org-origin>/wamn/packages`.
 The package id comes from `web.json`'s `package`, and the web version comes from its `version`.
 An existing tag with the same digest returns `AlreadyPresent` without writes.
 An existing tag with different content refuses and names the tag and both digests.
 For a UI change, change only the version in `web/package.json` to an unused web version before the build.
 The push uses the existing registry client and Docker credential reader.
-The registry arguments match `apply-package`: `--artifact-base`, `--registry-auth-file`, `--insecure-registry`, and repeatable `--oci-ca-path`.
+The client uses plain HTTP for loopback addresses.
 For an anonymous push, the credential file must explicitly contain `{"auths":{"<registry>":{}}}`.
 
 `wamn web upload --platform-ui` pulls the separate platform UI artifact by digest.
@@ -61,15 +62,15 @@ For an anonymous push, the credential file must explicitly contain `{"auths":{"<
 The [wamn binary](../../services/cli/src/bin/wamn.rs) exposes these two forms:
 
 ```text
-wamn web upload --web sha256:<64 lowercase hex digits> --bucket <bucket URL> --artifact-base <registry/repository> --registry-auth-file <file>
-wamn web upload --platform-ui sha256:<64 lowercase hex digits> [--bucket <bucket URL>] --artifact-base <registry/repository> --registry-auth-file <file>
+wamn web upload --web sha256:<64 lowercase hex digits> --bucket <bucket URL>
+wamn web upload --platform-ui sha256:<64 lowercase hex digits> --bucket <bucket URL>
 ```
 
 | Input | Package clients | Platform UI |
 | --- | --- | --- |
 | `--web` | Required digest of the web artifact | Refused |
-| Registry arguments | Same arguments as `web push`, required | Same arguments, required |
-| `--bucket` | Required | Defaults to `gs://wamn-dev-web` |
+| `WAMN_REGISTRY` | Org registry origin | Platform registry origin |
+| `--bucket` | Required | Required |
 | `--platform-ui` | Omit | Required digest of the platform UI artifact |
 
 A bucket URL uses `s3://<bucket>[/<prefix>]` or `gs://<bucket>[/<prefix>]`.
@@ -84,17 +85,18 @@ The upload does not create the bucket or grant public access.
 
 Use the `platformUi` manifest digest from the prepared chart's `values.yaml`.
 The platform build publishes this artifact in `<registry>/wamn/platform-ui`.
+Set `WAMN_REGISTRY` to the platform registry origin used for publication.
+Use the explicit registry host as the key in the credential file.
+If the origin is a bare Docker Hub namespace, use `docker.io` as the key.
 Supply registry credentials and bucket credentials to the upload process.
 The upload needs no checkout, chart directory, pnpm installation, or local build output.
 
 ```bash
-wamn web upload --platform-ui sha256:<64 lowercase hex digits> \
-  --artifact-base registry.example/wamn/platform-ui \
-  --registry-auth-file /path/to/dockerconfig.json
+wamn web upload --platform-ui sha256:<64 lowercase hex digits> --bucket gs://example-web
 ```
 
-The default bucket is `gs://wamn-dev-web`.
-For another bucket or prefix, pass `--bucket gs://example-web/prefix`.
+Use the bucket from your installation values.
+For a prefix, pass a bucket URL such as `gs://example-web/prefix`.
 The destination is `<prefix>/platform-ui/sha256-<hex>/`.
 The artifact contains UI files and UI metadata only.
 The uploader makes sure that the manifest and tar layer match their digests before any bucket write.
@@ -113,9 +115,7 @@ Use the same artifact repository and registry credentials as `wamn web push`:
 
 ```bash
 wamn web upload --web sha256:<64 lowercase hex digits> \
-  --bucket gs://example-web/prefix \
-  --artifact-base registry.example/wamn/packages \
-  --registry-auth-file /path/to/dockerconfig.json
+  --bucket gs://example-web/prefix
 ```
 
 The uploader makes sure that the manifest and tar layer match their digests before any bucket write.

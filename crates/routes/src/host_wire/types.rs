@@ -1,6 +1,6 @@
 //! Native input and outcome values for the route table.
 
-use super::{ConnectionSummary, nullable};
+use super::{ConnectionSummary, nullable, present};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,12 +15,28 @@ pub struct ConnectionListResult {
     pub connections: Vec<ConnectionSummary>,
 }
 
+/// Query fields that accompany a streamed file upload.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilePutRequest {
+    pub binding: wamn_package::canonical_name::CanonicalName,
+    pub name: String,
+}
+
+/// The file created by a streamed upload.
+#[derive(Debug, Serialize)]
+pub struct FilePutResult {
+    pub file_id: String,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileDeleteRequest {
-    pub app: String,
-    pub file_id: String,
-    pub binding: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
+    pub file_id: uuid::Uuid,
+    #[schemars(with = "String")]
+    pub binding: wamn_package::canonical_name::CanonicalName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -29,21 +45,33 @@ pub struct FileDeleteResult {
     pub file_id: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum FileExposeRequestExposure {
-    #[serde(rename = "private")]
     Private,
     App,
-    #[serde(rename = "public")]
     Public,
+}
+
+impl FileExposeRequestExposure {
+    /// The value stored in the file catalog.
+    pub fn literal(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::App => "app",
+            Self::Public => "public",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileExposeRequest {
-    pub app: String,
-    pub file_id: String,
-    pub binding: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
+    pub file_id: uuid::Uuid,
+    #[schemars(with = "String")]
+    pub binding: wamn_package::canonical_name::CanonicalName,
     pub exposure: FileExposeRequestExposure,
 }
 
@@ -59,46 +87,41 @@ pub struct FileExposeResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileGetRequest {
-    pub app: String,
-    pub file_id: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FilePutRequest {
-    pub app: String,
-    pub binding: String,
-    pub name: String,
-    pub media_type: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
+    pub file_id: uuid::Uuid,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NumberCounterSetRequest {
-    pub app: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
     pub sequence: String,
     pub counter: String,
     pub key: String,
-    pub value: String,
+    pub value: i64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NumberCounterSetResult {
-    pub value: String,
+    pub value: i64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionGrantRequest {
     pub role: String,
-    pub operation: String,
+    #[schemars(with = "String")]
+    pub operation: wamn_package::canonical_name::CanonicalName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionGrantResult {
-    pub rows_added: i32,
+    #[schemars(with = "i32")]
+    pub rows_added: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -199,7 +222,8 @@ pub struct UserRoleGrantRequest {
         pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     ))]
     #[schemars(title = "User")]
-    pub user_id: String,
+    #[schemars(with = "String")]
+    pub user_id: wamn_principal::PrincipalId,
     #[schemars(title = "Role")]
     pub role: String,
 }
@@ -233,7 +257,8 @@ pub struct WorkflowAuthorResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDisableRequest {
-    pub workflow_id: String,
+    #[schemars(with = "String")]
+    pub workflow_id: wamn_package::canonical_name::CanonicalName,
     pub version: i32,
 }
 
@@ -248,10 +273,12 @@ pub enum WorkflowRunAs {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowRunRequest {
-    pub workflow_id: String,
+    #[schemars(with = "String")]
+    pub workflow_id: wamn_package::canonical_name::CanonicalName,
     pub run_as: WorkflowRunAs,
     pub input_json: Value,
-    pub idempotency_key: String,
+    #[schemars(with = "String")]
+    pub idempotency_key: wamn_package::canonical_name::CanonicalName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -267,8 +294,9 @@ pub struct ApiServiceCreateRequest {
     pub env: String,
     pub name: String,
     pub display_name: String,
-    pub roles: Value,
-    pub lifetime_seconds: String,
+    #[schemars(with = "Vec<String>")]
+    pub roles: Vec<wamn_role::RoleName>,
+    pub lifetime_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -284,12 +312,16 @@ pub struct ApiServiceCreateResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppDeployRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(title = "Release digest")]
-    pub release: String,
+    #[schemars(with = "String")]
+    pub release: wamn_digest::Digest,
     #[schemars(title = "Application")]
-    pub app: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -301,10 +333,13 @@ pub struct AppDeployResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppRollbackRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(title = "Application")]
-    pub app: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
     #[schemars(title = "Revision")]
     pub revision: Option<std::num::NonZeroU32>,
 }
@@ -312,24 +347,31 @@ pub struct AppRollbackRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppStopRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(title = "Application")]
-    pub app: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CaptureGapCloseRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionAuthorizeRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
 }
 
@@ -342,17 +384,22 @@ pub struct ConnectionAuthorizeResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionCopyRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
-    pub source_env: String,
+    #[schemars(with = "String")]
+    pub source_env: wamn_registry::EnvName,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionActivateRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
     pub credential: Option<String>,
 }
@@ -369,8 +416,10 @@ pub struct ConnectionStatusResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionSetCredentialRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
     pub credential: String,
 }
@@ -378,8 +427,10 @@ pub struct ConnectionSetCredentialRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionTestRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
     pub parameters: Value,
     #[schemars(schema_with = "nullable::<String>")]
@@ -391,8 +442,10 @@ pub struct ConnectionTestRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionWriteRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub name: String,
     #[schemars(schema_with = "nullable::<String>")]
     pub authority: Option<String>,
@@ -408,10 +461,18 @@ pub struct ConnectionWriteRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControlMineRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "i32")]
     pub limit: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "String")]
     pub cursor: Option<String>,
 }
@@ -471,8 +532,6 @@ pub struct EnvConfigureRequest {
     pub project: String,
     pub env: String,
     pub document: Value,
-    #[schemars(schema_with = "nullable::<bool>")]
-    pub disposable: Option<bool>,
     #[schemars(schema_with = "nullable::<String>")]
     pub app: Option<String>,
 }
@@ -482,17 +541,27 @@ pub struct EnvConfigureRequest {
 pub struct ProjectEnvDeactivateRequest {
     pub project: String,
     pub env: String,
+    #[serde(default)]
     pub data: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnvListRequest {
-    pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "i32")]
     pub limit: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "String")]
     pub cursor: Option<String>,
 }
@@ -526,8 +595,10 @@ pub struct EnvListResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnvOperationStatusRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     pub job: String,
 }
 
@@ -554,9 +625,9 @@ pub struct EnvStatusResultRollout {
 #[serde(deny_unknown_fields)]
 pub struct EnvStatusResultWorkloadCondition {
     #[schemars(title = "Condition")]
-    pub r#type: Value,
+    pub r#type: String,
     #[schemars(title = "State")]
-    pub status: Value,
+    pub status: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -609,7 +680,8 @@ pub struct ExternalSystemListResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationTypeListRequest {
-    pub project: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -649,14 +721,27 @@ pub struct MemberGrantResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MemberListRequest {
-    pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "i32")]
     pub limit: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "String")]
     pub cursor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "String")]
     pub env: Option<String>,
 }
@@ -715,9 +800,10 @@ pub struct OrgAdminGrantResult {
 pub struct PatIssueRequest {
     pub project: String,
     pub env: String,
-    pub principal_id: String,
+    #[schemars(with = "String")]
+    pub principal_id: wamn_principal::PrincipalId,
     pub label: String,
-    pub lifetime_seconds: String,
+    pub lifetime_seconds: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -725,7 +811,8 @@ pub struct PatIssueRequest {
 pub struct PatListRequest {
     pub project: String,
     pub env: String,
-    pub principal_id: String,
+    #[schemars(with = "String")]
+    pub principal_id: wamn_principal::PrincipalId,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -740,18 +827,6 @@ pub struct PatRevokeRequest {
     pub project: String,
     pub env: String,
     pub token_prefix: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PlatformSchemaRequest {
-    pub target: String,
-    pub projects: Value,
-    #[schemars(schema_with = "nullable::<String>")]
-    pub org: Option<String>,
-    #[schemars(schema_with = "nullable::<String>")]
-    pub env: Option<String>,
-    pub apply: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -778,8 +853,17 @@ pub struct ProjectAdminGrantResult {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ProjectListResultProject {
+    #[schemars(with = "String")]
+    pub name: wamn_registry::ProjectId,
+    #[schemars(title = "State")]
+    pub active: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectListResult {
-    pub projects: Vec<EnvListResultEnv>,
+    pub projects: Vec<ProjectListResultProject>,
     #[schemars(schema_with = "nullable::<String>")]
     pub next_cursor: Option<String>,
     #[schemars(schema_with = "nullable::<i32>")]
@@ -789,12 +873,16 @@ pub struct ProjectListResult {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaDiffRequest {
-    pub project: String,
-    pub env: String,
+    #[schemars(with = "String")]
+    pub project: wamn_registry::ProjectId,
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
     #[schemars(title = "Application")]
-    pub app: String,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
     #[schemars(title = "Release digest")]
-    pub release: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub release: Option<wamn_digest::Digest>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -900,4 +988,67 @@ pub struct UserListResult {
     pub next_cursor: Option<String>,
     #[schemars(schema_with = "nullable::<i32>")]
     pub total: Option<i32>,
+}
+
+/// Read one user's access, with optional project scope and paging.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessRequest {
+    #[schemars(with = "String")]
+    pub principal_id: wamn_principal::PrincipalId,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub project: Option<wamn_registry::ProjectId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "i32")]
+    pub limit: Option<i32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub cursor: Option<String>,
+}
+
+/// An environment and the user's effective membership in it.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessEnv {
+    pub name: String,
+    pub state: EnvListResultEnvState,
+    pub member: bool,
+}
+
+/// The user's access in a project the caller can administer.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessProject {
+    pub project: String,
+    pub state: EnvListResultEnvState,
+    pub project_admin: bool,
+    pub envs: Vec<UserAccessEnv>,
+}
+
+/// The addressed user and one page of projects in the caller's scope.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserAccessResult {
+    #[schemars(schema_with = "nullable::<UserListResultUser>")]
+    pub user: Option<UserListResultUser>,
+    pub projects: Vec<UserAccessProject>,
+    #[schemars(schema_with = "nullable::<String>")]
+    pub next_cursor: Option<String>,
+    #[schemars(schema_with = "nullable::<i32>")]
+    pub total: Option<i32>,
+    /// A change in org admin authority resets the project page.
+    pub restarted: bool,
 }

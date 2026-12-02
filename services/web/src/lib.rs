@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::poll_fn;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,18 +11,17 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty, Full, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
 use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
 use hyper::service::service_fn;
 use hyper::{Method, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-#[cfg(test)]
-use tokio::sync::RwLock;
+use tokio::sync::Semaphore;
 use tower_service::Service;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
@@ -30,9 +29,14 @@ use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{name::valid_resource_segment, platform_domain::PlatformDomain};
 
 const LISTEN_PORT: u16 = 8080;
+const MAX_CONNECTIONS: usize = 256;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
+// Leave time for routing and for the host's 30-second execution deadline.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
@@ -214,17 +218,11 @@ type TlsConnector = hyper_rustls::HttpsConnector<HttpConnector>;
 #[derive(Clone)]
 struct Connector {
     tls: TlsConnector,
-    #[cfg(test)]
-    test_address: Option<SocketAddr>,
 }
 
 impl Connector {
     fn new(tls: TlsConnector) -> Self {
-        Self {
-            tls,
-            #[cfg(test)]
-            test_address: None,
-        }
+        Self { tls }
     }
 }
 
@@ -239,13 +237,6 @@ impl Service<Uri> for Connector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         let mut connector = self.tls.clone();
-        #[cfg(test)]
-        let uri = match self.test_address {
-            Some(address) => format!("http://{address}")
-                .parse()
-                .expect("test socket URI"),
-            None => uri,
-        };
         Box::pin(async move {
             let mut retries = CONNECT_RETRIES;
             loop {
@@ -366,9 +357,9 @@ async fn respond(
     releases: &Releases,
     proxy: &Proxy,
     identity_password_url: &str,
-    peer: std::net::IpAddr,
+    peer: IpAddr,
     trusted_proxy_hops: usize,
-    mut request: hyper::Request<hyper::body::Incoming>,
+    request: hyper::Request<hyper::body::Incoming>,
 ) -> anyhow::Result<Response<ProxyBody>> {
     if request.uri().path() == "/healthz" {
         return Ok(boxed(empty(StatusCode::OK)));
@@ -407,81 +398,109 @@ async fn respond(
         public_path
     };
     let api_request = path.starts_with("/api/");
-    let password_request = route.mount.is_none() && path.starts_with("/password/");
-    if let Some(mut upstream_path) = upstream_path(path, route.release.app.as_ref()) {
-        let password_route = browser_session::password_route(&request);
-        if let Some(query) = query {
-            upstream_path.push('?');
-            upstream_path.push_str(query);
-        }
-        *request.uri_mut() = if password_request {
-            format!(
-                "{}{upstream_path}",
-                identity_password_url.trim_end_matches('/')
-            )
-        } else {
-            format!("http://{}{upstream_path}", route.upstream_host)
-        }
-        .parse()?;
-        let address =
-            if trusted_proxy_hops == 0 || !request.headers().contains_key("x-forwarded-for") {
-                peer
-            } else {
-                let address = request
-                    .headers()
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .rev()
-                    .flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b','))
-                    .nth(trusted_proxy_hops - 1)
-                    .context("forwarded client address is absent from the trusted proxy chain")?;
-                std::str::from_utf8(address)?
-                    .trim()
-                    .parse::<std::net::IpAddr>()?
-            };
-        let mut request =
-            match browser_session::forward(request, password_route, password_request).await {
-                Ok(request) => request,
-                Err(status) => return Ok(boxed(empty(status))),
-            };
-        request
-            .headers_mut()
-            .insert("x-forwarded-for", address.to_string().parse()?);
-        // Upstream ingress does not retire pooled connections when its host drains.
-        // Select a current Service endpoint for each request, without replaying it.
-        request.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
-        let upstream_host = if password_request {
-            request
-                .uri()
-                .authority()
-                .context("identity authority")?
-                .as_str()
-        } else if route.mount.is_some() {
-            &route.upstream_host
-        } else {
-            &host
-        };
-        let upstream_host = upstream_host.parse()?;
-        request.headers_mut().insert(HOST, upstream_host);
-        let mut response = proxy.client.request(request).await?;
-        remove_hop_headers(response.headers_mut());
-        if password_request {
-            return browser_session::respond(password_route, response).await;
-        }
-        if let Some(location) = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|location| public_location(location, &route, api_request))
-        {
-            response.headers_mut().insert(LOCATION, location.parse()?);
-        }
-        return Ok(response.map(http_body_util::BodyExt::boxed_unsync));
+    if let Some(upstream_path) = upstream_path(path, route.release.app.as_ref()) {
+        return proxy_upstream(
+            &route,
+            request,
+            proxy,
+            &host,
+            (peer, trusted_proxy_hops),
+            (upstream_path, api_request),
+            identity_password_url,
+        )
+        .await;
     }
     Ok(boxed(web.answer(&route, path, request.method()).await?))
+}
+
+fn client_address(
+    headers: &hyper::HeaderMap,
+    peer: IpAddr,
+    trusted_proxy_hops: usize,
+) -> anyhow::Result<IpAddr> {
+    if trusted_proxy_hops == 0 || !headers.contains_key("x-forwarded-for") {
+        return Ok(peer);
+    }
+    let address = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b','))
+        .nth(trusted_proxy_hops - 1)
+        .context("forwarded client address is absent from the trusted proxy chain")?;
+    Ok(std::str::from_utf8(address)?.trim().parse()?)
+}
+
+async fn proxy_upstream(
+    route: &LiveRelease,
+    mut request: hyper::Request<hyper::body::Incoming>,
+    proxy: &Proxy,
+    public_host: &str,
+    (peer, trusted_proxy_hops): (IpAddr, usize),
+    (mut upstream_path, api_request): (String, bool),
+    identity_password_url: &str,
+) -> anyhow::Result<Response<ProxyBody>> {
+    let password_request = route.mount.is_none() && request.uri().path().starts_with("/password/");
+    let password_route = browser_session::password_route(&request);
+    if let Some(query) = request.uri().query() {
+        upstream_path.push('?');
+        upstream_path.push_str(query);
+    }
+    *request.uri_mut() = if password_request {
+        format!(
+            "{}{upstream_path}",
+            identity_password_url.trim_end_matches('/')
+        )
+    } else {
+        format!("http://{}{upstream_path}", route.upstream_host)
+    }
+    .parse()?;
+    let address = client_address(request.headers(), peer, trusted_proxy_hops)?;
+    let mut request =
+        match browser_session::forward(request, password_route, password_request).await {
+            Ok(request) => request,
+            Err(status) => return Ok(boxed(empty(status))),
+        };
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", address.to_string().parse()?);
+    // Upstream ingress does not retire pooled connections when its host drains.
+    // Select a current Service endpoint for each request, without replaying it.
+    request.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    let upstream_host = if password_request {
+        request
+            .uri()
+            .authority()
+            .context("identity authority")?
+            .as_str()
+    } else if route.mount.is_some() {
+        &route.upstream_host
+    } else {
+        public_host
+    };
+    let upstream_host = upstream_host.parse()?;
+    request.headers_mut().insert(HOST, upstream_host);
+    let mut response =
+        match tokio::time::timeout(PROXY_TIMEOUT, proxy.client.request(request)).await {
+            Ok(response) => response?,
+            Err(_) => return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT))),
+        };
+    remove_hop_headers(response.headers_mut());
+    if password_request {
+        return browser_session::respond(password_route, response).await;
+    }
+    if let Some(location) = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| public_location(location, route, api_request))
+    {
+        response.headers_mut().insert(LOCATION, location.parse()?);
+    }
+    Ok(response.map(http_body_util::BodyExt::boxed_unsync))
 }
 
 fn response_headers(headers: &mut hyper::HeaderMap) {
@@ -514,9 +533,9 @@ fn proxy(ca: &[u8]) -> anyhow::Result<Proxy> {
     let connector =
         http_transport::tls_connector(tls, connector, Schemes::HttpAndHttps, Protocols::Http1);
     Ok(Proxy {
-        client: http_transport::client(Connector::new(connector), |builder| {
-            builder.retry_canceled_requests(false);
-        }),
+        client: Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(Connector::new(connector)),
     })
 }
 
@@ -571,6 +590,7 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     let identity_password_url: Arc<str> = config.identity_password_url.into();
     let trusted_proxy_hops = config.trusted_proxy_hops;
     let mut tasks = tokio::task::JoinSet::new();
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let routes = releases.watch();
     tokio::pin!(routes);
     loop {
@@ -578,11 +598,23 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
             () = &mut routes => unreachable!("Route watches run until shutdown"),
             signal = tokio::signal::ctrl_c() => { signal?; break; }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+            (accepted, permit) = async {
+                let permit = Arc::clone(&permits).acquire_owned().await
+                    .expect("the connection limit stays open while the server runs");
+                (listener.accept().await, permit)
+            } => {
+                let (stream, peer) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not accept web connection");
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                };
                 let identity_password_url = Arc::clone(&identity_password_url);
                 let (web, releases, proxy) = (Arc::clone(&web), Arc::clone(&releases), Arc::clone(&proxy));
                 tasks.spawn(async move {
+                    let _permit = permit;
                     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                         let identity_password_url = Arc::clone(&identity_password_url);
                         let (web, releases, proxy) = (Arc::clone(&web), Arc::clone(&releases), Arc::clone(&proxy));
@@ -598,7 +630,10 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
                             Ok::<_, Infallible>(response)
                         }
                     });
-                    if let Err(error) = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).await {
+                    if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .serve_connection(TokioIo::new(stream), service).await {
                         tracing::debug!(%error, "web connection closed");
                     }
                 });
@@ -609,68 +644,10 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Require the index and configuration of every web bundle, and probe each bundle's app API.
-///
-/// # Errors
-/// Returns an error naming the host and path if a response is not successful.
-pub async fn probe(path: &Path) -> anyhow::Result<()> {
-    let config: WebConfig = serde_json::from_slice(&std::fs::read(path)?)?;
-    let releases = Releases::new(KubernetesApi::in_cluster()?, config.platform_domain);
-    let client: Client<HttpConnector, Empty<Bytes>> = http_transport::http_client();
-    for (host, rows) in releases.list().await? {
-        for row in rows {
-            if web_root(&row).is_none() {
-                continue;
-            }
-            let mount = row.mount.as_deref().unwrap_or("/");
-            let pages = [
-                (Method::GET, mount.to_owned()),
-                (Method::GET, format!("{mount}config.json")),
-            ];
-            let health = row
-                .mount
-                .as_ref()
-                .map(|mount| (Method::HEAD, format!("{mount}api/health")));
-            for (method, path) in pages.into_iter().chain(health) {
-                let health = method == Method::HEAD;
-                let request = hyper::Request::builder()
-                    .method(method)
-                    .uri(format!("http://127.0.0.1:{LISTEN_PORT}{path}"))
-                    .header(HOST, &host)
-                    .body(Empty::new())?;
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    let response = client.request(request).await?;
-                    ensure!(
-                        response.status() == StatusCode::OK
-                            || (health && response.status().is_success()),
-                        "web probe {host}{path}: {}",
-                        response.status()
-                    );
-                    response.into_body().collect().await?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await
-                .with_context(|| format!("web probe {host}{path} timed out"))??;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-async fn wait_for_route(releases: &Releases, host: &str, path: &str) {
-    while matches!(releases.route(host, path).await, RouteLookup::Loading) {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(matches!(
-        releases.route(host, path).await,
-        RouteLookup::Found(_)
-    ));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Empty;
     use object_store::memory::InMemory;
 
     fn row(digit: char) -> LiveRelease {
@@ -829,7 +806,8 @@ mod tests {
         );
         let web = Web { store: None };
         let proxy = Proxy {
-            client: http_transport::client(Connector::new(native_connector().unwrap()), |_| {}),
+            client: Client::builder(TokioExecutor::new())
+                .build(Connector::new(native_connector().unwrap())),
         };
         let (front, back) = tokio::io::duplex(4096);
         let mut tasks = tokio::task::JoinSet::new();

@@ -4,7 +4,7 @@
 //! Shared host rollout and project-owned workload conditions come from Kubernetes.
 //! Workload annotations give the package digest and content revision.
 //! Application history remains in Helm, independently of runtime placement.
-use k8s_openapi::api::{apps::v1::Deployment, core::v1::Pod};
+use k8s_openapi::api::apps::v1::Deployment;
 use kube::{
     Api,
     api::{DynamicObject, ListParams},
@@ -15,12 +15,12 @@ use wamn_routes::host_wire::EnvStatusResult;
 
 /// Read runtime status through the control pod's Kubernetes ServiceAccount.
 pub(crate) async fn read(
+    api: &KubernetesApi,
     namespace: &str,
     org: &wamn_registry::OrgId,
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
 ) -> anyhow::Result<EnvStatusResult> {
-    let api = KubernetesApi::in_cluster()?;
     let params = ListParams::default();
     let deployments = Api::<Deployment>::namespaced(api.client(), namespace);
     let deployments = tokio::time::timeout(
@@ -34,16 +34,6 @@ pub(crate) async fn read(
         workload_api.list(&params),
     )
     .await??;
-    // Keep the Pod permission check in the status read.
-    let pods = Api::<Pod>::namespaced(api.client(), namespace);
-    drop(
-        tokio::time::timeout(
-            wamn_kubernetes_client::client::REQUEST_TIMEOUT,
-            pods.list(&params),
-        )
-        .await??,
-    );
-
     let deployments = deployments.items.iter().map(|deployment| {
         let env = deployment
             .spec

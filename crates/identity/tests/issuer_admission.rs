@@ -6,7 +6,7 @@ use wamn_identity_protocol::PlatformComponent;
 use wamn_test_infrastructure::containers::start_postgres;
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn admission_stamps_every_bucket_as_the_platform_principal() {
     let postgres = start_postgres().await.unwrap();
     let database = wamn_test_infrastructure::identity::system(&postgres).await;
@@ -26,7 +26,12 @@ async fn admission_stamps_every_bucket_as_the_platform_principal() {
             );
         }
     }
-    let actor = PlatformComponent::IdentityService.principal_id();
+    let actor = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut client,
+        &PlatformComponent::IdentityService.principal_name(),
+    )
+    .await
+    .unwrap();
     wamn_test_infrastructure::record_history::assert_stamp(
         &mut client,
         "identity.password_attempt",
@@ -53,20 +58,25 @@ async fn admission_stamps_every_bucket_as_the_platform_principal() {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn password_exchange_requires_current_org_membership() {
     use std::io::Write as _;
 
     use sqlx::Connection as _;
-    use wamn_identity::identity::{create_user, org, password, session_keys};
+    use wamn_identity::identity::{create_or_reuse_user, password, session_keys};
     use wamn_identity::password::{Password, password_work};
     use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure};
+    use wamn_identity::session_token;
     use wamn_test_infrastructure::identity as fixture;
 
-    let postgres = start_postgres().await.unwrap();
-    let database = fixture::system(&postgres).await;
-    let mut admin = wamn_postgres::connect(database.as_str()).await.unwrap();
-    let owner = PlatformComponent::Provisioning.principal_id();
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let mut admin = system.admin().await.unwrap();
+    let owner = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut admin,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await
+    .unwrap();
     let org = "session-test".parse().unwrap();
     let email = "alice@example.invalid";
     let passphrase = || Password::new("warehouse session fixture password".to_owned()).unwrap();
@@ -78,22 +88,18 @@ async fn password_exchange_requires_current_org_membership() {
         .execute(&mut *setup)
         .await
         .unwrap();
-    let principal = create_user(&mut setup, email, email, "Alice")
+    let principal = create_or_reuse_user(&mut setup, email, "Alice")
         .await
-        .unwrap();
+        .unwrap()
+        .principal_id;
     setup.commit().await.unwrap();
 
     let work = password_work();
-    let invitation = password::issue_invitation(&mut admin, &owner, principal.id())
-        .await
-        .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-    ))
-    .execute(&mut admin)
-    .await
-    .unwrap();
-    let mut client = wamn_postgres::connect(database.as_str()).await.unwrap();
+    let invitation =
+        password::issue_invitation(&mut admin, PlatformComponent::Provisioning, &principal)
+            .await
+            .unwrap();
+    let mut client = system.admin().await.unwrap();
     sqlx::raw_sql("SET ROLE wamn_identity_issuer")
         .execute(&mut client)
         .await
@@ -101,7 +107,7 @@ async fn password_exchange_requires_current_org_membership() {
     Issuer(&mut client)
         .enroll(
             &work,
-            principal.id(),
+            &principal,
             invitation.secret(),
             passphrase(),
             &mut Event::new(
@@ -122,7 +128,7 @@ async fn password_exchange_requires_current_org_membership() {
     let exchange = || Exchange {
         issuer,
         audience: &audience,
-        started_at: session_exchange::unix_seconds().unwrap(),
+        started_at: session_token::unix_seconds().unwrap(),
         envelope: &envelope,
     };
 
@@ -148,7 +154,7 @@ async fn password_exchange_requires_current_org_membership() {
     let persisted = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM identity.password_login WHERE principal_id = $1)",
     )
-    .bind(uuid::Uuid::from(*principal.id()))
+    .bind(uuid::Uuid::from(principal))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -157,10 +163,38 @@ async fn password_exchange_requires_current_org_membership() {
     let mut setup = fixture::transaction(&mut admin, &owner, "wamn:provisioning")
         .await
         .unwrap();
-    org::activate_org_membership(&mut setup, principal.id(), &org)
+    sqlx::query("INSERT INTO identity.org_membership (principal_id, org) VALUES ($1, $2)")
+        .bind(uuid::Uuid::from(principal))
+        .bind(org.as_str())
+        .execute(&mut *setup)
         .await
         .unwrap();
     setup.commit().await.unwrap();
+
+    let set_activity = async |admin: &mut sqlx::PgConnection, active| {
+        let mut setup = fixture::transaction(admin, &owner, "wamn:provisioning")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE registry.org SET active = $2 WHERE id = $1")
+            .bind(org.as_str())
+            .bind(active)
+            .execute(&mut *setup)
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+    };
+    set_activity(&mut admin, false).await;
+    let result = session_exchange::login(
+        &mut Issuer(&mut client),
+        exchange(),
+        &work,
+        email,
+        passphrase(),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(ExchangeFailure::Unauthorized)));
+    set_activity(&mut admin, true).await;
 
     sqlx::raw_sql("ALTER POLICY issuer_append ON identity.authentication_event WITH CHECK (false)")
         .execute(&mut admin)
@@ -197,7 +231,7 @@ async fn password_exchange_requires_current_org_membership() {
     )
     .await
     .unwrap();
-    assert_eq!(session.token.claims().sub, *principal.id());
+    assert_eq!(session.token.claims().sub, principal);
     assert_eq!(session.token.claims().aud, audience);
     let (outcome, principal_id, login_id, jti): (String, uuid::Uuid, String, String) =
         sqlx::query_as(
@@ -208,30 +242,25 @@ async fn password_exchange_requires_current_org_membership() {
         .await
         .unwrap();
     assert_eq!(outcome, Outcome::Succeeded.code());
-    assert_eq!(principal_id, uuid::Uuid::from(*principal.id()));
+    assert_eq!(principal_id, uuid::Uuid::from(principal));
     assert_eq!(login_id, session.renewal.login.id);
     assert_eq!(jti, session.token.claims().jti);
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn concurrent_issuer_connections_share_the_account_limit() {
-    let postgres = start_postgres().await.unwrap();
-    let database = wamn_test_infrastructure::identity::system(&postgres).await;
-    let mut admin = wamn_postgres::connect(database.as_str()).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-    ))
-    .execute(&mut admin)
-    .await
-    .unwrap();
-
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let mut admin = system.admin().await.unwrap();
+    let database =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let limit = 5;
     let mut jobs = tokio::task::JoinSet::new();
     for _ in 0..8 {
-        let url = database.to_string();
+        let url = database.clone();
         jobs.spawn(async move {
-            let mut connection = wamn_postgres::connect(&url).await.unwrap();
+            let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
             sqlx::raw_sql("SET ROLE wamn_identity_issuer")
                 .execute(&mut connection)
                 .await
@@ -254,13 +283,16 @@ async fn concurrent_issuer_connections_share_the_account_limit() {
     }
     assert_eq!(allowed, limit);
     assert_eq!(first_denial, 1);
-    let mut tx = wamn_test_infrastructure::identity::transaction(
+    let owner = wamn_test_infrastructure::identity::platform_principal_id(
         &mut admin,
-        &PlatformComponent::Provisioning.principal_id(),
-        "wamn:provisioning",
+        &PlatformComponent::Provisioning.principal_name(),
     )
     .await
     .unwrap();
+    let mut tx =
+        wamn_test_infrastructure::identity::transaction(&mut admin, &owner, "wamn:provisioning")
+            .await
+            .unwrap();
     sqlx::raw_sql("UPDATE identity.password_attempt SET started_at = clock_timestamp() - interval '60 seconds' WHERE bucket = 'race-account'")
         .execute(&mut *tx)
         .await

@@ -1,13 +1,10 @@
 //! Platform, org, and env installation workflows.
 
+use std::sync::LazyLock;
+
 mod apply;
-pub mod database_files;
-pub mod deployment;
-pub mod env;
 pub mod env_install;
-pub mod identity_role;
 pub mod install;
-mod migration_history;
 pub mod org;
 pub mod org_install;
 mod platform_database;
@@ -18,22 +15,30 @@ mod platform_sql;
 pub mod provision_org;
 pub mod provision_system;
 pub mod release_chart;
-pub mod sql;
-pub mod system_reader;
+pub(crate) mod sql;
 pub mod worker_mounts;
 
 /// Core control-database schema, applied first by a fresh bootstrap.
 ///
 /// It installs record history before identity and registry storage.
-pub const SYSTEM_SCHEMA_SQL: &str = concat!(
-    include_str!("../../../deploy/sql/record-history.sql"),
-    include_str!("../../../deploy/sql/system-schema.sql"),
-    include_str!("../../../deploy/sql/definer-privileges.sql"),
-);
+pub(crate) fn system_schema_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let immutable_trigger = include_str!("../../../deploy/sql/reject-immutable-row-change.sql")
+            .replace("__SCHEMA__", "provisioning");
+        let system_schema = include_str!("../../../deploy/sql/system-schema.sql").replace(
+            "-- Include reject-immutable-row-change.sql for provisioning.",
+            &immutable_trigger,
+        );
+        [
+            &wamn_postgres::record_history_sql(),
+            &system_schema,
+            include_str!("../../../deploy/sql/definer-privileges.sql"),
+        ]
+        .concat()
+    });
+    &SQL
+}
 
 /// Targeted connection-reader authority for control database logins.
 pub const CONTROL_PORTABLE_STORE_SQL: &str =
     include_str!("../../../deploy/sql/control-portable-store.sql");
-
-/// The declarations applied to a fresh control database, in order.
-pub const CONTROL_BOOTSTRAP_SQL: [&str; 2] = [SYSTEM_SCHEMA_SQL, CONTROL_PORTABLE_STORE_SQL];

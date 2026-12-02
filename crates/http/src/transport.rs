@@ -38,7 +38,7 @@ use wamn_connection::bound_http::Target as ConnectionTarget;
 
 use super::network_policy;
 
-// Owner-approved limits apply across bindings and credential generations.
+// These limits apply across bindings and credential generations.
 pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_HEADERS: usize = 100;
@@ -126,11 +126,15 @@ impl HttpTransport {
         })
     }
 
+    pub(crate) fn invocation(&self) -> Option<&dyn InvocationLifetime> {
+        self.invocation.as_deref()
+    }
+
     /// Send once without retaining a client or acquiring connection identity.
     pub(crate) async fn send_once(
         &self,
         decision: &AuthorityDecision,
-        mut request: Request<&[u8]>,
+        mut request: Request<Bytes>,
     ) -> Result<Response<Bytes>, TransportError> {
         let deadline = self.deadline();
         let target = target(decision, request.uri(), self.addresses)?;
@@ -163,7 +167,7 @@ impl HttpTransport {
                 u32::try_from(MAX_HEADER_BYTES).expect("32 KiB header limit fits u32"),
             )
             .build(endpoint);
-        let request = request.map(|body| Full::new(Bytes::copy_from_slice(body)));
+        let request = request.map(Full::new);
         let mut phase = Phase::AwaitingHead;
         let send = timeout_at(deadline, async {
             let response = http.request(request).await.map_err(head_error)?;

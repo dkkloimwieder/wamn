@@ -2,7 +2,7 @@
 //! operation, one claim and one sample.
 //!
 //! The loop calls as the fixed local principal that the configuration names,
-//! with the permissions of its role in the release grants (spec 4.4). Each
+//! with the permissions of its role in the release grants. Each
 //! frame gets a new sample key, which is the request id and so the caller key
 //! of its one request element. The input is `[{"request_id", "value": {"frame",
 //! "captured_at"}}]`. Calls run one at a time. A completed request element stores its
@@ -29,19 +29,13 @@ use crate::serial;
 pub struct DeviceLoop {
     task: JoinHandle<()>,
     dropped: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
 }
 
 impl DeviceLoop {
-    /// The frames that the loop dropped since start: empty, not UTF-8, or
-    /// longer than `max_frame`. A count above zero shows a misconfigured
-    /// device.
-    pub fn dropped_frames(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
-    }
-
-    /// The counter of [`Self::dropped_frames`], for the status.
-    pub(crate) fn dropped_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.dropped)
+    /// The dropped frame and failed call counters for the status socket.
+    pub(crate) fn status_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (Arc::clone(&self.dropped), Arc::clone(&self.failed))
     }
 
     /// Wait for the loop to end. A call in flight finishes first.
@@ -55,9 +49,8 @@ impl DeviceLoop {
 /// Make sure of the device of `config` against the release, open its port, and run
 /// the loop until `stopped` turns true.
 ///
-/// Refuses an attachment that the role cannot call, a graph target, a route
-/// that changes no records, and a route that names an idempotency key, since
-/// the loop keys each frame by its request id.
+/// Refuses routes outside the role's permissions, read routes, and routes
+/// with an idempotency key. The loop uses each frame's request id as its key.
 pub fn start(
     config: &DeviceConfig,
     release: &EdgeRelease,
@@ -79,22 +72,21 @@ pub fn start(
         Some(config.role.as_str().into()),
     );
     let manifest = release.release().manifest();
-    let attachment = manifest
+    let target = manifest
         .attachment(&config.attachment)
         .context("device attachment is missing")?;
-    let wamn_package::AttachmentTarget::Route {
-        component,
-        operation,
-    } = attachment.target();
     let route = manifest
-        .route(attachment.package_id(), &component, &operation)
+        .route(&target.package_id, &target.component, &target.operation)
         .context("device route is missing")?;
     let fact = release
         .components()
         .iter()
-        .find_map(|component| component.operations.get(&operation))
+        .find_map(|component| component.operations.get(&target.operation))
         .context("device operation is missing")?;
-    wamn_app::native_routes::authorize_released_operation(Some(&caller), fact)?;
+    wamn_app::native_routes::authorize_registered_operation(
+        Some(&caller),
+        fact.registered_operation.as_ref(),
+    )?;
     anyhow::ensure!(
         !route.type_.is_read(),
         "{} is a {:?} route; the device loop calls a route that changes records",
@@ -110,17 +102,20 @@ pub fn start(
     }
     let port = serial::open(&config.serial).context("open the device")?;
     let attachment = config.attachment.clone();
+    let failed = Arc::new(AtomicU64::new(0));
     let task = tokio::spawn(run(
         attachment,
         caller,
         delivery,
         samples,
         port.frames,
+        Arc::clone(&failed),
         stopped,
     ));
     Ok(DeviceLoop {
         task,
         dropped: port.dropped,
+        failed,
     })
 }
 
@@ -130,6 +125,7 @@ async fn run(
     delivery: Arc<EdgeOperation>,
     samples: SampleStore,
     mut frames: mpsc::Receiver<String>,
+    failed: Arc<AtomicU64>,
     mut stopped: watch::Receiver<bool>,
 ) {
     loop {
@@ -155,7 +151,10 @@ async fn run(
                 samples.notify_stored();
                 tracing::debug!(%sample_key, "the device call stored its sample");
             }
-            Err(error) => tracing::warn!(%sample_key, %error, "device call failed"),
+            Err(error) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%sample_key, %error, "device call failed");
+            }
         }
     }
 }

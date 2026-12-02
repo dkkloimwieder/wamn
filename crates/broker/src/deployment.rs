@@ -6,55 +6,46 @@ use async_nats::jetstream::stream::RawMessageErrorKind;
 use chrono::{DateTime, Utc};
 use std::path::Path;
 use std::time::Duration;
-use wamn_event::deploy_broker::{CA_FILE, DeploymentBroker, EventBroker};
+use tokio::time::timeout;
 use wamn_event::{SourceEvent, verified_source_event_id};
 use wamn_registry::Triple;
 
-use crate::nats::InitialConnect;
+use crate::nats::{CA_FILE, InitialConnect};
 
-#[derive(Debug)]
-pub struct NatsDeployment;
+/// Bound connection setup and stream requests under the environment lock.
+const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[async_trait::async_trait]
-impl DeploymentBroker for NatsDeployment {
-    fn credentials_inbox(&self, credentials: &str) -> anyhow::Result<String> {
-        crate::nats::credentials_inbox(credentials)
-    }
-
-    async fn provision(
-        &self,
-        url: &str,
-        credentials: &str,
-        triple: &Triple,
-        policy: &EventBroker,
-    ) -> anyhow::Result<()> {
+/// Provision the project's source stream.
+pub async fn provision(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<()> {
+    timeout(DEPLOYMENT_TIMEOUT, async {
         let broker = admin(url, credentials).await?;
-        crate::streams::provision(
-            &broker,
-            triple,
-            policy.stream_replicas,
-            Duration::from_secs(policy.dup_window_secs),
-            &[],
-        )
-        .await
-    }
+        crate::streams::provision(&broker, triple).await
+    })
+    .await
+    .with_context(|| format!("NATS deadline elapsed provisioning the source stream for {triple}"))?
+}
 
-    async fn remove(&self, url: &str, credentials: &str, stream: &str) -> anyhow::Result<bool> {
+/// Delete the stream and report whether it existed.
+pub async fn remove(url: &str, credentials: &str, stream: &str) -> anyhow::Result<bool> {
+    timeout(DEPLOYMENT_TIMEOUT, async {
         crate::streams::delete(&admin(url, credentials).await?, stream).await
-    }
+    })
+    .await
+    .with_context(|| format!("NATS deadline elapsed deleting stream {stream}"))?
+}
 
-    async fn last_capture_event(
-        &self,
-        url: &str,
-        credentials: &str,
-        stream: &str,
-        triple: &Triple,
-    ) -> anyhow::Result<Option<(u64, DateTime<Utc>)>> {
-        let broker = admin(url, credentials)
-            .await
-            .context("connect the event observer credential")?;
-        last_cdc_event(&broker, stream, &triple.project, &triple.env).await
-    }
+/// Read the LSN and commit time of the last capture event on the stream.
+pub async fn last_capture_event(
+    url: &str,
+    credentials: &str,
+    stream: &str,
+    triple: &Triple,
+) -> anyhow::Result<Option<(u64, DateTime<Utc>)>> {
+    let broker = timeout(DEPLOYMENT_TIMEOUT, admin(url, credentials))
+        .await
+        .context("NATS deadline elapsed connecting the event observer")?
+        .context("connect the event observer credential")?;
+    last_cdc_event(&broker, stream, &triple.project, &triple.env).await
 }
 
 async fn admin(url: &str, credentials: &str) -> anyhow::Result<async_nats::jetstream::Context> {
@@ -72,9 +63,9 @@ async fn last_cdc_event(
     project: &wamn_registry::ProjectId,
     env: &wamn_registry::EnvName,
 ) -> anyhow::Result<Option<(u64, DateTime<Utc>)>> {
-    let source = broker
-        .get_stream(stream)
+    let source = timeout(DEPLOYMENT_TIMEOUT, broker.get_stream(stream))
         .await
+        .with_context(|| format!("NATS deadline elapsed reading stream {stream}"))?
         .with_context(|| format!("read the source stream {stream}"))?;
     let state = &source.cached_info().state;
     if state.messages == 0 {
@@ -82,7 +73,11 @@ async fn last_cdc_event(
     }
     let mut sequence = state.last_sequence;
     while sequence >= state.first_sequence.max(1) {
-        match source.get_raw_message(sequence).await {
+        match timeout(DEPLOYMENT_TIMEOUT, source.get_raw_message(sequence))
+            .await
+            .with_context(|| {
+                format!("NATS deadline elapsed reading {stream} at sequence {sequence}")
+            })? {
             Ok(message) => {
                 let ids = message
                     .headers

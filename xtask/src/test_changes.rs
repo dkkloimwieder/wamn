@@ -77,6 +77,18 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
         }
     }
     add_dependents(root, &workspaces, &mut selected)?;
+    // The edge digest test reads the prepared guest outside Cargo's dependency graph.
+    let device = root.join("apps/edge_device/component/Cargo.toml");
+    if selected.contains_key(device.as_path()) {
+        let edge = members
+            .iter()
+            .flatten()
+            .find(|package| package.name == "wamn-edge")
+            .context("missing wamn-edge package")?;
+        selected
+            .entry(edge.manifest_path.as_std_path())
+            .or_insert_with(|| reason("test input", root, &device));
+    }
     for (manifest, mut packages) in MANIFESTS.into_iter().zip(members) {
         packages.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         for package in packages {
@@ -84,14 +96,10 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
                 continue;
             };
             let test = format!("cargo test --manifest-path {manifest} -p {}", package.name);
-            if cluster_only(package) {
-                println!("{manifest}\t{}\t{reason}\t{test}", package.name);
-            } else {
-                println!(
-                    "{manifest}\t{}\t{reason}\t{test}\t{test} -- --ignored",
-                    package.name
-                );
-            }
+            println!(
+                "{manifest}\t{}\t{reason}\t{test}\t{test} -- --ignored",
+                package.name
+            );
         }
     }
     Ok(())
@@ -214,20 +222,4 @@ fn package_root(package: &Package) -> &Path {
 fn reason(prefix: &str, root: &Path, path: &Path) -> String {
     let path = path.strip_prefix(root).unwrap_or(path);
     format!("{prefix} {path:?}")
-}
-
-fn cluster_only(package: &Package) -> bool {
-    // The Kubernetes test targets use the existing `_kind.rs` file suffix.
-    let mut tests = package
-        .targets
-        .iter()
-        .filter(|target| target.test)
-        .peekable();
-    tests.peek().is_some()
-        && tests.all(|target| {
-            target
-                .src_path
-                .file_name()
-                .is_some_and(|file| file.ends_with("_kind.rs"))
-        })
 }

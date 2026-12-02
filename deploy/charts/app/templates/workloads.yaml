@@ -1,6 +1,7 @@
 {{- include "app.requireImageSet" . }}
 {{- $service := include "app.httpService" . }}
 {{- $namespace := include "app.namespace" . }}
+{{- $revision := .Release.Revision | quote }}
 {{- $config := required "route.config is required" .Values.route.config }}
 ---
 apiVersion: runtime.wasmcloud.dev/v1alpha1
@@ -11,12 +12,13 @@ metadata:
   annotations:
     {{- include "app.annotations" . | nindent 4 }}
     wamn.package-digest: {{ .Values.release.manifestDigest | quote }}
-    wamn.release-revision: {{ .Release.Revision | quote }}
+    wamn.release-revision: {{ $revision }}
 spec:
   replicas: 1
   template:
     annotations:
       {{- include "app.annotations" . | nindent 6 }}
+      wamn.release-revision: {{ $revision }}
       wamn.project_env_key: {{ required "route.config.wamn.project_env_key is required" (index $config "wamn.project_env_key") | quote }}
     spec:
       hostSelector:
@@ -40,10 +42,6 @@ spec:
           package: ingress
           version: "0.1.0"
           interfaces: [routing]
-        - namespace: wasi
-          package: config
-          version: "0.2.0-rc.1"
-          interfaces: [store]
         - namespace: wamn
           package: operation
           version: "0.1.0"
@@ -60,11 +58,11 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       components:
-        - name: ingress
+        - name: {{ required "route.name is required" .Values.route.name | quote }}
           image: {{ required "platform.roles.ingress.image is required: stamp the platform image set" .Values.platform.roles.ingress.image | quote }}
           imagePullPolicy: Always
           poolSize: 0
-          maxConcurrency: {{ .Values.platform.roles.ingress.maxConcurrency }}
+          maxConcurrency: 1
           localResources:
             allowedIpNameLookups: []
             config:

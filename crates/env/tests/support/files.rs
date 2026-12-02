@@ -1,11 +1,15 @@
 //! Disposable file metadata and the production administration and guest logins.
 
 use anyhow::Context as _;
+use hyper::{Request, body::Bytes};
+use postgres_protocol::escape::escape_identifier;
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
 
 use wamn_http_client::HttpClient;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_test_infrastructure::database::PASSWORD;
+use wamn_test_infrastructure::identity::transaction;
 
 pub const CALLER: &str = "a0000000-0000-4000-8000-0000000000c4";
 pub const CONNECTION: &str = "a0000000-0000-4000-8000-000000000041";
@@ -19,8 +23,8 @@ pub struct Fixture {
     pub writer: Client,
     pub guest: Client,
     pub migrator: Client,
-    database: url::Url,
-    _postgres: wamn_test_infrastructure::containers::Postgres,
+    database: String,
+    postgres: wamn_test_infrastructure::containers::Postgres,
 }
 
 pub async fn connect(url: &str) -> anyhow::Result<Client> {
@@ -29,61 +33,28 @@ pub async fn connect(url: &str) -> anyhow::Result<Client> {
     Ok(client)
 }
 
-fn login(url: &str, role: &wamn_role::LoginName) -> anyhow::Result<String> {
-    let mut url = url::Url::parse(url)?;
-    url.set_username(role.as_str())
-        .map_err(|()| anyhow::anyhow!("fixture username"))?;
-    url.set_password(Some("file-fixture-only"))
-        .map_err(|()| anyhow::anyhow!("fixture password"))?;
-    Ok(url.into())
-}
-
-/// Begin a fixture write under its principal and operation.
-pub async fn transaction<'connection>(
-    connection: &'connection mut Client,
-    principal: &wamn_identity_protocol::PrincipalId,
-    operation: &str,
-) -> Result<sqlx::Transaction<'connection, sqlx::Postgres>, sqlx::Error> {
-    let mut transaction = sqlx::Connection::begin(connection).await?;
-    sqlx::query("INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES($1,'','fixture',$2)")
-        .bind(uuid::Uuid::from(*principal)).bind(operation).execute(&mut *transaction).await?;
-    Ok(transaction)
-}
-
 /// Install schema as bootstrap, then use targeted logins for every fixture write.
 pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let database = wamn_test_infrastructure::identity::project(&postgres, name).await;
     let mut observer = connect(database.as_str()).await?;
-    let mut logins = Vec::new();
-    for family in [WorkloadRoleFamily::Platform, WorkloadRoleFamily::App] {
-        let role = family.login_name().parse()?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(crate::common::login_sql(
-            family,
-            name,
-            &role,
-            "file-fixture-only",
-        )))
-        .execute(&mut observer)
-        .await
-        .map(drop)?;
-        logins.push(connect(&login(database.as_str(), &role)?).await?);
-    }
+    let writer =
+        postgres.database_url(name, WorkloadRoleFamily::Platform.login_name(), PASSWORD)?;
+    let guest = postgres.database_url(name, WorkloadRoleFamily::App.login_name(), PASSWORD)?;
+    let mut writer = connect(writer.as_str()).await?;
+    let mut guest = connect(guest.as_str()).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE file_fixture_migrator LOGIN PASSWORD 'file-fixture-only' \
          NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; \
-         GRANT CREATE ON DATABASE \"{name}\" TO file_fixture_migrator; \
+         GRANT CONNECT, CREATE ON DATABASE \"{name}\" TO file_fixture_migrator; \
          GRANT USAGE ON SCHEMA platform TO file_fixture_migrator; \
          GRANT REFERENCES (id) ON platform.file TO file_fixture_migrator;"
     )))
     .execute(&mut observer)
     .await
     .map(drop)?;
-    let mut migrator = connect(&login(
-        database.as_str(),
-        &"file_fixture_migrator".parse().unwrap(),
-    )?)
-    .await?;
+    let migrator = postgres.database_url(name, "file_fixture_migrator", "file-fixture-only")?;
+    let mut migrator = connect(migrator.as_str()).await?;
     sqlx::raw_sql(DOCUMENTS)
         .execute(&mut migrator)
         .await
@@ -99,8 +70,6 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
     .execute(&mut observer)
     .await
     .map(drop)?;
-    let mut guest = logins.pop().expect("guest login");
-    let mut writer = logins.pop().expect("administration login");
     for client in [&mut writer, &mut guest, &mut migrator] {
         let row =
             sqlx::query("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user")
@@ -111,48 +80,36 @@ pub async fn fixture(name: &str) -> anyhow::Result<Fixture> {
             "targeted fixture login"
         );
     }
-    sqlx::raw_sql("BEGIN")
-        .execute(&mut writer)
-        .await
-        .expect("begin fixture transaction");
-    sqlx::query(
-        "INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES($1::text::uuid,'','fixture','admin:file-fixture')",
-    )
-    .bind(CALLER)
-    .execute(&mut writer)
-    .await
-    .map(|result| result.rows_affected())?;
+    let mut transaction =
+        transaction(&mut writer, &CALLER.parse().unwrap(), "admin:file-fixture").await?;
     sqlx::query(
         "INSERT INTO platform.\"user\" (id,issuer,sub,type,email) \
          VALUES ($1::text::uuid,'https://fixture.example',$1,'user','file@example.test')",
     )
     .bind(CALLER)
-    .execute(&mut writer)
+    .execute(&mut *transaction)
     .await?;
     sqlx::query(
         "WITH connection AS (INSERT INTO platform.connection \
              (id,name,integration_type,auth_type,target_id,service_principal_id,active_generation) \
-             VALUES ($1::text::uuid,'file-store','s3','custom',uuidv7(),$2::text::uuid,1) \
+             VALUES ($1::text::uuid,'file-store','s3','s3',uuidv7(),$2::text::uuid,1) \
              RETURNING id,active_generation) \
          INSERT INTO platform.connection_generation (connection_id,generation) \
          SELECT id,active_generation FROM connection",
     )
     .bind(CONNECTION)
     .bind(CALLER)
-    .execute(&mut writer)
+    .execute(&mut *transaction)
     .await
     .map(|result| result.rows_affected())?;
-    sqlx::raw_sql("COMMIT")
-        .execute(&mut writer)
-        .await
-        .expect("commit fixture transaction");
+    transaction.commit().await?;
     Ok(Fixture {
         observer,
         writer,
         guest,
         migrator,
-        database,
-        _postgres: postgres,
+        database: name.to_owned(),
+        postgres,
     })
 }
 
@@ -181,6 +138,9 @@ pub async fn metadata(writer: &mut Client) -> anyhow::Result<()> {
     transaction.commit().await?;
     Ok(())
 }
+
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const RESPONSE_LIMIT: usize = 64 * 1024;
 
 pub const STORE_NAME: &str = "file-store";
 pub const STORE_PASSWORD: &str = "file-fixture-only";
@@ -244,12 +204,14 @@ impl Minio {
         let address: std::net::SocketAddr = port.parse()?;
         fixture.endpoint = format!("http://{address}");
         fixture.cdn_origin = format!("http://files-a.localhost:{}", address.port());
-        let client = fixture.client()?;
+        let client = HttpClient::shared()?;
         let mut ready = false;
         for _ in 0..100 {
+            let request = Request::get(format!("{}/minio/health/ready", fixture.endpoint))
+                .header(hyper::header::HOST, address.to_string())
+                .body(Bytes::new())?;
             if client
-                .get(format!("{}/minio/health/ready", fixture.endpoint))
-                .send()
+                .send(request, REQUEST_TIMEOUT, RESPONSE_LIMIT)
                 .await
                 .is_ok_and(|r| r.status().is_success())
             {
@@ -267,13 +229,11 @@ impl Minio {
         {
             // ListBucket lets a missing public key return origin 404. GetObject
             // stays confined to public copies beneath the binding's prefix.
-            // Keep the old prefix for the explicit legacy-key compatibility case.
             let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
                 {"Effect":"Allow","Principal":"*","Action":["s3:ListBucket","s3:GetBucketLocation"],
                     "Resource":[format!("arn:aws:s3:::{file_bucket}")]},
                 {"Effect":"Allow","Principal":"*","Action":["s3:GetObject"],
-                    "Resource":[format!("arn:aws:s3:::{file_bucket}/{file_prefix}/public/*"),
-                        format!("arn:aws:s3:::{file_bucket}/{file_prefix}/dev/public/*")]}
+                    "Resource":[format!("arn:aws:s3:::{file_bucket}/{file_prefix}/dev/public/*")]}
             ]});
             fixture
                 .mc(
@@ -295,18 +255,9 @@ impl Minio {
             "prefix":"generation-one/","cdn_host":self.cdn_origin})
     }
 
-    pub fn client(&self) -> anyhow::Result<HttpClient> {
-        let address: std::net::SocketAddr = self.endpoint.trim_start_matches("http://").parse()?;
-        HttpClient::builder()
-            .resolve("files-a.localhost", address)
-            .resolve("files-b.localhost", address)
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-    }
-
     pub async fn mc(&self, args: &[&str], input: &[u8]) -> anyhow::Result<String> {
         use std::os::unix::fs::PermissionsExt as _;
-        let work = wamn_test_infrastructure::scratch::ScratchRoot::create()?;
+        let work = tempfile::tempdir()?;
         let path = work.path().join("input");
         std::fs::write(&path, input)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
@@ -351,20 +302,21 @@ impl Drop for Minio {
 /// The stamp trigger is restored in the same transaction. All other tests keep
 /// its normal production authority and exercise the unmodified trigger.
 pub async fn age_metadata(fixture: &mut Fixture) -> anyhow::Result<()> {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        ("CREATE ROLE file_aged_owner LOGIN PASSWORD 'file-fixture-only' NOSUPERUSER NOBYPASSRLS; \
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE file_aged_owner LOGIN PASSWORD 'file-fixture-only' NOSUPERUSER NOBYPASSRLS; \
+         GRANT CONNECT ON DATABASE {} TO file_aged_owner; \
          GRANT wamn_platform TO file_aged_owner; \
-         ALTER TABLE platform.file OWNER TO file_aged_owner")
-            .to_string(),
-    ))
+         ALTER TABLE platform.file OWNER TO file_aged_owner",
+        escape_identifier(&fixture.database),
+    )))
     .execute(&mut fixture.observer)
     .await
     .map(drop)?;
-    let mut importer = connect(&login(
-        fixture.database.as_str(),
-        &"file_aged_owner".parse().unwrap(),
-    )?)
-    .await?;
+    let importer =
+        fixture
+            .postgres
+            .database_url(&fixture.database, "file_aged_owner", "file-fixture-only")?;
+    let mut importer = connect(importer.as_str()).await?;
     let identity =
         sqlx::query("SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user")
             .fetch_one(&mut importer)
@@ -374,15 +326,20 @@ pub async fn age_metadata(fixture: &mut Fixture) -> anyhow::Result<()> {
         "fixture import uses no superuser"
     );
 
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        ("BEGIN; INSERT INTO platform.tx_identity(principal_id,role,app,operation) VALUES('a0000000-0000-4000-8000-0000000000c4','','fixture','admin:file-fixture'); ALTER TABLE platform.file DISABLE TRIGGER wamn_record_history_stamp; \
+    let mut transaction = transaction(
+        &mut importer,
+        &CALLER.parse().unwrap(),
+        "admin:file-fixture",
+    )
+    .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE platform.file DISABLE TRIGGER wamn_record_history_stamp; \
          UPDATE platform.file SET created_at=now()-interval '31 days'; \
-         ALTER TABLE platform.file ENABLE TRIGGER wamn_record_history_stamp; COMMIT")
-            .to_string(),
-    ))
-    .execute(&mut importer)
-    .await
-    .map(drop)?;
+         ALTER TABLE platform.file ENABLE TRIGGER wamn_record_history_stamp;",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
     let enabled: bool = sqlx::query(
         "SELECT tgenabled='O' FROM pg_trigger WHERE tgrelid='platform.file'::regclass \
          AND tgname='wamn_record_history_stamp'",

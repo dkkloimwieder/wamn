@@ -7,7 +7,7 @@ pub(super) mod lifecycle;
 mod node;
 mod request;
 
-pub(super) use entry::{RequestCall, RunAs, RunNow};
+pub(super) use entry::{RequestCall, RunNow};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -20,8 +20,10 @@ use tokio::time::Instant;
 use wamn_app::app_config::AppConfig;
 use wamn_engine::operation::WamnOperation;
 use wamn_event::Causation;
+use wamn_event::matching::Conditions;
 use wamn_identity_protocol::PrincipalId;
 use wamn_plugin::OperationHost;
+use wamn_registry::resource_names::INGRESS_COMPONENT;
 use wash_runtime::engine::ctx::{SharedCtx, extract_active_ctx};
 use wash_runtime::engine::dispatch::DispatchTarget;
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
@@ -63,6 +65,7 @@ struct Workload {
     entry: DispatchTarget,
     runner: String,
     authorities: Mutex<HashMap<String, AuthorityEntry>>,
+    conditions: Conditions,
 }
 
 struct AuthorityEntry {
@@ -76,6 +79,7 @@ struct Authority {
     version: u32,
     hash: wamn_digest::Digest,
     principal: PrincipalId,
+    is_workflow_user: bool,
     role: String,
     generation: Option<i64>,
     request_deadline: Option<Instant>,
@@ -95,21 +99,20 @@ impl Workflow {
         pools: Arc<wamn_postgres::WamnPostgres>,
         operations: Arc<WamnOperation>,
         nats_server: String,
-        tls_first: bool,
     ) -> Self {
         Self {
             postgres,
             database: pools,
             operations,
             workloads: RwLock::default(),
-            broker: Arc::new(broker::Broker::new(nats_server, tls_first)),
+            broker: Arc::new(broker::Broker::new(nats_server)),
         }
     }
 
     fn workload(&self, id: &str) -> Result<Arc<Workload>, Refusal> {
         self.workloads
             .read()
-            .expect("workflow workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .map(Arc::clone)
             .ok_or(Refusal::Unavailable)
@@ -128,7 +131,7 @@ impl Workload {
         let mut entries = self
             .authorities
             .lock()
-            .expect("workflow authority lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.retain(|_, entry| entry.expires > now);
         entries.insert(handle.clone(), AuthorityEntry { authority, expires });
         handle
@@ -137,7 +140,7 @@ impl Workload {
     fn authority(&self, handle: &str) -> Result<Arc<Authority>, Refusal> {
         self.authorities
             .lock()
-            .expect("workflow authority lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(handle)
             .filter(|entry| entry.expires > Instant::now())
             .map(|entry| Arc::clone(&entry.authority))
@@ -147,7 +150,7 @@ impl Workload {
     fn remove_authority(&self, handle: &str) {
         self.authorities
             .lock()
-            .expect("workflow authority lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(handle);
     }
 }
@@ -203,7 +206,7 @@ impl HostPlugin for Workflow {
             let components = components.read().await;
             components
                 .iter()
-                .find(|(_, component)| component.name() == "ingress")
+                .find(|(_, component)| component.name() == INGRESS_COMPONENT)
                 .map(|(route, _)| Box::from(route.as_ref()))
                 .context("workflow workload has no ingress sibling")?
         };
@@ -215,7 +218,7 @@ impl HostPlugin for Workflow {
         let entry = workload.dispatch_target(item, ID).await?;
         self.workloads
             .write()
-            .expect("workflow workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 workload.id().into(),
                 Arc::new(Workload {
@@ -226,6 +229,7 @@ impl HostPlugin for Workflow {
                     entry,
                     runner: uuid::Uuid::new_v4().to_string(),
                     authorities: Mutex::default(),
+                    conditions: Conditions::default(),
                 }),
             );
         Ok(())
@@ -238,7 +242,7 @@ impl HostPlugin for Workflow {
     ) -> anyhow::Result<()> {
         self.workloads
             .write()
-            .expect("workflow workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(workload_id);
         Ok(())
     }
@@ -262,7 +266,7 @@ fn service<T: 'static + Send>(accessor: &Accessor<T, SharedCtx>) -> WasmResult<B
     })
 }
 
-fn storage_error(error: &wamn_plugin::run_store::ProductionLeaseError) -> Refusal {
+fn storage_error(error: &wamn_plugin::run_store::LeaseError) -> Refusal {
     tracing::warn!(%error, "workflow persistence failed");
     Refusal::Unavailable
 }

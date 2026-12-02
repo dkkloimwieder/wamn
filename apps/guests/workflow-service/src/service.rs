@@ -7,7 +7,9 @@ use std::rc::Rc;
 use futures::future::{Either, join3, select};
 use wit_bindgen::spawn_local;
 
-use crate::bindings::wamn::workflow::run::{self, DataChange, DataChangeConsumer, LeasedRun};
+use crate::bindings::wamn::workflow::run::{
+    self, DataChange, DataChangeConsumer, LeasedRun, Refusal,
+};
 use crate::bindings::wasi::clocks::{monotonic_clock as clock, system_clock};
 use crate::bindings::workflow::{self, MessageHandle, NatsError};
 use crate::delivery::{self, NANOS_PER_SECOND};
@@ -30,18 +32,32 @@ async fn schedules() {
     loop {
         let now = system_clock::now();
         let elapsed = now.seconds.rem_euclid(UTC_MINUTE);
-        let minute = now.seconds.saturating_sub(elapsed);
+        let mut minute = now.seconds.saturating_sub(elapsed);
         let elapsed = elapsed.unsigned_abs() * NANOS_PER_SECOND + u64::from(now.nanoseconds);
         let next = clock::now().saturating_add(MINUTE_NS - elapsed);
         if previous.is_none_or(|previous| minute > previous) {
-            previous = Some(minute);
-            match run::admit_schedules(minute).await {
-                Ok(runs) => {
-                    for run in runs {
-                        spawn_local(run_leased(run));
+            let mut recovering = false;
+            loop {
+                match run::admit_schedules(minute).await {
+                    Ok(runs) => {
+                        previous = Some(minute);
+                        for run in runs {
+                            spawn_local(run_leased(run));
+                        }
+                        let Some(next_minute) = minute.checked_add(UTC_MINUTE) else {
+                            break;
+                        };
+                        if !recovering || next_minute > system_clock::now().seconds {
+                            break;
+                        }
+                        minute = next_minute;
+                    }
+                    Err(error) => {
+                        eprintln!("admit workflow schedules: {error:?}");
+                        recovering = true;
+                        clock::wait_for(CONSUMER_REOPEN_DELAY).await;
                     }
                 }
-                Err(error) => eprintln!("admit workflow schedules: {error:?}"),
             }
         }
         clock::wait_until(next).await;
@@ -165,6 +181,13 @@ async fn process_message(workflow_id: &str, handle: &MessageHandle) {
             Ok(leased) => leased,
             Err(error) => {
                 eprintln!("admit data-change workflow event: {error:?}");
+                if matches!(
+                    error,
+                    Refusal::InvalidInput(_) | Refusal::IdempotencyConflict
+                ) && let Err(error) = handle.term().await
+                {
+                    eprintln!("end delivery of refused workflow event: {error:?}");
+                }
                 return;
             }
         };

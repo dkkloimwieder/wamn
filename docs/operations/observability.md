@@ -20,7 +20,8 @@ See [execution observability](../architecture/execution.md) for context propagat
 
 The host samples 10% of new traces at their start and keeps sampled parents. The collector does not sample traces.
 
-**The host's OTLP endpoint is chart-owned: the `env` chart sets `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME` on every host it renders; the control host group file sets the same two.**
+The `env` chart sets `OTEL_EXPORTER_OTLP_ENDPOINT` to the collector Service. It sets `OTEL_SERVICE_NAME` on every host it renders.
+The chart sets `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` to configure trace sampling.
 
 **The bucket has a 30-day lifecycle. Nothing deletes objects by hand.**
 

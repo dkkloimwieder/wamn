@@ -1,79 +1,76 @@
 # NetSuite
 
-This application composes `wamn_integration` and owns no domain tables.
-The workflow graphs implement every NetSuite request with JSONata and the platform HTTP nodes.
-The Rust component forwards `setting.read` to the composed base.
-Its private `sync.finish` command writes `last_synced_at` through the base inside the transaction that the host opens.
-It contains no NetSuite request logic.
-The package pins both base components by version and digest.
+The NetSuite component uses the `upstream` connection for every operation.
+The package composes `wamn_integration` for its pull checkpoint.
 
 ## Operations
 
-Workflow examples live in `tests/workflows`.
-Copy the format 0.3 examples and edit their parameters. Author them on the application host with `workflow author`.
-The package build does not publish workflows.
+The caller needs the grant for that operation.
+Send POST requests under the application API base URL.
+Put each request's `request_id` and `value` in a list.
 
-| Operation | Input | Node parameters | Request |
+```json
+[{"request_id":"push-42","value":{"record_type":null,"key":"42","name":"Acme"}}]
+```
+
+The host can return a stored result for a repeated request ID.
+Use a new `request_id` for each fresh read.
+The commands declare `transaction = None`.
+The host commits the request claim before it invokes the component, then records the result separately.
+
+| Operation | Path | Example value | NetSuite request |
 | --- | --- | --- | --- |
-| `record.get` | `{"id":"42"}` | `map.params.parameters.record_type` | GET `/services/rest/record/v1/<type>/<id>` |
-| `record.create` | `{"body":{"entityId":"Acme"}}` | `record_type`, optional `external_id_input_pointer` | POST `/services/rest/record/v1/<type>` |
-| `record.update` | `{"id":"42","body":{"entityId":"Acme"}}` | `record_type` | PATCH `/services/rest/record/v1/<type>/<id>` |
-| `suiteql.query` | `{"q":"SELECT id, entityid FROM customer ORDER BY id"}` | Page limit in `page.params.path-and-query` | POST `/services/rest/query/v1/suiteql` |
-| `restlet.call` | `{"body":{"message":"hello"}}` | `map.params.parameters.script` and `deploy` | POST `/app/site/hosting/restlet.nl?script=<script>&deploy=<deploy>` |
+| `record.get` | `/record/get` | `{"record_type":null,"id":"42"}` | GET `/services/rest/record/v1/<type>/<id>` |
+| `record.create` | `/record/create` | `{"record_type":null,"external_id":null,"body":{"entityId":"Acme"}}` | POST `/services/rest/record/v1/<type>` |
+| `record.update` | `/record/update` | `{"record_type":null,"id":"42","body":{"entityId":"Acme"}}` | PATCH `/services/rest/record/v1/<type>/<id>` |
+| `suiteql.query` | `/suiteql/query` | `{"q":"SELECT id, entityid FROM customer ORDER BY id"}` | POST `/services/rest/query/v1/suiteql` |
+| `restlet.call` | `/restlet/call` | `{"script":"customscript_example","deploy":"1","body":{"message":"hello"}}` | POST `/app/site/hosting/restlet.nl?script=<script>&deploy=<deploy>` |
+| `sync.pull` | `/sync/pull` | `{"last_synced_at":"2026-10-22T12:00:00Z","due":"2026-10-22T12:01:00Z"}` | POST `/services/rest/query/v1/suiteql` |
+| `sync.push` | `/sync/push` | `{"record_type":null,"key":"42","name":"Acme"}` | PUT `/services/rest/record/v1/<type>/eid:<key>` |
 
-The record type defaults to `customer` in each mapping node.
-The RESTlet parameters are examples. Replace them with the script and deployment IDs for the account.
-Identifiers use percent encoding before they enter a path or query parameter.
+Use `"record_type":null` to select `customer` for record operations and push.
+Set `record_type` to select another type.
+For `record.create`, set `external_id` to use PUT with `eid:<external_id>` in the path.
+If the first answer is lost, retrying `record.create` with a null `external_id` can create a second record.
+Use the same `external_id` on each attempt to target one record.
+The component percent-encodes identifiers in paths and query parameters.
+Use path identifiers without slashes, backslashes, or null bytes.
+Set the RESTlet script and deployment IDs for your account.
 
-For `record.create`, set `map.params.parameters.external_id_input_pointer` to a JSON pointer into the input, for example `/body/externalId`.
-A JSON pointer selects a value inside JSON.
-The pointer must select a nonempty string.
-The mapping then selects the fixed PUT node and sends `/services/rest/record/v1/<type>/eid:<encoded-key>`.
-Without the pointer, the mapping selects the fixed POST node.
-Neither HTTP node takes its method from input.
+Record, RESTlet, and push results include the upstream `status`, `headers`, and `body`.
+An empty upstream body returns JSON null.
+An upstream HTTP refusal returns `upstream_error` with the status in `detail.observed`.
 
-SuiteQL sends `{"q":...}`, `Prefer: transient`, and offset and limit query parameters.
-The page node reads `/items` and stops when `/hasMore` is false.
-Its output holds `items`, `carry`, and the bound connection’s `external_system_id`.
-The consumer mapping ignores any workflow parameter that names another source.
-Queries must order by the unique `id` key.
-The standalone query mapping refuses text without `ORDER BY id`.
-The caller must keep that order as the query's actual final ordering clause.
+SuiteQL sends `Prefer: transient` and reads up to 1,000 pages of 1,000 items.
+SuiteQL and pull refuse results once the total response bodies exceed 2 MiB.
+The component advances the offset until NetSuite returns `hasMore: false`.
+The result contains `items` and the connection's `external_system_id`, if present.
+The query must contain `ORDER BY id`, in any case.
+Keep it as the last clause so that NetSuite uses a stable order across pages.
 
 ## Pull and push
 
-The pull is an environment workflow, not part of the release: a project admin authors `netsuite_pull` with a minute schedule and enables it ([cutover](../../docs/operations/queued-automation.md#cutover-the-netsuite-pull)).
-Each due moment runs `netsuite_pull` with its due time, as the `workflow` user with the role that holds the consumer command.
-The first mapping places that time in the optional `carry` field of `setting.read`.
-The window mapping builds a customer query from `last_synced_at` through the due time, ordered by `id`.
-The lower bound is inclusive and the upper bound is exclusive.
-An absent checkpoint starts at `1970-01-01T00:00:00Z`.
-Timestamp conversion normalizes the supplied timestamps to UTC, at second precision.
+Pull reads customer changes from the supplied `last_synced_at` up to `due`.
+Read the checkpoint through `wamn-integration:setting/read@0.1.2` before you call pull.
+The lower bound is inclusive. The upper bound is exclusive.
+Set `last_synced_at` to null to start at `1970-01-01T00:00:00Z`.
+Pull converts query bounds to UTC at second precision.
 Use a NetSuite account time zone that matches these query bounds.
 
-The page node carries the due time through every page, including an empty result.
-The row mapping makes one `rest_consumer_fixture.item.record` command with each row's `id` as its key and `name` as its name.
-The command result retains the due time as `request_id`.
-The finish mapping refuses an error result before the `sync.finish` command can run.
-It passes the due time to that command.
-Only a successful batch advances `last_synced_at` to the due time.
-The fixture command inserts missing keys. It does not update existing fixture rows.
+Pull returns the due time, the bound connection's external system ID, and a list of customer `key` and `name` pairs.
+Set an external system on the pull connection.
+The deploying application chooses a consumer and gives it the returned ID and rows.
+Advance the `last_synced_at` checkpoint only after the consumer accepts the batch.
+The private `sync.finish` operation writes that checkpoint through the composed base.
+The setting holds an RFC 3339 timestamp as a JSON string.
 
-The push registers on `rest_consumer_fixture.item` inserts.
-It maps `new.key` to the external ID and `new.name` to `entityId`.
-It sends a fixed PUT to `/services/rest/record/v1/customer/eid:<encoded-key>`.
-A retry and a changed name both target the same path for that consumer key.
-This gives one NetSuite record per consumer record across retries.
-The generic HTTP delivery key is not the basis for this guarantee.
-The pull and push use the existing consumer schema, which is also the schema that `rest_connector` registers.
-
-The only setting key is `last_synced_at`, a JSON string that contains an RFC 3339 timestamp.
-The account host and authentication belong to the connection.
+Push uses the consumer's stable key as the NetSuite external ID.
+A retry or a changed name targets the same record.
 
 ## Connection
 
 The `upstream` requirement declares `wamn:connection/http@0.1.0` with `mode = "write"`.
-The connection uses `oauth2_client_credentials_jwt`, inherited from its `http` integration.
+Use `http` as the integration type and `oauth2_client_credentials_jwt` as the authentication type.
 The host signs a JWT client assertion, a signed request for a token.
 Guests receive neither the private key nor the token.
 
@@ -116,28 +113,20 @@ See [integration administration](../../docs/operations/deployment.md#project-int
    ```sh
    export WAMN_CONTROL_URL='https://<organization-control-host>'
    export WAMN_TOKEN='<project-administrator-session-token>'
-   NETSUITE_PROJECT=wms
+   NETSUITE_PROJECT=example
    NETSUITE_ENV=dev
    NETSUITE_CREDENTIALS=/private/netsuite/credentials.json
    umask 077
    work=$(mktemp -d /var/tmp/wamn-netsuite-setup.XXXXXX)
    ```
 
-3. Create or update the NetSuite integration with the `http` type:
-
-   ```sh
-   jq -n --arg project "$NETSUITE_PROJECT" \
-     '{project:$project,name:"netsuite",integration_type:"http",auth_type:"oauth2_client_credentials_jwt"}' \
-     > "$work/integration.json"
-   wamn integration write --file "$work/integration.json"
-   ```
-
-4. Create the connection request with the account host and token endpoint:
+3. Create the connection request with the account host and token endpoint:
 
    ```sh
    jq --arg project "$NETSUITE_PROJECT" --arg env "$NETSUITE_ENV" '
      ("https://" + .account_id + ".suitetalk.api.netsuite.com") as $origin |
-     {project:$project,env:$env,name:"netsuite",parameters:{
+     {project:$project,env:$env,name:"netsuite",integration_type:"http",
+      auth_type:"oauth2_client_credentials_jwt",parameters:{
        "primary-authority":$origin,"tls-verification":"verify-authority",
        auth:{client_id:.client_id,token_url:($origin + "/services/rest/auth/oauth2/v1/token"),
          scopes:["rest_webservices"],key_id:.certificate_id,algorithm:.algorithm,scope_separator:","}}}
@@ -146,10 +135,10 @@ See [integration administration](../../docs/operations/deployment.md#project-int
 
    `token_url` is `https://<accountID>.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token`.
    `key_id` is the certificate ID from the NetSuite M2M setup.
-   If the deployment uses RESTlets, add `"restlets"` to `scopes`, for example `["rest_webservices","restlets"]`.
+   For pulls, set `external_system` to the name of a registered external system.
    Oracle also permits `suite_analytics`.
 
-5. Read the private key into a separate credential file:
+4. Read the private key into a separate credential file:
 
    ```sh
    key_file=$(jq -er '.private_key_file' "$NETSUITE_CREDENTIALS")
@@ -160,7 +149,7 @@ See [integration administration](../../docs/operations/deployment.md#project-int
    The credential shape is `{private_key: PEM}`.
    Do not print the private key or put it in the connection request.
 
-6. For a later key replacement, recreate the credential file from step 5 and call:
+5. For a later key replacement, recreate the credential file from step 4 and run:
 
    ```sh
    jq -n --arg project "$NETSUITE_PROJECT" --arg env "$NETSUITE_ENV" \
@@ -168,85 +157,59 @@ See [integration administration](../../docs/operations/deployment.md#project-int
    wamn connection set-credential --file "$work/target.json" --credential-file "$work/credential.json"
    ```
 
-7. Remove the temporary requests and credential after setup:
+6. Remove the temporary requests and credential after setup:
 
    ```sh
    rm -rf -- "$work"
    ```
 
-Bind each HTTP component's `upstream` requirement with `connections = { upstream = "netsuite" }` in the environment document.
-Select the published version with `integrations = { netsuite = { version = 1 } }`.
-The pull runs as the `workflow` user with its execution role, so grant that role the consumer command.
+In `env.yaml`, pin the version under the top-level `connections` map.
+Bind `upstream` under the application's `connections` map.
 
-Oracle publishes separate [SuiteTalk and RESTlet authorities](https://docs.oracle.com/en/cloud/saas/netsuite/ns-online-help/chapter_157011836591.html).
-RESTlets use `<account>.restlets.api.netsuite.com`.
-RESTlet connections set `parameters.auth.token_authority` to `<account>.suitetalk.api.netsuite.com:443`.
-This permits the HTTPS token endpoint on SuiteTalk while the connection serves RESTlets.
-The local fixture serves all paths under one authority.
-The guest cannot choose another host through a path.
-
-## Build and tests
-
-Build the base packages before this package:
-
-```sh
-TMPDIR=/var/tmp RUSTC_WRAPPER='' target/debug/wamn build \
-  apps/wamn_integration apps/rest_consumer_fixture apps/netsuite
+```yaml
+connections:
+  netsuite:
+    version: 1
+projects:
+  - name: example
+    apps:
+      netsuite:
+        connections:
+          upstream: netsuite
 ```
 
-Use the repository's native target directory for the mapping tests:
+Oracle publishes separate [SuiteTalk and RESTlet authorities](https://docs.oracle.com/en/cloud/saas/netsuite/ns-online-help/chapter_157011836591.html).
+If the account calls RESTlets, bind `upstream` to a host that serves them.
+For the NetSuite RESTlet host, set `primary-authority` to `https://<account>.restlets.api.netsuite.com`.
+Set `scopes` to `["restlets"]`.
+Keep the token endpoint on SuiteTalk.
+Set `parameters.auth.token_authority` to `<account>.suitetalk.api.netsuite.com:443` to allow that endpoint.
+
+## Build
+
+Build the base package before NetSuite:
 
 ```sh
-TMPDIR=/var/tmp RUSTC_WRAPPER='' CARGO_TARGET_DIR="$PWD/target" \
-  cargo test --locked --offline --manifest-path apps/Cargo.toml \
-  -p netsuite --target x86_64-unknown-linux-gnu --lib
+target/debug/wamn build apps/wamn_integration apps/netsuite
 ```
 
 ## Owner-run live calls
 
 Run `cargo xtask netsuite-live` with the credentials JSON from step 1.
-The command creates or updates the integration and connection through the same commands as the setup above.
-It calls `record.get` and `suiteql.query` once each, then waits for their results.
-It never prints the private key and is never a test target.
-It uses only `rest_webservices` because these calls use SuiteTalk.
+The command writes the SuiteTalk connection named `netsuite`.
+It calls `record.get` and `suiteql.query` on the deployed component and reports whether each call succeeds.
+It uses the `rest_webservices` scope.
+It removes its private temporary directory when it returns.
 
-Author and enable the Request workflows `record_get` and `suiteql_query` on the target application host.
+Deploy the component and bind `upstream` to the `netsuite` connection.
 Set `WAMN_CONTROL_URL` and `WAMN_TOKEN` as above.
-Set `WAMN_PG_ADMIN_URL` to the deployed project admin database URL.
-The command needs `wamn` on `PATH` and connects to Postgres directly.
-If the CLI is elsewhere, set `WAMN_CTL` to its path.
-A relative private key path resolves from the current directory.
-The command creates a private temporary directory and removes it when it returns.
-Put a query with a final `ORDER BY id` clause in `/private/netsuite/query.sql`.
+Use a token with access to both operations.
+Put `wamn` on `PATH` or set `WAMN_CTL` to its path.
+If the connection has a registered external system, pass its name with `--external-system`.
+Pass the application API base URL with `/<project>/<app>/api`.
+Put a query that ends with `ORDER BY id` in `/private/netsuite/query.sql`.
 
 ```sh
-cargo xtask netsuite-live /private/netsuite/credentials.json wms dev \
-  'https://<app-host>' 42 /private/netsuite/query.sql
+cargo xtask netsuite-live /private/netsuite/credentials.json example dev \
+  'https://<app-host>/example/netsuite/api' 42 /private/netsuite/query.sql
 ```
-
-`wamn workflow run` admits a workflow through the host and prints its run ID.
-Pass the application API base URL, including `/<project>/<app>/api`, in `--host-url`.
-Pass `--workflow-id`, `--run-as admin`, `--idempotency-key` and `--input`.
-Set `WAMN_TOKEN` or pass `--token`. A repeated call with the same workflow, key and input returns the first run ID.
-Read the result of a run from `wamn_run.run` in the project database.
-
-## Kind fixture
-
-The ignored `env_apply_kind` target first applies a release with `wamn_integration`, `rest_connector` and `rest_consumer_fixture`.
-It then applies a second release that replaces `rest_connector` with `netsuite`.
-The NetSuite release binds one environment connection to the HTTP fixture, which acts as the SuiteTalk authority.
-The fixture verifies an ES256 client assertion before it returns a bearer token.
-The assertion carries the certificate ID, token audience, comma-separated scopes, and a five-minute lifetime.
-The case does not call a RESTlet. The fixture unit tests cover the RESTlet echo route.
-
-The test needs the platform images and stamped chart described in `env_apply_kind.rs`.
-Build `edge_device`, `wamn_integration`, `rest_consumer_fixture`, `rest_connector` and `netsuite`, plus the debug CLI and CDC reader, before the run.
-The fixture image builds the named `http-fixture` binary in `test-support/infrastructure` from the repository root.
-
-The case uses two SuiteQL pages, with a limit of two and `hasMore: false` on the second page.
-It seeds four consumer rows and advances the private, inactive CDC slot past those seed writes before starting the reader.
-The consumer command result proves that the pull delivered all four keys.
-A later insert triggers one push, and a replay of its input sends the same external-ID path again.
-The case reads HTTP evidence from `/recorded` and application state from PostgreSQL.
-It authors and enables the pull as a minutely schedule workflow after seeding, and disables it after the first pull, so a second pull cannot race the assertions.
-The lead runs the ignored kind target once at epic close.

@@ -6,8 +6,8 @@
 //! The values come from the product's builders. Values that exist only at deploy
 //! time are stand-ins:
 //! - the project instance suffix (`STAND_IN_INSTANCE`);
-//! - the NATS public keys behind the host's workflow and ingress inboxes (`STAND_IN_NATS_KEY`);
-//! - the release package digest and the component image digests (`helm_size` placeholders);
+//! - the NATS public key for the workflow inbox (`STAND_IN_NATS_KEY`).
+//! - the release package digest and the component image digests.
 //! - with `--print-cluster-requests` only, the registry endpoint and the API server addresses.
 //!
 //! Cluster steps use kube-rs, not kubectl: kube-rs is already a dependency, it
@@ -27,23 +27,36 @@ use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomRe
 use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams};
 use kube::core::GroupVersionKind;
 use kube::discovery::{ApiCapabilities, ApiResource, Scope};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use wamn_component_policy::PackageManifest;
+use wamn_digest::{Digest, bytes_sha256};
 use wamn_env::env::document::EnvFile;
 use wamn_env::env::{ensure as host, lifecycle, operation};
 use wamn_env::platform_env;
 use wamn_env::provision_project_env::workload;
+use wamn_kubernetes::deployment_components::{
+    POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PostgresSettings,
+};
 use wamn_kubernetes::org_resources;
-use wamn_platform_install::release_chart::POD_REGISTRY;
-use wamn_platform_install::release_chart::bundle;
-use wamn_platform_install::{deployment, env_install, org_install, platform_install};
+use wamn_oci::package_artifact::{REGISTRY_CA_PATHS_ENV, parse_registry_ca_paths};
+use wamn_package::PackageName;
+use wamn_package::manifest::deploy::PublishedComponent;
+use wamn_platform_install::org::Provider;
+use wamn_platform_install::platform_install::{self, ChartPhase};
+use wamn_platform_install::release_chart::{
+    PodRegistry,
+    bundle::{self, SelectedChart},
+    registry_uses_http,
+};
+use wamn_platform_install::{env_install, org_install};
 use wamn_postgres::database::{capture_configuration, connection_for};
 use wamn_registry::{OrgId, name};
 
-use crate::kind::RegistryEndpoint;
+use crate::journey_cluster::registry_secret;
+use crate::journey_support::PLATFORM;
+use crate::kind::{self, REGISTRY_ADDRESS, RegistryEndpoint};
 
-const CONTEXT: &str = "kind-wamn-local";
-const LOCAL_REGISTRY: &str = "localhost:5001";
-const PLATFORM: &str = "platform";
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const FIELD_MANAGER: &str = "helm";
 const CRD_MANAGER: &str = "wamn-preflight";
@@ -117,7 +130,7 @@ impl Tally {
     }
 }
 
-pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
+pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let directory = root.join("target/preflight");
     std::fs::create_dir_all(directory.join("render"))?;
     let bundle = if let Some(chart) = args.chart {
@@ -127,13 +140,16 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
         }
-        crate::platform::run(crate::platform::Args {
-            registry: LOCAL_REGISTRY.into(),
-            out: out.clone(),
-            repository: root.to_owned(),
-            stamp_only: false,
-            cluster: None,
-        })
+        crate::platform::run(
+            crate::platform::Args {
+                registry: REGISTRY_ADDRESS.into(),
+                out: out.clone(),
+                repository: root.to_owned(),
+                stamp_only: false,
+                cluster: None,
+            },
+            registry_auth_file,
+        )
         .await?;
         out
     };
@@ -144,9 +160,9 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
         };
         (endpoint, None)
     } else {
-        let endpoint = crate::kind::create_cluster(root).await?;
+        let endpoint = kind::create_cluster(root).await?;
         let options = kube::config::KubeConfigOptions {
-            context: Some(CONTEXT.into()),
+            context: Some(kind::context()),
             ..Default::default()
         };
         let config = kube::Config::from_kubeconfig(&options).await?;
@@ -159,18 +175,14 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
     };
     let api_server = org_install::api_destinations(api_addresses)?;
 
+    let registry_auth_file = registry_auth_file.filter(|path| !path.as_os_str().is_empty());
+    let oci_ca_paths = parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref());
+    let chart = bundle::select(&bundle, registry_auth_file, &oci_ca_paths, None).await?;
     let mut tally = Tally::default();
-    let (rendered, deploy_bases) = render(
-        root,
-        &bundle,
-        &endpoint,
-        &api_server,
-        &directory,
-        &mut tally,
-    )
-    .await?;
-    images(&rendered, &deploy_bases, &mut tally).await?;
-    arguments(&rendered, &mut tally).await?;
+    let (rendered, deploy_bases, pod_registry) =
+        render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;
+    images(root, &rendered, &deploy_bases, &pod_registry, &mut tally).await?;
+    arguments(&rendered, &pod_registry, &mut tally).await?;
     match client {
         Some(client) => cluster(&client, &rendered, &mut tally).await?,
         None => print_cluster(&rendered, &mut tally),
@@ -189,13 +201,12 @@ pub async fn run(root: &Path, args: Args) -> anyhow::Result<()> {
 /// Returns the rendered charts and the repositories that deploy pushes to.
 async fn render(
     root: &Path,
-    bundle_directory: &Path,
+    chart: &SelectedChart,
     endpoint: &RegistryEndpoint,
     api_server: &[Value],
     directory: &Path,
     tally: &mut Tally,
-) -> anyhow::Result<(Vec<Rendered>, Vec<String>)> {
-    let chart = bundle::select(bundle_directory)?;
+) -> anyhow::Result<(Vec<Rendered>, Vec<String>, PodRegistry)> {
     let charts = chart.directory().join("platform");
     let mut rendered = Vec::new();
 
@@ -214,25 +225,27 @@ async fn render(
         "registryEgress": platform_install::registry_egress(&platform_file)?,
         "apiServer": api_server,
     });
-    let resolved_file = write_json(directory, "platform-resolved.json", &resolved)?;
-    rendered.push(Rendered {
-        label: "platform deploy".into(),
-        namespace: PLATFORM.into(),
-        objects: vec![platform_install::platform_namespace(PLATFORM)],
-    });
-    rendered.push(
-        template(
-            directory,
-            "infrastructure",
-            INFRASTRUCTURE_RELEASE,
-            &charts.join("infra"),
-            PLATFORM,
-            &[&platform_file],
-            true,
-            tally,
-        )
-        .await?,
-    );
+    let resolved_file = directory.join("platform-resolved.json");
+    platform_install::write_chart_values(
+        ChartPhase::Platform(resolved),
+        std::fs::File::create(&resolved_file)?,
+    )?;
+    let infrastructure_file = directory.join("infrastructure-resolved.json");
+    platform_install::write_chart_values(
+        ChartPhase::Infrastructure(api_server),
+        std::fs::File::create(&infrastructure_file)?,
+    )?;
+    let infrastructure = template(
+        directory,
+        "infrastructure",
+        INFRASTRUCTURE_RELEASE,
+        &charts.join("infra"),
+        PLATFORM,
+        &[&platform_file, &infrastructure_file],
+        true,
+        tally,
+    )
+    .await?;
     let platform = template(
         directory,
         "platform",
@@ -248,14 +261,29 @@ async fn render(
     // wamn org create: org values from the rendered platform inputs.
     let org: OrgId = ORG.parse()?;
     let inputs = &find(&platform.objects, "ConfigMap", "wamn-org-inputs")?["data"];
-    let sql_config = &find(&platform.objects, "ConfigMap", "wamn-system-sql")?["data"];
-    let database: wamn_postgres::database::ConnectionConfig = serde_json::from_str(
-        sql_config["database.json"]
-            .as_str()
-            .context("wamn-system-sql has no database.json")?,
-    )?;
-    let org_values = wamn_platform_install::org::org_values(inputs, &database, &org, api_server)?;
-    let helm_namespace = wamn_kubernetes::helm::org_release_namespace(ORG).into_owned();
+    let (sql_config, database) = infrastructure
+        .objects
+        .iter()
+        .filter(|object| object["kind"] == "ConfigMap")
+        .find_map(|object| {
+            let data = &object["data"];
+            data["database.json"]
+                .as_str()
+                .map(|database| (data, database))
+        })
+        .context("the infrastructure chart renders no system SQL configuration")?;
+    let database: wamn_postgres::database::ConnectionConfig = serde_json::from_str(database)?;
+    let default_cpu_millicores = sql_config[env_install::ENV_DEFAULT_CPU_MILLICORES_FILE]
+        .as_str()
+        .map(str::parse::<i64>)
+        .transpose()
+        .context("decode the platform env CPU request")?
+        .unwrap_or(200);
+    rendered.push(infrastructure);
+    let provider = Provider::from_inputs(inputs)?;
+    let org_values =
+        wamn_platform_install::org::org_values(inputs, provider, &database, &org, api_server)?;
+    let helm_namespace = wamn_kubernetes::helm::org_release_namespace(ORG);
     let org_file = write_json(directory, "org-values.json", &org_values)?;
     let org_chart = template(
         directory,
@@ -269,18 +297,13 @@ async fn render(
     )
     .await?;
     let control = &org_values["control"]["configuration"];
+    let pod_registry = PodRegistry::deserialize(&control["pod_registry"])
+        .context("control configuration has no pod registry")?;
     let image = control["worker_image"]
         .as_str()
         .context("org values have no control image")?;
-    let org_objects = org_create_objects(
-        directory,
-        &org,
-        &helm_namespace,
-        image,
-        &database,
-        inputs,
-        &org_values,
-    )?;
+    let org_objects =
+        org_create_objects(directory, &org, image, &database, provider, &pod_registry)?;
     rendered.push(org_chart);
     rendered.push(Rendered {
         label: "org create".into(),
@@ -288,7 +311,7 @@ async fn render(
         objects: org_objects,
     });
 
-    // wamn env apply: the environment host and the project release.
+    // wamn env create and apply: the boundary, host and project releases.
     let env_file = directory.join("env.yaml");
     std::fs::write(&env_file, ENV)?;
     let file = EnvFile::compile(&env_file)?;
@@ -300,12 +323,6 @@ async fn render(
     let triple = document.triple();
     let env_namespace = name::env_key(&triple.org, &triple.env);
     // Stand-in database settings. Provisioning reads the committed prod choice and quota.
-    let default_cpu_millicores = sql_config[env_install::ENV_DEFAULT_CPU_MILLICORES_FILE]
-        .as_str()
-        .map(str::parse::<i64>)
-        .transpose()
-        .context("decode the platform env CPU request")?
-        .unwrap_or(200);
     let prod = true;
     let settings = serde_json::from_value(json!({
         "namespace": env_namespace, "prod": prod, "quota": {
@@ -317,36 +334,36 @@ async fn render(
             "default_memory_limit_bytes": 1 << 30,
         },
     }))?;
-    let mut env_objects = env_install::manifests(
-        &triple.org,
-        &triple.env,
-        [
-            wamn_platform_install::org::field(inputs, "applyDatabaseHost")?,
-            wamn_platform_install::org::field(inputs, "applyTransactionDatabaseHost")?,
-        ],
-        database.port,
-        api_server,
-        org_values["networkPolicy"]["registry"]
-            .as_array()
-            .context("org has no registry destinations")?,
-        &settings,
-    )?;
     let worker_login = "wamn_apply_env_0000000000000000000000000000000000000000".parse()?;
-    let worker_configuration = env_install::worker_configuration(
-        inputs,
-        &database,
-        &triple.org,
+    let mut boundary =
+        env_install::chart_inputs(&triple.org, &triple.env, inputs, &database, api_server)?;
+    env_install::set_chart_settings(&mut boundary, &settings, &worker_login)?;
+    let boundary_file = write_json(directory, "env-boundary-values.json", &boundary)?;
+    let boundary_chart = template(
+        directory,
+        "env boundary",
+        &env_install::boundary_release(&triple.env),
+        &charts.join("env-boundary"),
+        &helm_namespace,
+        &[&boundary_file],
+        false,
+        tally,
+    )
+    .await?;
+    let postgres = find(
+        &boundary_chart.objects,
+        "ConfigMap",
+        POSTGRES_SETTINGS_CONFIG_MAP,
+    )?["data"][POSTGRES_SETTINGS_KEY]
+        .as_str()
+        .context("worker PostgreSQL configuration")?;
+    let postgres: PostgresSettings = serde_json::from_str(postgres)?;
+    rendered.push(boundary_chart);
+    let mut env_objects = vec![serde_json::to_value(registry_secret(
         &env_namespace,
-        &worker_login,
-        api_server,
-    )?;
-    let postgres = serde_json::from_str(
-        worker_configuration[1]["data"]["postgres.json"]
-            .as_str()
-            .context("worker PostgreSQL configuration")?,
-    )?;
-    env_objects.extend(worker_configuration);
-    env_objects.extend(env_install::sql_prerequisites(&env_namespace));
+        &pod_registry.publishing,
+        &pod_registry.address,
+    )?)?];
     env_objects.extend(
         [
             env_install::EnvSqlStep::Record,
@@ -370,20 +387,20 @@ async fn render(
         .as_str()
         .context("control configuration has no registry")?;
     let registry_token_metadata = control["registry_token_metadata"] == true;
-    let host_image = deployment::host_image(chart.directory()).await?;
+    let host_image = chart.image("host")?;
 
     let (org_id, env, project) = (&triple.org, &triple.env, &triple.project);
     let inbox = name::nats_user_inbox(STAND_IN_NATS_KEY);
     let nats_url = wamn_platform_install::org::field(control, "nats_url")?;
     let identity_issuer = wamn_platform_install::org::field(control, "identity_issuer")?;
-    let insecure_registry = wamn_registry::registry_is_loopback(registry)
-        || registry.split('/').next() == Some(POD_REGISTRY);
+    let workload_network =
+        wamn_platform_install::org::WorkloadNetwork::deserialize(&control["workload_network"])?;
+    let insecure_registry = registry_uses_http(registry, Some(&pod_registry));
     let host_values = host::host_values(
         org_id,
         env,
         &env_namespace,
-        &host_image,
-        &serde_json::Map::new(),
+        host_image,
         document.drain_bound_seconds,
         &serde_json::Map::from_iter([(
             project.to_string(),
@@ -391,11 +408,11 @@ async fn render(
         )]),
         nats_url,
         identity_issuer,
+        workload_network.host_http_port,
         registry_token_metadata,
         insecure_registry,
         &[],
         &control["oauth_encryption"],
-        &inbox,
         &inbox,
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
@@ -437,7 +454,7 @@ async fn render(
     project_values["cdcReader"] = lifecycle::reader_values(
         &triple,
         &capture_configuration(connection)?,
-        &host_image,
+        host_image,
         nats_url,
         registry_token_metadata,
     );
@@ -471,8 +488,8 @@ async fn render(
         .apps
         .get_mut(&app)
         .context("the application is declared")?;
-    let digest = crate::helm_size::package_digest(&package);
-    selection.current = wamn_env::env::document::DeclaredRelease::Digest(digest);
+    let digest = package_digest(&package);
+    selection.current = Some(digest);
     selection.packages = BTreeSet::from([package.clone()]);
     let schemas: Vec<wamn_package::canonical_name::CanonicalName> = manifest
         .models
@@ -483,7 +500,7 @@ async fn render(
         .collect();
     let manifests = BTreeMap::from([(package, manifest)]);
     let platform_registry = wamn_platform_install::org::field(control, "platform_registry")?;
-    let integration_base = format!("{platform_registry}/wamn/integrations");
+    let integration_base = wamn_registry::integration_artifact_base(platform_registry);
     let (_, component_base) = wamn_registry::org_artifact_bases(registry);
     let mut app_values = wamn_env::env::write::release_values(
         &document,
@@ -494,16 +511,16 @@ async fn render(
         &[],
         &integration_base,
         &component_base,
-        wamn_http::wasm_authority::wasm_authority_port,
     )?;
-    operation::use_pod_registry(&chart, &mut app_values)?;
+    app_values["workloadNetwork"] = serde_yaml::to_value(&workload_network)?;
+    operation::use_pod_registry(chart, &mut app_values, Some(&pod_registry))?;
     let app_file = directory.join("app-values.yaml");
     std::fs::write(&app_file, serde_yaml::to_string(&app_values)?)?;
     rendered.push(
         template(
             directory,
             "app",
-            &wamn_env::release_chart::release_name(org_id, project, env, &app)?,
+            &wamn_registry::resource_names::app_release_name(org_id, project, env, &app),
             &charts.join("app"),
             &helm_namespace,
             &[&app_file],
@@ -513,7 +530,7 @@ async fn render(
         .await?,
     );
 
-    // After deploy, the project release gains the publication schemas (operation.rs, --reuse-values).
+    // Deployment renders the project values with the publication schemas.
     project_values["publication"] = wamn_env::env::chart_values::publication_values(
         &triple,
         &instance,
@@ -538,36 +555,29 @@ async fn render(
     );
     // The org inputs borrow the platform render until here.
     rendered.insert(1, platform);
-    Ok((rendered, vec![integration_base, component_base]))
+    Ok((
+        rendered,
+        vec![integration_base, component_base],
+        pod_registry,
+    ))
 }
 
-/// The objects that wamn org create applies outside the chart. A copy of the
-/// shapes in the private org.rs::create, org_job and registry_pull_secret.
+/// The operator's pull Secret on kind and the two Jobs that `wamn org create` starts.
 fn org_create_objects(
     directory: &Path,
     org: &OrgId,
-    helm_namespace: &str,
     image: &str,
     database: &wamn_postgres::database::ConnectionConfig,
-    inputs: &Value,
-    org_values: &Value,
+    provider: Provider,
+    pod_registry: &PodRegistry,
 ) -> anyhow::Result<Vec<Value>> {
-    use wamn_platform_install::org::{field, registry_configuration};
-
-    let mut objects = vec![org_resources::helm_storage_namespace(helm_namespace)];
-    if org_values["control"]["configuration"]["registry_token_metadata"] == false {
-        // The registry auth file that docs/operations/deployment.md writes on kind.
-        let auth = write_json(
-            directory,
-            "registry-auth.json",
-            &json!({"auths": {LOCAL_REGISTRY: {}}}),
-        )?;
-        let config = registry_configuration(
-            &auth,
-            field(inputs, "registry")?,
-            field(org_values, "registry")?,
-        )?;
-        objects.push(org_resources::registry_credentials(org, &config));
+    let mut objects = Vec::new();
+    if provider == Provider::Kind {
+        objects.push(serde_json::to_value(registry_secret(
+            org.as_str(),
+            &pod_registry.publishing,
+            &pod_registry.address,
+        )?)?);
     }
     let mut sql = org_install::provision_job(org, image, database);
     let mut invitation = org_install::invitation_job(org, image, OWNER);
@@ -583,8 +593,8 @@ fn org_create_objects(
 }
 
 /// The published manifest of the deployed application, with placeholder digests.
-async fn app_manifest(root: &Path) -> anyhow::Result<wamn_component_policy::PackageManifest> {
-    let source = wamn_build::prepare_source(&root.join(APP)).await?;
+async fn app_manifest(root: &Path) -> anyhow::Result<PackageManifest> {
+    let source = wamn_build::prepare_source(&root.join(APP))?;
     ensure!(
         source.bases().is_empty(),
         "{APP} has base packages, which preflight does not build"
@@ -598,10 +608,55 @@ async fn app_manifest(root: &Path) -> anyhow::Result<wamn_component_policy::Pack
     wamn_build::build_prepared(&request, &source, wamn_build::BuildMode::Published)
         .await
         .with_context(|| format!("build {APP}"))?;
-    crate::helm_size::published_manifest(&wamn_build::package_output(
+    published_manifest(&wamn_build::package_output(
         &output_root,
         &source.package().id,
     ))
+}
+
+/// Build a published manifest with placeholder registry digests.
+fn published_manifest(output: &Path) -> anyhow::Result<PackageManifest> {
+    let mut verified = wamn_release::release_package::verify_package(
+        &wamn_component_admission::EngineComponentAdmission,
+        output,
+    )?;
+    let base_packages = verified
+        .manifest
+        .base_dependencies
+        .iter()
+        .map(|(alias, base)| (alias.clone(), package_digest(&base.package)))
+        .collect();
+    let components = verified
+        .components
+        .into_iter()
+        .map(|component| {
+            let descriptor = component.into_descriptor();
+            let image_digest =
+                bytes_sha256(format!("image {}", descriptor.component_digest).as_bytes());
+            (
+                descriptor.component.clone(),
+                PublishedComponent {
+                    descriptor,
+                    image_digest,
+                },
+            )
+        })
+        .collect();
+    let deploy = verified
+        .manifest
+        .deploy
+        .as_mut()
+        .context("the build has no deploy section")?;
+    deploy.base_packages = base_packages;
+    deploy.components = components;
+    // Read the published bytes back, as the deploy reads a package artifact.
+    let bytes = wamn_digest::canonical_json_bytes(&serde_json::to_value(&verified.manifest)?);
+    PackageManifest::from_slice(&bytes).context("read the published manifest")
+}
+
+/// A placeholder for the registry's package artifact digest.
+fn package_digest(id: &PackageName) -> Digest {
+    bytes_sha256(format!("package {id}").as_bytes())
 }
 
 /// Run helm template, keep its output under `render/`, and parse its objects.
@@ -702,8 +757,10 @@ fn normalize_file_modes(value: &mut Value, in_file_volume: bool) {
 
 /// Check every image reference by the exit code of imagetools inspect.
 async fn images(
+    root: &Path,
     rendered: &[Rendered],
     deploy_bases: &[String],
+    pod_registry: &PodRegistry,
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let argument = regex::Regex::new(r"^--[A-Za-z0-9-]*image=(\S+)$")?;
@@ -734,26 +791,32 @@ async fn images(
             );
             continue;
         }
-        let local = local_reference(&reference);
-        let status = tokio::process::Command::new("docker")
-            .args([
+        let local = local_reference(&reference, pod_registry);
+        let status = crate::process::status(
+            root,
+            "docker",
+            &[
                 "buildx",
                 "--builder",
                 crate::platform::BUILDER,
                 "imagetools",
                 "inspect",
                 &local,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await?;
+            ],
+        )
+        .await;
         let shown = if local == reference {
             reference
         } else {
             format!("{reference} as {local}")
         };
-        tally.check("images", status.success(), format!("{shown} ({users})"));
+        match status {
+            Ok(status) => tally.check("images", status.success(), format!("{shown} ({users})")),
+            Err(error) if error.is::<tokio::time::error::Elapsed>() => {
+                tally.check("images", false, format!("{shown} ({users}): {error}"));
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
@@ -793,7 +856,11 @@ fn image_references(value: &Value, argument: &regex::Regex, found: &mut Vec<Stri
 }
 
 /// Run each wamn container with its rendered command and arguments plus --help.
-async fn arguments(rendered: &[Rendered], tally: &mut Tally) -> anyhow::Result<()> {
+async fn arguments(
+    rendered: &[Rendered],
+    pod_registry: &PodRegistry,
+    tally: &mut Tally,
+) -> anyhow::Result<()> {
     let mut seen = BTreeSet::new();
     for chart in rendered {
         for object in &chart.objects {
@@ -822,7 +889,7 @@ async fn arguments(rendered: &[Rendered], tally: &mut Tally) -> anyhow::Result<(
                 let (command, mut args) = (strings("command"), strings("args"));
                 args.push("--help".into());
                 let user = docker_user(pod, container);
-                let key = (local_reference(image), user, command, args);
+                let key = (local_reference(image, pod_registry), user, command, args);
                 if seen.contains(&key) {
                     continue;
                 }
@@ -969,12 +1036,14 @@ fn expand(text: &str, env: &BTreeMap<&str, &str>) -> String {
     expanded
 }
 
-/// The host reaches the pod registry at localhost:5001.
-fn local_reference(reference: &str) -> String {
-    reference.strip_prefix(POD_REGISTRY).map_or_else(
-        || reference.to_owned(),
-        |rest| format!("{LOCAL_REGISTRY}{rest}"),
-    )
+/// Replace the pod registry address with the host registry address.
+fn local_reference(reference: &str, pod_registry: &PodRegistry) -> String {
+    match reference.split_once('/') {
+        Some((authority, path)) if authority == pod_registry.address => {
+            format!("{}/{path}", pod_registry.publishing)
+        }
+        _ => reference.to_owned(),
+    }
 }
 
 /// One object to dry-run, with its API resource and target namespace.

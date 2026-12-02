@@ -4,21 +4,9 @@ use crate::canonical_name::CanonicalName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// An attachment exposure type.
-///
-/// `Deserialize` is derived so the attachment wire shape can
-/// name this type instead of re-declaring one; the enum is fieldless, so the
-/// derive adds no unvalidated construction path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AttachmentType {
-    Http,
-    Internal,
-    Studio,
-}
-
 /// The attachment auth-policy mode that permits an unauthenticated caller.
-pub const NO_AUTHENTICATION_MODE: &str = "none";
+const NO_AUTHENTICATION_MODE: &str = "none";
+const SIGNATURE_AUTHENTICATION_MODE: &str = "signature";
 
 /// The attachment auth-policy mode that requires a platform access token.
 pub const PAT_AUTHENTICATION_MODE: &str = "pat";
@@ -26,36 +14,111 @@ pub const PAT_AUTHENTICATION_MODE: &str = "pat";
 /// The attachment auth-policy mode that permits a verified session token.
 pub const SESSION_AUTHENTICATION_MODE: &str = "session";
 
+/// The authentication mode sets allowed on authored HTTP routes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RouteAuthModes {
+    Pat,
+    Session,
+    #[default]
+    PatAndSession,
+}
+
+impl RouteAuthModes {
+    fn as_slice(self) -> &'static [&'static str] {
+        match self {
+            Self::Pat => &[PAT_AUTHENTICATION_MODE],
+            Self::Session => &[SESSION_AUTHENTICATION_MODE],
+            Self::PatAndSession => &[PAT_AUTHENTICATION_MODE, SESSION_AUTHENTICATION_MODE],
+        }
+    }
+
+    fn from_modes<'a>(mut modes: impl ExactSizeIterator<Item = Option<&'a str>>) -> Option<Self> {
+        match (modes.len(), modes.next().flatten(), modes.next().flatten()) {
+            (1, Some(PAT_AUTHENTICATION_MODE), _) => Some(Self::Pat),
+            (1, Some(SESSION_AUTHENTICATION_MODE), _) => Some(Self::Session),
+            (2, Some(PAT_AUTHENTICATION_MODE), Some(SESSION_AUTHENTICATION_MODE)) => {
+                Some(Self::PatAndSession)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for RouteAuthModes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteAuthModes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let modes = Vec::<String>::deserialize(deserializer)?;
+        Self::from_modes(modes.iter().map(|mode| Some(mode.as_str()))).ok_or_else(|| {
+            serde::de::Error::custom(format_args!(
+                "routes.auth_modes {modes:?} must be [\"pat\"], [\"session\"] or [\"pat\", \"session\"]"
+            ))
+        })
+    }
+}
+
 /// The admitted authentication modes for one release attachment.
 ///
 /// This parsed view is not a second wire representation. The manifest retains
 /// the original JSON, including the canonical order of a combined modes list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachmentAuthPolicy<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentAuthPolicy {
     None,
     Pat,
     Session,
     PatAndSession,
     Signature {
-        header: &'a str,
-        credential: &'a str,
+        header: Box<str>,
+        credential: Box<str>,
     },
 }
 
-impl AttachmentAuthPolicy<'_> {
+impl AttachmentAuthPolicy {
+    /// Encode this policy in the release attachment's JSON format.
+    pub fn to_value(&self) -> Value {
+        let modes = match self {
+            Self::None => &[NO_AUTHENTICATION_MODE],
+            Self::Pat => RouteAuthModes::Pat.as_slice(),
+            Self::Session => RouteAuthModes::Session.as_slice(),
+            Self::PatAndSession => RouteAuthModes::PatAndSession.as_slice(),
+            Self::Signature { header, credential } => {
+                return serde_json::json!({
+                    "modes": [SIGNATURE_AUTHENTICATION_MODE],
+                    "header": header,
+                    "credential": credential,
+                });
+            }
+        };
+        serde_json::json!({ "modes": modes })
+    }
+
     /// Whether this policy admits a request without a caller principal.
-    pub fn has_no_caller(self) -> bool {
+    pub fn has_no_caller(&self) -> bool {
         matches!(self, Self::None | Self::Signature { .. })
     }
 
     /// Whether this attachment admits a platform access token.
-    pub fn allows_pat(self) -> bool {
+    pub fn allows_pat(&self) -> bool {
         matches!(self, Self::Pat | Self::PatAndSession)
     }
 
     /// Whether this attachment admits a verified session token.
-    pub fn allows_session(self) -> bool {
+    pub fn allows_session(&self) -> bool {
         matches!(self, Self::Session | Self::PatAndSession)
+    }
+}
+
+impl From<RouteAuthModes> for AttachmentAuthPolicy {
+    fn from(modes: RouteAuthModes) -> Self {
+        match modes {
+            RouteAuthModes::Pat => Self::Pat,
+            RouteAuthModes::Session => Self::Session,
+            RouteAuthModes::PatAndSession => Self::PatAndSession,
+        }
     }
 }
 
@@ -65,124 +128,114 @@ impl AttachmentAuthPolicy<'_> {
 /// `{"modes":["session"]}`, `{"modes":["pat","session"]}`, and
 /// `{"modes":["signature"],"header":"…","credential":"…"}`. Unknown
 /// fields, scalar modes, duplicates, and other list orders are refused.
-pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPolicy<'_>> {
+pub fn parse_attachment_auth_policy(policy: &Value) -> Option<AttachmentAuthPolicy> {
     let object = policy.as_object()?;
     let modes = object.get("modes")?.as_array()?;
-    if matches!(modes.as_slice(), [mode] if mode.as_str() == Some("signature")) {
+    if matches!(modes.as_slice(), [mode] if mode.as_str() == Some(SIGNATURE_AUTHENTICATION_MODE)) {
         if object.len() != 3 {
             return None;
         }
         let header = object.get("header")?.as_str()?;
         let credential = object.get("credential")?.as_str()?;
-        return (!header.is_empty() && !credential.is_empty())
-            .then_some(AttachmentAuthPolicy::Signature { header, credential });
+        return (!header.is_empty() && !credential.is_empty()).then(|| {
+            AttachmentAuthPolicy::Signature {
+                header: header.into(),
+                credential: credential.into(),
+            }
+        });
     }
     if object.len() != 1 {
         return None;
     }
-    match modes.as_slice() {
-        [mode] => match mode.as_str()? {
-            NO_AUTHENTICATION_MODE => Some(AttachmentAuthPolicy::None),
-            PAT_AUTHENTICATION_MODE => Some(AttachmentAuthPolicy::Pat),
-            SESSION_AUTHENTICATION_MODE => Some(AttachmentAuthPolicy::Session),
-            _ => None,
-        },
-        [pat, session]
-            if pat.as_str() == Some(PAT_AUTHENTICATION_MODE)
-                && session.as_str() == Some(SESSION_AUTHENTICATION_MODE) =>
-        {
-            Some(AttachmentAuthPolicy::PatAndSession)
-        }
-        _ => None,
+    if matches!(modes.as_slice(), [mode] if mode.as_str() == Some(NO_AUTHENTICATION_MODE)) {
+        return Some(AttachmentAuthPolicy::None);
     }
+    RouteAuthModes::from_modes(modes.iter().map(Value::as_str)).map(Into::into)
 }
 
 /// Stable refusal literal for malformed or unsupported attachment auth policy.
 pub const INVALID_ATTACHMENT_AUTH_POLICY_REFUSAL: &str = "invalid-attachment-auth-policy";
 
-/// What one release attachment invokes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttachmentTarget {
-    /// One component export of the attachment's package, through a route.
-    Route {
-        component: CanonicalName,
-        operation: CanonicalName,
-    },
-}
-
-/// One authored attachment targeting a route.
-///
-/// Codegen stores these route facts in the package's compiled deploy section.
-/// Edge assembly converts them into a release routes.
-///
-/// On the wire the target is flat: `component` and `operation`.
+/// One HTTP attachment in the package's compiled deploy section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "AttachmentWire", into = "AttachmentWire")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ServingAttachment {
-    pub type_: AttachmentType,
     pub package_id: crate::PackageName,
-    pub target: AttachmentTarget,
+    pub component: CanonicalName,
+    pub operation: CanonicalName,
     pub definition_hash: wamn_digest::Digest,
     pub definition: Value,
     pub auth_policy: Value,
-    /// Exact operation authority selected by this attachment. Attachments that
-    /// do not invoke a package operation carry no token; callers never infer one
-    /// from route, graph, or component syntax.
+    /// The exact authority token when the attachment calls a registered operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_operation: Option<crate::registered_operation::RegisteredOperation>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct AttachmentWire {
-    #[serde(rename = "type")]
-    type_: AttachmentType,
-    package_id: crate::PackageName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    component: Option<CanonicalName>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation: Option<CanonicalName>,
-    definition_hash: wamn_digest::Digest,
-    definition: Value,
-    auth_policy: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    registered_operation: Option<crate::registered_operation::RegisteredOperation>,
-}
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentAuthPolicy, parse_attachment_auth_policy};
+    use serde_json::json;
 
-impl TryFrom<AttachmentWire> for ServingAttachment {
-    type Error = String;
-
-    fn try_from(wire: AttachmentWire) -> Result<Self, Self::Error> {
-        let target = AttachmentTarget::Route {
-            component: wire.component.ok_or("attachment component is required")?,
-            operation: wire.operation.ok_or("attachment operation is required")?,
-        };
-        Ok(Self {
-            type_: wire.type_,
-            package_id: wire.package_id,
-            target,
-            definition_hash: wire.definition_hash,
-            definition: wire.definition,
-            auth_policy: wire.auth_policy,
-            registered_operation: wire.registered_operation,
-        })
-    }
-}
-
-impl From<ServingAttachment> for AttachmentWire {
-    fn from(attachment: ServingAttachment) -> Self {
-        let AttachmentTarget::Route {
-            component,
-            operation,
-        } = attachment.target;
-        Self {
-            type_: attachment.type_,
-            package_id: attachment.package_id,
-            component: Some(component),
-            operation: Some(operation),
-            definition_hash: attachment.definition_hash,
-            definition: attachment.definition,
-            auth_policy: attachment.auth_policy,
-            registered_operation: attachment.registered_operation,
+    #[test]
+    fn attachment_auth_policy_accepts_only_supported_shapes() {
+        let accepted = [
+            (json!({"modes": ["none"]}), Some(AttachmentAuthPolicy::None)),
+            (json!({"modes": ["pat"]}), Some(AttachmentAuthPolicy::Pat)),
+            (
+                json!({"modes": ["session"]}),
+                Some(AttachmentAuthPolicy::Session),
+            ),
+            (
+                json!({"modes": ["pat", "session"]}),
+                Some(AttachmentAuthPolicy::PatAndSession),
+            ),
+            (
+                json!({"modes": ["signature"], "header": "X-Signature", "credential": "webhook"}),
+                Some(AttachmentAuthPolicy::Signature {
+                    header: "X-Signature".into(),
+                    credential: "webhook".into(),
+                }),
+            ),
+        ];
+        let refused = [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({"mode": "pat"}),
+            json!({"modes": null}),
+            json!({"modes": "pat"}),
+            json!({"modes": []}),
+            json!({"modes": [null]}),
+            json!({"modes": [1]}),
+            json!({"modes": [""]}),
+            json!({"modes": ["unknown"]}),
+            json!({"modes": ["PAT"]}),
+            json!({"modes": ["pat", "pat"]}),
+            json!({"modes": ["session", "session"]}),
+            json!({"modes": ["none", "none"]}),
+            json!({"modes": ["none", "pat"]}),
+            json!({"modes": ["session", "none"]}),
+            json!({"modes": ["session", "pat"]}),
+            json!({"modes": ["pat", "unknown"]}),
+            json!({"modes": ["pat", "session", "session"]}),
+            json!({"modes": ["pat"], "mode": "pat"}),
+            json!({"modes": ["pat"], "unknown": true}),
+            json!({"modes": ["signature"]}),
+            json!({"modes": ["signature"], "header": "", "credential": "webhook"}),
+            json!({"modes": ["signature"], "header": "X-Signature", "credential": ""}),
+            json!({"modes": ["signature"], "header": null, "credential": "webhook"}),
+            json!({"modes": ["signature"], "header": "X-Signature", "credential": 1}),
+            json!({"modes": ["signature"], "header": "X-Signature", "credential": "webhook", "extra": true}),
+            json!({"modes": ["signature", "pat"], "header": "X-Signature", "credential": "webhook"}),
+            json!({"modes": ["session", "signature"], "header": "X-Signature", "credential": "webhook"}),
+            json!({"modes": ["none", "signature"], "header": "X-Signature", "credential": "webhook"}),
+            json!({"modes": ["signature", "signature"], "header": "X-Signature", "credential": "webhook"}),
+        ];
+        for (policy, expected) in accepted
+            .into_iter()
+            .chain(refused.map(|policy| (policy, None)))
+        {
+            assert_eq!(parse_attachment_auth_policy(&policy), expected, "{policy}");
         }
     }
 }

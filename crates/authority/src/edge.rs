@@ -2,11 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
 
 use anyhow::Context as _;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::authorize_released_operation;
+use wamn_app::native_routes::authorize_registered_operation;
 use wamn_component_policy::AdmittedComponent;
 
 /// Admitted components indexed by their current runtime identifier.
@@ -20,7 +19,7 @@ impl EdgeAuthority {
     pub fn bind(&self, component_id: String, component: Arc<AdmittedComponent>) {
         self.bindings
             .write()
-            .expect("edge component bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(component_id, component);
     }
 
@@ -28,27 +27,24 @@ impl EdgeAuthority {
     pub fn clear(&self) {
         self.bindings
             .write()
-            .expect("edge component bindings lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
-    /// Require a live deadline and a released operation the caller may invoke.
+    /// Require a released operation that the caller can invoke.
     ///
     /// # Errors
-    /// Returns a refusal when the deadline, binding, export, or grant check fails.
+    /// Returns a refusal when the binding, export, or grant check fails.
     pub fn authorize(
         &self,
         component_id: &str,
         operation: &str,
         caller: Option<&AuthenticatedCaller>,
-        now: Instant,
-        deadline: Instant,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(now < deadline, "native-node-deadline-exceeded");
         let bindings = self
             .bindings
             .read()
-            .expect("edge component bindings lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let component = bindings
             .get(component_id)
             .context("native invocation component is not admitted")?;
@@ -56,7 +52,7 @@ impl EdgeAuthority {
             .operations
             .get(operation)
             .context("native invocation operation is not admitted")?;
-        authorize_released_operation(caller, released)?;
+        authorize_registered_operation(caller, released.registered_operation.as_ref())?;
         Ok(())
     }
 }

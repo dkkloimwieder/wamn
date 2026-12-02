@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::PgConnection as Client;
 use wamn_identity::authentication_event::{Event, Outcome};
 use wamn_identity::control_admission::org_audience_org;
@@ -16,7 +16,8 @@ use wamn_identity::password::{
 };
 use wamn_identity::password_requests::{self, Attempt, DeliveryFailure};
 use wamn_identity::session_exchange::{self, Exchange, ExchangeFailure, RenewalAction, Session};
-use wamn_identity_protocol::PrincipalId;
+use wamn_identity::session_token;
+use wamn_identity_protocol::{PrincipalId, wire};
 
 use zeroize::Zeroizing;
 
@@ -80,16 +81,6 @@ struct ResetRequest {
     password: String,
 }
 
-#[derive(Serialize)]
-struct RenewableResponse<'a> {
-    sub: &'a PrincipalId,
-    access_token: &'a str,
-    token_type: &'static str,
-    expires_at: i64,
-    renewal_token: &'a str,
-    login_expires_at: i64,
-}
-
 pub(super) async fn respond(
     inner: &Arc<Inner>,
     state: &State,
@@ -102,7 +93,9 @@ pub(super) async fn respond(
             throttled()
         }
         Ok(_permit) => {
-            if let Some(started_at) = session_exchange::unix_seconds() {
+            if let Ok(started_at) = session_token::unix_seconds()
+                .inspect_err(|error| tracing::warn!(%error, "read session clock failed"))
+            {
                 if let Ok(reply) = tokio::time::timeout(
                     REQUEST_TIMEOUT,
                     handle(inner, state, request, started_at, &mut event),
@@ -114,7 +107,7 @@ pub(super) async fn respond(
                     if event.outcome.is_some() {
                         event.outcome = Some(Outcome::TimedOut);
                     }
-                    unavailable()
+                    unavailable!(limit = ?REQUEST_TIMEOUT, "identity password request timed out")
                 }
             } else {
                 unavailable()
@@ -133,8 +126,13 @@ async fn handle(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     // SQLx flushes pending transaction rollbacks before returning a session to the pool.
-    let Ok(mut database) = inner.pool.acquire().await else {
-        return unavailable();
+    let mut database = match inner.pool.acquire().await {
+        Ok(database) => database,
+        Err(sqlx::Error::PoolTimedOut) => {
+            let limit = inner.pool.options().get_acquire_timeout();
+            return unavailable!(?limit, "acquire password database connection timed out");
+        }
+        Err(_) => return unavailable!("acquire password database connection failed"),
     };
     if let Some(reply) = admission_reply(
         &password_requests::admit(
@@ -163,7 +161,7 @@ async fn handle(
     };
     let bytes = Zeroizing::new(body.to_bytes().to_vec());
     match parts.uri.path() {
-        "/password/enroll" => {
+        wire::PASSWORD_ENROLL_PATH => {
             let Ok(request) = serde_json::from_slice::<EnrollmentRequest>(&bytes) else {
                 return invalid();
             };
@@ -195,7 +193,7 @@ async fn handle(
                 Err(error) => enrollment_refusal(&mut database, &principal, &error, event).await,
             }
         }
-        "/password/session" => {
+        wire::PASSWORD_SESSION_PATH => {
             let Ok(LoginRequest {
                 email,
                 password,
@@ -247,8 +245,8 @@ async fn handle(
                 Err(error) => exchange_failure(&error, event),
             }
         }
-        "/password/recover" | "/password/reset" => {
-            let resetting = parts.uri.path() == "/password/reset";
+        wire::PASSWORD_RECOVER_PATH | wire::PASSWORD_RESET_PATH => {
+            let resetting = parts.uri.path() == wire::PASSWORD_RESET_PATH;
             let (email, reset) = if resetting {
                 let Ok(request) = serde_json::from_slice::<ResetRequest>(&bytes) else {
                     capture_lossy_email(&bytes, event);
@@ -322,7 +320,7 @@ async fn handle(
                 br#"{"status":"if_eligible_email_will_arrive"}"#.to_vec(),
             )
         }
-        "/password/renew" | "/password/logout" | "/password/logout-all" => {
+        wire::PASSWORD_RENEW_PATH | wire::PASSWORD_LOGOUT_PATH | wire::PASSWORD_LOGOUT_ALL_PATH => {
             let Ok(request) = serde_json::from_slice::<RenewalRequest>(&bytes) else {
                 return invalid();
             };
@@ -336,8 +334,8 @@ async fn handle(
                 envelope: &inner.envelope,
             };
             let action = match parts.uri.path() {
-                "/password/renew" => RenewalAction::Renew,
-                "/password/logout" => RenewalAction::Logout,
+                wire::PASSWORD_RENEW_PATH => RenewalAction::Renew,
+                wire::PASSWORD_LOGOUT_PATH => RenewalAction::Logout,
                 _ => RenewalAction::LogoutAll,
             };
             match session_exchange::renewal(
@@ -361,7 +359,7 @@ async fn handle(
 fn exchange_failure(error: &ExchangeFailure, event: &mut Event) -> Response<Full<Bytes>> {
     match error {
         ExchangeFailure::Unauthorized => session::unauthorized(),
-        ExchangeFailure::Unavailable => unavailable(),
+        ExchangeFailure::Unavailable => unavailable!("identity session exchange failed"),
         ExchangeFailure::Password(error) => {
             if event.outcome == Some(Outcome::Unavailable) {
                 event.outcome = Some(Outcome::password(error));
@@ -377,7 +375,7 @@ fn delivery_failure(
     event: &mut Event,
 ) -> Response<Full<Bytes>> {
     match error {
-        DeliveryFailure::Unavailable => unavailable(),
+        DeliveryFailure::Unavailable => unavailable!("read recovery recipient failed"),
         DeliveryFailure::UnknownPrincipal => {
             tracing::info!(email = %email, cause = %RefusalCause::NoSuchAccount, "password request refused");
             invalid()
@@ -390,8 +388,8 @@ fn delivery_failure(
 }
 
 fn renewable_response(Session { token, renewal }: &Session) -> Response<Full<Bytes>> {
-    match serde_json::to_vec(&RenewableResponse {
-        sub: &token.claims().sub,
+    match serde_json::to_vec(&wire::SessionResponse {
+        sub: token.claims().sub,
         access_token: token.token(),
         token_type: "Bearer",
         expires_at: token.claims().exp,
@@ -399,7 +397,7 @@ fn renewable_response(Session { token, renewal }: &Session) -> Response<Full<Byt
         login_expires_at: renewal.login.expires_at,
     }) {
         Ok(bytes) => response(StatusCode::OK, "application/json", bytes),
-        Err(_) => unavailable(),
+        Err(error) => unavailable!(%error, "encode session response failed"),
     }
 }
 
@@ -461,6 +459,7 @@ pub(super) fn admission_reply(
             Some(throttled())
         }
         Err(_) => {
+            tracing::warn!("check identity request admission failed");
             if let Some(event) = event {
                 event.outcome = Some(Outcome::Unavailable);
             }
@@ -485,7 +484,7 @@ fn capture_lossy_email(bytes: &[u8], event: &mut Event) {
 fn password_failure(error: &PasswordError) -> Response<Full<Bytes>> {
     match error.error_type() {
         PasswordErrorType::Busy => throttled(),
-        PasswordErrorType::Infrastructure => unavailable(),
+        PasswordErrorType::Infrastructure => unavailable!(%error, "password operation failed"),
         PasswordErrorType::Policy | PasswordErrorType::Refused => invalid(),
     }
 }
@@ -523,10 +522,26 @@ pub(crate) mod tests {
     use sqlx::Row as _;
     use std::convert::Infallible;
     use tokio::net::TcpListener;
-    use wamn_http_client::HttpClient;
+    use wamn_http_client::{HttpClient, HttpResponse};
     use wamn_identity_protocol::PlatformComponent;
-    use wamn_platform_install::identity_role::identity_issuer_login;
-    use wamn_test_infrastructure::containers::{Postgres, start_postgres};
+    use wamn_test_infrastructure::database::{PASSWORD, System, database_admin_url, system};
+
+    async fn response_body(mut response: HttpResponse) -> Vec<u8> {
+        const LIMIT: usize = 64 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            assert!(
+                chunk.len() <= LIMIT - body.len(),
+                "response exceeds {LIMIT} bytes"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        body
+    }
+
+    async fn response_json(response: HttpResponse) -> serde_json::Value {
+        serde_json::from_slice(&response_body(response).await).unwrap()
+    }
 
     #[test]
     fn client_address_uses_the_forwarded_header_on_the_password_listener() {
@@ -575,12 +590,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker"]
-    async fn general_listener_throttles_and_records_the_socket_ip() {
-        let postgres = start_postgres().await.unwrap();
-        let issuer = "https://password-fixture.invalid";
-        let (mut admin, url, _) = demo_members(&postgres, issuer, &[]).await;
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+    #[ignore = "requires: docker, bin:helm"]
+    async fn control_admission_uses_its_org_counter_and_records_the_socket_ip() {
+        let system = system().await.unwrap();
+        let issuer = &system.identity_issuer;
+        let (mut admin, url, _) = demo_members(&system, &[]).await;
+        let scratch = tempfile::tempdir().unwrap();
         let key = scratch.path().join("envelope-key");
         std::fs::OpenOptions::new()
             .create_new(true)
@@ -592,6 +607,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut service = IdentityService::connect(
             IdentityConfig::new(issuer, url.as_str())
+                .await
                 .unwrap()
                 .with_local_mail(scratch.path().join("outbox.jsonl")),
             wamn_key::from_file(&key).unwrap(),
@@ -618,22 +634,35 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
+        let client = HttpClient::builder(Duration::from_secs(5)).build().unwrap();
+        let reply = client
+            .post(format!("http://{address}/password/session"))
+            .header("x-forwarded-for", "192.0.2.42")
+            .json(&json!({}))
+            .send()
+            .await
             .unwrap();
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        response_body(reply).await;
+        sqlx::query(
+            "INSERT INTO identity.password_attempt (bucket, started_at, attempts) VALUES
+             ('global', clock_timestamp(), 120), ($1, clock_timestamp(), 20),
+             ('control:demo', clock_timestamp(), 119)",
+        )
+        .bind(format!("source:{}", address.ip()))
+        .execute(&mut admin.client)
+        .await
+        .unwrap();
         let endpoint = format!("http://{address}/invitations");
-        for _ in 0..20 {
-            let reply = client
-                .post(&endpoint)
-                .bearer_auth("fixture-token")
-                .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
-            reply.bytes().await.unwrap();
-        }
+        let reply = client
+            .post(&endpoint)
+            .bearer_auth("fixture-token")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        response_body(reply).await;
         let forwarded = "192.0.2.7";
         let reply = client
             .post(&endpoint)
@@ -644,19 +673,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
-        let buckets = sqlx::query_as::<_, (String, i32)>(
-            "SELECT bucket, attempts FROM identity.password_attempt WHERE bucket LIKE 'source:%'",
-        )
-        .fetch_all(&mut admin.client)
-        .await
-        .unwrap();
-        assert_eq!(buckets, [(format!("source:{}", address.ip()), 21)]);
         let recorded = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let event = sqlx::query_as::<_, (String, String, Option<String>)>(
                     "SELECT host(ip_address), ip_source, host(peer_ip_address)
                      FROM identity.authentication_event
-                     WHERE event_type = 'invitation_request' AND outcome = 'source_rate_limited'",
+                     WHERE event_type = 'invitation_request' AND outcome = 'account_rate_limited'",
                 )
                 .fetch_optional(&mut admin.client)
                 .await
@@ -674,55 +696,29 @@ pub(crate) mod tests {
         review_task.abort();
     }
 
-    /// Create the issuer login as CNPG would, with the identity issuer surface.
-    fn issuer_login_sql(issuer: &str, password: &str) -> String {
-        use postgres_protocol::escape::{escape_identifier, escape_literal};
-        let role = identity_issuer_login(issuer).unwrap();
-        let role = escape_identifier(role.as_str());
-        format!(
-            "{} CREATE ROLE {role} LOGIN INHERIT PASSWORD {}; GRANT wamn_identity_issuer TO {role} WITH ADMIN FALSE, INHERIT TRUE, SET FALSE; GRANT CONNECT ON DATABASE wamn_system TO {role};",
-            wamn_platform_install::identity_role::grant_identity_issuer_surface_sql(),
-            escape_literal(password),
-        )
-    }
-
-    /// Install the control store with the issuer login and one active member
-    /// of org `demo` per `(subject, email, display name)`. Return the
-    /// administrator connection, the issuer login URL and the members.
+    /// Add one active member of org `demo` per user.
+    /// Return the administrator connection, the issuer login URL, and the members.
     pub(crate) async fn demo_members(
-        postgres: &Postgres,
-        issuer: &str,
+        system: &System,
         users: &[(&str, &str, &str)],
-    ) -> (
-        crate::Database,
-        url::Url,
-        Vec<wamn_identity::principal::Principal>,
-    ) {
-        let mut url = wamn_test_infrastructure::identity::system(postgres).await;
+    ) -> (crate::Database, url::Url, Vec<PrincipalId>) {
+        let url = database_admin_url(&system.postgres, &system.database).unwrap();
         let mut admin = connect_database(url.as_str()).await.unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(issuer_login_sql(
-            issuer,
-            "fixture-password",
-        )))
-        .execute(&mut admin.client)
-        .await
-        .map(drop)
-        .unwrap();
-        let actor = PlatformComponent::Provisioning.principal_id();
-        sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,$1) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id")
-            .bind(sqlx::types::Uuid::from(actor)).execute(&mut admin.client).await.unwrap();
+        sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,wamn_authority.platform_principal($1)) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id")
+            .bind(PlatformComponent::Provisioning.principal_name()).execute(&mut admin.client).await.unwrap();
         let mut members = Vec::new();
         for (subject, email, display_name) in users {
-            members.push(
-                wamn_identity::identity::create_user(
-                    &mut admin.client,
-                    subject,
-                    email,
-                    display_name,
-                )
-                .await
-                .unwrap(),
-            );
+            let id = sqlx::query_scalar::<_, sqlx::types::Uuid>(
+                "INSERT INTO identity.principal (type, subject, email, display_name)
+                 VALUES ('user', $1, $2, $3) RETURNING id",
+            )
+            .bind(subject)
+            .bind(email)
+            .bind(display_name)
+            .fetch_one(&mut admin.client)
+            .await
+            .unwrap();
+            members.push(PrincipalId::from(id));
         }
         let mut tx =
             wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin.client)
@@ -736,26 +732,24 @@ pub(crate) mod tests {
             sqlx::query(
                 "INSERT INTO identity.org_membership (principal_id, org) VALUES ($1, 'demo')",
             )
-            .bind(sqlx::types::Uuid::from(*member.id()))
+            .bind(sqlx::types::Uuid::from(*member))
             .execute(&mut *tx)
             .await
             .unwrap();
         }
         tx.commit().await.unwrap();
-        url.set_username(identity_issuer_login(issuer).unwrap().as_str())
-            .unwrap();
-        url.set_password(Some("fixture-password")).unwrap();
+        let login = system.declared_login("wamn_identity_issuer").unwrap();
+        let url = system.login_url(login, PASSWORD).unwrap();
         (admin, url, members)
     }
 
     #[tokio::test]
-    #[ignore = "requires: docker"]
+    #[ignore = "requires: docker, bin:helm"]
     async fn operator_invitation_recovery_and_shared_admission() {
-        let postgres = start_postgres().await.unwrap();
-        let issuer = "https://password-fixture.invalid";
+        let system = system().await.unwrap();
+        let issuer = &system.identity_issuer;
         let (mut admin, url, members) = demo_members(
-            &postgres,
-            issuer,
+            &system,
             &[
                 ("alice", "alice@example.invalid", "Alice"),
                 ("bob", "bob@example.invalid", "Bob"),
@@ -763,7 +757,7 @@ pub(crate) mod tests {
         )
         .await;
         let [alice, bob] = <[_; 2]>::try_from(members).unwrap();
-        let scratch = wamn_test_infrastructure::scratch::ScratchRoot::create().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
         let key = scratch.path().join("envelope-key");
         std::fs::OpenOptions::new()
             .create_new(true)
@@ -776,6 +770,7 @@ pub(crate) mod tests {
         let mail_path = scratch.path().join("mail.jsonl");
         let mut service = IdentityService::connect(
             IdentityConfig::new(issuer, url.as_str())
+                .await
                 .unwrap()
                 .with_local_mail(mail_path.clone()),
             wamn_key::from_file(&key).unwrap(),
@@ -820,20 +815,19 @@ pub(crate) mod tests {
                     .unwrap();
             }
         });
-        let client = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
+        let client = HttpClient::builder(Duration::from_secs(10))
             .build()
             .unwrap();
         let reply = client
             .post(format!("{endpoint}/invitations"))
             .bearer_auth("fixture-token")
-            .json(&json!({"principal_id":alice.id().to_string().as_str()}))
+            .json(&json!({"principal_id":alice.to_string().as_str()}))
             .send()
             .await
             .unwrap();
         assert_eq!(reply.status(), 201);
         assert_eq!(
-            reply.json::<serde_json::Value>().await.unwrap()["status"],
+            response_json(reply).await["status"],
             "accepted_for_delivery"
         );
         let mail = next_mail();
@@ -844,7 +838,7 @@ pub(crate) mod tests {
             .find_map(|l| l.strip_prefix("Invitation code: "))
             .and_then(|code| code.split_once(':').map(|(_, secret)| secret))
             .unwrap();
-        let reply = client.post(format!("{password_endpoint}/password/enroll")).json(&json!({"principal_id":alice.id().to_string().as_str(),"invitation":secret,"password":"a long enough password"})).send().await.unwrap();
+        let reply = client.post(format!("{password_endpoint}/password/enroll")).json(&json!({"principal_id":alice.to_string().as_str(),"invitation":secret,"password":"a long enough password"})).send().await.unwrap();
         assert_eq!(reply.status(), 204);
         // `/users` creates a user once, folds its email into the subject and
         // reports whether it has a password credential.
@@ -863,14 +857,11 @@ pub(crate) mod tests {
                 .send()
                 .await
                 .unwrap();
-            users.push((
-                reply.status().as_u16(),
-                reply.json::<serde_json::Value>().await.unwrap(),
-            ));
+            users.push((reply.status().as_u16(), response_json(reply).await));
         }
         let carol = users[0].1["principal_id"].as_str().unwrap().to_owned();
-        let alice_id = alice.id().to_string();
-        let bob_id = bob.id().to_string();
+        let alice_id = alice.to_string();
+        let bob_id = bob.to_string();
         for ((status, body), (principal, enrolled)) in users[..4].iter().zip([
             (carol.as_str(), false),
             (carol.as_str(), false),
@@ -893,18 +884,24 @@ pub(crate) mod tests {
         .fetch_one(&mut admin.client)
         .await
         .unwrap();
+        let actor = wamn_test_infrastructure::identity::platform_principal_id(
+            &mut admin.client,
+            &PlatformComponent::IdentityService.principal_name(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (0..4).map(|index| row.get(index)).collect::<Vec<String>>(),
             [
                 "carol@example.invalid",
                 "carol@example.invalid",
                 "Carol",
-                &PlatformComponent::IdentityService
-                    .principal_id()
-                    .to_string()
+                &actor.to_string()
             ]
         );
-        wamn_identity::identity::disable_principal(&mut admin.client, bob.id())
+        sqlx::query("UPDATE identity.principal SET active = false WHERE id = $1")
+            .bind(sqlx::types::Uuid::from(bob))
+            .execute(&mut admin.client)
             .await
             .unwrap();
         let disabled = client
@@ -922,7 +919,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(unknown.status(), 202);
-        let unknown_body = unknown.bytes().await.unwrap();
+        let unknown_body = response_body(unknown).await;
         let recovery = client
             .post(format!("{password_endpoint}/password/recover"))
             .json(&json!({"email":"alice@example.invalid"}))
@@ -930,7 +927,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(recovery.status(), 202);
-        assert_eq!(recovery.bytes().await.unwrap(), unknown_body);
+        assert_eq!(response_body(recovery).await, unknown_body);
         let mail = next_mail();
         assert!(!mail["subject"].as_str().unwrap().is_empty());
         let secret = mail["text"]
@@ -948,7 +945,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(reset.status(), 200);
         assert_eq!(
-            reset.json::<serde_json::Value>().await.unwrap()["notification"],
+            response_json(reset).await["notification"],
             "accepted_for_delivery"
         );
         let notification = next_mail();

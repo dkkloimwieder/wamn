@@ -1,23 +1,19 @@
 """
-The schema module of a package manifest (docs/plan/manifest-authoring.md).
+The schema module of a package manifest.
 
-A package's wamn.k imports this module, and the generator compiles wamn.k to
-generated/wamn.json. Each schema lists its keys in the order of the manifest
-reader, crates/codegen/src/manifest.rs. A default here is an authoring default: it fills a value that the
-author did not write, and the compiled JSON states it. An author who sets an
-optional key to None leaves the key out of the compiled JSON.
+A package's wamn.k imports this module. The build writes wamn.json to the
+package's output directory. crates/package/src/manifest.rs defines the Rust model.
+The compiler fills omitted request bounds, including bounds set to None.
+For other optional keys, None omits the key from the compiled JSON.
 
-The author states a fact once (docs/architecture/data-access.md#manifest-declarations). The SQL
-owns what a statement reads and writes, so no schema here has a relations key:
-the generator derives each custom operation's relations from its statements
-and writes them into generated/wamn.json. A command's envelope bounds and
+The generator derives each custom operation's relations from its SQL statements
+and writes them into wamn.json. A command's envelope bounds and
 input bounds are defaults, written only to change them, and the detail of
 idempotency_conflict is derived with the other platform error details. The
 schema owns column constraints and stamps: a model's enum_fields come from its
 CHECK col IN ('a', ...) constraints, and its stamp columns are server-owned
 without being listed. A create operation can narrow a column's allowed values.
-A model query that one table answers
-states its sort and filters, and the generator writes its SQL.
+If a model query omits authored_sql, the generator writes its SQL.
 """
 
 
@@ -28,7 +24,6 @@ type Visibility = "public" | "private"
 type Transaction = "explicit_per_input"
 type Match = "exact" | "contains" | "prefix" | "range" | "is_null"
 type HistoryColumn = "created_at" | "created_by" | "updated_at" | "updated_by"
-type EventOp = "insert" | "update" | "delete"
 # A target type a package runs on.
 type Target = "cloud" | "local"
 # A column role a model states.
@@ -46,10 +41,6 @@ schema BaseDependency:
     version: str
     digest: str
     operations: [str]
-
-schema PolicyContract:
-    id: str
-    state: "unsatisfied" | "satisfied"
 
 schema Ref:
     model: str
@@ -101,7 +92,6 @@ schema CustomOperation[name: str]:
     """A custom operation. Its permission defaults to its own name."""
     type: "projection" | "command" | "event_handler"
     visibility: Visibility = "public"
-    append_only?: bool
     permission?: str = name
     component?: str
     connection?: str = "postgres"
@@ -118,25 +108,12 @@ schema CustomOperation[name: str]:
     description?: str
     lists?: List
 
-# Whether a command claims its key. Such a command takes the public envelope: a
-# batch of keyed inputs under one raw body bound.
-_claims = lambda idempotent_by: any -> bool {
-    typeof(idempotent_by) == "str" and idempotent_by == "claim"
-}
-
 schema Command[name: str](CustomOperation):
-    """A command. One that takes the public envelope gets the platform's bounds,
-    a raw body of at most 1 MiB and 1 to 100 inputs, and one that claims its key
-    leaves the request id and the key out of its canonical input. Merge the input
-    with the union operator, input: {...}, so that the command fills its bounds."""
+    """A command that claims its key uses the public envelope.
+    Its canonical input omits the request ID and key."""
     type = "command"
     transaction = "explicit_per_input"
     automatic_retry = False
-
-    if _claims(idempotent_by) and not input.raw_body_maximum:
-        input.raw_body_maximum = 1048576
-    if _claims(idempotent_by) and not input.envelope:
-        input.envelope = {minimum = 1, maximum = 100}
 
 schema Projection[name: str](CustomOperation):
     type = "projection"
@@ -175,23 +152,10 @@ schema SortKey:
     field: str
     direction: Direction
 
-schema TieBreaker:
-    field: str
-
-schema Pagination:
-    default_sort: SortKey
-    tie_breaker: TieBreaker
-
-schema Limit:
-    default: int
-    minimum: int
-    maximum: int
-
 schema Operation:
     """A get, query, create, update or delete operation of a model. The model fills
     its permission with <model>.<operation>."""
     permission?: str
-    append_only?: bool
     component?: str
     authored_sql?: AuthoredSql
     writable_fields?: [str]
@@ -200,8 +164,6 @@ schema Operation:
     filters?: [Filter]
     search?: Search
     sort?: Sort
-    pagination?: Pagination
-    limit?: Limit
     label?: str
     description?: str
     result: ResultClass
@@ -212,11 +174,6 @@ schema Get(Operation):
 schema Query(Operation):
     feed?: bool
     display_field?: str
-    pagination = Pagination {
-        default_sort = {field = "created_at", direction = "ascending"}
-        tie_breaker = {field = "id"}
-    }
-    limit = Limit {default = 100, minimum = 1, maximum = 100}
 
 schema Create(Operation):
     """The create operation of a model."""
@@ -256,12 +213,11 @@ schema Model[name: str, schema_name: str]:
     $schema: str = schema_name
     table: str
     owner: str
-    client_field_extensible?: bool
+    default_sort: SortKey
     field_owners?: {str:str}
     constraint_owners?: {str:str}
     # Server-owned fields other than the stamps, which come from the table.
     server_owned_fields?: [str]
-    # Only a narrower set than the column's CHECK, or a set no CHECK carries.
     min_lengths?: {str:int}
     field_text?: {str:TextOfField}
     fields?: {str:ModelField}
@@ -290,13 +246,7 @@ schema InternalRelation:
     table: str
     cdc: "excluded"
 
-schema DataChange:
-    role: str
-    models: {str:[EventOp]}
-    host_transaction: bool = True
-
 schema Component:
-    data_change?: DataChange
     connections?: [str]
     exports?: {str:any}
     parameters?: {str:[any]}
@@ -322,7 +272,6 @@ schema Package:
     package: PackageIdentity
     client_package?: ClientPackage
     base_dependencies?: {str:BaseDependency}
-    required_platform_policy_contract: PolicyContract
     # The target types the package runs on; cloud when unset.
     targets?: [Target]
     sequences?: {str:Sequence}
@@ -341,7 +290,3 @@ schema Package:
                 not model.operations[op] or model.operations[op].permission
             }
         }, "a model operation has no permission: merge the operations with ':', operations: {get: {...}}, so that the model fills each permission"
-        # The same holds for a command's input and its envelope bounds.
-        not custom_operations or all _, operation in custom_operations {
-            operation.type != "command" or not _claims(operation.idempotent_by) or (operation.input.raw_body_maximum and operation.input.envelope)
-        }, "a command that takes the public envelope has no bounds: merge the input with ':', input: {...}, so that the command fills them"

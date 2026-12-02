@@ -2,6 +2,9 @@
 
 use wamn_digest::sha256;
 
+/// The workload component that serves application HTTP routes.
+pub const INGRESS_COMPONENT: &str = "ingress";
+
 /// A scheduled application's service principal.
 pub fn app_subject(key: &crate::ProjectEnvKey, package: &wamn_package::PackageName) -> String {
     format!("wamn-app-{key}--{package}")
@@ -17,21 +20,6 @@ pub fn app_release_name(
     let hash = hex::encode(sha256(format!("{org}/{env}/{project}/{app}").as_bytes()));
     let slug: String = env.as_str().chars().take(crate::name::SLUG_LEN).collect();
     format!("r-{slug}-{}", &hash[..crate::name::HASH_LEN])
-}
-
-/// The durable event consumer for an application and source.
-pub fn app_event_consumer(
-    app: &crate::AppName,
-    package: &wamn_package::PackageName,
-    entity: &str,
-) -> String {
-    let identity = format!(
-        "{}:{app}{}:{package}{}:{entity}",
-        app.as_str().len(),
-        package.as_str().len(),
-        entity.len(),
-    );
-    format!("app_{}", hex::encode(sha256(identity.as_bytes())))
 }
 
 /// Name the durable pull consumer of an application's data-change workflow.

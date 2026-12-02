@@ -1,4 +1,4 @@
-//! Standard integration settings and retained delivery outcomes.
+//! Integration settings and a log of delivered items.
 #![expect(
     clippy::same_length_and_capacity,
     reason = "wit-bindgen emits equal length and capacity"
@@ -11,7 +11,7 @@ wit_bindgen::generate!({
     world: "wamn-integration:component/wamn-integration@0.1.0",
     path: [
         "../../../wit/wamn-node",
-        "../../../wit/wamn-postgres-0.4",
+        "../../../wit/wamn-postgres",
         "../../target/wamn/wamn_integration/wit",
         "wit/authored.wit",
     ],

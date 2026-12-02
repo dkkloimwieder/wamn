@@ -9,25 +9,19 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::test_util::Observed;
-use wamn_connection::connection_credentials::{ConnectionCredentials, ConnectionGeneration};
+use wamn_connection::connection_credentials::ConnectionCredentials;
 use wamn_connection::connection_facts::ConnectionAnswer;
 use wamn_connection::connection_memory::{ConnectionFact, ConnectionStatus};
+use wamn_connection::project_connections::store::ConnectionGeneration;
 use wamn_plugin::host_policy::CONNECTION_HOST_POLICY;
 
 /// The project database is never read: a call without OAuth reads no connection row.
 fn facts() -> ConnectionFacts {
-    let pools = wamn_postgres::WamnPostgres::new(wamn_postgres::WamnPostgresConfig {
-        credentials: None,
-        guest_pool_max_size: 1,
-        platform_pool_max_size: 1,
-        wait_timeout_ms: 100,
-        statement_timeout_ms: 100,
-    })
-    .expect("offline project pools build");
-    let database = Arc::new(pools);
+    let database = Arc::new(wamn_postgres::WamnPostgres::with_provider(Arc::new(
+        wamn_postgres::StaticCredentialProvider::default(),
+    )));
     let org = "acme".parse().unwrap();
     ConnectionFacts::new(
-        Arc::default(),
         Arc::new(ConnectionCredentials::for_org(&org, None)),
         &database,
         &"acme--dev--erp".parse().unwrap(),
@@ -78,8 +72,8 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
         Arc::new(wamn_engine::invocation_scope::InvocationExecution::new(
             tokio::time::Instant::now() + std::time::Duration::from_secs(10),
         ));
-    let answer = ConnectionAnswer {
-        fact: ConnectionFact {
+    let answer = ConnectionAnswer::new(
+        ConnectionFact {
             active_generation: 1,
             status: ConnectionStatus::Active,
             credential_id: Some(uuid::Uuid::new_v4()),
@@ -88,7 +82,7 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
             resource_key: None,
             authority: None,
         },
-        generation: Arc::new(ConnectionGeneration {
+        ConnectionGeneration {
             name: "manager".into(),
             integration_type: "http".parse().unwrap(),
             auth_type: "http_basic".into(),
@@ -97,8 +91,8 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
                 "primary-authority": format!("http://{address}/"),
                 "tls-verification": "disabled",
             }),
-        }),
-    };
+        },
+    );
 
     let (response, token) = transport
         .attempt(

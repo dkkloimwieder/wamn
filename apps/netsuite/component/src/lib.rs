@@ -1,4 +1,4 @@
-//! Read settings and commit the pull checkpoint through the composed base.
+//! Call NetSuite through the bound connection and commit pull checkpoints.
 #![expect(
     clippy::same_length_and_capacity,
     reason = "wit-bindgen emits equal length and capacity"
@@ -10,6 +10,7 @@
 wit_bindgen::generate!({
     world: "netsuite:component/netsuite@0.1.0",
     path: [
+        "../../../wit/wamn-connection",
         "../../../wit/wamn-node",
         "../../target/wamn/wamn_integration/wit/deps/wamn-integration-setting",
         "../../target/wamn/netsuite/wit",
@@ -23,16 +24,15 @@ use exports::netsuite::sync::finish;
 use wamn::node::types::{ErrorDetail, NodeContext, NodeError};
 use wamn_integration::setting::write;
 
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    expect(dead_code, reason = "Wasm exports make the operations reachable")
+)]
+mod operations;
+
 struct Component;
 #[cfg(target_arch = "wasm32")]
 export!(Component);
-#[cfg_attr(
-    not(target_arch = "wasm32"),
-    expect(
-        dead_code,
-        reason = "Wasm exports make the generated validators reachable"
-    )
-)]
 mod finish_operation {
     use super::finish as contract;
     include!(concat!(
@@ -97,7 +97,3 @@ impl finish::Guest for Component {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/mappings.rs"]
-mod mappings;

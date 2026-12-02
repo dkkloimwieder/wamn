@@ -2,6 +2,7 @@
 
 use sqlx::PgConnection as Client;
 use sqlx::Row as _;
+use wamn_test_infrastructure::database;
 
 async fn connect(url: &str) -> Client {
     wamn_postgres::connect(url)
@@ -10,17 +11,14 @@ async fn connect(url: &str) -> Client {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn a_fresh_install_keeps_control_plane_tables_out() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    postgres.create_system_role().await.unwrap();
-    let database = postgres.create_project_database("project").await.unwrap();
-    let mut client = connect(database.as_str()).await;
-    wamn_env::platform_migrations::install_project(&mut client)
-        .await
-        .unwrap();
+    database::bootstrap_system(&postgres).await.unwrap();
+    wamn_test_infrastructure::identity::project(&postgres, "project").await;
+    let mut client = database::observer(&postgres, "project").await.unwrap();
     let system_relations: Vec<String> = sqlx::query_scalar(
         "SELECT c.oid::regclass::text FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_roles owner ON owner.oid=c.relowner \
@@ -37,18 +35,19 @@ async fn a_fresh_install_keeps_control_plane_tables_out() {
 
 /// Effective PostgreSQL privilege tests include inherited roles and PUBLIC.
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn credentials_are_inaccessible_to_app_roles() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    postgres.create_system_role().await.unwrap();
-    let database = postgres.create_database("wamn_system").await.unwrap();
+    database::bootstrap_project(&postgres, "project")
+        .await
+        .unwrap();
+    let database = database::bootstrap_system(&postgres).await.unwrap();
     let mut client = connect(database.as_str()).await;
     wamn_platform_install::provision_system::install_control_store(&mut client)
         .await
         .unwrap();
-    sqlx::raw_sql("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='wamn_app') THEN CREATE ROLE wamn_app NOLOGIN NOINHERIT; END IF; END $$").execute(&mut client).await.map(drop).unwrap();
     let exposed: Vec<String> = sqlx::query("SELECT c.oid::regclass::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_%' AND n.nspname = 'identity' AND c.relkind IN ('r','p','v','m','f') AND (has_table_privilege('wamn_app',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege('wamn_app',c.oid,'SELECT,INSERT,UPDATE,REFERENCES')) ORDER BY 1").fetch_all(&mut client).await.unwrap().iter().map(|row| row.get(0)).collect();
     assert!(
         exposed.is_empty(),

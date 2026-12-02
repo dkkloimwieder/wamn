@@ -4,11 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 use uuid::Uuid;
 
+mod email;
+pub use email::require_email;
 mod platform;
-pub use platform::{
-    PLATFORM_PRINCIPAL_PREFIX, PlatformComponent, WAMN_NAMESPACE, WORKFLOW_USER_NAME,
-    workflow_user_id,
-};
+pub use platform::{PLATFORM_PRINCIPAL_PREFIX, PlatformComponent, WORKFLOW_USER_NAME};
 
 /// A principal UUID in lowercase hyphenated wire form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

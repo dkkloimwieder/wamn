@@ -11,15 +11,13 @@ wamn-app.workspace = true
 kube = { workspace = true }
 k8s-openapi = { workspace = true }
 wamn-routes.workspace = true
-wamn-package.workspace = true
 wamn-envelope.workspace = true
 wamn-key.workspace = true
 wamn-digest.workspace = true
 anyhow.workspace = true
-async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "json"] }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 clap = { workspace = true, features = ["derive"] }
@@ -28,20 +26,18 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["http1", "tokio"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+serde_path_to_error = "0.1.20"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url.workspace = true
 zeroize.workspace = true
-wamn-broker.workspace = true
 wamn-env = { workspace = true }
 wamn-platform-install.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 wamn-storage.workspace = true
-boon.workspace = true
 wamn-identity-client.workspace = true
 wamn-identity-protocol.workspace = true
-wamn-role.workspace = true
 wamn-kubernetes.workspace = true
 wamn-kubernetes-client.workspace = true
 wamn-postgres.workspace = true
@@ -52,6 +48,7 @@ wamn-http = { workspace = true }
 wamn-authentication = { workspace = true }
 
 [dev-dependencies]
+wamn-role.workspace = true
 wamn-test-infrastructure.workspace = true
 
 [lints]

@@ -5,18 +5,16 @@ use wit_encoder::{
     Field, Ident, Interface, Package, PackageName, StandaloneFunc, Type, TypeDef, Use, VariantCase,
 };
 
-use super::{BTreeMap, Column, insert_bytes};
+use super::{BTreeMap, insert_bytes};
+use wamn_package::manifest::OperationErrorDetailKey;
 use wamn_package::manifest::{
     AccessOperationErrorLiteral, ContractFieldDeclaration, CrudAction, CustomOperationDeclaration,
-    OperationDeclaration, OperationErrorDetailDeclaration, ResultClass,
+    IDEMPOTENCY_KEY_FIELD, OperationDeclaration, OperationErrorDetailDeclaration, ResultClass,
 };
-use wamn_package::manifest::{FilterMatch, OperationErrorDetailKey};
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
-
-pub(super) const CRUD_REQUEST_ELEMENTS_MINIMUM: u32 = 1;
-pub(super) const CRUD_REQUEST_ELEMENTS_MAXIMUM: u32 = 100;
+use wamn_package::schema::FilterMatch;
 
 /// Emit WIT for every declared model operation.
 pub(super) fn emit_model_wit(
@@ -52,7 +50,7 @@ pub(super) fn emit_model_wit(
             &compiled.shape,
             facts,
             compiled.feed,
-        ));
+        )?);
     }
     let source = format!("// @generated from operation declarations; do not edit.\n\n{package}");
     insert_bytes(files, &path, source.into_bytes())
@@ -63,9 +61,9 @@ fn crud_interface(
     table: &super::operations::ModelShape<'_>,
     facts: &super::operations::ModelOperation<'_>,
     feed: bool,
-) -> Interface {
+) -> Result<Interface, GenerateError> {
     let name = action.as_str();
-    let operation = facts.request;
+    let operation = facts.validated.declaration;
     let mut interface = Interface::new(name);
     let mut context = Use::new("wamn:node/types@0.2.0");
     for ty in ["node-context", "node-error", "json-value"] {
@@ -82,32 +80,34 @@ fn crud_interface(
             if !table.generated_id {
                 request.push(Field::new("id", Type::String));
             }
-            request.push(Field::new("idempotency-key", Type::String));
-            request.extend(writable_fields(table, operation));
+            request.push(Field::new(wit_ident(IDEMPOTENCY_KEY_FIELD), Type::String));
+            request.extend(writable_fields(table, operation)?);
         }
         CrudAction::Query => {
-            query_request_fields(&mut interface, &mut request, table, operation, feed);
+            query_request_fields(&mut interface, &mut request, table, operation, feed)?;
         }
     }
     if matches!(action, CrudAction::Delete | CrudAction::Update) {
-        let revision = operation
-            .revision_field
-            .as_deref()
-            .expect("validated mutation revision exists");
+        let revision = facts.validated.revision()?;
         request.push(Field::new(
-            format!("expected-{}", wit_ident(revision).raw_name()),
-            model_type(model_column(table, revision).column_type()),
+            format!("expected-{}", wit_ident(revision.name()).raw_name()),
+            model_type(revision.column_type()),
         ));
     }
     if action == CrudAction::Update {
         interface.type_def(TypeDef::record(
             "update-change",
-            writable_fields(table, operation),
+            writable_fields(table, operation)?,
         ));
         request.push(Field::new("change", Type::named("update-change")));
     }
     interface.type_def(TypeDef::record(format!("{name}-request"), request));
-    emit_operation_errors(&mut interface, name, &facts.refusals, facts.revision);
+    emit_operation_errors(
+        &mut interface,
+        name,
+        &facts.refusals,
+        facts.validated.revision.map(super::Column::column_type),
+    );
 
     let (input, output) = if action == CrudAction::Query {
         emit_query_page(&mut interface, &facts.result.fields, feed, table);
@@ -163,7 +163,7 @@ fn crud_interface(
     run.params_mut().push("input", input);
     run.set_result(Some(Type::result_both(output, Type::named("node-error"))));
     interface.function(run);
-    interface
+    Ok(interface)
 }
 
 fn query_request_fields(
@@ -172,20 +172,20 @@ fn query_request_fields(
     table: &super::operations::ModelShape<'_>,
     operation: &OperationDeclaration,
     feed: bool,
-) {
+) -> Result<(), GenerateError> {
     for filter in &operation.filters {
         let field = wit_ident(&filter.field);
         let value = match filter.match_mode {
             FilterMatch::Range => {
                 let range = format!("{}-range", field.raw_name());
-                let column = model_column(table, &filter.field);
+                let column = table.column(&filter.field)?;
                 let fields = ["min", "max"]
                     .map(|name| (name, Type::option(model_type(column.column_type()))));
                 interface.type_def(TypeDef::record(range.clone(), fields));
                 Type::named(range)
             }
             FilterMatch::IsNull => Type::Bool,
-            _ => Type::list(model_type(model_column(table, &filter.field).column_type())),
+            _ => Type::list(model_type(table.column(&filter.field)?.column_type())),
         };
         request.push(Field::new(field, Type::option(value)));
     }
@@ -196,12 +196,8 @@ fn query_request_fields(
         request.push(Field::new("sort-field", Type::option(Type::String)));
         request.push(Field::new("sort-direction", Type::option(Type::String)));
     }
-    if operation.pagination.is_some() {
-        request.push(Field::new("cursor", Type::option(Type::String)));
-    }
-    if operation.limit.is_some() {
-        request.push(Field::new("limit", Type::option(Type::U32)));
-    }
+    request.push(Field::new("cursor", Type::option(Type::String)));
+    request.push(Field::new("limit", Type::option(Type::U32)));
     if feed {
         let mut query_feed = TypeDef::record(
             "query-feed",
@@ -214,6 +210,7 @@ fn query_request_fields(
         interface.type_def(query_feed);
         request.push(Field::new("feed", Type::option(Type::named("query-feed"))));
     }
+    Ok(())
 }
 
 fn emit_query_page(
@@ -279,14 +276,18 @@ fn emit_query_page(
     ));
 }
 
-fn writable_fields<'a>(
-    table: &'a super::operations::ModelShape<'_>,
-    operation: &'a OperationDeclaration,
-) -> impl Iterator<Item = Field> + 'a {
-    operation.writable_fields.iter().map(move |field| {
-        let ty = model_type(model_column(table, field).column_type());
-        Field::new(wit_ident(field), Type::option(Type::option(ty)))
-    })
+fn writable_fields(
+    table: &super::operations::ModelShape<'_>,
+    operation: &OperationDeclaration,
+) -> Result<Vec<Field>, GenerateError> {
+    operation
+        .writable_fields
+        .iter()
+        .map(|field| {
+            let ty = model_type(table.column(field)?.column_type());
+            Ok(Field::new(wit_ident(field), Type::option(Type::option(ty))))
+        })
+        .collect()
 }
 
 fn result_fields(fields: &[ContractFieldDeclaration]) -> impl Iterator<Item = Field> + '_ {
@@ -304,7 +305,7 @@ fn emit_operation_errors(
     revision: Option<SqlValueType>,
 ) {
     let cases = details.iter().map(|(literal, detail)| {
-        let literal = wit_ident(access_error_literal(*literal));
+        let literal = wit_ident(literal.as_str());
         if detail.required.is_empty() && detail.optional.is_empty() {
             VariantCase::empty(literal)
         } else {
@@ -353,33 +354,6 @@ pub(super) fn wit_ident(value: &str) -> Ident {
     Ident::new(value.replace('_', "-"))
 }
 
-pub(super) fn model_column<'a>(
-    table: &'a super::operations::ModelShape<'_>,
-    field: &str,
-) -> &'a Column {
-    table
-        .column(field)
-        .expect("validated model operation field exists")
-}
-
-pub(super) fn access_error_literal(literal: AccessOperationErrorLiteral) -> &'static str {
-    match literal {
-        AccessOperationErrorLiteral::InvalidInput => "invalid_input",
-        AccessOperationErrorLiteral::NotFound => "not_found",
-        AccessOperationErrorLiteral::ConcurrencyConflict => "concurrency_conflict",
-        AccessOperationErrorLiteral::IdempotencyConflict => "idempotency_conflict",
-        AccessOperationErrorLiteral::UniqueViolation => "unique_violation",
-        AccessOperationErrorLiteral::ForeignKeyViolation => "foreign_key_violation",
-        AccessOperationErrorLiteral::CheckViolation => "check_violation",
-        AccessOperationErrorLiteral::ExclusionViolation => "exclusion_violation",
-        AccessOperationErrorLiteral::Retry => "retry",
-        AccessOperationErrorLiteral::Timeout => "timeout",
-        AccessOperationErrorLiteral::PermissionDenied => "permission_denied",
-        AccessOperationErrorLiteral::InternalError => "internal_error",
-        AccessOperationErrorLiteral::CursorExpired => "cursor_expired",
-    }
-}
-
 /// Whether the request elements of a generated CRUD operation carry a `request_id`.
 ///
 /// A read carries none (`docs/architecture/execution.md`): its one request element
@@ -397,14 +371,8 @@ pub(super) fn custom_is_keyed(operation: &CustomOperationDeclaration) -> bool {
 
 pub(super) fn detail_name(key: OperationErrorDetailKey) -> &'static str {
     match key {
-        OperationErrorDetailKey::Field => "field",
-        OperationErrorDetailKey::Id => "id",
         OperationErrorDetailKey::ExpectedRowVersion => "expected-row-version",
         OperationErrorDetailKey::ObservedRowVersion => "observed-row-version",
-        OperationErrorDetailKey::Minimum => "minimum",
-        OperationErrorDetailKey::Maximum => "maximum",
-        OperationErrorDetailKey::Observed => "observed",
-        OperationErrorDetailKey::Constraint => "constraint",
-        OperationErrorDetailKey::Operation => "operation",
+        _ => key.as_str(),
     }
 }

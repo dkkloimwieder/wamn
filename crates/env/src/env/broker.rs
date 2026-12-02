@@ -3,25 +3,16 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use wamn_event::deploy_broker::CREDENTIALS_KEY;
-use wamn_identity_client::nats::NatsClient;
-use wamn_identity_protocol::nats::{EnsureAccount, SignUser, UserPurpose, UserRefusal};
+use wamn_broker::nats::{CREDENTIALS_KEY, credentials_inbox};
+use wamn_identity_client::{IDENTITY_CA, nats::NatsClient};
+use wamn_identity_protocol::nats::{ENV_USERS, EnsureAccount, SignUser, UserPurpose, UserRefusal};
 use wamn_registry::{EnvName, OrgId, Triple, name};
 use zeroize::Zeroizing;
 
 use super::Platform;
 
 fn identity_client(issuer: &str) -> anyhow::Result<NatsClient> {
-    NatsClient::new(issuer, Path::new("/etc/identity-ca/ca.crt"))
-}
-
-fn env_users() -> [(&'static str, UserPurpose); 4] {
-    [
-        ("data", UserPurpose::HostData),
-        ("workflow", UserPurpose::Workflow),
-        ("ingress", UserPurpose::Ingress),
-        ("workflow-native", UserPurpose::WorkflowNative),
-    ]
+    NatsClient::new(issuer, Path::new(IDENTITY_CA))
 }
 
 pub(super) async fn configure(
@@ -32,13 +23,15 @@ pub(super) async fn configure(
 ) -> anyhow::Result<()> {
     let identity = identity_client(&platform.identity_issuer)?;
     set_limit(&identity, org, env, count).await?;
-    for (purpose_name, user) in env_users() {
+    for (purpose_name, user) in ENV_USERS {
         ensure_user(
             platform,
             &identity,
-            org,
-            env,
-            &name::env_nats_secret(org, env, purpose_name),
+            (org, env),
+            (
+                &name::env_nats_secret(org, env, purpose_name),
+                CREDENTIALS_KEY,
+            ),
             user,
         )
         .await?;
@@ -51,45 +44,24 @@ pub(super) async fn configure_project(
     triple: &Triple,
 ) -> anyhow::Result<String> {
     let identity = identity_client(&platform.identity_issuer)?;
-    let secret = name::project_nats_secret(triple, "cdc");
-    let request = |public_key| SignUser {
-        org: triple.org.clone(),
-        env: triple.env.clone(),
-        purpose: UserPurpose::Cdc {
+    let (secret, entry) = cdc_secret_entry(triple);
+    ensure_user(
+        platform,
+        &identity,
+        (&triple.org, &triple.env),
+        (&secret, &entry),
+        UserPurpose::Cdc {
             project: triple.project.clone(),
         },
-        public_key,
-    };
-    if let Some(creds) = read_user(platform, &secret).await? {
-        let inbox = platform.broker.credentials_inbox(&creds)?;
-        let (_, public_key) = inbox
-            .rsplit_once('.')
-            .context("CDC credentials have no NATS user key")?;
-        let existing = request(public_key.to_owned());
-        match identity.sign_user(&existing).await {
-            Ok(_) => return Ok(existing.public_key),
-            Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
-                // A project may be active again while its previous key stays revoked.
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let key = nkeys::KeyPair::new_user();
-    let request = request(key.public_key());
-    let signed = identity.sign_user(&request).await?;
-    let creds = credentials(platform, &key, &signed)?;
-    platform
-        .cluster
-        .write_credentials(&secret, CREDENTIALS_KEY, creds.as_bytes())
-        .await?;
-    Ok(request.public_key)
+    )
+    .await
 }
 
-pub(super) async fn delete_project_user(
-    platform: &Platform,
-    triple: &Triple,
-) -> anyhow::Result<()> {
-    delete_secret(platform, &name::project_nats_secret(triple, "cdc")).await
+pub(super) fn cdc_secret_entry(triple: &Triple) -> (String, String) {
+    (
+        name::env_nats_secret(&triple.org, &triple.env, "cdc"),
+        format!("{}.creds", triple.project),
+    )
 }
 
 pub(super) async fn after_delete(
@@ -99,11 +71,6 @@ pub(super) async fn after_delete(
     remaining: u32,
 ) -> anyhow::Result<()> {
     let identity = identity_client(&platform.identity_issuer)?;
-    if remaining == 0 {
-        for (purpose_name, _) in env_users() {
-            delete_secret(platform, &name::env_nats_secret(org, env, purpose_name)).await?;
-        }
-    }
     set_limit(&identity, org, env, remaining).await
 }
 
@@ -126,49 +93,60 @@ async fn set_limit(
 async fn ensure_user(
     platform: &Platform,
     identity: &NatsClient,
-    org: &OrgId,
-    env: &EnvName,
-    secret_name: &str,
+    (org, env): (&OrgId, &EnvName),
+    (secret, entry): (&str, &str),
     purpose: UserPurpose,
-) -> anyhow::Result<()> {
-    if read_user(platform, secret_name).await?.is_some() {
-        return Ok(());
+) -> anyhow::Result<String> {
+    let mut request = SignUser {
+        org: org.clone(),
+        env: env.clone(),
+        purpose,
+        public_key: String::new(),
+    };
+    if let Some(creds) = read_user(platform, secret, entry).await? {
+        let inbox = credentials_inbox(&creds)?;
+        let (_, public_key) = inbox
+            .rsplit_once('.')
+            .context("credentials have no NATS user key")?;
+        request.public_key.push_str(public_key);
+        match identity.sign_user(&request).await {
+            Ok(_) => return Ok(request.public_key),
+            Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
+                // The previous key stays revoked after reactivation.
+            }
+            Err(error) => return Err(error),
+        }
     }
     let key = nkeys::KeyPair::new_user();
-    let signed = identity
-        .sign_user(&SignUser {
-            org: org.clone(),
-            env: env.clone(),
-            purpose,
-            public_key: key.public_key(),
-        })
-        .await?;
-    let creds = credentials(platform, &key, &signed)?;
+    request.public_key = key.public_key();
+    let signed = identity.sign_user(&request).await?;
+    let creds = credentials(&key, &signed)?;
     platform
         .cluster
-        .write_credentials(secret_name, CREDENTIALS_KEY, creds.as_bytes())
-        .await
+        .client
+        .patch_namespaced_secret_data(&platform.cluster.namespace, secret, entry, creds.as_bytes())
+        .await?;
+    Ok(request.public_key)
 }
 
 fn credentials(
-    platform: &Platform,
     key: &nkeys::KeyPair,
     signed: &wamn_identity_protocol::nats::SignedUser,
 ) -> anyhow::Result<Zeroizing<String>> {
     let creds = wamn_identity::nats::credentials(&signed.jwt, key)?;
     anyhow::ensure!(
-        platform.broker.credentials_inbox(&creds)? == signed.inbox_prefix,
+        credentials_inbox(&creds)? == signed.inbox_prefix,
         "identity returned an unexpected NATS inbox"
     );
     Ok(creds)
 }
 
-async fn read_user(platform: &Platform, name: &str) -> anyhow::Result<Option<Zeroizing<String>>> {
-    let Some(bytes) = platform
-        .cluster
-        .read_credentials(name, CREDENTIALS_KEY)
-        .await?
-    else {
+async fn read_user(
+    platform: &Platform,
+    name: &str,
+    entry: &str,
+) -> anyhow::Result<Option<Zeroizing<String>>> {
+    let Some(bytes) = platform.cluster.read_credentials(name, entry).await? else {
         return Ok(None);
     };
     let bytes = Zeroizing::new(bytes);
@@ -176,21 +154,16 @@ async fn read_user(platform: &Platform, name: &str) -> anyhow::Result<Option<Zer
     Ok(Some(Zeroizing::new(credentials.to_owned())))
 }
 
-async fn delete_secret(platform: &Platform, name: &str) -> anyhow::Result<()> {
-    platform.cluster.delete_secret(name).await.map(drop)
-}
-
-pub(super) async fn inbox(
+pub(super) async fn workflow_inbox(
     platform: &Platform,
     org: &OrgId,
     env: &EnvName,
-    purpose_name: &str,
 ) -> anyhow::Result<String> {
-    let name = name::env_nats_secret(org, env, purpose_name);
-    let creds = read_user(platform, &name)
+    let name = name::env_nats_secret(org, env, "workflow");
+    let creds = read_user(platform, &name, CREDENTIALS_KEY)
         .await?
-        .context("host NATS credential is absent")?;
-    platform.broker.credentials_inbox(&creds)
+        .context("workflow NATS credential is absent")?;
+    credentials_inbox(&creds)
 }
 
 /// Obtain short-lived credentials bound to this Job's key and projected pod token.
@@ -210,5 +183,5 @@ pub(super) async fn job_user(
             public_key: key.public_key(),
         })
         .await?;
-    credentials(platform, &key, &signed)
+    credentials(&key, &signed)
 }

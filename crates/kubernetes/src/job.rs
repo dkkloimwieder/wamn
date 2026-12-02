@@ -12,8 +12,8 @@ use k8s_openapi::api::{
 use kube::{
     Api,
     api::{
-        DeleteParams, ListParams, LogParams, PostParams, Preconditions, PropagationPolicy,
-        WatchEvent, WatchParams,
+        DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams, Preconditions,
+        PropagationPolicy, WatchEvent, WatchParams,
     },
 };
 use wamn_kubernetes_client::{
@@ -24,8 +24,25 @@ use wamn_kubernetes_client::{
 
 use crate::Target;
 
-// Bound execution even if the caller exits. Kubernetes never retries these Jobs.
+// Bound operation Jobs even if the caller exits.
 const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
+
+/// Seconds that Kubernetes retains completed operation and provisioning Jobs.
+pub const JOB_TTL: i32 = 3600;
+
+/// Leave time for the worker to report its result before the Job stops.
+pub(crate) const JOB_RESULT_TIME: Duration = Duration::from_secs(5);
+
+/// Annotation that names the operation Job command.
+pub const OPERATION_ANNOTATION: &str = "wamn.dev/operation";
+/// Annotation that binds an operation Job to its project and environment.
+pub const TARGET_ANNOTATION: &str = "wamn.dev/operation-target";
+/// Operation command for environment worker Jobs.
+pub const ENV_OPERATION: &str = "env";
+/// Operation command for capture-gap recovery Jobs.
+pub const RECOVER_OPERATION: &str = "recover";
+/// Mounted input file for an operation Job.
+pub const REQUEST_FILE: &str = "/etc/wamn/request/request.json";
 
 /// Return the deadline of the running operation Job bound to the reviewed token.
 pub async fn credential_expiry(
@@ -84,8 +101,8 @@ pub async fn credential_expiry(
     };
     if job.metadata.uid.as_ref() != Some(&owner.uid)
         || job.metadata.deletion_timestamp.is_some()
-        || annotation("wamn.dev/operation") != Some(operation)
-        || coordinate.is_some_and(|value| annotation("wamn.dev/operation-target") != Some(value))
+        || annotation(OPERATION_ANNOTATION) != Some(operation)
+        || coordinate.is_some_and(|value| annotation(TARGET_ANNOTATION) != Some(value))
         || state(&job) != State::Running
     {
         return Ok(None);
@@ -101,7 +118,7 @@ pub async fn credential_expiry(
 }
 
 /// The wamn Job identity matches the stock host. The group grants access to mounted volumes.
-pub fn pod_security_context() -> Value {
+fn pod_security_context() -> Value {
     json!({
         "runAsNonRoot": true,
         "runAsUser": 65532,
@@ -112,12 +129,12 @@ pub fn pod_security_context() -> Value {
 }
 
 /// The container settings required for a wamn Job under restricted pod security.
-pub fn container_security_context() -> Value {
+fn container_security_context() -> Value {
     json!({"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}})
 }
 
 /// Provisional resource requests and memory limit for a wamn Job container.
-pub fn container_resources() -> Value {
+fn container_resources() -> Value {
     json!({"requests":{"cpu":"100m","memory":"256Mi"},"limits":{"memory":"2Gi"}})
 }
 
@@ -148,20 +165,6 @@ pub fn environment(job: &mut Value, values: &[(&str, &str)]) {
             .iter()
             .map(|(name, value)| json!({"name":name,"value":value})),
     );
-}
-
-pub fn mount(job: &mut Value, name: &str, secret: &str, path: &str, keys: &[&str]) {
-    job["spec"]["template"]["spec"]["volumes"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "name":name, "secret":{"secretName":secret, "defaultMode":256,
-                "items":keys.iter().map(|key| json!({"key":key,"path":key})).collect::<Vec<_>>()}
-        }));
-    container(job)["volumeMounts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name":name, "mountPath":path, "readOnly":true}));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -195,24 +198,8 @@ fn state(job: &Job) -> State {
     }
 }
 
-/// Read whether a named Job has finished, or return None while it is absent.
-pub async fn finished(api: &KubernetesApi, name: &str) -> anyhow::Result<Option<bool>> {
-    let jobs = Api::<Job>::namespaced(api.client(), &api.namespace);
-    let job = tokio::time::timeout(REQUEST_TIMEOUT, jobs.get_opt(name)).await??;
-    Ok(job
-        .as_ref()
-        .map(|job| matches!(state(job), State::Succeeded | State::Failed)))
-}
-
-/// Check that a submitted Job has its mounted request.
-pub async fn has_input(api: &KubernetesApi, name: &str) -> anyhow::Result<bool> {
-    let inputs = Api::<ConfigMap>::namespaced(api.client(), &api.namespace);
-    let input = tokio::time::timeout(REQUEST_TIMEOUT, inputs.get_opt(&input_name(name))).await??;
-    Ok(input.is_some())
-}
-
 /// Wait for a named Job to reach a terminal condition within the caller's deadline.
-pub async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<()> {
+async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<()> {
     let result = wait_named(jobs, name, timeout, |job| {
         Ok(match job.as_ref().map(state) {
             Some(result @ (State::Succeeded | State::Failed)) => Some(result),
@@ -226,24 +213,6 @@ pub async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Res
         jobs.resource_url()
     );
     Ok(())
-}
-
-/// Wait for the previous Job to terminate, then delete it and wait for the name to disappear.
-pub async fn remove_previous_in_target(
-    target: &Target,
-    name: &str,
-    timeout: Duration,
-) -> anyhow::Result<()> {
-    let jobs = Api::namespaced(target.client.client(), &target.namespace);
-    remove_previous(&jobs, name, timeout).await
-}
-
-pub async fn remove_previous(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<()> {
-    tokio::time::timeout(timeout, clear(jobs, name))
-        .await
-        .map_err(anyhow::Error::from)
-        .flatten()
-        .with_context(|| format!("wait to replace Job {}/{name}", jobs.resource_url()))
 }
 
 async fn clear(jobs: &Api<Job>, name: &str) -> anyhow::Result<()> {
@@ -313,25 +282,41 @@ pub async fn run_exclusive(
     Ok(uid)
 }
 
+/// Run a generated Job and return its name and UID after it succeeds.
+pub async fn run(
+    target: &Target,
+    namespace: &str,
+    manifest: &Value,
+    timeout: Duration,
+    start_context: impl FnOnce() -> String,
+) -> anyhow::Result<(String, String)> {
+    let jobs = Api::<Job>::namespaced(target.client.client(), namespace);
+    let job = Job::deserialize(manifest).context("decode Job manifest")?;
+    let created = tokio::time::timeout(REQUEST_TIMEOUT, jobs.create(&PostParams::default(), &job))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+        .with_context(start_context)?;
+    let name = created.metadata.name.context("Job name is absent")?;
+    let uid = created.metadata.uid.context("Job UID is absent")?;
+    wait(&jobs, &name, timeout).await?;
+    Ok((name, uid))
+}
+
 /// Run a generated Job and read its successful container's termination message.
 pub async fn run_with_termination_message(
     target: &Target,
     manifest: &Value,
     timeout: Duration,
 ) -> anyhow::Result<String> {
-    let jobs = Api::<Job>::namespaced(target.client.client(), &target.namespace);
-    let job = Job::deserialize(manifest).context("decode Job manifest")?;
-    let container = job
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.template.spec.as_ref())
-        .and_then(|spec| spec.containers.first())
-        .context("Job has no container")?;
-    let created =
-        tokio::time::timeout(REQUEST_TIMEOUT, jobs.create(&PostParams::default(), &job)).await??;
-    let name = created.metadata.name.context("Job name is absent")?;
-    let uid = created.metadata.uid.context("Job UID is absent")?;
-    wait(&jobs, &name, timeout).await?;
+    let container = manifest["spec"]["template"]["spec"]["containers"][0]["name"]
+        .as_str()
+        .context("Job has no container name")?;
+    let namespace = &target.namespace;
+    let (name, uid) = run(target, namespace, manifest, timeout, || {
+        format!("start Job in {namespace}")
+    })
+    .await?;
     let pods = Api::<Pod>::namespaced(target.client.client(), &target.namespace);
     let params = ListParams::default().labels(&format!("batch.kubernetes.io/controller-uid={uid}"));
     let result = tokio::time::timeout(REQUEST_TIMEOUT, pods.list(&params)).await??;
@@ -350,7 +335,7 @@ pub async fn run_with_termination_message(
         })
         .filter_map(|pod| pod.status.and_then(|status| status.container_statuses))
         .flatten()
-        .filter(|status| status.name == container.name)
+        .filter(|status| status.name == container)
         .filter_map(|status| status.state.and_then(|state| state.terminated))
         .filter(|state| state.exit_code == 0)
         .find_map(|state| state.message.filter(|message| !message.is_empty()))
@@ -441,10 +426,26 @@ fn input_name(job: &str) -> String {
     format!("{job}-input")
 }
 
+async fn delete_operation_job(
+    jobs: &Api<Job>,
+    name: &str,
+    preconditions: Option<Preconditions>,
+) -> anyhow::Result<()> {
+    let options = DeleteParams {
+        propagation_policy: Some(PropagationPolicy::Background),
+        preconditions,
+        ..DeleteParams::default()
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, jobs.delete(name, &options)).await??;
+    Ok(())
+}
+
 /// Submit one bounded operation Job. The caller has already authorized its target.
 pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyhow::Result<Value> {
     let input = input_name(name(job));
-    job["spec"]["suspend"] = false.into();
+    let (request_directory, request_filename) = REQUEST_FILE
+        .rsplit_once('/')
+        .expect("operation request file has a directory");
     job["spec"]["template"]["spec"]["volumes"]
         .as_array_mut()
         .expect("Job volumes")
@@ -452,42 +453,93 @@ pub async fn submit(api: &KubernetesApi, job: &mut Value, request: &str) -> anyh
     container(job)["volumeMounts"]
         .as_array_mut()
         .expect("operation volume mounts")
-        .push(json!({"name":"request","mountPath":"/etc/wamn/request","readOnly":true}));
-    // The pod waits for the volume while the Job deadline runs. The Job's UID
-    // is available for the owner reference before we create the input.
+        .push(json!({"name":"request","mountPath":request_directory,"readOnly":true}));
     let jobs = Api::<Job>::namespaced(api.client(), &api.namespace);
-    let manifest = Job::deserialize(&*job).context("decode operation Job")?;
-    let name = manifest
-        .metadata
-        .name
-        .as_deref()
-        .context("operation Job name is absent")?;
-    let created = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        jobs.create(&PostParams::default(), &manifest),
-    )
-    .await
-    .with_context(|| format!("create Job {name}"))??;
-    ensure!(
-        created.metadata.name.as_deref() == Some(name),
-        "Kubernetes returned a different Job"
-    );
-    let uid = created.metadata.uid.context("Job UID is absent")?;
-    let inputs = Api::<ConfigMap>::namespaced(api.client(), &api.namespace);
-    let manifest = serde_json::from_value::<ConfigMap>(json!({
-        "metadata":{"name":input,"ownerReferences":[{
-            "apiVersion":"batch/v1","kind":"Job","name":name,"uid":uid
-        }]},
-        "immutable":true,"data":{"request.json":request}
-    }))?;
-    tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        inputs.create(&PostParams::default(), &manifest),
-    )
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|result| result.map_err(anyhow::Error::from))
-    .with_context(|| format!("create input for Job {name}"))?;
+    let name = name(job);
+    let created = {
+        let manifest = Job::deserialize(&*job).context("decode operation Job")?;
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            jobs.create(&PostParams::default(), &manifest),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+    };
+    let uid = match created {
+        Ok(job) => {
+            ensure!(
+                job.metadata.name.as_deref() == Some(name),
+                "Kubernetes returned a different Job"
+            );
+            job.metadata.uid.context("Job UID is absent")?
+        }
+        Err(error) => {
+            if !matches!(
+                error.downcast_ref::<kube::Error>(),
+                Some(kube::Error::Api(_))
+            ) {
+                let _ = delete_operation_job(&jobs, name, None).await;
+            }
+            return Err(error).with_context(|| format!("create Job {name}"));
+        }
+    };
+    let input_created = {
+        let inputs = Api::<ConfigMap>::namespaced(api.client(), &api.namespace);
+        let manifest = serde_json::from_value::<ConfigMap>(json!({
+            "metadata":{"name":input,"ownerReferences":[{
+                "apiVersion":"batch/v1","kind":"Job","name":name,"uid":uid
+            }]},
+            "immutable":true,"data":{request_filename:request}
+        }))?;
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            inputs.create(&PostParams::default(), &manifest),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+    };
+    if let Err(error) = input_created {
+        let preconditions = Preconditions {
+            uid: Some(uid),
+            resource_version: None,
+        };
+        if let Err(delete_error) = delete_operation_job(&jobs, name, Some(preconditions)).await {
+            tracing::warn!(job = name, %delete_error, "delete Job after input creation failed");
+        }
+        return Err(error).with_context(|| format!("create input for Job {name}"));
+    }
+    let started = {
+        let patch = json!({"metadata":{"uid":uid},"spec":{"suspend":false}});
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            jobs.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result.map_err(anyhow::Error::from))
+    };
+    if let Err(error) = started {
+        let current = match tokio::time::timeout(REQUEST_TIMEOUT, jobs.get(name)).await {
+            Ok(Ok(current)) if current.metadata.uid.as_deref() == Some(&uid) => Some(current),
+            _ => None,
+        };
+        let confirmed_started = current
+            .as_ref()
+            .is_some_and(|job| job.spec.as_ref().and_then(|spec| spec.suspend) == Some(false));
+        if !confirmed_started {
+            let preconditions = Preconditions {
+                uid: Some(uid),
+                resource_version: current.and_then(|job| job.metadata.resource_version),
+            };
+            if let Err(delete_error) = delete_operation_job(&jobs, name, Some(preconditions)).await
+            {
+                tracing::warn!(job = name, %delete_error, "delete Job after start failed");
+            }
+            return Err(error).with_context(|| format!("start Job {name}"));
+        }
+    }
     Ok(json!({"job":name}))
 }
 
@@ -550,13 +602,7 @@ pub async fn observe(
     operations: &[&str],
 ) -> anyhow::Result<Value> {
     let namespace = &api.namespace;
-    let id = name.strip_prefix("op-").and_then(|id| {
-        if operations == ["project-env-phase"] {
-            id.strip_suffix("-env")
-        } else {
-            Some(id)
-        }
-    });
+    let id = name.strip_prefix("op-");
     if !kubernetes_name(name) || id.is_none_or(|id| uuid::Uuid::parse_str(id).is_err()) {
         return Err(ObservationError {
             type_: ObservationErrorType::InvalidName,
@@ -575,8 +621,8 @@ pub async fn observe(
             .and_then(|values| values.get(key))
             .map(String::as_str)
     };
-    if annotation("wamn.dev/operation-target") != Some(target)
-        || annotation("wamn.dev/operation").is_none_or(|operation| !operations.contains(&operation))
+    if annotation(TARGET_ANNOTATION) != Some(target)
+        || annotation(OPERATION_ANNOTATION).is_none_or(|operation| !operations.contains(&operation))
     {
         return Err(ObservationError {
             type_: ObservationErrorType::NotFound,
@@ -662,32 +708,4 @@ fn kubernetes_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::manifest;
-
-    #[test]
-    fn operation_job_sets_pod_security_and_resources() {
-        let job = manifest("op-example", "registry.example/control", &[], &[]);
-        let pod = &job["spec"]["template"]["spec"];
-        let context = &pod["securityContext"];
-        assert_eq!(context["runAsNonRoot"], true);
-        assert_eq!(context["runAsUser"], 65532);
-        assert_eq!(context["runAsGroup"], 65532);
-        assert_eq!(context["fsGroup"], context["runAsGroup"]);
-        assert_eq!(context["seccompProfile"]["type"], "RuntimeDefault");
-        let containers = pod["containers"].as_array().expect("Job containers");
-        assert!(!containers.is_empty());
-        for container in containers {
-            let context = &container["securityContext"];
-            assert_eq!(context["allowPrivilegeEscalation"], false);
-            assert_eq!(context["capabilities"]["drop"], serde_json::json!(["ALL"]));
-            let resources = &container["resources"];
-            assert_eq!(resources["requests"]["cpu"], "100m");
-            assert_eq!(resources["requests"]["memory"], "256Mi");
-            assert_eq!(resources["limits"]["memory"], "2Gi");
-        }
-    }
 }

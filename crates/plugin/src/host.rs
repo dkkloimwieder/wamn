@@ -1,25 +1,24 @@
 //! Compose the operation plugin with the host's stores.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use wamn_app::database::SqlError;
-use wamn_app::result_signing::ResultSigner;
 use wamn_authentication::authorization::Authorization;
-use wamn_connection::connection_facts::ConnectionCache;
-use wamn_postgres::WamnPostgres;
+use wamn_blobstore::client::ObjectStorage;
+use wamn_postgres::{SqlError, WamnPostgres};
 
-use crate::PgError;
+use crate::{PgError, blobstore::result_signing::WorkloadFiles};
 
 /// Host plugin for guest and native operations over PostgreSQL.
 pub struct OperationHost {
     pub(super) store: Arc<WamnPostgres>,
-    pub(super) result_signer: std::sync::OnceLock<std::sync::Weak<dyn ResultSigner>>,
+    pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
+    pub(super) file_storage: Arc<ObjectStorage>,
     pub(super) authorization: Arc<Authorization>,
-    pub(super) connection_cache: Option<Arc<dyn ConnectionCache>>,
+    pub(super) ingress_memory_bytes: usize,
     pub(super) operation_metrics: super::operation::OperationMetrics,
     pub(super) operation_workloads:
-        std::sync::RwLock<HashMap<String, Arc<super::operation::OperationWorkload>>>,
+        RwLock<HashMap<String, Arc<super::operation::OperationWorkload>>>,
     /// The single invocation and workload authority registry.
     pub scopes: Arc<wamn_engine::invocation_scope::InvocationScopes>,
 }
@@ -33,55 +32,52 @@ impl std::fmt::Debug for OperationHost {
 }
 
 impl OperationHost {
-    /// Use the host's operation and authorization stores and its application connection cache.
+    /// Use the host's operation, authorization, and file stores.
     pub fn new(
         store: Arc<WamnPostgres>,
         authorization: Arc<Authorization>,
-        connection_cache: Option<Arc<dyn ConnectionCache>>,
+        ingress_memory_bytes: u64,
+        file_storage: Arc<ObjectStorage>,
     ) -> Self {
         Self {
             store,
             authorization,
-            connection_cache,
-            result_signer: std::sync::OnceLock::new(),
+            ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
+            file_storage,
+            file_workloads: RwLock::default(),
             operation_metrics: super::operation::OperationMetrics::default(),
-            operation_workloads: std::sync::RwLock::default(),
+            operation_workloads: RwLock::default(),
             scopes: Arc::default(),
         }
     }
 
-    /// Install native result signing before any workloads bind.
-    pub fn set_result_signer(&self, signer: &Arc<dyn ResultSigner>) {
-        self.result_signer
-            .set(Arc::downgrade(signer))
-            .expect("result signer is installed once");
-    }
-
-    /// Release every scope owned by a stopped workload.
+    /// Release the file routes and scopes of a stopped workload.
     pub(super) fn clear_component_identity(&self, workload_id: &str) {
+        self.unregister_file_routes(workload_id);
         self.scopes.revoke_workload(workload_id);
         self.operation_workloads
             .write()
-            .expect("operation workloads lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|scope, entry| {
                 entry.workload.as_ref() != workload_id && !scope.starts_with(workload_id)
             });
     }
 
-    /// The caller of one node of a workflow run that executes as `principal_id`
-    /// with `role` active, from the grants the principal holds now, read
-    /// through the project's guest login
-    /// (docs/architecture/execution.md#environment-workflows). None when the
-    /// principal is inactive or no longer holds the role. The workflow service
-    /// reads the run role directly from the project platform login.
+    /// Read the current caller for one workflow node.
+    ///
+    /// Admission or lease selection sets `is_workflow_user` for the run.
+    /// The project platform login reads the run role for the workflow user.
+    /// The guest login reads the current grants for other principals.
+    /// Return `None` if the principal is inactive or cannot use the role.
     pub async fn workflow_node_caller(
         &self,
         project: &wamn_registry::ProjectId,
         project_env_key: &wamn_registry::ProjectEnvKey,
         principal_id: &wamn_identity_protocol::PrincipalId,
+        is_workflow_user: bool,
         role: &str,
     ) -> anyhow::Result<Option<wamn_app::ingress::AuthenticatedCaller>> {
-        if *principal_id == wamn_identity_protocol::workflow_user_id() {
+        if is_workflow_user {
             use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
             let permissions = self
                 .authorization
@@ -89,7 +85,9 @@ impl OperationHost {
                 .await?;
             return Ok(permissions.map(|permissions| {
                 AuthenticatedCaller::new(
-                    "workflow".parse().expect("fixed workflow caller"),
+                    wamn_identity_protocol::WORKFLOW_USER_NAME
+                        .parse()
+                        .expect("fixed workflow caller"),
                     *principal_id,
                     CredentialType::QueuedService,
                     role == wamn_identity_protocol::ADMIN_ROLE,

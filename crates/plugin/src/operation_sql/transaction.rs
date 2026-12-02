@@ -1,23 +1,23 @@
 //! Connection ownership and completion for an operation transaction.
 
-use std::sync::{Arc, Mutex, atomic::AtomicU64};
+use std::sync::{Arc, Mutex};
 
 use sqlx::Statement as _;
-use wamn_app::database::{Claim, CommitFailure, SqlError, SqlRows, SqlValue};
-use wamn_event::Causation;
+use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
+use wamn_postgres::{
+    ConnectionGuard, Object, SqlError, connection_lost, destroy_connection, map_pg_error,
+};
 use wamn_registry::AppName;
 
-use wamn_postgres::{Object, destroy_connection};
-
-use super::query::{QueryTransaction, open_stream};
-use wamn_postgres::ConnectionGuard;
-use wamn_postgres::{connection_lost, map_pg_error};
+use super::query::open_stream;
+use super::{Claim, CommitFailure, SqlRows, SqlValue};
 
 #[derive(Debug)]
 pub(super) struct TxnState {
     conn: Option<Object>,
     pub(super) finished: bool,
+    pub(super) outcome_uncertain: bool,
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
@@ -25,28 +25,22 @@ pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
 #[derive(Debug)]
 pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
-    pub(super) destroyed: Arc<AtomicU64>,
     pub(super) finish: Mutex<Option<[String; 3]>>,
-    xid: String,
-    causation: Option<Causation>,
+    xid: Arc<str>,
+    statement_timeout_ms: u32,
 }
 
 impl Transaction {
-    pub(super) fn new(
-        connection: ConnectionGuard,
-        destroyed: Arc<AtomicU64>,
-        xid: String,
-        causation: Option<Causation>,
-    ) -> Self {
+    pub(super) fn new(connection: ConnectionGuard, xid: String, statement_timeout_ms: u32) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
                 conn: Some(connection.into_connection()),
                 finished: false,
+                outcome_uncertain: false,
             })),
-            destroyed,
             finish: Mutex::new(None),
-            xid,
-            causation,
+            xid: xid.into(),
+            statement_timeout_ms,
         }
     }
 }
@@ -68,7 +62,7 @@ impl Drop for Transaction {
                 tracing::warn!(
                     "wamn:postgres transaction dropped without commit/rollback; destroying connection"
                 );
-                destroy_connection(connection, &self.destroyed);
+                destroy_connection(connection);
             }
         }
     }
@@ -77,27 +71,19 @@ impl Drop for Transaction {
 impl Transaction {
     pub(crate) async fn query(
         &self,
+        execution: InvocationExecution,
         sql: String,
         params: Vec<SqlValue>,
     ) -> Result<SqlRows, SqlError> {
-        let connection = ConnectionGuard::new(take_conn(&self.state)?, Arc::clone(&self.destroyed));
+        let connection = ConnectionGuard::new(take_conn(&self.state)?);
         open_stream(
             connection,
-            QueryTransaction::Operation(Arc::clone(&self.state)),
+            Arc::clone(&self.state),
+            Arc::clone(&self.xid),
+            execution,
             sql,
             params,
         )
-        .await
-    }
-
-    pub(crate) async fn query_batch(&self, sql: String) -> Result<(), SqlError> {
-        with_txn_conn(&self.state, &self.destroyed, |mut connection| async move {
-            let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(connection.connection())
-                .await
-                .map(drop);
-            (connection, result)
-        })
         .await
     }
 
@@ -115,7 +101,7 @@ impl Transaction {
     }
 
     pub(crate) async fn wal_position(&self) -> Result<String, SqlError> {
-        with_txn_conn(&self.state, &self.destroyed, |mut connection| async move {
+        with_txn_conn(&self.state, |mut connection| async move {
             let result = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
                 .fetch_one(connection.connection())
                 .await;
@@ -129,7 +115,7 @@ impl Transaction {
         app: &AppName,
         sequence: &str,
     ) -> Result<Option<(String, String)>, SqlError> {
-        with_txn_conn(&self.state, &self.destroyed, |mut connection| async move {
+        with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
                 let raw = connection.connection();
                 let statement = sqlx::Executor::prepare(
@@ -154,7 +140,7 @@ impl Transaction {
         key: &str,
         value: i64,
     ) -> Result<(), SqlError> {
-        with_txn_conn(&self.state, &self.destroyed, |mut connection| async move {
+        with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
                 let raw = connection.connection();
                 let statement = sqlx::Executor::prepare(
@@ -183,73 +169,65 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// Returns [`CommitFailure::Uncertain`] when the guest ended the host
-    /// transaction or the host did not read the answer to `COMMIT`.
-    pub(crate) async fn commit(&self) -> Result<(), CommitFailure> {
+    /// Returns [`CommitFailure::Uncertain`] if the host cannot confirm the
+    /// transaction identity or the outcome of `COMMIT`.
+    pub(crate) async fn commit(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), CommitFailure> {
         let state = &self.state;
-        let connection = take_conn(state).map_err(CommitFailure::RolledBack)?;
-        let mut connection = ConnectionGuard::new(connection, Arc::clone(&self.destroyed));
-        let mark_finished = || {
-            if let Ok(mut transaction) = state.lock() {
-                transaction.finished = true;
-            }
-        };
+        let connection = take_conn(state).map_err(CommitFailure::Uncertain)?;
+        let connection = ConnectionGuard::new(connection);
+        if let Ok(mut transaction) = state.lock() {
+            transaction.finished = true;
+        }
+        let execution =
+            execution.ok_or(CommitFailure::Uncertain(SqlError::ConnectionUnavailable))?;
         let finish = self
             .finish
             .lock()
-            .expect("request element finish lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let result = super::write_log::commit_transaction(
-            connection.connection(),
+        super::write_log::commit_transaction(
+            connection,
             &self.xid,
             finish.as_ref(),
-            self.causation.as_ref(),
+            self.statement_timeout_ms,
+            &execution,
         )
-        .await;
-        match result {
-            Ok(()) => {
-                mark_finished();
-                connection.repool();
-                Ok(())
-            }
-            Err(failure) => {
-                mark_finished();
-                let error = failure.source;
-                // A missing claim rolls back; a missing caller means the guest
-                // may already have committed the host's work.
-                let ended_early = !failure.identity_checked
-                    && error
-                        .as_database_error()
-                        .is_some_and(|error| error.code().is_some_and(|code| code == "22012"));
-                let answered = error.as_database_error().is_some();
-                drop(connection);
-                let error = map_pg_error(&error);
-                Err(if answered && !ended_early {
-                    CommitFailure::RolledBack(error)
-                } else {
-                    CommitFailure::Uncertain(error)
-                })
-            }
-        }
+        .await
     }
 
     /// Roll the transaction back.
     ///
     /// # Errors
     ///
-    /// Returns the error of `ROLLBACK`. The connection is then destroyed, so
-    /// the server aborts the transaction. A transaction whose connection is
-    /// already lost, for example after a failed statement, is rolled back, so
-    /// it answers `Ok`.
+    /// Returns the session error if the host cannot confirm the transaction ID after a guest statement.
+    /// Returns other `ROLLBACK` errors after destroying the connection.
+    /// Returns `Ok` if the connection was lost in the original transaction.
     pub(crate) async fn rollback(&self) -> Result<(), SqlError> {
-        if self
-            .state
-            .lock()
-            .is_ok_and(|state| state.finished && state.conn.is_none())
         {
-            return Ok(());
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| SqlError::closed_transaction())?;
+            if state.outcome_uncertain {
+                return Err(SqlError::closed_transaction());
+            }
+            if state.finished && state.conn.is_none() {
+                return Ok(());
+            }
         }
-        match finish_statement_txn(&self.state, &self.destroyed, "ROLLBACK").await {
+        let connection = take_conn(&self.state)?;
+        let connection = ConnectionGuard::new(connection);
+        let result =
+            super::identity::rollback_guest_transaction(connection, self.statement_timeout_ms)
+                .await
+                .map_err(|error| map_pg_error(&error));
+        if let Ok(mut transaction) = self.state.lock() {
+            transaction.finished = true;
+        }
+        match result {
             Err(SqlError::ConnectionUnavailable) => Ok(()),
             finished => finished,
         }
@@ -277,16 +255,12 @@ pub(super) fn take_conn(state: &SharedTxnState) -> Result<Object, SqlError> {
 /// errors destroy the connection and poison the transaction; statement-level
 /// errors return the connection to the transaction (the transaction is aborted
 /// server-side until the guest rolls back, mirroring libpq semantics).
-async fn with_txn_conn<T, F, Fut>(
-    state: &SharedTxnState,
-    destroyed: &Arc<AtomicU64>,
-    op: F,
-) -> Result<T, SqlError>
+async fn with_txn_conn<T, F, Fut>(state: &SharedTxnState, op: F) -> Result<T, SqlError>
 where
     F: FnOnce(ConnectionGuard) -> Fut,
     Fut: std::future::Future<Output = (ConnectionGuard, Result<T, sqlx::Error>)>,
 {
-    let connection = ConnectionGuard::new(take_conn(state)?, Arc::clone(destroyed));
+    let connection = ConnectionGuard::new(take_conn(state)?);
     let (connection, result) = op(connection).await;
     match result {
         Ok(v) => {
@@ -304,29 +278,6 @@ where
                 restore_connection(connection, state);
             }
             Err(mapped)
-        }
-    }
-}
-
-async fn finish_statement_txn(
-    state: &SharedTxnState,
-    destroyed: &Arc<AtomicU64>,
-    verb: &str,
-) -> Result<(), SqlError> {
-    let mut connection = ConnectionGuard::new(take_conn(state)?, Arc::clone(destroyed));
-    match super::identity::finish_transaction(connection.connection(), verb).await {
-        Ok(()) => {
-            if let Ok(mut transaction) = state.lock() {
-                transaction.finished = true;
-            }
-            connection.repool();
-            Ok(())
-        }
-        Err(error) => {
-            if let Ok(mut transaction) = state.lock() {
-                transaction.finished = true;
-            }
-            Err(map_pg_error(&error))
         }
     }
 }

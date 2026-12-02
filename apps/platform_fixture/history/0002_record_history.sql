@@ -1,5 +1,5 @@
 -- wamn-authored-migration-versions: [1]
-SELECT wamn_history.create_history_table('inventory', 'counter', false);
+SELECT wamn_history.create_history_table('inventory', 'counter');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."counter";
 CREATE OR REPLACE FUNCTION wamn_history.inventory__counter_stamp()
 RETURNS trigger
@@ -88,7 +88,7 @@ BEGIN
 END
 $log$;;
 CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.counter FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__counter_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_item', false);
+SELECT wamn_history.create_history_table('inventory', 'feed_item');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_item";
 DROP FUNCTION IF EXISTS wamn_history.inventory__feed_item_stamp();
 DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_item";
@@ -144,7 +144,7 @@ BEGIN
 END
 $log$;;
 CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_item FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_item_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_line', false);
+SELECT wamn_history.create_history_table('inventory', 'feed_line');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_line";
 DROP FUNCTION IF EXISTS wamn_history.inventory__feed_line_stamp();
 DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_line";
@@ -215,7 +215,7 @@ BEGIN
 END
 $log$;;
 CREATE TRIGGER wamn_record_history_log AFTER INSERT OR DELETE OR UPDATE ON inventory.feed_line FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__feed_line_log('P30D');
-SELECT wamn_history.create_history_table('inventory', 'feed_order', false);
+SELECT wamn_history.create_history_table('inventory', 'feed_order');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."feed_order";
 DROP FUNCTION IF EXISTS wamn_history.inventory__feed_order_stamp();
 DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."feed_order";
@@ -308,7 +308,7 @@ $stamp$;;
 CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON inventory.numbered_label FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__numbered_label_stamp();
 DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."numbered_label";
 DROP FUNCTION IF EXISTS wamn_history.inventory__numbered_label_log();
-SELECT wamn_history.create_history_table('inventory', 'widget', false);
+SELECT wamn_history.create_history_table('inventory', 'widget');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."widget";
 CREATE OR REPLACE FUNCTION wamn_history.inventory__widget_stamp()
 RETURNS trigger
@@ -436,7 +436,7 @@ $stamp$;;
 CREATE TRIGGER wamn_record_history_stamp BEFORE INSERT OR UPDATE ON inventory.widget_maker FOR EACH ROW EXECUTE FUNCTION wamn_history.inventory__widget_maker_stamp();
 DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."widget_maker";
 DROP FUNCTION IF EXISTS wamn_history.inventory__widget_maker_log();
-SELECT wamn_history.create_history_table('inventory', 'widget_tag', false);
+SELECT wamn_history.create_history_table('inventory', 'widget_tag');
 DROP TRIGGER IF EXISTS wamn_record_history_stamp ON "inventory"."widget_tag";
 DROP FUNCTION IF EXISTS wamn_history.inventory__widget_tag_stamp();
 DROP TRIGGER IF EXISTS wamn_record_history_log ON "inventory"."widget_tag";

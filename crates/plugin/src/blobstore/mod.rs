@@ -8,6 +8,7 @@ use wamn_blobstore::binding::BindingError;
 use wamn_blobstore::client::ObjectStorage;
 use wamn_blobstore::store::BoundContainer;
 use wamn_engine::invocation_scope::InvocationScopes;
+use wamn_package::ComponentConnectionType;
 use wash_runtime::engine::ctx::{SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::WorkloadItem;
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -23,6 +24,7 @@ mod bindings;
 mod drain;
 pub mod file_route;
 mod host;
+pub(crate) mod result_signing;
 mod wit_error;
 
 /// The WAMN blobstore host service.
@@ -63,7 +65,9 @@ impl WamnBlobstore {
                 .ok_or_else(|| anyhow::anyhow!("no connection invocation"))?;
             let binding = invocation
                 .connection(&context.release, alias)
-                .filter(|binding| binding.interface == "wasmcloud:blobstore")
+                .filter(|binding| {
+                    binding.interface == ComponentConnectionType::Blobstore.import_package()
+                })
                 .ok_or_else(|| anyhow::anyhow!("no declared blobstore binding"))?;
             let package = &invocation.package_id;
             let read_only = binding
@@ -72,12 +76,7 @@ impl WamnBlobstore {
                 .ok_or_else(|| anyhow::anyhow!("no connection mode"))?;
             let id = binding.connection_id.parse()?;
             self.storage
-                .container(
-                    &context.connections,
-                    id,
-                    &binding.integration_type,
-                    read_only,
-                )
+                .container(&context.connections, id, read_only)
                 .await
         }
         .await;
@@ -93,7 +92,7 @@ pub(super) fn blobstore_span(
     component_id: &str,
     operation: &'static str,
 ) -> tracing::Span {
-    let make_span = |identity: Option<&wamn_app::session_identity::SessionIdentity>| {
+    let make_span = |identity: Option<&wamn_postgres::SessionIdentity>| {
         effect_span!(
             "wamn.blobstore",
             EffectIdentity {
@@ -137,11 +136,10 @@ impl HostPlugin for WamnBlobstore {
 
     fn world(&self) -> WitWorld {
         WitWorld {
-            imports: HashSet::from([
-                WitInterface::from("wasmcloud:blobstore/types@0.1.0"),
-                WitInterface::from("wasmcloud:blobstore/container@0.1.0"),
-                WitInterface::from("wasmcloud:blobstore/blobstore@0.1.0"),
-            ]),
+            imports: ComponentConnectionType::Blobstore
+                .interfaces()
+                .map(WitInterface::from)
+                .collect(),
             exports: HashSet::new(),
         }
     }
@@ -150,7 +148,11 @@ impl HostPlugin for WamnBlobstore {
         item: &mut WorkloadItem<'a>,
         interfaces: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
-        if interfaces.contains("wasmcloud", "blobstore", &[]) {
+        let (namespace, package) = ComponentConnectionType::Blobstore
+            .import_package()
+            .split_once(':')
+            .expect("host WIT package names have a namespace");
+        if interfaces.contains(namespace, package, &[]) {
             add_to_linker(item.linker()?)?;
         }
         Ok(())

@@ -11,7 +11,6 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-wamn-platform-install.workspace = true
 wamn-envelope.workspace = true
 wamn-key.workspace = true
 async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
@@ -23,7 +22,8 @@ wamn-identity.workspace = true
 wamn-authentication.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "json", "bigdecimal"] }
 wamn-registry.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-role.workspace = true
+wamn-http-client.workspace = true
 zeroize = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
@@ -45,11 +45,11 @@ wamn-digest.workspace = true
 kube = { workspace = true }
 hyper-util = { workspace = true, features = ["client-legacy"] }
 sqlx = { workspace = true, features = ["macros", "migrate"] }
+tempfile.workspace = true
 wamn-test-infrastructure = { workspace = true }
 wamn-registry = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
 url = { workspace = true }
-postgres-protocol = { workspace = true }
 
 [lints]
 workspace = true

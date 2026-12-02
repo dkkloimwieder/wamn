@@ -11,9 +11,10 @@ A hot HTTP request creates no run or queue row.
 The HTTP ingress path authenticates the caller before invoking application code.
 The host compares the route, operation, permissions, graph, and release facts before dispatch.
 The engine owns HTTP authentication and the generated `wamn:operation` binding.
-The separate HTTP component reads released route data through `wasi:config` and calls typed application exports through that binding.
+The separate HTTP component looks up one route by method and path through `wamn:ingress/routing`.
+It calls typed application exports through `wamn:operation`.
 The cloud implements the operation boundary over PostgreSQL. The edge implements it over its own SQLx SQLite store.
-`RouteAuthenticator` reads the credential of a protected route.
+`RouteAuthenticator` checks environment admission and reads the credential of a protected route.
 The cloud uses [`PlatformRouteAuthenticator`](../../crates/authentication/src/route_authentication.rs), and the edge refuses protected routes until its identity design is defined.
 Publish decides authorization, and the runtime trusts the loaded release.
 An application's components compose at build into one component, so a call inside an application reaches no host.
@@ -27,14 +28,14 @@ The mirror records whether both the project and its env are active.
 The host keeps that answer in its [auth memory](#auth-memory).
 When the mirror reports inactive, every route answers 503 with the code `env-inactive`. This includes anonymous routes.
 A failed read answers 503 `authentication-unavailable`.
-The control host checks the org and project flags for its own routes. An edge box reads no status.
+The control host checks the org and project flags for its own routes. An edge device reads no status.
 The [status routes](#host-run-routes) of the control host write the row.
 
 An attachment with auth policy `none` or `signature` has no principal, so it cannot write.
-If the reachable graph of an anonymous attachment holds a registered operation or a transactional statement, [release publish](../../crates/release/src/publish_release/components.rs) refuses it.
+[Route deployment](../../crates/release/src/publish_release.rs) refuses an anonymous attachment to a registered operation or an operation that begins a host transaction.
 
 An authored attachment selects signature authentication with `{"modes":["signature"],"header":"X-Signature","credential":"<handle>"}` in its `auth-policy`.
-The host resolves the handle under its own project through `WamnCredentials`.
+The host resolves the handle through the connection facts reader for its project.
 The secret is `{"hmac":{"algorithm":"sha256","secret":"…"}}`.
 
 The ingress reads the body under the route and adapter limits before authentication.
@@ -47,14 +48,14 @@ After verification, delivery follows the same JSON mapping and intent rules as a
 Signature authentication adds no timestamp or replay window.
 
 The method of a route follows from the type of its operation, and no author writes it.
-Publish writes GET for a route to a `get`, `query` or `projection` operation, and POST for every other route and every graph.
+Deployment uses GET for a route to a `get`, `query` or `projection` operation. It uses POST for other routes.
 A GET carries exactly one request item in its query string.
 The router reads its bounded body for authentication, but takes the operation input from the query string.
 Each top-level member is one parameter, and its value is the compact JSON text of the member.
 The client encoder sorts parameter names and uses one escaping format so its requests share cache entries.
 The parser accepts any parameter order and valid escaping, and parses each value as JSON.
 The router refuses malformed JSON and targets longer than 8 KiB with HTTP 400 and `invalid-target`.
-The [CLI encoder](../../services/cli/src/read_query.rs) writes the query. The [HTTP parser](../../crates/routes/src/read_query.rs) reads it.
+The CLI and HTTP router use the same Rust module to write and read the query. [Read queries](../../crates/routes/src/read_query.rs)
 
 The host derives the `Cache-Control` value of each read route from its operation type and auth policy when it serves the route, and the router only writes it.
 A `get` sends `no-cache`, and a `query` or `projection` sends `max-age=10, stale-while-revalidate=60`.
@@ -62,7 +63,7 @@ A `query` with its feed part (the [change feed](#change-feed)) sends `no-cache`.
 Each is `private`, unless the auth policy of the route is `none`, and then it is `public`.
 A successful read also sends `Vary: Authorization, Cookie`.
 Writes and failed reads send `Cache-Control: no-store`.
-[`read_cache_control`](../../crates/engine/src/ingress.rs) owns the values.
+[`read_cache_control`](../../crates/routes/src/http_route_data.rs) owns the values.
 
 ## Signed file results
 
@@ -89,18 +90,20 @@ The guest interface stays unchanged.
 A host-run route is a route that the host answers with a fixed handler instead of a component.
 It follows the same rules for routing, credentials, browser request checks and operation grants.
 The fixed route sets live in [`wamn-routes`](../../crates/routes/src/host_route.rs) and are built with the platform.
-A serving manifest names the sets it serves in `host-routes`, and it leaves the member out when the list is empty.
-The native route table declares its package id `wamn_control`, its version and its route prefixes in [`host_route.rs`](../../crates/routes/src/host_route.rs).
-A host route derives its sealed operation id, its path and its attachment id from those constants, as generation does for a package operation.
+An edge serving manifest names the sets it serves in `host-routes` and leaves out the member when the list is empty.
+The package crate reserves the `wamn_control` id for native routes and the `wamn_workflow` id for workflow references.
+The native route table uses the `wamn_control` id and declares its version and path prefix in [`host_route.rs`](../../crates/routes/src/host_route.rs).
+A host route derives its sealed operation ID and attachment ID from those constants.
+A JSON host route also derives its path from the route prefix.
 For example, `permission.mine` is `wamn-control:permission/mine@0.10.0`, at `/wamn_control/permission/mine`, with the attachment id `wamn-control-permission-mine-http`.
 
 There are two sets.
-Release publish writes the set `app` into every application release.
+The application host serves the `app` set.
 Its routes admit a PAT or a session and read the project environment database of the release.
 The control serving root serves only the set `control`, whose routes admit a browser session only.
 Native ingress serves the control routes directly. Control loads no HTTP guest.
 Control roots have no release record.
-Publish refuses an authored attachment under `/wamn_control/`.
+Deployment refuses an authored attachment under `/wamn_control/`.
 
 [`HostRouteDelivery` in the host](../../services/host/src/host/host_route.rs) serves the application route set of the loaded release.
 [`HostRouteDelivery` in control](../../services/control/src/host_route.rs) serves the control route set.
@@ -109,10 +112,16 @@ The caller must match the attachment, and the route makes sure of its operation 
 A route of authority `Admin` passes only `admin`.
 A route of authority `Granted` passes `admin` and any role that holds the operation of the route as a stored permission row.
 `permission.grant` writes such a row, and `permission.list` marks the operation `grantable`.
-A host route takes one request item and answers its one outcome, as a generated route does.
+A JSON host route takes one request item and returns one outcome.
 A read carries its input as the item, and a write carries `request_id` and its input under `value`.
-The answer is `[{"request_id", "value"}]`, or `[{"request_id", "error": {"code", "detail"}}]` for a declared refusal, with no `request_id` for a read.
-Any other payload answers 400 `delivery-invalid-payload`.
+On success, the host returns HTTP 200 with `[{"request_id", "value"}]`.
+A declared refusal also returns HTTP 200 with `[{"request_id", "error": {"code", "detail"}}]`.
+A read has no `request_id`.
+The host returns HTTP 400 `malformed-json` for malformed JSON.
+For `DeliveryError::InvalidPayload`, the host returns HTTP 400 `invalid-input` on a file JSON route and HTTP 503 `execution-failed` on other routes.
+The host returns HTTP 403 `permission-denied` for a route grant refusal.
+
+Native file upload uses `POST /api/<app>/files` with a byte stream and requires the `wamn-control:file/put` permission.
 
 | Route | Answer |
 | --- | --- |
@@ -127,7 +136,7 @@ Any other payload answers 400 `delivery-invalid-payload`.
 | `wamn-control:permission/revoke@0.10.0` | Takes `role` and `operation`, and removes that permission row. Answers an empty object. |
 | `wamn-control:user-role/grant@0.10.0` | Takes `user_id` of an application user and `role`, and gives the role. Answers `granted`. |
 | `wamn-control:user-role/revoke@0.10.0` | Takes `user_id` and `role`, and takes the role. Direct `admin` grants and revokes refuse. Administration comes from the system project or org role. Answers `revoked`. |
-| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Answers `next_number`. Refusals: `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `number_live` and `idempotency_conflict`. |
+| `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Declared refusals include `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`. |
 | `workflow.author` | Application admin. Takes a format 0.3 `graph` and optional `execution_role`. Stores a disabled immutable version. |
 | `workflow.enable`, `workflow.disable` | Application admin. Take `workflow_id` and `version`. Change which version accepts new runs. |
 | `workflow.list` | Application admin. Lists workflow versions for the application. |
@@ -137,12 +146,13 @@ Any other payload answers 400 `delivery-invalid-payload`.
 | `wamn-control:app/mine@0.10.0` | Lists browser apps the caller can open in every active environment and returns the current eligible default. |
 | `wamn-control:app/default@0.10.0` | Sets or clears the caller's default app. The choice must be in the caller's list. [HTTP contract](control.md) |
 | `wamn-control:user/list@0.10.0` | Each member has `principal_id`, `email`, `display_name`, the org membership `status`, the global `principal_status` and `org_admin`. Org admins and project admins in the org can read it. |
+| `wamn-control:user/access@0.10.0` | Takes `principal_id`. Returns the user and their access in the projects that the caller can administer. |
 | `wamn-control:user/create@0.10.0` | Takes `email` and `display_name`. Creates or reuses a user and activates its org membership without sending mail. Answers `principal_id` and `enrolled`. |
 | `wamn-control:user/invite@0.10.0` | Takes `email`, `display_name` and the optional `org_admin`, `project_admins` and `memberships` (`project`, `env`). Answers `principal_id`, `enrolled` and `invited`. |
 | `wamn-control:user/disable@0.10.0` | Takes `principal_id` and disables the principal. Answers `principal_id` and `status: disabled`. Refuses with `user_in_another_org` if another org has an active membership for the user. |
 | `wamn-control:user/activate@0.10.0` | Takes `principal_id` and makes the org membership active. It restores no access. |
 | `wamn-control:user/deactivate@0.10.0` | Takes `principal_id`, removes the member's environment memberships, project roles and org roles in the org, then makes the membership inactive. |
-| `wamn-control:project/list@0.10.0` | Lists the org’s projects as `{name, state}`. `state` comes from the project flag. |
+| `wamn-control:project/list@0.10.0` | Lists the org's projects as `{name, active}`. `active` is a boolean. |
 | `wamn-control:org-admin/grant@0.10.0` | Takes `principal_id` of an active member and writes only the explicit `org-admin` grant. Authorization derives access below it. |
 | `wamn-control:org-admin/revoke@0.10.0` | Takes `principal_id` and removes only `org-admin`. Other explicit grants stay. |
 | `wamn-control:env/list@0.10.0` | Takes `project`. Answers `envs`: environments of the project as `{name, state}`. |
@@ -160,8 +170,8 @@ Any other payload answers 400 `delivery-invalid-payload`.
 | `wamn-control:project/deactivate@0.10.0` | Takes `project` and clears its active flag. Answers `project` and `status`. |
 
 `env.status` also answers three nullable `int32` members.
-`users_with_role` counts human users with at least one role, once per user.
-`roles` counts all roles in the environment.
+`users_with_role` counts each `platform."user"` row of type `user` with at least one active role.
+`roles` counts the active roles in the project environment.
 `memberships` counts explicit rows in `identity.project_env_membership` for the selected project and environment on the control connection.
 Inherited administration adds no membership row.
 
@@ -181,9 +191,8 @@ The writes are the functions of [`wamn_authentication::administration`](../../cr
 `permission.grant` writes one permission row. A row the serving release does not serve grants nothing.
 An application refusal is a declared error of its route, with `field` in its detail: `admin_fixed`, `invalid_input`, `role_not_found`, `operation_not_served`, `operation_not_grantable`, `permission_not_held`, `user_not_found` or `admin_covered`.
 The [application route contracts](../../crates/routes/src/host_route.rs) define the request and result schemas.
-The administration screens in the [platform UI](../../apps/platform_ui/README.md) call these routes through the TypeScript client and write no database directly.
-The role screen reads operations from `permission.list`, and the user screen reads roles from `user.list` and permissions from `permission.list`.
-The control lists `project.list`, `user.list`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
+Use the `wamn` role commands to manage application roles, user assignments, and permissions.
+The control reads `project.list`, `user.list`, `user.access`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
 Either member starts paging. `limit` accepts integers from 1 through 100 and defaults to 100 in paging mode.
 Explicit nulls refuse. A request with neither member returns every row.
 Each answer adds nullable `next_cursor` and `total` members. `control.mine` repeats `org_admin` on every page.
@@ -192,15 +201,23 @@ Later pages return null totals, even on the last page. No list runs a count quer
 `member.list` also accepts an optional `env` member. With it, the answer keeps only the users with a membership in that environment of the project, and each row's `envs` names only that environment.
 The query applies the filter before the keyset and the limit. An unknown environment returns an empty list. An explicit null or a blank name refuses with `invalid_input`, `detail.field` `env`.
 
+`user.access` reads one user and the projects the caller can administer. The optional `project` restricts the result to one project.
+Each active project includes its environments and the user's effective membership in each one.
+An org admin can see inactive projects with empty environment lists.
+If the user does not belong to the org, the result contains a null user and an empty project list.
+
 A cursor is an opaque token for the next page. Each query resumes after its last key and reads at most `limit + 1` rows.
 Projects sort by project identifier. Environments sort by environment name within the project.
 Users and members sort by email, then principal UUID. SQL comparisons use the same database collation as the order.
 Cursors encode canonical compact JSON as unpadded base64url and bind the operation, authenticated principal, org, applicable project, the `member.list` environment or its absence, and order.
+The `user.access` cursor also binds the addressed user and the caller's org admin status.
+If a valid cursor carries the caller's previous org admin status, `user.access` returns the first page and sets `restarted`.
 Malformed or mismatched cursors return `invalid_input` with `detail.field` set to `cursor`. Bad limits name `limit` in that field.
 Every page repeats authorization. Pages reflect current data, so an email change can move a user between pages.
 The native HTTP contract is version 0.10.0. `env.status` returns the whole result.
 
 `control.mine` reads `wamn_system` through the `control` login of the org.
+An org member can read this summary. The console shows administrative pages only to org admins and project admins.
 
 The two landing routes are open to org members. App discovery uses current project access in each environment.
 Org administration routes need a current `org-admin` row of the caller in the token's org. They answer 403 `permission-denied` without it.
@@ -213,15 +230,18 @@ A refusal is a declared error of its route, with the input member it names in `f
 A write that changes administrative authority or membership also changes the application rows of each environment it covers, one transaction per environment, with the project's administration login.
 Native control reads a public connection file per `<env>--<project>` at each write. The login directory holds `tls.crt`, `tls.key`, and the server's `ca.crt`.
 Every authority mutation commits its system rows before application projection.
-Projection locks `identity.org_membership` for the principal and org, then reads current authority.
-It commits the application write before releasing that system lock.
+Route projection locks `identity.org_membership` for the principal and org, then reads current authority and its version.
+It commits the system read before opening the project database.
 If an environment fails, the route answers `app_write_incomplete` with that environment and the environments that completed.
 The system mutation remains committed.
 Control's maintenance loop also reconciles each recorded project environment from current system authority.
+It reads versioned authority under the org membership locks and commits before it starts the project transaction.
+The project transaction skips an older version, so a stale read cannot undo a revoke that the project database already applied.
 The provisional period is 60 seconds. An unavailable database does not stop the other copies.
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
 Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.
 A deactivation commits the project database writes first. An activation commits the system row first.
+If control admits a connection administration request before a grant revoke or project deactivation commits, the request can finish.
 Data, membership and role rows do not change with the status, and CDC stays attached.
 Control calls identity over HTTPS with a projected service account token for the `wamn-identity` audience.
 `user.create` and `user.invite` call `POST /users` before writing the membership.
@@ -237,8 +257,8 @@ Each start route returns a Kubernetes Job name.
 The service submits Jobs through the shared runner. Control and its workers append lifecycle events to the system database under the same command ID and caller.
 [Deployment routes](../operations/deployment.md#application-and-schema-operations) defines inputs, credential target, deadlines, and result bounds.
 
-The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its clients from their OpenAPI documents.
-Both route sets serve `user.list` and use separate client modules.
+The [native route types](../../crates/routes/src/host_wire.rs) define the request and result schemas. The platform UI generates its request and result types from the control OpenAPI document.
+Both route sets serve `user.list`.
 
 The native control service has no application release or guest connection.
 `wamn-control` serves it for one org.
@@ -252,7 +272,7 @@ A `get` of a model with no revision column has no strong ETag, and the generated
 A `query` or `projection` has a weak ETag from the manifest digest, declared relation names, and the current WAL position.
 A `query` with its feed part has a weak ETag from the manifest digest and the `next_cursor` it returns. It reads no WAL position, and it runs before the host compares the tag.
 The [model version source](data-access.md#model-versions) covers commits from every host and can also change after unrelated writes.
-Publish writes the relations and the revision field into the serving manifest route from the generated contract, and a history table stands for its model relation.
+Deployment reads the relations and revision field from the compiled operation contract. A history table stands for its model relation.
 The router forwards `If-None-Match` on a GET, and the host compares it with the weak comparison.
 For a list, the host applies the operation grant and reads the WAL position.
 On a matching ETag, it answers not-modified without running the read.
@@ -274,10 +294,11 @@ The guest receives the type and fields as data, without application-specific nam
 The route projection caps the declared page maximum of a base read at the platform ceiling of 50,000 rows.
 The entry refuses a read whose limit is above that maximum before it authorizes the operation.
 Host routes and graph attachments carry no entry ceiling.
-`route-definition.read-limits` carries page bounds and required band starts from the released input schema.
+`RouteDefinition.read_limits` carries page bounds, their JSON type, and whether the limit accepts `null`.
+It also carries required band starts from the released input schema.
 The entry enforces those bounds and keeps the existing HTTP 400 pointer response.
 
-`route-definition.operation-deadline-ms` carries the host operation limit.
+`RouteDefinition.operation_deadline_ms` carries the host operation limit.
 The entry measures one shared budget with its monotonic clock.
 An unreached item receives `timeout` with the message `not reached before deadline` and claims no key.
 The host epoch deadline remains the hard execution bound.
@@ -292,8 +313,8 @@ The entry writes the page as one JSON body.
 The entry bounds a page by the declared contract maximum, usually 100, and by the platform ceiling.
 The generated typed export validates the remaining input.
 The memory of a read is bounded by the statement's declared limit and the platform ceiling.
-The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_routes`](../../services/edge/document/src/http_routes.rs) shows the ceiling.
-The test `a_read_above_its_declared_maximum_is_refused` in [`app_routes_kind`](../../tests/journeys/tests/app_routes_kind.rs) shows the refusal.
+The test `a_read_page_maximum_stops_at_the_platform_ceiling` in [`http_route_data`](../../crates/routes/src/http_route_data.rs) shows the ceiling.
+The test `a_read_above_its_declared_maximum_is_refused` in [`app_routes_kind`](../../tests/journey-tests/tests/app_routes_kind.rs) shows the refusal.
 The route component invokes the application through the host converter.
 The typed query returns its page. The host retains the read's WAL position for a list ETag.
 Platform endpoints use native handlers. Workflows and edge calls use the shared operation entry.
@@ -305,7 +326,8 @@ In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.
 The device and HTTP paths use the same admission, claim, dispatch and completion functions.
-Device completion stores its sample and outcome in one transaction.
+Device completion stores the sample body and records its key as the claim outcome in one transaction.
+A platform acceptance or an operator resolution deletes the device sample and its claim together.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
 An unfinished cloud write-log claim answers `in-progress` for 35 seconds, then `outcome-unknown`.
 This includes the 30-second maximum call duration and five seconds for clock skew.
@@ -314,9 +336,8 @@ Connection requests share the invocation deadline and stop when the invocation e
 A late completion records its result, and the next retry returns it.
 Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
-Sample refusals have their own local operator decision. The generic intent resolution commands are removed.
 A retry that the write log answers commits nothing, so change capture publishes no event for it and no post-commit work runs a second time.
-Publish writes the key field (`idempotency`) into the serving manifest route.
+Deployment reads `idempotency_path` from the compiled operation contract and writes it to the route as `idempotency`.
 The server hashes parsed JSON with sorted object keys. It leaves out `request_id` and the key field.
 It preserves scalar spelling and array order. A retry with changed input is an idempotency conflict.
 
@@ -331,7 +352,6 @@ The body carries the RFC 6901 pointer of the offending value in `data.pointer`:
 
 For an unexpected property, the pointer names that property.
 An unparseable payload carries the root pointer `""`.
-A platform cause, such as a missing or uncompiled schema, gives a body with no `data`.
 The [route validator](../../crates/engine/src/ingress.rs) and the [HTTP route adapter](../../apps/guests/ingress/src/lib.rs) own this response.
 
 An unknown hostname returns the native 404 response.
@@ -356,7 +376,6 @@ Release preparation does not control process readiness.
 Each project deployment, application, and digest has one execution owner.
 Applications can select identical release bytes. They share verified bytes and compiled code, while each keeps its own execution authority.
 The host prepares releases independently and starts each ready queue immediately.
-Each resident release runs file orphan collection. Unloading stops its collector, and host shutdown cancels and joins every collector.
 A release stays resident while selected, while an unfinished run pins it, or while a workload or invocation retains it.
 Native dispatch reuses compiled component bytes. Each call gets a fresh store for guest memory and resources.
 The [application chart](../../deploy/charts/app/templates/workloads.yaml) sets `poolSize: 0` for `ingress` and omits `poolSize` for application components. Both settings use fresh stores.
@@ -364,7 +383,8 @@ The [application chart](../../deploy/charts/app/templates/workloads.yaml) sets `
 An application is one composed component, and it loads as its own native workload.
 Publication records the separate route component in the release's entry record.
 The host starts that pinned component and loads application components separately.
-The route component receives release route data through `wasi:config`.
+The host reads the route table at bind.
+The route component requests the definition for each method and path.
 Each request calls the host's operation interface, which invokes typed `run` in the application's store.
 The release chart uses a fresh store for each route request.
 The host serves platform endpoints natively under the same ingress host.
@@ -386,13 +406,7 @@ Superseded generation records remain immutable. Retaining a record does not exte
 
 
 The host bounds each requested node deadline to 1–30,000 milliseconds and continues execution.
-When the host changes a deadline, the delivery report carries the node, `requested-ms`, and `effective-ms`.
-HTTP responses carry this JSON array in the `wamn-deadline-adjustments` header, including execution failures.
-Application response bodies remain unchanged.
-Queued runs store the array in `runs.deadline_adjustments_json` before settlement or retry, under the current lease.
-The column retains the latest attempt that reports a change.
-An absent header or null column means that no change was reported.
-Nested calls still inherit the enclosing deadline. Their remaining time is not a separate node deadline adjustment.
+Nested calls inherit the enclosing deadline.
 
 Caller authority ends immediately. Physical teardown follows native cancellation rules. The engine sets wash-runtime's abandoned-call grace to zero, so a cancelled call's store traps at its next epoch yield and returns its memory.
 Credential tests retain the exact pinned generation rules above.
@@ -450,13 +464,14 @@ Workflow runs have no event ordering guarantee.
 
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
-Its statements read one snapshot. Dynamic SQL follows the same steps on `wamn_query`.
-For a new logged update, the host runs `BEGIN`, the identity insert, and the write-log claim before the guest.
+Its statements read one snapshot.
+For a new logged update, the host runs `BEGIN` and inserts the identity.
+If the call has causation, the host emits a transactional message before it claims the write-log key.
 A duplicate reads the stored claim and never runs the guest.
 The guest waits for its SQL result before it returns the value that the write log stores.
-The host then runs the write-log finish, the transactional causation message when present, and `COMMIT` in that order.
+The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-SQLx runs each statement on the same connection and waits for its result before it sends the next statement.
+SQLx sends transaction setup and causation in one batch on the operation connection.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 
@@ -492,16 +507,6 @@ The host keeps `search_path` and `statement_timeout` local to the transaction.
 The accessors in `wamn_authority` read only its caller row. A guest cannot replace that row or select the identity table.
 
 
-## Application data change delivery
-
-Deploy resolves handler declarations from the verified package manifests. It adds their owner packages, entities, operations, and roles to `wamn.app`. Deploy refuses two handlers for the same owner package, model, and operation in an application.
-
-The workload uses the `ingress` NATS binding for Data change subscriptions. Deploy adds one durable subscription per entity and operation, with the queue group `<app>-<entity>-<op>`. The stock plugin sends messages to `ingress`. It matches the event's package, entity, and operation before it asks the host to call the handler.
-
-Only the workload's `ingress` can call `dispatch-data-change`. The host reads the declared role's grants and supplies the same SQL and connection scope it uses for workflow nodes. A successful call acknowledges the message after any host transaction commits. An error leaves the message for redelivery. Delivery is at least once and creates no workflow run row.
-
-Edge uses the same `ingress.wasm`. It supplies the otherwise unbound NATS imports as traps during linking and starts no subscription.
-
 ## Workflows
 
 A workflow is an authored graph that belongs to one application.
@@ -515,7 +520,6 @@ Retryable and rate-limited node errors get three attempts by default.
 The host creates an authority handle for each Request or run.
 The handle specifies who executes, their role, and the lease for a durable run.
 
-Format 0.2 gives each node one purpose: entry, call or response.
 A public Request path is relative to `/<project>/<app>/api/flow`.
 Web forwards it under `/api/<app>/flow` on the app Service.
 The host accepts POST with JSON and authenticates the bearer token.
@@ -540,7 +544,9 @@ It starts each leased run immediately and renews the lease while the run is acti
 At enable, the host creates one durable consumer in the environment account with one exact subject filter per declared operation.
 The host reads the current stream sequence before the enable LSN. The consumer starts at the next sequence.
 The service pulls from each enabled Data change workflow's consumer through the stock JetStream interface.
-It acknowledges each message after admission and then runs any workflow for which it received a lease.
+It acknowledges each admitted message and then runs any workflow for which it received a lease.
+It ends delivery when the host refuses invalid input or finds an idempotency conflict.
+JetStream retries other refusals.
 It sends JetStream progress acknowledgements during long deliveries.
 For Data change, the host verifies the subject and the `Nats-Msg-Id` against the CDC envelope.
 It checks the source package, entity, operation and optional JMESPath condition.
@@ -552,7 +558,7 @@ Admission records the actor from the changed record's history when the actor is 
 The queue lease stores the owner, generation and expiry.
 Only the current owner and generation can renew, record the Response checkpoint or finish the run.
 A recovered run loads its original workflow version and calls components from the live workload.
-It can resume from the checkpoint in `runs.state_json`.
+It can resume from the checkpoint in `wamn_run.run.state_json`.
 
 The environment chart deploys one PostgreSQL change data capture (CDC) reader for each project.
 The reader loads the publication and slot names from `reader.json` and the replication connection from `connection.json`.
@@ -582,9 +588,14 @@ The graph, graph hash, execution policy and trigger columns are immutable.
 One version can be enabled for each workflow.
 Enabled Request paths are unique per environment and application.
 For Data change, enable reads the source stream's last sequence before reading the PostgreSQL log sequence number.
-It stores the log sequence number in `enable_lsn` and creates one durable pull consumer filtered to the entry's entity.
-The consumer starts at the next stream sequence. The host attempts to remove a newly created consumer if the database commit fails.
-Disable commits before it removes the consumer. The host retains the project database lock through consumer cleanup.
+Enable stores the log sequence number in `enable_lsn` and commits before it creates the durable pull consumer.
+The consumer starts at the next stream sequence and filters events by entity and operation.
+If consumer creation fails, the host disables the target version in a separate transaction.
+If enable replaced a different version, the host restores that version with its original log position.
+Between enable commit and compensation, the host can admit a run of the new version and refuse a run of the previous version.
+If an enabled Data change version has no consumer, enable reads the stream sequence again and creates the consumer after a new commit.
+Disable opens any required NATS connection before the write transaction and removes the consumer after commit.
+The host retains the environment advisory lock through the broker calls.
 Author, enable and disable take the environment advisory lock in the project database. Apply and project deactivation take this lock after the system database lock.
 
 An invoker Request runs as its caller with their active role.
@@ -595,6 +606,7 @@ The host reads that role's grants directly. Enable grants no role to the `workfl
 An administrator can run an enabled workflow as themselves or as the `workflow` user if the workflow declares a role.
 
 The run stores its workflow version, graph hash, execution principal and role.
+The execution and invoker IDs reference `platform."user"(id)`.
 Before each node call, the host reads the current grants of the selected role.
 Removing an operation grant refuses the next call that needs it.
 
@@ -633,7 +645,7 @@ The host uses its project platform login to check the token and the active servi
 A connection PAT also needs an active connection whose service principal matches the token.
 Authorization reads the principal’s operation permissions in the target project database.
 The host caches PAT identity in its [auth memory](#auth-memory) and reads role activity on every call.
-Service credentials use their authored application grants and cannot mint a user session.
+Service credentials use their authored application grants and cannot create a user session.
 The route authenticator requires neither the platform operator subject nor a system `admin` role.
 
 The host verifies every org access token and resolves its exact `(iss, sub)` to an active user in the project database.
@@ -643,12 +655,13 @@ A caller that holds `admin` holds every operation of the serving release. Any ot
 Missing, revoked, expired, or mismatched authority returns 401.
 An unavailable project identity or grant read refuses admission with 503.
 Logout, reset, account disablement, and membership removal prevent further renewal. Issued access tokens expire within 900 seconds.
-A revoked PAT stops authenticating when its cached PAT identity expires. A disabled service loses its grants on the next call.
+A revoked PAT stops authenticating when its cached PAT identity expires. The host refuses a disabled service on the next call.
 Already admitted work retains its caller. Revocation does not cancel that work or undo its effects.
 
 Create an API identity with `wamn create-api-service`.
-Supply the project, environment, name, display name, one or more `--role` values, and `--lifetime-seconds`.
-The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`. The session selects the org.
+Supply the project, environment file, name, display name, one or more `--role` values, and `--lifetime-seconds`.
+The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`.
+The session must belong to the org in the environment file.
 Control builds the project login from `registry.project_env` when it connects.
 `--emit-secret` names a private JSON output file. The verb prints only the principal id.
 Control creates or reuses the service, grants its roles, and issues its PAT in one project transaction. An API service cannot receive the reserved `admin` role through this verb.
@@ -658,13 +671,13 @@ Control creates or reuses the service, grants its roles, and issues its PAT in o
 Host authentication keeps positive project facts in its local Moka cache.
 A key includes its project environment, so one project's results cannot authorize another.
 Deploy reads the applied `revocation_seconds` from the registry and writes it into the workload's `wamn.app` configuration.
-The value sets the project cache lifetime and ranges from 0 to 3600 seconds. Zero disables caching.
+The value sets the cache lifetime for environment status, subjects, and PATs. It ranges from 0 to 60 seconds. Zero disables caching for these facts.
 
 The host verifies every session token. A positive subject lookup maps the issuer and subject to the active user UUID.
 A PAT cache key also includes the hash of the whole token. The host checks token expiry on every admission.
 One read of `platform."user"`, `platform.user_role`, `platform.role`, and `platform.permission` supplies the UUID's current permissions on each call.
 Invocation binds and workflow callers use the guest login. Route authentication uses the host's platform login.
-Cached facts expire on the local project lifetime. Token validity remains bounded by the issuer's expiry and signing keys.
+Connection answers expire after 60 seconds. Token validity remains bounded by the issuer's expiry and signing keys.
 
 The org audience is `urn:wamn:org:{org}`.
 One password login gives one access token for the org, shared by its environments and control routes.
@@ -677,8 +690,8 @@ Tokens contain no `roles`, `org`, `authority`, or `csrf` claim.
 The `kid` selects a key within the configured issuer.
 
 The token lifetime stays at most 900 seconds.
-Minting anchors expiry to the start of credential validation and records the actual signing time in `iat`.
-A delayed mint cannot restart the lifetime.
+The signer sets expiry from the start of credential validation and records the signing time in `iat`.
+A delay in signing cannot restart the lifetime.
 Renewal requires an active principal, an active org membership, and a live password login.
 Logout, disable, reset, expiry, or renewal replay prevents further renewal.
 Authentication deadlines govern new admission and do not cancel accepted work.
@@ -693,19 +706,25 @@ Identity returns tokens as JSON to `wamn-web`, which sets the browser cookies an
 The web proxy checks the source of unsafe cookie-authenticated requests before forwarding the session as a bearer token.
 Host and control admit sessions only through `Authorization: Bearer`.
 The browser stores access and renewal tokens in HttpOnly cookies.
-The shared browser runtime signs in directly to the deployment's org and renews on load and before expiry.
+The shared browser runtime signs in to the deployment's org and renews on load.
+If it can extend the token, it aims to renew a minute before token expiry.
+At the login limit, it waits until login expiry.
 
 ### Connection memory
 
 The host reads the connection fact from the project database on each call.
 The connection ID and project coordinate identify the fact, which includes status, generation, credential UUID, and service principal.
-Within the project cache lifetime, the host reuses cached generation data when it matches the live fact.
+The host caches connection answers for 60 seconds, even when `revocation_seconds` is zero.
+It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.
 
 One credential reader serves the whole host process.
-It keeps a bounded cache of successful reads by project coordinate and credential UUID.
-On a miss, it reads the project Secret by name through the Kubernetes API.
-Concurrent misses for the same credential share one request.
+The reader keeps a bounded cache of decrypted values by project coordinate and credential UUID.
+If the cache misses or an integration rejects the value, the reader loads the encrypted row through the project platform login.
+Calls through the project pool share one read and decryption for concurrent misses on the same credential.
+These calls return the connection to the pool before they decrypt the value with the OAuth envelope provider.
+On a cache miss, file delete and expose read the encrypted row on the connection that holds their file lock.
+These calls decrypt the value after the query ends, without waiting for a read from the pool.
 Credential rotation writes a new UUID, which the host sees when it reloads the current connection fact.
 An HTTP API response of 401 or 403 tells the host to reload that fact and refresh the credential before one retry.
 
@@ -742,13 +761,17 @@ Published versions record which exported interfaces permit writes in `write_inte
 Environment apply refuses a read declaration that imports one of those interfaces.
 Host types retain their method and storage enforcement at run time.
 
-`connection.test` validates candidate values with the connection writer's parameter and credential schemas.
-It first refuses an inactive connection. It uses the live release's bound version, or the newest published version when no live binding exists.
+`connection.test` and the connection writer apply the same rules to parameters and credentials supplied in the request.
+If `connection.test` uses a saved credential, it also applies the credential rules to that value.
+The HTTP runtime owns HTTP credential validation.
+The route first refuses an inactive connection. It uses the live release's bound version, or the newest published version when no live binding exists.
 An explicit version overrides that default.
 The host resolves metadata without creating a connection and rolls back its read transactions before network I/O.
 
-HTTP opens TLS and sends one authenticated HEAD on the base path.
+An HTTP probe opens TLS and sends one authenticated HEAD on the base path.
 GCS and S3 list at most one object under the base prefix.
+An S3 probe uses HTTPS and applies the same address and redirect rules as the runtime client.
+The probe resolves the host once. It uses those addresses for any retries.
 Wasm and native health use the digest cache and a fresh store with candidate values.
 The route returns no credential and writes no generation or credential row.
 
@@ -760,7 +783,7 @@ The `oauth2_authorization_code` connection stores `client_id`, `authorize_url`, 
 Its credential contains `client_secret`.
 `connection.get` returns `redirect_uri` for registration with the provider.
 Calls return `unauthorized` until a callback stores the first token.
-Candidate `connection.test` continues to refuse this authentication type.
+Candidate `connection.test` returns `needs an authorized token` for this authentication type.
 
 The public control origin serves `GET /oauth/callback` without a session.
 The control configuration supplies that origin from `route_hosts.control`, including during development on `kind`.
@@ -772,7 +795,8 @@ The authorization URL preserves existing query parameters and adds the state, ca
 The callback and token refresh share a lease in the project's OAuth token row.
 The callback opens its own connection through the control login.
 A short transaction locks the connection before the pending state and claims the lease.
-The callback closes the database connection before it decrypts the verifier, reads the Secret, exchanges the code, and encrypts the token.
+The callback reads the encrypted credential after it commits the lease. It then closes the database connection.
+It decrypts the verifier and credential before it exchanges the code and encrypts the token.
 A second transaction checks the generation and lease and commits the token, state deletion, and success event together.
 A refused callback leaves the pending state in place.
 Expired or stale states remain until a generation write or deactivation removes them.
@@ -813,8 +837,7 @@ The lease lasts for the 30-second HTTP request timeout plus a 10-second margin.
 A second transaction checks the active generation and exact lease expiry and commits the token and success event while clearing the lease.
 A waiting host polls every 50 milliseconds up to its request deadline. It can read the published token or claim a lease that has expired.
 
-The host keeps decrypted access tokens under the connection id and generation until the refresh margin.
-A new connection generation replaces the cached token entries of older generations.
+On each OAuth2 attempt, `oauth2_token` reads the encrypted token from the project database.
 An OAuth API response of 401 or 403 follows the same lease path and permits one fresh token and one retry.
 Concurrent refusals reuse a token that another host already refreshed.
 If a token request fails before an API call, the host returns `credential-unavailable`.
@@ -840,13 +863,13 @@ The generation transaction deletes tokens for either client credentials type whe
 For authorization code, a change to `parameters.auth` deletes the token.
 A secret change alone sets its expiry to negative infinity and preserves its encrypted token bytes.
 Every new generation deletes pending authorizations for that connection.
-`connection.deactivate` sets the connection inactive and clears its rows from both OAuth tables.
-After the database commit, it erases the connection's credential keys from the project Secret.
-Credential and generation records stay in Postgres.
+`connection.deactivate` sets the connection inactive and deletes its OAuth rows and credential values in one transaction.
+Postgres keeps the credential metadata and generation records.
+Control removes rotated credential values when their replacement generation is at least five minutes old.
 `connection.activate` creates a new generation and requires a fresh credential unless the authentication type is `none`.
 OAuth authorization-code connections must authorize again after activation.
 
-`wamn env deactivate-project` tears down the project deployment and deletes its connection credential Secret.
+`wamn env deactivate-project` tears down the project deployment and deletes its connection credential values.
 The registry keeps the inactive project env and removes its memberships and app connection bindings.
 `wamn env apply` marks omitted apps inactive and reactivates them when they return to the env file.
 
@@ -878,8 +901,6 @@ platform.permission
 
 No guest component writes an authorization relation. No guest component receives a `wamn_system` connection.
 
-`operator` is removed.
-
 `permission.grant X` requires an active authored role and an operation `X` that the current serving release serves. It inserts one row. The operation is idempotent.
 
 `permission.revoke X` deletes that row.
@@ -895,8 +916,6 @@ The fixed application-administration operations are **not grantable** to authore
 `admin` is the only built-in application role.
 
 A service principal has no user active role, even when it holds an application permission.
-Principal and grant writes record `AuthDrops`, and their callers publish the deletions after commit.
-A failed deletion is logged without retry. The auth cache TTL bounds stale access.
 
 Every other role:
 
@@ -950,7 +969,7 @@ A restricted database function locks a principal without granting permission to 
 Invitation secrets contain 32 random bytes and expire after 24 hours.
 Reset secrets use the same implementation with a separate prefix, reset purpose, and 15-minute expiry.
 The database stores their SHA-256 digests as `sha256:` and 64 lowercase hex digits, with an explicit purpose. It never stores the bearer secret.
-Password hashes use Argon2id version 19 with 19 MiB, two iterations, one lane, and independent 16-byte salts.
+Password hashes use Argon2id version 19 with 19 MiB, two iterations, a parallelism of one, and independent 16-byte salts.
 These parameters meet the [OWASP minimum profile](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id).
 One shared worker budget permits two jobs, with no waiting queue, for 38 MiB of Argon2 working memory.
 Cancellation retains the permit until the blocking worker ends.
@@ -962,11 +981,11 @@ Password requests use `wamn_postgres::pool` with eight connections. SQLx flushes
 Rotation retains its dedicated database connection and issuer advisory lock.
 The web proxy sends password requests to a dedicated HTTPS listener. Its NetworkPolicy allows only the web proxy to reach that listener.
 The issuer listener returns 404 for password routes.
-Database counters enforce 60-second windows across replicas: 120 requests globally, 20 per source address, and five per account.
+Database counters enforce 60-second windows for password requests across replicas.
+The limits are 120 requests globally, 20 per source address, and five per account.
 Enrollment uses the principal ID for its account counter. Login uses a digest of the normalized email.
 The web proxy sends the client address in `X-Forwarded-For`. Identity uses the last address in that header on the dedicated listener and falls back to the TLS peer address if the header is absent.
-The issuer listener always uses the TLS peer address for its source counter.
-Refused attempts do not extend the window. Counters older than two minutes are removed during admission.
+Refused attempts do not extend the window. Password admission removes counters older than two minutes.
 Identity records at most one rate-limit refusal per bucket in each window.
 Password requests expire after ten seconds and accept at most 8,192 body bytes.
 User management and NATS signing use projected service account tokens with audience `wamn-identity`.
@@ -978,7 +997,8 @@ A project operation account can request a recovery JWT for its active project de
 The `wamn-host-<org>--<env>` service account can request a scheduler user at `POST /nats/host-user`.
 The request body contains only the public key. Identity takes the pod name from TokenReview and refuses a token without it.
 The scheduler JWT has no expiry. A restarted container can request another JWT with a fresh key for the same pod.
-User management shares the password request limits and uses the TLS peer address.
+User management has its own limit of 120 requests per org every 60 seconds.
+Identity records the TLS peer address for invitation requests.
 `POST /invitations` takes an active member's `principal_id` and requires mail configuration.
 The service sends the one-time secret through Resend to that principal's stored email.
 A successful provider response means accepted for delivery, not confirmed inbox delivery.
@@ -1052,8 +1072,6 @@ The web shell does the same at `/recover` and `/reset#<secret>`, and then opens 
 For mailbox loss, an authorized administrator updates the existing principal's email through the [operator procedure](../operations/deployment.md#mailbox-loss-recovery).
 That transaction consumes outstanding email secrets and revokes renewal families. The user then uses normal recovery at the replacement address.
 
-`/password/environments` and the session target declarations are removed.
-
 The issuer never supplies application addresses.
 
 The development environment owns a separate identity process from startup until explicit teardown.
@@ -1084,12 +1102,14 @@ If a key fetch fails or the refresh limit blocks it, the application host answer
 The host answers 401 `unauthorized` if it rejects a token, including when a newly fetched key set lacks the token's key ID.
 
 On startup, identity creates the first key and active pointer for a new issuer in one transaction.
-Readiness requires a working database connection and an active key.
+Readiness requires that identity can read the public key set.
+The public key endpoint stays available while rotation prepares a replacement for a removed key.
 During rotation, identity commits the new public key and waits at least 330 seconds before activation.
 That interval is the 300-second JWKS cache lifetime plus a 30-second margin.
 A transaction lock establishes the stop-signing boundary before retirement.
 Public keys remain available for 930 seconds after that boundary.
-An emergency key removal does not activate a replacement.
+After emergency removal of the active key, scheduled rotation publishes a replacement if needed.
+Rotation activates the replacement once it meets the same 330-second publication delay.
 Previously cached keys can still authenticate for their remaining 300-second freshness window.
 
 Private signing keys are encrypted by `wamn-envelope` with the same provider and wrapping key as OAuth tokens.
@@ -1105,17 +1125,16 @@ Identity signs only if the same key is still active and has no signing cutoff.
 If the exchange reaches signing and any of these steps fails, identity answers that signing is unavailable.
 The public endpoint exposes only public key material.
 The identity service runs signing key rotation on a persisted schedule.
-`keyRotationSeconds` in the identity chart sets the interval. Its configured value is 2,592,000 seconds, or 30 days.
+The identity service uses the code default `DEFAULT_KEY_ROTATION` for the interval.
 The service calls the existing publish, activate and retire operations.
 Replicas serialize rotation with an issuer lock. Restarting a replica does not restart the schedule.
-An issuer without an active key requires explicit activation, including after removal of a compromised key.
 The previous public key stays available for the longest token lifetime plus clock tolerance after its signing cutoff.
 
 The [key cache](../../crates/authentication/src/access_token.rs) and [key owner](../../crates/identity/src/identity/session_keys.rs) define these bounds.
 
 ## Operator clients
 
-The [client fields](../../crates/package/src/client_fields.rs) describe the fields of each operation from compiled declarations.
+The [client fields](../../crates/codegen/src/generate/client_fields.rs) describe the input and result fields for publication.
 Operation types come from the manifest.
 Record links come from declared relations, keys, and compatible reads.
 The generator never guesses a record from a field name ending in `_id`.
@@ -1124,46 +1143,24 @@ The HTTP contract uses snake_case member names.
 A bounded list returns items under `rows`. A page returns items under `item` beside `next_cursor`.
 An `int64` and a `numeric` are strings in TypeScript, because that is what the wire carries and a number loses precision above 2^53.
 
-The [web runtime](../../web/runtime/) uses the URL and credentials from the application.
+The [web runtime](../../web/runtime/) uses the API URL that the platform UI supplies.
 It builds each request and classifies each reply.
+The OpenAPI extension `x-wamn-contract` states who can call the operation and lists its declared refusals.
+The browser sends the session cookie and can replace it between calls.
+Each read sends a separate GET with `cache: "no-store"` to bypass the browser's HTTP cache.
+The browser trusts the platform to enforce the fields inside a reply.
 The runtime tests read the cases in `web/runtime/test/classification-cases.json`.
-The browser transport also sends one write that carries many items, each with its own request identity, and reads one outcome for each item.
-A 200 reply with one outcome for each item classifies each item by the rule of one item, so a refusal marks only its own item.
-Any other reply gives every item the same outcome. The table's `many_cases` state this rule.
-The browser trusts the platform for the values inside a reply, so it holds no schema validator and no copy of the wire spelling rules.
-The runtime also holds what a generated component calls: the state of one read, the members of a draft, and the display text of a declared value.
-
-Each bearer-mode transport holds a [read store](../../web/runtime/src/readCache.ts), keyed by the operation and the canonical GET target.
-Equal reads in flight share one request, and a list stays fresh for its `max-age`.
-A stale entry with an ETag sends `If-None-Match`, and a 304 reuses the stored reply.
-The store keeps only a 200 reply that classifies as completed or refused.
-A read that sends the store's tag calls fetch with `cache: "no-store"`, so its 304 reaches the store.
-A read that the store does not hold, as after a reload, calls fetch with `cache: "no-cache"`. The browser revalidates its own copy, and a 304 saves the body.
-Every operation contract lists its `relations`, and the generated `ResponseContract` carries them as `reads` and `writes`, each a list of `schema.table`.
-A read names every relation that it selects from, and a history table counts as its model table.
-A write names each relation that it inserts into, updates or deletes from. A relation that it only locks is not written.
-A write marks stale only the stored reads that share a relation with it, by the one rule `writeTouches` in the runtime.
-A write whose contract names no relation, or a read whose contract names none, counts as touching, so that pair behaves as before.
-An event workflow runs after the write's response and can write other tables, which the browser cannot see. A stored read of such a table stays fresh until its `max-age` ends, and its ETag then reads the change.
-
-In cookie mode, each read sends a separate GET with `cache: "no-store"`.
-This bypasses the runtime read store and the browser's HTTP cache. The browser can change the session cookie between calls.
-The transport also calls each `onWrite` listener with the write's relations after the write settles.
-A generated detail, a table, an edit cell, the record text in a table's reference column and a form's selector list listen through `afterWrites` with the relations of their own read.
-Each reads again only after a write that touches its relations. In bearer mode, a matching ETag saves the response body.
-A form's own record read does not read again, because the form sends the revision that it read when it opened.
 
 A request type declares writable members, because a caller builds a request and a form library writes into it. A result type keeps its own read only.
 Descriptions state no route or navigation. The application decides what to open.
 
-The [platform UI](../../apps/platform_ui/README.md) owns the shared Solid 2 shell.
+The [platform UI](../../apps/platform_ui/README.md) owns the Solid 2 shell for the org console.
 Its [package](../../apps/platform_ui/package.json) uses wfe components, forms, and generator descriptions.
 
 The [shell](../../apps/platform_ui/src/shell.tsx) reuses `web/runtime` for the cookie session and transport.
-Each application supplies its route table, grouped into sections. The generator emits no navigation list.
+The console supplies its route table, grouped into sections.
 Each screen, route, and action names its operation through a generated route constant.
-The shell reads `permission.mine` for an application session and `control.mine` for a control session.
-It filters screens and actions by those permissions. An application administrator sees every application operation.
+The shell reads `control.mine` and filters screens and actions by the user's org and project access.
 This filtering controls presentation. The server remains the authority for each request.
 
 The [address owner](../../apps/platform_ui/src/address.ts) keeps the audience in the first path segment and the record keys in later segments.
@@ -1172,7 +1169,6 @@ The shell fills action paths from the address parameters.
 Reloading a screen renews its cookie session without browser storage. A screen without a session asks for the password at that address.
 The host root uses the org from `/config.json` to sign in. It opens the landing page after sign-in.
 A member opens an app from that page. An org administrator can open the org console from the chooser or empty page.
-A pasted application address uses the same org audience for login and renewal.
 
 The [page components](../../apps/platform_ui/src/page.tsx) wrap dashboards in wfe `Theme` and `DashboardShell` at viewport height.
 Sign-in, landing, invitation, recovery, reset, and no-access pages use standalone `EntryPanel` pages.
@@ -1183,8 +1179,6 @@ An audience with no available screens keeps its dashboard header and links to th
 The [left pane](../../apps/platform_ui/src/control-navigation.tsx) follows the hierarchy organization > project > environment.
 Its context switcher searches sibling choices and returns to the parent. Expandable groups expose the projects and environments that the caller administers.
 The address controls the context across direct links, reloads, and browser history.
-The [application layout](../../apps/platform_ui/src/layout.tsx) adds role context with Permissions and Users links.
-The [administration routes](../../apps/platform_ui/src/administration.tsx) expose Roles, Users, and Permissions overview according to held operations.
 
 The dashboard header carries breadcrumbs, the links that show the current location, and the User menu with Sign out.
 [Layout](../../apps/platform_ui/src/layout.tsx) renders every breadcrumb as literal ALL CAPS text, including record names.
@@ -1209,22 +1203,20 @@ Each column shows one fact. Growing lists appear as counts in parent rows.
 Tables with actions retain their own screens.
 Data entry uses a separate form screen. [Create project](../../apps/platform_ui/src/projects.tsx) and [Grant membership](../../apps/platform_ui/src/membership.tsx) use `FormView`.
 Successful submission and Cancel return to the owning table. A refusal leaves the form open with its error.
-Modals serve confirmations only, as in [ConfirmAction](../../apps/platform_ui/src/confirm-action.tsx).
+Modals serve confirmations only, for example when a user [applies a schema](../../apps/platform_ui/src/env.tsx).
 
 Inline row actions use icon buttons. Delete and Revoke use the wfe `cross` icon.
-[ConfirmAction](../../apps/platform_ui/src/confirm-action.tsx) keeps the full action label in `aria-label` and `title`.
+The revoke buttons keep the full action label in `aria-label` and `title`.
 The [wfe icon](../../web/wfe/packages/components/src/components/Icon.tsx) is decorative, so the button supplies its accessible name.
 State toggles keep text, including Activate and Grant org admin in [Users](../../apps/platform_ui/src/users.tsx).
 Toolbar actions and form buttons also keep text.
 
-The platform UI shell runs on `@wfe/shell` at the wfe commit `fdeaacc55e5e6582ee4d117e656c1d29a7be8b84`.
 [Layout](../../apps/platform_ui/src/layout.tsx) binds the accepted audience and page through `defineShell` and `ShellView`.
 Its header override keeps the literal ALL CAPS breadcrumbs and User menu without another heading or audience selector.
-Its navigation override keeps the organization, project, and environment hierarchy and the application role context.
+Its navigation override keeps the organization, project, and environment hierarchy.
 An empty audience sets `navigation={false}` to omit the pane and its toggle.
 The application owns addresses, permission filtering, and page actions.
 
-The shell calls the release under `/api` through its [transport](../../apps/platform_ui/src/shell.tsx).
 The platform UI calls `/api/wamn_control` on the org's control host.
 Its [deployment](../operations/deployment.md#platform-ui-files) owns the edge routing and the org-only configuration.
 
@@ -1258,9 +1250,11 @@ Cursors remain opaque and reset when filters or sorting change.
 
 A pending command blocks a second submission.
 A confirmed refusal without completion keeps the draft editable.
-Success and confirmed partial completion spend the submission.
-Unknown errors, malformed responses, and transport failures retain uncertainty about completion.
-A `schema-invalid` body whose `data` holds only a string `pointer` is a refusal before delivery, and the client reports that pointer.
+A completed command spends the submission.
+A reply that reports partial completion leaves the command's outcome uncertain.
+Unknown operation outcomes, malformed responses, and transport failures retain uncertainty about completion.
+A 4xx reply with a code in its error object reports a refusal.
+The client keeps the other error fields as detail.
 
 Uncertainty belongs to the whole submitted intent.
 A later retry refusal does not clear uncertainty from an earlier attempt.
@@ -1299,7 +1293,6 @@ One shutdown signal stops HTTP admission. Every resident release then drains its
 Ingress failure, probe failure, or command-task failure follows the failure cleanup path.
 The process bounds plugin coordination, auxiliary task cleanup, telemetry flush, and final runtime shutdown.
 Cleanup timeout remains an error and can leave plugin cleanup incomplete.
-The HTTP-stop allowance bounds coordination and does not guarantee native completion.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
 The platform edge closes each upstream connection after its response, so the next request selects a current Service endpoint.
@@ -1307,7 +1300,8 @@ Connection drain can therefore consume the shutdown budget even after admitted r
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
-SIGTERM and SIGINT share the host cleanup budget. The budget retains the native drain and plugin shutdown allowances.
+On SIGTERM or SIGINT, the host sets one deadline for ingress shutdown and native cleanup.
+The budget is `drain_bound_seconds` minus two seconds, with a minimum of zero seconds.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
 The run store refuses a transition of the old generation with `lease-lost`.
@@ -1333,7 +1327,6 @@ The [native alignment page](native-alignment.md#current-limits) retains the unre
 
 A generated `query` with history defaults to a change feed.
 Its operation can opt out with `feed = false`.
-Authored reads do not support feeds yet.
 The feed is the `query` operation with its feed part, `feed: { cursor, limit }`, on the same GET route, so it has the list's grant and no permission row of its own.
 Its value is `{ rows, next_cursor, complete }`. Each row carries `id`, `row_version` and `deleted`, and a row that is not deleted carries `data`.
 The page of such a `query` also carries `cursor`, which starts the feed at the page's snapshot.
@@ -1369,7 +1362,7 @@ The device sizes its [Wasmtime allocator](../../services/edge/src/serve.rs) for 
 
 One native runtime serves every project of its org and environment.
 The environment is the shared execution trust group. Each project is its own data, ownership, and recovery boundary.
-The environment chart projects the allowed project names through `--projects`.
+The environment chart writes the allowed projects to the host settings file.
 Each project has its own database connection configuration, connection reader, and event client certificate.
 The host refuses a workload outside that project set before it loads components.
 Project preparation retries independently. A failed project or release does not stop another project's queues.

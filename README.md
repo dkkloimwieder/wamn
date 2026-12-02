@@ -10,10 +10,9 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 
 | Path | Owner |
 | --- | --- |
-| [apps/edge_device](apps/edge_device/README.md) | The application with no SQL that an edge box runs on each device frame |
-| [apps/edge_samples](apps/edge_samples/README.md) | The platform application that receives edge samples |
-| [apps/netsuite](apps/netsuite/README.md) | NetSuite integration that composes `wamn_integration` with JSONata workflow graphs and platform HTTP nodes |
-| [apps/platform_ui](apps/platform_ui/README.md) | The shared Solid 2 operator shell |
+| [apps/edge_device](apps/edge_device/README.md) | The application that processes each device frame on the edge without SQL |
+| [apps/netsuite](apps/netsuite/README.md) | NetSuite component with record, SuiteQL, RESTlet, and sync operations |
+| [apps/platform_ui](apps/platform_ui/README.md) | The Solid 2 org console |
 | [apps/platform_fixture](apps/platform_fixture/) | The application that platform tests use in place of a real one |
 | [apps/platform_fixture_overlay](apps/platform_fixture_overlay/) | The minimal overlay above the platform fixture |
 | [apps/rest_connector](apps/rest_connector/README.md) | Scheduled REST integration and consumer event workflow |
@@ -23,9 +22,9 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 | [services](services/) | Deployable native processes, including the combined HTTP and queue host, and their service tests |
 | [crates](crates/) | Libraries with one directory per concern |
 | [crates/schema](crates/schema/) | Normalized catalog records |
-| [web](web/README.md) | Browser runtime, wfe packages, and shared Vite tooling |
+| [web](web/README.md) | Browser runtime and wfe packages |
 | [xtask](xtask/) | Repository commands, build orchestration, lint, and test selection |
-| [tests](tests/) | Cross-service journeys and test selection |
+| [tests](tests/) | Cluster journeys |
 | [test-support](test-support/) | Shared application fixtures, guest fixtures, Postgres servers, and temporary resources |
 | [deploy](deploy/) | Charts, deployment configuration, and platform SQL |
 | [docs](docs/README.md) | Architecture, operations, testing methods, and plans |
@@ -40,5 +39,5 @@ Select the relevant instructions:
 - [Building](docs/operations/building.md): Pinned toolchains, native binaries, guest selection, and isolated worktrees.
 - [Development loop](docs/operations/development-loop.md): Developer sessions and operator interfaces.
 - [Running tests](docs/operations/running-tests.md): Test selection, database isolation, generation, SQLx preparation, and live inputs.
-- [Cluster tests](docs/operations/cluster-tests.md): The cluster test target and the deployed queue recovery case.
+- Test deployed applications and process boundaries. [Cluster tests](docs/testing/cluster-tests.md)
 - [Deployment](docs/operations/deployment.md): Provisioning, release carriers, and deployed environments.

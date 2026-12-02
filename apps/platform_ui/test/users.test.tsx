@@ -1,90 +1,48 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { flush } from "solid-js";
-import { orgAdmin, user } from "../src/control-client";
-import { createTransport } from "@wamn/web-runtime";
-import { controlHolds, Shell } from "../src/shell";
+import { user, type UserAccessResult } from "../src/control-client";
+import { Shell } from "../src/shell";
 // The shell loads its layout lazily. Loading it here keeps module transform
 // time out of the first render that the tests wait for.
 import "../src/layout";
-import { GrantMembership } from "../src/membership";
-import { NotFoundBoundary } from "../src/page";
-import { InviteUser, User, Users, userSections } from "../src/users";
-import { CONTROL, identity, input } from "./fixtures";
+import { userSections } from "../src/users";
+import { CONTROL, identity, input, renderControl } from "./fixtures";
 
-const admin = controlHolds({ org_admin: true, projects: [] });
 const principalId = "00000000-0000-4000-8000-000000000001";
-const otherId = "00000000-0000-4000-8000-000000000002";
-const person = {
+const invitedUser = {
   principal_id: principalId,
   display_name: "Invited User",
   email: "invite@example.invalid",
   status: "active",
+  principal_status: "active",
   org_admin: false,
 };
-const props = { holds: admin, params: {}, search: {}, open: () => {}, close: () => {} };
 const completed = (value: unknown, requestId?: string) =>
   new Response(JSON.stringify([{ value, ...(requestId ? { request_id: requestId } : {}) }]));
-const operations = [
-  user.list.route.operation,
-  user.invite.route.operation,
-  user.activate.route.operation,
-  user.deactivate.route.operation,
-  orgAdmin.grant.route.operation,
-  orgAdmin.revoke.route.operation,
-];
-
-describe("Users authority", () => {
-  it.each(operations)("uses control.mine for %s", (operation) => {
-    expect(admin(operation)).toBe(true);
-    expect(controlHolds({ org_admin: false, projects: [{ project: "widgets", project_admin: true }] })(operation)).toBe(
-      false,
-    );
-    expect(controlHolds({ org_admin: false, projects: [] })(operation)).toBe(false);
-  });
-  it.each(["users", "invite-user", `users/${principalId}`])(
-    "shows no page at %s without org authority",
-    async (path) => {
-      const session = identity(true, undefined, {
-        org_admin: false,
-        projects: [{ project: "widgets", project_admin: true }],
-      });
-      window.history.pushState({}, "", `/${CONTROL}/${path}`);
-      render(() => (
-        <Shell title="WAMN" org="acme" sections={[]} controlSections={userSections} fetch={session.fetch} />
-      ));
-      await screen.findByRole("link", { name: "Go to audience home" });
-      expect(screen.queryByRole("link", { name: "Users" })).toBeNull();
-      {
-        const observed = session.state.calls;
-        expect(observed).toHaveProperty(["length"], 2);
-        expect(observed).toHaveProperty(["0"], "/password/renew");
-        expect(observed).toHaveProperty(["1"], "/api/wamn_control/control/mine");
-      }
-    },
-  );
-});
-
+const userAccess = (
+  current: typeof invitedUser | null,
+  projects: UserAccessResult["projects"] = [],
+  next_cursor: string | null = null,
+  restarted = false,
+) => completed({ user: current, projects, next_cursor, total: null, restarted });
 describe("Users decisions", () => {
   it("requests user pages from the server and reloads from the first cursor", async () => {
     const requests: unknown[] = [];
-    const transport = createTransport({
-      baseUrl: "",
-      fetch: async (url) => {
-        const query = new URL(String(url), "http://fixture").searchParams;
-        const input = {
-          limit: Number(query.get("limit")),
-          ...(query.has("cursor") ? { cursor: JSON.parse(query.get("cursor")!) } : {}),
-        };
-        requests.push(input);
-        return completed({
-          users: [{ ...person, display_name: input.cursor ? "Next User" : "First User" }],
-          next_cursor: input.cursor ? null : "users-next",
-          total: null,
-        });
-      },
-    });
-    render(() => <Users {...props} transport={transport} />);
+    const fetch: typeof globalThis.fetch = async (url) => {
+      const query = new URL(String(url), "http://fixture").searchParams;
+      const input = {
+        limit: Number(query.get("limit")),
+        ...(query.has("cursor") ? { cursor: JSON.parse(query.get("cursor")!) } : {}),
+      };
+      requests.push(input);
+      return completed({
+        users: [{ ...invitedUser, display_name: input.cursor ? "Next User" : "First User" }],
+        next_cursor: input.cursor ? null : "users-next",
+        total: null,
+      });
+    };
+    renderControl("users", userSections, fetch);
     await screen.findByRole("link", { name: "First User" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await screen.findByRole("link", { name: "Next User" });
@@ -112,29 +70,30 @@ describe("Users decisions", () => {
         invited = true;
         return completed({ principal_id: principalId, invited: delivered, enrolled: !delivered }, request.request_id);
       }
-      if (String(url).includes("/user/list")) return completed({ users: invited ? [person] : [] });
+      if (String(url).includes("/user/list")) return completed({ users: invited ? [invitedUser] : [] });
       return session.fetch(url, init);
     };
     window.history.pushState({}, "", `/${CONTROL}/users`);
-    render(() => <Shell title="WAMN" org="acme" sections={[]} controlSections={userSections} fetch={fetch} />);
+    vi.stubGlobal("fetch", fetch);
+    render(() => <Shell title="WAMN" org="acme" controlSections={userSections} />);
     await screen.findByRole("table", { name: "Users" });
     const header = screen.getByRole("button", { name: "Table controls" }).closest(".table-workspace-header-actions")!;
     fireEvent.click(within(header as HTMLElement).getByRole("button", { name: "Invite user" }));
     await screen.findByRole("heading", { name: "Invite user" });
     expect(window.location.pathname).toBe(`/${CONTROL}/invite-user`);
     expect(screen.queryByRole("table", { name: "Users" })).toBeNull();
-    input(screen.getByRole("textbox", { name: /^Email$/ }), person.email);
-    input(screen.getByLabelText("Display name"), person.display_name);
+    input(screen.getByRole("textbox", { name: /^Email$/ }), invitedUser.email);
+    input(screen.getByLabelText("Display name"), invitedUser.display_name);
     fireEvent.click(screen.getByRole("button", { name: "Invite user" }));
     await screen.findByText(delivered ? "User invited." : "User is already enrolled.");
-    await screen.findByRole("link", { name: person.display_name });
+    await screen.findByRole("link", { name: invitedUser.display_name });
     expect(window.location.pathname).toBe(`/${CONTROL}/users`);
     expect(screen.queryByRole("textbox", { name: "Display name" })).toBeNull();
     {
       const observed = writes;
       expect(observed).toHaveProperty(["length"], 1);
-      expect(observed).toHaveProperty(["0", "email"], person.email);
-      expect(observed).toHaveProperty(["0", "display_name"], person.display_name);
+      expect(observed).toHaveProperty(["0", "email"], invitedUser.email);
+      expect(observed).toHaveProperty(["0", "display_name"], invitedUser.display_name);
       expect(observed).toHaveProperty(["0", "memberships", "length"], 0);
       expect(observed).toHaveProperty(["0", "project_admins", "length"], 0);
       expect(observed).toHaveProperty(["0", "org_admin"], false);
@@ -143,83 +102,68 @@ describe("Users decisions", () => {
     const users = within(screen.getByRole("table", { name: "Users" }));
 
     expect(users.getByTitle(principalId)).toBeTruthy();
-    expect(users.getByRole("cell", { name: person.email })).toBeTruthy();
+    expect(users.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(users.getByRole("cell", { name: "active" })).toBeTruthy();
     expect(users.getByRole("img", { name: "No" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("link", { name: person.display_name }));
+    fireEvent.click(screen.getByRole("link", { name: invitedUser.display_name }));
     await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/users/${principalId}`));
   });
   it("keeps a refused invitation on the form with its values and error", async () => {
-    let opened = "";
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (_url, init) => {
-        const [request] = JSON.parse(String(init?.body));
-        return new Response(
-          JSON.stringify([
-            {
-              request_id: request.request_id,
-              error: { code: "permission_denied", detail: { operation: user.invite.route.operation } },
-            },
-          ]),
-        );
-      },
-    });
-    render(() => (
-      <InviteUser
-        {...props}
-        transport={transport}
-        open={(path) => {
-          opened = path;
-        }}
-      />
-    ));
-    input(screen.getByRole("textbox", { name: "Email" }), person.email);
-    input(screen.getByLabelText("Display name"), person.display_name);
+    const fetch: typeof globalThis.fetch = async (_url, init) => {
+      const [request] = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify([
+          {
+            request_id: request.request_id,
+            error: { code: "permission_denied", detail: { operation: user.invite.route.operation } },
+          },
+        ]),
+      );
+    };
+    renderControl("invite-user", userSections, fetch);
+    input(await screen.findByRole("textbox", { name: "Email" }), invitedUser.email);
+    input(screen.getByLabelText("Display name"), invitedUser.display_name);
     fireEvent.click(screen.getByRole("button", { name: "Invite user" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
-    expect(screen.getByRole("textbox", { name: "Email" })).toHaveProperty("value", person.email);
-    expect(opened).toBe("");
+    expect(screen.getByRole("textbox", { name: "Email" })).toHaveProperty("value", invitedUser.email);
+    expect(window.location.pathname).toBe(`/${CONTROL}/invite-user`);
   });
 
-  it.each(["Inactivate user", "Activate user", "Grant org admin", "Revoke org admin"])(
+  it.each(["Deactivate user", "Activate user", "Grant org admin", "Revoke org admin"])(
     "refreshes after %s",
     async (action) => {
       let current = {
-        ...person,
+        ...invitedUser,
         status: action === "Activate user" ? "inactive" : "active",
         org_admin: action === "Revoke org admin",
       };
       const writes: string[] = [];
       const next: Record<string, string> = {
-        "Inactivate user": "Activate user",
-        "Activate user": "Inactivate user",
+        "Deactivate user": "Activate user",
+        "Activate user": "Deactivate user",
         "Grant org admin": "Revoke org admin",
         "Revoke org admin": "Grant org admin",
       };
-      const transport = createTransport({
-        baseUrl: "/api",
-        fetch: async (url, init) => {
-          const path = String(url);
-          if (path.endsWith("/user/list")) return completed({ users: [current] });
-          const [request] = JSON.parse(String(init?.body));
-          {
-            const observed = request.value;
-            expect(observed).toHaveProperty(["principal_id"], principalId);
-          }
-          writes.push(path);
-          current = {
-            ...current,
-            status: action === "Inactivate user" ? "inactive" : "active",
-            org_admin: action === "Grant org admin",
-          };
-          return completed(
-            { principal_id: principalId, status: current.status, org_admin: current.org_admin },
-            request.request_id,
-          );
-        },
-      });
-      render(() => <User {...props} params={{ principal: principalId }} transport={transport} />);
+      const fetch: typeof globalThis.fetch = async (url, init) => {
+        const path = String(url);
+        if (path.includes(user.access.route.template)) return userAccess(current);
+        const [request] = JSON.parse(String(init?.body));
+        {
+          const observed = request.value;
+          expect(observed).toHaveProperty(["principal_id"], principalId);
+        }
+        writes.push(path);
+        current = {
+          ...current,
+          status: action === "Deactivate user" ? "inactive" : "active",
+          org_admin: action === "Grant org admin",
+        };
+        return completed(
+          { principal_id: principalId, status: current.status, org_admin: current.org_admin },
+          request.request_id,
+        );
+      };
+      renderControl(`users/${principalId}`, userSections, fetch);
       fireEvent.click(await screen.findByRole("button", { name: action }));
       await screen.findByRole("button", { name: next[action] });
       expect(screen.queryByRole("button", { name: action })).toBeNull();
@@ -228,29 +172,26 @@ describe("Users decisions", () => {
         expect(observed).toHaveProperty(["length"], 1);
         expect(observed).toHaveProperty(
           ["0"],
-          `/api/wamn_control/${action.includes("org admin") ? "org_admin" : "user"}/${action === "Inactivate user" ? "deactivate" : action.split(" ")[0]!.toLowerCase()}`,
+          `/api/wamn_control/${action.includes("org admin") ? "org_admin" : "user"}/${action.split(" ")[0]!.toLowerCase()}`,
         );
       }
     },
   );
   it("keeps refused state and shows the server error", async () => {
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (url, init) => {
-        if (String(url).endsWith("/user/list")) return completed({ users: [person] });
-        const [request] = JSON.parse(String(init?.body));
-        return new Response(
-          JSON.stringify([
-            {
-              request_id: request.request_id,
-              error: { code: "permission_denied", detail: { operation: user.deactivate.route.operation } },
-            },
-          ]),
-        );
-      },
-    });
-    render(() => <User {...props} params={{ principal: principalId }} transport={transport} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Inactivate user" }));
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      if (String(url).includes(user.access.route.template)) return userAccess(invitedUser);
+      const [request] = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify([
+          {
+            request_id: request.request_id,
+            error: { code: "permission_denied", detail: { operation: user.deactivate.route.operation } },
+          },
+        ]),
+      );
+    };
+    renderControl(`users/${principalId}`, userSections, fetch);
+    fireEvent.click(await screen.findByRole("button", { name: "Deactivate user" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(
       screen
@@ -263,100 +204,129 @@ describe("Users decisions", () => {
 });
 
 describe("User decisions", () => {
-  it("selects a project and environment on the user membership form and returns after submission", async () => {
-    let opened = "";
+  it.each([true, false])("uses current project grants (org admin at sign-in: %s)", async (orgAdmin) => {
     const writes: unknown[] = [];
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (url, init) => {
-        const path = new URL(String(url), "http://localhost").pathname;
-        if (path.endsWith("/project/list")) return completed({ projects: [{ name: "widgets", state: "active" }] });
-        if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
-        const [request] = JSON.parse(String(init?.body));
-        writes.push(request.value);
-        return completed({ ...request.value, member: true }, request.request_id);
-      },
-    });
-    render(() => (
-      <GrantMembership
-        {...props}
-        params={{ principal: principalId }}
-        transport={transport}
-        returnTo={`users/${principalId}/memberships`}
-        open={(path) => {
-          opened = path;
-        }}
-      />
-    ));
+    const reads: string[] = [];
+    const project = "widgets";
+    const previousProject = "old-project";
+    const mine = { org_admin: orgAdmin, projects: [{ project: previousProject, project_admin: true }] };
+    let revoked = false;
+    const fetch: typeof globalThis.fetch = async (url, init) => {
+      const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
+      if (init?.method === "GET") reads.push(path);
+      if (path.endsWith(user.access.route.template)) {
+        if (revoked) {
+          return new Response(
+            JSON.stringify({ error: { code: "permission-denied", operation: user.access.route.operation } }),
+            { status: 403 },
+          );
+        }
+        return userAccess(
+          invitedUser,
+          [
+            {
+              project: mine.org_admin ? previousProject : project,
+              state: "active",
+              project_admin: false,
+              envs: [{ name: "dev", state: "active", member: writes.length > 0 }],
+            },
+          ],
+          mine.org_admin ? "next" : null,
+          !mine.org_admin && searchParams.has("cursor"),
+        );
+      }
+      if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
+      const [request] = JSON.parse(String(init?.body));
+      writes.push(request.value);
+      return completed({ ...request.value, member: true }, request.request_id);
+    };
+    renderControl(`users/${principalId}`, userSections, fetch, mine);
+    await screen.findByRole("heading", { name: invitedUser.display_name });
+    if (orgAdmin) {
+      fireEvent.click(screen.getByRole("link", { name: "Project access" }));
+      const initial = within(await screen.findByRole("table", { name: "Project access" }));
+      await initial.findByRole("link", { name: previousProject });
+    }
+    mine.org_admin = false;
+    mine.projects = [
+      { project, project_admin: true },
+      { project: previousProject, project_admin: false },
+    ];
+    if (orgAdmin) fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    else fireEvent.click(screen.getByRole("link", { name: "Project access" }));
+    const access = within(await screen.findByRole("table", { name: "Project access" }));
+    await access.findByRole("link", { name: project });
+    expect(access.queryByRole("link", { name: previousProject })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Previous page" }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("link", { name: "Memberships" }));
+    const grant = await screen.findByRole("button", { name: "Grant membership" });
+    const beforeGrant = reads.length;
+    fireEvent.click(grant);
     fireEvent.keyDown(await screen.findByRole("button", { name: "Project" }), { key: "Enter" });
-    fireEvent.keyDown(await screen.findByRole("option", { name: "widgets" }), { key: "Enter" });
+    expect(reads.slice(beforeGrant)).toEqual([`/api${user.access.route.template}`]);
+    fireEvent.keyDown(await screen.findByRole("option", { name: project }), { key: "Enter" });
     flush();
     fireEvent.keyDown(screen.getByRole("button", { name: "Environment" }), { key: "Enter" });
     fireEvent.keyDown(await screen.findByRole("option", { name: "dev" }), { key: "Enter" });
     flush();
     fireEvent.click(screen.getByRole("button", { name: "Grant membership" }));
-    await waitFor(() => expect(opened).toBe(`users/${principalId}/memberships`));
+    await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/users/${principalId}/memberships`));
+    const memberships = within(await screen.findByRole("table", { name: "Memberships" }));
+    await memberships.findByRole("link", { name: "dev" });
     {
       const observed = writes;
       expect(observed).toHaveProperty(["length"], 1);
       expect(observed).toHaveProperty(["0", "principal_id"], principalId);
-      expect(observed).toHaveProperty(["0", "project"], "widgets");
+      expect(observed).toHaveProperty(["0", "project"], project);
       expect(observed).toHaveProperty(["0", "env"], "dev");
     }
+    revoked = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh results" }));
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("table", { name: "Memberships" })).toBeNull();
   });
-  it("views all four access writes to the addressed user and reads each project", async () => {
+  it("reads project access once and views all four writes to the addressed user", async () => {
     const calls: string[] = [];
     const writes: { path: string; value: unknown }[] = [];
     let envs: string[] = [];
     let projectAdmin = false;
     const transportFetch: typeof globalThis.fetch = async (url, init) => {
-      const path = String(url);
+      const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
       calls.push(path);
-      if (path.includes("/user/list"))
-        return completed({ users: [person, { ...person, principal_id: otherId, display_name: "Other User" }] });
-      if (path.includes("/project/list"))
-        return completed({
-          projects: [
-            { name: "widgets", state: "active" },
-            { name: "gadgets", state: "active" },
-          ],
-        });
-      if (path.includes("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
-      if (path.includes("/member/list"))
-        return completed({
-          members: [
-            { ...person, envs, project_admin: projectAdmin },
-            { ...person, principal_id: otherId, envs: ["other-env"], project_admin: true },
-          ],
-        });
+      if (path.endsWith(user.access.route.template)) {
+        expect(searchParams.get("principal_id")).toBe(JSON.stringify(principalId));
+        const projects: UserAccessResult["projects"] = [
+          {
+            project: "gadgets",
+            state: "active",
+            project_admin: false,
+            envs: [{ name: "preview", state: "active", member: true }],
+          },
+          {
+            project: "widgets",
+            state: "active",
+            project_admin: projectAdmin,
+            envs: [{ name: "dev", state: "active", member: envs.includes("dev") }],
+          },
+        ];
+        const project = searchParams.get("project");
+        return userAccess(
+          invitedUser,
+          project === null ? projects : projects.filter((row) => row.project === JSON.parse(project)),
+        );
+      }
+      if (path.endsWith("/env/list")) return completed({ envs: [{ name: "dev", state: "active" }] });
       const [request] = JSON.parse(String(init?.body));
       writes.push({ path, value: request.value });
       if (path.endsWith("/member/grant")) envs = ["dev"];
       if (path.endsWith("/member/revoke")) envs = [];
       if (path.endsWith("/project_admin/grant")) projectAdmin = true;
       if (path.endsWith("/project_admin/revoke")) projectAdmin = false;
-      return completed(
-        { ...request.value, member: envs.length > 0, project_admin: projectAdmin },
-        request.request_id,
-      );
+      return completed({ ...request.value, member: envs.length > 0, project_admin: projectAdmin }, request.request_id);
     };
-    const session = identity(true);
-    window.history.pushState({}, "", `/${CONTROL}/users/${principalId}`);
-    render(() => (
-      <Shell
-        title="WAMN"
-        org="acme"
-        sections={[]}
-        controlSections={userSections}
-        fetch={(url, init) =>
-          String(url).includes("/api/wamn_control/") && !String(url).endsWith("/control/mine")
-            ? transportFetch(url, init)
-            : session.fetch(url, init)
-        }
-      />
-    ));
-    await screen.findByRole("heading", { name: person.display_name });
-    expect(screen.getByText(person.email)).toBeTruthy();
+    renderControl(`users/${principalId}`, userSections, transportFetch);
+    await screen.findByRole("heading", { name: invitedUser.display_name });
+    expect(screen.getByText(invitedUser.email)).toBeTruthy();
     expect(
       screen
         .getByText(/^State:/)
@@ -365,17 +335,17 @@ describe("User decisions", () => {
     ).toBe("active");
     expect(screen.getByTitle(principalId)).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
+    const before = calls.length;
     fireEvent.click(screen.getByRole("link", { name: "Project access" }));
     const table = await screen.findByRole("table", { name: "Project access" });
     expect(screen.getAllByRole("table")).toHaveLength(1);
     await within(table).findByRole("link", { name: "widgets" });
-    const row = within(table.querySelector<HTMLElement>('tr[data-row="widgets"]')!);
-    expect(row.getByRole("cell", { name: person.display_name })).toBeTruthy();
-    expect(row.getByRole("cell", { name: person.email })).toBeTruthy();
+    const row = within(table.querySelector<HTMLElement>('tr[data-row="gadgets"]')!);
+    expect(row.getByRole("cell", { name: invitedUser.display_name })).toBeTruthy();
+    expect(row.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(row.getByTitle(principalId)).toBeTruthy();
     expect(row.getAllByRole("img", { name: "No" })).toHaveLength(2);
-    expect(calls.filter((path) => path.includes("/member/list"))).toHaveLength(2);
-    expect(screen.queryByText("other-env")).toBeNull();
+    expect(calls.slice(before)).toEqual([`/api${user.access.route.template}`]);
     fireEvent.click(within(table).getByRole("link", { name: "widgets" }));
     await screen.findByRole("table", { name: "Memberships" });
     fireEvent.click(screen.getByRole("button", { name: "Grant membership" }));
@@ -419,19 +389,13 @@ describe("User decisions", () => {
       expect(observed).toHaveProperty(["3", "value", "env"], "dev");
     }
   });
-  it("does not offer another user's grants when the addressed user is absent", async () => {
-    const transport = createTransport({
-      baseUrl: "/api",
-      fetch: async (url) =>
-        completed(
-          String(url).includes("/user/list") ? { users: [{ ...person, principal_id: otherId }] } : { projects: [] },
-        ),
-    });
-    render(() => (
-      <NotFoundBoundary home={`/${CONTROL}`} path="missing">
-        <User {...props} params={{ principal: principalId }} transport={transport} />
-      </NotFoundBoundary>
-    ));
+  it("shows the missing page when a grant link names an invalid user", async () => {
+    renderControl(
+      "users/invalid-id/memberships/grant",
+      userSections,
+      async () =>
+        new Response(JSON.stringify([{ error: { code: "invalid_input", detail: { field: "principal_id" } } }])),
+    );
     await screen.findByRole("heading", { name: "No page here" });
     expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();
   });

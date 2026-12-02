@@ -8,7 +8,7 @@ mod bindings {
     wit_bindgen::generate!({
         world: "wamn:postgres-statements/postgres-statements@0.3.0",
         path: [
-            "../../../wit/wamn-postgres-0.4",
+            "../../../wit/wamn-postgres",
             "wit",
         ],
         generate_all,
@@ -66,7 +66,6 @@ pub enum StatementErrorType {
 #[derive(Debug)]
 pub struct StatementError {
     type_: StatementErrorType,
-    statement: Option<Box<str>>,
     constraint: Option<Box<str>>,
     context: Box<str>,
 }
@@ -77,22 +76,16 @@ impl StatementError {
         self.type_
     }
 
-    /// Statement identity supplied by the host or local decoder, when available.
-    pub fn statement(&self) -> Option<&str> {
-        self.statement.as_deref()
-    }
-
     /// Named PostgreSQL constraint for typed violation cases.
     pub fn constraint(&self) -> Option<&str> {
         self.constraint.as_deref()
     }
 
-    fn invalid_result(statement: &str, context: impl Into<Box<str>>) -> Self {
+    fn invalid_result(statement: &str, context: impl fmt::Display) -> Self {
         Self {
             type_: StatementErrorType::InvalidResult,
-            statement: Some(statement.into()),
             constraint: None,
-            context: context.into(),
+            context: format!("{statement}: {context}").into(),
         }
     }
 
@@ -141,7 +134,6 @@ impl StatementError {
             wire::PgError::QueryError((state, message)) => {
                 return Self {
                     type_: StatementErrorType::QueryError,
-                    statement: None,
                     constraint: None,
                     context: format!("database query failed ({state}): {message}").into(),
                 };
@@ -149,7 +141,6 @@ impl StatementError {
         };
         Self {
             type_,
-            statement: None,
             constraint,
             context: context.into(),
         }
@@ -206,14 +197,6 @@ impl Transaction {
             .await
             .map_err(StatementError::from_postgres)?;
         collect(columns, rows, end).await
-    }
-
-    /// Execute SQL without parameters in the host transaction.
-    pub async fn query_batch(&mut self, sql: &str) -> Result<(), StatementError> {
-        self.inner
-            .query_batch(sql.to_owned())
-            .await
-            .map_err(StatementError::from_postgres)
     }
 }
 
@@ -498,6 +481,8 @@ mod tests {
 
     #[test]
     fn postgres_wire_errors_keep_their_type_and_constraint() {
+        use crate::data_access::error::{Constraints, Error};
+
         for (wire, expected, constraint) in [
             (
                 wire::PgError::SerializationFailure,
@@ -530,11 +515,6 @@ mod tests {
                 Some("check"),
             ),
             (
-                wire::PgError::ExclusionViolation("exclusion".into()),
-                StatementErrorType::ExclusionViolation,
-                Some("exclusion"),
-            ),
-            (
                 wire::PgError::PermissionDenied,
                 StatementErrorType::PermissionDenied,
                 None,
@@ -549,5 +529,18 @@ mod tests {
             assert_eq!(error.type_(), expected);
             assert_eq!(error.constraint().is_some(), constraint.is_some());
         }
+        let error =
+            StatementError::from_postgres(wire::PgError::ExclusionViolation("exclusion".into()));
+        let constraints = Constraints {
+            exclusion: &["exclusion"],
+            ..Constraints::NONE
+        };
+        assert_eq!(error.type_(), StatementErrorType::ExclusionViolation);
+        assert_eq!(
+            Error::from_statement(&error, &constraints, "widget.update"),
+            Error::ExclusionViolation {
+                constraint: "exclusion".to_owned()
+            }
+        );
     }
 }

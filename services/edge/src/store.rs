@@ -1,5 +1,6 @@
 //! The edge's durable claims and samples in one SQLx SQLite file.
 
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,10 +10,12 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqliteLockingMode, SqlitePoolOptions,
     SqliteSynchronous,
 };
-use sqlx::{Row as _, SqlitePool};
+use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
+use tokio::sync::Mutex;
 
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS claim (
+CREATE TABLE claim (
     id INTEGER PRIMARY KEY,
     partition TEXT NOT NULL,
     operation TEXT NOT NULL,
@@ -22,13 +25,26 @@ CREATE TABLE IF NOT EXISTS claim (
     outcome TEXT,
     UNIQUE (partition, operation, idempotency_key)
 ) STRICT;
+CREATE TABLE sample (
+    id INTEGER PRIMARY KEY,
+    sample_key TEXT NOT NULL UNIQUE,
+    claim_id INTEGER NOT NULL UNIQUE REFERENCES claim (id) ON DELETE CASCADE,
+    captured_at TEXT NOT NULL,
+    body TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    refused_at INTEGER,
+    CHECK (refused_at IS NULL OR last_error IS NOT NULL)
+) STRICT;
 ";
 
 #[derive(Debug)]
 struct Writer {
     pool: SqlitePool,
+    revision_id: uuid::Uuid,
+    completed_claims: Mutex<u64>,
     // Keep process ownership even while SQLx replaces a failed connection.
-    _ownership: std::fs::File,
+    ownership: Arc<std::fs::File>,
     closed: tokio::sync::watch::Sender<()>,
 }
 
@@ -41,14 +57,16 @@ pub struct EdgeStore {
 /// Wait for all store owners and the SQLite connection to close.
 #[derive(Debug)]
 pub struct StoreClosed {
-    owners: tokio::sync::watch::Receiver<()>,
-    pool: SqlitePool,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl StoreClosed {
-    pub async fn wait(mut self) {
-        let _ = self.owners.changed().await;
-        self.pool.close().await;
+    /// Wait up to the host call deadline. The close continues after a timeout.
+    pub async fn wait(self) -> anyhow::Result<()> {
+        tokio::time::timeout(wamn_app::MAX_HOST_CALL_DURATION, self.task)
+            .await
+            .context("timed out waiting for edge storage to close")?
+            .context("edge storage close task failed")
     }
 }
 
@@ -63,19 +81,30 @@ pub enum Claim {
 }
 
 impl EdgeStore {
-    /// Open the file exclusively. Existing generic intent files are refused.
+    /// Open the file exclusively and initialize the schema for a new database.
     pub async fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        let ownership = std::fs::File::options()
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let ownership = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)
+            .open(&lock_path)
             .context("open edge storage ownership")?;
         ownership
             .try_lock()
             .context("edge storage is already in use")?;
+        // Keep the platform's file creation mode.
+        drop(
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .context("create edge storage")?,
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)
@@ -92,7 +121,6 @@ impl EdgeStore {
             .connect_with(
                 SqliteConnectOptions::new()
                     .filename(path)
-                    .create_if_missing(true)
                     .journal_mode(SqliteJournalMode::Wal)
                     .synchronous(SqliteSynchronous::Full)
                     .locking_mode(SqliteLockingMode::Exclusive)
@@ -100,28 +128,58 @@ impl EdgeStore {
             )
             .await
             .context("open edge storage")?;
-        let mut connection = pool.acquire().await?;
-        let old: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'intents')",
-        )
-        .fetch_one(&mut *connection)
-        .await?;
-        anyhow::ensure!(!old, "old edge storage is not supported");
-        sqlx::raw_sql(SCHEMA).execute(&mut *connection).await?;
-        drop(connection);
+        let initialized = async {
+            let mut transaction = pool.begin().await?;
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *transaction)
+                .await?;
+            if version != SCHEMA_VERSION {
+                // SQLite gives both new databases and old unversioned databases version zero.
+                let empty = version == 0
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)",
+                    )
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                anyhow::ensure!(empty, "unsupported edge storage schema version {version}");
+                sqlx::raw_sql(SCHEMA).execute(&mut *transaction).await?;
+                // The statement uses only the compiled schema version.
+                sqlx::query(AssertSqlSafe(format!(
+                    "PRAGMA user_version = {SCHEMA_VERSION}"
+                )))
+                .execute(&mut *transaction)
+                .await?;
+            }
+            transaction.commit().await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(error) = initialized {
+            pool.close().await;
+            return Err(error);
+        }
         Ok(Self {
             writer: Arc::new(Writer {
                 pool,
-                _ownership: ownership,
+                revision_id: uuid::Uuid::new_v4(),
+                completed_claims: Mutex::new(0),
+                ownership: Arc::new(ownership),
                 closed: tokio::sync::watch::Sender::new(()),
             }),
         })
     }
 
+    /// Start closing the pool when the last store owner drops.
     pub fn closed(&self) -> StoreClosed {
+        let mut owners = self.writer.closed.subscribe();
+        let pool = self.writer.pool.clone();
+        let ownership = Arc::clone(&self.writer.ownership);
         StoreClosed {
-            owners: self.writer.closed.subscribe(),
-            pool: self.writer.pool.clone(),
+            task: tokio::spawn(async move {
+                let _ = owners.changed().await;
+                pool.close().await;
+                drop(ownership);
+            }),
         }
     }
 
@@ -188,8 +246,15 @@ impl EdgeStore {
             sqlx::query("INSERT INTO sample (sample_key, claim_id, captured_at, body) SELECT idempotency_key, id, ?, ? FROM claim WHERE id = ?")
                 .bind(captured_at).bind(serde_json::to_string(body)?).bind(id).execute(&mut *transaction).await?;
         }
-        transaction.commit().await?;
-        Ok(())
+        // Finish the commit and publish its revision even if the caller stops waiting.
+        let writer = Arc::clone(&self.writer);
+        tokio::spawn(async move {
+            let mut completed_claims = writer.completed_claims.lock().await;
+            transaction.commit().await?;
+            *completed_claims += 1;
+            Ok(())
+        })
+        .await?
     }
 
     pub(crate) async fn release(&self, id: i64) -> anyhow::Result<()> {
@@ -202,15 +267,13 @@ impl EdgeStore {
         Ok(())
     }
 
-    pub(crate) async fn revision(&self) -> anyhow::Result<String> {
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM claim WHERE outcome IS NOT NULL")
-            .fetch_one(self.pool())
-            .await?;
-        Ok(count.to_string())
+    pub(crate) async fn revision(&self) -> String {
+        let count = *self.writer.completed_claims.lock().await;
+        format!("{}-{count}", self.writer.revision_id)
     }
 }
 
-fn log_operation(operation: &str) -> &str {
+pub(crate) fn log_operation(operation: &str) -> &str {
     operation
         .split_once('@')
         .map_or(operation, |(operation, _)| operation)
@@ -234,6 +297,9 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("edge.db");
         let store = EdgeStore::open(&path).await.unwrap();
+        let initial_revision = store.revision().await;
+        let (revision_id, count) = initial_revision.rsplit_once('-').unwrap();
+        assert_eq!(count, "0");
         let closed = store.closed();
         assert!(EdgeStore::open(&path).await.is_err());
         store.pool().acquire().await.unwrap().close().await.unwrap();
@@ -277,18 +343,18 @@ mod tests {
                 .unwrap(),
             Claim::Conflict
         ));
-        assert!(matches!(
-            store
-                .claim(
-                    &"partition".parse().unwrap(),
-                    &"sample:device/other@1".parse().unwrap(),
-                    "key",
-                    &[1]
-                )
-                .await
-                .unwrap(),
-            Claim::New(_)
-        ));
+        let Claim::New(other_id) = store
+            .claim(
+                &"partition".parse().unwrap(),
+                &"sample:device/other@1".parse().unwrap(),
+                "key",
+                &[1],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("another operation can claim the key");
+        };
         assert!(matches!(
             store
                 .claim(
@@ -302,11 +368,14 @@ mod tests {
             Claim::New(_)
         ));
         let body = json!({"reading": 12.5});
-        let result = json!({"value": body}).to_string();
-        // No sample table exists yet. The failed insert must undo the completed outcome.
+        store
+            .complete(id, "key", Some(("capture", &body)))
+            .await
+            .unwrap();
+        // A duplicate sample key must undo the second operation's completed outcome.
         assert!(
             store
-                .complete(id, &result, Some(("capture", &body)))
+                .complete(other_id, "key", Some(("capture", &body)))
                 .await
                 .is_err()
         );
@@ -314,7 +383,7 @@ mod tests {
             store
                 .claim(
                     &"partition".parse().unwrap(),
-                    &"sample:device/read@1".parse().unwrap(),
+                    &"sample:device/other@1".parse().unwrap(),
                     "key",
                     &[1]
                 )
@@ -322,23 +391,18 @@ mod tests {
                 .unwrap(),
             Claim::InProgress
         ));
-        let samples = SampleStore::open(store.clone()).await.unwrap();
-        store
-            .complete(id, &result, Some(("capture", &body)))
-            .await
-            .unwrap();
         assert!(
             store
-                .complete(id, &result, Some(("capture", &body)))
+                .complete(id, "key", Some(("capture", &body)))
                 .await
                 .is_err()
         );
-        drop(samples);
+        assert_eq!(store.revision().await, format!("{revision_id}-1"));
         drop(store);
-        closed.wait().await;
+        closed.wait().await.unwrap();
         let reopened = EdgeStore::open(&path).await.unwrap();
         let closed = reopened.closed();
-        let Claim::Finished(result) = reopened
+        let Claim::Finished(key) = reopened
             .claim(
                 &"partition".parse().unwrap(),
                 &"sample:device/read@1".parse().unwrap(),
@@ -350,16 +414,21 @@ mod tests {
         else {
             panic!("durable outcome replays");
         };
-        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(result["value"]["reading"].as_f64(), Some(12.5));
-        let samples = SampleStore::open(reopened.clone()).await.unwrap();
+        assert_eq!(key, "key");
+        let samples = SampleStore::new(reopened.clone());
         let pending = samples.pending(10).await.unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].claim, id);
+        assert_eq!(pending[0].sample_key, key);
         assert_eq!(pending[0].body["reading"].as_f64(), Some(12.5));
+        let revision = reopened.revision().await;
+        let (reopened_id, count) = revision.rsplit_once('-').unwrap();
+        assert_ne!(reopened_id, revision_id);
+        assert_eq!(count, "0");
+        samples.forwarded(&key).await.unwrap();
+        assert_eq!(reopened.revision().await, revision);
         drop(samples);
         drop(reopened);
-        closed.wait().await;
+        closed.wait().await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

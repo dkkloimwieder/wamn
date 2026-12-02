@@ -1,30 +1,26 @@
 {{- $org := .Values.org -}}
+{{- $secret := include "org.controlLoginSecret" . -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: wamn-org-invitation
   namespace: {{ $org | quote }}
 automountServiceAccountToken: false
-{{- if .Values.control.image }}
-{{- $database := .Values.control.configuration.database }}
-{{- $secret := required "Set the org database credentials name." $database.credentials.name }}
-{{- $login := required "Set the org database username." $database.username }}
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ $secret }}
+  name: {{ $secret | quote }}
   namespace: {{ $org | quote }}
-type: kubernetes.io/basic-auth
-data:
-  # Kubernetes requires a key. Helm owns the public username and the Job owns the password.
-  username: {{ $login | b64enc | quote }}
-
+type: Opaque
+{{- if .Values.control.image }}
+{{- $control := required "Set controlName." .Values.controlName }}
+{{- $sqlAccount := required "Set orgSqlAccount." .Values.orgSqlAccount }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: wamn-org-sql
+  name: {{ $sqlAccount }}
   namespace: {{ $org | quote }}
 rules:
   - apiGroups: [""]
@@ -35,15 +31,15 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: wamn-org-sql
+  name: {{ $sqlAccount }}
   namespace: {{ $org | quote }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: wamn-org-sql
+  name: {{ $sqlAccount }}
 subjects:
   - kind: ServiceAccount
-    name: wamn-org-sql
+    name: {{ $sqlAccount }}
     namespace: platform
 ---
 apiVersion: networking.k8s.io/v1
@@ -53,7 +49,7 @@ metadata:
   namespace: {{ $org | quote }}
 spec:
   podSelector:
-    matchLabels: {app.kubernetes.io/name: c-{{ $org }}}
+    matchLabels: {app.kubernetes.io/name: {{ $control }}}
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -73,6 +69,6 @@ spec:
   egress:
     - to:
         - podSelector:
-            matchLabels: {app.kubernetes.io/name: c-{{ $org }}}
+            matchLabels: {app.kubernetes.io/name: {{ $control }}}
       ports: [{port: 8080, protocol: TCP}]
 {{- end }}

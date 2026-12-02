@@ -15,7 +15,7 @@ serde_json.workspace = true
 sha2.workspace = true
 wamn-envelope.workspace = true
 wamn-gcp-metadata.workspace = true
-wamn-http-client = { workspace = true, features = ["tls12"] }
+wamn-http-client.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

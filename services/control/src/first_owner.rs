@@ -4,7 +4,6 @@ use anyhow::Context as _;
 use hyper::{Method, Request, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_platform_install::provision_org::{
     CONTROL_AUDIENCE, CONTROL_TOKEN_PATH, FIRST_OWNER_PATH, INVITATION_ACCOUNT,
 };
@@ -20,22 +19,21 @@ struct Invitation<'a> {
 
 pub(crate) async fn respond(
     handlers: &HostRouteHandlers,
-    api: Option<&KubernetesApi>,
     request: Request<crate::body::HttpBody>,
 ) -> StatusCode {
     if request.method() != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED;
     }
-    let Some((api, token)) = api.zip(
-        request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer ")),
-    ) else {
+    let Some(token) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
         return StatusCode::UNAUTHORIZED;
     };
-    match api
+    match handlers
+        .kubernetes
         .review_service_account_token(token, CONTROL_AUDIENCE)
         .await
     {
@@ -48,8 +46,10 @@ pub(crate) async fn respond(
         }
     }
 
-    let Ok(body) = crate::body::read_limited(request.into_body(), 4096).await else {
-        return StatusCode::BAD_REQUEST;
+    let body = match crate::body::read_limited(request.into_body(), 4096).await {
+        Ok(body) => body,
+        Err(crate::body::ReadError::Timeout) => return StatusCode::REQUEST_TIMEOUT,
+        Err(_) => return StatusCode::BAD_REQUEST,
     };
     let Ok(invitation) = serde_json::from_slice::<Invitation<'_>>(&body) else {
         return StatusCode::BAD_REQUEST;
@@ -64,16 +64,13 @@ pub(crate) async fn respond(
 }
 
 pub async fn invite(org: &OrgId, email: &str) -> anyhow::Result<()> {
-    use wamn_http_client::{HttpClient, Redirects};
+    use wamn_http_client::HttpClient;
 
     let token = tokio::fs::read_to_string(CONTROL_TOKEN_PATH)
         .await
         .context("read the projected control token")?;
     let endpoint = format!("http://c-{org}-http.{org}.svc.cluster.local{FIRST_OWNER_PATH}");
-    let client = HttpClient::builder()
-        .timeout(Duration::from_secs(30))
-        .redirects(Redirects::None)
-        .build()?;
+    let client = HttpClient::builder(Duration::from_secs(30)).build()?;
     let response = client
         .post(endpoint)
         .bearer_auth(token.trim())

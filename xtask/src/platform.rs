@@ -1,19 +1,28 @@
 // BuildKit publication and chart stamping.
 
 use crate::process;
+use crate::tasks::checkout_key;
 use anyhow::{Context as _, ensure};
 use clap::Args as ClapArgs;
 use docker_credential::{CredentialRetrievalError, DockerCredential};
+use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use wamn_build::GuestTarget;
 use wamn_component_admission::EngineComponentAdmission;
+use wamn_digest::Digest;
+use wamn_oci::package_artifact::{
+    PackageRegistry, REGISTRY_CA_PATHS_ENV, Repository, parse_registry_ca_paths,
+    registry_credentials::RegistryCredentials,
+};
 use wamn_platform_install::release_chart;
 use wamn_platform_install::release_chart::ImageSet;
+use wamn_release::web_artifact::platform_ui;
 
 pub(crate) const BUILDER: &str = "wamn-platform";
-pub(crate) const IMAGES: [&str; 5] = ["host", "control", "ctl", "identity", "edge-web"];
+pub(crate) const IMAGES: [&str; 4] = ["host", "control", "identity", "edge-web"];
 const GUESTS: [(&str, &str, GuestTarget); 2] = [
     ("ingress", "ingress", GuestTarget::WasiP2),
     ("workflow-service", "workflow", GuestTarget::WasiP3),
@@ -52,7 +61,7 @@ pub(crate) fn write_ui_openapi(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn run(args: Args) -> anyhow::Result<()> {
+pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let root = args.repository.canonicalize()?;
     ensure!(
         !args.out.exists(),
@@ -70,6 +79,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     } else {
         false
     };
+    publish_modbus(&root, &args.registry, registry_auth_file, args.stamp_only).await?;
     // Even stamp-only runs resolve the named builder for imagetools inspect.
     let status = process::status(&root, "docker", &["buildx", "inspect", BUILDER]).await?;
     if !status.success() {
@@ -91,7 +101,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_context(|| format!("create Buildx builder {BUILDER}"))?;
     }
     let components = tempfile::tempdir()?;
-    let mut palette_pins = std::collections::BTreeMap::new();
+    let mut palette_files = std::collections::BTreeSet::new();
     if !args.stamp_only {
         // Platform guests use the same component build and validation path as packages.
         for (package, image, target) in GUESTS {
@@ -102,13 +112,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         for component in wamn_build::palette::build(&root, &EngineComponentAdmission).await? {
             let bytes = std::fs::read(&component.file)?;
-            std::fs::write(
-                components.path().join(format!(
-                    "{}.wasm",
-                    component.declaration.component_digest.hex()
-                )),
-                &bytes,
-            )?;
+            let file = format!("{}.wasm", component.declaration.component_digest.hex());
+            std::fs::write(components.path().join(&file), &bytes)?;
+            palette_files.insert(file);
             let repository = format!("{}/wamn/palette/{}", args.registry, component.name);
             let reference = format!("{repository}:{version}");
             wash_runtime::oci::push_component(
@@ -124,27 +130,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 )])),
             )
             .await?;
-            let digest = inspect(&root, &reference).await?;
-            palette_pins.insert(
-                component.name,
-                serde_json::json!({
-                    "artifact": format!("{repository}@{digest}"),
-                    "descriptor": component.declaration,
-                }),
-            );
-        }
-        let palette_directory = components.path().join("palette");
-        std::fs::create_dir(&palette_directory)?;
-        std::fs::write(
-            palette_directory.join(wamn_package::PALETTE_FILE),
-            wamn_digest::canonical_json_bytes(&serde_json::to_value(&palette_pins)?),
-        )?;
-        for pin in palette_pins.values() {
-            let digest = pin["descriptor"]["component-digest"]
-                .as_str()
-                .context("palette digest missing")?;
-            let name = format!("{}.wasm", digest.trim_start_matches("sha256:"));
-            std::fs::copy(components.path().join(&name), palette_directory.join(name))?;
         }
         if ui {
             write_ui_openapi(&root)?;
@@ -155,7 +140,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             )
             .await?;
         }
-        let key = wamn_digest::bytes_sha256(root.as_os_str().as_encoded_bytes());
+        let key = checkout_key(&root);
         let pins: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("mise.toml"))?)?;
         for image in IMAGES {
             let reference = format!("{}/wamn-{image}:{version}", args.registry);
@@ -178,20 +163,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 "--cache-to",
                 &format!("type=registry,ref={cache},mode=max"),
                 "--build-arg",
-                &format!("WAMN_CHECKOUT_KEY={}", &key.hex()[..16]),
-                "--build-context",
-                &format!("components={}", components.path().display()),
+                &format!("WAMN_CHECKOUT_KEY={key}"),
             ]);
             // The version manager and Docker consume the same pinned downloads.
-            for name in ["helm", "kcl"] {
-                let pin = &pins["tools"][format!("http:{name}")];
-                for (field, suffix) in [("url", "URL"), ("checksum", "CHECKSUM")] {
-                    let value = pin[field].as_str().context("missing tool download pin")?;
-                    command.args([
-                        "--build-arg",
-                        &format!("{}_{suffix}={value}", name.to_uppercase()),
-                    ]);
-                }
+            let pin = &pins["tools"]["http:helm"];
+            for (field, argument) in [("url", "HELM_URL"), ("checksum", "HELM_CHECKSUM")] {
+                let value = pin[field].as_str().context("missing Helm download pin")?;
+                command.args(["--build-arg", &format!("{argument}={value}")]);
             }
             command.arg(".");
             process::execute(&mut command).await?;
@@ -245,13 +223,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 wash_runtime::oci::OciPullPolicy::Always,
             )
             .await?;
-            std::fs::write(
-                components
-                    .path()
-                    .join(format!("{}.wasm", descriptor.component_digest.hex())),
-                bytes,
-            )?;
-            palette_pins.insert(name, serde_json::json!({"artifact": format!("{repository}@{digest}"), "descriptor": descriptor}));
+            let file = format!("{}.wasm", descriptor.component_digest.hex());
+            std::fs::write(components.path().join(&file), bytes)?;
+            palette_files.insert(file);
         }
     }
 
@@ -281,41 +255,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         guests.insert(image, pinned);
     }
     let ui_digest = if ui {
+        let (artifact_base, credential_host) = platform_ui::registry_location(&args.registry);
         if args.stamp_only {
-            Some(
-                inspect(
-                    &root,
-                    &format!("{}/wamn/platform-ui:{version}", args.registry),
-                )
-                .await?,
-            )
+            Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
         } else {
-            let packed = wamn_release::web_artifact::platform_ui::pack(
-                &root.join("apps/platform_ui/dist"),
-                &version.parse()?,
-            )?;
-            let reference: oci_client::Reference =
-                format!("{}/wamn/platform-ui:{}", args.registry, packed.tag).parse()?;
-            let credentials = match docker_credential::get_credential(reference.resolve_registry())
-            {
-                Ok(DockerCredential::UsernamePassword(user, password)) => Some(
-                    wamn_oci::package_artifact::registry_credentials::RegistryCredentials::new(
-                        user, password,
-                    ),
-                ),
-                Ok(DockerCredential::IdentityToken(_)) => {
-                    anyhow::bail!("an identity token is not a registry credential")
-                }
-                Err(
-                    CredentialRetrievalError::ConfigNotFound
-                    | CredentialRetrievalError::ConfigReadError
-                    | CredentialRetrievalError::NoCredentialConfigured,
-                ) => None,
-                Err(error) => return Err(error).context("read registry credential"),
-            };
-            let repository = wamn_oci::package_artifact::Repository::with_credentials(
-                &wamn_oci::package_artifact::PackageRegistry {
-                    artifact_base: format!("{}/{}", reference.registry(), reference.repository()),
+            let packed = platform_ui::pack(&root.join("apps/platform_ui/dist"), &version.parse()?)?;
+            let credentials = docker_credentials(credential_host)?;
+            let repository = Repository::with_credentials(
+                &PackageRegistry {
+                    artifact_base,
                     credentials: None,
                     registry_auth_file: PathBuf::default(),
                     insecure_registry: wamn_registry::registry_is_loopback(&args.registry),
@@ -342,26 +290,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         },
         &args.out,
     )?;
-    let path = stamped.join("values.yaml");
-    let mut values: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    for (name, reference) in images {
-        values["platform"][if name == "edge-web" { "edge" } else { name }]["image"] =
-            reference.into();
-    }
-    std::fs::write(path, serde_yaml::to_string(&values)?)?;
     release_chart::bundle::prepare_payload(&root, &stamped)?;
+    let control_image = images.remove("control").context("control image")?;
     let path = stamped.join("platform/platform/values.yaml");
     let mut platform: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    platform["identity"]["image"] = values["platform"]["identity"]["image"].take();
-    platform["edge"]["image"] = values["platform"]["edge"]["image"].take();
-    platform["systemSql"]["image"] = values["platform"]["control"]["image"]
-        .as_str()
-        .context("control image")?
-        .into();
+    platform["identity"]["image"] = images.remove("identity").context("identity image")?.into();
+    platform["edge"]["image"] = images.remove("edge-web").context("edge web image")?.into();
+    platform["systemSql"]["image"] = control_image.as_str().into();
     std::fs::write(path, serde_yaml::to_string(&platform)?)?;
     let path = stamped.join("platform/org/values.yaml");
     let mut org: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-    org["control"]["image"] = values["platform"]["control"]["image"].take();
+    org["control"]["image"] = control_image.into();
     org["control"]["platformUi"] = serde_json::to_value(ui_digest)?;
     std::fs::write(path, serde_yaml::to_string(&org)?)?;
     println!("{}", stamped.display());
@@ -369,18 +308,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         components.path().join("ingress.wasm"),
         args.out.join("ingress.wasm"),
     )?;
-    for pin in palette_pins.values() {
-        let digest = pin["descriptor"]["component-digest"]
-            .as_str()
-            .context("palette descriptor has no component digest")?;
-        let name = format!("{}.wasm", digest.trim_start_matches("sha256:"));
-        std::fs::copy(components.path().join(&name), args.out.join(name))?;
-    }
-    if !palette_pins.is_empty() {
-        std::fs::write(
-            args.out.join("palette.json"),
-            wamn_digest::canonical_json_bytes(&serde_json::to_value(palette_pins)?),
-        )?;
+    for file in palette_files {
+        std::fs::copy(components.path().join(&file), args.out.join(file))?;
     }
     process::run(
         &root,
@@ -400,8 +329,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if wamn_registry::registry_is_loopback(&args.registry) {
         push.push("--plain-http");
     }
-    let registry_auth = std::env::var("WAMN_REGISTRY_AUTH_FILE").ok();
-    if let Some(configuration) = &registry_auth {
+    if let Some(configuration) = registry_auth_file.and_then(Path::to_str) {
         push.extend(["--registry-config", configuration]);
     }
     process::run(&root, "helm", &push).await?;
@@ -413,6 +341,92 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_context(|| format!("write {}", reference_file.display()))?;
     println!("{reference}");
     Ok(())
+}
+
+async fn publish_modbus(
+    root: &Path,
+    origin: &str,
+    auth_file: Option<&Path>,
+    stamp_only: bool,
+) -> anyhow::Result<()> {
+    let schema = root.join("deploy/sql/system-schema.sql");
+    let sql =
+        std::fs::read_to_string(&schema).with_context(|| format!("read {}", schema.display()))?;
+    let (_, rows) = sql
+        .split_once("INSERT INTO registry.integration_type_version\n")
+        .and_then(|(_, statement)| statement.split_once("VALUES"))
+        .context("missing integration versions in system-schema.sql")?;
+    let (rows, _) = rows
+        .split_once(";\n")
+        .context("missing end of integration versions in system-schema.sql")?;
+    let row = Regex::new(r"(?m)^[ \t]*\('modbus',\s*[0-9]+,\s*'([^']+)'")?;
+    let mut pins = row.captures_iter(rows);
+    let pin = pins
+        .next()
+        .context("missing Modbus digest in system-schema.sql")?;
+    ensure!(
+        pins.next().is_none(),
+        "multiple Modbus digests in system-schema.sql"
+    );
+    let expected: Digest = pin[1]
+        .parse()
+        .context("invalid Modbus digest in system-schema.sql")?;
+    let built = if stamp_only {
+        None
+    } else {
+        let built = wamn_build::integration::build(root, "modbus".parse()?).await?;
+        let actual = built.digest();
+        ensure!(
+            actual == expected,
+            "built Modbus manifest digest {actual} differs from {expected} in system-schema.sql"
+        );
+        Some(built)
+    };
+    let (origin, credential_host) = wamn_registry::platform_registry_location(origin);
+    let registry = PackageRegistry {
+        artifact_base: wamn_registry::integration_artifact_base(&origin),
+        credentials: None,
+        registry_auth_file: auth_file.map_or_else(PathBuf::new, Path::to_owned),
+        insecure_registry: wamn_registry::registry_is_loopback(&origin),
+        oci_ca_paths: parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref()),
+    };
+    let credentials = if auth_file.is_some() {
+        registry.resolve_credentials()?.map(Cow::into_owned)
+    } else {
+        docker_credentials(credential_host)?
+    };
+    if let Some(built) = built {
+        built.push(&registry, credentials).await?;
+    } else {
+        let repository = Repository::with_credentials(&registry, &expected, credentials)?;
+        repository
+            .manifest()
+            .await?
+            .with_context(|| format!("missing Modbus manifest {}", repository.reference()))?;
+    }
+    Ok(())
+}
+
+fn docker_credentials(host: &str) -> anyhow::Result<Option<RegistryCredentials>> {
+    match docker_credential::get_credential(host) {
+        Ok(DockerCredential::UsernamePassword(user, password)) => {
+            Ok(Some(RegistryCredentials::new(user, password)))
+        }
+        Ok(DockerCredential::IdentityToken(_)) => {
+            anyhow::bail!("an identity token is not a registry credential")
+        }
+        Err(
+            CredentialRetrievalError::ConfigNotFound
+            | CredentialRetrievalError::ConfigReadError
+            | CredentialRetrievalError::NoCredentialConfigured,
+        ) => Ok(None),
+        Err(CredentialRetrievalError::HelperFailure { stdout, .. })
+            if stdout.contains("credentials not found in native keychain") =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("read registry credential"),
+    }
 }
 
 async fn inspect(root: &std::path::Path, reference: &str) -> anyhow::Result<wamn_digest::Digest> {

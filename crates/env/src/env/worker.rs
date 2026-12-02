@@ -2,10 +2,12 @@
 
 use super::{
     Platform, capture_gap,
+    database::DatabaseConnection,
     document::{EnvDocument, EnvFile, WorkloadRelease},
     operation,
-    operation_phase::{self, Phase},
+    runtime::resolve_platform,
 };
+use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,24 +41,17 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub fn parse(operation: &str) -> Option<Self> {
-        Some(match operation {
-            "app.deploy" => Self::Deploy,
-            "app.rollback" => Self::Rollback,
-            "app.stop" => Self::Stop,
-            "schema.diff" => Self::Diff,
-            "schema.apply" => Self::Apply,
-            "schema.reset" => Self::Reset,
-            "capture_gap.recover" => Self::Recover,
-            "capture_gap.close" => Self::Close,
-            _ => return None,
-        })
-    }
-
-    /// Whether this operation needs an environment-account Job alongside its project Job.
-    pub fn has_env_phase(self) -> bool {
-        !operation_phase::steps(self).is_empty()
-    }
+    /// The project operation commands supported by workers.
+    pub const ALL: [Self; 8] = [
+        Self::Deploy,
+        Self::Rollback,
+        Self::Stop,
+        Self::Diff,
+        Self::Apply,
+        Self::Reset,
+        Self::Recover,
+        Self::Close,
+    ];
 
     pub fn command(self) -> &'static str {
         match self {
@@ -66,7 +61,7 @@ impl Operation {
             Self::Diff => "diff",
             Self::Apply => "apply",
             Self::Reset => "reset",
-            Self::Recover => "recover",
+            Self::Recover => wamn_kubernetes::job::RECOVER_OPERATION,
             Self::Close => "close",
         }
     }
@@ -77,153 +72,138 @@ async fn execute(
     org: &OrgId,
     org_origin: &str,
     platform_origin: &str,
-    platform: &Platform,
-    (operation, request, phase): (Operation, Request, Option<&Phase<'_>>),
-    authority_port: super::write::AuthorityPort,
-    release: &mut Option<WorkloadRelease>,
+    platform: &mut Platform,
+    (operation, request): (Operation, Request),
+    mut complete: impl AsyncFnMut(&anyhow::Result<Value>, Option<WorkloadRelease>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
-    let triple = Triple::new(org.clone(), request.env, request.project);
-    match operation {
-        Operation::Recover => {
-            let recovered = capture_gap::recover(
-                platform,
-                &capture_gap::RecoverCaptureGapRequest {
-                    org: triple.org,
-                    project: triple.project,
-                    env: triple.env,
-                    system_transaction_url: platform.system_transaction_url.clone(),
-                },
-                phase.context("capture recovery needs an environment phase")?,
-            )
-            .await?;
-            Ok(
-                json!({"slot":recovered.replication_name,"reason":recovered.reason,"start_lsn":recovered.start_lsn,
-            "start_at":recovered.start_at.to_rfc3339(),"end_lsn":recovered.end_lsn,
-            "created_at":recovered.created_at.to_rfc3339()}),
-            )
-        }
-        Operation::Close => {
-            let closed = capture_gap::close(
-                &capture_gap::CloseCaptureGapRequest {
-                    org: triple.org,
-                    project: triple.project,
-                    env: triple.env,
-                    system_transaction_url: platform.system_transaction_url.clone(),
-                },
-                phase.context("capture close needs an environment phase")?,
-            )
-            .await?;
-            Ok(
-                json!({"slot":closed.replication_name,"created_at":closed.created_at.to_rfc3339(),
-            "resync_at":closed.resync_at.to_rfc3339()}),
-            )
-        }
-        Operation::Reset => {
-            let document = EnvDocument::read(platform, &triple).await?;
-            operation::reset(
-                platform,
-                &document,
-                phase.context("schema reset needs an environment phase")?,
-            )
-            .await
-        }
-        _ => {
-            let app = request.app.context("application is required")?;
-            let document = EnvDocument::read(platform, &triple).await?;
-            let chart;
-            let integration_base;
-            let component_base;
-            operation::app(
-                platform,
-                document,
-                &app,
+    let Request {
+        env,
+        project,
+        app,
+        release: digest,
+        revision,
+        ..
+    } = request;
+    let triple = Triple::new(org.clone(), env, project);
+    let database = platform.system_database_url.clone();
+    Box::pin(LifecycleLock::hold(
+        DatabaseConnection::Direct(&database),
+        &triple,
+        async |system| {
+            let mut release = None;
+            let result = async {
+                if matches!(
+                    operation,
+                    Operation::Deploy | Operation::Apply | Operation::Reset | Operation::Recover | Operation::Close
+                ) {
+                    resolve_platform(platform).await?;
+                }
                 match operation {
-                    Operation::Deploy => {
-                        chart = (platform.select_chart)(&platform.chart)?;
-                        integration_base = format!("{platform_origin}/wamn/integrations");
-                        (_, component_base) = wamn_registry::org_artifact_bases(org_origin);
-                        operation::App::Deploy {
-                            digest: request.release.context("package digest is required")?,
-                            integration_base: &integration_base,
-                            component_base: &component_base,
-                            chart: &chart,
-                            authority_port,
-                        }
+                    Operation::Recover => {
+                        let recovered = capture_gap::recover(platform, system, &triple).await?;
+                        Ok(
+                            json!({"slot":recovered.replication_name,"reason":recovered.reason,"start_lsn":recovered.start_lsn,
+                        "start_at":recovered.start_at.to_rfc3339(),"end_lsn":recovered.end_lsn,
+                        "created_at":recovered.created_at.to_rfc3339()}),
+                        )
                     }
-                    Operation::Apply => operation::App::Apply(
-                        request.release.context("package digest is required")?,
-                    ),
-                    Operation::Diff => operation::App::Diff(request.release),
-                    Operation::Rollback => operation::App::Rollback(request.revision),
-                    Operation::Stop => operation::App::Stop,
-                    Operation::Reset | Operation::Recover | Operation::Close => {
-                        unreachable!("handled project operation")
+                    Operation::Close => {
+                        let closed = capture_gap::close(platform, system, &triple).await?;
+                        Ok(
+                            json!({"slot":closed.replication_name,"created_at":closed.created_at.to_rfc3339(),
+                        "resync_at":closed.resync_at.to_rfc3339()}),
+                        )
                     }
-                },
-                phase,
-                release,
-            )
-            .await
-        }
-    }
+                    Operation::Reset => {
+                        EnvDocument::read(system, &triple).await?;
+                        operation::reset(platform, system, &triple).await
+                    }
+                    _ => {
+                        let app = app.context("application is required")?;
+                        let document = EnvDocument::read(system, &triple).await?;
+                        let integration_base;
+                        let component_base;
+                        operation::app(
+                            platform,
+                            system,
+                            &triple,
+                            document,
+                            &app,
+                            match operation {
+                                Operation::Deploy => {
+                                    integration_base =
+                                        wamn_registry::integration_artifact_base(platform_origin);
+                                    (_, component_base) = wamn_registry::org_artifact_bases(org_origin);
+                                    operation::App::Deploy {
+                                        digest: digest.context("package digest is required")?,
+                                        integration_base: &integration_base,
+                                        component_base: &component_base,
+                                        chart: platform.selected_chart.as_ref().expect("resolved deploy chart"),
+                                    }
+                                }
+                                Operation::Apply => operation::App::Apply(
+                                    digest.context("package digest is required")?,
+                                ),
+                                Operation::Diff => operation::App::Diff(digest),
+                                Operation::Rollback => operation::App::Rollback(revision),
+                                Operation::Stop => operation::App::Stop,
+                                Operation::Reset | Operation::Recover | Operation::Close => {
+                                    unreachable!("handled project operation")
+                                }
+                            },
+                            &mut release,
+                        )
+                        .await
+                    }
+                }
+            }
+            .await;
+            complete(&result, release).await?;
+            result
+        },
+    ))
+    .await
 }
 
-/// The two distinct Jobs submitted by control for a phased operation.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PhaseJobs {
-    project: String,
-    env: String,
+/// Environment operations that a worker can execute.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum EnvOperation {
+    #[serde(rename = "env.configure")]
+    Configure,
+    #[serde(rename = "project_env.deactivate")]
+    Deactivate,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
     ProjectOperation {
         operation: Operation,
         request: Request,
-        jobs: Option<PhaseJobs>,
-    },
-    ProjectEnvPhase {
-        operation: Operation,
-        project: wamn_registry::ProjectId,
-        env: wamn_registry::EnvName,
-        project_job: String,
     },
     Env {
-        operation: String,
+        operation: EnvOperation,
         project: wamn_registry::ProjectId,
         env: wamn_registry::EnvName,
         document: Option<Value>,
         app: Option<wamn_registry::AppName>,
-        disposable: Option<bool>,
         #[serde(default)]
         data: bool,
     },
-    Schema {
-        target: String,
-        #[serde(default)]
-        projects: Vec<wamn_registry::ProjectId>,
-        org: Option<wamn_registry::OrgId>,
-        env: Option<wamn_registry::EnvName>,
-        apply: bool,
-    },
 }
 
-/// Execute an authorized task inside an operation Job and record its resolved release.
+/// Execute an authorized task. Record the project outcome before releasing its lock.
 pub async fn execute_task(
     mut platform: Platform,
     org: &OrgId,
     org_origin: &str,
     platform_origin: &str,
     request: Task,
-    authority: super::write::AuthorityPort,
-    release: &mut Option<WorkloadRelease>,
+    complete: impl AsyncFnMut(&anyhow::Result<Value>, Option<WorkloadRelease>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
     let env = match &request {
         Task::ProjectOperation { request, .. } => &request.env,
-        Task::Env { env, .. } | Task::ProjectEnvPhase { env, .. } => env,
-        Task::Schema { env, .. } => env.as_ref().context("environment is absent")?,
+        Task::Env { env, .. } => env,
     };
     let mut system = wamn_postgres::connect(&platform.system_transaction_url).await?;
     let (login_env, namespace): (bool, String) = sqlx::query_as(
@@ -240,80 +220,38 @@ pub async fn execute_task(
         "worker pod, system login and task must share the registry environment"
     );
     drop(system);
-    let mut output = Vec::new();
     match request {
-        Task::ProjectOperation {
-            operation,
-            request,
-            jobs,
-        } => {
-            ensure!(
-                operation.has_env_phase() == jobs.is_some(),
-                "project operation does not match its environment phase"
-            );
-            let phase = jobs.as_ref().map(|jobs| {
-                let coordinate = wamn_registry::name::project_env_resource_name(
-                    org,
-                    &request.project,
-                    &request.env,
-                );
-                Phase::new(&platform.cluster.client, &coordinate, &jobs.project)
-            });
-            let work = execute(
+        Task::ProjectOperation { operation, request } => {
+            execute(
                 org,
                 org_origin,
                 platform_origin,
-                &platform,
-                (operation, request, phase.as_ref()),
-                authority,
-                release,
-            );
-            match (&phase, &jobs) {
-                (Some(phase), Some(jobs)) => Box::pin(phase.join(&jobs.env, work)).await,
-                _ => work.await,
-            }
-        }
-        Task::ProjectEnvPhase {
-            operation,
-            project,
-            env,
-            project_job,
-        } => {
-            ensure!(
-                operation.has_env_phase(),
-                "operation has no environment phase"
-            );
-            let triple = Triple::new(org.clone(), env, project);
-            let chart = (platform.select_chart)(&platform.chart)?;
-            platform.chart = chart.directory().to_owned();
-            let coordinate = wamn_registry::name::project_env_resource_name(
-                &triple.org,
-                &triple.project,
-                &triple.env,
-            );
-            Phase::new(&platform.cluster.client, &coordinate, &project_job)
-                .serve(&platform, &triple, operation)
-                .await?;
-            Ok(json!({"completed":true}))
+                &mut platform,
+                (operation, request),
+                complete,
+            )
+            .await
         }
         Task::Env {
-            operation,
+            operation: EnvOperation::Deactivate,
+            project,
+            env,
+            data,
+            ..
+        } => {
+            let triple = Triple::new(org.clone(), env, project);
+            let messages = super::delete::deactivate(&mut platform, &triple, data).await?;
+            Ok(json!({"messages":messages}))
+        }
+        Task::Env {
+            operation: EnvOperation::Configure,
             project,
             env,
             document,
             app,
-            disposable,
-            data,
+            ..
         } => {
-            let triple = wamn_registry::Triple::new(org.clone(), env, project);
-            if operation == "project_env.deactivate" {
-                let messages = super::delete::deactivate(&mut platform, &triple, data).await?;
-                return Ok(json!({"messages":messages}));
-            }
-            ensure!(
-                operation == "env.configure",
-                "unknown environment lifecycle operation"
-            );
+            let triple = Triple::new(org.clone(), env, project);
             let document: EnvFile =
                 serde_json::from_value(document.context("environment document is absent")?)?;
             document.require_valid()?;
@@ -327,58 +265,8 @@ pub async fn execute_task(
                     && triple.env == document.env,
                 "environment document differs from its authorized coordinate"
             );
-            super::lifecycle::configure(&mut platform, document, app.as_ref(), disposable).await?;
+            super::lifecycle::configure(&mut platform, document, app.as_ref()).await?;
             Ok(json!({"configured":true}))
         }
-        Task::Schema {
-            target,
-            projects,
-            org: request_org,
-            env,
-            apply,
-        } => {
-            ensure!(target == "project", "unknown platform SQL target");
-            let env = env.context("environment is absent")?;
-            ensure!(
-                request_org.as_ref() == Some(org),
-                "environment belongs to another org"
-            );
-            let first = projects.first().context("environment has no projects")?;
-            let coordinate = wamn_registry::Triple::new(org.clone(), env.clone(), first.clone());
-            super::database::LifecycleLock::hold(
-                super::database::DatabaseConnection::WaitForEnv {
-                    input: &platform.system_database_url,
-                    triple: &coordinate,
-                },
-                &coordinate,
-                async |lock| {
-                    for project in projects {
-                        let triple = Triple::new(org.clone(), env.clone(), project);
-                        project_schema(&platform, lock, &triple, apply, &mut output)
-                            .await
-                            .with_context(|| format!("platform SQL for {}", triple.project))?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-            Ok(json!({"log":String::from_utf8(output)?}))
-        }
     }
-}
-
-async fn project_schema(
-    platform: &Platform,
-    lock: &crate::env_sql_effects::PostgresSession,
-    triple: &Triple,
-    apply: bool,
-    output: &mut Vec<u8>,
-) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
-    let migration = lock.connection(triple).await?;
-    platform.prepare_database(&migration).await?;
-    let migration = migration.to_json()?;
-    writeln!(output, "Project {}", triple.project)?;
-    lock.project_schema(triple, &migration, apply, output).await
 }

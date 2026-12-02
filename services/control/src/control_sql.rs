@@ -1,18 +1,79 @@
 //! PostgreSQL operations used by the control service.
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, types::Json};
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
-use wamn_registry::{
-    EnvName, EnvStatus, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix,
+use wamn_registry::{EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
+use wamn_routes::host_wire::{
+    EnvListResultEnvState, UserAccessEnv, UserAccessProject, UserAccessRequest,
 };
+
+use crate::paging::ListPage;
+
+#[derive(sqlx::FromRow)]
+struct UserAccessRow {
+    project: String,
+    active: bool,
+    project_admin: bool,
+    envs: Json<Vec<UserAccessEnv>>,
+}
+
+/// Read the projects the caller can administer and the addressed user's access.
+pub(crate) async fn user_access_projects(
+    connection: &mut PgConnection,
+    org: &OrgId,
+    caller: &PrincipalId,
+    request: &UserAccessRequest,
+    org_admin: bool,
+    page: &ListPage,
+) -> Result<Vec<UserAccessProject>, sqlx::Error> {
+    let projects = sqlx::query_as::<_, UserAccessRow>(
+        "WITH projects AS (
+             SELECT p.id, p.active FROM registry.project p
+             WHERE p.org = $1 AND ($4::text IS NULL OR p.id = $4)
+               AND ($3 OR identity.is_project_admin($2, p.org, p.id))
+               AND ($5::text IS NULL OR p.id > $5)
+             ORDER BY p.id LIMIT $6
+         )
+         SELECT p.id AS project, p.active, identity.is_project_admin($7, $1, p.id) AS project_admin,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                    'name', d.env, 'state', CASE WHEN e.active THEN 'active' ELSE 'inactive' END,
+                    'member', identity.has_project_access($7, d.org, d.env, d.project)
+                ) ORDER BY d.env)
+                FROM registry.project_env d JOIN registry.env e USING (org, env)
+                WHERE d.org = $1 AND d.project = p.id AND d.active AND p.active), '[]'::jsonb) AS envs
+         FROM projects p ORDER BY p.id",
+    )
+    .bind(org.as_str())
+    .bind(Uuid::from(*caller))
+    .bind(org_admin)
+    .bind(request.project.as_ref().map(ProjectId::as_str))
+    .bind(page.after(0))
+    .bind(page.read_limit())
+    .bind(Uuid::from(request.principal_id))
+    .fetch_all(connection)
+    .await?;
+    Ok(projects
+        .into_iter()
+        .map(|row| UserAccessProject {
+            project: row.project,
+            state: if row.active {
+                EnvListResultEnvState::Active
+            } else {
+                EnvListResultEnvState::Inactive
+            },
+            project_admin: row.project_admin,
+            envs: row.envs.0,
+        })
+        .collect())
+}
 
 /// The admission value a status command writes to one project database.
 #[derive(Debug)]
 pub(crate) struct StatusMirror {
     pub(crate) project: ProjectId,
     pub(crate) env: EnvName,
-    pub(crate) status: EnvStatus,
+    pub(crate) active: bool,
     pub(crate) instance: InstanceSuffix,
 }
 
@@ -55,11 +116,7 @@ pub(crate) async fn status_mirrors(
             project: wamn_postgres::decode_text(project, 0)?,
             env: wamn_postgres::decode_text(env, 1)?,
             instance: wamn_postgres::decode_text(instance, 3)?,
-            status: if active {
-                EnvStatus::Active
-            } else {
-                EnvStatus::Inactive
-            },
+            active,
         })
     })
     .collect()
@@ -79,6 +136,28 @@ pub(crate) async fn project_deployments(
     .bind(org.as_str())
     .fetch_all(pool)
     .await?;
+    deployment_coordinates(org, rows)
+}
+
+/// List active project databases with applied configuration.
+pub(crate) async fn configured_project_deployments(
+    pool: &PgPool,
+    org: &OrgId,
+) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT project, env, instance_suffix FROM registry.project_env
+         WHERE org=$1 AND active AND schema_mode IS NOT NULL ORDER BY project, env",
+    )
+    .bind(org.as_str())
+    .fetch_all(pool)
+    .await?;
+    deployment_coordinates(org, rows)
+}
+
+fn deployment_coordinates(
+    org: &OrgId,
+    rows: Vec<(String, String, String)>,
+) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
     rows.into_iter()
         .map(|(project, env, instance)| {
             let project = wamn_postgres::decode_text(project, 0)?;
@@ -133,34 +212,15 @@ pub(crate) async fn set_project_status(
     connection: &mut PgConnection,
     org: &OrgId,
     project: &ProjectId,
-    status: EnvStatus,
+    active: bool,
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query("UPDATE registry.project SET active=$3 WHERE org=$1 AND id=$2")
         .bind(org.as_str())
         .bind(project.as_str())
-        .bind(status == EnvStatus::Active)
+        .bind(active)
         .execute(connection)
         .await?;
     Ok(result.rows_affected() != 0)
-}
-
-/// Check that the current transaction can read project role principals.
-///
-/// # Errors
-/// Returns an error if the rows cannot be read or a principal cannot be decoded.
-pub(crate) async fn check_project_roles(
-    connection: &mut PgConnection,
-    org: &OrgId,
-    project: &ProjectId,
-) -> Result<(), sqlx::Error> {
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT principal_id FROM identity.project_role WHERE org=$1 AND project=$2",
-    )
-    .bind(org.as_str())
-    .bind(project.as_str())
-    .fetch_all(connection)
-    .await?;
-    Ok(())
 }
 
 /// Read the current principal state after acquiring any required principal lock.
@@ -206,7 +266,7 @@ pub(crate) async fn lock_first_owner(
     Ok(())
 }
 
-/// Read whether the role has any holders and whether the given email holds it.
+/// Read the owner role status and the transaction actor.
 ///
 /// # Errors
 /// Returns an error if the role rows cannot be read.
@@ -215,9 +275,10 @@ pub(crate) async fn org_role_holders(
     org: &OrgId,
     role: &str,
     email: &str,
-) -> Result<(bool, bool), sqlx::Error> {
+) -> Result<(bool, bool, Uuid), sqlx::Error> {
     sqlx::query_as(
-        "SELECT count(*) > 0, COALESCE(bool_or(p.email = $3), false)
+        "SELECT count(*) > 0, COALESCE(bool_or(p.email = $3), false),
+                wamn_authority.current_principal_id()
            FROM identity.org_role r LEFT JOIN identity.principal p ON p.id = r.principal_id
           WHERE r.org = $1 AND r.role = $2",
     )

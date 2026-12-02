@@ -1,35 +1,23 @@
 //! Shared Hyper transport, TLS trust, request deadlines and response bodies.
 
-use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::{Body, Incoming};
+use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode, header};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{
-    Builder, Client,
-    connect::{
-        Connect, HttpConnector,
-        dns::{GaiResolver, Name},
-    },
+    Client,
+    connect::{HttpConnector, capture_connection},
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::time::{Instant, timeout_at};
-use tower_service::Service;
 use url::Url;
-
-fn builder() -> Builder {
-    Client::builder(TokioExecutor::new())
-}
 
 /// The URL schemes a TLS connector accepts.
 #[derive(Clone, Copy, Debug)]
@@ -72,39 +60,8 @@ pub fn tls_connector<R>(
     }
 }
 
-/// Construct a pooled client without changing its request or response body type.
-pub fn client<C, B>(connector: C, configure: impl FnOnce(&mut Builder)) -> Client<C, B>
-where
-    C: Connect + Clone,
-    B: Body + Send + 'static,
-    B::Data: Send,
-{
-    let mut builder = builder();
-    configure(&mut builder);
-    builder.build(connector)
-}
-
-/// Construct a plaintext client with Hyper's TCP keepalive and pool defaults.
-pub fn http_client<B>() -> Client<HttpConnector, B>
-where
-    B: Body + Send + 'static,
-    B::Data: Send,
-{
-    builder().build_http()
-}
-
-type Transport = Client<HttpsConnector<HttpConnector<Resolver>>, Full<Bytes>>;
+type Transport = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 type BoxError = Box<dyn StdError + Send + Sync>;
-
-/// Whether a client follows HTTP redirects.
-#[derive(Clone, Copy, Debug, Default)]
-pub enum Redirects {
-    /// Return the first response.
-    None,
-    /// Follow at most ten redirects, removing credentials on another origin.
-    #[default]
-    Follow,
-}
 
 /// A shared Hyper client, with trust and connection policy fixed at construction.
 #[derive(Debug)]
@@ -113,10 +70,8 @@ pub struct HttpClient(Arc<ClientState>);
 #[derive(Debug)]
 struct ClientState {
     transport: Transport,
-    timeout: Option<Duration>,
-    headers: header::HeaderMap,
+    timeout: Duration,
     https_only: bool,
-    redirects: Redirects,
 }
 
 impl Clone for HttpClient {
@@ -126,14 +81,10 @@ impl Clone for HttpClient {
 }
 
 /// Configuration for callers that need their own trust or connection policy.
-#[derive(Default)]
 pub struct HttpClientBuilder {
     tls: Option<rustls::ClientConfig>,
-    timeout: Option<Duration>,
-    headers: header::HeaderMap,
+    timeout: Duration,
     https_only: bool,
-    redirects: Redirects,
-    addresses: HashMap<String, SocketAddr>,
     idle_per_host: Option<usize>,
     idle_timeout: Option<Duration>,
 }
@@ -161,46 +112,44 @@ pub fn platform_tls() -> anyhow::Result<rustls::ClientConfig> {
         .with_no_client_auth())
 }
 
+/// A PEM bundle that contains no certificates.
+#[derive(Debug)]
+pub struct EmptyTrustBundle;
+
+impl fmt::Display for EmptyTrustBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HTTPS trust bundle is empty")
+    }
+}
+
+impl StdError for EmptyTrustBundle {}
+
+/// A failure while setting up TLS with the decoded certificates.
+#[derive(Debug)]
+pub struct TrustConfigurationError(rustls::Error);
+
+impl fmt::Display for TrustConfigurationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl StdError for TrustConfigurationError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.0)
+    }
+}
+
 fn certificates(pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let roots = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
-    anyhow::ensure!(!roots.is_empty(), "HTTPS trust bundle is empty");
+    anyhow::ensure!(!roots.is_empty(), EmptyTrustBundle);
     Ok(roots)
 }
 
 impl HttpClientBuilder {
-    /// Bound the complete request, including response body reads.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
     /// Refuse plaintext endpoints when enabled.
     pub fn https_only(mut self, https_only: bool) -> Self {
         self.https_only = https_only;
-        self
-    }
-
-    /// Set the redirect policy. Requests are never automatically retried.
-    pub fn redirects(mut self, redirects: Redirects) -> Self {
-        self.redirects = redirects;
-        self
-    }
-
-    /// Add default request headers.
-    pub fn default_headers(mut self, headers: header::HeaderMap) -> Self {
-        self.headers = headers;
-        self
-    }
-
-    /// Set the maximum idle connections retained per host.
-    pub fn pool_max_idle_per_host(mut self, count: usize) -> Self {
-        self.idle_per_host = Some(count);
-        self
-    }
-
-    /// Connect to an explicit address while retaining the URL's TLS identity.
-    pub fn resolve(mut self, host: &str, address: SocketAddr) -> Self {
-        self.addresses.insert(host.to_owned(), address);
         self
     }
 
@@ -208,7 +157,7 @@ impl HttpClientBuilder {
     pub fn roots(mut self, pem: &[u8]) -> anyhow::Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         for certificate in certificates(pem)? {
-            roots.add(certificate)?;
+            roots.add(certificate).map_err(TrustConfigurationError)?;
         }
         let provider = rustls::crypto::CryptoProvider::get_default().map_or_else(
             || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
@@ -216,7 +165,8 @@ impl HttpClientBuilder {
         );
         self.tls = Some(
             rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+                .with_safe_default_protocol_versions()
+                .map_err(TrustConfigurationError)?
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
@@ -228,28 +178,26 @@ impl HttpClientBuilder {
         let tls = self.tls.map_or_else(platform_tls, Ok)?;
         let connector = tls_connector(
             tls,
-            HttpConnector::new_with_resolver(Resolver(Arc::new(self.addresses))),
+            HttpConnector::new(),
             Schemes::HttpAndHttps,
             Protocols::Http1AndHttp2,
         );
-        let transport = client(connector, |builder| {
-            builder
-                .timer(TokioTimer::new())
-                .pool_timer(TokioTimer::new())
-                .retry_canceled_requests(false);
-            if let Some(timeout) = self.idle_timeout {
-                builder.pool_idle_timeout(timeout);
-            }
-            if let Some(count) = self.idle_per_host {
-                builder.pool_max_idle_per_host(count);
-            }
-        });
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .pool_timer(TokioTimer::new())
+            .retry_canceled_requests(false);
+        if let Some(timeout) = self.idle_timeout {
+            builder.pool_idle_timeout(timeout);
+        }
+        if let Some(count) = self.idle_per_host {
+            builder.pool_max_idle_per_host(count);
+        }
+        let transport = builder.build(connector);
         Ok(HttpClient(Arc::new(ClientState {
             transport,
             timeout: self.timeout,
-            headers: self.headers,
             https_only: self.https_only,
-            redirects: self.redirects,
         })))
     }
 }
@@ -257,19 +205,25 @@ impl HttpClientBuilder {
 impl HttpClient {
     fn platform_builder() -> HttpClientBuilder {
         HttpClientBuilder {
-            redirects: Redirects::None,
             idle_per_host: Some(2),
             idle_timeout: Some(Duration::from_secs(30)),
-            ..Self::builder()
+            ..Self::builder(Duration::from_secs(30))
         }
     }
 
     /// Configure a client for an endpoint's trust and connection policy.
-    pub fn builder() -> HttpClientBuilder {
-        HttpClientBuilder::default()
+    /// The timeout covers both dispatch and response body reads.
+    pub fn builder(timeout: Duration) -> HttpClientBuilder {
+        HttpClientBuilder {
+            tls: None,
+            timeout,
+            https_only: false,
+            idle_per_host: None,
+            idle_timeout: None,
+        }
     }
 
-    /// Reuse the process client for platform endpoints and metadata requests.
+    /// Reuse the process client with a 30-second timeout for prepared requests.
     pub fn shared() -> anyhow::Result<Self> {
         static CLIENT: OnceLock<HttpClient> = OnceLock::new();
         if let Some(client) = CLIENT.get() {
@@ -285,7 +239,7 @@ impl HttpClient {
         timeout: Duration,
         body_limit: usize,
     ) -> anyhow::Result<Response<Bytes>> {
-        let deadline = Some(Instant::now() + timeout);
+        let deadline = Instant::now() + timeout;
         let response = self.send_head(request, deadline).await?;
         let (parts, body) = response.into_parts();
         let bytes = HttpResponse {
@@ -298,19 +252,9 @@ impl HttpClient {
         Ok(Response::from_parts(bytes.0, bytes.1))
     }
 
-    /// Prepare a GET request.
-    pub fn get(&self, url: impl AsRef<str>) -> HttpRequest {
-        self.request(hyper::Method::GET, url)
-    }
-
     /// Prepare a POST request.
     pub fn post(&self, url: impl AsRef<str>) -> HttpRequest {
         self.request(hyper::Method::POST, url)
-    }
-
-    /// Prepare a PUT request.
-    pub fn put(&self, url: impl AsRef<str>) -> HttpRequest {
-        self.request(hyper::Method::PUT, url)
     }
 
     /// Prepare a request. Invalid URLs and headers fail before dispatch.
@@ -341,14 +285,23 @@ impl HttpClient {
 
     async fn send_head(
         &self,
-        request: Request<Bytes>,
-        deadline: Option<Instant>,
+        mut request: Request<Bytes>,
+        deadline: Instant,
     ) -> Result<Response<Incoming>, HttpError> {
         if self.0.https_only && request.uri().scheme_str() != Some("https") {
             return Err(HttpError::input());
         }
-        within(deadline, self.0.transport.request(request.map(Full::new)))
-            .await?
+        let connection = capture_connection(&mut request);
+        timeout_at(deadline, self.0.transport.request(request.map(Full::new)))
+            .await
+            .map_err(|source| {
+                let step = if connection.connection_metadata().is_some() {
+                    "waiting for response headers"
+                } else {
+                    "connecting (DNS, TCP, or TLS)"
+                };
+                HttpError::new(ErrorType::Timeout(step), source)
+            })?
             .map_err(|source| {
                 HttpError::new(
                     if source.is_connect() {
@@ -375,13 +328,6 @@ impl fmt::Debug for HttpRequest {
 }
 
 impl HttpRequest {
-    /// Add request headers.
-    pub fn headers(mut self, headers: header::HeaderMap) -> Self {
-        if let Ok(request) = &mut self.request {
-            request.headers_mut().extend(headers);
-        }
-        self
-    }
     /// Add a request header.
     pub fn header<K, V>(mut self, name: K, value: V) -> Self
     where
@@ -426,117 +372,20 @@ impl HttpRequest {
         self
     }
 
-    /// Send without retries. The same deadline covers redirects and body reads.
+    /// Send once and return the first response. The deadline also covers body reads.
     pub async fn send(self) -> Result<HttpResponse, HttpError> {
         let mut request = self.request?;
-        for name in self.client.0.headers.keys() {
-            if !request.headers().contains_key(name) {
-                for value in self.client.0.headers.get_all(name) {
-                    request.headers_mut().append(name, value.clone());
-                }
-            }
-        }
         request
             .headers_mut()
             .entry(header::ACCEPT)
             .or_insert(header::HeaderValue::from_static("*/*"));
-        let deadline = self
-            .client
-            .0
-            .timeout
-            .map(|timeout| Instant::now() + timeout);
-        let follow = matches!(self.client.0.redirects, Redirects::Follow);
-        for redirects in 0..=10 {
-            // Bytes shares the payload allocation only when a redirect can need it.
-            let retry = follow.then(|| {
-                (
-                    request.method().clone(),
-                    request.uri().clone(),
-                    request.headers().clone(),
-                    request.body().clone(),
-                )
-            });
-            let response = self.client.send_head(request, deadline).await?;
-            let status = response.status();
-            let redirect = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308);
-            let Some((mut method, uri, mut headers, mut body)) =
-                retry.filter(|_| redirect && response.headers().contains_key(header::LOCATION))
-            else {
-                let (parts, body) = response.into_parts();
-                return Ok(HttpResponse {
-                    parts,
-                    body,
-                    deadline,
-                });
-            };
-            let mut previous = Url::parse(&uri.to_string()).map_err(|_| HttpError::input())?;
-            let next = response.headers()[header::LOCATION]
-                .to_str()
-                .ok()
-                .and_then(|location| previous.join(location).ok());
-            let Some(mut next) = next else {
-                let (parts, body) = response.into_parts();
-                return Ok(HttpResponse {
-                    parts,
-                    body,
-                    deadline,
-                });
-            };
-            next.set_fragment(None);
-            if redirects == 10 {
-                return Err(HttpError::new(
-                    ErrorType::Redirect,
-                    std::io::Error::other("HTTP redirect limit exceeded"),
-                ));
-            }
-            if !matches!(next.scheme(), "http" | "https")
-                || !next.username().is_empty()
-                || next.password().is_some()
-            {
-                return Err(HttpError::input());
-            }
-            if previous.origin() != next.origin() {
-                headers.remove("cookie2");
-                for name in [
-                    header::AUTHORIZATION,
-                    header::COOKIE,
-                    header::PROXY_AUTHORIZATION,
-                    header::WWW_AUTHENTICATE,
-                ] {
-                    headers.remove(name);
-                }
-            }
-            headers.remove(header::HOST);
-            if !(previous.scheme() == "https" && next.scheme() == "http") {
-                previous.set_fragment(None);
-                if let Ok(referer) = previous.as_str().parse() {
-                    headers.insert(header::REFERER, referer);
-                }
-            }
-            if status == StatusCode::SEE_OTHER
-                || (matches!(status.as_u16(), 301 | 302) && method == hyper::Method::POST)
-            {
-                if method != hyper::Method::HEAD {
-                    method = hyper::Method::GET;
-                }
-                body = Bytes::new();
-                for name in [
-                    header::CONTENT_TYPE,
-                    header::CONTENT_LENGTH,
-                    header::CONTENT_ENCODING,
-                    header::TRANSFER_ENCODING,
-                ] {
-                    headers.remove(name);
-                }
-            }
-            request = Request::builder()
-                .method(method)
-                .uri(next.as_str())
-                .body(body)
-                .map_err(|_| HttpError::input())?;
-            *request.headers_mut() = headers;
-        }
-        unreachable!("the last redirect returns an error")
+        let deadline = Instant::now() + self.client.0.timeout;
+        let (parts, body) = self.client.send_head(request, deadline).await?.into_parts();
+        Ok(HttpResponse {
+            parts,
+            body,
+            deadline,
+        })
     }
 }
 
@@ -545,7 +394,7 @@ impl HttpRequest {
 pub struct HttpResponse {
     parts: hyper::http::response::Parts,
     body: Incoming,
-    deadline: Option<Instant>,
+    deadline: Instant,
 }
 
 impl HttpResponse {
@@ -569,7 +418,7 @@ impl HttpResponse {
     /// Read the next data frame within the original deadline.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
         loop {
-            match within(self.deadline, self.body.frame()).await? {
+            match read_body_within(self.deadline, self.body.frame()).await? {
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
                         return Ok(Some(data));
@@ -593,26 +442,11 @@ impl HttpResponse {
                 std::io::Error::other("HTTP response body limit exceeded"),
             ));
         }
-        let body = within(self.deadline, Limited::new(self.body, limit).collect())
+        let body = read_body_within(self.deadline, Limited::new(self.body, limit).collect())
             .await?
             .map_err(|source| HttpError::new(ErrorType::Body, source))?
             .to_bytes();
         Ok((self.parts, body))
-    }
-    /// Collect the response body.
-    pub async fn bytes(self) -> Result<Bytes, HttpError> {
-        Ok(self.collect(usize::MAX).await?.1)
-    }
-    /// Read response text, replacing invalid UTF-8.
-    pub async fn text(self) -> Result<String, HttpError> {
-        Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
-    }
-    /// Decode a JSON response body.
-    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, HttpError> {
-        serde_json::from_slice(&self.bytes().await?).map_err(|_| HttpError {
-            type_: ErrorType::Body,
-            source: None,
-        })
     }
 }
 
@@ -621,9 +455,8 @@ enum ErrorType {
     Input,
     Connect,
     Transport,
-    Timeout,
+    Timeout(&'static str),
     Body,
-    Redirect,
 }
 
 /// A typed HTTP failure. Diagnostics never retain request URLs or credentials.
@@ -646,19 +479,14 @@ impl HttpError {
             source: None,
         }
     }
-    /// Whether no HTTP connection was established.
-    pub fn is_connect(&self) -> bool {
-        matches!(self.type_, ErrorType::Connect)
-    }
-    /// Whether the request deadline elapsed.
-    pub fn is_timeout(&self) -> bool {
-        matches!(self.type_, ErrorType::Timeout)
-    }
 }
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HTTP {:?} failure", self.type_)
+        match self.type_ {
+            ErrorType::Timeout(step) => write!(f, "HTTP timed out while {step}"),
+            type_ => write!(f, "HTTP {type_:?} failure"),
+        }
     }
 }
 impl StdError for HttpError {
@@ -667,44 +495,11 @@ impl StdError for HttpError {
     }
 }
 
-async fn within<T>(
-    deadline: Option<Instant>,
+async fn read_body_within<T>(
+    deadline: Instant,
     future: impl Future<Output = T>,
 ) -> Result<T, HttpError> {
-    match deadline {
-        Some(deadline) => timeout_at(deadline, future)
-            .await
-            .map_err(|source| HttpError::new(ErrorType::Timeout, source)),
-        None => Ok(future.await),
-    }
-}
-
-#[derive(Debug)]
-struct Resolver(Arc<HashMap<String, SocketAddr>>);
-impl Clone for Resolver {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl Service<Name> for Resolver {
-    type Response = std::vec::IntoIter<SocketAddr>;
-    type Error = std::io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, name: Name) -> Self::Future {
-        let address = self.0.get(name.as_str()).copied();
-        Box::pin(async move {
-            match address {
-                Some(address) => Ok(vec![address].into_iter()),
-                None => Ok(GaiResolver::new()
-                    .call(name)
-                    .await?
-                    .collect::<Vec<_>>()
-                    .into_iter()),
-            }
-        })
-    }
+    timeout_at(deadline, future)
+        .await
+        .map_err(|source| HttpError::new(ErrorType::Timeout("reading the response body"), source))
 }

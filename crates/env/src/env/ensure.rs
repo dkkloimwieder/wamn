@@ -1,7 +1,8 @@
 //! Explicit environment provisioning, shared credentials, and CDC resources.
 //! Application activation reads these resources without creating or reconciling them.
 
-use crate::env_sql_effects::PostgresSession;
+use crate::env_sql_effects;
+use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::Context as _;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -9,12 +10,11 @@ use wamn_postgres::database::ConnectionConfig;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple, name};
 
 use super::Platform;
-use super::document::EnvDocument;
 
 /// Remove one project's runtime access and wait until its credentials are unmounted.
 pub(super) async fn suspend_project(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     triple: &Triple,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<()> {
@@ -32,15 +32,16 @@ pub(super) async fn suspend_project(
         drain_bound_seconds,
     )
     .await?;
-    upgrade_host(platform, &triple.org, &triple.env, &values).await?;
-    let connection = system.connection(triple).await?;
+    super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+    let connection = env_sql_effects::connection(system, triple).await?;
+    let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs(120);
     let mut next_check = started;
     loop {
         let pods = timeout_at(deadline, async {
             sleep_until(next_check).await;
-            super::analyse::read_pods(platform, &name).await
+            platform.cluster.host_pods(&name).await
         })
         .await
         .context("project still has active runtime resources")??;
@@ -62,7 +63,7 @@ pub(super) async fn suspend_project(
                                 .as_array()
                                 .into_iter()
                                 .flatten()
-                                .any(|source| source["secret"]["name"] == connection.server_ca.name)
+                                .any(|source| source["secret"]["name"] == login)
                     })
             })
             .map(|pod| {
@@ -74,82 +75,59 @@ pub(super) async fn suspend_project(
         let Some(grace) = grace else {
             return Ok(());
         };
-        // Allow time for the pod list to reflect shutdown, as in drain::wait_stopped.
+        // Allow time for the pod list to reflect shutdown.
         deadline = deadline.max(started + Duration::from_secs(grace.saturating_add(15)));
         next_check = Instant::now() + Duration::from_secs(2);
     }
 }
 
-/// Upgrade the environment host and wait for readiness.
-pub(super) async fn upgrade_host(
-    platform: &Platform,
-    org: &OrgId,
-    env: &EnvName,
-    values: &Value,
-) -> anyhow::Result<()> {
-    wamn_platform_install::deployment::prepare_host_upgrade(
-        &platform.cluster,
-        &platform.chart,
-        name::env_host_name(org, env),
-        values,
-    )
-    .await?
-    .await
-}
-
 pub(super) async fn read_host_values(
     platform: &Platform,
-    system: &PostgresSession,
+    system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
     reserved: &[&str],
     excluded: Option<&ProjectId>,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<Value> {
-    let (projects, drain_bound_seconds) = system
-        .host_projects(org, env, reserved, excluded, drain_bound_seconds)
-        .await?;
+    let (projects, drain_bound_seconds) =
+        env_sql_effects::host_projects(system, org, env, reserved, excluded, drain_bound_seconds)
+            .await?;
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
     }
 
-    let group = super::write::host_group(platform.host_group.as_deref())?;
-    let placement: Map<String, Value> = ["replicas", "nodeSelector", "tolerations", "resources"]
-        .into_iter()
-        .filter_map(|key| group.get(key).map(|value| (key, value)))
-        .map(|(key, value)| Ok((key.into(), serde_json::to_value(value)?)))
-        .collect::<serde_json::Result<_>>()?;
-    let image = wamn_platform_install::deployment::host_image(&platform.chart).await?;
+    let image = platform
+        .selected_chart
+        .as_ref()
+        .context("release chart is not selected")?
+        .image("host")?;
 
     let mut eligible = Map::new();
     for project in projects {
         let triple = Triple::new(org.clone(), env.clone(), project);
-        let connection = system.connection(&triple).await?;
+        let connection = env_sql_effects::connection(system, &triple).await?;
         eligible.insert(
             triple.project.to_string(),
             host_project_values(&triple, &connection)?,
         );
     }
-    let (workflow, ingress) = tokio::try_join!(
-        super::broker::inbox(platform, org, env, "workflow"),
-        super::broker::inbox(platform, org, env, "ingress"),
-    )?;
+    let workflow = super::broker::workflow_inbox(platform, org, env).await?;
     Ok(host_values(
         org,
         env,
         &platform.cluster.namespace,
-        &image,
-        &placement,
+        image,
         drain_bound_seconds,
         &eligible,
         &platform.nats_url,
         &platform.identity_issuer,
-        platform.registry_token_metadata,
-        platform.insecure_registry,
-        &platform.oci_ca_paths,
+        platform.workload_network.host_http_port,
+        platform.packages.registry_token_metadata,
+        platform.packages.insecure_registry,
+        &platform.packages.oci_ca_paths,
         &serde_json::to_value(&platform.oauth_encryption)?,
         &workflow,
-        &ingress,
     ))
 }
 
@@ -167,7 +145,6 @@ pub fn host_project_values(
     for (family, config) in crate::provision_project_env::workload::connections(connection)? {
         let role = match family {
             wamn_identity_protocol::workload_role::WorkloadRoleFamily::App => "guest-sql",
-            wamn_identity_protocol::workload_role::WorkloadRoleFamily::Query => "dynamic-sql",
             wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform => "platform",
             wamn_identity_protocol::workload_role::WorkloadRoleFamily::Migration => continue,
         };
@@ -179,8 +156,6 @@ pub fn host_project_values(
         "database":connection.database,
         "cluster":name::project_cluster(&connection.database),
         "logins":logins,
-        "serverCa":connection.server_ca.name,
-        "credentialSecret":name::credential_secret_name(org, project, env),
         "stream":name::stream_name(org, project, env),
     }))
 }
@@ -192,17 +167,16 @@ pub fn host_values(
     env: &EnvName,
     namespace: &str,
     image: &str,
-    placement: &Map<String, Value>,
     drain_bound_seconds: i32,
     projects: &Map<String, Value>,
     nats_url: &str,
     identity_issuer: &str,
+    host_http_port: std::num::NonZeroU16,
     registry_token_metadata: bool,
     insecure_registry: bool,
     oci_ca_paths: &[PathBuf],
     oauth_encryption: &Value,
     workflow_inbox: &str,
-    ingress_inbox: &str,
 ) -> Value {
     json!({
         "org":org,
@@ -211,48 +185,27 @@ pub fn host_values(
         "hostName":name::env_host_name(org, env),
         "serviceAccount":name::env_service_account(org, env),
         "image":image,
-        "placement":placement,
         "drainBoundSeconds":drain_bound_seconds,
         "projects":projects,
         "natsUrl":nats_url,
         "identityIssuer":identity_issuer,
+        "workloadNetwork":{"hostHttpPort":host_http_port},
         "registryTokenMetadata":registry_token_metadata,
         "insecureRegistry":insecure_registry,
         "ociCaPaths":oci_ca_paths,
         "oauthEncryption":oauth_encryption,
+        "oauthSecret":wamn_platform_install::provision_org::OAUTH_SECRET,
         "envNats":{
             "data":name::env_nats_secret(org,env,"data"),
             "native":name::env_nats_secret(org,env,"workflow-native"),
             "workflow":{"secret":name::env_nats_secret(org,env,"workflow"), "inbox":workflow_inbox},
-            "ingress":{"secret":name::env_nats_secret(org,env,"ingress"), "inbox":ingress_inbox},
             "subjects":name::env_event_subjects(org, env),
         },
     })
 }
 
-/// Read every installed baseline, independent of the selected application release.
-async fn installed_manifests(
-    platform: &Platform,
-    system: &PostgresSession,
-    document: &EnvDocument,
-) -> anyhow::Result<Vec<wamn_component_policy::PackageManifest>> {
-    let installed = super::stage::installed(system, document)
-        .await?
-        .into_iter()
-        .map(|(id, baseline)| (id, baseline.artifact_digest));
-    Ok(super::stage::open(platform, installed)
-        .await?
-        .into_iter()
-        .map(|(_, _, manifest)| manifest)
-        .collect())
-}
-
 /// Provision the project source stream through its environment account.
 pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyhow::Result<()> {
-    let events = platform
-        .events
-        .as_ref()
-        .context("event stream policy is absent")?;
     let broker = super::broker::job_user(
         platform,
         &triple.org,
@@ -260,28 +213,5 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    platform
-        .broker
-        .provision(&platform.nats_url, &broker, triple, events)
-        .await
-}
-
-/// Resolve the schemas already recorded in the project database.
-pub(super) async fn publication_schemas(
-    platform: &Platform,
-    system: &PostgresSession,
-    document: &EnvDocument,
-) -> anyhow::Result<Vec<wamn_package::canonical_name::CanonicalName>> {
-    Ok(installed_manifests(platform, system, document)
-        .await?
-        .into_iter()
-        .flat_map(|manifest| {
-            manifest
-                .models
-                .into_values()
-                .map(|model| model.schema.into())
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect())
+    wamn_broker::deployment::provision(&platform.nats_url, &broker, triple).await
 }

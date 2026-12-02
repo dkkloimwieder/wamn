@@ -11,19 +11,16 @@ use sqlx::{
     AssertSqlSafe, Column as _, Connection as _, Either, Executor as _, Row as _, SqlSafeStr as _,
     TypeInfo as _, migrate::Migrator,
 };
-use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::CONTROL_OWNED_RELATION_TABLES;
-use wamn_package::manifest::source_name::SourceName;
 use wamn_schema::ir::CatalogIr;
 
-use crate::AuthoredSql;
-use crate::catalog::read_catalog_excluding_relations;
+use crate::catalog::{PLATFORM_REFERENCE_TABLES, read_catalog_excluding_relations};
 use crate::describe::{DescribedColumn, DescribedStatement};
-use crate::history::RelationColumn;
+use crate::generate::AuthoredSql;
 use wamn_postgres::package_migrations::migrator;
+use wamn_postgres::record_history_sql;
 use wamn_postgres::{connect, database_configuration, identity, pool};
 
-const RECORD_HISTORY_SQL: &str = include_str!("../../../deploy/sql/record-history.sql");
 const RECORD_HISTORY_APP_GRANTS_SQL: &str =
     include_str!("../../../deploy/sql/record-history-app-grants.sql");
 
@@ -52,7 +49,7 @@ impl fmt::Debug for VerificationDatabase {
 
 /// A history table and the SQL that creates it.
 #[derive(Debug)]
-pub struct HistoryTable<'a> {
+pub(crate) struct HistoryTable<'a> {
     pub schema: &'a str,
     pub table: &'a str,
     pub sql: String,
@@ -85,7 +82,7 @@ pub(crate) async fn create_verification_database(server_url: &str) -> Result<Ver
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let url = database_configuration(server_url, &name)?;
+    let url = database_configuration(server_url, &name).await?;
     execute_on_server(
         server_url,
         &format!("CREATE DATABASE {}", escape_identifier(&name)),
@@ -107,7 +104,7 @@ pub(crate) async fn drop_verification_database(server_url: &str, name: &str) -> 
     .with_context(|| format!("drop the verification database {name}"))
 }
 /// Apply package and history migrations in an isolated verification database.
-pub async fn migrate(
+pub(crate) async fn migrate(
     database_url: &str,
     schemas: &[String],
     directories: &[&Path],
@@ -129,7 +126,7 @@ pub async fn migrate(
             write!(
                 sql,
                 "ALTER DATABASE {} SET search_path TO {}, public",
-                escape_identifier(&identity(database_url)?.1),
+                escape_identifier(&identity(database_url).await?.1),
                 quoted.join(", ")
             )
             .expect("writing to a String cannot fail");
@@ -140,17 +137,21 @@ pub async fn migrate(
         }
         // Public platform identity keys support application foreign keys.
         // These verification relations contain no system database or registry data.
-        sqlx::raw_sql(
-            "CREATE SCHEMA IF NOT EXISTS platform;
-             CREATE TABLE IF NOT EXISTS platform.external_system (id uuid PRIMARY KEY);
-             CREATE TABLE IF NOT EXISTS platform.file (id uuid PRIMARY KEY);
-             CREATE TABLE IF NOT EXISTS platform.\"user\" (id uuid PRIMARY KEY)",
-        )
-        .execute(&client)
-        .await
-        .context("create platform references for package verification")?;
+        let mut sql = String::from("CREATE SCHEMA IF NOT EXISTS platform;");
+        for table in PLATFORM_REFERENCE_TABLES {
+            let table = escape_identifier(table);
+            writeln!(
+                sql,
+                "CREATE TABLE IF NOT EXISTS platform.{table} (id uuid PRIMARY KEY);"
+            )
+            .expect("writing to a String cannot fail");
+        }
+        sqlx::raw_sql(AssertSqlSafe(sql).into_sql_str())
+            .execute(&client)
+            .await
+            .context("create platform references for package verification")?;
         // Platform helpers precede generated SQL in every verification database.
-        create_history_tables(&client, history).await?;
+        install_history_helpers(&client).await?;
         register_verification_principal(&client).await?;
         for (index, directory) in directories.iter().enumerate() {
             let mut migrator = migrator(directory).await?;
@@ -271,39 +272,6 @@ pub(crate) async fn read_catalog(
     result
 }
 
-pub(crate) async fn ordered_columns(
-    database_url: &str,
-    manifest: &PackageManifest,
-) -> Result<BTreeMap<SourceName, Vec<RelationColumn>>> {
-    let client = pool(database_url, 4).await?;
-    let result = async {
-        let mut columns = BTreeMap::new();
-        for (id, model) in &manifest.models {
-            let rows = sqlx::query(SELECT_RELATION_COLUMNS_SQL)
-                .bind(model.schema.as_str())
-                .bind(model.table.as_str())
-                .fetch_all(&client)
-                .await?;
-            columns.insert(
-                id.clone(),
-                rows.iter()
-                    .map(|row| {
-                        Ok(RelationColumn {
-                            name: row.try_get(0)?,
-                            primary_key: row.try_get(1)?,
-                            timestamptz: row.try_get(2)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, sqlx::Error>>()?,
-            );
-        }
-        Ok(columns)
-    }
-    .await;
-    client.close().await;
-    result
-}
-
 fn migration_records(migrator: Migrator) -> Vec<Migration> {
     migrator
         .migrations
@@ -317,7 +285,7 @@ fn migration_records(migrator: Migrator) -> Vec<Migration> {
         .collect()
 }
 
-async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_>]) -> Result<()> {
+async fn install_history_helpers(client: &sqlx::PgPool) -> Result<()> {
     sqlx::raw_sql(
         AssertSqlSafe(format!(
             "DO $application_role$ BEGIN \
@@ -334,7 +302,7 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
     .execute(client)
     .await
     .context("create the application role")?;
-    sqlx::raw_sql(RECORD_HISTORY_SQL)
+    sqlx::raw_sql(AssertSqlSafe(record_history_sql()))
         .execute(client)
         .await
         .context("apply record-history.sql")?;
@@ -342,6 +310,10 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
         .execute(client)
         .await
         .context("apply record-history-app-grants.sql")?;
+    Ok(())
+}
+
+async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_>]) -> Result<()> {
     for model in history {
         let exists: bool = sqlx::query_scalar(
             "SELECT to_regclass(format('%I.%I', $1::text, $2::text)) IS NOT NULL",
@@ -364,27 +336,16 @@ async fn create_history_tables(client: &sqlx::PgPool, history: &[HistoryTable<'_
 async fn register_verification_principal(client: &sqlx::PgPool) -> Result<()> {
     let component = wamn_identity_protocol::PlatformComponent::ApplyPackage;
     sqlx::query(
-        "WITH principal AS (INSERT INTO platform.\"user\" (id) VALUES ($1) ON CONFLICT (id) DO NOTHING)
-         INSERT INTO platform.login_principal (login, principal_id) VALUES (current_user, $1)
+        "WITH resolved AS (SELECT wamn_authority.platform_principal($1) AS id),
+         principal AS (INSERT INTO platform.\"user\" (id) SELECT id FROM resolved ON CONFLICT (id) DO NOTHING)
+         INSERT INTO platform.login_principal (login, principal_id) SELECT current_user, id FROM resolved
          ON CONFLICT (login) DO UPDATE SET principal_id = EXCLUDED.principal_id",
     )
-    .bind(sqlx::types::Uuid::from(component.principal_id()))
+    .bind(component.principal_name())
     .execute(client)
     .await?;
     Ok(())
 }
-
-/// Each column of one relation in attribute order: its name, whether the
-/// primary key holds it, and whether its type is `timestamptz`.
-const SELECT_RELATION_COLUMNS_SQL: &str = "\
-SELECT a.attname::text, \
-       COALESCE(a.attnum = ANY (i.indkey), false), \
-       a.atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype \
-  FROM pg_catalog.pg_attribute AS a \
-  LEFT JOIN pg_catalog.pg_index AS i ON i.indrelid = a.attrelid AND i.indisprimary \
- WHERE a.attrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::text, $2::text)) \
-   AND a.attnum > 0 AND NOT a.attisdropped \
- ORDER BY a.attnum";
 
 async fn execute_on_server(server_url: &str, sql: &str) -> Result<()> {
     let client = pool(server_url, 4)
@@ -443,3 +404,7 @@ mod tests {
         client.close().await;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/feed_live.rs"]
+mod feed_live;

@@ -8,7 +8,10 @@ use wamn_identity::authentication_event::{Event, EventType, Outcome};
 use wamn_identity::identity::issuer::Issuer;
 use wamn_identity::password::Invitation;
 use wamn_identity::password_requests;
-use wamn_identity_protocol::nats::{ENSURE_ACCOUNT_PATH, SIGN_HOST_USER_PATH, SIGN_USER_PATH};
+use wamn_identity_protocol::{
+    nats::{ENSURE_ACCOUNT_PATH, SIGN_HOST_USER_PATH, SIGN_USER_PATH},
+    wire,
+};
 
 use crate::Inner;
 
@@ -17,13 +20,13 @@ pub(super) const PENDING_APPENDS: usize = 8;
 
 pub(super) fn password_event(path: &str) -> Option<EventType> {
     Some(match path {
-        "/password/session" => EventType::PasswordSignIn,
-        "/password/renew" => EventType::SessionRenew,
-        "/password/logout" => EventType::SessionSignOut,
-        "/password/logout-all" => EventType::SessionSignOutAll,
-        "/password/recover" => EventType::PasswordRecoveryRequest,
-        "/password/reset" => EventType::PasswordReset,
-        "/password/enroll" => EventType::PasswordEnroll,
+        wire::PASSWORD_SESSION_PATH => EventType::PasswordSignIn,
+        wire::PASSWORD_RENEW_PATH => EventType::SessionRenew,
+        wire::PASSWORD_LOGOUT_PATH => EventType::SessionSignOut,
+        wire::PASSWORD_LOGOUT_ALL_PATH => EventType::SessionSignOutAll,
+        wire::PASSWORD_RECOVER_PATH => EventType::PasswordRecoveryRequest,
+        wire::PASSWORD_RESET_PATH => EventType::PasswordReset,
+        wire::PASSWORD_ENROLL_PATH => EventType::PasswordEnroll,
         _ => return None,
     })
 }
@@ -56,6 +59,7 @@ pub(super) async fn append(
     }
     tracing::warn!(
         event_type = event.event_type.code(),
+        limit_ms = result.is_err().then_some(APPEND_TIMEOUT.as_millis()),
         "authentication event append failed"
     );
     false
@@ -84,6 +88,7 @@ pub(super) async fn finish_delivery(
         }
     })
     .await
+    .inspect_err(|_| tracing::warn!("authentication delivery task failed"))
     .unwrap_or(false)
 }
 
@@ -92,7 +97,7 @@ pub(super) fn finish(inner: &Arc<Inner>, event: Event) {
     let Some(outcome) = event.outcome else {
         return;
     };
-    let Ok(slot) = Arc::clone(&inner.event_slots).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&inner.event_slots).try_acquire_owned() else {
         tracing::warn!(
             event_type = event.event_type.code(),
             "authentication event capacity exhausted"
@@ -101,7 +106,7 @@ pub(super) fn finish(inner: &Arc<Inner>, event: Event) {
     };
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let _slot = slot;
+        let _permit = permit;
         let _ = append(&inner, None, &event, outcome).await;
     });
 }

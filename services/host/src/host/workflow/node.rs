@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
-use wamn_app::native_routes::{OperationRefusal, bounded_node_deadline_ms};
+use wamn_app::native_routes::{
+    EXECUTION_FAILED, OperationRefusal, PERMISSION_DENIED, bounded_node_deadline_ms,
+};
 use wamn_connection::connection::GraphPosition;
 use wamn_engine::operation::node_types;
 use wamn_package::canonical_name::CanonicalName;
@@ -87,6 +89,7 @@ impl Workflow {
                     &workload.app.project,
                     &workload.project_key,
                     &authority.principal,
+                    authority.is_workflow_user,
                     &authority.role,
                 )
                 .await
@@ -97,9 +100,7 @@ impl Workflow {
                         "the execution role could not be read",
                     )
                 })?
-                .ok_or_else(|| {
-                    terminal("permission-denied", "the execution role is unavailable")
-                })?;
+                .ok_or_else(|| terminal(PERMISSION_DENIED, "the execution role is unavailable"))?;
             let context = node_types::NodeContext {
                 graph_id: String::from(authority.workflow_id.as_str()),
                 graph_version: authority.version,
@@ -165,12 +166,12 @@ impl Workflow {
                 .map_err(|error| {
                     if error.downcast_ref::<OperationRefusal>().is_some() {
                         terminal(
-                            "permission-denied",
+                            PERMISSION_DENIED,
                             "the execution role does not hold this operation",
                         )
                     } else {
                         tracing::warn!(%error, "dispatch workflow node");
-                        terminal("execution-failed", "the node did not return a result")
+                        terminal(EXECUTION_FAILED, "the node did not return a result")
                     }
                 })?;
             outcome

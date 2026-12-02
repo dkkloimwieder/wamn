@@ -1,46 +1,22 @@
-//! The sixteen contract method bodies.
+//! Host methods for the blobstore guest interface.
 //!
-//! Every one delegates to [`BoundContainer`], so the bucket and prefix walls
-//! are applied on one path. Nothing here talks to an object store directly and
-//! nothing here constructs a WIT error except through [`wit_error::to_wit`].
+//! [`BoundContainer`] applies the bucket and prefix restriction to object
+//! operations. Guests pass a declared store alias to `get-container` and
+//! `container-exists`. The alias can differ from the backing container name.
+//! If alias resolution fails, `get-container` returns `no-such-container` and
+//! `container-exists` returns `false`.
 //!
-//! # What a component can and cannot reach
-//!
-//! The binding fixes one container. A component therefore sees exactly one,
-//! and the store-level verbs are shaped by that rather than by the contract's
-//! generality:
-//!
-//! * `create-container` and `delete-container` are refused — the environment
-//!   owns the container, and a guest that could create or destroy one would
-//!   own its own authority.
-//! * `get-container` and `container-exists` answer only for the bound name.
-//!   A different name reports `no-such-container` / `false` rather than
-//!   `access-denied`, because "that exists but is not yours" is itself a leak:
-//!   it tells a guest what else lives in the store.
-//! # Three verbs never succeed, in TWO categories
-//!
-//! The distinction is recorded because the remedies differ (owner ruling):
-//!
-//! * **Refused by policy** — `copy-object`, `move-object`. Their `object-id`
-//!   arguments are bare strings carrying no backend or binding discriminator,
-//!   so confinement cannot hold across them. A policy change brings them back,
-//!   as binding-scoped variants, never these signatures.
-//! * **Unsatisfiable by backend** — `info`. The object-store surface carries
-//!   no container creation time, and `container-metadata` requires one.
-//!   Fabricating a `0` would be a timestamp a guest could act on, which is the
-//!   fabricated-evidence rule at data grain. This one returns if `object_store`
-//!   adds this operation; no policy decision is involved.
-//!
-//! `create-container` and `delete-container` are neither: they are refused
-//! because the environment owns the container, which is the ordinary operation
-//! of the ownership split rather than a deviation from the contract.
+//! The environment owns the container, so the host refuses container creation
+//! and deletion. The host refuses `copy-object` and `move-object` because their
+//! object IDs lack a binding. The host refuses `info` because the storage
+//! backend supplies no creation time.
 
 use std::sync::Arc;
 
 use wamn_authority::EffectOutcome;
 use wamn_blobstore::binding::BindingError;
 use wamn_blobstore::intake::MAX_OBJECT_BYTES;
-use wamn_blobstore::store::{BackendErrorType, BoundContainer, StoreError};
+use wamn_blobstore::store::{BoundContainer, ObjectErrorType, StoreError};
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx};
 use wash_runtime::wasmtime::component::{Accessor, Resource};
 
@@ -272,9 +248,7 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         }
     }
 
-    /// Clearing removes every object under the BOUND PREFIX, never the
-    /// container: a component that cannot name the container must not be able
-    /// to empty it for everyone sharing it.
+    /// Clearing removes only author objects under the bound prefix.
     async fn clear(
         accessor: &Accessor<T, Self>,
         handle: Resource<Container>,
@@ -377,16 +351,16 @@ where
     })
 }
 
-/// Which of the five outcomes one store effect reached.
+/// Classify the observed outcome of one store effect.
 ///
-/// A confinement refusal, a refused verb and an intake refusal are all decided
-/// on this host before any store call, so they are refused before dispatch. A
-/// missing object is the store answering, not the platform declining. A body
-/// that stopped arriving after the object was found is response-lost, the same
-/// shape the HTTP surface names at its own body read.
+/// Confinement errors, intake errors, and refused operations passed to this
+/// function count as refusals before dispatch.
+/// A missing object counts as a store response.
+/// If the store stops sending the body after it finds the object, the host
+/// records a lost response.
 ///
-/// A generic backend failure leaves the effect outcome uncertain, even when
-/// the guest-facing error names a transport timeout (wamn-b2m6.3).
+/// The host records a backend transport timeout as an uncertain effect.
+/// The guest receives a timeout error.
 fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
     let Some(error) = error else {
         return EffectOutcome::Responded;
@@ -399,10 +373,10 @@ fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
         StoreError::NoSuchObject => EffectOutcome::Responded,
         StoreError::ResponseLost(_) => EffectOutcome::ResponseLost,
         StoreError::Backend(backend) => match backend.type_ {
-            BackendErrorType::NotFound
-            | BackendErrorType::AccessDenied
-            | BackendErrorType::AlreadyExists => EffectOutcome::Responded,
-            BackendErrorType::Timeout | BackendErrorType::Other => EffectOutcome::EffectUncertain,
+            ObjectErrorType::NotFound
+            | ObjectErrorType::AccessDenied
+            | ObjectErrorType::AlreadyExists => EffectOutcome::Responded,
+            ObjectErrorType::Timeout | ObjectErrorType::Other => EffectOutcome::EffectUncertain,
         },
     }
 }
@@ -486,10 +460,17 @@ where
             let observation = store_outcome(outcome.as_ref().err());
             observed.settle(observation);
             if let Err(error) = &outcome {
+                use std::error::Error as _;
+
+                let source = match error {
+                    StoreError::Backend(error) => error.source(),
+                    _ => error.source(),
+                };
                 tracing::warn!(
                     effect.operation = operation,
                     effect.outcome = observation.label(),
                     error = %error,
+                    error.source = source.map(tracing::field::display),
                     "blobstore effect failed"
                 );
             }
@@ -509,13 +490,7 @@ async fn resolve_alias<T>(
 where
     T: 'static,
 {
-    let resolved = accessor.with(|mut access| {
-        let ctx = access.get();
-        let component_id = ctx.component_id.to_string();
-        ctx.try_get_plugin::<WamnBlobstore>(WAMN_BLOBSTORE_ID)
-            .map(|plugin| (plugin, component_id))
-    });
-    let (plugin, component_id) = match resolved {
+    let (plugin, component_id) = match plugin_and_caller(accessor) {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(error = %error, "blobstore plugin is not registered on this host");

@@ -8,7 +8,8 @@ The deployed release stays available after the command exits.
 ## Prepare the platform
 
 Use the [deployment procedure](deployment.md) to install a disposable development platform.
-Provision the env with `wamn env create <org>/<env>` using the admin kubeconfig.
+Prepare the environment namespace and its Secrets. [Deployment](deployment.md#local-platform)
+Provision the environment from its file with `wamn env create --env env.yaml` using the admin kubeconfig.
 Apply its authored `env.yaml` through `wamn env apply`.
 Make the registry and control endpoint reachable from the development machine.
 Use the platform's own credential and identity services for connections and sign-in.
@@ -16,27 +17,28 @@ Use the platform's own credential and identity services for connections and sign
 Set `WAMN_CONTROL_URL` to the control service URL and `WAMN_TOKEN` to the caller's token.
 If SQL or the verification schema changes, refresh the [committed describe evidence](building.md#wamn-build).
 Pass `--refresh-describe` to a dev invocation to refresh with the dev base pins.
-Set `DATABASE_URL` or pass `--database-url` for that invocation.
+Set `DATABASE_URL` for that invocation.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 Set `WAMN_REGISTRY_AUTH_FILE` to the registry credential file.
-`WAMN_INGRESS_COMPONENT` selects the stamped HTTP route component and its adjacent palette.
-If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS`.
+If the registry needs extra trust roots, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths.
+The host takes one `--oci-ca-path` flag for each PEM file.
 The platform and local publication inputs must use the same stamped artifacts.
 
 ## Build and deploy
 
 The environment document selects one application for the development session.
-The source package and its declared bases supply the package closure.
+The source package and its declared bases supply the packages to build.
 The loop builds each base before the overlay.
 
 ```bash
-"$CARGO_TARGET_DIR/debug/wamn" publish apps/platform_fixture --env env.yaml
+"$CARGO_TARGET_DIR/debug/wamn" build apps/platform_fixture
+"$CARGO_TARGET_DIR/debug/wamn" publish apps/target/wamn/platform_fixture
 "$CARGO_TARGET_DIR/debug/wamn" schema apply platform-fixture --release <published-digest> --env env.yaml
-"$CARGO_TARGET_DIR/debug/wamn" dev --config env.yaml --overlay-root apps/platform_fixture --watch
+"$CARGO_TARGET_DIR/debug/wamn" dev --env env.yaml --overlay-root apps/platform_fixture --watch
 ```
 
 Without `--watch`, the command builds, publishes, and deploys once.
-The watcher includes the source closure, shared platform sources, shared WIT sources, and the environment document.
+The watcher includes the package and base sources, shared platform sources, shared WIT sources, and the environment document.
 It excludes generated output and Git-ignored directories.
 Changes that arrive during a deployment wait for the next pass.
 A failed pass reports its error. A later source change retries the product operation.
@@ -45,7 +47,7 @@ The package SQL step applies pending migrations and keeps the SQLx checksum of e
 The deploy worker applies SQL before it installs the new code, so a separate schema apply is optional.
 
 Package tags point to the latest digest published under each version.
-A replacement must preserve every migration and use higher numbers for additions.
+Follow the [migration rules](../application-schema-changes.md#mark-the-package-version) when you replace a tag.
 The development builder assigns each source snapshot a content-derived prerelease tag.
 For example, `0.1.0-dev.h0123456789ab` uses the first 12 hexadecimal digits of its content digest.
 The prefix `h` keeps all-digit digests valid in semantic versions.
@@ -67,7 +69,7 @@ Run the three phases separately:
 
 ```bash
 /usr/bin/time -f 'build %e seconds' "$CARGO_TARGET_DIR/debug/wamn" build apps/platform_fixture
-/usr/bin/time -f 'publication %e seconds' "$CARGO_TARGET_DIR/debug/wamn" publish apps/platform_fixture --env env.yaml
+/usr/bin/time -f 'publication %e seconds' "$CARGO_TARGET_DIR/debug/wamn" publish apps/target/wamn/platform_fixture
 /usr/bin/time -f 'deployment %e seconds' "$CARGO_TARGET_DIR/debug/wamn" deploy --app platform-fixture --release <published-digest> --env env.yaml
 ```
 

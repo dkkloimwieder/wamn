@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use sqlx::{
@@ -9,14 +10,16 @@ use sqlx::{
     postgres::{PgConnectOptions, PgSslMode},
 };
 
-use crate::database::{ConnectionConfig, DATABASE_DIR, credential_directory};
+use tokio::net::lookup_host;
+use tokio::time::{Instant, timeout_at};
 
-/// Open options using the named credential directory below the supplied mount root.
-async fn credential_options(
-    config: &ConnectionConfig,
-    root: &Path,
-) -> anyhow::Result<PgConnectOptions> {
-    let directory = credential_directory(root, &config.credentials.name)?;
+use crate::database::{ConnectionConfig, credential_directory};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Open options using the credential directory in the connection configuration.
+async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConnectOptions> {
+    let directory = credential_directory(&config.credential_root, &config.credentials.name)?;
     let options = PgConnectOptions::new_without_pgpass()
         .host(&config.host)
         .port(config.port)
@@ -42,17 +45,17 @@ async fn credential_options(
 }
 
 /// Read a mounted component configuration or borrow an explicit command input.
-pub fn configuration(input: &str) -> anyhow::Result<Cow<'_, str>> {
+pub(crate) async fn configuration(input: &str) -> anyhow::Result<Cow<'_, str>> {
     if input.starts_with('/') {
-        Ok(Cow::Owned(std::fs::read_to_string(input)?))
+        Ok(Cow::Owned(tokio::fs::read_to_string(input).await?))
     } else {
         Ok(Cow::Borrowed(input))
     }
 }
 
 /// Resolve public identity without loading credentials or opening a session.
-pub fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, String)> {
-    let input = configuration(input)?;
+pub async fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, String)> {
+    let input = configuration(input).await?;
     if input.trim_start().starts_with('{') {
         let config: ConnectionConfig = serde_json::from_str(&input)?;
         Ok((config.username, config.database))
@@ -66,7 +69,7 @@ pub fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, String)> {
 }
 
 /// Read a mounted password after checking the login name.
-pub async fn read_password(
+pub(crate) async fn read_password(
     directory: &Path,
     expected: &wamn_role::LoginName,
 ) -> anyhow::Result<String> {
@@ -150,7 +153,7 @@ impl std::fmt::Display for CertificateLayoutError {
 
 impl std::error::Error for CertificateLayoutError {}
 
-/// Resolve verified options from mounted files or explicit operator input.
+/// Resolve verified options from database configuration or explicit operator input.
 pub async fn connect_options<'a>(
     input: impl Into<ConnectionInput<'a>>,
 ) -> anyhow::Result<PgConnectOptions> {
@@ -161,12 +164,15 @@ pub async fn connect_options<'a>(
                 .username(username.as_str())
                 .ssl_mode(PgSslMode::VerifyFull));
         }
+        ConnectionInput::Mounted(config) => {
+            return credential_options(config).await;
+        }
         ConnectionInput::Configuration(input) => input,
     };
-    let input = configuration(input)?;
+    let input = configuration(input).await?;
     let options = if input.trim_start().starts_with('{') {
         let config: ConnectionConfig = serde_json::from_str(&input)?;
-        credential_options(&config, Path::new(DATABASE_DIR)).await?
+        credential_options(&config).await?
     } else {
         let explicit = url::Url::parse(&input)?;
         // SQLx supplies a default login when the URL omits it.
@@ -185,19 +191,39 @@ pub async fn connect_options<'a>(
 pub async fn connect<'a>(
     input: impl Into<ConnectionInput<'a>>,
 ) -> anyhow::Result<sqlx::PgConnection> {
-    Ok(sqlx::PgConnection::connect_with(&connect_options(input).await?).await?)
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let options = timeout_at(deadline, connect_options(input))
+        .await
+        .with_context(|| {
+            format!("database connection options timed out after {CONNECT_TIMEOUT:?}")
+        })??;
+    let host = options.get_host();
+    let port = options.get_port();
+    if options.get_socket().is_none() && !host.starts_with('/') {
+        // SQLx reports a failed lookup.
+        let _ = timeout_at(deadline, lookup_host((host, port)))
+            .await
+            .with_context(|| {
+                format!("database name lookup of {host}:{port} timed out after {CONNECT_TIMEOUT:?}")
+            })?;
+    }
+    Ok(timeout_at(deadline, sqlx::PgConnection::connect_with(&options))
+        .await
+        .with_context(|| format!("database connect and login to {host}:{port} timed out after {CONNECT_TIMEOUT:?}"))??)
 }
 
 /// Construct one initially idle pool for a role and database.
 pub async fn pool(input: &str, max_connections: u32) -> anyhow::Result<sqlx::PgPool> {
     Ok(sqlx::postgres::PgPoolOptions::new()
         .max_connections(max_connections)
+        .acquire_timeout(CONNECT_TIMEOUT)
         .connect_lazy_with(connect_options(input).await?))
 }
 
 /// Explicit connection input for component configuration or database administration.
 pub enum ConnectionInput<'a> {
     Configuration(&'a str),
+    Mounted(&'a ConnectionConfig),
     Options(Box<PgConnectOptions>),
 }
 impl<'a> From<&'a str> for ConnectionInput<'a> {
@@ -207,8 +233,8 @@ impl<'a> From<&'a str> for ConnectionInput<'a> {
 }
 
 /// Select another database while retaining the explicit login and TLS references.
-pub fn database_configuration(input: &str, database: &str) -> anyhow::Result<String> {
-    let input = configuration(input)?;
+pub async fn database_configuration(input: &str, database: &str) -> anyhow::Result<String> {
+    let input = configuration(input).await?;
     if input.trim_start().starts_with('{') {
         let mut config: ConnectionConfig = serde_json::from_str(&input)?;
         config.database = database.into();
@@ -229,15 +255,6 @@ pub async fn read_connection_config(path: &Path) -> anyhow::Result<ConnectionCon
         .with_context(|| format!("decode database configuration {}", path.display()))
 }
 
-/// Read a public connection file and the login directory next to it.
-pub async fn mounted_options(path: &Path) -> anyhow::Result<PgConnectOptions> {
-    let root = path
-        .parent()
-        .context("database configuration has no parent directory")?;
-    let config = read_connection_config(path).await?;
-    credential_options(&config, root).await
-}
-
 impl std::fmt::Debug for ConnectionInput<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionInput").finish_non_exhaustive()
@@ -246,6 +263,11 @@ impl std::fmt::Debug for ConnectionInput<'_> {
 impl<'a> From<&'a String> for ConnectionInput<'a> {
     fn from(value: &'a String) -> Self {
         Self::Configuration(value)
+    }
+}
+impl<'a> From<&'a ConnectionConfig> for ConnectionInput<'a> {
+    fn from(value: &'a ConnectionConfig) -> Self {
+        Self::Mounted(value)
     }
 }
 impl From<PgConnectOptions> for ConnectionInput<'_> {
@@ -272,43 +294,4 @@ mod tests {
                 .unwrap();
         assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
     }
-
-    #[tokio::test]
-    async fn old_url_documents_are_refused() {
-        assert!(
-            connect_options(r#"{"url":"postgres://user:password@localhost/database"}"#)
-                .await
-                .is_err()
-        );
-    }
-}
-
-/// An explicit connection names another role or database than its consumer.
-#[derive(Debug)]
-pub struct IdentityMismatch {
-    pub username: wamn_role::LoginName,
-    pub database: String,
-}
-impl std::fmt::Display for IdentityMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("database connection identity refused")
-    }
-}
-impl std::error::Error for IdentityMismatch {}
-
-/// Check component authority before opening a socket or reading credential material.
-pub fn require_identity(
-    input: &str,
-    username: &wamn_role::LoginName,
-    database: &str,
-) -> anyhow::Result<()> {
-    let (actual_user, actual_database) = identity(input)?;
-    if &actual_user != username || actual_database != database {
-        return Err(IdentityMismatch {
-            username: actual_user,
-            database: actual_database,
-        }
-        .into());
-    }
-    Ok(())
 }

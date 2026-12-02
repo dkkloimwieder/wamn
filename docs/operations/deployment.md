@@ -10,8 +10,12 @@ Run `wamn platform deploy <values>` on a developer machine with Helm 4 and an ad
 The command uses the current Kubernetes context. Helm validates the operator's values against the platform chart schema.
 Set `WAMN_RELEASE_CHART` to the prepared bundle directory or its published OCI digest reference. You can also pass it with `--chart`.
 
-The command installs or upgrades infrastructure first, then the platform. At the end it waits for the SQL Job to complete and the workloads to roll out. Identity reports readiness through its `/readyz` probe.
-Use `--only infrastructure` for cert-manager, trust-manager, CloudNativePG, and Traefik when enabled. Use `--only platform` for the shared platform workloads on an existing infrastructure install.
+The command installs or upgrades infrastructure first, then the platform. Helm waits for the system SQL Job before it applies the platform workloads. Identity reports readiness through its `/readyz` probe.
+Use `--only infrastructure` for cert-manager, trust-manager, CloudNativePG, Barman Cloud, the system database, and Traefik when enabled.
+Use `--only platform` for the shared platform workloads on an existing infrastructure install.
+The system SQL Job requires `credential_root` in `database.json` in the `wamn-system-sql` ConfigMap.
+If the field is missing, upgrade infrastructure with `--only infrastructure` from the same bundle before the platform upgrade.
+Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 Use `wamn env apply` to roll out a host image.
 
 Set `registryEgress` to the registry's CIDR blocks and TCP ports. If the list is empty, the command uses the IP address and port from `registryEndpoint`.
@@ -36,19 +40,18 @@ tar -xOzf deploy/charts/platform/charts/runtime-operator-2.12.3.tgz \
 ## Local platform
 
 Use Docker, kind 0.33.0, Helm, kubectl, OpenSSL, and the pinned KCL compiler on the deployment host.
-Install the pinned kind binary with `mise install` from the repository root. [Tool installation](building.md#repository-tasks-and-tools)
+Run `mise install` from the repository root to install the pinned kind and KCL binaries.
+Make sure that `kcl` is on `PATH`. [Tool installation](building.md#repository-tasks-and-tools)
 Keep registry, database, and broker credentials outside committed files.
 Certificate subjects must match the endpoint names that their clients verify.
 
 Set `CARGO_TARGET_DIR` before you build. [Checkout setup](building.md#building)
 Build the `wamn` command in debug mode.
 Add `$CARGO_TARGET_DIR/debug` to `PATH`.
-`cargo xtask install-kcl` installs the pinned KCL compiler under `.tools/kcl/`.
 
 ```bash
 cargo build --locked --offline -p wamn-cli
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
-cargo xtask install-kcl
 ```
 
 From the source checkout, create the local cluster and OCI registry.
@@ -59,24 +62,27 @@ cargo xtask kind-cluster-create
 
 The command reuses the `wamn-local` cluster and the registry at `localhost:5001` if they already exist.
 It uses the pinned node image when it creates a cluster. [Kind configuration](../../deploy/kind/kind-config.yaml)
-Copy the kind values file to `platform-kind.yaml` and add the printed `registryEndpoint` block. The kind values file sets the registry to `localhost:5001`. [Kind values](../../deploy/charts/platform/values-kind.yaml)
+Copy the kind values file to `platform-kind.yaml`.
+Add the printed `registryEndpoint` block.
+The kind values file sets the publishing address to `localhost:5001`.
+If you set `registryEndpoint`, pods use the chart's registry Service by default.
+Set `podRegistry` to override the address that pods use. [Kind values](../../deploy/charts/platform/values-kind.yaml)
 Prepare the artifacts as [building](building.md#platform-artifacts) describes.
 
 Select the `kind-wamn-local` Kubernetes context.
-On a fresh cluster, create the `platform` namespace before you create the Secret.
-`wamn platform deploy` sets Pod Security enforcement and warnings to `restricted` on that namespace before installing either chart.
+Install the infrastructure release to create and label the `platform` namespace.
+
+```bash
+kubectl config use-context kind-wamn-local
+wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only infrastructure
+```
+
 Identity uses the `key` entry in `platform/wamn-oauth` to encrypt its signing keys.
-Create the Secret with a random 32-byte key if it is missing.
+If the Secret is missing, create it with a random 32-byte key.
 
 ```bash
 (
   set -e
-  kubectl config use-context kind-wamn-local
-  namespace=$(kubectl get namespace platform --ignore-not-found -o name)
-  if [ -z "$namespace" ]; then
-    kubectl create namespace platform
-  fi
-
   secret=$(kubectl -n platform get secret wamn-oauth --ignore-not-found -o name)
   if [ -z "$secret" ]; then
     key_file=$(mktemp)
@@ -90,21 +96,41 @@ Create the Secret with a random 32-byte key if it is missing.
 Install the platform.
 
 ```bash
-wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart
+wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only platform
 ```
 
 `cargo xtask build-platform` writes the bundle's digest reference to `chart.ref` in the bundle folder.
 `wamn platform deploy` records the reference in `wamn-org-inputs`, and `wamn org create` uses it for control's `chart` setting.
 
-The published application bundle includes the infrastructure, platform, org, environment, and project charts.
-Helm installs cert-manager, trust-manager, CloudNativePG, and the ingress controller before the platform.
-On a fresh cluster, `wamn platform deploy` starts cert-manager before it adds trust-manager to the infrastructure release.
-It waits for the trust-manager webhook before it installs the platform chart.
-The platform chart installs the system PostgreSQL Cluster, its SQL Job, shared identity, edge, NATS, the wasmCloud runtime operator, and the collector.
+If the chart registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated PEM file paths for preflight and deploy.
+
+The published application bundle includes the infrastructure, platform, org, environment boundary, environment host, and project charts.
+If either the cert-manager or CloudNativePG validating webhook lacks its CA bundle, Helm runs a first infrastructure pass.
+This pass registers their custom resource types and disables trust-manager, Barman Cloud, and the system database templates.
+The installer waits for both CA bundles. Then Helm applies the full infrastructure release and enables trust-manager, Barman Cloud, and the system database.
+Both passes include the network policy for system database clients.
+Helm keeps the database, its certificates and issuers, and the SQL ConfigMap during a repeated first pass and on infrastructure uninstall.
+The installer waits for the trust-manager webhook CA before it installs the platform chart. The webhook admits the platform's trust Bundles.
+The platform chart runs the system SQL Job before it installs the database Poolers, shared identity, edge, NATS, the wasmCloud runtime operator, and the collector.
 The org chart owns control, RBAC, and network policies.
-On kind, create a registry auth file with `{"auths":{"localhost:5001":{}}}`.
-On kind, set `WAMN_REGISTRY_AUTH_FILE` to the path of that file.
-If the platform uses registry token metadata, skip these two steps.
+On kind, create a registry file with `{"auths":{"localhost:5001":{},"wamn-registry.platform.svc.cluster.local:5000":{}}}`.
+If you set `podRegistry`, use that address for the second entry.
+Save the file as `/private/registry-auth.json`.
+On kind, prepare the org namespace and image pull Secret before you create the org.
+Set `org` to the org slug.
+If the namespace is new, give Helm ownership when you create it.
+
+```bash
+kubectl create namespace "$org"
+kubectl label namespace "$org" app.kubernetes.io/managed-by=Helm
+kubectl annotate namespace "$org" meta.helm.sh/release-name=wamn-org \
+  "meta.helm.sh/release-namespace=wamn-helm-$org"
+kubectl -n "$org" create secret generic wamn-registry-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=/private/registry-auth.json
+```
+
+If removing a pending org install deletes the namespace, prepare the namespace and its Secret again.
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
@@ -112,10 +138,14 @@ Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.
 Deactivation refuses new commands and logins for the org. Its workloads keep running.
 Activation restores admission under the existing grants.
-On kind, the command copies the registry entry into the org's `wamn-registry-pull` Secret.
-The command installs the org chart with public platform settings. Its platform Job writes the control password to the org Secret before the invitation Job runs.
+The org chart creates the control Secret.
+Its platform Job writes the control username and password.
+The command upgrades the org release and waits for control to restart before it runs the invitation Job.
 The Job records its start and result as `org_create` in the system journal, including failures before the org is registered.
 [Org chart](../../deploy/charts/org/README.md)
+
+If the Job fails to update the Secret, the control login stays unusable until the Job succeeds.
+To run the Job again, repeat `wamn org create <org> --owner <email>` with the same owner email.
 
 If the owner email belongs to another org, control refuses the invitation with HTTP 409.
 The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. The invitation Job's log shows the HTTP 409.
@@ -123,17 +153,50 @@ The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. T
 The platform chart sets one JetStream file store to 16 GiB on a 20 GiB volume. The chart value `global.natsFileStoreBytes` gives NATS and identity the same byte limit.
 The full resolver has a separate volume. [Platform chart](../../deploy/charts/platform/README.md)
 
-On kind, run `wamn env create <org>/<env>` with the same admin kubeconfig and registry auth file before the first `wamn env apply`.
-Add `--prod` to mark the environment as prod. An org can have one prod environment or none.
-The first commit of the environment fixes its choice in `registry.env.prod`.
+On kind, prepare the environment namespace and its Secrets before you create the environment.
+Set `org` and `env` to the slugs in `env.yaml`.
+If the namespace is new, give Helm ownership when you create it.
+
+```bash
+namespace="$org--$env"
+kubectl create namespace "$namespace"
+kubectl label namespace "$namespace" app.kubernetes.io/managed-by=Helm
+kubectl annotate namespace "$namespace" "meta.helm.sh/release-name=env-boundary-$env" \
+  "meta.helm.sh/release-namespace=wamn-helm-$org"
+kubectl -n "$namespace" create secret generic wamn-registry-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=/private/registry-auth.json
+```
+
+If the platform uses local OAuth encryption and the environment key is missing, create a random 32-byte key.
+Keep this key on retries.
+
+```bash
+(
+  set -e -o pipefail
+  openssl rand 32 | kubectl -n "$namespace" create secret generic wamn-oauth \
+    --from-file=key=/dev/stdin
+)
+```
+
+Set `WAMN_REGISTRY_AUTH_FILE` to the registry file for Helm's chart pull.
+Set `prod: true` in the environment file to mark the environment as prod. An org can have one prod environment or none.
+Before the first apply, run `wamn env create --env env.yaml` with the admin kubeconfig.
+The first commit of the environment fixes this value in `registry.env.prod`.
 The command checks that the names fit and commits the env and quota through a SQL Job in `platform`.
-It then creates the namespaces and adds `wamn.dev/prod=true` to the prod workload namespace.
-After the command prepares the worker Secret, a second Job creates the login in SQL and publishes its credentials after commit.
+The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
+The chart adopts the workload namespace and creates the environment Helm storage namespace.
+It adds `wamn.dev/prod=true` to the prod workload namespace.
+The chart prepares the worker Secret. A second Job creates the login in SQL and publishes its credentials after commit.
+The chart also prepares the NATS user Secrets. The worker fills the host credentials before Helm starts the host group.
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
-The command applies the env account, worker configuration, network policies, quotas, and local registry credentials.
-Local OAuth encryption uses a separate `wamn-oauth` key in each env namespace. Control reads that key for authorize and callback. A retry keeps the key and publishes the worker’s new password.
-If provisioning fails partway through, retry with the original `--prod` choice.
+The chart supplies the environment account, worker configuration, network policies, and quotas.
+Control reads the environment OAuth key for authorize and callback.
+If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
+If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
+If Helm reports a pending boundary release, make sure that no installer is active.
+On retry, the command uninstalls a pending first install or rolls back a pending upgrade.
 If the quota changes in the system database, run the command again to apply it.
 
 The system database stores each environment's NATS limits in `registry.env`.
@@ -148,8 +211,7 @@ Bind the provisioning actor in the same transaction so that PostgreSQL can recor
 BEGIN;
 SET LOCAL ROLE wamn_system;
 INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-SELECT id, '', '', 'wamn:provisioning'
-FROM identity.principal WHERE type = 'platform' AND subject = 'wamn:provisioning';
+VALUES (wamn_authority.platform_principal('wamn:provisioning'), '', '', 'wamn:provisioning');
 UPDATE registry.env SET nats_connections = 96 WHERE org = 'acme' AND env = 'dev';
 COMMIT;
 ```
@@ -165,6 +227,7 @@ WAMN stores no generic installation-completion ConfigMaps and has no numbered re
 The database determines whether system initialization completed.
 A repeat preserves initialized system data. Incomplete initialization reports a repair action and does not reset the database.
 If the system baseline is missing from existing state, restore a trusted system database backup before repeating initialization.
+Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
 If the baseline differs, use the matching system artifact. Do not replay bootstrap SQL against that database.
 For a disposable local platform, use the separate cluster rebuild procedure under [cleanup](#cleanup).
 
@@ -294,6 +357,8 @@ Kubernetes removes completed Jobs after one hour.
 The system database keeps an append-only journal for environment apply and project deactivation, deploy, rollback, schema apply and reset, and capture-gap repair.
 Control records the authenticated caller and command start.
 Control records dispatch failures and refusals, and workers record the results of operations they run.
+After an upgrade fails, the worker reads Helm history once.
+It records `rolled_back` if the two latest entries are `failed` then `deployed` and both timestamps fall within the upgrade command.
 The journal remains after Kubernetes removes the Job and its logs.
 
 The server selects the image, command, namespace, actor, chart, and credential references.
@@ -304,7 +369,7 @@ SQL steps run inside the authorized operation Job with their owning role credent
 The control image runs workers and reads the installed chart reference.
 The installed control configuration names the pinned worker image and its configuration.
 Project operations use the project operation ServiceAccount. It can read declared application workloads and stage named database credentials and CAs in the Job's database volume.
-Deploy, schema apply, reset, and capture-gap recovery and close use a companion Job under the environment worker ServiceAccount for project and host chart changes.
+The project operation Job makes project and host chart changes under its own environment lifecycle lock.
 Configure creates the CDC reader's ServiceAccount from `operations.capture`. The Deployment mounts the replication login and the project's database CA certificate. Delete removes the account with the reader.
 
 
@@ -322,11 +387,12 @@ Control selects the runtime inputs.
 
 Source publication stays local and returns the top package OCI digest.
 Source builds use [committed PostgreSQL describe evidence](building.md#wamn-build) and the existing registry inputs.
-To refresh the evidence during a source deploy, pass `--refresh-describe` with `--database-url` or set `DATABASE_URL`.
+To refresh the evidence during a source deploy, set `DATABASE_URL` and pass `--refresh-describe`.
 Set `WAMN_REGISTRY` to the org registry origin for publication.
 On kind, set `WAMN_REGISTRY` to `localhost:5001`.
-Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry auth file you created for `wamn org create`.
-`WAMN_OCI_CA_PATHS` supplies optional registry certificates.
+Set `WAMN_REGISTRY_AUTH_FILE` to the path of the registry file from the kind org setup.
+The CLI reads `WAMN_OCI_CA_PATHS` as colon-separated PEM file paths for registries that use private CAs.
+The host takes one `--oci-ca-path` flag for each PEM file.
 The worker uses the org origin for packages and application components. It uses the platform origin for integrations.
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
 `wamn publish` uses the existing build output and starts no Job.
@@ -347,13 +413,14 @@ Put hyphens between letters or digits.
 See [Naming](../architecture/naming.md#environment-names) for the reserved project names.
 The [environment schema](../../crates/env/env.schema.json) describes the YAML fields.
 Each app uses the path `/<project>/<app>/`.
-If you provision the environment with `--prod`, web serves that app on `<org>.<domain>`.
+If the environment file sets `prod: true`, web serves that app on `<org>.<domain>`.
 Otherwise, web uses `<env>.<org>.<domain>`.
+The `prod` and `disposable` fields both default to `false`.
 The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` value supplies the domain.
 An application connection alias names a connection from the shared `connections` map.
-Set `revocation_seconds` to an integer from 0 to 3600 for the environment.
-Deploy takes this applied value from the registry and sets the project fact cache lifetime on each application workload. Zero disables the cache. Each call reads role activity from the database.
-The optional `readiness_budget_seconds` field caps the wait for the selected application template after Helm returns. The wait also shares the Helm command's time budget.
+Set `revocation_seconds` to an integer from 0 to 60 for the environment.
+Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
+The optional `readiness_budget_seconds` field caps the readiness wait after Helm returns. The wait also ends when the operation phase ends.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
@@ -385,26 +452,30 @@ Host, project, and app release records go in `wamn-helm-<org>--<env>`.
 Their workloads and credentials go in `<org>--<env>`. This layout requires a fresh installation.
 The kstatus watcher retains `list` and `watch` on the non-Secret kinds that environment and application charts render.
 
-`wamn env apply env.yaml` holds one environment lock.
-The worker requires an existing environment registration before it reserves projects.
-The worker reserves the selected projects, asks identity to publish the environment account, and writes the host and admin credential Secrets.
-It upgrades one project chart per project and runs that project's SQL in file order.
+`wamn env apply --env env.yaml` holds one environment lock.
+The worker requires a provisioned environment with the same `prod` value as the file.
+The worker reserves the selected projects and asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
+Before it applies the project chart, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
+The reader mounts only that key as `user.creds`.
+The worker upgrades each project chart and runs its SQL in file order.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
 After the last project succeeds, the worker stages the three timing settings in the registry and upgrades the environment chart with `--wait=watcher`, using the stored drain bound.
 The worker commits the settings and, on a full apply, removes unused connection pins after Helm succeeds.
 A failed apply keeps the previous environment timing settings. If a project fails, the worker stops and names it. Fix the error and run the command again to continue.
 New projects later in the file stay reserved without applied configuration.
 An omitted project schema mode follows the environment's disposable setting.
-Use `--disposable` on the first apply for an environment that can be reset.
-The project chart declares one PostgreSQL Cluster and five managed logins per project.
+To allow schema reset, set `disposable: true` in the environment file.
+Each apply writes this setting from the file.
+The project chart declares one PostgreSQL Cluster and four managed logins per project.
 The environment YAML sets the database size for all projects. The installation values pin the PostgreSQL image.
-Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs its five login certificates and its replication certificate.
+Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).
-Environment apply reads the schemas for that publication from the package digests recorded in the project database.
+During environment apply, `configure_project` reads publication schemas from `applied.schemas` in the registry when the saved instance matches the project database instance.
+It uses an empty list if no saved settings match.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
-CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema before restoring platform migrations. It checks the publication in SQL before it creates the replication slot.
+CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
 The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project's applied configuration.
 The reader stays paused while a capture gap is open.
@@ -415,20 +486,22 @@ The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the 
 
 Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment. The registry keeps the inactive deployment and removes its project env memberships.
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.
+It deletes encrypted connection credential values from the retained database.
 The next `wamn env apply` creates a new database generation with a new Cluster.
-Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove resources kept by an earlier deactivation. The command lists each one it deletes.
+Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove kept resources for the active instance and older instances with a kept Cluster.
+If the project release exists, the worker uninstalls it.
+For each instance, the worker reinstalls the same release with the keep policy off, then uninstalls it and waits for deletion.
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
-See [Recover after deactivation](backup-and-recovery.md#recover-after-deactivation) for cleanup when the Cluster is already gone.
 Deactivation stops the reader before it removes the stream, then removes the replication slot and publication.
-It removes the project's CDC credential Secret. Identity revokes the project's NATS users and keeps the environment account.
-For the last active project, the worker removes the host group and the shared host credentials.
+Identity revokes the project's NATS users and keeps the environment account. The old credential stays in the shared CDC Secret until the next apply for this project.
+For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
 If you reactivate a project with a retained deployment, run `wamn env apply` to issue a new CDC credential and restart the reader.
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
-Use `wamn revoke-pat --project PROJECT --env ENV --prefix PREFIX` from an org admin session.
+Use `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX` from an org admin session.
 Other lifecycle operations take the coordinate and read the registry.
-Helm history records the applied release. The top package's deploy section pins its dependency closure.
+Helm history records the applied release. The top package's deploy section pins its dependencies, including indirect dependencies.
 The configuration export contains no code selection.
-Run `wamn env apply env.yaml` before deploying the application.
+Run `wamn env apply --env env.yaml` before deploying the application.
 Use the source directory or set `RELEASE_DIGEST` to the full digest of a published release.
 
 ```bash
@@ -450,21 +523,37 @@ Application workloads and file Services select that host. Database credentials a
 Status reports application release state.
 The application HTTP Service carries its route and browser pins in the `wamn.dev/web-release` annotation.
 A source deploy builds and publishes once. A digest deploy starts with the published package.
-Both forms submit one operation. The project Job resolves the package closure and environment bindings. The environment Job holds the lifecycle lock and updates the project chart.
-Before deployment or explicit rollback, the worker checks that the deployed Helm revision is serving. If it is unready, the worker restores the newest earlier successful Helm revision before it proceeds. The worker uninstalls an interrupted first install.
+Both forms submit one operation. The operation Job resolves the package dependencies and environment bindings. It updates the project chart under its lifecycle lock.
+Before deployment or explicit rollback, the worker recovers pending Helm releases.
+It uninstalls an interrupted first install. If an upgrade or rollback is pending, it lets Helm select the previous revision.
 It refuses if an enabled workflow calls a sibling or export absent from the candidate.
 It allows up to 120 seconds for the project database to accept a SQL connection.
 It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
-The worker starts the Helm upgrade only if at least 120 seconds remain in the Job. The Helm command and the worker's check for the new template share at most half the remaining time. Helm uses the same timeout for its own rollback.
-If Helm returns success, the worker verifies that each workload from the release is serving its selected template. The current replica set must report Ready for its current generation.
-If that check fails, the worker restores the previous release and checks that it serves again. If this was the first install, the worker uninstalls it. The operation reports the original failure and any rollback or cleanup failure.
-Committed migrations remain installed. Application developers choose schema compatibility and migrate forward if the restored code cannot use the migrated schema. See [Application schema changes](../application-schema-changes.md).
+The worker starts the Helm upgrade only if at least 120 seconds remain in the Job.
+The upgrade and readiness check share at most half of the remaining time. The worker reserves time for recovery and for reporting the result.
+Helm uses the upgrade timeout for its own rollback.
+The worker sets a separate process deadline that allows time for Helm to start, upgrade, roll back, and exit.
 Environment apply refuses unfinished runs in the selected application.
 When the env file omits an app, `wamn env apply` stops its release and marks the app inactive.
 The app keeps its data. Add it back to the file and apply again to reactivate it.
 Run `wamn deploy` to serve the app again.
 Project deactivation checks all apps in the project env unless you pass `--data`.
+When the worker deletes a Kubernetes object directly, the request has a 10-second deadline.
+If the worker waits for the object to disappear, it waits up to two minutes.
+Both steps end early if the Job needs time to report its result.
 If the lifecycle lock session fails, the operation stops and returns an error.
+
+### Recover after a failed deploy
+
+If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
+If Helm reports success, the worker waits for each WorkloadDeployment to report Ready. Its current replica set must carry the selected package digest and content revision.
+The replica set must report Ready for its own generation.
+If this check fails after an upgrade, the worker rolls back to the previous Helm revision and checks readiness for that revision.
+After the restored workloads pass the check, the worker reports the deploy as failed and rolled back.
+If the check fails after a first install, the worker uninstalls the release and reports the deploy as failed.
+
+Committed migrations remain installed.
+If the restored code cannot use the migrated schema, publish and deploy a corrective migration. [Application schema changes](../application-schema-changes.md)
 
 ### Select SQL independently
 
@@ -476,7 +565,7 @@ An environment name or explicit `reset` mode grants no authority to discard data
 Editing the mode alone executes no SQL and changes no application selection.
 
 Publish the package and save its digest for `wamn schema apply`.
-To use the reset example, pass `--disposable` the first time you apply the environment.
+To use the reset example, set `disposable: true` in the environment file and apply it.
 
 ```bash
 wamn build apps/platform_fixture
@@ -537,32 +626,32 @@ Session advisory locks exclude concurrent schema operations across commits.
 ## Existing application operations
 
 Use an explicitly selected cluster, namespace, and environment for the commands below.
-[Repository delivery commands](delivery.md) describe the publication and release-selection interfaces.
 [Components](../architecture/components.md) defines their artifact boundary.
 
 ### Project integrations and environment connections
 
 Set `WAMN_CONTROL_URL` to the control host URL for the organization.
 Set `WAMN_TOKEN` to a session token with project administrator authority.
-Create an integration request in `/private/integration.json`:
 
-```json
-{"project":"fixture","name":"orders-api","integration_type":"http","auth_type":"api_key"}
-```
+To list the platform integration types, save `{"project":"fixture"}` in `/private/project.json`.
+Run `wamn integration-type list --file /private/project.json`.
 
-Write the integration:
+To list external systems, save `{"project":"fixture","env":"dev"}` in `/private/environment.json`.
+Run `wamn external-system list --file /private/environment.json`.
+To create an external system, save `{"project":"fixture","env":"dev","name":"orders"}` in `/private/external-system.json`.
+Run `wamn external-system write --file /private/external-system.json`.
+To remove that external system, run `wamn external-system delete --file /private/external-system.json`.
+Control refuses deletion while another record references the external system.
 
-```bash
-wamn integration write --file /private/integration.json
-```
-
-Create its environment request in `/private/connection.json`:
+Create the connection request in `/private/connection.json`:
 
 ```json
 {
   "project":"fixture",
   "env":"dev",
   "name":"orders-api",
+  "integration_type":"http",
+  "auth_type":"api_key",
   "parameters":{
     "primary-authority":"https://upstream.example",
     "tls-verification":"verify-authority",
@@ -583,10 +672,17 @@ Restrict access to the credential file:
 chmod 600 /private/credential.json
 ```
 
-For authentication types other than `oauth2_authorization_code`, test the candidate before the first write:
+Write the connection with its first credential:
 
 ```bash
-wamn connection test --file /private/connection.json --credential-file /private/credential.json
+wamn connection write --file /private/connection.json --credential-file /private/credential.json
+```
+
+For authentication types other than `oauth2_authorization_code`, test the connection after the first write.
+Copy the project, environment, name, and parameters into `/private/connection-test.json`.
+
+```bash
+wamn connection test --file /private/connection-test.json
 ```
 
 The command uses project administrator authority and answers `{"ok":true}` or `{"ok":false,"error":"..."}`.
@@ -596,21 +692,16 @@ An optional integer `version` in the request selects a published version.
 Without it, control uses the version pinned in the environment.
 If the connection has no environment pin, control uses the latest published version.
 If you omit `--credential-file`, the host uses the existing credential when one exists.
-Candidate parameters must pass the same rules as a connection write, including immutable fields and live versions.
+Candidate parameters follow the connection write rules for immutable fields and live versions.
 
 An HTTP candidate needs an HTTPS authority and `tls-verification` set to `verify-authority`.
 Responses 401, 403 and 5xx fail with their status as the error. Other HTTP responses are healthy.
+An `oauth2_authorization_code` candidate returns `needs an authorized token`.
 The control host needs its existing component registry configuration for wasm and native candidates.
 Registry, GCS and KMS share the pod metadata token service.
 The service refreshes tokens thirty seconds before expiry. It reads no local Google credential file.
 
-Write the connection with its first credential:
-
-```bash
-wamn connection write --file /private/connection.json --credential-file /private/credential.json
-```
-
-For later credential changes, create `/private/target.json` with the project, `env`, and integration name:
+For later credential changes, create `/private/target.json` with the project, `env`, and connection name:
 
 ```json
 {"project":"fixture","env":"dev","name":"orders-api"}
@@ -650,21 +741,22 @@ A replay, an expired state, or a generation change returns an error page.
 After expiry or a generation change, start authorization again.
 A secret-only `set-credential` retains the refresh token and forces refresh with the new secret.
 
-Control saves each new credential version in the shared project Secret before it commits the reference in Postgres.
-If control stops between these steps, the Secret can contain an unused version. A retry writes a fresh version.
+Control encrypts each new credential before it starts the write transaction.
+The transaction saves the credential record, the encrypted value, and the new generation together.
+Control removes a retired value after its replacement generation is five minutes old.
 Connection responses and CLI output include credential creation metadata.
 The baseline schema owns fresh installations.
 
 The control routes use project administrator authority.
-The `external_system.*`, `integration.*`, and `connection.*` routes manage their respective identities.
-The matching `wamn` verbs call these routes with a session token.
+The `external_system.*` and `connection.*` routes manage those records.
+The CLI sends each request to control with the session token.
 Each verb reads its JSON request from `--file`.
-The request names the project, and connection requests also name the environment in `env`.
+The request names the project and environment.
 The first connection write reads the credential value from `--credential-file`, except for authentication type `none`.
 `connection set-credential` reads later values from that flag too.
-`wamn connection deactivate --file /private/target.json` refuses new calls, removes the connection's OAuth records, and erases its credential keys from the shared project Secret.
+Run `wamn connection deactivate --file /private/target.json` to refuse new calls.
+The transaction removes the connection's OAuth records and encrypted credential values.
 The connection, its bindings, and its credential and generation history stay.
-If a Secret update fails, the connection stays inactive. Repeat deactivation to finish removing its credential keys.
 `wamn connection activate --file /private/target.json --credential-file /private/new-credential.json` creates a generation with a fresh credential.
 Omit `--credential-file` for authentication type `none`.
 
@@ -675,11 +767,6 @@ The Modbus type declares `wamn:modbus/write@1.0.0` as its write interface.
 Host types use an empty list and enforce the declared mode at run time.
 Environment apply refuses a read requirement that imports a declared write interface.
 
-For an exclusive cloud binding, set `replicas: 1` in the body from `WAMN_RELEASE_HOST_GROUP`.
-Apply refuses another count or a missing key and names the connection.
-The chart default does not satisfy this requirement.
-Local targets are exempt.
-
 ## Deployment ordering
 
 Build and exercise the exact selected source and artifacts before publication.
@@ -688,7 +775,6 @@ Select the relevant tests from [running tests](running-tests.md) and interpret t
 
 Deploy the platform before using the separate application commands.
 Platform deployment owns system initialization, the initial organization, and the identity issuer.
-Do not repeat the removed numbered installer or its initial application pass.
 
 Application publication is independent of the destination database.
 `wamn env apply` provisions shared environment resources.
@@ -700,7 +786,7 @@ Platform deployment performs no application pass.
 The optional `client` field pins an application web artifact: `client = {package = "example", web = "<full web digest>"}`.
 The web digest is `sha256:` and 64 lowercase hexadecimal digits, as `wamn web push` prints it.
 Without `client`, the host serves no application web client, even when the release contains one client package.
-`wamn web upload --web` pulls the artifact by digest from the repository in `--artifact-base` and writes its files to the bucket.
+`wamn web upload --web` pulls the artifact by digest from `<org-origin>/wamn/packages` and writes its files to the bucket.
 The app Service annotation carries the client package and web digest from the revision values.
 
 The same immutable web artifact can serve more than one environment.
@@ -717,7 +803,7 @@ The deployed capture owner sets replican identity from the installed published p
 The development loop reconciles it directly from local source on each activation.
 Captured tables use REPLICA IDENTITY FULL so that events include the old row.
 
-The configure Job reads the replica count and duplicate window from the installed event policy.
+The configure Job uses one stream replica and a 120-second duplicate detection window.
 It compares an existing stream with the source declaration before it starts the reader.
 The release chart scopes application access to the project stream and the `evt.<org>.<env>.<project>.>` subjects. See [broker accounts and retention](../architecture/platform-services.md#events).
 
@@ -751,7 +837,6 @@ Browser sign-in uses the web host over HTTPS.
 For unsafe requests with a session cookie, web accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`.
 If that header is absent, web requires an HTTPS `Origin` that matches the incoming `Host`.
 The bucket must allow reads without credentials.
-Edge deployment remains outside the local platform milestone.
 
 The app HTTP Service carries native files, workflows, and other application calls.
 Web translates `/<project>/<app>/api/files` and `/<project>/<app>/api/flow` to the host paths `/api/<app>/files` and `/api/<app>/flow`.
@@ -771,25 +856,23 @@ A web-only apply changes the bundle and `web`, while `release` stays the same.
 
 - An application never learns a deployment fact at build time. The same static files serve every environment.
 
-Ruled: keep `max-age=10, stale-while-revalidate=60`, because no shared cache stores an authenticated list under option 3.3 A. Revisit them with a measurement from the real deployment.
-
-Ruled: the files under `assets/` carry a content hash in their names, so they are `public, max-age=31536000, immutable`. `index.html` is `no-cache`, so a new release reaches the browser at the next load.
-
 ## Platform UI files
 
 Use [Web upload](web-upload.md#platform-ui) with the artifact digest that the prepared org chart pins in `control.platformUi`.
 The command pulls the artifact from the platform registry and makes sure that its bytes match the digest before any bucket write.
-The default destination is `gs://wamn-dev-web/platform-ui/sha256-<hex>/`.
+Pass the bucket from the installation values with `--bucket`.
+On GCP, use the bucket that `gcp.buckets.web` names.
+The command writes to `platform-ui/sha256-<hex>/` under the specified bucket and optional prefix.
 The chart puts the UI digest and org in the `wamn.dev/web-release` annotation on the control Service.
 The edge selects shared files by that digest and generates the org configuration.
 Deployment needs no source checkout, pnpm installation, or local UI output.
 Kind keeps an empty web bucket and selects no platform UI.
 
 The control root is `https://<org>.<base>`, where `<base>` is the platform chart's `platformDomain`.
-The org chart runs `wamn-control --settings /etc/wamn/control/settings.json platform` in the org namespace.
+The org chart runs `wamn-control platform` in the org namespace.
 The native service has no route guest or application release.
 The control Service selects that Deployment.
-Local platform deployment installs control without a UI upload. GCP integration for public control access remains unfinished.
+Local platform deployment installs control without a UI upload.
 
 The control Service annotation contains the control host and Service address.
 The edge forwards `/api/` to the control Service and `/password/` to the identity password listener.
@@ -804,7 +887,7 @@ The infrastructure chart installs a default TLS ingress controller on non-GCP cl
 The Rust front owns response headers and proxies password requests to identity over HTTPS.
 The CDN caches only what the origin marks as cacheable.
 Set `neg: true` in the edge values. The edge Service then carries the annotation that makes GKE create the network endpoint group.
-The chart renders Kubernetes resources. Edge egress remains open on GCP so the proxy can reach its web bucket. Deployment integration remains unfinished. [Google Cloud prerequisites](gcp.md#cloud-credentials-and-prerequisites)
+The chart renders Kubernetes resources. Edge egress stays open on GCP so that the proxy can reach its web bucket. [Google Cloud prerequisites](gcp.md#cloud-credentials-and-prerequisites)
 The edge keeps `/api` for native file requests and removes it for other API requests.
 It makes sure of the identity certificate, as it does in kind.
 
@@ -842,11 +925,11 @@ Every other role is authored in the project and grants its stable operation refe
 
 Give a role with `wamn grant-role`, and take it away with `wamn revoke-role`.
 Set `WAMN_APP_URL` to the application API base URL, including `/<project>/<app>/api`.
-Both verbs use that URL and the caller's session token.
+Export the caller's session token as `WAMN_TOKEN`.
 The target user is named by principal UUID:
 
 ```bash
-wamn grant-role --host-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
+wamn grant-role --app-url "$WAMN_APP_URL" \
   --user-id <principal UUID> --role <authored role>
 ```
 
@@ -859,12 +942,30 @@ The HTTP owner refuses unknown and disabled users. A grant also refuses a missin
 Service principal email addresses use `<subject>@<platform domain>`.
 Create an API service and its PAT through control with `wamn create-api-service`.
 
+### Project environment membership
+
+Set `WAMN_CONTROL_URL` to the control URL for the org in the environment file.
+Set `WAMN_TOKEN` to a session token for the same org with project administrator authority.
+Set `PRINCIPAL_ID` to the UUID of an active member of the organization.
+Replace `fixture` and `env.yaml` with the target project and environment file.
+To grant membership, run this command.
+
+```bash
+wamn grant-project-env-membership --project fixture --env env.yaml --principal-id "$PRINCIPAL_ID"
+```
+
+To revoke membership, run this command.
+
+```bash
+wamn revoke-project-env-membership --project fixture --env env.yaml --principal-id "$PRINCIPAL_ID"
+```
+
 ### Authored roles
 
 Create an authored role with `wamn create-role`.
 Use `wamn deactivate-role` to suspend its grants and `wamn activate-role` to restore them.
 Deactivation takes effect on the next call and keeps the role's assignments and permissions.
-The verbs take the same host and session arguments as `grant-role`.
+The verbs use the same application URL and session environment variable as `grant-role`.
 The `--role` argument names the role.
 A role name has lowercase letters, digits, and hyphens after the first character, and at most 64 bytes.
 The verbs refuse `admin`.
@@ -872,7 +973,7 @@ The verbs refuse `admin`.
 Select an operation for an authored role with `wamn grant-permission`:
 
 ```bash
-wamn grant-permission --host-url "$WAMN_APP_URL" --token "$WAMN_TOKEN" \
+wamn grant-permission --app-url "$WAMN_APP_URL" \
   --role <role> \
   --operation <package>:<interface>/<operation>
 ```
@@ -903,7 +1004,7 @@ Run this transaction in `psql` on that administrative connection:
 \prompt 'Replacement email: ' replacement_email
 BEGIN;
 SET LOCAL ROLE wamn_system;
-INSERT INTO platform.tx_identity(principal_id, role, application, operation)
+INSERT INTO platform.tx_identity(principal_id, role, app, operation)
 VALUES (:'administrator_id'::uuid, '', '', 'admin:change-email');
 SELECT EXISTS (
     SELECT 1 FROM identity.principal
@@ -944,61 +1045,32 @@ Control membership routes project committed authority into affected application 
 
 The identity Deployment in `platform` reads its database connection from the mounted settings file at startup.
 The chart rolls the Deployment when the settings file changes.
-The readiness probe checks that the database answers and that the issuer has an active signing key.
+The `/readyz` probe succeeds when identity can read the public key set, including during the replacement key delay.
 
-## Platform schema upgrades
+## Platform database initialization
 
-The `provision-system` Job in `platform` initializes an empty system database and applies pending system migrations from the control image.
-Each platform upgrade runs the Job again. It preserves the baseline and skips migrations recorded in SQLx history.
-
-Set `WAMN_CONTROL_URL` and `WAMN_TOKEN` for project SQL operations.
-Supply the environment document with `--env`.
-Control selects its installed chart and pinned worker image. It reads the environment mapping, then starts a Job in that namespace.
-
-```bash
-wamn platform schema diff --target project --env env.yaml
-wamn platform schema apply --target project --env env.yaml
-```
-
-Both commands run the installed immutable `control` image.
-Both read the migration bytes embedded in that image.
-Diff writes no SQL state.
-It reports installed and pending SQLx versions, checksums, and missing files.
-If the image lacks an applied file, apply refuses.
-Each transactional file commits with its SQLx history row.
-A later failure keeps earlier commits.
-Files that begin with `-- no-transaction` need safe retries after partial execution.
-
-Control reads the environment's recorded database instance and installed connection projection.
-The SQL Job runs as `wamn-env` and uses each project's migration login.
-The platform owner roles stay `NOLOGIN`. Migration logins inherit their privileges through membership.
-Platform migration execution refuses administrator sessions.
-
-The Job holds one exclusive environment lock for the whole operation.
-It visits each project in file order and stops on the first error.
-It changes WAMN substrate SQL and `platform._sqlx_migrations` in each selected project database.
-Application tables, rows, code selections, Helm releases, and other environments stay unchanged.
-The operation runs no environment provisioning or application activation.
-
-Fresh environment provisioning installs the catalog and project substrate, then runs every embedded project migration.
-Repeated provisioning runs no pending migration.
-If execution stops, the error reports completed and remaining files.
-Resume with `wamn platform schema apply --target project --env env.yaml` with the same installed worker image.
-Application package migrations keep their own streams.
+The `wamn-system-sql` Job runs `provision-system` in the `platform` namespace. It installs the control store on an empty system database.
+Helm runs the Job before platform install and upgrade. Helm deletes the previous Job before it creates the next one.
+The Job configures grants and records the platform domain. It uses the infrastructure release's `wamn-system-sql` ConfigMap and database certificates.
+Org and environment provisioning use the same ConfigMap after the Job completes.
+Environment provisioning installs the catalog and project schemas in each new project database.
 
 ## Rollback and maintenance
 
 Use `wamn rollback APP --revision N --env env.yaml` to restore the content of revision N.
-Without `--revision`, the worker finds the newest earlier deploy. It skips revisions that record a rollback.
-If no older deploy exists, the command reports the current content revision and refuses.
-The worker refuses revisions whose application Service lacks the route annotation.
-It reads the target package digest from Helm, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
-Before reporting success, the worker verifies that the restored templates are serving. The Helm command and the readiness check share the rollback phase budget within the Job deadline.
+Without `--revision`, the worker selects the revision before the latest one in Helm history.
+If that revision is absent, the command fails.
+The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
+It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
+The worker uses the same readiness check as deploy, with the package digest and content revision from the saved manifest.
+The time available for rollback covers Helm and this check. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.
+Choose a revision that works with the installed schema.
 
 The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
-Helm restores the saved manifest when it creates a rollback revision. After a rollback to N, status still reports N.
-Use the same revision numbers with `--revision`.
+Helm restores the saved manifest when it creates a rollback revision.
+Status reports the content revision from the restored annotation.
+If revision 3 restored revision 1, a rollback to revision 3 makes status report revision 1.
 
 Retention runs through its owning library interfaces.
 For backup and recovery, use CloudNativePG backup and recovery on the cluster.
@@ -1008,7 +1080,6 @@ These maintenance verbs do not authorize shared development targets or a new sch
 
 ## Environment apply credentials
 
-Set `WAMN_SYSTEM_ADMIN_URL` to the administrator connection configuration for the ensure phase.
 CloudNativePG declares the restricted apply login. The platform SQL Job grants its system database privileges.
 The installer supplies that public apply connection object in the native control configuration.
 The other apply phases use the restricted credential from the worker's database volume.
@@ -1020,15 +1091,17 @@ Before you replace a signing root, plan a coordinated rollout.
 Include trust bundle updates, leaf certificate reissuance, and restarts for clients that load trust at startup.
 
 Runtime pools, OAuth transactions, and resource leases use SQLx with verified TLS.
-Component configuration names the database host, port, database, login, login Secret, and CNPG CA Secret.
+Component configuration names the database host, port, database, login Secret, and server CA source.
+Control reads its system database username from the mounted Secret. Other clients get the username from their configuration.
 The login and CA Secrets live in the consumer’s namespace. Shared identity, the platform SQL Job, and the org provisioning Jobs mount them in `platform`. Hosts and CDC readers mount their database credentials in the environment namespace. Control mounts its system login in the org namespace and reads project logins through Kubernetes.
 Operation workers copy the selected Secret keys to a memory-backed volume as the database names become known.
-The database client reads `ca.crt` from `/etc/wamn/db/<login-secret>/` to verify the server.
+The database client uses `ca.crt` from the login directory to validate the server certificate.
+The chart puts the credential mount path in the process settings. Operation workers use `/etc/wamn/db`.
 For a password login, the client reads `username` and `password` from that directory.
-It makes sure that the username matches the configured login.
+The client makes sure that the mounted username matches the username that it uses to connect.
 For project logins and platform logins on the system database, SQLx reads `tls.crt` and `tls.key` on each new connection. PostgreSQL matches the certificate's common name to the configured login.
-The namespaced system database issuer signs the platform certificates. The platform SQL Job mounts separate certificates for `postgres` and its restricted migration login. Org provisioning Jobs mount only the `postgres` certificate.
-Project clients use `ca.crt` from the CloudNativePG server CA Secret to verify the server.
+The namespaced system database issuer signs the platform certificates. The platform SQL Job and org provisioning Jobs mount the `postgres` certificate.
+Project clients use `ca.crt` from their login Secret to verify the server.
 Explicit operator connection strings must name a readable CA file through `sslrootcert`.
 The database hostname must match the server certificate.
 The provisioned CNPG clusters accept client connections only over TLS.
@@ -1039,40 +1112,30 @@ Org network policies deny ingress and egress by default.
 `wamn org create` finds the API server destinations and copies `registryEgress` from `wamn-org-inputs` into `networkPolicy.registry`.
 The registry rules allow control, the environment worker, and hosts to reach those CIDR blocks and TCP ports.
 The environment and project charts allow connections to their host group and database. The edge accepts ingress from Traefik on installations that use Traefik.
-The platform chart denies ingress by default and allows the specific callers of shared services.
+The infrastructure chart denies ingress by default in `platform` and allows traffic to the system database and its operators.
+The platform chart allows specific callers of its shared services.
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
-The rule excludes fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
+The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 
-## Kubernetes credentials
+## Connection credentials
 
-The project chart creates an empty `wamn-credential-<org>--<env>--<project>` Secret with one key per credential UUID.
-Control reads and patches that Secret by name in the recorded environment namespace. Each merge patch updates one credential key and the labels control owns.
-Use Helm server-side apply for the project chart so the Secret keeps its credential keys on upgrade.
-Helm retains the Secret during uninstall.
-The database stores the Secret name and entry name as a `k8s` reference.
-File-backed credential storage and `WAMN_CREDENTIAL_DIR` are removed.
-Deployed hosts use their in-cluster ServiceAccount to read the Secret by name.
-Each host process shares one reader, which caches successful reads by project coordinate and credential UUID.
-Concurrent misses share one API request. An HTTP API response of 401 or 403 refreshes the credential before one retry.
-Environment teardown deletes the Secret for each project release in that environment.
-Local development hosts have no connection credential store.
-A credential read returns `no credential store in local mode` and logs that reason.
-Local startup still provisions the disposable databases and starts identity, control and web services.
-Those processes use explicit operator connection URLs with verified TLS.
-They do not supply a local connection credential store.
-Identity login uses the org audience `urn:wamn:org:<org>`.
-The identity Deployment mounts the system login and CA certificate.
+The project database stores encrypted connection values in `platform.credential_value`.
+Control and the host use the same encryption provider as OAuth tokens.
+The provider uses a local key or Cloud KMS to protect each value's data key.
+If the environment has no available key, control returns `credential_key_unavailable`.
+The project platform login can read, insert, and delete values. Guest SQL cannot access the table.
 
-The environment chart renders a settings ConfigMap for each host group using the endpoints from the org control settings.
-Hosts and control derive the JWKS URL and org audience, and read the public platform identity CA from the org's `identity-ca` ConfigMap. Control sends identity a projected service account token for the `wamn-identity` audience.
-
+The host uses cached credentials for active connections.
+On a cache miss, concurrent calls share a read and decryption of the encrypted value.
+After an integration returns HTTP 401 or 403, the host refreshes the credential before one retry.
 The HTTP interface keeps its `credential-unavailable` result.
 
-Control passes the credential Secret name and environment coordinates to its `KubernetesStore`. [Control credential store](../../services/control/src/connections/credentials.rs)
-The store uses `wamn-kubernetes-client` to read and update the Secret.
-Separate credential keys can change independently. The project chart must create the Secret before control writes credentials.
+The environment chart renders a settings ConfigMap for each host group using the endpoints from the org control settings.
+Hosts and control derive the JWKS URL and org audience from those settings.
+They read the public identity CA from the org's `identity-ca` ConfigMap.
+Control sends identity a projected service account token for the `wamn-identity` audience.
 
 NATS runs in operator mode and authenticates clients with user JWTs.
 Identity signs the `PLATFORM` account and one account for each environment. [NATS accounts](../architecture/platform-services.md#events)
@@ -1083,8 +1146,10 @@ Identity prunes system transaction identities in its one-minute maintenance loop
 It calls `platform.prune_tx_identity()` with a five-second statement timeout and logs any error.
 
 Each org's control service removes expired project transaction identities every minute in a separate task.
+The same transaction removes retired connection credential values.
 Maintenance runs do not overlap. For each project database, connection and cleanup share a five-second limit.
 The same task then has five seconds to copy current authority from the system database.
+After that, it gives [record history and write log pruning](../architecture/data-access.md#retention-task) five seconds on the same project connection.
 It logs a failed target and proceeds to the next project database.
 Shutdown cancels the task before the service drains HTTP connections.
 It connects to each configured project as `wamn_platform_login`.

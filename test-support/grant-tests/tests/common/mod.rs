@@ -90,7 +90,7 @@ SELECT format('CREATE TRIGGER wamn_grant_probe BEFORE UPDATE ON %s FOR EACH ROW 
   FROM relation WHERE relkind IN ('r', 'p') AND NOT has_table_privilege($1::name, oid, 'TRIGGER')
 UNION ALL
 SELECT format('SELECT nextval(%L::regclass)', name) FROM relation
- -- CASE orders the checks: has_sequence_privilege refuses a relation of another kind.
+ -- CASE calls has_sequence_privilege only for sequences.
  WHERE CASE WHEN relkind = 'S' THEN NOT has_sequence_privilege($1::name, oid, 'USAGE')
                                      AND NOT has_sequence_privilege($1::name, oid, 'UPDATE') END
 UNION ALL
@@ -185,7 +185,7 @@ pub async fn assert_refused(
 
 /// The actions outside the effective privileges of `role` in the database of `admin`.
 ///
-/// The set is empty for a role that owns every object, such as the system migration login.
+/// The set is empty for a role that owns every object.
 pub async fn refused_actions(admin: &mut PgConnection, role: &str) -> Result<Vec<String>> {
     let sql = REFUSED_ACTIONS_SQL
         .replace("SCHEMA_FUNCTION", SCHEMA_FUNCTION)
@@ -196,6 +196,35 @@ pub async fn refused_actions(admin: &mut PgConnection, role: &str) -> Result<Vec
         .fetch_all(&mut *admin)
         .await?;
     Ok(actions)
+}
+
+/// Find the history tables and make sure the database owner owns each one.
+pub async fn history_tables(admin: &mut PgConnection) -> Result<Vec<String>> {
+    let tables: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT format('%I.%I', n.nspname, c.relname),
+                c.relowner = (SELECT datdba FROM pg_catalog.pg_database WHERE datname = current_database())
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p') AND c.relname::text ~ '_history$'",
+    )
+    .fetch_all(admin)
+    .await?;
+    ensure!(!tables.is_empty(), "the database has no history tables");
+    tables
+        .into_iter()
+        .map(|(table, owned)| {
+            ensure!(owned, "the database owner does not own {table}");
+            Ok(table)
+        })
+        .collect()
+}
+
+/// Try every column that the history log normally supplies, including old column grants.
+pub fn history_insert(table: &str) -> String {
+    format!(
+        "INSERT INTO {table} (row_key, type, operation, changed_by, changed_at, \
+         transaction_id, before, after) \
+         VALUES ('{{}}', 'insert', 'admin:grant-test', uuidv7(), now(), 1, '{{}}', '{{}}')"
+    )
 }
 
 /// Check the refusals that the catalog alone shows for `role`. It may reference no table
@@ -387,23 +416,22 @@ pub async fn mapped_logins_reached(admin: &mut PgConnection, role: &str) -> Resu
 
 /// Every login mapped to a principal is restricted and maps to a platform component.
 pub async fn assert_mapped_logins_are_platform_components(admin: &mut PgConnection) -> Result<()> {
-    let rows: Vec<(String, sqlx::types::Uuid, bool)> = sqlx::query_as(
+    let rows: Vec<(String, sqlx::types::Uuid, bool, bool)> = sqlx::query_as(
         "SELECT p.login::text, p.principal_id,
-                NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication),
+                EXISTS (SELECT FROM platform.\"user\" WHERE id = p.principal_id AND type = 'platform')
            FROM platform.login_principal p JOIN pg_catalog.pg_roles r ON r.rolname = p.login",
     )
     .fetch_all(&mut *admin)
     .await?;
     ensure!(!rows.is_empty(), "the install maps no login to a principal");
-    for (login, principal, restricted) in rows {
+    for (login, principal, restricted, is_platform) in rows {
         ensure!(
             restricted,
             "mapped login {login} can bypass database privileges"
         );
         ensure!(
-            wamn_identity_protocol::PlatformComponent::ALL
-                .into_iter()
-                .any(|component| sqlx::types::Uuid::from(component.principal_id()) == principal),
+            is_platform,
             "{login} maps to an unknown principal {principal}"
         );
     }
@@ -411,20 +439,32 @@ pub async fn assert_mapped_logins_are_platform_components(admin: &mut PgConnecti
 }
 
 /// A role with only PUBLIC access executes no security definer.
+/// The database owner owns each product definer, which uses only pg_catalog
+/// in its search path and gives no other role a grant option.
 pub async fn assert_public_executes_no_definer(admin: &mut PgConnection) -> Result<usize> {
     const PUBLIC_ONLY: &str = "wamn_public_probe";
     execute(admin, &format!("CREATE ROLE {PUBLIC_ONLY} NOLOGIN")).await?;
-    let executable: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p
+    let sql = "SELECT p.oid::regprocedure::text FROM pg_catalog.pg_proc p
            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-          WHERE {USER_SCHEMA} AND p.prosecdef AND has_function_privilege($1::name, p.oid, 'EXECUTE')"
-    )))
-    .bind(PUBLIC_ONLY)
-    .fetch_all(&mut *admin)
-    .await?;
+          WHERE USER_SCHEMA AND p.prosecdef
+            AND (has_function_privilege($1::name, p.oid, 'EXECUTE')
+                 OR (SCHEMA_FUNCTION
+                    AND (p.proowner <> (SELECT datdba FROM pg_catalog.pg_database
+                                         WHERE datname = current_database())
+                         OR NOT EXISTS (SELECT FROM pg_catalog.pg_options_to_table(p.proconfig)
+                                         WHERE option_name = 'search_path'
+                                           AND option_value = 'pg_catalog')
+                         OR EXISTS (SELECT FROM pg_catalog.aclexplode(p.proacl) a
+                                     WHERE a.grantee <> p.proowner AND a.is_grantable))))"
+        .replace("SCHEMA_FUNCTION", SCHEMA_FUNCTION)
+        .replace("USER_SCHEMA", USER_SCHEMA);
+    let violations: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(PUBLIC_ONLY)
+        .fetch_all(&mut *admin)
+        .await?;
     ensure!(
-        executable.is_empty(),
-        "PUBLIC executes security definers: {executable:?}"
+        violations.is_empty(),
+        "security definers expose authority: {violations:?}"
     );
     let actions = refused_actions(admin, PUBLIC_ONLY).await?;
     execute(admin, &format!("SET ROLE {PUBLIC_ONLY}")).await?;

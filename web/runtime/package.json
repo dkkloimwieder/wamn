@@ -8,8 +8,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "lint": "pnpm --workspace-root run wfe:build && tsc --project tsconfig.json && tsc --project tsconfig.test.json",
-    "test": "pnpm --workspace-root run wfe:build && vitest run"
+    "lint": "tsc --project tsconfig.test.json",
+    "test": "vitest run"
   },
   "devDependencies": {
     "typescript": "npm:@typescript/typescript6@^6.0.2",

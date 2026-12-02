@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 use wamn_envelope::encryption::{Configuration, Envelope};
-use wamn_identity::identity::session_keys::{remove_compromised_session_key, retire_session_keys};
+use wamn_identity::identity::session_keys::remove_compromised_session_key;
 
 use crate::{
     IdentityConfig, IdentityService, IdentityServiceError, connect, nats, serve, tls_config,
@@ -69,12 +69,6 @@ enum Command {
         #[arg(long)]
         kid: String,
     },
-    /// Delete generations whose public retention window has expired.
-    Retire {
-        /// Path to the identity JSON settings file.
-        #[arg(long)]
-        settings: PathBuf,
-    },
 }
 
 impl Settings {
@@ -87,19 +81,19 @@ impl Settings {
     }
 }
 
-/// Run a local command; lifecycle output contains public metadata only.
+/// Run a local command. Removal reports only public metadata.
 pub async fn run(cli: Cli) -> Result<(), IdentityServiceError> {
     let settings = match &cli.command {
-        Command::Serve { settings, .. }
-        | Command::Remove { settings, .. }
-        | Command::Retire { settings } => Settings::read(settings).await?,
+        Command::Serve { settings, .. } | Command::Remove { settings, .. } => {
+            Settings::read(settings).await?
+        }
     };
     let issuer = settings.issuer;
     let database = settings
         .database
         .to_json()
         .map_err(|_| IdentityServiceError::new("encode identity database configuration failed"))?;
-    let mut config = IdentityConfig::new(&issuer, &database)?;
+    let mut config = IdentityConfig::new(&issuer, &database).await?;
     if let Command::Serve { password_port, .. } = cli.command {
         config.nats = settings.nats;
         let config = match settings.mail {
@@ -119,7 +113,7 @@ pub async fn run(cli: Cli) -> Result<(), IdentityServiceError> {
         };
         let envelope = match settings.envelope {
             Configuration::Local => wamn_key::from_file(Path::new(LOCAL_KEY)),
-            configuration @ Configuration::Gcp { .. } => wamn_key::open(&configuration),
+            Configuration::Gcp { project, region } => wamn_key::from_kms(&project, &region),
         }
         .map_err(|_| IdentityServiceError::new("open signing key envelope failed"))?;
         return run_server(config, envelope, password_port).await;
@@ -131,12 +125,6 @@ pub async fn run(cli: Cli) -> Result<(), IdentityServiceError> {
                 .await
                 .map_err(|_| IdentityServiceError::new("remove identity key failed"))?;
             json!({"issuer": issuer, "kid": kid, "removed": removed})
-        }
-        Command::Retire { .. } => {
-            let retired = retire_session_keys(&mut database.client, &issuer)
-                .await
-                .map_err(|_| IdentityServiceError::new("retire identity keys failed"))?;
-            json!({"issuer": issuer, "retired": retired})
         }
         Command::Serve { .. } => unreachable!("serve returned before lifecycle dispatch"),
     };

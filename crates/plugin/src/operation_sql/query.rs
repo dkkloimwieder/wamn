@@ -1,37 +1,36 @@
 //! Stream query results with bounded buffering and a separate completion result.
 
+use std::sync::Arc;
+
 use futures_util::TryStreamExt as _;
+use sqlx::{Row as _, Statement as _};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
-use wamn_app::database::{SqlError, SqlRows, SqlValue};
+use wamn_engine::invocation_scope::InvocationExecution;
+use wamn_postgres::{ConnectionGuard, SqlError, map_pg_error};
 
 use super::transaction::{SharedTxnState, restore_connection};
 use super::values::{PgParam, columns_of, decode_row};
-use wamn_postgres::ConnectionGuard;
-use wamn_postgres::map_pg_error;
+use super::{SqlRows, SqlValue};
 
 const STREAM_BATCH_ROWS: usize = 500;
 
-pub(super) enum QueryTransaction {
-    Operation(SharedTxnState),
-    Dynamic(String),
-}
-
 pub(super) async fn open_stream(
     mut connection: ConnectionGuard,
-    transaction: QueryTransaction,
+    state: SharedTxnState,
+    xid: Arc<str>,
+    execution: InvocationExecution,
     sql: String,
     params: Vec<SqlValue>,
 ) -> Result<SqlRows, SqlError> {
-    use sqlx::Statement as _;
-
     let (opened, started) = oneshot::channel();
     let (rows, mut batches) = mpsc::channel(1);
     let (outcome, finished) = oneshot::channel();
     tokio::spawn(async move {
         let mut opened = Some(opened);
+        let mut outcome_uncertain = false;
         let result = tokio::select! {
-            result = async {
+            result = execution.run(async {
                 let conn = connection.connection();
                 let prepared = sqlx::Executor::prepare(&mut *conn, sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql))).await.map_err(|error| map_pg_error(&error))?;
                 let columns = columns_of(&prepared);
@@ -40,8 +39,7 @@ pub(super) async fn open_stream(
                 for (index, param) in params.iter().enumerate() {
                     query = query.bind(PgParam::prepared(param, &prepared, index));
                 }
-                let stream = query.fetch(&mut *conn);
-                futures_util::pin_mut!(stream);
+                let mut stream = query.fetch(&mut *conn);
                 loop {
                     let permit = rows.reserve().await.map_err(|_| SqlError::ConnectionUnavailable)?;
                     let mut batch = Vec::new();
@@ -52,42 +50,32 @@ pub(super) async fn open_stream(
                     if batch.is_empty() { break; }
                     permit.send(batch);
                 }
+                drop(stream);
+                outcome_uncertain = true;
+                // Qualify both names because the guest can change the search path.
+                let row = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text")
+                    .fetch_one(conn)
+                    .await
+                    .map_err(|error| map_pg_error(&error))?;
+                let current_xid: &str = row.try_get(0).map_err(|error| map_pg_error(&error))?;
+                if current_xid != xid.as_ref() {
+                    return Err(SqlError::closed_transaction());
+                }
+                outcome_uncertain = false;
                 Ok::<_, SqlError>(())
-            } => result,
+            }) => result.unwrap_or_else(|| Err(interrupted_sql_error(&execution))),
             () = rows.closed() => Err(SqlError::ConnectionUnavailable),
         };
-        // Release the connection before resolving completion. The next query,
-        // WAL read or host commit can use it as soon as completion succeeds.
-        let result = match result {
-            Ok(()) => {
-                if let QueryTransaction::Operation(state) = &transaction {
-                    restore_connection(connection, state);
-                    Ok(())
-                } else {
-                    let QueryTransaction::Dynamic(xid) = &transaction else { unreachable!() };
-                    let committed = async {
-                        super::write_log::commit_transaction(connection.connection(), xid, None, None)
-                            .await.map_err(|error| error.source)
-                    }.await;
-                    match committed {
-                        Ok(()) => { connection.repool(); Ok(()) }
-                        Err(error) => {
-                            let _ = outcome.send(Err(anyhow::anyhow!(
-                                "finish dynamic SQL host transaction: {error}"
-                            )));
-                            return;
-                        }
-                    }
-                }
+        // Release the connection before reporting completion.
+        if result.is_ok() {
+            restore_connection(connection, &state);
+        } else {
+            if let Ok(mut state) = state.lock() {
+                state.finished = true;
+                state.outcome_uncertain = outcome_uncertain;
             }
-            Err(error) => {
-                if let QueryTransaction::Operation(state) = &transaction
-                    && let Ok(mut state) = state.lock() {
-                    state.finished = true;
-                }
-                Err(error)
-            }
-        };
+            drop(connection);
+        }
         drop(rows);
         if let Some(opened) = opened { let _ = opened.send(result.map(|()| Vec::new())); }
         else { let _ = outcome.send(Ok(result)); }
@@ -106,4 +94,12 @@ pub(super) async fn open_stream(
                 .unwrap_or(Ok(Err(SqlError::ConnectionUnavailable)))
         }),
     })
+}
+
+pub(super) fn interrupted_sql_error(execution: &InvocationExecution) -> SqlError {
+    if tokio::time::Instant::now() >= execution.deadline() {
+        SqlError::StatementTimeout
+    } else {
+        SqlError::ConnectionUnavailable
+    }
 }

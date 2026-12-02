@@ -1,4 +1,4 @@
-{{- with .Values.cluster }}
+{{- with and (not .Values.deleteData) .Values.cluster }}
 {{- $namespace := include "project.namespace" $ }}
 {{- $database := $.Values.database }}
 {{- $recovery := $.Values.recovery }}
@@ -17,7 +17,7 @@ kind: Cluster
 metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
-  {{- if and (not $recovery) (not $.Values.deleteData) }}
+  {{- if not $recovery }}
   annotations:
     helm.sh/resource-policy: keep
   {{- end }}
@@ -37,6 +37,8 @@ spec:
     size: {{ .storage | quote }}
   {{- if not $recovery }}
   certificates:
+    serverCASecret: {{ include "project.serverCertificate" $name }}
+    serverTLSSecret: {{ include "project.serverCertificate" $name }}
     {{- /* The replication Secret carries the public client CA in ca.crt. */}}
     clientCASecret: {{ include "project.replicationCertificate" $name }}
     replicationTLSSecret: {{ include "project.replicationCertificate" $name }}
@@ -118,7 +120,7 @@ kind: ObjectStore
 metadata:
   name: {{ $name }}-store
   namespace: {{ $namespace }}
-  {{- if and (not $recovery) (not $.Values.deleteData) }}
+  {{- if not $recovery }}
   annotations:
     helm.sh/resource-policy: keep
   {{- end }}

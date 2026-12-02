@@ -1,12 +1,11 @@
 //! Operation identity and transaction authority stored in invocation scopes.
 
 use crate::{OperationTransaction, PgError};
-use wamn_app::session_identity::SessionIdentity;
-pub use wamn_app::session_identity::{valid_runner, valid_schema};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_engine::invocation_scope::InvocationScopes;
 use wamn_event::Causation;
+use wamn_postgres::{SessionIdentity, valid_runner, valid_schema};
 use wamn_registry::DEFAULT_PROJECT;
 
 pub fn validate_context(
@@ -37,8 +36,6 @@ pub struct Authority {
     pub(crate) read: bool,
 }
 
-impl wamn_app::invocation_authority::InvocationAuthority for Authority {}
-
 /// Register the project_env_key identity for a component id from workload bind.
 pub(crate) fn set_project_env_key(
     scopes: &InvocationScopes,
@@ -67,11 +64,10 @@ pub fn set_project(
     scopes: &InvocationScopes,
     component_id: &str,
     project: &wamn_registry::ProjectId,
-) -> anyhow::Result<()> {
+) {
     scopes.update::<Authority, _>(component_id, |record| {
         record.identity.project = Some(project.clone());
     });
-    Ok(())
 }
 
 pub(super) fn project_for(
@@ -82,40 +78,6 @@ pub(super) fn project_for(
         .read::<Authority, _>(component_id, |record| record.identity.project.clone())
         .flatten()
         .unwrap_or_else(|| (*DEFAULT_PROJECT).clone())
-}
-
-/// Register the component's schema from the workload's `wamn.schema` setting.
-/// The function validates the schema name before it records it in the component's scope.
-pub fn set_schema(
-    scopes: &InvocationScopes,
-    component_id: &str,
-    schema: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        valid_schema(schema),
-        "invalid schema {schema:?}: 1-63 chars of [A-Za-z0-9_] starting with a letter/underscore required"
-    );
-    scopes.update::<Authority, _>(component_id, |record| {
-        record.identity.schema = Some(schema.to_string());
-    });
-    Ok(())
-}
-
-/// Register the durable queue lease owner for a component id.
-/// Each transaction records it in the protected caller identity.
-pub fn set_runner(
-    scopes: &InvocationScopes,
-    component_id: &str,
-    runner: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        valid_runner(runner),
-        "invalid runner owner {runner:?}: 1-128 chars of [A-Za-z0-9_-] required"
-    );
-    scopes.update::<Authority, _>(component_id, |record| {
-        record.identity.runner = Some(runner.to_string());
-    });
-    Ok(())
 }
 
 pub(super) fn current_run_for(scopes: &InvocationScopes, component_id: &str) -> Option<Causation> {
@@ -133,15 +95,9 @@ pub fn invocation(scopes: &InvocationScopes, component_id: &str) -> Option<Conne
     crate::invocation::invocation(scopes, component_id)
 }
 
-/// Read back the identity set one component id currently resolves to.
+/// Look up the session identity by the supplied invocation scope ID.
 ///
-/// `None` is the base denial policy: no project_env_key is bound, so
-/// [`require_sql_identity`] refuses every call made under
-/// this id. That is what an idle, never-acquired execution instance must
-/// report, and it is the read half of the checkout-identity seam — the pair
-/// this and what [`crate::invocation::AuthorizedInvocation::enter`] writes
-/// is what lets a test assert that two concurrent acquisitions never share
-/// one identity.
+/// Return `None` if the scope has no identity with a project environment key.
 pub fn session_identity(scopes: &InvocationScopes, component_id: &str) -> Option<SessionIdentity> {
     scopes
         .read::<Authority, _>(component_id, |record| record.identity.clone())
@@ -195,7 +151,9 @@ pub fn bind_operation_transaction(
 
 /// Drop the binding of `scope`. The transaction stays open for its owner.
 pub fn revoke_operation_transaction(scopes: &InvocationScopes, scope: &str) {
-    scopes.update_existing::<Authority, _>(scope, |record| record.transaction = None);
+    let transaction =
+        scopes.update_existing::<Authority, _>(scope, |record| record.transaction.take());
+    drop(transaction);
 }
 
 pub(super) fn operation_transaction_for(

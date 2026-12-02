@@ -4,21 +4,17 @@ import { FieldError, Input } from "@wfe/components/fields";
 import { createForm, type FormContext } from "@wfe/form";
 import { FormView, type CustomFieldProps, type FormDescription } from "@wfe/generator";
 import { emailError } from "./email";
-import { enroll, recover, resetPassword, type SessionOptions } from "@wamn/web-runtime";
+import { enroll, recover, resetPassword } from "@wamn/web-runtime";
 import type { Address } from "./address";
 import { EntryPage, NavigationLink } from "./page";
+import { errorMessage } from "./outcome";
 
 interface IdentityProps {
-  readonly options: SessionOptions;
   readonly address: Address;
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function signInFailed(error: unknown): string {
-  return `Sign in failed: ${message(error)}.`;
+  return `Sign in failed: ${errorMessage(error)}.`;
 }
 
 type Credentials = { email: string; password: string };
@@ -106,7 +102,7 @@ function NewPassword(
         if (!context.signal.aborted) props.address.navigate("/", true);
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: `${props.failed}: ${message(error)}.` } };
+        return { ok: false, errors: { form: `${props.failed}: ${errorMessage(error)}.` } };
       }
     },
   });
@@ -144,7 +140,7 @@ function AcceptInvitation(props: IdentityProps): JSX.Element {
       id="invite"
       missing={split > 0 ? null : "This address holds no invitation code. Open the link in the invitation mail."}
       failed="Sign up failed"
-      submit={(_, password) => enroll(code.slice(0, split), code.slice(split + 1), password, props.options)}
+      submit={(_, password) => enroll(code.slice(0, split), code.slice(split + 1), password)}
     />
   );
 }
@@ -157,7 +153,7 @@ function ResetPassword(props: IdentityProps): JSX.Element {
       id="reset"
       missing={secret === "" ? "This address holds no reset code. Open the link in the reset mail." : null}
       failed="Reset failed"
-      submit={(email, password) => resetPassword(email, secret, password, props.options)}
+      submit={(email, password) => resetPassword(email, secret, password)}
     />
   );
 }
@@ -172,10 +168,10 @@ function RecoverPassword(props: IdentityProps): JSX.Element {
     validate: (snapshot) => ({ fields: { email: emailError(snapshot.email) } }),
     onSubmit: async (snapshot) => {
       try {
-        await recover(snapshot.email, props.options);
+        await recover(snapshot.email);
         return { ok: true };
       } catch (error) {
-        return { ok: false, errors: { form: `Recovery failed: ${message(error)}.` } };
+        return { ok: false, errors: { form: `Recovery failed: ${errorMessage(error)}.` } };
       }
     },
   });

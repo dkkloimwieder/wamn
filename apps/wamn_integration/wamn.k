@@ -1,18 +1,19 @@
 import manifest
 
 manifest.Package {
-    package = {id = "wamn_integration", version = "0.1.1"}
-    required_platform_policy_contract = {id = "wamn_integration_data_access", state = "satisfied"}
+    package = {id = "wamn_integration", version = "0.1.2"}
     models = {
         setting = manifest.Model("setting", "wamn_integration") {
             table = "setting"
             owner = "wamn_integration"
+            default_sort = {field = "key", direction = "ascending"}
             audit_log = {columns = []}
             operations = {}
         }
         log = manifest.Model("log", "wamn_integration") {
             table = "log"
             owner = "wamn_integration"
+            default_sort = {field = "recorded_at", direction = "ascending"}
             audit_log = {columns = []}
             operations = {}
         }
@@ -46,7 +47,7 @@ manifest.Package {
                 key = "idempotency_key"
             }
             statements = {
-                append_log = {fetch = "optional_one", binds = ["delivery_id", "record_id", "outcome", "detail"]}
+                append_log = {fetch = "optional_one", binds = ["delivery_id", "record_id"]}
             }
         }
     }
