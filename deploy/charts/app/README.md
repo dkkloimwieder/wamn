@@ -20,7 +20,12 @@ It uses that configuration to check enabled workflows before it runs Helm rollba
 Application upgrades and rollbacks use `--wait=watcher`. The environment worker Role grants `list` and `watch` on the non-Secret resources the watcher observes.
 Application upgrades also use `--rollback-on-failure`. Automatic and manual rollback both keep committed SQL migrations.
 A revision selected for explicit rollback must include a mounted app route on its HTTP Service.
-After Helm reports success, the worker checks the current replica set for the selected package digest and content revision. The worker Role grants `get` on WorkloadReplicaSets for this check.
+
+After Helm reports success, each WorkloadDeployment must report Ready. Its current replica set must carry the selected package digest and content revision.
+The replica set must also report Ready for its own generation. The worker Role grants `get` on WorkloadReplicaSets for this check.
+If the check fails after an upgrade, the worker rolls back to the previous Helm revision. It checks the restored release before reporting the rollback.
+If the check fails after a first install, the worker uninstalls the release and reports the failure.
+
 At the start of a deploy or rollback, the worker recovers pending Helm releases. It uninstalls an interrupted first install and lets Helm select the previous revision for other pending releases.
 
 Deploy uses the `workflow` NATS binding for the workflow service.

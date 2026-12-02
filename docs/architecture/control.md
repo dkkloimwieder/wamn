@@ -74,7 +74,11 @@ Environment apply and project deactivation use `wamn-env`.
 Control submits one Job for each project operation.
 The Job holds the environment lifecycle lock on its system database session. It runs the SQL, Helm, and reader steps under that lock.
 The Job name identifies the operation. The Job records its outcome before it releases the lock.
-On failure, committed SQL and completed Helm steps stay applied. The normal retry or rollback procedure applies.
+
+On failure, committed SQL stays applied.
+If the readiness check fails after an application upgrade, `helm::upgrade` rolls back to the previous release.
+If the check fails after a first install, it uninstalls the release.
+Other completed Helm steps stay applied. The normal retry or rollback procedure applies.
 
 Workers select managed database logins from the project placement and write their ServiceAccount kubeconfig under `/work`.
 They fetch the named Secrets in the environment namespace and write the login files and the server's `ca.crt` to `/etc/wamn/db/<login-secret>/` in memory.

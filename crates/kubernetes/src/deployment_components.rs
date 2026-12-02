@@ -89,7 +89,7 @@ pub(crate) async fn check_app_replica_sets(
         'retry: loop {
             for workload in &expected {
                 if let Some(reason) =
-                    app_replica_set_pending(&deployments, &replica_sets, workload).await?
+                    read_app_replica_set(&deployments, &replica_sets, workload).await?
                 {
                     pending = reason;
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -109,7 +109,7 @@ pub(crate) async fn check_app_replica_sets(
     })?
 }
 
-async fn app_replica_set_pending(
+async fn read_app_replica_set(
     deployments: &Api<DynamicObject>,
     replica_sets: &Api<DynamicObject>,
     workload: &Value,
@@ -139,10 +139,24 @@ async fn app_replica_set_pending(
             "current replica set {current} for workload {name} is absent"
         )));
     };
+    app_replica_set_pending(workload, &deployment, &replica_set)
+        .with_context(|| format!("check current replica set {current} for workload {name}"))
+        .map(|pending| {
+            pending.map(|reason| {
+                format!("current replica set {current} for workload {name}: {reason}")
+            })
+        })
+}
+
+fn app_replica_set_pending(
+    workload: &Value,
+    deployment: &DynamicObject,
+    replica_set: &DynamicObject,
+) -> anyhow::Result<Option<String>> {
     for key in [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION] {
         let expected = workload["metadata"]["annotations"][key]
             .as_str()
-            .with_context(|| format!("Helm workload {name} has no {key} annotation"))?;
+            .with_context(|| format!("Helm workload has no {key} annotation"))?;
         let actual = replica_set
             .metadata
             .annotations
@@ -150,10 +164,11 @@ async fn app_replica_set_pending(
             .and_then(|values| values.get(key))
             .map(String::as_str);
         if actual != Some(expected) {
-            return Ok(Some(format!(
-                "current replica set {current} for workload {name} has an unexpected {key} annotation"
-            )));
+            return Ok(Some(format!("unexpected {key} annotation")));
         }
+    }
+    if !ready(deployment) {
+        return Ok(Some("workload is not Ready".into()));
     }
     let generation = replica_set
         .metadata
@@ -170,9 +185,7 @@ async fn app_replica_set_pending(
                     && condition["observedGeneration"].as_i64() == Some(generation)
             })
     });
-    Ok((!ready).then(|| {
-        format!("current replica set {current} for workload {name} is not Ready for its generation")
-    }))
+    Ok((!ready).then(|| "replica set is not Ready for its generation".into()))
 }
 
 fn app_workloads(target: &Target, manifest: &[u8]) -> anyhow::Result<Vec<Value>> {
@@ -400,7 +413,7 @@ impl Target {
         helm::app_revision_manifest(self, release, revision).await
     }
 
-    /// Restore an application release and check the current replica set annotations.
+    /// Restore an application release and wait for its workloads to be ready.
     pub async fn rollback(
         &self,
         release: &str,
@@ -542,5 +555,50 @@ impl Target {
             "clusters",
         );
         Ok(request(clusters.get_opt(name)).await?.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn app_readiness_requires_the_selected_replica_set() -> anyhow::Result<()> {
+        let digest = wamn_digest::bytes_sha256(b"application package");
+        let workload = json!({"metadata": {"annotations": {
+            PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "2"
+        }}});
+        let mut deployment: DynamicObject = serde_json::from_value(json!({"status": {
+            "currentReplicaSet": {"name": "old"},
+            "conditions": [{"type": "Ready", "status": "True"}]
+        }}))?;
+        let mut replica_set: DynamicObject = serde_json::from_value(json!({
+            "metadata": {"name": "old", "generation": 3, "annotations": {
+                PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "1"
+            }},
+            "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 3}]}
+        }))?;
+        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+
+        deployment.data["status"]["currentReplicaSet"]["name"] = json!("new");
+        replica_set.metadata.name = Some("new".into());
+        replica_set.metadata.annotations = Some(BTreeMap::from([
+            (PACKAGE_DIGEST_ANNOTATION.into(), digest.to_string()),
+            (RELEASE_REVISION_ANNOTATION.into(), "2".into()),
+        ]));
+        replica_set.metadata.generation = Some(4);
+        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+
+        replica_set.data["status"]["conditions"][0]["observedGeneration"] = json!(4);
+        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_none());
+
+        replica_set.data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+
+        replica_set.data["status"]["conditions"][0]["status"] = json!("True");
+        deployment.data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+        Ok(())
     }
 }

@@ -376,19 +376,56 @@ pub async fn upgrade(
             return Err(source);
         }
     };
-    if let Wait::WatcherUntil { readiness, .. } = wait {
+    if let Wait::WatcherUntil {
+        deadline,
+        readiness,
+    } = wait
+    {
         let candidate =
             serde_json::from_slice::<Value>(&output).context("decode the upgraded Helm release")?;
-        let manifest = candidate["manifest"]
-            .as_str()
-            .context("upgraded Helm release has no manifest")?;
-        check_app_replica_sets(
-            target,
-            name,
-            manifest.as_bytes(),
-            phase_end.min(Instant::now() + readiness),
-        )
-        .await?;
+        let revision = candidate["version"]
+            .as_u64()
+            .filter(|revision| *revision > 0)
+            .context("upgraded Helm release has no revision")?;
+        let checked = async {
+            let manifest = candidate["manifest"]
+                .as_str()
+                .context("upgraded Helm release has no manifest")?;
+            check_app_replica_sets(
+                target,
+                name,
+                manifest.as_bytes(),
+                phase_end.min(Instant::now() + readiness),
+            )
+            .await
+        }
+        .await;
+        if let Err(source) = checked {
+            let recovery = async {
+                if revision == 1 {
+                    return uninstall(target, namespace, name, Wait::DeleteUntil(deadline)).await;
+                }
+                let (previous, manifest) = timeout_at(
+                    deadline - JOB_RESULT_TIME,
+                    app_revision_manifest(target, name, None),
+                )
+                .await
+                .context("deploy Job deadline reached reading the previous Helm revision")??;
+                target
+                    .rollback(name, previous, &manifest, deadline, readiness)
+                    .await
+            }
+            .await;
+            if let Err(error) = recovery {
+                return Err(source.context(format!(
+                    "recover Helm release {namespace}/{name}: {error:#}"
+                )));
+            }
+            if revision == 1 {
+                return Err(source);
+            }
+            return Err(UpgradeRolledBack::new(namespace, name, source).into());
+        }
     }
     Ok(())
 }
@@ -480,15 +517,34 @@ pub(crate) async fn rollback(
     let mut arguments = Vec::new();
     arguments.extend(revision_arg.as_deref().map(OsStr::new));
     arguments.push(OsStr::new("--server-side=true"));
-    let (output, phase_end) =
-        mutation_output(target, namespace, name, "rollback", &arguments, wait).await?;
+    let (helm_wait, check) = if let Some((_, manifest)) = app_revision
+        && let Wait::WatcherUntil {
+            deadline,
+            readiness,
+        } = wait
+    {
+        // Reserve time for the readiness check even if Helm uses its full wait.
+        let check_end = deadline - JOB_RESULT_TIME;
+        let remaining = check_end.saturating_duration_since(Instant::now() + PROCESS_GRACE);
+        (
+            Wait::WatcherUntil {
+                deadline: deadline - readiness.min(remaining / 2),
+                readiness,
+            },
+            Some((manifest, check_end, readiness)),
+        )
+    } else {
+        (wait, None)
+    };
+    let (output, _) =
+        mutation_output(target, namespace, name, "rollback", &arguments, helm_wait).await?;
     stdout(output, operation)?;
-    if let (Some((_, manifest)), Wait::WatcherUntil { readiness, .. }) = (app_revision, wait) {
+    if let Some((manifest, check_end, readiness)) = check {
         check_app_replica_sets(
             target,
             name,
             manifest,
-            phase_end.min(Instant::now() + readiness),
+            check_end.min(Instant::now() + readiness),
         )
         .await?;
     }

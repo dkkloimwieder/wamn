@@ -420,7 +420,7 @@ The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` val
 An application connection alias names a connection from the shared `connections` map.
 Set `revocation_seconds` to an integer from 0 to 60 for the environment.
 Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
-The optional `readiness_budget_seconds` field caps the wait for current replica sets after Helm returns. The wait uses the time left in the Helm phase.
+The optional `readiness_budget_seconds` field caps the readiness wait after Helm returns. The wait also ends when the operation phase ends.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
@@ -530,7 +530,8 @@ It refuses if an enabled workflow calls a sibling or export absent from the cand
 It allows up to 120 seconds for the project database to accept a SQL connection.
 It applies pending SQL and creates the application principals before running `helm upgrade --wait=watcher --rollback-on-failure`.
 The worker starts the Helm upgrade only if at least 120 seconds remain in the Job.
-The upgrade and annotation check share at most half of the remaining time. Helm uses the same timeout for rollback.
+The upgrade and readiness check share at most half of the remaining time. The worker reserves time for recovery and for reporting the result.
+Helm uses the upgrade timeout for its own rollback.
 The worker sets a separate process deadline that allows time for Helm to start, upgrade, roll back, and exit.
 Environment apply refuses unfinished runs in the selected application.
 When the env file omits an app, `wamn env apply` stops its release and marks the app inactive.
@@ -545,8 +546,12 @@ If the lifecycle lock session fails, the operation stops and returns an error.
 ### Recover after a failed deploy
 
 If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
-If Helm reports success, the worker waits for each current replica set to carry the selected package digest and content revision.
-Each replica set must report Ready for its own generation.
+If Helm reports success, the worker waits for each WorkloadDeployment to report Ready. Its current replica set must carry the selected package digest and content revision.
+The replica set must report Ready for its own generation.
+If this check fails after an upgrade, the worker rolls back to the previous Helm revision and checks readiness for that revision.
+After the restored workloads pass the check, the worker reports the deploy as failed and rolled back.
+If the check fails after a first install, the worker uninstalls the release and reports the deploy as failed.
+
 Committed migrations remain installed.
 If the restored code cannot use the migrated schema, publish and deploy a corrective migration. [Application schema changes](../application-schema-changes.md)
 
@@ -1057,8 +1062,8 @@ Without `--revision`, the worker selects the revision before the latest one in H
 If that revision is absent, the command fails.
 The worker refuses revisions whose application Service lacks the route label or a valid route annotation.
 It reads the target package digest from the saved workload manifest, checks enabled workflows, and runs `helm rollback --wait=watcher` under the lifecycle lock.
-The worker waits for each current replica set to match the saved manifest annotations and report Ready for its own generation.
-The wait uses the remaining rollback time. The Helm process deadline also allows time for Helm to start and exit.
+The worker uses the same readiness check as deploy, with the package digest and content revision from the saved manifest.
+The time available for rollback covers Helm and this check. The Helm process deadline also allows time for Helm to start and exit.
 Rollback keeps installed SQL migrations.
 Choose a revision that works with the installed schema.
 
