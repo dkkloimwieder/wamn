@@ -113,7 +113,7 @@ nkeys = "0.4.5"
 boon = "0.6"
 bytes = "1"
 chrono = { version = "0.4", default-features = false }
-croner = "4.0.1"
+croner = "5.0.1"
 clap = "4"
 futures-util = "0.3"
 hex = "0.4"
