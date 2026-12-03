@@ -92,17 +92,35 @@ impl<'r> Decode<'r, sqlx::Postgres> for Numeric {
         if value.format() == PgValueFormat::Text {
             return Ok(Self(value.as_str()?.to_owned()));
         }
-        let special = match value.as_bytes()?.get(4..6) {
-            Some([0xc0, 0]) => Some("NaN"),
-            Some([0xd0, 0]) => Some("Infinity"),
-            Some([0xf0, 0]) => Some("-Infinity"),
-            _ => None,
-        };
-        Ok(Self(match special {
-            Some(value) => value.to_owned(),
-            None => BigDecimal::decode(value)?.to_plain_string(),
-        }))
+        decode_binary_numeric(value.as_bytes()?, || BigDecimal::decode(value)).map(Self)
     }
+}
+
+fn decode_binary_numeric(
+    bytes: &[u8],
+    decode_decimal: impl FnOnce() -> Result<BigDecimal, sqlx::error::BoxDynError>,
+) -> Result<String, sqlx::error::BoxDynError> {
+    // The header contains ndigits, weight, sign, and dscale in network byte order.
+    let &[_, _, _, _, sign_hi, sign_lo, scale_hi, scale_lo, ..] = bytes else {
+        return Err("incomplete PostgreSQL numeric header".into());
+    };
+    let special = match [sign_hi, sign_lo] {
+        [0xc0, 0] => Some("NaN"),
+        [0xd0, 0] => Some("Infinity"),
+        [0xf0, 0] => Some("-Infinity"),
+        _ => None,
+    };
+    if let Some(special) = special {
+        return Ok(special.to_owned());
+    }
+
+    // SQLx derives the scale from the stored groups of four digits.
+    let scale = i64::from(u16::from_be_bytes([scale_hi, scale_lo]));
+    let mut decimal = decode_decimal()?;
+    if decimal.fractional_digit_count() != scale {
+        decimal = decimal.with_scale(scale);
+    }
+    Ok(decimal.to_plain_string())
 }
 
 /// A guest value binds with its native PostgreSQL type.
@@ -214,6 +232,39 @@ impl Encode<'_, sqlx::Postgres> for PgParam<'_> {
                 &value.parse::<uuid::Uuid>()?,
                 buffer,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_numeric_preserves_postgres_text() {
+        // Each fixture contains the four header fields and any base-10000 digits.
+        let cases: &[(&[u16], Option<&str>, &str)] = &[
+            (&[2, 0, 0, 3, 1, 1250], Some("1.1250"), "1.125"),
+            (&[2, 0, 0, 4, 1, 1250], Some("1.1250"), "1.1250"),
+            (&[0, 0, 0, 0], Some("0"), "0"),
+            (&[0, 0, 0, 2], Some("0"), "0.00"),
+            (&[0, 0, 0xc000, 0], None, "NaN"),
+            (&[0, 0, 0xd000, 0], None, "Infinity"),
+            (&[0, 0, 0xf000, 0], None, "-Infinity"),
+            (
+                &[9, 7, 0x4000, 5, 12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1200],
+                Some("-123456789012345678901234567890.1200"),
+                "-123456789012345678901234567890.12000",
+            ),
+        ];
+        for &(fields, decimal, expected) in cases {
+            let bytes: Vec<u8> = fields.iter().flat_map(|field| field.to_be_bytes()).collect();
+            // SQLx keeps PgValueRef construction private. Supply its finite decode result.
+            let text = decode_binary_numeric(&bytes, || {
+                Ok(decimal.expect("expected a finite numeric").parse()?)
+            })
+            .expect("decode binary numeric");
+            assert_eq!(text, expected);
         }
     }
 }
