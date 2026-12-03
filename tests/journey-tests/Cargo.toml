@@ -7,6 +7,7 @@ license.workspace = true
 
 [dev-dependencies]
 wamn-build-output.workspace = true
+wamn-number-pattern.workspace = true
 wamn-package.workspace = true
 url.workspace = true
 anyhow.workspace = true

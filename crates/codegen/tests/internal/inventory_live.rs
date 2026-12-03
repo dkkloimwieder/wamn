@@ -436,21 +436,28 @@ fn copy_migrations(source: &Path, destination: &Path, directory: &str) -> anyhow
 
 fn copy_inventory_source(destination: &Path) -> anyhow::Result<()> {
     let source = inventory_package();
-    for path in [
-        "wamn.k",
-        "component/wit/authored.wit",
-        "component/wit/deps/wamn-inventory-inventory/custom.wit",
-        "query/inventory/current/current.sql",
-        "query/inventory/current/validate_cursor.sql",
-    ] {
-        let input = source.join(path);
-        anyhow::ensure!(input.symlink_metadata()?.is_file(), "{path} must be a regular file");
+    for path in ["wamn.k", "component/wit", "query", "command"] {
         let target = destination.join(path);
         fs::create_dir_all(target.parent().context("generation input needs a directory")?)?;
-        fs::copy(input, target)?;
+        copy_source_entry(&source.join(path), &target)?;
     }
     for directory in ["migrations", "history"] {
         copy_migrations(&source, destination, directory)?;
+    }
+    Ok(())
+}
+
+fn copy_source_entry(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    let file_type = source.symlink_metadata()?.file_type();
+    if file_type.is_dir() {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_source_entry(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else {
+        anyhow::ensure!(file_type.is_file(), "{} must be a regular file", source.display());
+        fs::copy(source, destination)?;
     }
     Ok(())
 }

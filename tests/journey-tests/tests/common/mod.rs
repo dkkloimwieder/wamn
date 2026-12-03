@@ -195,7 +195,7 @@ const CAPACITY: usize = 4;
 pub(crate) const ENV: &str = "dev";
 const PROJECT: &str = "fixture";
 /// The role of the API service that calls the fixture routes.
-const CALLER_ROLE: &str = "route-caller";
+pub(super) const CALLER_ROLE: &str = "route-caller";
 /// How long CloudNativePG takes to apply the observer's pg_hba line.
 const OBSERVER_DEADLINE: Duration = Duration::from_secs(120);
 /// How long foreground deletion can wait for the probe pod to terminate.
@@ -424,7 +424,7 @@ impl App {
     }
 }
 
-fn compiled_manifest(source: &Path) -> anyhow::Result<Vec<u8>> {
+pub(super) fn compiled_manifest(source: &Path) -> anyhow::Result<Vec<u8>> {
     let package = source
         .file_name()
         .and_then(|name| name.to_str())

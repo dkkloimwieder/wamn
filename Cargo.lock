@@ -7039,6 +7039,7 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-kubernetes",
+ "wamn-number-pattern",
  "wamn-package",
  "wamn-platform-install",
  "wamn-registry",

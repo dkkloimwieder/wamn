@@ -209,7 +209,10 @@ manifest.Package {
             field_text = {id = {label = "Inventory Number"}}
             operations: {
                 get: {result = "one", revision_field = "row_version"}
-                query: {result = "page"}
+                query: {
+                    result = "page"
+                    sort = {fields = ["created_at"], directions = ["ascending", "descending"]}
+                }
             }
         }
         inv_trx = manifest.Model("inv_trx", "inv") {
@@ -230,6 +233,34 @@ manifest.Package {
         }
     }
     custom_operations = {
+        "inventory.open" = manifest.Command("inventory.open") {
+            transaction = "explicit_per_input"
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+                envelope = {minimum = 1, maximum = 1}
+                line = {minimum = 1, maximum = 100}
+                labels = {
+                    "reason_id" = {references = {model = "inv_trx_reason"}}
+                    "line[].item_id" = {references = {model = "item"}}
+                    "line[].item_revision_id" = {references = {model = "item_revision"}}
+                    "line[].location_id" = {references = {model = "location"}}
+                    "line[].type_id" = {references = {model = "inventory_type"}}
+                    "line[].status_id" = {references = {model = "inventory_status"}}
+                }
+            }
+            statements = {
+                add_header = {fetch = "optional_one", binds = ["transaction_number", "occurred_at", "reason_id", "memo"]}
+                add_line = {
+                    fetch = "one"
+                    binds = [
+                        "inventory_number", "item_id", "item_revision_id", "location_id", "type_id",
+                        "status_id", "quantity", "transaction_id", "line_number",
+                    ]
+                }
+            }
+        }
         "inventory.current" = manifest.Projection("inventory.current") {
             lists = {key_field = "id"}
             statements = {
@@ -242,4 +273,10 @@ manifest.Package {
         }
     }
     components = {wamn_inventory = {}}
+    routes = {
+        operations = {
+            "inventory.open" = {id = "inventory-open-http", path = "/inventory/open"}
+            "inventory.current" = {id = "inventory-current-http", path = "/inventory/current"}
+        }
+    }
 }

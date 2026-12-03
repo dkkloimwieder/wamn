@@ -9,9 +9,10 @@
 )]
 
 mod current;
+mod open;
 
 mod generated {
-    mod data {
+    pub(super) mod data {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/wamn/wamn_inventory/data/mod.rs"
