@@ -194,7 +194,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
     Ok(())
 }
 
-fn private_directory() -> anyhow::Result<PathBuf> {
+pub(super) fn private_directory() -> anyhow::Result<PathBuf> {
     let path = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(path) => PathBuf::from(path),
         None => std::env::home_dir()
@@ -206,11 +206,18 @@ fn private_directory() -> anyhow::Result<PathBuf> {
         path.is_absolute(),
         "journey private state needs an absolute path"
     );
+    create_private_directory(&path)?;
+    Ok(path)
+}
+
+pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
-        .create(&path)?;
-    let metadata = std::fs::symlink_metadata(&path)?;
+        .create(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
         metadata.is_dir()
             && metadata.mode() & 0o7777 == 0o700
@@ -218,7 +225,7 @@ fn private_directory() -> anyhow::Result<PathBuf> {
         "{} must be a mode 0700 directory owned by the current user",
         path.display()
     );
-    Ok(path)
+    Ok(())
 }
 
 /// Write the bundle's kind values with the registry endpoint.

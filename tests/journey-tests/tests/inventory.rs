@@ -38,6 +38,12 @@ common::journey! {
         exercise_inventory(&mut fresh, &source, &actor, &InventoryRecords::default()).await?;
 
         let previous = previous_inventory_source()?;
+        let previous_migrations = inventory_source_migrations(&previous).await?;
+        let current_migrations = inventory_source_migrations(&source).await?;
+        let expected_new = current_migrations.iter()
+            .filter(|(version, _)| !previous_migrations.contains_key(version))
+            .map(|(version, checksum)| (*version, checksum)).collect::<BTreeMap<_, _>>();
+        ensure!(!expected_new.is_empty(), "the upgrade package must introduce a migration");
 
         let mut upgraded = App::prepare(&previous, APP).await.context("deploy previous inventory")?;
         let (postings, lineage, labels) = post_before_upgrade(&upgraded.routes).await?;
@@ -51,11 +57,14 @@ common::journey! {
         let mut database = upgraded.env.observe().await?;
         let after = applied_inventory_migrations(&upgraded, &mut database).await?;
         assert!(after.starts_with(&before), "upgrade preserves installed migrations");
-        let authored = sqlx::migrate::Migrator::new(source.join("migrations").as_path()).await?;
-        let introduced = after[before.len()..].iter().filter(|(version, ..)| {
-            authored.iter().any(|migration| migration.version == *version)
-        });
-        assert_eq!(introduced.count(), 1, "upgrade applies only the new authored migration");
+        let installed = before.iter().map(|(version, checksum, _)| (*version, checksum))
+            .collect::<BTreeMap<_, _>>();
+        let previous = previous_migrations.iter().map(|(version, checksum)| (*version, checksum))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(installed, previous, "previous install uses the pinned package migrations");
+        let applied_new = after[before.len()..].iter().map(|(version, checksum, _)| (*version, checksum))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(applied_new, expected_new, "upgrade applies exactly the new package migrations");
         assert_eq!(inventory_records(&mut database).await?, baseline);
         assert_reads_after_upgrade(&upgraded.routes, &mut database, &baseline, &postings, &lineage, &labels).await?;
         drop(database);
@@ -112,20 +121,52 @@ async fn applied_inventory_migrations(
     ))).fetch_all(&mut database.connection).await?)
 }
 
+async fn inventory_source_migrations(source: &Path) -> anyhow::Result<BTreeMap<i64, Vec<u8>>> {
+    let migrations = wamn_postgres::package_migrations::migrator(source).await
+        .with_context(|| format!("read migrations from {}", source.display()))?;
+    Ok(migrations.iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| (migration.version, migration.checksum.to_vec()))
+        .collect())
+}
+
 async fn inventory_schema(database: &mut Observed) -> anyhow::Result<Vec<(String, String, String, Value)>> {
     Ok(sqlx::query_as(
         "WITH relations AS (
              SELECT relation.oid, relation.relname::text AS name, relation.relkind, relation.relpersistence,
-                    relation.reloptions
+                    relation.reloptions, relation.relacl, relation.relowner
              FROM pg_catalog.pg_class AS relation
              JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-             WHERE namespace.nspname = 'inv' AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+             WHERE namespace.nspname = 'inv' AND relation.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+         ), app_triggers AS (
+             SELECT relation.name, trigger_row.oid, trigger_row.tgname, trigger_row.tgenabled, trigger_row.tgfoid
+             FROM relations AS relation
+             JOIN pg_catalog.pg_trigger AS trigger_row ON trigger_row.tgrelid = relation.oid
+             WHERE NOT trigger_row.tgisinternal
+         ), app_functions AS (
+             SELECT routine.oid, routine.proowner, routine.proacl, namespace.nspname::text AS schema_name,
+                    routine.proname || '(' || pg_get_function_identity_arguments(routine.oid) || ')' AS signature
+             FROM pg_catalog.pg_proc AS routine
+             JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = routine.pronamespace
+             WHERE routine.prokind IN ('f', 'w')
+               AND (namespace.nspname = 'inv'
+                    OR routine.oid IN (SELECT tgfoid FROM app_triggers))
          ), objects(category, relation_name, object_name, details) AS (
              SELECT 'relation', name, name,
                     jsonb_build_object('type', relkind, 'persistence', relpersistence,
                         'options', ARRAY(SELECT option FROM unnest(reloptions) AS option ORDER BY option),
                         'view', CASE WHEN relkind IN ('v', 'm') THEN pg_get_viewdef(oid, false) END)
              FROM relations
+             WHERE relkind <> 'S'
+             UNION ALL
+             SELECT 'privilege', relation.name,
+                    CASE WHEN entry.grantee = 0 THEN 'PUBLIC'
+                         WHEN entry.grantee = relation.relowner THEN 'owner'
+                         ELSE pg_get_userbyid(entry.grantee)::text END,
+                    jsonb_build_object('grantee_is_owner', entry.grantee = relation.relowner,
+                        'privilege', entry.privilege_type, 'grantable', entry.is_grantable)
+             FROM relations AS relation
+             CROSS JOIN LATERAL aclexplode(relation.relacl) AS entry
              UNION ALL
              SELECT 'column', relation.name, attribute.attname::text,
                     jsonb_build_object('position', attribute.attnum,
@@ -138,7 +179,7 @@ async fn inventory_schema(database: &mut Observed) -> anyhow::Result<Vec<(String
              LEFT JOIN pg_catalog.pg_attrdef AS definition
                  ON definition.adrelid = relation.oid AND definition.adnum = attribute.attnum
              LEFT JOIN pg_catalog.pg_collation AS collation_row ON collation_row.oid = attribute.attcollation
-             WHERE attribute.attnum > 0 AND NOT attribute.attisdropped
+             WHERE relation.relkind <> 'S' AND attribute.attnum > 0 AND NOT attribute.attisdropped
              UNION ALL
              SELECT 'constraint', relation.name, constraint_row.conname::text,
                     jsonb_build_object('type', constraint_row.contype, 'validated', constraint_row.convalidated,
@@ -152,9 +193,45 @@ async fn inventory_schema(database: &mut Observed) -> anyhow::Result<Vec<(String
              FROM relations AS relation
              JOIN pg_catalog.pg_index AS index_row ON index_row.indrelid = relation.oid
              JOIN pg_catalog.pg_class AS index_relation ON index_relation.oid = index_row.indexrelid
+             UNION ALL
+             SELECT 'trigger', name, tgname::text,
+                    jsonb_build_object('enabled', tgenabled, 'definition', pg_get_triggerdef(oid, false))
+             FROM app_triggers
+             UNION ALL
+             SELECT 'function', schema_name, signature, jsonb_build_object('definition', pg_get_functiondef(oid))
+             FROM app_functions
+             UNION ALL
+             SELECT 'function privilege', routine.schema_name, routine.signature,
+                    jsonb_build_object('grantee', CASE WHEN entry.grantee = 0 THEN 'PUBLIC'
+                        WHEN entry.grantee = routine.proowner THEN 'owner'
+                        ELSE pg_get_userbyid(entry.grantee)::text END,
+                        'grantee_is_owner', entry.grantee = routine.proowner,
+                        'privilege', entry.privilege_type, 'grantable', entry.is_grantable)
+             FROM app_functions AS routine
+             CROSS JOIN LATERAL aclexplode(COALESCE(routine.proacl, acldefault('f', routine.proowner))) AS entry
+             UNION ALL
+             SELECT 'sequence', sequence_class.relname::text, sequence_class.relname::text,
+                    jsonb_build_object('type', format_type(sequence.seqtypid, NULL),
+                        'start', sequence.seqstart, 'increment', sequence.seqincrement,
+                        'minimum', sequence.seqmin, 'maximum', sequence.seqmax,
+                        'cache', sequence.seqcache, 'cycle', sequence.seqcycle,
+                        'owner_schema', owner_schema.nspname, 'owner_table', owner_table.relname,
+                        'owner_column', owner_column.attname)
+             FROM pg_catalog.pg_sequence AS sequence
+             JOIN pg_catalog.pg_class AS sequence_class ON sequence_class.oid = sequence.seqrelid
+             JOIN pg_catalog.pg_namespace AS sequence_schema ON sequence_schema.oid = sequence_class.relnamespace
+             LEFT JOIN pg_catalog.pg_depend AS dependency
+                 ON dependency.classid = 'pg_catalog.pg_class'::regclass AND dependency.objid = sequence_class.oid
+                 AND dependency.objsubid = 0 AND dependency.refclassid = 'pg_catalog.pg_class'::regclass
+                 AND dependency.refobjsubid > 0 AND dependency.deptype IN ('a', 'i')
+             LEFT JOIN pg_catalog.pg_class AS owner_table ON owner_table.oid = dependency.refobjid
+             LEFT JOIN pg_catalog.pg_namespace AS owner_schema ON owner_schema.oid = owner_table.relnamespace
+             LEFT JOIN pg_catalog.pg_attribute AS owner_column
+                 ON owner_column.attrelid = owner_table.oid AND owner_column.attnum = dependency.refobjsubid
+             WHERE sequence_schema.nspname = 'inv'
          )
          SELECT category, relation_name, object_name, details
-         FROM objects ORDER BY category, relation_name, object_name",
+         FROM objects ORDER BY category, relation_name, object_name, details",
     ).fetch_all(&mut database.connection).await?)
 }
 
@@ -381,7 +458,7 @@ async fn exercise_inventory(
         (path, &pattern, &all_ids), merge_line_maximum, baseline,
     ).await?;
 
-    exercise_read_permissions(app, source, &manifest, future_id, field(&first, "transaction_id")?).await?;
+    exercise_read_permissions(app, &manifest, future_id, field(&first, "transaction_id")?).await?;
     let stock = read_stock(&app.routes, future_stock).await?;
     assert_denied_adjustment(app, source, &mut database, &stock, &master.reason).await
 }
@@ -1583,12 +1660,10 @@ async fn assert_stored_inventory(
 
 async fn exercise_read_permissions(
     app: &mut App,
-    source: &Path,
     manifest: &Value,
     inventory_id: &str,
     transaction_id: &str,
 ) -> anyhow::Result<()> {
-    let token = common::fixture_operation_tokens(source)?;
     let app_url = app.env.app_api_url(APP)?;
     let inputs = BTreeMap::from([
         ("inventory.current", json!({"id": inventory_id})),
@@ -1596,40 +1671,75 @@ async fn exercise_read_permissions(
         ("inventory.transaction", json!({"transaction_id": transaction_id})),
         ("inventory.trace", json!({"inventory_id": inventory_id, "direction": "forward"})),
     ]);
-    let reads = manifest["custom_operations"].as_object().context("authored operations")?.iter()
-        .filter(|(_, operation)| operation["type"] == "projection")
-        .map(|(name, _)| {
-            let path = field(&manifest["routes"]["operations"][name], "path")?;
-            let input = inputs.get(name.as_str()).with_context(|| format!("missing permission test input for {name}"))?;
-            Ok((name.as_str(), path, input))
-        }).collect::<anyhow::Result<Vec<_>>>()?;
-    assert!(!reads.is_empty(), "the manifest declares authored reads");
+    let operations = manifest["compiled_operations"].as_object().context("compiled operations")?;
+    let routes = manifest["deploy"]["routes"].as_object().context("deployed routes")?;
+    let http_paths = |operation: &str| -> anyhow::Result<Vec<&str>> {
+        let paths = routes.values().filter(|route| {
+            route["definition"]["type"] == "http" && route["registered-operation"] == operation
+        }).map(|route| field(&route["definition"]["route"], "path"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure!(!paths.is_empty(), "missing HTTP routes for {operation}");
+        Ok(paths)
+    };
+    let mut reads = Vec::new();
+    for (name, compiled) in operations {
+        let operation = &compiled["operation"];
+        let read_type = field(operation, "type")?;
+        let input = match read_type {
+            "projection" => inputs.get(name.as_str())
+                .with_context(|| format!("missing permission test input for {name}"))?.clone(),
+            "query" => json!({}),
+            "get" => {
+                let (model, _) = name.rsplit_once('.').context("generated get names its model")?;
+                let query = operations.get(&format!("{model}.query"))
+                    .with_context(|| format!("missing query to find an ID for {name}"))?;
+                let query_paths = http_paths(field(&query["operation"], "operation")?)?;
+                let page = read_value(&app.routes, query_paths[0], &json!({})).await?;
+                let id = rows(&page, "item")?.first().and_then(|row| row.get("id"))
+                    .filter(|id| !id.is_null()).with_context(|| format!("missing fixture ID for {name}"))?;
+                json!({"id": id})
+            }
+            _ => continue,
+        };
+        let (model, _) = name.rsplit_once('.').context("a read names its model or interface")?;
+        ensure!(
+            !matches!(model, "inv_trx" | "inv_trx_line"),
+            "ledger model exposes a direct read: {name}",
+        );
+        let operation = field(operation, "operation")?;
+        let paths = http_paths(operation)?;
+        for path in &paths {
+            read_value(&app.routes, path, &input).await?;
+        }
+        reads.push((read_type, operation, paths, input));
+    }
+    assert!(!reads.is_empty(), "the manifest declares reads");
 
-    for &(name, path, input) in &reads {
-        read_value(&app.routes, path, input).await?;
-        let operation = token(name)?;
-        let reference = sealed_operation_reference(operation.as_str());
+    for (index, (read_type, operation, paths, input)) in reads.iter().enumerate() {
+        let reference = sealed_operation_reference(operation);
         request::wamn(&app.env.org, &[
             "revoke-permission", "--app-url", &app_url,
             "--role", common::CALLER_ROLE, "--operation", reference,
         ]).await?;
-        let reader = format!("reader-{}", path.rsplit('/').next().context("read route name")?);
+        let reader = format!("inventory-reader-{index}");
         let (_, bearer) = request::caller(
             &app.env.org, &app.env.triple, &app.env.file, &reader, "Inventory reader",
         ).await?;
         app.routes.bearer = bearer;
-        let (status, answer) = read(&app.routes, path, input).await?;
-        assert_eq!(status, 403);
-        assert_eq!(answer["error"]["code"], "permission-denied");
-        assert_eq!(answer["error"]["operation"], operation.as_str());
-        for &(other, other_path, other_input) in &reads {
-            if name != other {
-                read_value(&app.routes, other_path, other_input).await?;
-            }
+        for path in paths {
+            let (status, answer) = read(&app.routes, path, input).await?;
+            assert_eq!(status, 403, "{path}");
+            assert_eq!(answer["error"]["code"], "permission-denied");
+            assert_eq!(answer["error"]["operation"], *operation);
         }
-        if name == "inventory.current" {
-            let stock = read_value(&app.routes, "/inventory/get", &json!({"id": inventory_id})).await?;
-            assert_eq!(stock["id"], inventory_id);
+        if *read_type == "projection" {
+            for (_, other, other_paths, other_input) in &reads {
+                if operation != other {
+                    for path in other_paths {
+                        read_value(&app.routes, path, other_input).await?;
+                    }
+                }
+            }
         }
 
         request::wamn(&app.env.org, &[
@@ -1992,33 +2102,29 @@ async fn exercise_trace(
 ) -> anyhow::Result<()> {
     let direct = lineage.iter().find(|(_, from, to)| *from == source && *to == target)
         .context("the traced split connects the requested identities")?;
+    let merge_step = lineage.iter().find(|(_, from, _)| *from == target)
+        .context("the second split child contributes to the merge")?;
+    let split_step = lineage.iter().find(|(_, from, to)| *from == merge_step.2 && *to == descendant)
+        .context("the merge destination is split again")?;
+    let return_step = lineage.iter().find(|(_, from, to)| *from == descendant && *to == merge_step.2)
+        .context("the final split child merges back into its source")?;
+    let downstream = [*merge_step, *split_step, *return_step];
+    let upstream = std::slice::from_ref(direct);
     for (input, links) in [
-        (json!({"direction": "forward", "inventory_id": source}), lineage),
-        (json!({"direction": "backward", "inventory_id": descendant}), lineage),
-        (json!({"direction": "between", "inventory_id": source, "target_inventory_id": target}),
-            std::slice::from_ref(direct)),
+        (json!({"direction": "forward", "inventory_id": target}), downstream.as_slice()),
+        (json!({"direction": "backward", "inventory_id": target}), upstream),
+        (json!({"direction": "between", "inventory_id": source, "target_inventory_id": target}), upstream),
     ] {
         let result = read_value(routes, TRACE, &input).await?;
         assert_eq!(result["truncated"], false);
         assert_trace_rows(database, &result, links, labels).await?;
     }
 
-    let merge_step = lineage.iter().find(|(_, from, _)| *from == target)
-        .context("the second split child contributes to the merge")?;
-    let split_step = lineage.iter().find(|(_, from, to)| *from == merge_step.2 && *to == descendant)
-        .context("the merge destination is split again")?;
     let connected = read_value(routes, TRACE, &json!({
         "direction": "between", "inventory_id": target, "target_inventory_id": descendant,
     })).await?;
     assert_eq!(connected["truncated"], false);
-    for (posting, from, to) in [merge_step, split_step] {
-        let transaction_id = field(posting, "transaction_id")?;
-        assert!(rows(&connected, "edges")?.iter().any(|edge| {
-            edge["transaction_id"] == transaction_id
-                && edge["source_inventory_id"] == *from
-                && edge["destination_inventory_id"] == *to
-        }));
-    }
+    assert_trace_rows(database, &connected, &downstream, labels).await?;
 
     let shallow = read_value(routes, TRACE, &json!({
         "direction": "between", "inventory_id": source, "target_inventory_id": target, "depth": 0,

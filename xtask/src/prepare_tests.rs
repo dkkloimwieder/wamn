@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result, ensure};
 use cargo_metadata::semver::{Prerelease, Version};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +13,7 @@ use wamn_build::{
 
 const PLATFORM_FIXTURE: &str = "platform_fixture";
 const INVENTORY_PREVIOUS_REVISION: &str = "7fbd4dcd5";
+const INVENTORY_EXPORT_DIGEST: &str = ".source-digest";
 
 /// The application roots: each directory under `apps/` with a `wamn.k`.
 pub(super) fn apps(root: &Path) -> Result<Vec<PathBuf>> {
@@ -138,9 +139,6 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     )
     .await
     .context("prepare the second installed-digest fixture build")?;
-    let previous_inventory = previous_inventory_source(root, timestamp)
-        .await
-        .context("prepare the previous inventory source")?;
     let workflow = wamn_build::build_guest(
         root,
         &root.join("apps/Cargo.toml"),
@@ -154,6 +152,9 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         "missing WAMN_WORKFLOW_SERVICE_COMPONENT at {}",
         workflow.display()
     );
+    let previous_inventory = previous_inventory_source(root, timestamp)
+        .await
+        .context("prepare the previous inventory source")?;
     let exports = [
         ("WAMN_WORKFLOW_SERVICE_COMPONENT", workflow),
         ("WAMN_ROLLBACK_FIXTURE_SOURCE", fixture),
@@ -176,28 +177,53 @@ pub(super) async fn run(root: &Path) -> Result<()> {
 
 async fn previous_inventory_source(root: &Path, timestamp: u128) -> Result<PathBuf> {
     let repository = root.canonicalize().with_context(|| format!("resolve {}", root.display()))?;
-    let temporary = ["/var/tmp", "/tmp"].into_iter()
-        .filter_map(|path| Path::new(path).canonicalize().ok())
-        .find(|path| !path.starts_with(&repository))
-        .context("find a temporary directory outside the repository")?;
-    let staging = tempfile::Builder::new().prefix("wamn-inventory-previous-").tempdir_in(&temporary)
-        .with_context(|| format!("create the previous inventory workspace in {}", temporary.display()))?;
-    let directory = staging.path().canonicalize()
-        .with_context(|| format!("resolve staging directory {}", staging.path().display()))?;
+    let cache = match std::env::var_os("XDG_CACHE_HOME").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => std::env::home_dir().context("locate the user home directory")?.join(".cache"),
+    };
+    ensure!(cache.is_absolute(), "the inventory cache needs an absolute path");
+    fs::create_dir_all(&cache).with_context(|| format!("create {}", cache.display()))?;
+    let cache = cache.canonicalize().with_context(|| format!("resolve {}", cache.display()))?;
     ensure!(
-        !directory.starts_with(&repository),
-        "inventory staging directory must be outside the repository: {}", directory.display()
+        !cache.starts_with(&repository),
+        "inventory staging directory must be outside the repository: {}", cache.display()
     );
+    let checkout = wamn_digest::bytes_sha256(repository.as_os_str().as_encoded_bytes());
+    let export_root = cache.join(format!("wamn-inventory-previous-{}", checkout.hex()));
+    crate::journey_cluster::create_private_directory(&export_root)?;
+    let lock_root = export_root.clone();
+    let _lock = tokio::task::spawn_blocking(move || wamn_build_output::fingerprint::lock(&lock_root))
+        .await??;
+    let published = export_root.join(INVENTORY_PREVIOUS_REVISION);
+    let package = published.join("apps/wamn_inventory");
+    let output = wamn_build_output::output_root(&package);
+    if wamn_build_output::fingerprint::read(&output).is_ok_and(|marker| {
+        marker.outputs.keys().all(|relative| {
+            wamn_build_output::fingerprint::read_artifact(&output, &marker, relative).is_ok()
+        })
+    })
+        && fs::read_to_string(published.join(INVENTORY_EXPORT_DIGEST)).is_ok_and(|recorded| {
+            inventory_export_digest(&published).is_ok_and(|actual| actual == recorded)
+        })
+    {
+        eprintln!("Reused previous inventory at {}", package.display());
+        return Ok(package);
+    }
+
+    let staging = tempfile::tempdir_in(&export_root)
+        .with_context(|| format!("stage the previous inventory workspace in {}", export_root.display()))?;
+    let directory = staging.path();
     let archive = directory.join("sources.tar");
     let status = Command::new("git")
         .current_dir(root)
         .args(["archive", "--format=tar", "-o"])
         .arg(&archive)
         .arg(INVENTORY_PREVIOUS_REVISION)
+        // Keep both Cargo workspaces intact and omit certificate and key fixtures.
         .args([
-            "apps/wamn_inventory", "apps/crates/guest", "apps/Cargo.toml", "apps/Cargo.lock",
-            "crates/digest", "crates/scalar", "crates/number-pattern", "Cargo.toml",
-            "wit/wamn-node", "wit/wamn-postgres", "rust-toolchain.toml",
+            "--", ".cargo", "Cargo.toml", "Cargo.lock", "apps", "crates", "deploy/sql", "mise.toml",
+            "rust-toolchain.toml", "services", "test-support", "tests", "wit", "xtask",
+            ":(exclude,glob)**/*.pem",
         ])
         .status()
         .await
@@ -212,55 +238,59 @@ async fn previous_inventory_source(root: &Path, timestamp: u128) -> Result<PathB
         .with_context(|| format!("extract {} into {}", archive.display(), directory.display()))?;
     ensure!(status.success(), "tar for {} exited with {status}", archive.display());
     fs::remove_file(&archive).with_context(|| format!("remove {}", archive.display()))?;
-    let apps = directory.join("apps");
-    let guest_manifest = apps.join("Cargo.toml");
-    let mut manifest: toml::Table = fs::read_to_string(&guest_manifest)
-        .with_context(|| format!("read {}", guest_manifest.display()))?
-        .parse().with_context(|| format!("parse {}", guest_manifest.display()))?;
-    let native_manifest = directory.join("Cargo.toml");
-    let native: toml::Table = fs::read_to_string(&native_manifest)
-        .with_context(|| format!("read {}", native_manifest.display()))?
-        .parse().with_context(|| format!("parse {}", native_manifest.display()))?;
-    fs::remove_file(&native_manifest).with_context(|| format!("remove {}", native_manifest.display()))?;
-
-    // Build the pinned guest without staging the native workspace or its test fixtures.
-    let mut members = vec!["wamn_inventory/component".into(), "crates/guest".into()];
-    let workspace = manifest["workspace"].as_table_mut()
-        .with_context(|| format!("read the workspace table in {}", guest_manifest.display()))?;
-    let dependencies = workspace.get_mut("dependencies")
-        .and_then(toml::Value::as_table_mut)
-        .with_context(|| format!("read workspace dependencies in {}", guest_manifest.display()))?;
-    dependencies.retain(|name, dependency| {
-        dependency.get("path").is_none()
-            || matches!(name, "wamn-guest" | "wamn-digest" | "wamn-scalar" | "wamn-number-pattern")
-    });
-    for crate_name in ["digest", "scalar", "number-pattern"] {
-        let member = format!("crates/{crate_name}");
-        let from = directory.join(&member);
-        let to = apps.join(&member);
-        fs::rename(&from, &to)
-            .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
-        dependencies[&format!("wamn-{crate_name}")]["path"] = toml::Value::String(member.clone());
-        members.push(toml::Value::String(member));
-    }
-    dependencies.insert("sha2".into(), native["workspace"]["dependencies"]["sha2"].clone());
-    workspace.insert("members".into(), toml::Value::Array(members));
-    let manifest = toml::to_string(&manifest).with_context(|| format!("encode {}", guest_manifest.display()))?;
-    fs::write(&guest_manifest, manifest).with_context(|| format!("write {}", guest_manifest.display()))?;
-
-    let package = apps.join("wamn_inventory");
+    let target = tempfile::Builder::new().prefix("cargo-target-").tempdir_in(directory)
+        .with_context(|| format!("create a Cargo build directory in {}", directory.display()))?;
+    let staged_package = directory.join("apps/wamn_inventory");
     let executable = std::env::current_exe().context("locate xtask for the isolated inventory build")?;
     let status = Command::new(executable)
         .arg("build-previous-inventory")
-        .arg(&package)
+        .arg(&staged_package)
         .arg(timestamp.to_string())
-        .env("CARGO_TARGET_DIR", directory.join("cargo-target"))
-        .env("TMPDIR", &directory)
-        .status().await.with_context(|| format!("build {}", package.display()))?;
-    ensure!(status.success(), "build {} exited with {status}", package.display());
-    let _ = staging.keep();
+        .env("CARGO_TARGET_DIR", target.path())
+        .env("TMPDIR", directory)
+        .status().await.with_context(|| format!("build {}", staged_package.display()))?;
+    ensure!(status.success(), "build {} exited with {status}", staged_package.display());
+    let target_path = target.path().to_owned();
+    target.close().with_context(|| format!("remove {}", target_path.display()))?;
+    let digest = inventory_export_digest(directory)?;
+    let stamp = directory.join(INVENTORY_EXPORT_DIGEST);
+    fs::write(&stamp, digest).with_context(|| format!("write {}", stamp.display()))?;
+    match fs::remove_dir_all(&published) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("remove {}", published.display())),
+    }
+    fs::rename(directory, &published)
+        .with_context(|| format!("move {} to {}", directory.display(), published.display()))?;
     eprintln!("Prepared previous inventory at {}", package.display());
     Ok(package)
+}
+
+fn inventory_export_digest(root: &Path) -> Result<String> {
+    ensure!(fs::symlink_metadata(root)?.is_dir(), "{} must be a directory", root.display());
+    let stamp = root.join(INVENTORY_EXPORT_DIGEST);
+    let build_output = root.join("apps/target");
+    let mut directories = vec![root.to_owned()];
+    let mut files = BTreeMap::new();
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            if path == stamp || path == build_output {
+                continue;
+            }
+            let file_type = entry.file_type().with_context(|| format!("inspect {}", path.display()))?;
+            if file_type.is_dir() {
+                directories.push(path);
+            } else {
+                ensure!(file_type.is_file(), "{} must be a regular file", path.display());
+                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                files.insert(path.strip_prefix(root)?.to_owned(), wamn_digest::bytes_sha256(&bytes));
+            }
+        }
+    }
+    let digest = wamn_digest::canonical_json_sha256(&serde_json::to_value(files)?);
+    Ok(format!("{INVENTORY_PREVIOUS_REVISION} {digest}"))
 }
 
 pub(super) async fn build_previous_inventory(package: &Path, timestamp: u128) -> Result<()> {

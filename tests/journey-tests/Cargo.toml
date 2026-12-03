@@ -23,6 +23,7 @@ wamn-identity-protocol.workspace = true
 wamn-http-client.workspace = true
 wamn-registry.workspace = true
 wamn-env.workspace = true
+wamn-postgres.workspace = true
 wamn-kubernetes.workspace = true
 wamn-platform-install.workspace = true
 wamn-authentication.workspace = true

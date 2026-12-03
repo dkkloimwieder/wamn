@@ -402,7 +402,7 @@ manifest.Package {
             statements = {
                 neighbors = {
                     fetch = "bounded_list"
-                    binds = ["inventory_id", "backward", "step_limit", "candidate_limit"]
+                    binds = ["inventory_id", "direction", "step_limit", "known_edges"]
                 }
                 effects = {fetch = "bounded_list", binds = ["inventory_ids", "effect_limit"]}
                 identities = {fetch = "bounded_list", binds = ["inventory_ids"]}

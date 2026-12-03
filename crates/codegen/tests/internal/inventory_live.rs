@@ -642,12 +642,72 @@ async fn posting_fixture(
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn inventory_history_pages_across_transactions_with_equal_timestamps() -> anyhow::Result<()> {
+    let history = inventory_generated_sql("query/inventory/history/history.sql")?;
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_history_ties").await?;
+    let stock = &fixture.stock[1].id;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    sqlx::query(
+        "WITH headers AS (
+             INSERT INTO inv.inv_trx (id, number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT ('00000000-0000-7000-9000-' || lpad(ordinal::text, 12, '0'))::uuid,
+                    'history-tie-' || ordinal, stock.created_at, stock.created_at,
+                    stock.created_by, stock.updated_at, stock.updated_by
+             FROM inv.inventory AS stock
+             CROSS JOIN generate_series(1, 102) AS fixture(ordinal)
+             WHERE stock.id = $1
+             RETURNING id, created_at, created_by, updated_at, updated_by
+         )
+         INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id,
+                                       src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+         SELECT header.id, 1, $1::text, action.id, 2, 3,
+                header.created_at, header.created_by, header.updated_at, header.updated_by
+         FROM headers AS header
+         JOIN inv.inv_trx_line_type AS action ON action.code = 'adjust'
+         ORDER BY header.id DESC",
+    )
+    .bind(stock)
+    .execute(&mut writer)
+    .await?;
+
+    let expected: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM inv.inv_trx_line WHERE inventory_id = $1 ORDER BY inv_trx_id",
+    )
+    .bind(stock)
+    .fetch_all(&mut reader)
+    .await?;
+    assert_eq!(expected.len(), 102);
+    let history_page = |cursor: Option<Uuid>, before: bool| {
+        sqlx::query(AssertSqlSafe(history.as_str()))
+            .bind(stock)
+            .bind(cursor.map(|id| id.to_string()))
+            .bind(before)
+    };
+    let effect_ids = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.iter()
+            .map(|row| row.try_get::<Uuid, _>("id!"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    for before in [false, true] {
+        let first = effect_ids(history_page(None, before).fetch_all(&mut reader).await?)?;
+        assert_eq!(first.len(), 100);
+        let cursor = if before { first.first() } else { first.last() }.copied();
+        let second = effect_ids(history_page(cursor, before).fetch_all(&mut reader).await?)?;
+        let (earlier, later) = if before { (second, first) } else { (first, second) };
+        assert!(earlier.into_iter().chain(later).eq(expected.iter().copied()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn inventory_trace_limits_only_edges_in_the_requested_direction() -> anyhow::Result<()> {
     let neighbors = inventory_generated_sql("query/inventory/trace/neighbors.sql")?;
     let server = start_postgres().await?;
     let (database, fixture, mut reader) = posting_fixture(&server, "inventory_trace_direction").await?;
-    let [destination, source] = &fixture.stock;
-    const CANDIDATE_LIMIT: i32 = 128;
+    let [destination, descendant] = &fixture.stock;
+    const STEP_LIMIT: i32 = 128;
     let mut writer = wamn_postgres::connect(database.as_str()).await?;
     let sources: Vec<String> = sqlx::query_scalar(
         "INSERT INTO inv.inventory
@@ -660,8 +720,8 @@ async fn inventory_trace_limits_only_edges_in_the_requested_direction() -> anyho
          WHERE stock.id = $2
          RETURNING id",
     )
-    .bind(CANDIDATE_LIMIT + 1)
-    .bind(&source.id)
+    .bind(STEP_LIMIT + 1)
+    .bind(&descendant.id)
     .fetch_all(&mut writer)
     .await?;
     sqlx::query(
@@ -685,28 +745,491 @@ async fn inventory_trace_limits_only_edges_in_the_requested_direction() -> anyho
     .execute(&mut writer)
     .await?;
 
-    let sources: BTreeSet<_> = sources.iter().map(String::as_str).collect();
-    for (backward, step_limit, candidate_limit, scan_limited, expected_count) in [
-        (false, CANDIDATE_LIMIT, CANDIDATE_LIMIT, true, 0),
-        (false, CANDIDATE_LIMIT, CANDIDATE_LIMIT + 1, false, 0),
-        (true, CANDIDATE_LIMIT, CANDIDATE_LIMIT, true, CANDIDATE_LIMIT),
-        (true, 1, CANDIDATE_LIMIT, true, 2),
+    let insert_split = "WITH header AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT $3::text, clock_timestamp(), created_at, created_by, updated_at, updated_by
+             FROM inv.inventory WHERE id = $1
+             RETURNING id, created_at, created_by, updated_at, updated_by
+         ), effects AS (
+             INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id, ref,
+                                           src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+             SELECT header.id, line.number, line.inventory_id, action.id, '1',
+                    line.src_quantity, line.dst_quantity, header.created_at, header.created_by,
+                    header.updated_at, header.updated_by
+             FROM header
+             CROSS JOIN (VALUES (1, $1::text, 4, 2), (2, $2::text, 0, 2))
+                 AS line(number, inventory_id, src_quantity, dst_quantity)
+             JOIN inv.inv_trx_line_type AS action ON action.code = 'split'
+         )
+         SELECT header.id FROM header";
+    let split_id: Uuid = sqlx::query_scalar(insert_split)
+    .bind(&destination.id)
+    .bind(&descendant.id)
+    .bind("later-split")
+    .fetch_one(&mut writer)
+    .await?;
+    let [source_effect, destination_effect]: [Uuid; 2] = sqlx::query_scalar(
+        "SELECT id FROM inv.inv_trx_line WHERE inv_trx_id = $1 ORDER BY line_number",
+    )
+    .bind(split_id)
+    .fetch_all(&mut reader)
+    .await?
+    .try_into()
+    .expect("the split records two effects");
+    let outgoing = (source_effect, destination_effect, descendant.id.clone(), true);
+    let forward: Vec<(Uuid, Uuid, String, bool)> =
+        sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
+        .bind(&destination.id)
+        .bind("forward")
+        .bind(STEP_LIMIT)
+        .bind(json!([]))
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(forward.as_slice(), std::slice::from_ref(&outgoing));
+    let descendant_forward: Vec<(Uuid, Uuid, String, bool)> =
+        sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
+        .bind(&descendant.id)
+        .bind("forward")
+        .bind(STEP_LIMIT)
+        .bind(json!([]))
+        .fetch_all(&mut reader)
+        .await?;
+    assert!(descendant_forward.is_empty());
+
+    let source_ids: BTreeSet<_> = sources.iter().map(String::as_str).collect();
+    for (direction, limit, expected_incoming) in [
+        ("backward", STEP_LIMIT, source_ids.len()),
+        ("backward", 1, 2),
+        ("between", STEP_LIMIT + 2, source_ids.len()),
     ] {
-        let adjacent: Vec<(bool, Option<Uuid>, Option<Uuid>, Option<String>)> =
+        let adjacent: Vec<(Uuid, Uuid, String, bool)> =
             sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
             .bind(&destination.id)
-            .bind(backward)
-            .bind(step_limit)
-            .bind(candidate_limit)
+            .bind(direction)
+            .bind(limit)
+            .bind(json!([]))
             .fetch_all(&mut reader)
             .await?;
-        assert_eq!(adjacent.first().map(|row| row.0), Some(scan_limited));
-        let identities: Vec<_> = adjacent.iter().filter_map(|(_, _, _, id)| id.as_deref()).collect();
-        assert_eq!(identities.len(), usize::try_from(expected_count)?);
+        let outgoing_rows: Vec<_> = adjacent.iter().filter(|row| row.3).collect();
+        if direction == "between" {
+            assert_eq!(outgoing_rows, [&outgoing]);
+        } else {
+            assert!(outgoing_rows.is_empty());
+            assert_eq!(adjacent.len(), usize::try_from(limit)? + 1);
+        }
+        let identities: Vec<_> = adjacent.iter()
+            .filter(|row| !row.3)
+            .map(|row| row.2.as_str())
+            .collect();
+        assert_eq!(identities.len(), expected_incoming);
         let distinct: BTreeSet<_> = identities.iter().copied().collect();
         assert_eq!(distinct.len(), identities.len());
-        assert!(distinct.is_subset(&sources));
+        assert!(distinct.is_subset(&source_ids));
+        if direction == "between" {
+            for (all_known, expected) in [
+                (false, std::slice::from_ref(&outgoing)),
+                (true, &[][..]),
+            ] {
+                let known: Vec<_> = adjacent.iter()
+                    .filter(|row| all_known || !row.3)
+                    .map(|(own, other, ..)| json!({
+                        "own_effect_id": own,
+                        "other_effect_id": other,
+                    }))
+                    .collect();
+                let remaining: Vec<(Uuid, Uuid, String, bool)> =
+                    sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
+                        .bind(&destination.id)
+                        .bind(direction)
+                        .bind(STEP_LIMIT)
+                        .bind(json!(known))
+                        .fetch_all(&mut reader)
+                        .await?;
+                assert_eq!(remaining, expected);
+            }
+        }
     }
+
+    let (mirror, children) = sources.split_first().context("a source for the backward step")?;
+    sqlx::query(
+        "WITH headers AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT 'mirror-split-' || id, created_at, created_at, created_by, updated_at, updated_by
+             FROM inv.inventory WHERE id = ANY($1::text[])
+             RETURNING id, number, created_at, created_by, updated_at, updated_by
+         )
+         INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id, ref,
+                                       src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+         SELECT header.id, line.number, line.inventory_id, action.id, '1',
+                line.src_quantity, line.dst_quantity, header.created_at, header.created_by, header.updated_at, header.updated_by
+         FROM headers AS header
+         JOIN inv.inventory AS child ON header.number = 'mirror-split-' || child.id
+         CROSS JOIN LATERAL (VALUES (1, $2::text, 4, 2), (2, child.id, 0, 2))
+             AS line(number, inventory_id, src_quantity, dst_quantity)
+         JOIN inv.inv_trx_line_type AS action ON action.code = 'split'",
+    )
+    .bind(children)
+    .bind(mirror)
+    .execute(&mut writer)
+    .await?;
+    let incoming_id: Uuid = sqlx::query_scalar(insert_split)
+        .bind(&descendant.id)
+        .bind(mirror)
+        .bind("mirror-incoming-split")
+        .fetch_one(&mut writer)
+        .await?;
+    let [incoming_source, incoming_destination]: [Uuid; 2] = sqlx::query_scalar(
+        "SELECT id FROM inv.inv_trx_line WHERE inv_trx_id = $1 ORDER BY line_number",
+    )
+    .bind(incoming_id)
+    .fetch_all(&mut reader)
+    .await?
+    .try_into()
+    .expect("the incoming split records two effects");
+    let earlier_outgoing: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inv.inv_trx_line
+         WHERE inventory_id = $1 AND ref = '1' AND id < $2 AND dst_quantity < src_quantity",
+    )
+    .bind(mirror)
+    .bind(incoming_destination)
+    .fetch_one(&mut reader)
+    .await?;
+    assert!(earlier_outgoing > i64::from(STEP_LIMIT));
+    let backward: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
+        .bind(mirror)
+        .bind("backward")
+        .bind(STEP_LIMIT)
+        .bind(json!([]))
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(backward, [(incoming_destination, incoming_source, descendant.id.clone(), false)]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_between_step_reads_all_split_and_merge_edges_across_pages() -> anyhow::Result<()> {
+    const CHILDREN: i32 = 65;
+    const STEP_ROWS: i32 = 128;
+    let neighbors = inventory_generated_sql("query/inventory/trace/neighbors.sql")?;
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_trace_pages").await?;
+    let source = &fixture.stock[0].id;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let children: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO inv.inventory
+             (id, item_id, quantity, uom_id, location_id, type_id, status_id,
+              created_at, created_by, updated_at, updated_by)
+         SELECT 'split-child-' || ordinal, stock.item_id, 0, stock.uom_id, stock.location_id,
+                stock.type_id, stock.status_id, stock.created_at, stock.created_by,
+                stock.updated_at, stock.updated_by
+         FROM inv.inventory AS stock
+         CROSS JOIN generate_series(1, $2::integer) AS fixture(ordinal)
+         WHERE stock.id = $1
+         RETURNING id",
+    )
+    .bind(source)
+    .bind(CHILDREN)
+    .fetch_all(&mut writer)
+    .await?;
+    sqlx::query(
+        "WITH events AS (
+             SELECT child.inventory_id, child.ordinal, action.code, action.outgoing,
+                    action.code || ':' || child.inventory_id AS number
+             FROM unnest($1::text[]) WITH ORDINALITY AS child(inventory_id, ordinal)
+             CROSS JOIN (VALUES ('split', true), ('merge', false)) AS action(code, outgoing)
+         ), headers AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT event.number,
+                    stock.created_at + (event.ordinal * 2 + (NOT event.outgoing)::integer) * interval '1 second',
+                    stock.created_at, stock.created_by, stock.updated_at, stock.updated_by
+             FROM events AS event CROSS JOIN inv.inventory AS stock WHERE stock.id = $2
+             RETURNING id, number, created_at, created_by, updated_at, updated_by
+         )
+         INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id, ref,
+                                       src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+         SELECT header.id, line.number, line.inventory_id, action.id, '1', line.src_quantity,
+                line.dst_quantity, header.created_at, header.created_by, header.updated_at, header.updated_by
+         FROM headers AS header
+         JOIN events AS event ON event.number = header.number
+         JOIN inv.inv_trx_line_type AS action ON action.code = event.code
+         CROSS JOIN LATERAL (VALUES
+             (CASE WHEN event.outgoing THEN 1 ELSE 2 END, $2::text,
+              CASE WHEN event.outgoing THEN 2 ELSE 1 END, CASE WHEN event.outgoing THEN 1 ELSE 2 END),
+             (CASE WHEN event.outgoing THEN 2 ELSE 1 END, event.inventory_id,
+              CASE WHEN event.outgoing THEN 0 ELSE 1 END, CASE WHEN event.outgoing THEN 1 ELSE 0 END)
+         ) AS line(number, inventory_id, src_quantity, dst_quantity)",
+    )
+    .bind(&children)
+    .bind(source)
+    .execute(&mut writer)
+    .await?;
+
+    let expected: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT own.id, child.id, child.inventory_id, own.line_number = 1
+         FROM inv.inv_trx_line AS own JOIN inv.inv_trx_line AS child USING (inv_trx_id)
+         WHERE own.inventory_id = $1 AND child.inventory_id = ANY($2::text[])",
+    )
+    .bind(source)
+    .bind(&children)
+    .fetch_all(&mut reader)
+    .await?;
+    assert_eq!(expected.len(), 2 * usize::try_from(CHILDREN)?);
+
+    let page = |known: Value| {
+        sqlx::query_as::<_, (Uuid, Uuid, String, bool)>(AssertSqlSafe(neighbors.as_str()))
+            .bind(source)
+            .bind("between")
+            .bind(STEP_ROWS)
+            .bind(known)
+    };
+    let mut first = page(json!([])).fetch_all(&mut reader).await?;
+    assert_eq!(first.len(), usize::try_from(STEP_ROWS)? + 1);
+    first.pop();
+    let known: Vec<_> = first.iter().map(|(own, other, ..)| json!({
+        "own_effect_id": own,
+        "other_effect_id": other,
+    })).collect();
+    let next = page(json!(known)).fetch_all(&mut reader).await?;
+    assert_eq!(first.len() + next.len(), expected.len());
+    assert_eq!(
+        first.into_iter().chain(next).collect::<BTreeSet<_>>(),
+        expected.into_iter().collect::<BTreeSet<_>>(),
+    );
+
+    let grouped_transaction: Uuid = sqlx::query_scalar(
+        "WITH header AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT 'paired-splits', created_at, created_at, created_by, updated_at, updated_by
+             FROM inv.inventory WHERE id = $1
+             RETURNING id, created_at, created_by, updated_at, updated_by
+         ), effects AS (
+             INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id, ref,
+                                           src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+             SELECT header.id, member.position::integer, member.inventory_id, action.id,
+                    CASE WHEN member.position <= 2 THEN '1' ELSE '2' END,
+                    CASE WHEN member.position % 2 = 1 THEN 1 ELSE 0 END,
+                    CASE WHEN member.position % 2 = 1 THEN 0 ELSE 1 END,
+                    header.created_at, header.created_by, header.updated_at, header.updated_by
+             FROM header
+             CROSS JOIN unnest($2::text[]) WITH ORDINALITY AS member(inventory_id, position)
+             JOIN inv.inv_trx_line_type AS action ON action.code = 'split'
+         )
+         SELECT id FROM header",
+    )
+    .bind(source)
+    .bind(&children[..4])
+    .fetch_one(&mut writer)
+    .await?;
+    let paired_effects: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, inventory_id FROM inv.inv_trx_line WHERE inv_trx_id = $1 ORDER BY line_number",
+    )
+    .bind(grouped_transaction)
+    .fetch_all(&mut reader)
+    .await?;
+    assert_eq!(paired_effects.len(), children[..4].len());
+    for pair in paired_effects.chunks_exact(2) {
+        let (source_effect, source_inventory) = &pair[0];
+        let (target_effect, target_inventory) = &pair[1];
+        let edges: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
+            .bind(source_inventory)
+            .bind("forward")
+            .bind(STEP_ROWS)
+            .bind(json!([]))
+            .fetch_all(&mut reader)
+            .await?;
+        let grouped: Vec<_> = edges.into_iter().filter(|edge| edge.0 == *source_effect).collect();
+        assert_eq!(grouped, [(*source_effect, *target_effect, target_inventory.clone(), true)]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_trace_marks_the_effect_beyond_the_selection_limit() -> anyhow::Result<()> {
+    const EFFECT_LIMIT: i32 = 512;
+    let effects = inventory_generated_sql("query/inventory/trace/effects.sql")?;
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_effect_limit").await?;
+    let [first, second] = &fixture.stock;
+    let initial: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM inv.inv_trx_line WHERE inventory_id = $1 ORDER BY id",
+    )
+    .bind(&first.id)
+    .fetch_all(&mut reader)
+    .await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    sqlx::query(
+        "WITH headers AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT ordinal::text, stock.created_at
+                    + CASE WHEN ordinal = 0 THEN interval '-1 second' ELSE ordinal * interval '1 second' END,
+                    stock.created_at, stock.created_by, stock.updated_at, stock.updated_by
+             FROM inv.inventory AS stock
+             CROSS JOIN generate_series(0, $3::integer) AS fixture(ordinal)
+             WHERE stock.id = $1
+             RETURNING id, number, created_at, created_by, updated_at, updated_by
+         )
+         INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id,
+                                       src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+         SELECT header.id, 1, CASE WHEN header.number = '0' THEN $2::text ELSE $1::text END,
+                action.id, 2, 2, header.created_at, header.created_by, header.updated_at, header.updated_by
+         FROM headers AS header
+         JOIN inv.inv_trx_line_type AS action ON action.code = 'adjust'",
+    )
+    .bind(&first.id)
+    .bind(&second.id)
+    .bind(EFFECT_LIMIT - i32::try_from(initial.len())?)
+    .execute(&mut writer)
+    .await?;
+    let seeded: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT line.id FROM inv.inv_trx_line AS line JOIN inv.inv_trx AS header ON header.id = line.inv_trx_id
+         WHERE header.number ~ '^[0-9]+$' ORDER BY header.number::integer",
+    )
+    .fetch_all(&mut reader)
+    .await?;
+    let (overflow, retained) = seeded.split_first().context("the fixture includes an overflow effect")?;
+    let expected = std::iter::once((*overflow, true))
+        .chain(initial.into_iter().chain(retained.iter().copied()).map(|id| (id, false)))
+        .collect::<Vec<_>>();
+
+    let rows = sqlx::query(AssertSqlSafe(effects.as_str()))
+        .bind(json!([first.id, second.id]))
+        .bind(EFFECT_LIMIT)
+        .fetch_all(&mut reader)
+        .await?;
+    let actual = rows.iter()
+        .map(|row| Ok((row.try_get::<Uuid, _>("id!")?, row.try_get::<bool, _>("over_limit!")?)))
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    assert_eq!(actual.len(), usize::try_from(EFFECT_LIMIT)? + 1);
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_ledger_reads_report_signed_deltas_and_all_effects_of_a_full_transaction()
+-> anyhow::Result<()> {
+    let source = prepare_source(&inventory_package())?;
+    let merge_limit = source.manifest().custom_operations["inventory.merge"].input.line.as_ref()
+        .context("inventory.merge line maximum")?.maximum;
+    let merge_limit = i32::try_from(merge_limit)?;
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_ledger_reads").await?;
+    let [destination, previous_parent] = &fixture.stock;
+    let destination = &destination.id;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let transaction_id: Uuid = sqlx::query_scalar(
+        "WITH contributors AS (
+             INSERT INTO inv.inventory
+                 (id, item_id, quantity, uom_id, location_id, type_id, status_id,
+                  created_at, created_by, updated_at, updated_by)
+             SELECT 'full-merge-source-' || ordinal, stock.item_id, 0, stock.uom_id, stock.location_id,
+                    stock.type_id, stock.status_id, stock.created_at, stock.created_by,
+                    stock.updated_at, stock.updated_by
+             FROM inv.inventory AS stock
+             CROSS JOIN generate_series(1, $2::integer - 1) AS fixture(ordinal)
+             WHERE stock.id = $1
+             RETURNING id
+         ), header AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, memo, created_at, created_by, updated_at, updated_by)
+             SELECT 'full-merge', created_at, 'Full merge header', created_at, created_by, updated_at, updated_by
+             FROM inv.inventory WHERE id = $1
+             RETURNING id, created_at, created_by, updated_at, updated_by
+         ), participants AS (
+             SELECT $1::text AS inventory_id, 1 AS line_number, 2 * $2::integer AS dst_quantity
+             UNION ALL
+             SELECT id, (row_number() OVER (ORDER BY id) + 1)::integer, 0 FROM contributors
+         ), effects AS (
+             INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id, ref,
+                                           src_quantity, dst_quantity, src_parent_inventory_id, dst_parent_inventory_id,
+                                           memo, created_at, created_by, updated_at, updated_by)
+             SELECT header.id, participant.line_number, participant.inventory_id, action.id, '1',
+                    2, participant.dst_quantity,
+                    CASE WHEN participant.inventory_id = $1 THEN $3::text END,
+                    CASE WHEN participant.inventory_id = $1 THEN (SELECT id FROM contributors ORDER BY id LIMIT 1) END,
+                    'Full merge effect', header.created_at, header.created_by,
+                    header.updated_at, header.updated_by
+             FROM header CROSS JOIN participants AS participant
+             JOIN inv.inv_trx_line_type AS action ON action.code = 'merge'
+         )
+         SELECT id FROM header",
+    )
+    .bind(destination)
+    .bind(merge_limit)
+    .bind(&previous_parent.id)
+    .fetch_one(&mut writer)
+    .await?;
+
+    let contributor: String = sqlx::query_scalar(
+        "SELECT inventory_id FROM inv.inv_trx_line
+         WHERE inv_trx_id = $1 AND inventory_id <> $2 ORDER BY line_number LIMIT 1",
+    )
+    .bind(transaction_id)
+    .bind(destination)
+    .fetch_one(&mut reader)
+    .await?;
+    type Fields = (Uuid, String, String, Option<String>, Option<String>, Option<String>, Option<String>);
+    let stored_effects = |transaction: Option<Uuid>, ids: Option<Vec<String>>| {
+        sqlx::query_as::<_, Fields>(
+            "SELECT line.id, (line.dst_quantity - line.src_quantity)::text, action.code, header.memo,
+                    line.memo, line.src_parent_inventory_id, line.dst_parent_inventory_id
+             FROM inv.inv_trx_line AS line JOIN inv.inv_trx AS header ON header.id = line.inv_trx_id
+             JOIN inv.inv_trx_line_type AS action ON action.id = line.type_id
+             WHERE ($1::uuid IS NULL OR header.id = $1)
+               AND ($2::text[] IS NULL OR line.inventory_id = ANY($2))
+             ORDER BY line.id",
+        ).bind(transaction).bind(ids)
+    };
+    let read_fields = |path: &str| -> anyhow::Result<String> {
+        let sql = inventory_generated_sql(path)?;
+        Ok(format!(
+            r#"SELECT effect."id!", effect."quantity_delta!"::text, effect."action!", effect."memo?",
+                      effect."effect_memo?", effect."src_parent_inventory_id?", effect."dst_parent_inventory_id?"
+               FROM ({}) AS effect ORDER BY effect."id!""#,
+            sql.trim_end().trim_end_matches(';'),
+        ))
+    };
+
+    let expected = stored_effects(Some(transaction_id), None).fetch_all(&mut reader).await?;
+    let view: Vec<Fields> = sqlx::query_as(
+        "SELECT id, quantity_delta::text, action, memo, effect_memo, src_parent_inventory_id, dst_parent_inventory_id
+         FROM inv.inventory_ledger WHERE transaction_id = $1 ORDER BY id",
+    )
+    .bind(transaction_id)
+    .fetch_all(&mut reader)
+    .await?;
+    assert_eq!(view, expected);
+    let transaction = read_fields("query/inventory/transaction/effects.sql")?;
+    let effects: Vec<Fields> = sqlx::query_as(AssertSqlSafe(transaction.as_str()))
+        .bind(transaction_id)
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(effects.len(), usize::try_from(merge_limit)?);
+    assert_eq!(effects, expected);
+
+    let ids = [destination.as_str(), contributor.as_str()];
+    let history = read_fields("query/inventory/history/history.sql")?;
+    for id in ids {
+        let expected = stored_effects(None, Some(vec![id.to_owned()])).fetch_all(&mut reader).await?;
+        let effects: Vec<Fields> = sqlx::query_as(AssertSqlSafe(history.as_str()))
+            .bind(id)
+            .bind(None::<String>)
+            .bind(false)
+            .fetch_all(&mut reader)
+            .await?;
+        assert_eq!(effects, expected);
+    }
+
+    let expected = stored_effects(None, Some(ids.map(str::to_owned).into()))
+        .fetch_all(&mut reader).await?;
+    let trace = read_fields("query/inventory/trace/effects.sql")?;
+    let effects: Vec<Fields> = sqlx::query_as(AssertSqlSafe(trace.as_str()))
+        .bind(json!(ids))
+        .bind(i32::try_from(expected.len())?)
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(effects, expected);
     Ok(())
 }
 

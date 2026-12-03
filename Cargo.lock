@@ -7042,6 +7042,7 @@ dependencies = [
  "wamn-number-pattern",
  "wamn-package",
  "wamn-platform-install",
+ "wamn-postgres",
  "wamn-registry",
  "wamn-routes",
 ]
