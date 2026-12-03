@@ -1037,6 +1037,7 @@ dependencies = [
 name = "wamn-inventory"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "wamn-guest",
  "wit-bindgen",
 ]

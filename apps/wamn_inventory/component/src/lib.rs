@@ -10,6 +10,8 @@
 
 mod current;
 mod open;
+mod posting;
+mod quantity;
 
 mod generated {
     pub(super) mod data {

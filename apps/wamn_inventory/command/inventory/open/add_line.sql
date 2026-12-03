@@ -10,7 +10,7 @@ WITH eligibility AS (
                WHEN (NOT stock_type.composite) IS NOT TRUE THEN 'value.line[].type_id'
                WHEN stock_state.usable IS NOT TRUE THEN 'value.line[].status_id'
                WHEN unit.active IS NOT TRUE THEN 'value.line[].item_id'
-               WHEN NOT ($7::numeric > 0 AND $7::numeric < 'Infinity') THEN 'value.line[].quantity'
+               WHEN NOT ($7::text::numeric > 0 AND $7::text::numeric < 'Infinity') THEN 'value.line[].quantity'
            END AS invalid_field
     FROM (VALUES (1)) AS request(one)
     LEFT JOIN item AS product ON product.id = $2::uuid
@@ -28,7 +28,7 @@ WITH eligibility AS (
         AND unit.uom_type_id = product.uom_type_id
 ), opened AS (
     INSERT INTO inventory (id, item_id, item_revision_id, location_id, type_id, status_id, quantity, uom_id)
-    SELECT $1::text, $2::uuid, $3::uuid, $4::uuid, $5::integer, $6::integer, $7::numeric, eligibility.stock_uom_id
+    SELECT $1::text, $2::uuid, $3::uuid, $4::uuid, $5::integer, $6::integer, $7::text::numeric, eligibility.stock_uom_id
     FROM eligibility
     WHERE eligibility.invalid_field IS NULL
     RETURNING inventory.id, inventory.item_id, inventory.item_revision_id, inventory.location_id,

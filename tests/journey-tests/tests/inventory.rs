@@ -17,6 +17,9 @@ const PACKAGE: &str = "wamn_inventory";
 const APP: &str = "wamn-inventory";
 const OPEN: &str = "/inventory/open";
 const CURRENT: &str = "/inventory/current";
+const ADJUST: &str = "/inventory/adjust";
+const MOVE: &str = "/inventory/move";
+const STATUS_CHANGE: &str = "/inventory/status-change";
 const PAST: &str = "2020-01-02T03:04:05Z";
 const FUTURE: &str = "2999-01-02T03:04:05Z";
 
@@ -56,7 +59,7 @@ common::journey! {
         refusal(&routes.post(OPEN, unknown_reason).await?, "invalid_input", "value.reason_id");
 
         let mut closed = open_request("closed", PAST, &master.reason, &master.lines);
-        closed["value"]["line"][0]["status_id"] = master.closed_status;
+        closed["value"]["line"][0]["status_id"] = master.closed_status.clone();
         refusal(&routes.post(OPEN, closed).await?, "invalid_input", "value.line[].status_id");
 
         let future_lines = &master.lines[..1];
@@ -99,7 +102,6 @@ common::journey! {
         .fetch_one(&mut database.connection)
         .await?;
         assert_eq!(answer["error"]["detail"]["constraint"], constraint);
-        assert_headers(&mut database, &actor, &master.reason, &postings).await?;
         let ids = assert_ledger(&mut database, &actor, &postings).await?;
         assert_sequence_numbers(&mut database, &manifest, &postings, &ids).await?;
 
@@ -117,6 +119,8 @@ common::journey! {
         let (status, answer) = read(routes, CURRENT, &json!({"after_cursor": missing_id})).await?;
         assert_eq!(status, 200);
         refusal(&answer[0], "invalid_input", "cursor");
+
+        exercise_postings(routes, &mut database, &actor, &master, &first, &future).await?;
 
         let operation = common::fixture_operation_tokens(&source)?("inventory.current")?;
         let reference = sealed_operation_reference(operation.as_str());
@@ -274,8 +278,7 @@ fn assert_opened(posting: &Value, lines: &[Value], uom: &Value) -> anyhow::Resul
 async fn assert_headers(
     database: &mut Observed,
     actor: &str,
-    reason: &Value,
-    postings: &[(&Value, &str)],
+    postings: &[(&Value, &str, Option<&Value>)],
 ) -> anyhow::Result<()> {
     let stored = sqlx::query(
         "SELECT id::text, number, reason_id, created_by = $1::text::uuid AND updated_by = created_by
@@ -285,12 +288,12 @@ async fn assert_headers(
          FROM inv.inv_trx",
     ).bind(actor).bind(FUTURE).bind(PAST).fetch_all(&mut database.connection).await?;
     assert_eq!(stored.len(), postings.len(), "only successful original requests record headers");
-    for (posting, date) in postings {
+    for (posting, date, reason) in postings {
         let id = field(posting, "transaction_id")?;
         let row = stored.iter().find(|row| row.get::<&str, _>("id") == id)
             .with_context(|| format!("no stored header for {id}"))?;
         assert_eq!(row.get::<&str, _>("number"), field(posting, "transaction_number")?);
-        assert_eq!(json!(row.get::<i32, _>("reason_id")), *reason);
+        assert_eq!(&json!(row.get::<Option<i32>, _>("reason_id")), reason.unwrap_or(&Value::Null));
         assert!(row.get::<bool, _>("stamped"), "header must be stamped for {id}");
         assert!(row.get::<bool, _>(if *date == FUTURE { "future" } else { "past" }), "wrong business time for {id}");
     }
@@ -432,4 +435,317 @@ async fn walk_inventory(
     }
     assert_eq!(ids.len(), expected.len(), "{direction} query skipped rows");
     Ok(ids)
+}
+
+async fn exercise_postings(
+    routes: &Routes,
+    database: &mut Observed,
+    actor: &str,
+    master: &StockInputs,
+    open: &Value,
+    future: &Value,
+) -> anyhow::Result<()> {
+    let [one, two, ..] = rows(open, "inventory")? else {
+        anyhow::bail!("the opening needs two identities");
+    };
+    let [unchanged] = rows(future, "inventory")? else {
+        anyhow::bail!("the separate opening needs one identity");
+    };
+    let source = read_value(routes, "/location/get", &json!({"id": one["location_id"]})).await?;
+    let destination = create(routes, "location", json!({
+        "facility_id": source["facility_id"], "status_id": source["status_id"],
+        "type_id": source["type_id"], "number": "A02",
+    })).await?;
+
+    let moved = success(routes.post(MOVE, posting_input("move", None, &[
+        posting_line(two, "dst_location_id", &destination["id"]),
+        posting_line(unchanged, "dst_location_id", &unchanged["location_id"]),
+        posting_line(one, "dst_location_id", &destination["id"]),
+    ])).await?)?;
+    assert_posting(database, &moved, "move", &[
+        (one, json!({"location_id": destination["id"]})),
+        (two, json!({"location_id": destination["id"]})),
+    ]).await?;
+
+    let defective = lookup_id(routes, "inventory_status", "defective").await?;
+    let moved_one = posting_row(&moved, one)?;
+    let moved_two = posting_row(&moved, two)?;
+    let changed_status = success(routes.post(STATUS_CHANGE, posting_input("defective", Some(&master.reason), &[
+        posting_line(moved_one, "dst_status_id", &defective),
+        posting_line(unchanged, "dst_status_id", &unchanged["status_id"]),
+        posting_line(moved_two, "dst_status_id", &defective),
+    ])).await?)?;
+    assert_posting(database, &changed_status, "status", &[
+        (moved_one, json!({"status_id": defective})),
+        (moved_two, json!({"status_id": defective})),
+    ]).await?;
+    let defective_one = posting_row(&changed_status, one)?;
+    let defective_two = posting_row(&changed_status, two)?;
+    let positive = read_stock(routes, defective_one).await?;
+    assert_eq!(positive["status_code"], "defective");
+    assert_eq!(positive["quantity"], one["quantity"]);
+
+    let target = json!("3.625");
+    let zero = json!("0");
+    let mut adjustment = posting_input("adjust", Some(&master.reason), &[
+        posting_line(unchanged, "target_quantity", &unchanged["quantity"]),
+        posting_line(defective_two, "target_quantity", &zero),
+        posting_line(defective_one, "target_quantity", &target),
+    ]);
+    let answer = routes.post(ADJUST, adjustment.clone()).await?;
+    adjustment["request_id"] = json!("adjust-replay");
+    assert_eq!(routes.post(ADJUST, adjustment.clone()).await?, answer);
+    adjustment["request_id"] = json!("adjust-changed-intent");
+    adjustment["value"]["line"][2]["target_quantity"] = json!("4.625");
+    refusal(&routes.post(ADJUST, adjustment).await?, "idempotency_conflict", "value.idempotency_key");
+    let adjusted = success(answer)?;
+    assert_posting(database, &adjusted, "adjust", &[
+        (defective_one, json!({"quantity": target})),
+        (defective_two, json!({"quantity": zero, "status_id": master.closed_status})),
+    ]).await?;
+    let updated = posting_row(&adjusted, one)?;
+    let closed = posting_row(&adjusted, two)?;
+    let retained = read_stock(routes, closed).await?;
+    assert_eq!(retained["id"], closed["id"]);
+    assert_eq!(retained["quantity"], zero);
+    assert_eq!(retained["status_code"], "closed");
+
+    let reason = Some(&master.reason);
+    for (path, field, state, target, changes_reason) in [
+        (ADJUST, "target_quantity", "quantity", json!("4.125"), reason),
+        (MOVE, "dst_location_id", "location_id", source["id"].clone(), None),
+        (STATUS_CHANGE, "dst_status_id", "status_id", one["status_id"].clone(), reason),
+    ] {
+        let change = posting_line(updated, field, &target);
+        let same = posting_line(updated, field, &updated[state]);
+        let all_same = posting_input("no-change", changes_reason, &[same]);
+        refusal(&routes.post(path, all_same).await?, "invalid_input", "value.line");
+
+        let mut stale = posting_line(unchanged, field, &unchanged[state]);
+        stale["expected_row_version"] = json!(revision(unchanged)? + 1);
+        let stale_post = posting_input("stale", changes_reason, &[change.clone(), stale.clone()]);
+        let reply = routes.post(path, stale_post).await?;
+        assert_stale(&reply, unchanged, &stale["expected_row_version"]);
+
+        let direct = posting_line(closed, field, &target);
+        let closed_post = posting_input("closed", changes_reason, &[direct]);
+        refusal(&routes.post(path, closed_post).await?, "invalid_input", "value.line[].inventory_id");
+        let closed_noop = posting_line(closed, field, &closed[state]);
+        let mixed = posting_input("closed-no-change", changes_reason, &[change.clone(), closed_noop]);
+        refusal(&routes.post(path, mixed).await?, "invalid_input", "value.line[].inventory_id");
+
+        let duplicate = posting_input("duplicate", changes_reason, &[change.clone(), change.clone()]);
+        refusal(&routes.post(path, duplicate).await?, "invalid_input", "value.line[].inventory_id");
+        let response = routes.client.post(format!("{}{path}", routes.endpoint))
+            .header("Host", &routes.host)
+            .bearer_auth(&routes.bearer)
+            .json(&json!([
+                posting_input("outer-one", changes_reason, std::slice::from_ref(&change)),
+                posting_input("outer-two", changes_reason, std::slice::from_ref(&change)),
+            ]))
+            .send().await?;
+        assert_eq!(response.status(), hyper::StatusCode::BAD_REQUEST);
+        let reply: Value = serde_json::from_slice(&common::response_body(response).await?)?;
+        assert_eq!(reply["error"]["code"], "invalid_input", "{reply}");
+
+        if changes_reason.is_some() {
+            let missing = posting_input("missing-reason", None, std::slice::from_ref(&change));
+            refusal(&routes.post(path, missing).await?, "invalid_input", "input");
+        }
+        let unknown = posting_input("unknown-reason", Some(&master.unknown_reason), &[change]);
+        refusal(&routes.post(path, unknown).await?, "invalid_input", "value.reason_id");
+    }
+    let negative = posting_input("negative", reason, &[
+        posting_line(updated, "target_quantity", &json!("-1.25")),
+    ]);
+    refusal(&routes.post(ADJUST, negative).await?, "invalid_input", "value.line[].target_quantity");
+    let unusable = posting_input("unusable", reason, &[
+        posting_line(updated, "dst_status_id", &master.closed_status),
+    ]);
+    refusal(&routes.post(STATUS_CHANGE, unusable).await?, "invalid_input", "value.line[].dst_status_id");
+
+    exercise_location_update(routes, &source).await?;
+    let inactive_move = posting_input("inactive-destination", None, &[
+        posting_line(updated, "dst_location_id", &source["id"]),
+    ]);
+    refusal(&routes.post(MOVE, inactive_move).await?, "invalid_input", "value.line[].dst_location_id");
+
+    let targets = [[json!("7.25"), json!("8.25")], [json!("9.25"), json!("10.25")]];
+    let forward = posting_input("pair-forward", reason, &[
+        posting_line(updated, "target_quantity", &targets[0][0]),
+        posting_line(unchanged, "target_quantity", &targets[0][1]),
+    ]);
+    let reverse = posting_input("pair-reverse", reason, &[
+        posting_line(unchanged, "target_quantity", &targets[1][1]),
+        posting_line(updated, "target_quantity", &targets[1][0]),
+    ]);
+    let (first, second) = tokio::try_join!(routes.post(ADJUST, forward), routes.post(ADJUST, reverse))?;
+    let (pair, refused, winner_index) = if first.get("value").is_some() {
+        (success(first)?, second, 0)
+    } else {
+        (success(second)?, first, 1)
+    };
+    let stale_before = [updated, unchanged].into_iter()
+        .find(|row| row["id"] == refused["error"]["detail"]["id"])
+        .with_context(|| format!("the overlapping pair must name one of its identities as stale: {refused}"))?;
+    assert_stale(&refused, posting_row(&pair, stale_before)?, &stale_before["row_version"]);
+    assert_posting(database, &pair, "adjust", &[
+        (updated, json!({"quantity": targets[winner_index][0]})),
+        (unchanged, json!({"quantity": targets[winner_index][1]})),
+    ]).await?;
+
+    let postings = [
+        (open, PAST, reason),
+        (future, FUTURE, reason),
+        (&moved, PAST, None),
+        (&changed_status, PAST, reason),
+        (&adjusted, PAST, reason),
+        (&pair, PAST, reason),
+    ];
+    assert_headers(database, actor, &postings).await?;
+    assert_reconciled(database, &postings).await
+}
+
+async fn exercise_location_update(routes: &Routes, location: &Value) -> anyhow::Result<()> {
+    let path = wamn_routes::route_path("", "location", "update");
+    let inactive = lookup_id(routes, "location_status", "inactive").await?;
+    let name = "Inactive location";
+    let updated = success(routes.post(&path, json!({
+        "request_id": "deactivate-source", "id": location["id"],
+        "expected_row_version": location["row_version"],
+        "change": {"name": name, "status_id": inactive},
+    })).await?)?;
+    assert_eq!(updated["id"], location["id"]);
+    assert_eq!(updated["name"], name);
+    assert_eq!(updated["status_id"], inactive);
+    assert_eq!(revision(&updated)?, revision(location)? + 1);
+
+    let stale = routes.post(&path, json!({
+        "request_id": "stale-location", "id": location["id"],
+        "expected_row_version": location["row_version"], "change": {"name": "Stale name"},
+    })).await?;
+    assert_eq!(stale["error"]["code"], "concurrency_conflict", "{stale}");
+    assert_eq!(stale["error"]["detail"]["expected_row_version"], location["row_version"]);
+    assert_eq!(stale["error"]["detail"]["observed_row_version"], updated["row_version"]);
+
+    let non_writable = routes.post(&path, json!({
+        "request_id": "change-facility", "id": location["id"],
+        "expected_row_version": updated["row_version"], "change": {"facility_id": location["facility_id"]},
+    })).await?;
+    refusal(&non_writable, "invalid_input", "input");
+    let stored = read_value(routes, "/location/get", &json!({"id": location["id"]})).await?;
+    assert_eq!(stored["name"], name);
+    assert_eq!(stored["status_id"], inactive);
+    assert_eq!(stored["facility_id"], location["facility_id"]);
+    assert_eq!(stored["row_version"], updated["row_version"]);
+    Ok(())
+}
+
+fn posting_input(key: &str, reason: Option<&Value>, line: &[Value]) -> Value {
+    let mut input = json!({"request_id": key, "value": {
+        "idempotency_key": key, "occurred_at": PAST, "line": line,
+    }});
+    if let Some(reason) = reason {
+        input["value"]["reason_id"] = reason.clone();
+    }
+    input
+}
+
+fn posting_line(stock: &Value, field: &str, value: &Value) -> Value {
+    json!({"inventory_id": stock["id"], "expected_row_version": stock["row_version"], field: value})
+}
+
+fn revision(stock: &Value) -> anyhow::Result<i64> {
+    stock["row_version"].as_i64().context("inventory row version")
+}
+
+fn posting_row<'a>(posting: &'a Value, stock: &Value) -> anyhow::Result<&'a Value> {
+    rows(posting, "inventory")?.iter().find(|row| row["id"] == stock["id"])
+        .with_context(|| format!("no effect for {}", stock["id"]))
+}
+
+fn assert_stale(answer: &Value, observed: &Value, expected_revision: &Value) {
+    assert_eq!(answer["error"]["code"], "stale_revision", "{answer}");
+    let detail = &answer["error"]["detail"];
+    assert_eq!(detail["id"], observed["id"]);
+    assert_eq!(&detail["expected_row_version"], expected_revision);
+    assert_eq!(detail["observed_row_version"], observed["row_version"]);
+}
+
+async fn read_stock(routes: &Routes, stock: &Value) -> anyhow::Result<Value> {
+    let answer = read_value(routes, CURRENT, &json!({"id": stock["id"]})).await?;
+    let [row] = rows(&answer, "rows")? else {
+        anyhow::bail!("inventory.current did not answer one row for {}", stock["id"]);
+    };
+    Ok(row.clone())
+}
+
+async fn assert_posting(
+    database: &mut Observed,
+    result: &Value,
+    effect: &str,
+    expected: &[(&Value, Value)],
+) -> anyhow::Result<()> {
+    assert_eq!(rows(result, "inventory")?.len(), expected.len());
+    let ledger = sqlx::query(
+        "SELECT effect.inventory_id, effect_type.code, effect.ref,
+                jsonb_build_object('quantity', effect.src_quantity::text, 'status_id', effect.src_status_id,
+                    'location_id', effect.src_location_id, 'type_id', effect.src_inventory_type_id,
+                    'item_revision_id', effect.src_item_revision_id) AS before,
+                jsonb_build_object('quantity', effect.dst_quantity::text, 'status_id', effect.dst_status_id,
+                    'location_id', effect.dst_location_id, 'type_id', effect.dst_inventory_type_id,
+                    'item_revision_id', effect.dst_item_revision_id) AS after
+         FROM inv.inv_trx_line AS effect
+         JOIN inv.inv_trx_line_type AS effect_type ON effect_type.id = effect.type_id
+         WHERE effect.inv_trx_id = $1::text::uuid",
+    ).bind(field(result, "transaction_id")?).fetch_all(&mut database.connection).await?;
+    assert_eq!(ledger.len(), expected.len());
+    for (before, changes) in expected {
+        let after = posting_row(result, before)?;
+        let id = field(before, "id")?;
+        let mut expected_state = before.as_object().context("prior inventory state")?.clone();
+        expected_state.extend(changes.as_object().context("inventory changes")?.clone());
+        expected_state.insert("row_version".into(), json!(revision(before)? + 1));
+        assert_eq!(after.as_object().context("result inventory state")?, &expected_state, "state for {id}");
+        let stored = ledger.iter().find(|row| row.get::<&str, _>("inventory_id") == id)
+            .with_context(|| format!("no stored {effect} effect for {id}"))?;
+        assert_eq!(stored.get::<&str, _>("code"), effect);
+        assert_eq!(stored.get::<Option<&str>, _>("ref"), None);
+        for (column, expected_state) in [("before", before), ("after", &after)] {
+            let state: Value = stored.try_get(column)?;
+            for (name, value) in state.as_object().context("stored effect state")? {
+                assert_eq!(value, &expected_state[name], "{column} {name} for {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn assert_reconciled(
+    database: &mut Observed,
+    postings: &[(&Value, &str, Option<&Value>)],
+) -> anyhow::Result<()> {
+    let mut expected = BTreeMap::new();
+    for (posting, _, _) in postings {
+        for row in rows(posting, "inventory")? {
+            expected.insert(field(row, "id")?, row);
+        }
+    }
+    let stored = sqlx::query(
+        "SELECT stock.id, stock.row_version, stock.quantity::text, stock.status_id, stock.location_id::text,
+                stock.quantity = (SELECT sum(effect.dst_quantity - effect.src_quantity)
+                    FROM inv.inv_trx_line AS effect WHERE effect.inventory_id = stock.id) AS reconciles
+         FROM inv.inventory AS stock",
+    ).fetch_all(&mut database.connection).await?;
+    assert_eq!(stored.len(), expected.len());
+    for row in stored {
+        let id: &str = row.try_get("id")?;
+        let state = expected.get(id).with_context(|| format!("unexpected inventory id {id}"))?;
+        assert_eq!(i64::from(row.try_get::<i32, _>("row_version")?), revision(state)?);
+        assert_eq!(row.try_get::<&str, _>("quantity")?, field(state, "quantity")?);
+        assert_eq!(json!(row.try_get::<i32, _>("status_id")?), state["status_id"]);
+        assert_eq!(row.try_get::<&str, _>("location_id")?, field(state, "location_id")?);
+        assert!(row.try_get::<bool, _>("reconciles")?, "quantity and ledger differ for {id}");
+    }
+    Ok(())
 }

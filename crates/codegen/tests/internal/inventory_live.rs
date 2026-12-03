@@ -1,17 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use pg_query::{NodeEnum, NodeRef, ParserOptions, protobuf};
 use postgres_protocol::escape::escape_identifier;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::types::Uuid;
 use sqlx::types::chrono::{DateTime, Utc};
-use sqlx::{AssertSqlSafe, Connection as _, Row as _};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row as _};
 use wamn_package::manifest::CrudAction;
 use wamn_scalar::{SqlValueType, postgres_type};
-use wamn_test_infrastructure::{containers::start_postgres, database::observer};
+use wamn_test_infrastructure::{
+    containers::{Postgres, start_postgres},
+    database::observer,
+};
 
 use crate::build::{
     BuildRequest, DescribeMode, default_output_root, generate_prepared, package_output,
@@ -531,6 +535,355 @@ async fn inventory_current_rejects_unknown_cursor() -> anyhow::Result<()> {
             .fetch_one(&mut reader)
             .await?;
         assert_eq!(invalid_field.as_deref(), expected);
+    }
+    Ok(())
+}
+
+struct PostingStock {
+    id: String,
+    row_version: i32,
+}
+
+impl PostingStock {
+    fn line(&self, field: &str, target: &Value) -> Value {
+        json!({"inventory_id": self.id, "expected_row_version": self.row_version, field: target})
+    }
+}
+
+struct PostingFixture {
+    stock: [PostingStock; 2],
+    destinations: [Uuid; 2],
+    usable_status: i32,
+    reason: i32,
+    unknown_reason: i32,
+}
+
+impl PostingFixture {
+    fn operations(&self) -> [(&'static str, &'static str, Value); 3] {
+        [
+            ("adjust", "target_quantity", json!("3")),
+            ("move", "dst_location_id", json!(self.destinations[0])),
+            ("status_change", "dst_status_id", json!(self.usable_status)),
+        ]
+    }
+}
+
+async fn posting_fixture(
+    server: &Postgres,
+    name: &str,
+) -> anyhow::Result<(url::Url, PostingFixture)> {
+    let database = server.create_database(name).await?;
+    let fixture = tempfile::tempdir()?;
+    copy_migrations(&inventory_package(), fixture.path(), "migrations")?;
+    super::migrate(database.as_str(), &["inv".into()], &[fixture.path()], &[]).await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    sqlx::raw_sql(include_str!("../support/inventory_rows.sql"))
+        .execute(&mut writer)
+        .await?;
+    sqlx::raw_sql(
+        "UPDATE inv.inventory_status SET adjust = true, move = true, status_change = true WHERE code = 'a1';
+         UPDATE inv.inventory SET quantity = 2;
+         INSERT INTO inv.inventory (id, item_id, item_revision_id, quantity, uom_id, location_id,
+                                    type_id, status_id, created_at, created_by, updated_at, updated_by)
+         SELECT 'A4-inventory', item_id, item_revision_id, quantity, uom_id, location_id,
+                type_id, status_id, created_at, created_by, updated_at, updated_by
+         FROM inv.inventory",
+    )
+    .execute(&mut writer)
+    .await?;
+    sqlx::query(
+        "INSERT INTO inv.location (facility_id, number, type_id, status_id,
+                                   created_at, created_by, updated_at, updated_by)
+         SELECT source.facility_id, target.number, source.type_id, status.id,
+                source.created_at, source.created_by, source.updated_at, source.updated_by
+         FROM inv.location AS source
+         CROSS JOIN (VALUES ('A4'), ('A5')) AS target(number)
+         CROSS JOIN inv.location_status AS status
+         WHERE status.code = 'active'",
+    )
+    .execute(&mut writer)
+    .await?;
+
+    let mut reader = observer(server, name).await?;
+    let stock: Vec<(String, i32)> =
+        sqlx::query_as("SELECT id, row_version FROM inv.inventory ORDER BY id")
+            .fetch_all(&mut reader)
+            .await?;
+    let [lower, higher]: [(String, i32); 2] =
+        stock.try_into().ok().context("two posting test identities")?;
+    let stock = [lower, higher].map(|(id, row_version)| PostingStock { id, row_version });
+    let destinations: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM inv.location WHERE number IN ('A4', 'A5') ORDER BY id")
+            .fetch_all(&mut reader)
+            .await?;
+    let destinations = destinations.try_into().ok().context("two posting test destinations")?;
+    let (usable_status, reason, unknown_reason) = sqlx::query_as(
+        "SELECT status.id, reason.id, (SELECT max(id) + 1 FROM inv.inv_trx_reason)
+         FROM inv.inventory_status AS status
+         CROSS JOIN inv.inv_trx_reason AS reason
+         WHERE status.code = 'defective' AND reason.code = 'correction'",
+    )
+    .fetch_one(&mut reader)
+    .await?;
+    Ok((
+        database,
+        PostingFixture {
+            stock,
+            destinations,
+            usable_status,
+            reason,
+            unknown_reason,
+        },
+    ))
+}
+
+#[derive(sqlx::FromRow)]
+struct PostingPlan {
+    #[sqlx(rename = "invalid_field?")]
+    invalid_field: Option<String>,
+    #[sqlx(rename = "changes?")]
+    changes: Option<Value>,
+}
+
+async fn plan_posting(
+    connection: &mut PgConnection,
+    action: &str,
+    lines: Value,
+    reason: i32,
+) -> anyhow::Result<PostingPlan> {
+    let sql = inventory_generated_sql(&format!("command/inventory/{action}/plan.sql"))?;
+    sqlx::query_as(AssertSqlSafe(sql))
+        .bind(lines)
+        .bind(reason)
+        .fetch_one(connection)
+        .await
+        .with_context(|| format!("run the {action} posting plan"))
+}
+
+async fn posting_session(database: &url::Url) -> anyhow::Result<(PgConnection, i32)> {
+    let mut session = wamn_postgres::connect(database.as_str()).await?;
+    sqlx::query("SET statement_timeout = '5s'")
+        .execute(&mut session)
+        .await?;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut session)
+        .await?;
+    Ok((session, pid))
+}
+
+async fn wait_for_posting_lock(
+    connection: &mut PgConnection,
+    waiting: i32,
+    blocker: i32,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let blocked = sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(blocker)
+                .bind(waiting)
+                .fetch_one(&mut *connection)
+                .await?;
+            if blocked {
+                return anyhow::Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the posting plan must wait for the held row lock")?
+}
+
+fn assert_posting_holds_lock(
+    probe: Result<sqlx::postgres::PgRow, sqlx::Error>,
+    row: &str,
+) {
+    let error = probe.expect_err("the posting plan must already hold the row lock");
+    assert_eq!(
+        error.as_database_error().and_then(|error| error.code()).as_deref(),
+        Some("55P03"),
+        "{row}",
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_posting_locks_stock_in_id_order() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture) = posting_fixture(&server, "inventory_lock_order").await?;
+    let (mut writer, blocker_pid) = posting_session(&database).await?;
+    let (mut planner, planner_pid) = posting_session(&database).await?;
+    let (mut probe, _) = posting_session(&database).await?;
+    let [lower, higher] = &fixture.stock;
+
+    for (action, field, target) in fixture.operations() {
+        let mut blocker = writer.begin().await?;
+        sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE")
+            .bind(&higher.id)
+            .fetch_one(&mut *blocker)
+            .await?;
+        let lines = json!([higher.line(field, &target), lower.line(field, &target)]);
+        let (plan, ()) = tokio::try_join!(
+            plan_posting(&mut planner, action, lines, fixture.reason),
+            async {
+                wait_for_posting_lock(&mut probe, planner_pid, blocker_pid).await?;
+                let lock = sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE NOWAIT")
+                    .bind(&lower.id)
+                    .fetch_one(&mut probe)
+                    .await;
+                assert_posting_holds_lock(lock, &lower.id);
+                blocker.rollback().await?;
+                anyhow::Ok(())
+            },
+        )?;
+        assert_eq!(plan.invalid_field, None, "{action}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_move_reads_destination_after_waiting_for_update() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture) = posting_fixture(&server, "inventory_destination_lock").await?;
+    let (mut writer, blocker_pid) = posting_session(&database).await?;
+    let (mut planner, planner_pid) = posting_session(&database).await?;
+    let (mut probe, _) = posting_session(&database).await?;
+    let [lower_stock, higher_stock] = &fixture.stock;
+    let [lower_destination, higher_destination] = fixture.destinations;
+    let lines = || json!([
+        higher_stock.line("dst_location_id", &json!(higher_destination)),
+        lower_stock.line("dst_location_id", &json!(lower_destination)),
+    ]);
+
+    let mut stock_blocker = writer.begin().await?;
+    sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE")
+        .bind(&higher_stock.id)
+        .fetch_one(&mut *stock_blocker)
+        .await?;
+    let (plan, ()) = tokio::try_join!(
+        plan_posting(&mut planner, "move", lines(), fixture.reason),
+        async {
+            wait_for_posting_lock(&mut probe, planner_pid, blocker_pid).await?;
+            let unlocked: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM inv.location WHERE id = ANY($1) ORDER BY id FOR UPDATE NOWAIT",
+            )
+            .bind(fixture.destinations.as_slice())
+            .fetch_all(&mut probe)
+            .await
+            .context("both destinations must be unlocked while the move waits for stock")?;
+            assert_eq!(unlocked.as_slice(), fixture.destinations.as_slice());
+            stock_blocker.rollback().await?;
+            anyhow::Ok(())
+        },
+    )?;
+    assert_eq!(plan.invalid_field, None);
+
+    let mut blocker = writer.begin().await?;
+    sqlx::query(
+        "UPDATE inv.location
+         SET status_id = (SELECT id FROM inv.location_status WHERE code = 'inactive')
+         WHERE id = $1 RETURNING id",
+    )
+    .bind(higher_destination)
+    .fetch_one(&mut *blocker)
+    .await?;
+    let (plan, ()) = tokio::try_join!(
+        plan_posting(&mut planner, "move", lines(), fixture.reason),
+        async {
+            wait_for_posting_lock(&mut probe, planner_pid, blocker_pid).await?;
+            for stock in &fixture.stock {
+                let lock = sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE NOWAIT")
+                    .bind(&stock.id)
+                    .fetch_one(&mut probe)
+                    .await;
+                assert_posting_holds_lock(lock, &stock.id);
+            }
+            let lock = sqlx::query("SELECT id FROM inv.location WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(lower_destination)
+                .fetch_one(&mut probe)
+                .await;
+            assert_posting_holds_lock(lock, "lower destination");
+            blocker.commit().await?;
+            anyhow::Ok(())
+        },
+    )?;
+    assert_eq!(
+        plan.invalid_field.as_deref(),
+        Some("value.line[].dst_location_id")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_posting_refuses_bad_inputs_before_stock_locks() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture) = posting_fixture(&server, "inventory_precheck").await?;
+    let (mut writer, _) = posting_session(&database).await?;
+    let (mut planner, _) = posting_session(&database).await?;
+    sqlx::query("SET lock_timeout = '250ms'")
+        .execute(&mut planner)
+        .await?;
+    let stock = &fixture.stock[0];
+    let mut blocker = writer.begin().await?;
+    sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE")
+        .bind(&stock.id)
+        .fetch_one(&mut *blocker)
+        .await?;
+
+    for (action, field, target) in fixture.operations() {
+        let line = stock.line(field, &target);
+        for (lines, reason, expected) in [
+            (json!([line]), fixture.unknown_reason, "value.reason_id"),
+            (
+                json!([line, line]),
+                fixture.reason,
+                "value.line[].inventory_id",
+            ),
+        ] {
+            let plan = plan_posting(&mut planner, action, lines, reason).await?;
+            assert_eq!(plan.invalid_field.as_deref(), Some(expected), "{action}");
+        }
+    }
+    blocker.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_posting_requires_its_own_status_attribute() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture) = posting_fixture(&server, "inventory_status_attributes").await?;
+    let (mut writer, _) = posting_session(&database).await?;
+    for (action, field, target) in fixture.operations() {
+        for allowed in [false, true] {
+            sqlx::query(
+                "UPDATE inv.inventory_status
+                 SET usable = $1, adjust = $2, move = $3, status_change = $4
+                 WHERE code = 'a1'",
+            )
+            .bind(!allowed)
+            .bind((action == "adjust") == allowed)
+            .bind((action == "move") == allowed)
+            .bind((action == "status_change") == allowed)
+            .execute(&mut writer)
+            .await?;
+            let lines = json!([fixture.stock[0].line(field, &target)]);
+            let plan = plan_posting(&mut writer, action, lines, fixture.reason).await?;
+            if allowed {
+                assert_eq!(
+                    plan.invalid_field, None,
+                    "source usability must not block {action}"
+                );
+                assert!(plan.changes.is_some(), "{action} must plan the change");
+            } else {
+                assert_eq!(
+                    plan.invalid_field.as_deref(),
+                    Some("value.line[].inventory_id"),
+                    "{action} must require its own status attribute",
+                );
+            }
+        }
     }
     Ok(())
 }

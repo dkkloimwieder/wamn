@@ -10,6 +10,7 @@ license.workspace = true
 ignored = ["wamn-guest"]
 
 [dependencies]
+serde_json = { workspace = true }
 wamn-guest = { workspace = true }
 wit-bindgen = { workspace = true }
 

@@ -157,3 +157,270 @@ interface current {
 
   run: async func(ctx: node-context, input: list<current-item>) -> result<list<current-outcome>, node-error>;
 }
+
+interface adjust {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record adjust-line {
+    inventory-id: string,
+    expected-row-version: revision,
+    target-quantity: numeric,
+  }
+
+  record adjust-request {
+    idempotency-key: string,
+    occurred-at: timestamp,
+    reason-id: s32,
+    memo: option<string>,
+    line: list<adjust-line>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    id: string,
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  record unique-violation-detail {
+    constraint: string,
+  }
+
+  variant adjust-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+    unique-violation(unique-violation-detail),
+  }
+
+  record adjust-item {
+    request-id: string,
+    input: result<adjust-request, invalid-input-detail>,
+  }
+
+  record changed-inventory {
+    id: string,
+    item-id: uuid,
+    item-revision-id: option<uuid>,
+    location-id: uuid,
+    type-id: s32,
+    status-id: s32,
+    quantity: numeric,
+    uom-id: uuid,
+    row-version: revision,
+  }
+
+  record adjust-result {
+    transaction-id: uuid,
+    transaction-number: string,
+    inventory: list<changed-inventory>,
+  }
+
+  record adjust-outcome {
+    request-id: string,
+    outcome: result<adjust-result, adjust-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<adjust-item>) -> result<list<adjust-outcome>, node-error>;
+}
+
+interface move {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record move-line {
+    inventory-id: string,
+    expected-row-version: revision,
+    dst-location-id: uuid,
+  }
+
+  record move-request {
+    idempotency-key: string,
+    occurred-at: timestamp,
+    reason-id: option<s32>,
+    memo: option<string>,
+    line: list<move-line>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    id: string,
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  record unique-violation-detail {
+    constraint: string,
+  }
+
+  variant move-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+    unique-violation(unique-violation-detail),
+  }
+
+  record move-item {
+    request-id: string,
+    input: result<move-request, invalid-input-detail>,
+  }
+
+  record changed-inventory {
+    id: string,
+    item-id: uuid,
+    item-revision-id: option<uuid>,
+    location-id: uuid,
+    type-id: s32,
+    status-id: s32,
+    quantity: numeric,
+    uom-id: uuid,
+    row-version: revision,
+  }
+
+  record move-result {
+    transaction-id: uuid,
+    transaction-number: string,
+    inventory: list<changed-inventory>,
+  }
+
+  record move-outcome {
+    request-id: string,
+    outcome: result<move-result, move-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<move-item>) -> result<list<move-outcome>, node-error>;
+}
+
+interface status-change {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record status-change-line {
+    inventory-id: string,
+    expected-row-version: revision,
+    dst-status-id: s32,
+  }
+
+  record status-change-request {
+    idempotency-key: string,
+    occurred-at: timestamp,
+    reason-id: s32,
+    memo: option<string>,
+    line: list<status-change-line>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    id: string,
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  record unique-violation-detail {
+    constraint: string,
+  }
+
+  variant status-change-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+    unique-violation(unique-violation-detail),
+  }
+
+  record status-change-item {
+    request-id: string,
+    input: result<status-change-request, invalid-input-detail>,
+  }
+
+  record changed-inventory {
+    id: string,
+    item-id: uuid,
+    item-revision-id: option<uuid>,
+    location-id: uuid,
+    type-id: s32,
+    status-id: s32,
+    quantity: numeric,
+    uom-id: uuid,
+    row-version: revision,
+  }
+
+  record status-change-result {
+    transaction-id: uuid,
+    transaction-number: string,
+    inventory: list<changed-inventory>,
+  }
+
+  record status-change-outcome {
+    request-id: string,
+    outcome: result<status-change-result, status-change-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<status-change-item>) -> result<list<status-change-outcome>, node-error>;
+}

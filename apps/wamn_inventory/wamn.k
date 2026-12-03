@@ -256,8 +256,76 @@ manifest.Package {
                     fetch = "one"
                     binds = [
                         "inventory_number", "item_id", "item_revision_id", "location_id", "type_id",
-                        "status_id", "quantity", "transaction_id", "line_number",
+                        "status_id", "quantity_text", "transaction_id", "line_number",
                     ]
+                }
+            }
+        }
+        "inventory.adjust" = manifest.Command("inventory.adjust") {
+            transaction = "explicit_per_input"
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+                envelope = {minimum = 1, maximum = 1}
+                line = {minimum = 1, maximum = 100}
+                revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
+                labels = {
+                    "reason_id" = {references = {model = "inv_trx_reason"}}
+                    "line[].inventory_id" = {references = {model = "inventory"}}
+                }
+            }
+            statements = {
+                plan = {fetch = "one", binds = ["requested_lines", "reason_id"]}
+                post = {
+                    fetch = "bounded_list"
+                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                }
+            }
+        }
+        "inventory.move" = manifest.Command("inventory.move") {
+            transaction = "explicit_per_input"
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+                envelope = {minimum = 1, maximum = 1}
+                line = {minimum = 1, maximum = 100}
+                revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
+                labels = {
+                    "reason_id" = {references = {model = "inv_trx_reason"}}
+                    "line[].inventory_id" = {references = {model = "inventory"}}
+                    "line[].dst_location_id" = {references = {model = "location"}}
+                }
+            }
+            statements = {
+                plan = {fetch = "one", binds = ["requested_lines", "reason_id"]}
+                post = {
+                    fetch = "bounded_list"
+                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                }
+            }
+        }
+        "inventory.status_change" = manifest.Command("inventory.status_change") {
+            transaction = "explicit_per_input"
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+                envelope = {minimum = 1, maximum = 1}
+                line = {minimum = 1, maximum = 100}
+                revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
+                labels = {
+                    "reason_id" = {references = {model = "inv_trx_reason"}}
+                    "line[].inventory_id" = {references = {model = "inventory"}}
+                    "line[].dst_status_id" = {references = {model = "inventory_status"}}
+                }
+            }
+            statements = {
+                plan = {fetch = "one", binds = ["requested_lines", "reason_id"]}
+                post = {
+                    fetch = "bounded_list"
+                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
                 }
             }
         }
@@ -276,6 +344,9 @@ manifest.Package {
     routes = {
         operations = {
             "inventory.open" = {id = "inventory-open-http", path = "/inventory/open"}
+            "inventory.adjust" = {id = "inventory-adjust-http", path = "/inventory/adjust"}
+            "inventory.move" = {id = "inventory-move-http", path = "/inventory/move"}
+            "inventory.status_change" = {id = "inventory-status-change-http", path = "/inventory/status-change"}
             "inventory.current" = {id = "inventory-current-http", path = "/inventory/current"}
         }
     }

@@ -1,5 +1,5 @@
 use wamn_guest::data_access::error::{Constraints, Error};
-use wamn_guest::postgres_statements::{Numeric, StatementError, TimestampTz, Transaction, Uuid};
+use wamn_guest::postgres_statements::{StatementError, TimestampTz, Transaction, Uuid};
 
 use crate::exports::wamn_inventory::inventory::open as contract;
 use crate::generated::data::sequences::{inv_trx, inventory};
@@ -48,6 +48,11 @@ async fn post(
     transaction: &mut Transaction,
     request: contract::OpenRequest,
 ) -> Result<contract::OpenResult, Error> {
+    crate::posting::validate_text(request.memo.as_deref(), [])?;
+    crate::quantity::validate(
+        request.line.iter().map(|line| line.quantity.as_str()),
+        "value.line[].quantity",
+    )?;
     let number = inv_trx::next()
         .await
         .map_err(|error| statement_error(&error))?;
@@ -75,7 +80,7 @@ async fn post(
             Uuid(line.location_id),
             line.type_id,
             line.status_id,
-            Numeric(line.quantity),
+            line.quantity,
             header.id.clone(),
             line_number,
         )
