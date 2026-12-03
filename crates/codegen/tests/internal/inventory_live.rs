@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use sqlx::types::Uuid;
 use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row as _};
+use wamn_package::OperationType;
 use wamn_package::manifest::CrudAction;
 use wamn_scalar::{SqlValueType, postgres_type};
 use wamn_test_infrastructure::{
@@ -18,7 +19,7 @@ use wamn_test_infrastructure::{
 };
 
 use crate::build::{
-    BuildRequest, DescribeMode, default_output_root, generate_prepared, package_output,
+    BuildRequest, DescribeMode, PreparedSource, default_output_root, generate_prepared, package_output,
     prepare_source,
 };
 
@@ -1297,6 +1298,107 @@ async fn plan_merge(
         .context("run the merge posting plan")
 }
 
+fn posting_actions(package: &PreparedSource) -> impl Iterator<Item = anyhow::Result<&str>> {
+    package.manifest().custom_operations.iter()
+        .filter(|(_, operation)| operation.type_ == OperationType::Command)
+        .map(|(operation, _)| {
+            operation.as_str().strip_prefix("inventory.")
+                .with_context(|| format!("no inventory fixture for {operation}"))
+        })
+}
+
+async fn plan_fixture_posting(
+    writer: &mut PgConnection,
+    fixture: &PostingFixture,
+    action: &str,
+) -> anyhow::Result<PostingPlan> {
+    let [source, destination] = &fixture.stock;
+    match action {
+        "split" => plan_split(writer, source, fixture.reason).await,
+        "merge" => plan_merge(writer, source, destination, fixture.reason).await,
+        _ => {
+            let (_, field, target) = fixture.operations().into_iter()
+                .find(|(name, _, _)| *name == action)
+                .with_context(|| format!("no posting test input for {action}"))?;
+            let lines = json!([source.line(field, &target)]);
+            plan_posting(writer, action, lines, fixture.reason).await
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_merge_refuses_different_item_revision_unit_or_type() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_merge_compatibility").await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let [source, destination] = &fixture.stock;
+    sqlx::raw_sql(
+        "INSERT INTO inv.item (number, name, uom_type_id, stock_uom_id, type_id, status_id,
+                               created_at, created_by, updated_at, updated_by)
+         SELECT 'other-item', name, uom_type_id, stock_uom_id, type_id, status_id,
+                created_at, created_by, updated_at, updated_by FROM inv.item WHERE number = 'A1';
+         INSERT INTO inv.item_revision (item_id, revision, status_id, created_at, created_by, updated_at, updated_by)
+         SELECT item_id, 'other-revision', status_id, created_at, created_by, updated_at, updated_by
+         FROM inv.item_revision WHERE revision = 'A1';
+         INSERT INTO inv.inventory_type (code, name, composite) VALUES ('other-type', 'Other type', false);",
+    ).execute(&mut writer).await?;
+
+    let baseline = plan_merge(&mut writer, source, destination, fixture.reason).await?;
+    assert_eq!(baseline.invalid_field, None);
+    assert!(baseline.changes.is_some());
+    for (field, statement) in [
+        ("item_id", "UPDATE inv.inventory SET item_id = (SELECT id FROM inv.item WHERE number = 'other-item') WHERE id = $1"),
+        ("item_revision_id", "UPDATE inv.inventory SET item_revision_id =
+                         (SELECT id FROM inv.item_revision WHERE revision = 'other-revision')
+                     WHERE id = $1"),
+        ("missing item_revision_id", "UPDATE inv.inventory SET item_revision_id = NULL WHERE id = $1"),
+        ("uom_id", "UPDATE inv.inventory SET uom_id = (SELECT id FROM inv.unit_of_measure WHERE code = 'a1-pair')
+                     WHERE id = $1"),
+        ("type_id", "UPDATE inv.inventory SET type_id = (SELECT id FROM inv.inventory_type WHERE code = 'other-type')
+                     WHERE id = $1"),
+    ] {
+        let mut transaction = writer.begin().await?;
+        if field == "item_id" {
+            sqlx::query("UPDATE inv.inventory SET item_revision_id = NULL WHERE id IN ($1, $2)")
+                .bind(&source.id).bind(&destination.id).execute(&mut *transaction).await?;
+        }
+        sqlx::query(statement).bind(&source.id).execute(&mut *transaction).await?;
+        let plan = plan_merge(&mut transaction, source, destination, fixture.reason).await?;
+        assert_eq!(plan.invalid_field.as_deref(), Some("value.line[].inventory_id"), "{field}");
+        assert!(plan.changes.is_none(), "{field}");
+        transaction.rollback().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_move_refuses_an_active_destination_in_another_facility() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_move_facility").await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let destination = fixture.destinations[0];
+    let lines = || json!([fixture.stock[0].line("dst_location_id", &json!(destination))]);
+    let baseline = plan_posting(&mut writer, "move", lines(), fixture.reason).await?;
+    assert_eq!(baseline.invalid_field, None);
+    assert!(baseline.changes.is_some());
+
+    sqlx::query(
+        "WITH facility AS (
+             INSERT INTO inv.facility (number, name, status_id, created_at, created_by, updated_at, updated_by)
+             SELECT 'other-facility', source.name, status.id,
+                    source.created_at, source.created_by, source.updated_at, source.updated_by
+             FROM inv.facility AS source CROSS JOIN inv.facility_status AS status
+             WHERE source.number = 'A1' AND status.code = 'active' RETURNING id
+         )
+         UPDATE inv.location SET facility_id = facility.id FROM facility WHERE inv.location.id = $1",
+    ).bind(destination).execute(&mut writer).await?;
+    let plan = plan_posting(&mut writer, "move", lines(), fixture.reason).await?;
+    assert_eq!(plan.invalid_field.as_deref(), Some("value.line[].dst_location_id"));
+    Ok(())
+}
+
 async fn posting_session(database: &url::Url) -> anyhow::Result<(PgConnection, i32)> {
     let mut session = wamn_postgres::connect(database.as_str()).await?;
     sqlx::query("SET statement_timeout = '5s'")
@@ -1569,6 +1671,245 @@ async fn inventory_posting_refuses_bad_inputs_before_stock_locks() -> anyhow::Re
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn inventory_postings_refuse_inactive_reasons() -> anyhow::Result<()> {
+    let package = prepare_source(&inventory_package())?;
+    let server = start_postgres().await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_inactive_reason").await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    sqlx::query("UPDATE inv.inv_trx_reason SET active = false WHERE id = $1")
+        .bind(fixture.reason)
+        .execute(&mut writer)
+        .await?;
+
+    for action in posting_actions(&package) {
+        let action = action?;
+        if action == "open" {
+            let header = inventory_generated_sql("command/inventory/open/add_header.sql")?;
+            let opened = sqlx::query(AssertSqlSafe(header.as_str()))
+                .bind("inactive-reason")
+                .bind(Utc::now())
+                .bind(fixture.reason)
+                .bind(None::<&str>)
+                .fetch_optional(&mut writer)
+                .await?;
+            assert!(opened.is_none());
+            continue;
+        }
+        let plan = plan_fixture_posting(&mut writer, &fixture, action).await?;
+        assert_eq!(plan.invalid_field.as_deref(), Some("value.reason_id"), "{action}");
+        assert!(plan.changes.is_none(), "{action}");
+    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct OpeningFixture {
+    item_id: Uuid,
+    item_revision_id: Option<Uuid>,
+    location_id: Uuid,
+    facility_id: Uuid,
+    uom_id: Uuid,
+    type_id: i32,
+    status_id: i32,
+    inv_trx_id: Uuid,
+}
+
+async fn opening_fixture(writer: &mut PgConnection, source: &PostingStock) -> anyhow::Result<OpeningFixture> {
+    sqlx::raw_sql(
+        "UPDATE inv.item SET status_id = (SELECT id FROM inv.item_status WHERE code = 'active');
+         UPDATE inv.item_revision SET status_id = (SELECT id FROM inv.item_revision_status WHERE code = 'active');
+         UPDATE inv.facility SET status_id = (SELECT id FROM inv.facility_status WHERE code = 'active');
+         UPDATE inv.location SET status_id = (SELECT id FROM inv.location_status WHERE code = 'active');",
+    ).execute(&mut *writer).await?;
+    Ok(sqlx::query_as(
+        "SELECT stock.item_id, stock.item_revision_id, stock.location_id, location.facility_id,
+                stock.uom_id, stock.type_id, status.id AS status_id, effect.inv_trx_id
+         FROM inv.inventory AS stock
+         JOIN inv.location AS location ON location.id = stock.location_id
+         JOIN inv.inv_trx_line AS effect ON effect.inventory_id = stock.id
+         CROSS JOIN inv.inventory_status AS status
+         WHERE stock.id = $1 AND status.code = 'active'",
+    )
+    .bind(&source.id)
+    .fetch_one(writer)
+    .await?)
+}
+
+async fn add_opening_line(
+    writer: &mut PgConnection,
+    sql: &str,
+    stock: &OpeningFixture,
+    status_id: i32,
+) -> anyhow::Result<sqlx::postgres::PgRow> {
+    Ok(sqlx::query(AssertSqlSafe(sql))
+        .bind("eligibility-opening")
+        .bind(stock.item_id)
+        .bind(stock.item_revision_id)
+        .bind(stock.location_id)
+        .bind(stock.type_id)
+        .bind(status_id)
+        .bind(1_i32)
+        .bind(stock.inv_trx_id)
+        .bind(2_i32)
+        .fetch_one(writer)
+        .await?)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_open_and_status_change_refuse_an_unusable_nonclosed_status() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_unusable_destination").await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let source = &fixture.stock[0];
+    let stock = opening_fixture(&mut writer, source).await?;
+    let status: i32 = sqlx::query_scalar(
+        "UPDATE inv.inventory_status SET usable = false WHERE code = 'defective' RETURNING id",
+    ).fetch_one(&mut writer).await?;
+
+    let sql = inventory_generated_sql("command/inventory/open/add_line.sql")?;
+    let opened = add_opening_line(&mut writer, &sql, &stock, status).await?;
+    assert_eq!(opened.try_get::<Option<&str>, _>("invalid_field?")?, Some("value.line[].status_id"));
+    assert_eq!(opened.try_get::<Option<&str>, _>("id?")?, None);
+
+    let lines = json!([source.line("dst_status_id", &json!(status))]);
+    let plan = plan_posting(&mut writer, "status_change", lines, fixture.reason).await?;
+    assert_eq!(plan.invalid_field.as_deref(), Some("value.line[].dst_status_id"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_open_refuses_an_active_item_of_an_untracked_type() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_untracked_item").await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let stock = opening_fixture(&mut writer, &fixture.stock[0]).await?;
+    let item_id: Uuid = sqlx::query_scalar(
+        "WITH untracked AS (
+             INSERT INTO inv.item_type (code, name, inventory) VALUES ('untracked', 'Untracked', false)
+             RETURNING id
+         )
+         INSERT INTO inv.item (number, name, uom_type_id, stock_uom_id, type_id, status_id,
+                               created_at, created_by, updated_at, updated_by)
+         SELECT 'untracked-item', source.name, source.uom_type_id, source.stock_uom_id,
+                untracked.id, source.status_id, source.created_at, source.created_by,
+                source.updated_at, source.updated_by
+         FROM inv.item AS source CROSS JOIN untracked WHERE source.id = $1
+         RETURNING id",
+    )
+    .bind(stock.item_id)
+    .fetch_one(&mut writer)
+    .await?;
+    let stock = OpeningFixture { item_id, item_revision_id: None, ..stock };
+
+    let sql = inventory_generated_sql("command/inventory/open/add_line.sql")?;
+    let opened = add_opening_line(&mut writer, &sql, &stock, stock.status_id).await?;
+    assert_eq!(opened.try_get::<Option<&str>, _>("invalid_field?")?, Some("value.line[].item_id"));
+    assert_eq!(opened.try_get::<Option<&str>, _>("id?")?, None);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_inactive_references_block_open_but_allow_existing_stock_changes() -> anyhow::Result<()> {
+    let package = prepare_source(&inventory_package())?;
+    let server = start_postgres().await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_inactive_references").await?;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let stock = opening_fixture(&mut writer, &fixture.stock[0]).await?;
+
+    let add_line = inventory_generated_sql("command/inventory/open/add_line.sql")?;
+    let cases = [
+        (stock.item_id, "value.line[].item_id",
+         "UPDATE inv.item SET status_id = (SELECT id FROM inv.item_status WHERE code = 'inactive') WHERE id = $1"),
+        (stock.item_revision_id.context("opening fixture revision")?, "value.line[].item_revision_id",
+         "UPDATE inv.item_revision SET status_id = (SELECT id FROM inv.item_revision_status WHERE code = 'inactive') WHERE id = $1"),
+        (stock.location_id, "value.line[].location_id",
+         "UPDATE inv.location SET status_id = (SELECT id FROM inv.location_status WHERE code = 'inactive') WHERE id = $1"),
+        (stock.facility_id, "value.line[].location_id",
+         "UPDATE inv.facility SET status_id = (SELECT id FROM inv.facility_status WHERE code = 'inactive') WHERE id = $1"),
+        (stock.uom_id, "value.line[].item_id", "UPDATE inv.unit_of_measure SET active = false WHERE id = $1"),
+    ];
+    for (id, field, deactivate) in cases {
+        let mut transaction = writer.begin().await?;
+        sqlx::query(deactivate).bind(id).execute(&mut *transaction).await?;
+        let line = add_opening_line(&mut transaction, &add_line, &stock, stock.status_id).await?;
+        assert_eq!(line.try_get::<Option<&str>, _>("invalid_field?")?, Some(field), "{id}");
+        assert_eq!(line.try_get::<Option<&str>, _>("id?")?, None);
+        transaction.rollback().await?;
+    }
+
+    for (id, _, deactivate) in cases {
+        sqlx::query(deactivate).bind(id).execute(&mut writer).await?;
+    }
+    // Install the package's stamp triggers before running the posting statements.
+    sqlx::migrate::Migrator::new(inventory_package().join("history")).await?
+        .run_direct(None, &mut writer, false).await?;
+    let [source, destination] = &fixture.stock;
+    let (status, closed): (i32, i32) = sqlx::query_as(
+        "SELECT stock.status_id, closed.id FROM inv.inventory AS stock
+         CROSS JOIN inv.inventory_status AS closed WHERE stock.id = $1 AND closed.code = 'closed'",
+    ).bind(&source.id).fetch_one(&mut writer).await?;
+    let child = "inactive-reference-split";
+    for action in posting_actions(&package) {
+        let action = action?;
+        if matches!(action, "open" | "move") {
+            continue;
+        }
+        let mut transaction = writer.begin().await?;
+        let plan = plan_fixture_posting(&mut transaction, &fixture, action).await?;
+        assert_eq!(plan.invalid_field, None, "{action}");
+        let changes = plan.changes.with_context(|| format!("missing changes for {action}"))?;
+        let sql = inventory_generated_sql(&format!("command/inventory/{action}/post.sql"))?;
+        let mut posting = sqlx::query_scalar::<_, Uuid>(AssertSqlSafe(sql))
+            .bind(format!("inactive-reference-{action}"))
+            .bind(Utc::now())
+            .bind(fixture.reason)
+            .bind(None::<&str>)
+            .bind(changes);
+        if action == "split" {
+            posting = posting.bind(child);
+        }
+        let header = posting.fetch_one(&mut *transaction).await?;
+        let (effect_code, expected) = match action {
+            "adjust" => ("adjust", vec![(source.id.as_str(), "2", "3", status, source.row_version + 1)]),
+            "status_change" => ("status", vec![(source.id.as_str(), "2", "2", fixture.usable_status, source.row_version + 1)]),
+            "split" => ("split", vec![
+                (source.id.as_str(), "2", "1", status, source.row_version + 1),
+                (child, "0", "1", status, 1),
+            ]),
+            "merge" => ("merge", vec![
+                (source.id.as_str(), "2", "0", closed, source.row_version + 1),
+                (destination.id.as_str(), "2", "4", status, destination.row_version + 1),
+            ]),
+            _ => anyhow::bail!("missing stored posting expectations for {action}"),
+        };
+        type StoredEffect = (String, String, String, i32, i32, String, String, Option<i32>);
+        let effects: Vec<StoredEffect> = sqlx::query_as(
+            "SELECT stock.id::text, effect.src_quantity::text, stock.quantity::text,
+                    stock.status_id, stock.row_version, effect_type.code,
+                    effect.dst_quantity::text, effect.dst_status_id
+             FROM inv.inv_trx_line AS effect
+             JOIN inv.inventory AS stock ON stock.id = effect.inventory_id
+             JOIN inv.inv_trx_line_type AS effect_type ON effect_type.id = effect.type_id
+             WHERE effect.inv_trx_id = $1 ORDER BY stock.id",
+        ).bind(header).fetch_all(&mut *transaction).await?;
+        assert_eq!(effects.len(), expected.len(), "{action}");
+        for (effect, (id, before, after, status, revision)) in effects.iter().zip(expected) {
+            let (stock_id, src_quantity, quantity, stock_status, row_version, code, dst_quantity, dst_status) = effect;
+            assert_eq!((stock_id.as_str(), quantity.as_str(), *stock_status, *row_version),
+                       (id, after, status, revision), "{action} stored stock {id}");
+            assert_eq!((code.as_str(), src_quantity.as_str(), dst_quantity.as_str(), *dst_status),
+                       (effect_code, before, after, Some(status)), "{action} stored effect {id}");
+        }
+        transaction.rollback().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn inventory_posting_requires_its_own_status_attribute() -> anyhow::Result<()> {
     let server = start_postgres().await?;
     let (database, fixture, _) = posting_fixture(&server, "inventory_status_attributes").await?;
@@ -1612,6 +1953,22 @@ async fn inventory_posting_requires_its_own_status_attribute() -> anyhow::Result
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn inventory_posting_contracts_require_occurred_at() -> anyhow::Result<()> {
+    let package = prepare_source(&inventory_package())?;
+    let mut postings = package.manifest().custom_operations.iter()
+        .filter(|(_, operation)| operation.type_ == OperationType::Command)
+        .peekable();
+    assert!(postings.peek().is_some(), "the package declares posting commands");
+    for (name, operation) in postings {
+        let field = operation.input.fields.iter()
+            .find(|field| field.path == "value.occurred_at")
+            .with_context(|| format!("{name} has no occurred_at input"))?;
+        assert!(!field.nullable, "{name} must require occurred_at");
     }
     Ok(())
 }
@@ -1661,6 +2018,53 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
     sqlx::raw_sql(include_str!("../support/inventory_rows.sql"))
         .execute(&mut writer)
         .await?;
+    let (item, item_number, item_name): (Uuid, String, String) = sqlx::query_as(
+        "UPDATE inv.item SET number = 'Read-ITEM', name = 'Read item' WHERE number = 'A1'
+         RETURNING id, number, name",
+    ).fetch_one(&mut writer).await?;
+    let (facility, facility_number, facility_name): (Uuid, String, String) = sqlx::query_as(
+        "UPDATE inv.facility SET name = 'Read warehouse' WHERE number = 'A1' RETURNING id, number, name",
+    ).fetch_one(&mut writer).await?;
+    let (location, location_number, location_name): (Uuid, String, String) = sqlx::query_as(
+        "UPDATE inv.location SET number = 'Read-A01', name = 'Read staging location' WHERE number = 'A1'
+         RETURNING id, number, name",
+    ).fetch_one(&mut writer).await?;
+    let (revision_id, revision): (Uuid, String) = sqlx::query_as(
+        "UPDATE inv.item_revision SET revision = 'Read revision A' WHERE revision = 'A1' RETURNING id, revision",
+    ).fetch_one(&mut writer).await?;
+    let (unit, unit_code, unit_name): (Uuid, String, String) = sqlx::query_as(
+        "UPDATE inv.unit_of_measure SET code = 'read-unit', name = 'Read unit' WHERE code = 'a1'
+         RETURNING id, code, name",
+    ).fetch_one(&mut writer).await?;
+    let (stock_type, type_code, type_name): (i32, String, String) = sqlx::query_as(
+        "UPDATE inv.inventory_type SET code = 'read-stock', name = 'Stock for reads' WHERE code = 'a1'
+         RETURNING id, code, name",
+    ).fetch_one(&mut writer).await?;
+    sqlx::query(
+        "WITH other_item AS (
+             INSERT INTO inv.item (number, name, uom_type_id, stock_uom_id, type_id, status_id,
+                                   created_at, created_by, updated_at, updated_by)
+             SELECT 'Read-other-item', name, uom_type_id, stock_uom_id, type_id, status_id,
+                    created_at, created_by, updated_at, updated_by FROM inv.item WHERE id = $1
+             RETURNING id
+         ), other_location AS (
+             INSERT INTO inv.location (facility_id, number, type_id, status_id,
+                                       created_at, created_by, updated_at, updated_by)
+             SELECT facility_id, 'Read-A02', type_id, status_id,
+                    created_at, created_by, updated_at, updated_by FROM inv.location WHERE id = $2
+             RETURNING id
+         )
+         INSERT INTO inv.inventory (id, item_id, location_id, quantity, uom_id, type_id, status_id,
+                                    created_at, created_by, updated_at, updated_by)
+         SELECT candidate.id, candidate.item_id, candidate.location_id, stock.quantity,
+                stock.uom_id, stock.type_id, stock.status_id,
+                stock.created_at, stock.created_by, stock.updated_at, stock.updated_by
+         FROM inv.inventory AS stock
+         CROSS JOIN (VALUES ('Read-other-item', (SELECT id FROM other_item), $2::uuid),
+                            ('Read-other-location', $1::uuid, (SELECT id FROM other_location)))
+             AS candidate(id, item_id, location_id)
+         WHERE stock.id = 'A1-inventory'",
+    ).bind(item).bind(location).execute(&mut writer).await?;
     sqlx::raw_sql(
         "INSERT INTO inv.inventory
              (id, item_id, quantity, uom_id, location_id, type_id, status_id, created_at, created_by, updated_at, updated_by)
@@ -1688,6 +2092,9 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
     .execute(&mut writer)
     .await?;
     let mut reader = observer(&server, "inventory_reads").await?;
+    let (status, status_code, status_name): (i32, String, String) = sqlx::query_as(
+        "SELECT id, code, name FROM inv.inventory_status WHERE code = 'active'",
+    ).fetch_one(&mut reader).await?;
     let output = package_output(&output, &built.package.id);
     let read_sql = |name: &str| -> anyhow::Result<String> {
         let operation = &operations
@@ -1735,13 +2142,26 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
         .fetch_one(&mut reader)
         .await?;
     assert_eq!(row.try_get::<String, _>("id!")?, id);
-    assert_eq!(row.try_get::<String, _>("item_name!")?, "Test");
-    assert_eq!(row.try_get::<String, _>("facility_number!")?, "A1");
+    for (column, expected) in [
+        ("item_number!", item_number), ("item_name!", item_name),
+        ("facility_number!", facility_number), ("facility_name!", facility_name),
+        ("location_number!", location_number), ("uom_code!", unit_code), ("uom_name!", unit_name),
+        ("type_code!", type_code), ("type_name!", type_name),
+        ("status_code!", status_code), ("status_name!", status_name),
+    ] {
+        assert_eq!(row.try_get::<String, _>(column)?, expected, "{column}");
+    }
+    for (column, expected) in [("item_id!", item), ("facility_id!", facility), ("location_id!", location), ("uom_id!", unit)] {
+        assert_eq!(row.try_get::<Uuid, _>(column)?, expected, "{column}");
+    }
+    assert_eq!(row.try_get::<Option<String>, _>("location_name?")?, Some(location_name));
+    assert_eq!(row.try_get::<i32, _>("type_id!")?, stock_type);
+    assert_eq!(row.try_get::<i32, _>("status_id!")?, status);
+    assert_eq!(row.try_get::<Option<Uuid>, _>("item_revision_id?")?, None);
     assert_eq!(row.try_get::<Option<String>, _>("item_revision?")?, None);
     assert!(row.try_get::<bool, _>("available!")?);
 
     let missing = Some(Uuid::nil());
-    let status: i32 = row.try_get("status_id!")?;
     for (item, facility, location, status) in [
         (missing, None, None, None),
         (None, missing, None, None),
@@ -1763,9 +2183,6 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
         );
     }
 
-    let item: Uuid = row.try_get("item_id!")?;
-    let facility: Uuid = row.try_get("facility_id!")?;
-    let location: Uuid = row.try_get("location_id!")?;
     let current_page = |after: Option<String>| {
         sqlx::query(AssertSqlSafe(current.as_str()))
             .bind(None::<String>)
@@ -1786,6 +2203,9 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
         .chain((1..=PAGE_SIZE - 2).map(|number| format!("Z-{number:03}")))
         .collect::<Vec<_>>();
     assert_eq!(first_ids, expected_first);
+    let revised = first_page.first().context("empty first page")?;
+    assert_eq!(revised.try_get::<Option<Uuid>, _>("item_revision_id?")?, Some(revision_id));
+    assert_eq!(revised.try_get::<Option<String>, _>("item_revision?")?, Some(revision));
 
     let cursor = first_page.last().context("empty first page")?.try_get("cursor!")?;
     let second_page = current_page(Some(cursor))

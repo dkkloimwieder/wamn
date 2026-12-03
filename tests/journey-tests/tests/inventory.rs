@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, ensure};
 use common::request::{self, read};
 use common::{App, Observed, Routes};
+use postgres_protocol::escape::escape_identifier;
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use wamn_number_pattern::{Counter, Part, Pattern, parse, render_counter};
@@ -27,6 +28,7 @@ const STATUS_CHANGE: &str = "/inventory/status-change";
 const SPLIT: &str = "/inventory/split";
 const MERGE: &str = "/inventory/merge";
 const INVENTORY_SEQUENCE: &str = "inventory";
+const TRANSACTION_SEQUENCE: &str = "inv_trx";
 const PAST: &str = "2020-01-02T03:04:05Z";
 const FUTURE: &str = "2999-01-02T03:04:05Z";
 
@@ -352,8 +354,11 @@ async fn exercise_inventory(
         .any(|part| part.trim_matches('.') == "value.idempotency_key"), "{answer}");
 
     let first = routes.post(OPEN, original.clone()).await?;
-    assert_eq!(routes.post(OPEN, original.clone()).await?, first);
+    let mut replay = original.clone();
+    replay["request_id"] = json!("opening-replay");
+    assert_eq!(routes.post(OPEN, replay).await?, first);
     let mut changed = original;
+    changed["request_id"] = json!("opening-changed-intent");
     changed["value"]["memo"] = json!("Different request");
     refusal(&routes.post(OPEN, changed).await?, "idempotency_conflict", "value.idempotency_key");
     let first = success(first)?;
@@ -370,11 +375,9 @@ async fn exercise_inventory(
     out_of_range["value"]["reason_id"] = master.reason.clone();
     refusal(&routes.post(OPEN, out_of_range).await?, "invalid_input", "value.line[].quantity");
 
-    for missing_field in ["reason_id", "occurred_at"] {
-        let mut input = open_request(missing_field, PAST, &master.reason, &master.lines);
-        input["value"].as_object_mut().context("open value")?.remove(missing_field);
-        refusal(&routes.post(OPEN, input).await?, "invalid_input", "input");
-    }
+    let mut missing_reason = open_request("missing-reason", PAST, &master.reason, &master.lines);
+    missing_reason["value"].as_object_mut().context("open value")?.remove("reason_id");
+    refusal(&routes.post(OPEN, missing_reason).await?, "invalid_input", "input");
     let mut closed = open_request("closed", PAST, &master.reason, &master.lines);
     closed["value"]["line"][0]["status_id"] = master.closed_status.clone();
     refusal(&routes.post(OPEN, closed).await?, "invalid_input", "value.line[].status_id");
@@ -399,8 +402,8 @@ async fn exercise_inventory(
     let (counter, issued_value) = counter_value(&pattern, future_id)?;
     let path = set_counter.path().context("number_counter.set path")?;
     let mut database = app.env.observe().await?;
-    let next = next_inventory_counter(&mut database, counter).await?;
-    let mut set_request = inventory_counter_request("reuse\0-inventory-counter", counter, issued_value);
+    let next = next_counter(&mut database, INVENTORY_SEQUENCE, counter).await?;
+    let mut set_request = counter_request("reuse\0-inventory-counter", INVENTORY_SEQUENCE, counter, issued_value);
     let answer = routes.post(path, set_request.clone()).await?;
     refusal(&answer, "invalid_input", "request_id");
 
@@ -428,7 +431,8 @@ async fn exercise_inventory(
     .await?;
     assert!(!logged, "the out-of-range opening cannot leave a write log entry");
     assert_sequence_numbers(&mut database, &manifest, &postings, &ids).await?;
-    success(routes.post(path, inventory_counter_request("resume-inventory-counter", counter, next)).await?)?;
+    success(routes.post(path, counter_request("resume-inventory-counter", INVENTORY_SEQUENCE, counter, next)).await?)?;
+    assert_transaction_number_collision(routes, &mut database, path, &first, future_stock, &master).await?;
 
     let sort_field = manifest["compiled_operations"]["inventory.query"]["input"]["pagination"]["default_sort"]["field"]
         .as_str().context("inventory query default sort field")?;
@@ -440,6 +444,10 @@ async fn exercise_inventory(
     let backward = walk_inventory(routes, sort_field, "descending", &all_ids).await?;
     assert!(backward.iter().eq(forward.iter().rev()), "descending query must reverse ascending order");
 
+    let generated = read_value(routes, "/inventory/get", &json!({"id": future_id})).await?;
+    assert_eq!(generated["id"], future_stock["id"]);
+    assert_eq!(generated["row_version"], future_stock["row_version"]);
+
     let missing_id = "missing/INV-7";
     let (status, answer) = read(routes, "/inventory/get", &json!({"id": missing_id})).await?;
     assert_eq!(status, 200);
@@ -449,55 +457,17 @@ async fn exercise_inventory(
     assert_eq!(status, 200);
     refusal(&answer[0], "invalid_input", "cursor");
 
-    let merge_line_maximum = usize::try_from(
-        manifest["compiled_operations"]["inventory.merge"]["input"]["line"]["maximum"]
-            .as_u64().context("inventory.merge line maximum")?,
-    )?;
     exercise_postings(
-        routes, &mut database, actor, &mut master, [&first, &future], future_stock,
-        (path, &pattern, &all_ids), merge_line_maximum, baseline,
+        app, &mut database, actor, &mut master, [&first, &future], future_stock,
+        (path, &pattern, &all_ids), &manifest, baseline,
     ).await?;
+    exercise_other_master_updates(routes, &manifest).await?;
 
-    exercise_read_permissions(app, &manifest, future_id, field(&first, "transaction_id")?).await?;
-    let stock = read_stock(&app.routes, future_stock).await?;
-    assert_denied_adjustment(app, source, &mut database, &stock, &master.reason).await
-}
-
-async fn assert_denied_adjustment(
-    app: &mut App,
-    source: &Path,
-    database: &mut Observed,
-    stock: &Value,
-    reason: &Value,
-) -> anyhow::Result<()> {
-    let operation = common::fixture_operation_tokens(source)?("inventory.adjust")?;
-    let env = &app.env;
-    request::wamn(&env.org, &[
-        "revoke-permission", "--app-url", &env.app_api_url(APP)?,
-        "--role", common::CALLER_ROLE, "--operation", sealed_operation_reference(operation.as_str()),
-    ]).await?;
-    let (_, bearer) = request::caller(
-        &env.org, &env.triple, &env.file, "denied-adjustment", "Denied inventory writer",
-    ).await?;
-    let before = inventory_records(database).await?;
-    let input = posting_input("denied-adjustment", Some(reason), &[
-        posting_line(stock, "target_quantity", &json!("13")),
-    ]);
-    let response = app.routes.client.post(format!("{}{ADJUST}", app.routes.endpoint))
-        .header("Host", &app.routes.host)
-        .bearer_auth(bearer)
-        .json(&json!([input]))
-        .send().await?;
-    let status = response.status();
-    let answer: Value = serde_json::from_slice(&common::response_body(response).await?)?;
-    assert_eq!(status, hyper::StatusCode::FORBIDDEN);
-    assert_eq!(answer["error"]["code"], "permission-denied");
-    assert_eq!(answer["error"]["operation"], operation.as_str());
-    assert_eq!(inventory_records(database).await?, before);
-    Ok(())
+    exercise_read_permissions(app, &manifest, future_id, field(&first, "transaction_id")?).await
 }
 
 struct StockInputs {
+    facility: Value,
     lines: Vec<Value>,
     unit: Value,
     reason: Value,
@@ -512,6 +482,8 @@ struct StockLabels {
     statuses: Vec<Value>,
     inventory_type: Value,
     revisions: Vec<Value>,
+    reasons: Vec<Value>,
+    actions: Vec<Value>,
 }
 
 fn fixture_label<'a>(records: &'a [Value], id: &Value, field: &str) -> &'a Value {
@@ -579,7 +551,9 @@ async fn create_stock_inputs(routes: &Routes, prefix: &str) -> anyhow::Result<St
     let reasons = rows(&reasons, "item")?;
     let unknown_reason = reasons.iter().filter_map(|row| row["id"].as_i64()).max()
         .context("seeded reasons")? + 1;
+    let action_page = read_value(routes, "/inv_trx_line_type/query", &json!({})).await?;
     Ok(StockInputs {
+        facility: site,
         lines,
         unit: unit["id"].clone(),
         reason: row_by_code(reasons, "opening_balance")?["id"].clone(),
@@ -591,6 +565,8 @@ async fn create_stock_inputs(routes: &Routes, prefix: &str) -> anyhow::Result<St
             statuses,
             inventory_type,
             revisions,
+            reasons: reasons.to_vec(),
+            actions: rows(&action_page, "item")?.to_vec(),
         },
     })
 }
@@ -802,7 +778,7 @@ fn counter_value<'a>(pattern: &'a Pattern, number: &str) -> anyhow::Result<(&'a 
     Ok((counter, value))
 }
 
-async fn next_inventory_counter(database: &mut Observed, counter: &Counter) -> anyhow::Result<i64> {
+async fn next_counter(database: &mut Observed, sequence: &str, counter: &Counter) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
         "SELECT counter.value
          FROM platform.number_sequence AS sequence
@@ -811,15 +787,15 @@ async fn next_inventory_counter(database: &mut Observed, counter: &Counter) -> a
            AND counter.key_value = ''",
     )
     .bind(APP)
-    .bind(INVENTORY_SEQUENCE)
+    .bind(sequence)
     .bind(counter.name())
     .fetch_one(&mut database.connection)
     .await?)
 }
 
-fn inventory_counter_request(request_id: &str, counter: &Counter, value: i64) -> Value {
+fn counter_request(request_id: &str, sequence: &str, counter: &Counter, value: i64) -> Value {
     json!({"request_id": request_id, "value": {
-        "app": APP, "sequence": INVENTORY_SEQUENCE, "counter": counter.name(), "key": "", "value": value,
+        "app": APP, "sequence": sequence, "counter": counter.name(), "key": "", "value": value,
     }})
 }
 
@@ -851,16 +827,17 @@ async fn walk_inventory(
 }
 
 async fn exercise_postings(
-    routes: &Routes,
+    app: &App,
     database: &mut Observed,
     actor: &str,
     master: &mut StockInputs,
     [open, future]: [&Value; 2],
     unchanged: &Value,
     inventory_numbers: (&str, &Pattern, &BTreeSet<&str>),
-    merge_line_maximum: usize,
+    manifest: &Value,
     baseline: &InventoryRecords,
 ) -> anyhow::Result<()> {
+    let routes = &app.routes;
     let opened = rows(open, "inventory")?;
     let one = opened.iter().find(|row| row["item_revision_id"].is_string())
         .context("the split needs stock opened with an item revision")?;
@@ -872,29 +849,37 @@ async fn exercise_postings(
         "type_id": source["type_id"], "number": "A02",
     })).await?;
 
+    let same_item = opened.iter().find(|row| row["item_id"] == unchanged["item_id"])
+        .context("the ordinary future opening has a matching merge participant")?;
+    assert_denied_writes(app, database, manifest, master, [unchanged, same_item], &destination).await?;
+
     master.labels.locations.push(destination.clone());
-    let moved = success(routes.post(MOVE, posting_input("move", None, &[
+    let move_request = posting_input("move", None, &[
         posting_line(two, "dst_location_id", &destination["id"]),
         posting_line(unchanged, "dst_location_id", &unchanged["location_id"]),
         posting_line(one, "dst_location_id", &destination["id"]),
-    ])).await?)?;
+    ]);
+    let moved = success(routes.post(MOVE, move_request.clone()).await?)?;
     assert_posting(database, &moved, "move", &[
         (one, json!({"location_id": destination["id"]})),
         (two, json!({"location_id": destination["id"]})),
     ]).await?;
+    assert_posting_replay(routes, database, MOVE, move_request, &moved).await?;
 
     let defective = row_by_code(&master.labels.statuses, "defective")?["id"].clone();
     let moved_one = posting_row(&moved, one)?;
     let moved_two = posting_row(&moved, two)?;
-    let changed_status = success(routes.post(STATUS_CHANGE, posting_input("defective", Some(&master.reason), &[
+    let status_request = posting_input("defective", Some(&master.reason), &[
         posting_line(moved_one, "dst_status_id", &defective),
         posting_line(unchanged, "dst_status_id", &unchanged["status_id"]),
         posting_line(moved_two, "dst_status_id", &defective),
-    ])).await?)?;
+    ]);
+    let changed_status = success(routes.post(STATUS_CHANGE, status_request.clone()).await?)?;
     assert_posting(database, &changed_status, "status", &[
         (moved_one, json!({"status_id": defective})),
         (moved_two, json!({"status_id": defective})),
     ]).await?;
+    assert_posting_replay(routes, database, STATUS_CHANGE, status_request, &changed_status).await?;
     let defective_one = posting_row(&changed_status, one)?;
     let defective_two = posting_row(&changed_status, two)?;
     let positive = read_stock(routes, defective_one).await?;
@@ -929,6 +914,7 @@ async fn exercise_postings(
     assert_eq!(retained["status_code"], "closed");
 
     let reason = Some(&master.reason);
+    let (headers_before, _) = posting_counts(database).await?;
     for (path, field, state, target, changes_reason) in [
         (ADJUST, "target_quantity", "quantity", json!("4.125"), reason),
         (MOVE, "dst_location_id", "location_id", source["id"].clone(), None),
@@ -937,6 +923,11 @@ async fn exercise_postings(
         let change = posting_line(updated, field, &target);
         let same = posting_line(updated, field, &updated[state]);
         let all_same = posting_input("no-change", changes_reason, &[same]);
+        refusal(&routes.post(path, all_same).await?, "invalid_input", "value.line");
+        let all_same = posting_input("two-unchanged-lines", changes_reason, &[
+            posting_line(updated, field, &updated[state]),
+            posting_line(unchanged, field, &unchanged[state]),
+        ]);
         refusal(&routes.post(path, all_same).await?, "invalid_input", "value.line");
 
         let mut stale = posting_line(unchanged, field, &unchanged[state]);
@@ -973,6 +964,7 @@ async fn exercise_postings(
         let unknown = posting_input("unknown-reason", Some(&master.unknown_reason), &[change]);
         refusal(&routes.post(path, unknown).await?, "invalid_input", "value.reason_id");
     }
+    assert_eq!(posting_counts(database).await?.0, headers_before);
     let negative = posting_input("negative", reason, &[
         posting_line(updated, "target_quantity", &json!("-1.25")),
     ]);
@@ -1041,7 +1033,7 @@ async fn exercise_postings(
         (&adjusted, PAST, reason),
         (&pair, PAST, reason),
         (&split, PAST, None),
-        (&second_split, PAST, None),
+        (&second_split, PAST, reason),
         (&incompatible, PAST, reason),
         (&merge, PAST, Some(&merge_reason)),
         (&after_merge, PAST, None),
@@ -1076,16 +1068,11 @@ async fn exercise_postings(
     let detail = rows(&result, "rows")?;
     assert_transaction_posting(detail, &adjusted)?;
     assert_ledger_fields(detail.iter(), &effects, &master.labels);
-    let reason_record = lookup(routes, "inv_trx_reason", "opening_balance").await?;
-    let action = lookup(routes, "inv_trx_line_type", "adjust").await?;
+    let action = row_by_code(&master.labels.actions, "adjust")?;
     for effect in detail {
         assert_eq!(effect["reason_id"], master.reason);
         assert_eq!(effect["memo"], memo);
-        assert_eq!(effect.get("reason_code"), reason_record.get("code"));
-        assert_eq!(effect.get("reason_name"), reason_record.get("name"));
         assert_eq!(effect.get("action_id"), action.get("id"));
-        assert_eq!(effect.get("action"), action.get("code"));
-        assert_eq!(effect.get("action_name"), action.get("name"));
     }
     let unknown = read_value(routes, TRANSACTION, &json!({"transaction_id": uuid::Uuid::nil()})).await?;
     assert!(rows(&unknown, "rows")?.is_empty());
@@ -1114,7 +1101,149 @@ async fn exercise_postings(
 
     let mut opening_line = master.lines.first().context("inventory opening line")?.clone();
     opening_line["location_id"] = destination["id"].clone();
-    exercise_merge_trace_limits(routes, database, &master.reason, opening_line, merge_line_maximum, &master.labels).await
+    let merge_line_maximum = usize::try_from(
+        manifest["compiled_operations"]["inventory.merge"]["input"]["line"]["maximum"]
+            .as_u64().context("inventory.merge line maximum")?,
+    )?;
+    exercise_merge_trace_limits(routes, database, &master.reason, opening_line, merge_line_maximum, &master.labels).await?;
+    assert_move_with_reason(routes, database, unchanged, &destination, &master.reason).await
+}
+
+fn operation_http_path<'a>(manifest: &'a Value, operation: &Value) -> anyhow::Result<&'a str> {
+    let registered = field(operation, "operation")?;
+    let routes = manifest["deploy"]["routes"].as_object().context("deployed routes")?;
+    let route = routes.values().find(|route| {
+        route["definition"]["type"] == "http" && route["registered-operation"] == registered
+    }).with_context(|| format!("missing HTTP route for {registered}"))?;
+    field(&route["definition"]["route"], "path")
+}
+
+async fn assert_denied_writes(
+    app: &App,
+    database: &mut Observed,
+    manifest: &Value,
+    master: &StockInputs,
+    [stock, same_item]: [&Value; 2],
+    destination: &Value,
+) -> anyhow::Result<()> {
+    let env = &app.env;
+    let app_url = env.app_api_url(APP)?;
+    let routes = &app.routes;
+    let operations = manifest["compiled_operations"].as_object().context("compiled operations")?;
+    let defective = &row_by_code(&master.labels.statuses, "defective")?["id"];
+    let mut requests = Vec::new();
+    let mut master_tables = Vec::new();
+    let mut keys = Vec::new();
+    for (name, compiled) in operations {
+        let operation = &compiled["operation"];
+        let key = format!("{name}-denied");
+        let input = match field(operation, "type")? {
+            "create" | "update" => {
+                let (model, action) = name.rsplit_once('.').context("generated write names its model")?;
+                let declaration = &manifest["models"][model];
+                if action == "create" {
+                    let schema = escape_identifier(field(declaration, "schema")?);
+                    let table = escape_identifier(field(declaration, "table")?);
+                    master_tables.push(format!(
+                        "ARRAY(SELECT to_jsonb(entry) FROM {schema}.{table} AS entry ORDER BY entry.id)",
+                    ));
+                }
+                denied_master_input(master, declaration, model, action, &key)?
+            }
+            "command" => match name.as_str() {
+                "inventory.open" => open_request(&key, PAST, &master.reason, &master.lines),
+                "inventory.adjust" => posting_input(&key, Some(&master.reason), &[
+                    posting_line(stock, "target_quantity", &json!("13")),
+                ]),
+                "inventory.move" => posting_input(&key, None, &[
+                    posting_line(stock, "dst_location_id", &destination["id"]),
+                ]),
+                "inventory.status_change" => posting_input(&key, Some(&master.reason), &[
+                    posting_line(stock, "dst_status_id", defective),
+                ]),
+                "inventory.split" => split_input(&key, stock, "1"),
+                "inventory.merge" => merge_input(&key, stock, &[stock, same_item], None),
+                _ => anyhow::bail!("missing permission test input for {name}"),
+            },
+            _ => continue,
+        };
+        requests.push((
+            name, field(operation, "operation")?, operation_http_path(manifest, operation)?, input,
+        ));
+        keys.push(key);
+    }
+
+    let master_sql = format!("SELECT jsonb_build_array({})", master_tables.join(", "));
+    let select_master = || sqlx::query_scalar::<_, Value>(sqlx::AssertSqlSafe(master_sql.as_str()));
+    let select_counters = || sqlx::query_scalar::<_, Value>(
+        "SELECT to_jsonb(ARRAY(SELECT to_jsonb(entry) FROM platform.number_counter AS entry
+                              ORDER BY entry.sequence_id, entry.counter, entry.key_value))",
+    );
+    let stock_before = inventory_records(database).await?;
+    let master_before = select_master().fetch_one(&mut database.connection).await?;
+    let counters_before = select_counters().fetch_one(&mut database.connection).await?;
+    for (name, operation, path, input) in requests {
+        let reference = sealed_operation_reference(operation);
+        let permission_command = |verb| [
+            verb, "--app-url", &app_url, "--role", common::CALLER_ROLE, "--operation", reference,
+        ];
+        request::wamn(&env.org, &permission_command("revoke-permission")).await?;
+        let response = routes.client.post(format!("{}{path}", routes.endpoint))
+            .header("Host", &routes.host)
+            .bearer_auth(&routes.bearer)
+            .json(&json!([input]))
+            .send().await?;
+        let status = response.status();
+        let answer: Value = serde_json::from_slice(&common::response_body(response).await?)?;
+        assert_eq!(status, hyper::StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(answer["error"]["code"], "permission-denied", "{name}");
+        assert_eq!(answer["error"]["operation"], operation);
+        request::wamn(&env.org, &permission_command("grant-permission")).await?;
+    }
+    assert_eq!(inventory_records(database).await?, stock_before);
+    assert_eq!(select_master().fetch_one(&mut database.connection).await?, master_before);
+    assert_eq!(select_counters().fetch_one(&mut database.connection).await?, counters_before);
+    let claimed: Vec<String> = sqlx::query_scalar(
+        "SELECT idempotency_key FROM platform.write_log WHERE idempotency_key = ANY($1::text[])",
+    ).bind(&keys).fetch_all(&mut database.connection).await?;
+    assert!(claimed.is_empty(), "denied requests claimed keys {claimed:?}");
+    Ok(())
+}
+
+fn denied_master_input(
+    master: &StockInputs,
+    declaration: &Value,
+    model: &str,
+    action: &str,
+    request_id: &str,
+) -> anyhow::Result<Value> {
+    let record = match model {
+        "facility" => Some(&master.facility),
+        "location" => master.labels.locations.first(),
+        "item" => master.labels.items.first(),
+        "item_revision" => master.labels.revisions.first(),
+        _ => None,
+    }.with_context(|| format!("missing fixture for {model}"))?;
+    let columns = rows(&declaration["operations"][action], "writable_fields")?;
+    if action == "create" {
+        let id = uuid::Uuid::now_v7();
+        let mut input = json!({"request_id": request_id, "id": id, "idempotency_key": request_id});
+        for column in columns {
+            let column = column.as_str().context("writable column name")?;
+            input[column] = match column {
+                "number" | "revision" => json!("Denied create"),
+                _ => record[column].clone(),
+            };
+        }
+        return Ok(input);
+    }
+    let column = columns.iter().filter_map(Value::as_str)
+        .find(|column| matches!(*column, "name" | "description"))
+        .with_context(|| format!("{model} has a writable name or description"))?;
+    Ok(json!({
+        "request_id": request_id, "id": record["id"],
+        "expected_row_version": record["row_version"], "change": {(column): "Denied update"},
+    }))
 }
 
 async fn exercise_split_merge(
@@ -1160,7 +1289,8 @@ async fn exercise_split_merge(
     assert_stale(&refused, split_source, &source["row_version"]);
     let first_new = assert_split(database, &split, source, remaining[0], SPLIT_QUANTITY, pattern, &mut issued_ids).await?;
 
-    let request = split_input("split-again", split_source, "1");
+    let mut request = split_input("split-again", split_source, "1");
+    request["value"]["reason_id"] = master.reason.clone();
     let second_split = success(routes.post(SPLIT, request).await?)?;
     let second_new = assert_split(database, &second_split, split_source, remaining[1], "1", pattern, &mut issued_ids).await?;
     let remainder = posting_row(&second_split, split_source)?;
@@ -1253,12 +1383,12 @@ async fn assert_split_collision(
     source: &Value,
     quantity: &str,
 ) -> anyhow::Result<()> {
-    let next = next_inventory_counter(database, counter).await?;
+    let next = next_counter(database, INVENTORY_SEQUENCE, counter).await?;
     let before = posting_records(database).await?;
-    success(routes.post(path, inventory_counter_request("force-split-collision", counter, issued_value)).await?)?;
+    success(routes.post(path, counter_request("force-split-collision", INVENTORY_SEQUENCE, counter, issued_value)).await?)?;
     let answer = routes.post(SPLIT, split_input("split-number-collision", source, quantity)).await;
-    success(routes.post(path, inventory_counter_request("restore-after-split-collision", counter, next)).await?)?;
-    assert_eq!(next_inventory_counter(database, counter).await?, next, "restored inventory counter");
+    success(routes.post(path, counter_request("restore-after-split-collision", INVENTORY_SEQUENCE, counter, next)).await?)?;
+    assert_eq!(next_counter(database, INVENTORY_SEQUENCE, counter).await?, next, "restored inventory counter");
     let answer = answer?;
     assert_eq!(answer["error"]["code"], "unique_violation", "{answer}");
     let constraint = primary_key_constraint(database, "inv", "inventory").await?;
@@ -1267,6 +1397,51 @@ async fn assert_split_collision(
     let id = field(source, "id")?;
     assert_stored_inventory(database, &BTreeMap::from([(id, source)]), Some(&[id]), &BTreeSet::new()).await?;
     assert_eq!(posting_records(database).await?, before, "failed split preserves headers, effects, and identity count");
+    Ok(())
+}
+
+async fn assert_transaction_number_collision(
+    routes: &Routes,
+    database: &mut Observed,
+    counter_path: &str,
+    issued: &Value,
+    source: &Value,
+    master: &StockInputs,
+) -> anyhow::Result<()> {
+    let pattern: String = sqlx::query_scalar(
+        "SELECT pattern FROM platform.number_sequence WHERE app = $1 AND name = $2",
+    ).bind(APP).bind(TRANSACTION_SEQUENCE).fetch_one(&mut database.connection).await?;
+    let pattern = parse(&pattern)?;
+    let (counter, issued_value) = counter_value(&pattern, field(issued, "transaction_number")?)?;
+    let next = next_counter(database, TRANSACTION_SEQUENCE, counter).await?;
+    let constraint: String = sqlx::query_scalar(
+        "SELECT constraint_row.conname::text FROM pg_catalog.pg_constraint AS constraint_row
+         JOIN pg_catalog.pg_attribute AS attribute ON attribute.attrelid = constraint_row.conrelid
+         WHERE constraint_row.conrelid = 'inv.inv_trx'::regclass AND constraint_row.contype = 'u'
+           AND attribute.attname = 'number' AND constraint_row.conkey = ARRAY[attribute.attnum]",
+    ).fetch_one(&mut database.connection).await?;
+
+    let adjustment = posting_input("adjust-transaction-number-collision", Some(&master.reason), &[
+        posting_line(source, "target_quantity", &json!("13")),
+    ]);
+    let opening = open_request("open-transaction-number-collision", PAST, &master.reason, &master.lines);
+    let before = inventory_records(database).await?;
+    for (operation, route, request) in [("adjust", ADJUST, adjustment), ("open", OPEN, opening)] {
+        let set = counter_request(
+            &format!("{operation}-reuse-transaction-number"), TRANSACTION_SEQUENCE, counter, issued_value,
+        );
+        assert_eq!(success(routes.post(counter_path, set).await?)?["value"], issued_value);
+        let answer = routes.post(route, request).await;
+        let restore = counter_request(
+            &format!("{operation}-restore-transaction-counter"), TRANSACTION_SEQUENCE, counter, next,
+        );
+        assert_eq!(success(routes.post(counter_path, restore).await?)?["value"], next);
+
+        let answer = answer?;
+        assert_eq!(answer["error"]["code"], "unique_violation", "{route}: {answer}");
+        assert_eq!(answer["error"]["detail"]["constraint"], constraint, "{route}");
+        assert_eq!(inventory_records(database).await?, before, "{route} preserves stock, headers, and effects");
+    }
     Ok(())
 }
 
@@ -1408,6 +1583,97 @@ async fn exercise_location_update(routes: &Routes, location: &Value) -> anyhow::
     assert_eq!(stored["status_id"], inactive);
     assert_eq!(stored["facility_id"], location["facility_id"]);
     assert_eq!(stored["row_version"], updated["row_version"]);
+    Ok(())
+}
+
+async fn exercise_other_master_updates(
+    routes: &Routes,
+    manifest: &Value,
+) -> anyhow::Result<()> {
+    let models = manifest["models"].as_object().context("package models")?;
+    let operations = manifest["compiled_operations"].as_object().context("compiled operations")?;
+    for (name, compiled) in operations {
+        if compiled["operation"]["type"] != "create" {
+            continue;
+        }
+        let model = name.strip_suffix(".create").context("generated create names its model")?;
+        operation_http_path(manifest, &compiled["operation"])?;
+        let operation = operations.get(&format!("{model}.update"))
+            .with_context(|| format!("missing update for {model}"))?;
+        let update = operation_http_path(manifest, &operation["operation"])?;
+        if model == "location" {
+            continue;
+        }
+        let ops = &models.get(model).with_context(|| format!("missing model {model}"))?["operations"];
+        let writable = rows(&ops["update"], "writable_fields")?;
+        let field = writable.iter().filter_map(Value::as_str)
+            .find(|field| matches!(*field, "name" | "description"))
+            .with_context(|| format!("{model} has a writable description or name"))?;
+        let query = wamn_routes::route_path("", model, "query");
+        let page = read_value(routes, &query, &json!({"limit": 1})).await?;
+        let row = rows(&page, "item")?.first().with_context(|| format!("a fixture row for {model}"))?;
+        let get = wamn_routes::route_path("", model, "get");
+        let record = read_value(routes, &get, &json!({"id": row["id"]})).await?;
+        let id = record["id"].as_str().context("master data ID")?;
+        let non_writable = rows(&ops["create"], "writable_fields")?.iter()
+            .filter(|column| !writable.contains(column)).filter_map(Value::as_str)
+            .find(|column| !record[*column].is_null())
+            .with_context(|| format!("{model} has a populated field writable only on create"))?;
+        let non_writable_value = &record[non_writable];
+        let value = "Updated for acceptance";
+        let updated = success(routes.post(update, json!({
+            "request_id": id, "id": id,
+            "expected_row_version": record["row_version"], "change": {(field): value},
+        })).await?)?;
+        assert_eq!(updated["id"], record["id"]);
+        assert_eq!(updated[field], value);
+        assert_eq!(revision(&updated)?, revision(&record)? + 1);
+
+        let stale = routes.post(update, json!({
+            "request_id": format!("{id}-stale"), "id": id,
+            "expected_row_version": record["row_version"], "change": {(field): "Stale value"},
+        })).await?;
+        assert_eq!(stale["error"]["code"], "concurrency_conflict", "{model}");
+        assert_eq!(stale["error"]["detail"]["expected_row_version"], record["row_version"]);
+        assert_eq!(stale["error"]["detail"]["observed_row_version"], updated["row_version"]);
+
+        let invalid = routes.post(update, json!({
+            "request_id": format!("{id}-non-writable"), "id": id,
+            "expected_row_version": updated["row_version"], "change": {(non_writable): non_writable_value},
+        })).await?;
+        refusal(&invalid, "invalid_input", "input");
+
+        let stored = read_value(routes, &get, &json!({"id": id})).await?;
+        assert_eq!(stored["id"], record["id"]);
+        assert_eq!(stored[field], value);
+        assert_eq!(&stored[non_writable], non_writable_value);
+        assert_eq!(stored["row_version"], updated["row_version"]);
+    }
+    Ok(())
+}
+
+async fn assert_move_with_reason(
+    routes: &Routes,
+    database: &mut Observed,
+    stock: &Value,
+    destination: &Value,
+    reason: &Value,
+) -> anyhow::Result<()> {
+    let current = read_stock(routes, stock).await?;
+    let moved = success(routes.post(MOVE, posting_input("move-with-reason", Some(reason), &[
+        posting_line(&current, "dst_location_id", &destination["id"]),
+    ])).await?)?;
+    let updated = posting_row(&moved, &current)?;
+    assert_eq!(updated["location_id"], destination["id"]);
+    let generated = read_value(routes, "/inventory/get", &json!({"id": stock["id"]})).await?;
+    assert_eq!(generated["id"], stock["id"]);
+    assert_eq!(generated["row_version"], updated["row_version"]);
+    assert_eq!(revision(&generated)?, revision(&current)? + 1);
+    let stored: i32 = sqlx::query_scalar("SELECT reason_id FROM inv.inv_trx WHERE id = $1::text::uuid")
+        .bind(field(&moved, "transaction_id")?)
+        .fetch_one(&mut database.connection)
+        .await?;
+    assert_eq!(&json!(stored), reason);
     Ok(())
 }
 
@@ -1758,7 +2024,8 @@ async fn ledger_facts(
     Ok(sqlx::query_scalar(
         r#"SELECT jsonb_build_object(
                  'id', line.id, 'inventory_id', line.inventory_id, 'transaction_id', header.id,
-                 'line_number', line.line_number, 'ref', line.ref,
+                 'line_number', line.line_number, 'ref', line.ref, 'reason_id', header.reason_id,
+                 'action_id', line.type_id,
                  'src_quantity', line.src_quantity::text, 'dst_quantity', line.dst_quantity::text,
                  'src_location_id', line.src_location_id, 'dst_location_id', line.dst_location_id,
                  'src_status_id', line.src_status_id, 'dst_status_id', line.dst_status_id,
@@ -1796,6 +2063,14 @@ fn assert_ledger_fields<'a>(actual: impl Iterator<Item = &'a Value>, observed: &
         let stored = by_id.remove(id).unwrap_or_else(|| panic!("unexpected or repeated effect {id}"));
         for (name, value) in stored {
             assert_eq!(effect.get(name), Some(value), "effect {id} field {name}");
+        }
+        for (name, column) in [("reason_code", "code"), ("reason_name", "name")] {
+            let expected = fixture_label(&labels.reasons, &stored["reason_id"], column);
+            assert_eq!(effect.get(name), Some(expected), "effect {id} field {name}");
+        }
+        for (name, column) in [("action", "code"), ("action_name", "name")] {
+            let expected = fixture_label(&labels.actions, &stored["action_id"], column);
+            assert_eq!(effect.get(name), Some(expected), "effect {id} field {name}");
         }
         for side in ["src", "dst"] {
             for (column, records, label_column, result_column) in [

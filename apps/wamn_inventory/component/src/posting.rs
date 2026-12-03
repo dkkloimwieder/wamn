@@ -22,17 +22,17 @@ pub(super) fn validate_text<'a>(
     Ok(())
 }
 
-fn posting_statement_error(error: &StatementError, operation: &str) -> Error {
+pub(super) fn posting_statement_error(error: &StatementError, operation: &str) -> Error {
     const CONSTRAINTS: Constraints = Constraints {
         unique: &["inv_trx_number_key"],
         ..Constraints::NONE
     };
-    const SPLIT_CONSTRAINTS: Constraints = Constraints {
+    const NEW_IDENTITY_CONSTRAINTS: Constraints = Constraints {
         unique: &["inv_trx_number_key", "inventory_id_pkey"],
         ..Constraints::NONE
     };
-    let constraints = if operation == "inventory.split" {
-        &SPLIT_CONSTRAINTS
+    let constraints = if matches!(operation, "inventory.open" | "inventory.split") {
+        &NEW_IDENTITY_CONSTRAINTS
     } else {
         &CONSTRAINTS
     };

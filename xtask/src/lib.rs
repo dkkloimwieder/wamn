@@ -1,5 +1,6 @@
 //! Repository tasks and platform publication.
 
+mod inventory_example_data;
 mod journey_cluster;
 #[path = "../../tests/journey-tests/support/cluster.rs"]
 mod journey_support;
@@ -34,6 +35,8 @@ enum Task {
     },
     /// Call two NetSuite component operations with private credentials.
     NetsuiteLive(netsuite::Args),
+    /// Load example data into a deployed inventory app.
+    InventoryExampleData(inventory_example_data::Args),
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,
     /// Build the staged inventory source with the child's Cargo target directory.
@@ -81,6 +84,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
     match args.command {
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
+        Task::InventoryExampleData(args) => inventory_example_data::run(&args).await,
         Task::PrepareTests => prepare_tests::run(&root).await,
         Task::BuildPreviousInventory { package, timestamp } => {
             prepare_tests::build_previous_inventory(&package, timestamp).await

@@ -8886,6 +8886,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
+ "url",
+ "uuid",
  "wamn-build",
  "wamn-build-output",
  "wamn-component-admission",

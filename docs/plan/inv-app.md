@@ -165,7 +165,7 @@ Master and seed data sort by their label field (`code`, `name`, `number` or `rev
 
 ## 3. Write operations
 
-All operations on inventory share one namespace, `inventory.*`. Each operation's permission is the same text as its name.
+All operations on inventory share the package-local namespace `inventory.*`. See §6 for deployed permission references.
 
 | Commands | Reads |
 |---|---|
@@ -176,7 +176,7 @@ All operations on inventory share one namespace, `inventory.*`. Each operation's
 | `inventory.split` | `inventory.trace` |
 | `inventory.merge` | |
 
-No command is named `inventory.create`: `<model>.create` is the name and permission of a generated create on every model.
+There is no `inventory.create` command. `<model>.create` names a generated create operation.
 
 All commands use the claim-idempotent path with `transaction = "explicit_per_input"`. One outer envelope item contains the entire business posting and its lines; configure `envelope = {minimum = 1, maximum = 1}` so one request produces one transaction header. A successful posting commits one `inv_trx`, all its effects and all inventory changes in one PostgreSQL transaction. No partial success.
 
@@ -244,7 +244,7 @@ input: {
 
 - Create takes the caller's UUID `id` and the model's business fields.
 - Update uses `revision_field = "row_version"`. Its writable fields are names, descriptions and status. Not writable, because existing stock depends on them: `item` type and unit fields, `location.facility_id`, `item_revision.item_id`.
-- Their permissions are `facility.create`, `item.update` and so on. A tenant grants these eight permissions to the roles it chooses.
+- A tenant grants the eight permissions to the roles it chooses. For example, `wamn-inventory:facility/create` permits facility creation.
 
 The tenant admin holds all operation permissions. Tests that call these routes grant the permissions in their setup.
 
@@ -297,7 +297,7 @@ Use permission-aware action visibility, but revalidate all rules in the backend.
 
 ## 6. Permissions and seed data
 
-Each operation's permission is exactly its name: the six commands, the four authored reads, `inventory.get`, `inventory.query`, and the generated operations of the master models and lookups. No separate permission alias, per-view role or generic write permission.
+Grant each operation by its deployed reference, `wamn-inventory:<model>/<action>`. Use hyphens for underscores in the model and action names. For example, `inventory.status_change` uses `wamn-inventory:inventory/status-change`.
 
 **Seeded by the migration** (in every environment): the ten lookups, `unit_of_measure_type` and `unit_of_measure`.
 
@@ -315,16 +315,16 @@ Each operation's permission is exactly its name: the six commands, the four auth
 | `unit_of_measure_type` | `quantity` |
 | `unit_of_measure` | EA — Each; base = true, conversion_rate = 1 |
 
-**Not seeded:** facility, location, item and item revision. They are created through the generated create routes, by the tests and by a post-install script for user acceptance.
+The tests and the example data command create facility, location, item, and item revision records through the generated routes.
 
-| Example data for tests and the script | Records |
+| Example data for tests and the command | Records |
 |---|---|
 | `facility` | WH01 — Main Warehouse |
 | `location` | A01, A02, B01 in WH01 |
 | `item` | ITEM001 — inventory item (`item_type.inventory`); ITEM002 — assembly item (`item_type.assembly`); both tracked, active, stock UOM EA |
 | `item_revision` | Revision A for ITEM001 |
 
-The post-install script calls the create routes over HTTP with an access token, then posts opening stock with `inventory.open` and reason `opening_balance`. No direct inventory balance seed and no transaction-header seed. Tests resolve generated inventory numbers and lookup IDs from actual results.
+The example data command calls the create routes over HTTP with an access token. It posts opening stock with `inventory.open` and reason `opening_balance`. The command and tests resolve lookup IDs and inventory numbers from route results. [Load example data](../../apps/wamn_inventory/README.md#load-example-data)
 
 ## 7. Acceptance tests
 
@@ -334,7 +334,7 @@ A1 adds one service test marked `#[ignore = "requires: docker"]`. The test uses 
 
 One journey on kind covers only the rules that need the deployed application ([CLAUDE.md test rule 1](../../CLAUDE.md#test-rules)). `tests/journey-tests/tests/inventory.rs` deploys the application with `wamn deploy --app`. This plan runs the application host only in that journey.
 
-Each slice from A3 through A6 adds its part to the journey. Run that one target on kind before each slice lands. A7 adds the rest of this section's cases and the post-install script.
+Each slice from A3 through A6 adds its part to the journey. Run that one target on kind before each slice lands. A7 adds the remaining cases and the example data command.
 
 1. Multiline open records distinct generated identities, revision 1, one header and all effects; invalidity on any line rolls back the posting. Exercise both `inventory` and `assembly` item types.
 2. Multiline adjust, move and status change post exactly one header per outer item, correct before/after states and effects, and reject invalid lines atomically. A mixed changed/no-op request returns only changed identities. All-no-op requests refuse without a header. An ineligible or stale no-op line refuses the entire request. Reject requests with more than one outer item.
@@ -350,6 +350,58 @@ Each slice from A3 through A6 adds its part to the journey. Run that one target 
 12. Inactive master-data rows prove the open and destination-move eligibility rules; adjust, status change, split and merge are not refused solely because reference data is inactive.
 13. Master-data create and update work through their routes; update refuses a stale `row_version` and a non-writable field.
 14. A command refuses stock whose current status lacks that command's attribute. `inventory.open` and `inventory.status_change` refuse a status that is not `usable`.
+
+### Acceptance map
+
+| Item | Clause | Test | Level |
+|---|---|---|---|
+| 1 | Multiline open for inventory and assembly items, with distinct generated IDs, revision 1, one header and all effects | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `create_stock_inputs`, `assert_opened`, `assert_ledger`, `assert_headers` | journey |
+| 1 | Invalid line rolls back the whole open | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory`, `assert_ledger`, `assert_headers` | journey |
+| 2 | Multiline adjust, move and status change each record one header and the expected effects and return only changed identities | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `assert_posting`, `assert_headers` | journey |
+| 2 | Invalid lines, ineligible or stale no-op lines, and one- or two-line all-no-op requests leave no changes or header | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `assert_headers`, `assert_reconciled` | journey |
+| 2 | Adjust, move and status change refuse multiple outer items | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings` | journey |
+| 3 | Adjustment to zero and merge depletion close stock in the depletion effect. Positive defective stock stays open. Closed stock stays queryable. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `exercise_split_merge`, `assert_posting` | journey |
+| 3 | All five commands that target existing stock refuse closed stock | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `exercise_split_merge` | journey |
+| 4 | Split and merge conserve exact fractional balances and record grouping, direction and `ref`. Other effects have a NULL `ref`. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `assert_ledger`, `assert_split`, `assert_effects` | journey |
+| 4 | Split refuses invalid, negative, `NaN` and `Infinity` quantities. Merge refuses incompatible location and status. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_split_merge`, `exercise_merge_mismatches` | journey |
+| 4 | Merge refuses a different item, revision, unit, or inventory type. It also refuses when only one participant has a revision. | `crates/codegen/tests/internal/inventory_live.rs::inventory_merge_refuses_different_item_revision_unit_or_type` | service |
+| 4 | Merge requires its destination once in the participant list | `apps/wamn_inventory/component/src/posting.rs::posting::tests::merge_destination_must_be_a_participant`, `apps/wamn_inventory/component/src/posting.rs::posting::tests::merge_participants_must_be_distinct` | unit |
+| 4 | Merge preserves the destination as open and closes every source | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_split_merge`, `assert_posting` | journey |
+| 5 | Overlapping writes retain only the winning changes. A stale line refuses the posting and identifies the stale stock. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `exercise_split_merge`, `assert_stale`, `assert_headers`, `assert_reconciled` | journey |
+| 5 | Concurrent split and merge plans re-read revisions after the stock lock | `crates/codegen/tests/internal/inventory_live.rs::inventory_split_reads_source_revision_after_waiting_for_update`, `crates/codegen/tests/internal/inventory_live.rs::inventory_merge_reads_participant_revision_after_waiting_for_update` | service |
+| 5 | Replay with a retained result returns the original posting without adding a header or identity. Open replays with a fresh request ID. Changed intent under the same key refuses. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory`, `exercise_postings`, `exercise_split_merge`, `assert_ledger`, `assert_headers`, `assert_posting_replay` | journey |
+| 6 | Open, adjust and status change refuse a missing reason. All six commands refuse an unknown reason. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory`, `exercise_postings`, `exercise_split_merge` | journey |
+| 6 | Every posting command declared by the package refuses an inactive supplied reason | `crates/codegen/tests/internal/inventory_live.rs::inventory_postings_refuse_inactive_reasons` | service |
+| 6 | Move, split and merge write an optional reason when supplied and accept a request without one | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `exercise_split_merge`, `assert_headers`, `assert_move_with_reason` | journey |
+| 7 | Current balances reconcile to signed deltas. Effects and current rows retain the expected quantity, status, location and revision. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `assert_ledger`, `assert_effects`, `assert_reconciled`, `assert_stored_inventory` | journey |
+| 8 | Current returns fixture IDs and labels for item, revision, facility, location, unit, type, and status. It excludes rows that match only some filters and pages in stable order. | `crates/codegen/tests/internal/inventory_live.rs::inventory_package_builds_and_reads_current_stock` | service |
+| 8 | History filters by ID and pages in order. Transaction filters by header ID and returns all its effects in line order. Both return the reason and action IDs, codes, and names. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_history`, `exercise_postings`, `assert_transaction_posting`, `assert_ledger_fields` | journey |
+| 8 | Trace returns linked identities and resolves their labels and IDs. Effects include the reason and action IDs, codes, and names. Effects and edges stay in stable order. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_trace`, `assert_trace_rows`, `assert_ledger_fields` | journey |
+| 8 | Each authored read has independent permission | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_read_permissions` | journey |
+| 8 | Generated get returns the same text ID at revision 1 and after a posting advances it. Generated query pages text IDs in both directions. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory`, `assert_move_with_reason`, `walk_inventory` | journey |
+| 8 | Each posting command refuses a caller who lacks only that command's permission. Inventory, headers, and effects stay unchanged. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `assert_denied_writes` | journey |
+| 8 | Each generated master create and update refuses a caller who lacks only that operation's permission. Master rows stay unchanged. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `assert_denied_writes` | journey |
+| 8 | Denied posting and master writes leave their write log keys unused and preserve the number counters | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `assert_denied_writes` | journey |
+| 9 | Trace includes all posting types, follows forward, backward and between paths, keeps closed identities through repeated split and merge cycles, and omits unrelated multiline effects | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_trace`, `assert_trace_rows` | journey |
+| 9 | Trace keeps separate split groups within a transaction | `crates/codegen/tests/internal/inventory_live.rs::inventory_between_step_reads_all_split_and_merge_edges_across_pages` | service |
+| 9 | Incomplete trace sets `truncated = true`. A complete disconnected between query returns empty lists and `truncated = false`. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_trace`, `exercise_merge_trace_limits`, `assert_backward_merge_trace` | journey |
+| 10 | Backdated effects sort by `occurred_at` with deterministic ties, keep their recording time and apply to the actual current state | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_history`, `assert_business_order` | journey |
+| 10 | History pages deterministically across equal business and recording timestamps | `crates/codegen/tests/internal/inventory_live.rs::inventory_history_pages_across_transactions_with_equal_timestamps` | service |
+| 10 | The compiled input contract for each posting command requires `occurred_at` | `crates/codegen/tests/internal/inventory_live.rs::inventory_posting_contracts_require_occurred_at` | unit |
+| 10 | A future-dated open updates current stock immediately | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory` | journey |
+| 11 | Both sequences match their installed patterns and issue unique numbers | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `assert_sequence_numbers`, `assert_split` | journey |
+| 11 | A reused inventory counter value refuses open and split without adding a posting | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory`, `assert_ledger`, `assert_headers`, `assert_split_collision` | journey |
+| 11 | Open and adjust return `unique_violation` for a reused transaction number. Both preserve stock, headers, and effects. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `assert_transaction_number_collision` | journey |
+| 11 | Collision and invalid-number cases that require a pattern change | waits on wamn-q4i6i.21 for the pattern update route | journey |
+| 12 | Open refuses an inactive item, revision, location, facility, or stock unit. Adjust, status change, split, and merge still post the expected stock changes and effects when those references are inactive. | `crates/codegen/tests/internal/inventory_live.rs::inventory_inactive_references_block_open_but_allow_existing_stock_changes` | service |
+| 12 | Open refuses an active item of an untracked type | `crates/codegen/tests/internal/inventory_live.rs::inventory_open_refuses_an_active_item_of_an_untracked_type` | service |
+| 12 | Move refuses an inactive destination and accepts an active destination when the source location is inactive | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `assert_move_with_reason` | journey |
+| 12 | The move plan reports the destination field for an active location in a different facility | `crates/codegen/tests/internal/inventory_live.rs::inventory_move_refuses_an_active_destination_in_another_facility` | service |
+| 13 | Facility, location, item and item revision create and update work through their routes | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `create_stock_inputs`, `create`, `exercise_location_update`, `exercise_other_master_updates` | journey |
+| 13 | Each master model with a create route has an update route. Update refuses a stale revision and a non-writable field without changing the row. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_location_update`, `exercise_other_master_updates` | journey |
+| 14 | Adjust, move, status change, split and merge each require their own current-status attribute | `crates/codegen/tests/internal/inventory_live.rs::inventory_posting_requires_its_own_status_attribute` | service |
+| 14 | Open and status change refuse the closed status as a destination | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_inventory`, `exercise_postings` | journey |
+| 14 | Open and status change report the destination field when a non-closed status lacks `usable` | `crates/codegen/tests/internal/inventory_live.rs::inventory_open_and_status_change_refuse_an_unusable_nonclosed_status` | service |
 
 ## 8. Deliberately deferred
 

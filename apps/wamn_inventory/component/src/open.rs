@@ -1,4 +1,4 @@
-use wamn_guest::data_access::error::{Constraints, Error};
+use wamn_guest::data_access::error::Error;
 use wamn_guest::postgres_statements::{Numeric, StatementError, TimestampTz, Transaction, Uuid};
 
 use crate::exports::wamn_inventory::inventory::open as contract;
@@ -20,11 +20,7 @@ mod operation {
 }
 
 fn statement_error(error: &StatementError) -> Error {
-    const CONSTRAINTS: Constraints = Constraints {
-        unique: &["inventory_id_pkey"],
-        ..Constraints::NONE
-    };
-    Error::from_statement(error, &CONSTRAINTS, "inventory.open")
+    crate::posting::posting_statement_error(error, "inventory.open")
 }
 
 fn opened_inventory(row: statement::AddLineRow) -> Result<contract::OpenedInventory, Error> {
