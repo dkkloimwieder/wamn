@@ -38,6 +38,21 @@ common::journey! {
         let routes = &app.routes;
         let master = create_stock_inputs(routes).await?;
         let original = open_request("opening", PAST, &master.reason, &master.lines);
+        let mut nul_key = original.clone();
+        nul_key["value"]["idempotency_key"] = json!("open\0ing");
+        let response = routes.client.post(format!("{}{OPEN}", routes.endpoint))
+            .header("Host", &routes.host)
+            .bearer_auth(&routes.bearer)
+            .json(&json!([nul_key]))
+            .send().await?;
+        let status = response.status();
+        let answer: Value = serde_json::from_slice(&common::response_body(response).await?)?;
+        assert_eq!(status, hyper::StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["error"]["code"], "invalid_input", "{answer}");
+        assert!(field(&answer["error"], "message")?
+            .split(|character: char| !(character.is_alphanumeric() || matches!(character, '_' | '.')))
+            .any(|part| part.trim_matches('.') == "value.idempotency_key"), "{answer}");
+
         let first = routes.post(OPEN, original.clone()).await?;
         assert_eq!(routes.post(OPEN, original.clone()).await?, first);
         let mut changed = original;
@@ -50,28 +65,37 @@ common::journey! {
         invalid["value"]["line"][1]["quantity"] = json!("0");
         refusal(&routes.post(OPEN, invalid).await?, "invalid_input", "value.line[].quantity");
 
+        let out_of_range_key = "quantity-out-of-range";
+        let mut out_of_range = open_request(out_of_range_key, PAST, &master.unknown_reason, &master.lines);
+        out_of_range["value"]["line"][1]["quantity"] = json!("9".repeat(131_073));
+        refusal(&routes.post(OPEN, out_of_range.clone()).await?, "invalid_input", "value.reason_id");
+        out_of_range["value"]["reason_id"] = master.reason.clone();
+        refusal(&routes.post(OPEN, out_of_range).await?, "invalid_input", "value.line[].quantity");
+
         for missing_field in ["reason_id", "occurred_at"] {
             let mut input = open_request(missing_field, PAST, &master.reason, &master.lines);
             input["value"].as_object_mut().context("open value")?.remove(missing_field);
             refusal(&routes.post(OPEN, input).await?, "invalid_input", "input");
         }
-        let unknown_reason = open_request("unknown-reason", PAST, &master.unknown_reason, &master.lines);
-        refusal(&routes.post(OPEN, unknown_reason).await?, "invalid_input", "value.reason_id");
-
         let mut closed = open_request("closed", PAST, &master.reason, &master.lines);
         closed["value"]["line"][0]["status_id"] = master.closed_status.clone();
         refusal(&routes.post(OPEN, closed).await?, "invalid_input", "value.line[].status_id");
 
-        let future_lines = &master.lines[..1];
-        let future = success(routes.post(OPEN, open_request("future", FUTURE, &master.reason, future_lines)).await?)?;
-        assert_opened(&future, future_lines, &master.unit)?;
-        let future_id = field(&future["inventory"][0], "id")?;
+        let mut future_lines = master.lines[..2].to_vec();
+        future_lines[1]["quantity"] = json!("9".repeat(131_069));
+        let future = success(routes.post(OPEN, open_request("future", FUTURE, &master.reason, &future_lines)).await?)?;
+        assert_opened(&future, &future_lines, &master.unit)?;
+        let ordinary_line = &future_lines[0];
+        let future_stock = rows(&future, "inventory")?.iter()
+            .find(|row| row["item_id"] == ordinary_line["item_id"])
+            .context("future opening is missing the item with the ordinary quantity")?;
+        let future_id = field(future_stock, "id")?;
         let current = read_value(routes, CURRENT, &json!({"id": future_id})).await?;
         let [stock] = rows(&current, "rows")? else {
             anyhow::bail!("inventory.current did not answer one row for {future_id}: {current}");
         };
         assert_eq!(stock["id"], future_id);
-        assert_eq!(stock["quantity"], future_lines[0]["quantity"]);
+        assert_eq!(stock["quantity"], ordinary_line["quantity"]);
 
         let sequence = "inventory";
         let pattern = parse(field(&manifest["sequences"][sequence], "pattern")?)?;
@@ -85,7 +109,9 @@ common::journey! {
             },
         })).await?)?;
         assert_eq!(set["value"], issued_value);
-        let collision = open_request("inventory-number-collision", FUTURE, &master.reason, future_lines);
+        let collision = open_request(
+            "inventory-number-collision", FUTURE, &master.reason, std::slice::from_ref(ordinary_line),
+        );
         let answer = routes.post(OPEN, collision).await?;
         assert_eq!(answer["error"]["code"], "unique_violation", "{answer}");
 
@@ -103,6 +129,15 @@ common::journey! {
         .await?;
         assert_eq!(answer["error"]["detail"]["constraint"], constraint);
         let ids = assert_ledger(&mut database, &actor, &postings).await?;
+        let operation = common::fixture_operation_tokens(&source)?("inventory.open")?;
+        let logged: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM platform.write_log WHERE operation = $1 AND idempotency_key = $2)",
+        )
+        .bind(sealed_operation_reference(operation.as_str()))
+        .bind(out_of_range_key)
+        .fetch_one(&mut database.connection)
+        .await?;
+        assert!(!logged, "the out-of-range opening cannot leave a write log entry");
         assert_sequence_numbers(&mut database, &manifest, &postings, &ids).await?;
 
         let sort_field = manifest["compiled_operations"]["inventory.query"]["input"]["pagination"]["default_sort"]["field"]
@@ -120,7 +155,7 @@ common::journey! {
         assert_eq!(status, 200);
         refusal(&answer[0], "invalid_input", "cursor");
 
-        exercise_postings(routes, &mut database, &actor, &master, &first, &future).await?;
+        exercise_postings(routes, &mut database, &actor, &master, &first, &future, future_stock).await?;
 
         let operation = common::fixture_operation_tokens(&source)?("inventory.current")?;
         let reference = sealed_operation_reference(operation.as_str());
@@ -444,12 +479,10 @@ async fn exercise_postings(
     master: &StockInputs,
     open: &Value,
     future: &Value,
+    unchanged: &Value,
 ) -> anyhow::Result<()> {
     let [one, two, ..] = rows(open, "inventory")? else {
         anyhow::bail!("the opening needs two identities");
-    };
-    let [unchanged] = rows(future, "inventory")? else {
-        anyhow::bail!("the separate opening needs one identity");
     };
     let source = read_value(routes, "/location/get", &json!({"id": one["location_id"]})).await?;
     let destination = create(routes, "location", json!({
