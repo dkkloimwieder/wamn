@@ -22,6 +22,7 @@ const MOVE: &str = "/inventory/move";
 const STATUS_CHANGE: &str = "/inventory/status-change";
 const SPLIT: &str = "/inventory/split";
 const MERGE: &str = "/inventory/merge";
+const INVENTORY_SEQUENCE: &str = "inventory";
 const PAST: &str = "2020-01-02T03:04:05Z";
 const FUTURE: &str = "2999-01-02T03:04:05Z";
 
@@ -99,30 +100,12 @@ common::journey! {
         assert_eq!(stock["id"], future_id);
         assert_eq!(stock["quantity"], ordinary_line["quantity"]);
 
-        let sequence = "inventory";
-        let pattern = parse(field(&manifest["sequences"][sequence], "pattern")?)?;
+        let pattern = parse(field(&manifest["sequences"][INVENTORY_SEQUENCE], "pattern")?)?;
         let (counter, issued_value) = counter_value(&pattern, future_id)?;
         let path = set_counter.path().context("number_counter.set path")?;
         let mut database = app.env.observe().await?;
-        let next: i64 = sqlx::query_scalar(
-            "SELECT counter.value
-             FROM platform.number_sequence AS sequence
-             JOIN platform.number_counter AS counter ON counter.sequence_id = sequence.id
-             WHERE sequence.app = $1 AND sequence.name = $2 AND counter.counter = $3
-               AND counter.key_value = ''",
-        )
-        .bind(APP)
-        .bind(sequence)
-        .bind(counter.name())
-        .fetch_one(&mut database.connection)
-        .await?;
-        let mut set_request = json!({
-            "request_id": "reuse\0-inventory-counter",
-            "value": {
-                "app": APP, "sequence": sequence, "counter": counter.name(),
-                "key": "", "value": issued_value,
-            },
-        });
+        let next = next_inventory_counter(&mut database, counter).await?;
+        let mut set_request = inventory_counter_request("reuse\0-inventory-counter", counter, issued_value);
         let answer = routes.post(path, set_request.clone()).await?;
         refusal(&answer, "invalid_input", "request_id");
 
@@ -138,14 +121,7 @@ common::journey! {
         let postings = [(&first, PAST), (&future, FUTURE)];
         let actor = app.caller().to_string();
         let inventory = &manifest["models"]["inventory"];
-        let constraint: String = sqlx::query_scalar(
-            "SELECT conname::text FROM pg_catalog.pg_constraint
-             WHERE contype = 'p' AND conrelid = to_regclass(format('%I.%I', $1::text, $2::text))",
-        )
-        .bind(field(inventory, "schema")?)
-        .bind(field(inventory, "table")?)
-        .fetch_one(&mut database.connection)
-        .await?;
+        let constraint = primary_key_constraint(&mut database, field(inventory, "schema")?, field(inventory, "table")?).await?;
         assert_eq!(answer["error"]["detail"]["constraint"], constraint);
         let ids = assert_ledger(&mut database, &actor, &postings).await?;
         let operation = common::fixture_operation_tokens(&source)?("inventory.open")?;
@@ -158,13 +134,7 @@ common::journey! {
         .await?;
         assert!(!logged, "the out-of-range opening cannot leave a write log entry");
         assert_sequence_numbers(&mut database, &manifest, &postings, &ids).await?;
-        success(routes.post(path, json!({
-            "request_id": "resume-inventory-counter",
-            "value": {
-                "app": APP, "sequence": sequence, "counter": counter.name(),
-                "key": "", "value": next,
-            },
-        })).await?)?;
+        success(routes.post(path, inventory_counter_request("resume-inventory-counter", counter, next)).await?)?;
 
         let sort_field = manifest["compiled_operations"]["inventory.query"]["input"]["pagination"]["default_sort"]["field"]
             .as_str().context("inventory query default sort field")?;
@@ -181,7 +151,7 @@ common::journey! {
         assert_eq!(status, 200);
         refusal(&answer[0], "invalid_input", "cursor");
 
-        exercise_postings(routes, &mut database, &actor, &master, [&first, &future], future_stock, (&pattern, &ids)).await?;
+        exercise_postings(routes, &mut database, &actor, &master, [&first, &future], future_stock, (path, &pattern, &ids)).await?;
 
         let operation = common::fixture_operation_tokens(&source)?("inventory.current")?;
         let reference = sealed_operation_reference(operation.as_str());
@@ -471,6 +441,27 @@ fn counter_value<'a>(pattern: &'a Pattern, number: &str) -> anyhow::Result<(&'a 
     Ok((counter, value))
 }
 
+async fn next_inventory_counter(database: &mut Observed, counter: &Counter) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT counter.value
+         FROM platform.number_sequence AS sequence
+         JOIN platform.number_counter AS counter ON counter.sequence_id = sequence.id
+         WHERE sequence.app = $1 AND sequence.name = $2 AND counter.counter = $3
+           AND counter.key_value = ''",
+    )
+    .bind(APP)
+    .bind(INVENTORY_SEQUENCE)
+    .bind(counter.name())
+    .fetch_one(&mut database.connection)
+    .await?)
+}
+
+fn inventory_counter_request(request_id: &str, counter: &Counter, value: i64) -> Value {
+    json!({"request_id": request_id, "value": {
+        "app": APP, "sequence": INVENTORY_SEQUENCE, "counter": counter.name(), "key": "", "value": value,
+    }})
+}
+
 async fn walk_inventory(
     routes: &Routes,
     field_name: &str,
@@ -505,11 +496,13 @@ async fn exercise_postings(
     master: &StockInputs,
     [open, future]: [&Value; 2],
     unchanged: &Value,
-    inventory_numbers: (&Pattern, &BTreeSet<&str>),
+    inventory_numbers: (&str, &Pattern, &BTreeSet<&str>),
 ) -> anyhow::Result<()> {
-    let [one, two, ..] = rows(open, "inventory")? else {
-        anyhow::bail!("the opening needs two identities");
-    };
+    let opened = rows(open, "inventory")?;
+    let one = opened.iter().find(|row| row["item_revision_id"].is_string())
+        .context("the split needs stock opened with an item revision")?;
+    let two = opened.iter().find(|row| row["id"] != one["id"])
+        .context("the opening needs a second identity")?;
     let source = read_value(routes, "/location/get", &json!({"id": one["location_id"]})).await?;
     let destination = create(routes, "location", json!({
         "facility_id": source["facility_id"], "status_id": source["status_id"],
@@ -698,7 +691,7 @@ async fn exercise_split_merge(
     merge_reason: &Value,
     source: &Value,
     remaining: [&str; 2],
-    (pattern, opening_ids): (&Pattern, &BTreeSet<&str>),
+    (counter_path, pattern, opening_ids): (&str, &Pattern, &BTreeSet<&str>),
 ) -> anyhow::Result<[Value; 5]> {
     const SPLIT_QUANTITY: &str = "3.333333333333333333333";
 
@@ -713,6 +706,11 @@ async fn exercise_split_merge(
     let mut unknown_reason = split_input("split-unknown-reason", source, SPLIT_QUANTITY);
     unknown_reason["value"]["reason_id"] = master.unknown_reason.clone();
     refusal(&routes.post(SPLIT, unknown_reason).await?, "invalid_input", "value.reason_id");
+
+    let source_id = field(source, "id")?;
+    let issued_id = opening_ids.iter().copied().find(|id| *id != source_id)
+        .context("a second issued identity for the split collision")?;
+    assert_split_collision(routes, database, counter_path, counter_value(pattern, issued_id)?, source, SPLIT_QUANTITY).await?;
 
     let first_request = split_input("split-first", source, SPLIT_QUANTITY);
     let second_request = split_input("split-second", source, SPLIT_QUANTITY);
@@ -732,14 +730,17 @@ async fn exercise_split_merge(
     let request = split_input("split-again", split_source, "1");
     let second_split = success(routes.post(SPLIT, request).await?)?;
     let second_new = assert_split(database, &second_split, split_source, remaining[1], "1", pattern, &mut issued_ids).await?;
-    let destination = posting_row(&second_split, split_source)?;
-    let participants = [destination, second_new, first_new];
+    let remainder = posting_row(&second_split, split_source)?;
+    let destination = first_new;
+    let destination_id = field(destination, "id")?;
+    assert!(field(remainder, "id")? < destination_id && destination_id < field(second_new, "id")?);
+    let participants = [destination, remainder, second_new];
 
     let request = merge_input("merge-one-line", destination, &[destination], None);
     refusal(&routes.post(MERGE, request).await?, "invalid_input", "value.line[]");
 
     for (key, selector, lines, field) in [
-        ("merge-missing", destination, [first_new, second_new], "value.dst_inventory_id"),
+        ("merge-missing", destination, [second_new, remainder], "value.dst_inventory_id"),
         ("merge-duplicate", destination, [destination, destination], "value.line[].inventory_id"),
     ] {
         let request = merge_input(key, selector, &lines, None);
@@ -789,7 +790,7 @@ async fn exercise_split_merge(
     assert_posting_replay(routes, database, SPLIT, split_winner, &split).await?;
     let merged_destination = posting_row(&merge, destination)?;
     assert_ne!(merged_destination["status_id"], master.closed_status);
-    for prior in [first_new, second_new] {
+    for prior in [second_new, remainder] {
         let closed = posting_row(&merge, prior)?;
         let stored = read_stock(routes, closed).await?;
         assert_eq!(stored["id"], closed["id"]);
@@ -797,7 +798,7 @@ async fn exercise_split_merge(
         assert_eq!(decimal_value(field(&stored, "quantity")?), "0");
     }
 
-    let closed = posting_row(&merge, first_new)?;
+    let closed = posting_row(&merge, second_new)?;
     let request = split_input("split-closed", closed, "1");
     refusal(&routes.post(SPLIT, request).await?, "invalid_input", "value.inventory_id");
     for (key, selector) in [("merge-closed-destination", closed), ("merge-closed-source", merged_destination)] {
@@ -809,6 +810,50 @@ async fn exercise_split_merge(
     assert_split(database, &after_merge, merged_destination, remaining[0], SPLIT_QUANTITY, pattern, &mut issued_ids).await?;
     assert_posting_replay(routes, database, MERGE, merge_winner, &merge).await?;
     Ok([split, second_split, incompatible, merge, after_merge])
+}
+
+async fn assert_split_collision(
+    routes: &Routes,
+    database: &mut Observed,
+    path: &str,
+    (counter, issued_value): (&Counter, i64),
+    source: &Value,
+    quantity: &str,
+) -> anyhow::Result<()> {
+    let next = next_inventory_counter(database, counter).await?;
+    let before = posting_records(database).await?;
+    success(routes.post(path, inventory_counter_request("force-split-collision", counter, issued_value)).await?)?;
+    let answer = routes.post(SPLIT, split_input("split-number-collision", source, quantity)).await;
+    success(routes.post(path, inventory_counter_request("restore-after-split-collision", counter, next)).await?)?;
+    assert_eq!(next_inventory_counter(database, counter).await?, next, "restored inventory counter");
+    let answer = answer?;
+    assert_eq!(answer["error"]["code"], "unique_violation", "{answer}");
+    let constraint = primary_key_constraint(database, "inv", "inventory").await?;
+    assert_eq!(answer["error"]["detail"]["constraint"], constraint);
+
+    let id = field(source, "id")?;
+    assert_stored_inventory(database, &BTreeMap::from([(id, source)]), Some(&[id]), &BTreeSet::new()).await?;
+    assert_eq!(posting_records(database).await?, before, "failed split preserves headers, effects, and identity count");
+    Ok(())
+}
+
+async fn primary_key_constraint(database: &mut Observed, schema: &str, table: &str) -> anyhow::Result<String> {
+    Ok(sqlx::query_scalar(
+        "SELECT conname::text FROM pg_catalog.pg_constraint
+         WHERE contype = 'p' AND conrelid = to_regclass(format('%I.%I', $1::text, $2::text))",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_one(&mut database.connection)
+    .await?)
+}
+
+async fn posting_records(database: &mut Observed) -> anyhow::Result<(Vec<String>, Vec<String>, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT ARRAY(SELECT to_jsonb(header)::text FROM inv.inv_trx AS header ORDER BY header.id),
+                ARRAY(SELECT to_jsonb(effect)::text FROM inv.inv_trx_line AS effect ORDER BY effect.id),
+                (SELECT count(*) FROM inv.inventory)",
+    ).fetch_one(&mut database.connection).await?)
 }
 
 async fn exercise_merge_mismatches(

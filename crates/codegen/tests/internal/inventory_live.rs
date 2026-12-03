@@ -669,6 +669,41 @@ async fn plan_posting(
         .with_context(|| format!("run the {action} posting plan"))
 }
 
+async fn plan_split(
+    connection: &mut PgConnection,
+    source: &PostingStock,
+    reason: i32,
+) -> anyhow::Result<PostingPlan> {
+    let sql = inventory_generated_sql("command/inventory/split/plan.sql")?;
+    sqlx::query_as(AssertSqlSafe(sql))
+        .bind(&source.id)
+        .bind(source.row_version)
+        .bind(1_i32)
+        .bind(reason)
+        .fetch_one(connection)
+        .await
+        .context("run the split posting plan")
+}
+
+async fn plan_merge(
+    connection: &mut PgConnection,
+    source: &PostingStock,
+    destination: &PostingStock,
+    reason: i32,
+) -> anyhow::Result<PostingPlan> {
+    let sql = inventory_generated_sql("command/inventory/merge/plan.sql")?;
+    let lines = json!([destination, source].map(|stock| {
+        json!({"inventory_id": stock.id, "expected_row_version": stock.row_version})
+    }));
+    sqlx::query_as(AssertSqlSafe(sql))
+        .bind(lines)
+        .bind(reason)
+        .bind(&destination.id)
+        .fetch_one(connection)
+        .await
+        .context("run the merge posting plan")
+}
+
 async fn posting_session(database: &url::Url) -> anyhow::Result<(PgConnection, i32)> {
     let mut session = wamn_postgres::connect(database.as_str()).await?;
     sqlx::query("SET statement_timeout = '5s'")
@@ -831,17 +866,8 @@ async fn inventory_split_reads_source_revision_after_waiting_for_update() -> any
     let server = start_postgres().await?;
     let (database, fixture, mut reader) = posting_fixture(&server, "inventory_split_wait").await?;
     let source = &fixture.stock[0];
-    let sql = inventory_generated_sql("command/inventory/split/plan.sql")?;
-
-    assert_posting_reads_committed_revision(&database, &mut reader, source, async |planner| {
-        sqlx::query_as(AssertSqlSafe(sql))
-            .bind(&source.id)
-            .bind(source.row_version)
-            .bind(1_i32)
-            .bind(fixture.reason)
-            .fetch_one(planner)
-            .await
-            .context("run the split posting plan")
+    assert_posting_reads_committed_revision(&database, &mut reader, source, None, async |planner| {
+        plan_split(planner, source, fixture.reason).await
     })
     .await
 }
@@ -850,22 +876,27 @@ async fn inventory_split_reads_source_revision_after_waiting_for_update() -> any
 #[ignore = "requires: docker"]
 async fn inventory_merge_reads_participant_revision_after_waiting_for_update() -> anyhow::Result<()> {
     let server = start_postgres().await?;
-    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_merge_wait").await?;
-    let [destination, source] = &fixture.stock;
-    let sql = inventory_generated_sql("command/inventory/merge/plan.sql")?;
-    let lines = json!([source, destination].map(|stock| {
-        json!({"inventory_id": stock.id, "expected_row_version": stock.row_version})
-    }));
+    let (database, mut fixture, mut reader) = posting_fixture(&server, "inventory_merge_wait").await?;
+    let [source, destination] = &mut fixture.stock;
 
-    assert_posting_reads_committed_revision(&database, &mut reader, source, async |planner| {
-        sqlx::query_as(AssertSqlSafe(sql))
-            .bind(lines)
-            .bind(fixture.reason)
-            .bind(&destination.id)
-            .fetch_one(planner)
-            .await
-            .context("run the merge posting plan")
+    assert_posting_reads_committed_revision(&database, &mut reader, source, None, async |planner| {
+        plan_merge(planner, source, destination, fixture.reason).await
     })
+    .await?;
+    source.row_version = sqlx::query_scalar("SELECT row_version FROM inv.inventory WHERE id = $1")
+        .bind(&source.id)
+        .fetch_one(&mut reader)
+        .await?;
+
+    let (mut probe, _) = posting_session(&database).await?;
+
+    assert_posting_reads_committed_revision(
+        &database,
+        &mut reader,
+        destination,
+        Some((&mut probe, source)),
+        async |planner| plan_merge(planner, source, destination, fixture.reason).await,
+    )
     .await
 }
 
@@ -873,6 +904,7 @@ async fn assert_posting_reads_committed_revision(
     database: &url::Url,
     reader: &mut PgConnection,
     stock: &PostingStock,
+    lower_lock: Option<(&mut PgConnection, &PostingStock)>,
     plan: impl AsyncFnOnce(&mut PgConnection) -> anyhow::Result<PostingPlan>,
 ) -> anyhow::Result<()> {
     let (mut writer, blocker_pid) = posting_session(database).await?;
@@ -889,6 +921,13 @@ async fn assert_posting_reads_committed_revision(
     .await?;
     let (result, ()) = tokio::try_join!(plan(&mut planner), async {
         wait_for_posting_lock(reader, planner_pid, blocker_pid).await?;
+        if let Some((probe, lower)) = lower_lock {
+            let lock = sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(&lower.id)
+                .fetch_one(probe)
+                .await;
+            assert_posting_holds_lock(lock, &lower.id);
+        }
         blocker.commit().await?;
         anyhow::Ok(())
     })?;
@@ -941,21 +980,30 @@ async fn inventory_posting_requires_its_own_status_attribute() -> anyhow::Result
     let server = start_postgres().await?;
     let (database, fixture, _) = posting_fixture(&server, "inventory_status_attributes").await?;
     let (mut writer, _) = posting_session(&database).await?;
-    for (action, field, target) in fixture.operations() {
+    let [destination, source] = &fixture.stock;
+    let cases = fixture.operations().into_iter()
+        .map(|(action, field, target)| (action, Some(source.line(field, &target))))
+        .chain([("split", None), ("merge", None)]);
+    for (action, line) in cases {
         for allowed in [false, true] {
             sqlx::query(
                 "UPDATE inv.inventory_status
-                 SET usable = $1, adjust = $2, move = $3, status_change = $4
+                 SET usable = $1, adjust = $2, move = $3, status_change = $4, split = $5, merge = $6
                  WHERE code = 'a1'",
             )
             .bind(!allowed)
             .bind((action == "adjust") == allowed)
             .bind((action == "move") == allowed)
             .bind((action == "status_change") == allowed)
+            .bind((action == "split") == allowed)
+            .bind((action == "merge") == allowed)
             .execute(&mut writer)
             .await?;
-            let lines = json!([fixture.stock[0].line(field, &target)]);
-            let plan = plan_posting(&mut writer, action, lines, fixture.reason).await?;
+            let plan = match &line {
+                Some(line) => plan_posting(&mut writer, action, json!([line]), fixture.reason).await?,
+                None if action == "split" => plan_split(&mut writer, source, fixture.reason).await?,
+                None => plan_merge(&mut writer, source, destination, fixture.reason).await?,
+            };
             if allowed {
                 assert_eq!(
                     plan.invalid_field, None,
@@ -963,9 +1011,10 @@ async fn inventory_posting_requires_its_own_status_attribute() -> anyhow::Result
                 );
                 assert!(plan.changes.is_some(), "{action} must plan the change");
             } else {
+                let field = if action == "split" { "value.inventory_id" } else { "value.line[].inventory_id" };
                 assert_eq!(
                     plan.invalid_field.as_deref(),
-                    Some("value.line[].inventory_id"),
+                    Some(field),
                     "{action} must require its own status attribute",
                 );
             }
