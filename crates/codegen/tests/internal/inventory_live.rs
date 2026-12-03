@@ -571,7 +571,7 @@ impl PostingFixture {
 async fn posting_fixture(
     server: &Postgres,
     name: &str,
-) -> anyhow::Result<(url::Url, PostingFixture)> {
+) -> anyhow::Result<(url::Url, PostingFixture, PgConnection)> {
     let database = server.create_database(name).await?;
     let fixture = tempfile::tempdir()?;
     copy_migrations(&inventory_package(), fixture.path(), "migrations")?;
@@ -634,6 +634,7 @@ async fn posting_fixture(
             reason,
             unknown_reason,
         },
+        reader,
     ))
 }
 
@@ -709,7 +710,7 @@ fn assert_posting_holds_lock(
 #[ignore = "requires: docker"]
 async fn inventory_posting_locks_stock_in_id_order() -> anyhow::Result<()> {
     let server = start_postgres().await?;
-    let (database, fixture) = posting_fixture(&server, "inventory_lock_order").await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_lock_order").await?;
     let (mut writer, blocker_pid) = posting_session(&database).await?;
     let (mut planner, planner_pid) = posting_session(&database).await?;
     let (mut probe, _) = posting_session(&database).await?;
@@ -725,7 +726,7 @@ async fn inventory_posting_locks_stock_in_id_order() -> anyhow::Result<()> {
         let (plan, ()) = tokio::try_join!(
             plan_posting(&mut planner, action, lines, fixture.reason),
             async {
-                wait_for_posting_lock(&mut probe, planner_pid, blocker_pid).await?;
+                wait_for_posting_lock(&mut reader, planner_pid, blocker_pid).await?;
                 let lock = sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE NOWAIT")
                     .bind(&lower.id)
                     .fetch_one(&mut probe)
@@ -744,15 +745,17 @@ async fn inventory_posting_locks_stock_in_id_order() -> anyhow::Result<()> {
 #[ignore = "requires: docker"]
 async fn inventory_move_reads_destination_after_waiting_for_update() -> anyhow::Result<()> {
     let server = start_postgres().await?;
-    let (database, fixture) = posting_fixture(&server, "inventory_destination_lock").await?;
+    let (database, fixture, mut reader) =
+        posting_fixture(&server, "inventory_destination_lock").await?;
     let (mut writer, blocker_pid) = posting_session(&database).await?;
     let (mut planner, planner_pid) = posting_session(&database).await?;
     let (mut probe, _) = posting_session(&database).await?;
     let [lower_stock, higher_stock] = &fixture.stock;
     let [lower_destination, higher_destination] = fixture.destinations;
+    // Stock order is the reverse of destination order.
     let lines = || json!([
-        higher_stock.line("dst_location_id", &json!(higher_destination)),
-        lower_stock.line("dst_location_id", &json!(lower_destination)),
+        lower_stock.line("dst_location_id", &json!(higher_destination)),
+        higher_stock.line("dst_location_id", &json!(lower_destination)),
     ]);
 
     let mut stock_blocker = writer.begin().await?;
@@ -763,7 +766,7 @@ async fn inventory_move_reads_destination_after_waiting_for_update() -> anyhow::
     let (plan, ()) = tokio::try_join!(
         plan_posting(&mut planner, "move", lines(), fixture.reason),
         async {
-            wait_for_posting_lock(&mut probe, planner_pid, blocker_pid).await?;
+            wait_for_posting_lock(&mut reader, planner_pid, blocker_pid).await?;
             let unlocked: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM inv.location WHERE id = ANY($1) ORDER BY id FOR UPDATE NOWAIT",
             )
@@ -790,7 +793,7 @@ async fn inventory_move_reads_destination_after_waiting_for_update() -> anyhow::
     let (plan, ()) = tokio::try_join!(
         plan_posting(&mut planner, "move", lines(), fixture.reason),
         async {
-            wait_for_posting_lock(&mut probe, planner_pid, blocker_pid).await?;
+            wait_for_posting_lock(&mut reader, planner_pid, blocker_pid).await?;
             for stock in &fixture.stock {
                 let lock = sqlx::query("SELECT id FROM inv.inventory WHERE id = $1 FOR UPDATE NOWAIT")
                     .bind(&stock.id)
@@ -818,7 +821,7 @@ async fn inventory_move_reads_destination_after_waiting_for_update() -> anyhow::
 #[ignore = "requires: docker"]
 async fn inventory_posting_refuses_bad_inputs_before_stock_locks() -> anyhow::Result<()> {
     let server = start_postgres().await?;
-    let (database, fixture) = posting_fixture(&server, "inventory_precheck").await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_precheck").await?;
     let (mut writer, _) = posting_session(&database).await?;
     let (mut planner, _) = posting_session(&database).await?;
     sqlx::query("SET lock_timeout = '250ms'")
@@ -853,7 +856,7 @@ async fn inventory_posting_refuses_bad_inputs_before_stock_locks() -> anyhow::Re
 #[ignore = "requires: docker"]
 async fn inventory_posting_requires_its_own_status_attribute() -> anyhow::Result<()> {
     let server = start_postgres().await?;
-    let (database, fixture) = posting_fixture(&server, "inventory_status_attributes").await?;
+    let (database, fixture, _) = posting_fixture(&server, "inventory_status_attributes").await?;
     let (mut writer, _) = posting_session(&database).await?;
     for (action, field, target) in fixture.operations() {
         for allowed in [false, true] {
