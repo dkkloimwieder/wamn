@@ -50,6 +50,9 @@ pub struct AppOperation {
     #[serde(rename = "type")]
     pub type_: Option<AppOperationType>,
     pub idempotency_key: Option<String>,
+    /// The compiled request element limit when the operation declares one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope_maximum: Option<u32>,
     pub signed_result: Option<wamn_package::SignedFileReads>,
 }
 
@@ -183,6 +186,7 @@ mod tests {
                                 host_transaction: true,
                                 type_: Some(AppOperationType::Write),
                                 idempotency_key: None,
+                                envelope_maximum: None,
                                 signed_result: None,
                             };
                             (export.parse().unwrap(), operation)

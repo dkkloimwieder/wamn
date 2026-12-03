@@ -858,6 +858,14 @@ where
     Invoke: FnMut(Arc<str>, String) -> Fut + Send,
     Fut: Future<Output = anyhow::Result<NodeOutcome>> + Send,
 {
+    fn envelope_maximum(&self) -> Option<u32> {
+        Some(
+            self.policy
+                .envelope_maximum
+                .unwrap_or(wamn_package::manifest::ENVELOPE.maximum),
+        )
+    }
+
     async fn claim(&mut self, key: &str, hash: Vec<u8>) -> Result<Claim, Refusal> {
         self.open.take();
         let mut open = (self.prepare)(key)?;

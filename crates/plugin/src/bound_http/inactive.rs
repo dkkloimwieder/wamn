@@ -142,6 +142,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
                     host_transaction: false,
                     type_: Some(AppOperationType::Read),
                     idempotency_key: None,
+                    envelope_maximum: None,
                     signed_result: None,
                 },
             )]

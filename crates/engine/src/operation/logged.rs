@@ -85,6 +85,10 @@ impl Answer {
 
 /// Host storage and invocation for one batch. Each claim ends before the next one starts.
 pub trait LoggedOperation: Send {
+    fn envelope_maximum(&self) -> Option<u32> {
+        None
+    }
+
     fn claim(
         &mut self,
         key: &str,
@@ -124,7 +128,7 @@ pub async fn invoke(
     key_field: Option<&str>,
     entry: Entry,
 ) -> anyhow::Result<Result<NodeOutcome, Refusal>> {
-    let requests = match requests(input, key_field) {
+    let requests = match requests(input, key_field, backend.envelope_maximum()) {
         Ok(requests) => requests,
         Err(error) => {
             return Ok(Ok(Err(NodeError::InvalidInput(ErrorDetail {
@@ -418,10 +422,20 @@ fn commit_error(error: &PgError, message: &str) -> serde_json::Result<Answer> {
 fn requests<'a>(
     input: &'a Value,
     key_field: Option<&str>,
+    envelope_maximum: Option<u32>,
 ) -> anyhow::Result<Vec<(&'a Value, &'a str, &'a str)>> {
     let elements = input
         .as_array()
         .context("operation input is not a request element list")?;
+    if let Some(maximum) = envelope_maximum
+        && elements.len() > maximum as usize
+    {
+        return Err(RequestCountError {
+            count: elements.len(),
+            maximum,
+        })
+        .context("invalid request element count");
+    }
     let mut keys = HashSet::new();
     let mut requests = Vec::with_capacity(elements.len());
     for element in elements {
@@ -441,6 +455,24 @@ fn requests<'a>(
     }
     Ok(requests)
 }
+
+#[derive(Debug)]
+struct RequestCountError {
+    count: usize,
+    maximum: u32,
+}
+
+impl fmt::Display for RequestCountError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "request has {} elements, maximum is {}",
+            self.count, self.maximum
+        )
+    }
+}
+
+impl std::error::Error for RequestCountError {}
 
 fn request_hash(element: &Value, key_field: Option<&str>) -> Vec<u8> {
     let mut body = element.clone();
@@ -512,4 +544,72 @@ fn unknown_outcome() -> serde_json::Result<Answer> {
 
 fn refusal(code: &str, message: &str) -> serde_json::Result<Answer> {
     Answer::error(&json!({"code": code, "message": message, "detail": null}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct LoggedCommand {
+        claims: usize,
+    }
+
+    impl LoggedOperation for LoggedCommand {
+        fn envelope_maximum(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        async fn claim(&mut self, _: &str, _: Vec<u8>) -> Result<Claim, Refusal> {
+            self.claims += 1;
+            Ok(Claim::Finished(r#"{"value":true}"#.into()))
+        }
+
+        async fn invoke(&mut self, _: &Value) -> anyhow::Result<NodeOutcome> {
+            unreachable!("a finished claim replays its answer")
+        }
+
+        async fn settle(&mut self, _: Settlement) -> Result<(), SettlementError> {
+            unreachable!("a finished claim needs no settlement")
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_command_refuses_excess_elements_before_claiming() {
+        let operation = "shop:orders/place@1.0.0".parse().unwrap();
+        let mut backend = LoggedCommand::default();
+        let mut input = json!([
+            {"request_id": "first", "caller_key": "one"},
+            {"request_id": "second", "caller_key": "two"},
+        ]);
+        let outcome = invoke(
+            &mut backend,
+            &operation,
+            &input,
+            Some("caller_key"),
+            Entry::Workflow,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let NodeError::InvalidInput(detail) = outcome.unwrap_err() else {
+            panic!("an oversized command must return invalid input");
+        };
+        assert_eq!(detail.code.as_deref(), Some("invalid_input"));
+        assert_eq!(backend.claims, 0);
+
+        input.as_array_mut().unwrap().pop();
+        invoke(
+            &mut backend,
+            &operation,
+            &input,
+            Some("caller_key"),
+            Entry::Workflow,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(backend.claims, 1);
+    }
 }

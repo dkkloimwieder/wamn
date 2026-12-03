@@ -81,6 +81,7 @@ pub fn roles(
         let operations = component_operations(
             &component.descriptor,
             &name,
+            &package_manifests[package_id],
             publication.operations.get(package_id),
             &mut typed_operations,
         )?;
@@ -249,9 +250,18 @@ fn component_connections<'a>(
 fn component_operations<'a>(
     component: &'a ComponentDescriptor,
     name: &str,
+    package: &PackageManifest,
     published_operations: Option<&BTreeMap<CanonicalName, PublishedOperation>>,
     typed_operations: &mut BTreeSet<&'a CanonicalName>,
 ) -> anyhow::Result<BTreeMap<CanonicalName, AppOperation>> {
+    let envelope_maximums: BTreeMap<_, _> = package
+        .compiled_operations
+        .values()
+        .filter_map(|description| {
+            let maximum = description.input.envelope.as_ref()?.limit.maximum;
+            Some((description.operation.operation.as_str(), maximum))
+        })
+        .collect();
     let mut operations = BTreeMap::new();
     for (operation_name, operation) in &component.operations {
         let route = published_operations
@@ -277,6 +287,7 @@ fn component_operations<'a>(
                         .clone()
                         .unwrap_or_else(|| "request_id".to_owned())
                 }),
+                envelope_maximum: envelope_maximums.get(operation_name.as_str()).copied(),
                 signed_result: wamn_component_policy::signed_file_reads(operation)?,
             },
         );
