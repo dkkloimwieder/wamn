@@ -450,6 +450,12 @@ fn requests<'a>(
                     .and_then(Value::as_str)
             })
             .context("request element has no caller key")?;
+        if key.contains('\0') {
+            return Err(RequestKeyNulError {
+                field: key_field.unwrap_or("request_id").into(),
+            }
+            .into());
+        }
         anyhow::ensure!(keys.insert(key), "caller key repeats within one operation");
         requests.push((element, id, key));
     }
@@ -473,6 +479,19 @@ impl fmt::Display for RequestCountError {
 }
 
 impl std::error::Error for RequestCountError {}
+
+#[derive(Debug)]
+struct RequestKeyNulError {
+    field: String,
+}
+
+impl fmt::Display for RequestKeyNulError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} must not contain a NUL character", self.field)
+    }
+}
+
+impl std::error::Error for RequestKeyNulError {}
 
 fn request_hash(element: &Value, key_field: Option<&str>) -> Vec<u8> {
     let mut body = element.clone();
@@ -550,14 +569,14 @@ fn refusal(code: &str, message: &str) -> serde_json::Result<Answer> {
 mod tests {
     use super::*;
 
-    #[derive(Default)]
     struct LoggedCommand {
+        maximum: u32,
         claims: usize,
     }
 
     impl LoggedOperation for LoggedCommand {
         fn envelope_maximum(&self) -> Option<u32> {
-            Some(1)
+            Some(self.maximum)
         }
 
         async fn claim(&mut self, _: &str, _: Vec<u8>) -> Result<Claim, Refusal> {
@@ -577,7 +596,10 @@ mod tests {
     #[tokio::test]
     async fn claimed_command_refuses_excess_elements_before_claiming() {
         let operation = "shop:orders/place@1.0.0".parse().unwrap();
-        let mut backend = LoggedCommand::default();
+        let mut backend = LoggedCommand {
+            maximum: 1,
+            claims: 0,
+        };
         let mut input = json!([
             {"request_id": "first", "caller_key": "one"},
             {"request_id": "second", "caller_key": "two"},
@@ -611,5 +633,35 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(backend.claims, 1);
+    }
+
+    #[tokio::test]
+    async fn claimed_command_refuses_nul_in_key_before_claiming() {
+        let operation = "shop:orders/place@1.0.0".parse().unwrap();
+        let mut backend = LoggedCommand {
+            maximum: 2,
+            claims: 0,
+        };
+        let key_field = "command.idempotency_key";
+        let input = json!([
+            {"request_id": "first", "command": {"idempotency_key": "one"}},
+            {"request_id": "second", "command": {"idempotency_key": "two\0three"}},
+        ]);
+        let outcome = invoke(
+            &mut backend,
+            &operation,
+            &input,
+            Some(key_field),
+            Entry::Workflow,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let NodeError::InvalidInput(detail) = outcome.unwrap_err() else {
+            panic!("a command key with a NUL character must return invalid input");
+        };
+        assert_eq!(detail.code.as_deref(), Some("invalid_input"));
+        assert!(detail.message.contains(key_field), "{}", detail.message);
+        assert_eq!(backend.claims, 0);
     }
 }
