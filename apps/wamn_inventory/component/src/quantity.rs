@@ -33,14 +33,13 @@ mod tests {
         let over_whole = format!("{whole}9.{fraction}");
         let over_fraction = format!("{whole}.{fraction}9");
 
-        for field in ["value.line[].quantity", "value.line[].target_quantity"] {
-            assert!(validate([at_limit.as_str(), &whole].into_iter(), field).is_ok());
-            for too_long in [&over_whole, &over_fraction] {
-                assert_eq!(
-                    validate(["1", too_long.as_str()].into_iter(), field),
-                    Err(Error::invalid(field))
-                );
-            }
+        let field = "value.line[].target_quantity";
+        assert!(validate([at_limit.as_str(), &whole].into_iter(), field).is_ok());
+        for too_long in [&over_whole, &over_fraction] {
+            assert_eq!(
+                validate(["1", too_long.as_str()].into_iter(), field),
+                Err(Error::invalid(field))
+            );
         }
     }
 }

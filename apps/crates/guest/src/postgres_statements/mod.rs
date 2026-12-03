@@ -67,6 +67,7 @@ pub enum StatementErrorType {
 pub struct StatementError {
     type_: StatementErrorType,
     constraint: Option<Box<str>>,
+    sqlstate: Option<Box<str>>,
     context: Box<str>,
 }
 
@@ -81,10 +82,16 @@ impl StatementError {
         self.constraint.as_deref()
     }
 
+    /// SQLSTATE reported for a query error.
+    pub fn sqlstate(&self) -> Option<&str> {
+        self.sqlstate.as_deref()
+    }
+
     fn invalid_result(statement: &str, context: impl fmt::Display) -> Self {
         Self {
             type_: StatementErrorType::InvalidResult,
             constraint: None,
+            sqlstate: None,
             context: format!("{statement}: {context}").into(),
         }
     }
@@ -135,13 +142,15 @@ impl StatementError {
                 return Self {
                     type_: StatementErrorType::QueryError,
                     constraint: None,
-                    context: format!("database query failed ({state}): {message}").into(),
+                    sqlstate: Some(state.into_boxed_str()),
+                    context: message.into_boxed_str(),
                 };
             }
         };
         Self {
             type_,
             constraint,
+            sqlstate: None,
             context: context.into(),
         }
     }
@@ -149,6 +158,9 @@ impl StatementError {
 
 impl fmt::Display for StatementError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(state) = self.sqlstate() {
+            return write!(formatter, "database query failed ({state}): {}", self.context);
+        }
         formatter.write_str(&self.context)
     }
 }
@@ -477,6 +489,17 @@ mod tests {
         assert_eq!(error.type_(), StatementErrorType::InvalidResult);
         let error = decode_all("read-id", rows("other", 2), decode_id).unwrap_err();
         assert_eq!(error.type_(), StatementErrorType::InvalidResult);
+    }
+
+    #[test]
+    fn query_errors_expose_the_sqlstate() {
+        for state in ["22003", "22P02"] {
+            let error = StatementError::from_postgres(wire::PgError::QueryError((
+                state.into(),
+                "numeric input rejected".into(),
+            )));
+            assert_eq!(error.sqlstate(), Some(state));
+        }
     }
 
     #[test]

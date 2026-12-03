@@ -256,7 +256,7 @@ manifest.Package {
                     fetch = "one"
                     binds = [
                         "inventory_number", "item_id", "item_revision_id", "location_id", "type_id",
-                        "status_id", "quantity_text", "transaction_id", "line_number",
+                        "status_id", "quantity", "transaction_id", "line_number",
                     ]
                 }
             }

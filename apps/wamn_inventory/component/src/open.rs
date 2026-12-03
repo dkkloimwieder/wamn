@@ -1,5 +1,5 @@
 use wamn_guest::data_access::error::{Constraints, Error};
-use wamn_guest::postgres_statements::{StatementError, TimestampTz, Transaction, Uuid};
+use wamn_guest::postgres_statements::{Numeric, StatementError, TimestampTz, Transaction, Uuid};
 
 use crate::exports::wamn_inventory::inventory::open as contract;
 use crate::generated::data::sequences::{inv_trx, inventory};
@@ -49,10 +49,6 @@ async fn post(
     request: contract::OpenRequest,
 ) -> Result<contract::OpenResult, Error> {
     crate::posting::validate_text(request.memo.as_deref(), [])?;
-    crate::quantity::validate(
-        request.line.iter().map(|line| line.quantity.as_str()),
-        "value.line[].quantity",
-    )?;
     let number = inv_trx::next()
         .await
         .map_err(|error| statement_error(&error))?;
@@ -80,12 +76,19 @@ async fn post(
             Uuid(line.location_id),
             line.type_id,
             line.status_id,
-            line.quantity,
+            Numeric(line.quantity),
             header.id.clone(),
             line_number,
         )
         .await
-        .map_err(|error| statement_error(&error))?;
+        .map_err(|error| {
+            // Quantity is the only numeric input to add_line.
+            if matches!(error.sqlstate(), Some("22003" | "22P02")) {
+                Error::invalid("value.line[].quantity")
+            } else {
+                statement_error(&error)
+            }
+        })?;
         opened.push(opened_inventory(row)?);
     }
 

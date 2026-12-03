@@ -37,7 +37,7 @@ pub(super) async fn open_stream(
                 opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                 let mut query = sqlx::query(prepared.sql().clone());
                 for (index, param) in params.iter().enumerate() {
-                    query = query.bind(PgParam::prepared(param, &prepared, index));
+                    PgParam::prepared(param, &prepared, index).bind_to(&mut query, index)?;
                 }
                 let mut stream = query.fetch(&mut *conn);
                 loop {
