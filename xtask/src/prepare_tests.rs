@@ -12,6 +12,7 @@ use wamn_build::{
 };
 
 const PLATFORM_FIXTURE: &str = "platform_fixture";
+const INVENTORY_PREVIOUS_REVISION: &str = "7fbd4dcd5";
 
 /// The application roots: each directory under `apps/` with a `wamn.k`.
 pub(super) fn apps(root: &Path) -> Result<Vec<PathBuf>> {
@@ -137,6 +138,9 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     )
     .await
     .context("prepare the second installed-digest fixture build")?;
+    let previous_inventory = previous_inventory_source(root, timestamp)
+        .await
+        .context("prepare the previous inventory source")?;
     let workflow = wamn_build::build_guest(
         root,
         &root.join("apps/Cargo.toml"),
@@ -157,6 +161,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         ("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE", failed_rollout),
         ("WAMN_INSTALLED_DIGEST_A_SOURCE", digest_a),
         ("WAMN_INSTALLED_DIGEST_B_SOURCE", digest_b),
+        ("WAMN_INVENTORY_PREVIOUS_SOURCE", previous_inventory),
     ];
     let mut lines = Vec::new();
     for (name, path) in exports {
@@ -166,6 +171,112 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     for line in lines {
         println!("{line}");
     }
+    Ok(())
+}
+
+async fn previous_inventory_source(root: &Path, timestamp: u128) -> Result<PathBuf> {
+    let repository = root.canonicalize().with_context(|| format!("resolve {}", root.display()))?;
+    let temporary = ["/var/tmp", "/tmp"].into_iter()
+        .filter_map(|path| Path::new(path).canonicalize().ok())
+        .find(|path| !path.starts_with(&repository))
+        .context("find a temporary directory outside the repository")?;
+    let staging = tempfile::Builder::new().prefix("wamn-inventory-previous-").tempdir_in(&temporary)
+        .with_context(|| format!("create the previous inventory workspace in {}", temporary.display()))?;
+    let directory = staging.path().canonicalize()
+        .with_context(|| format!("resolve staging directory {}", staging.path().display()))?;
+    ensure!(
+        !directory.starts_with(&repository),
+        "inventory staging directory must be outside the repository: {}", directory.display()
+    );
+    let archive = directory.join("sources.tar");
+    let status = Command::new("git")
+        .current_dir(root)
+        .args(["archive", "--format=tar", "-o"])
+        .arg(&archive)
+        .arg(INVENTORY_PREVIOUS_REVISION)
+        .args([
+            "apps/wamn_inventory", "apps/crates/guest", "apps/Cargo.toml", "apps/Cargo.lock",
+            "crates/digest", "crates/scalar", "crates/number-pattern", "Cargo.toml",
+            "wit/wamn-node", "wit/wamn-postgres", "rust-toolchain.toml",
+        ])
+        .status()
+        .await
+        .with_context(|| format!("archive {INVENTORY_PREVIOUS_REVISION} from {} to {}", root.display(), archive.display()))?;
+    ensure!(status.success(), "git archive to {} exited with {status}", archive.display());
+    let status = Command::new("tar")
+        .current_dir(&directory)
+        .arg("-xf")
+        .arg(&archive)
+        .status()
+        .await
+        .with_context(|| format!("extract {} into {}", archive.display(), directory.display()))?;
+    ensure!(status.success(), "tar for {} exited with {status}", archive.display());
+    fs::remove_file(&archive).with_context(|| format!("remove {}", archive.display()))?;
+    let apps = directory.join("apps");
+    let guest_manifest = apps.join("Cargo.toml");
+    let mut manifest: toml::Table = fs::read_to_string(&guest_manifest)
+        .with_context(|| format!("read {}", guest_manifest.display()))?
+        .parse().with_context(|| format!("parse {}", guest_manifest.display()))?;
+    let native_manifest = directory.join("Cargo.toml");
+    let native: toml::Table = fs::read_to_string(&native_manifest)
+        .with_context(|| format!("read {}", native_manifest.display()))?
+        .parse().with_context(|| format!("parse {}", native_manifest.display()))?;
+    fs::remove_file(&native_manifest).with_context(|| format!("remove {}", native_manifest.display()))?;
+
+    // Build the pinned guest without staging the native workspace or its test fixtures.
+    let mut members = vec!["wamn_inventory/component".into(), "crates/guest".into()];
+    let workspace = manifest["workspace"].as_table_mut()
+        .with_context(|| format!("read the workspace table in {}", guest_manifest.display()))?;
+    let dependencies = workspace.get_mut("dependencies")
+        .and_then(toml::Value::as_table_mut)
+        .with_context(|| format!("read workspace dependencies in {}", guest_manifest.display()))?;
+    dependencies.retain(|name, dependency| {
+        dependency.get("path").is_none()
+            || matches!(name, "wamn-guest" | "wamn-digest" | "wamn-scalar" | "wamn-number-pattern")
+    });
+    for crate_name in ["digest", "scalar", "number-pattern"] {
+        let member = format!("crates/{crate_name}");
+        let from = directory.join(&member);
+        let to = apps.join(&member);
+        fs::rename(&from, &to)
+            .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
+        dependencies[&format!("wamn-{crate_name}")]["path"] = toml::Value::String(member.clone());
+        members.push(toml::Value::String(member));
+    }
+    dependencies.insert("sha2".into(), native["workspace"]["dependencies"]["sha2"].clone());
+    workspace.insert("members".into(), toml::Value::Array(members));
+    let manifest = toml::to_string(&manifest).with_context(|| format!("encode {}", guest_manifest.display()))?;
+    fs::write(&guest_manifest, manifest).with_context(|| format!("write {}", guest_manifest.display()))?;
+
+    let package = apps.join("wamn_inventory");
+    let executable = std::env::current_exe().context("locate xtask for the isolated inventory build")?;
+    let status = Command::new(executable)
+        .arg("build-previous-inventory")
+        .arg(&package)
+        .arg(timestamp.to_string())
+        .env("CARGO_TARGET_DIR", directory.join("cargo-target"))
+        .env("TMPDIR", &directory)
+        .status().await.with_context(|| format!("build {}", package.display()))?;
+    ensure!(status.success(), "build {} exited with {status}", package.display());
+    let _ = staging.keep();
+    eprintln!("Prepared previous inventory at {}", package.display());
+    Ok(package)
+}
+
+pub(super) async fn build_previous_inventory(package: &Path, timestamp: u128) -> Result<()> {
+    let authored = package.join("wamn.k");
+    let mut version = wamn_build::prepare_source(package)
+        .with_context(|| format!("read package {}", package.display()))?
+        .package().version.as_str().parse::<Version>()?;
+    let original = format!("version = \"{version}\"");
+    version.pre = Prerelease::new(&format!("previous-{timestamp}"))?;
+    let source = fs::read_to_string(&authored).with_context(|| format!("read {}", authored.display()))?;
+    ensure!(source.matches(&original).count() == 1, "expected one {original} in {}", authored.display());
+    fs::write(&authored, source.replace(&original, &format!("version = \"{version}\"")))
+        .with_context(|| format!("write {}", authored.display()))?;
+    let output = default_output_root(package);
+    let request = BuildRequest::new(package, &output, DescribeMode::Cached);
+    wamn_build::build_package(&request).await.with_context(|| format!("build {}", package.display()))?;
     Ok(())
 }
 

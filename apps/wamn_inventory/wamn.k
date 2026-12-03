@@ -1,6 +1,7 @@
 import manifest
 
 _package_id = "wamn_inventory"
+_posting_line_maximum = 100
 _stamp_columns = ["created_at", "created_by", "updated_at", "updated_by"]
 _actor_fields = {created_by = {role = "actor"}, updated_by = {role = "actor"}}
 
@@ -240,7 +241,7 @@ manifest.Package {
                 request_id = "request_id"
                 key = "idempotency_key"
                 envelope = {minimum = 1, maximum = 1}
-                line = {minimum = 1, maximum = 100}
+                line = {minimum = 1, maximum = _posting_line_maximum}
                 labels = {
                     "reason_id" = {references = {model = "inv_trx_reason"}}
                     "line[].item_id" = {references = {model = "item"}}
@@ -268,7 +269,7 @@ manifest.Package {
                 request_id = "request_id"
                 key = "idempotency_key"
                 envelope = {minimum = 1, maximum = 1}
-                line = {minimum = 1, maximum = 100}
+                line = {minimum = 1, maximum = _posting_line_maximum}
                 revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
                 labels = {
                     "reason_id" = {references = {model = "inv_trx_reason"}}
@@ -290,7 +291,7 @@ manifest.Package {
                 request_id = "request_id"
                 key = "idempotency_key"
                 envelope = {minimum = 1, maximum = 1}
-                line = {minimum = 1, maximum = 100}
+                line = {minimum = 1, maximum = _posting_line_maximum}
                 revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
                 labels = {
                     "reason_id" = {references = {model = "inv_trx_reason"}}
@@ -313,7 +314,7 @@ manifest.Package {
                 request_id = "request_id"
                 key = "idempotency_key"
                 envelope = {minimum = 1, maximum = 1}
-                line = {minimum = 1, maximum = 100}
+                line = {minimum = 1, maximum = _posting_line_maximum}
                 revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
                 labels = {
                     "reason_id" = {references = {model = "inv_trx_reason"}}
@@ -357,7 +358,7 @@ manifest.Package {
                 request_id = "request_id"
                 key = "idempotency_key"
                 envelope = {minimum = 1, maximum = 1}
-                line = {minimum = 2, maximum = 100}
+                line = {minimum = 2, maximum = _posting_line_maximum}
                 revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
                 labels = {
                     "reason_id" = {references = {model = "inv_trx_reason"}}
@@ -383,6 +384,30 @@ manifest.Package {
                 validate_cursor = {fetch = "one", binds = ["after_cursor"]}
             }
         }
+
+        "inventory.history" = manifest.Projection("inventory.history") {
+            lists = {key_field = "cursor"}
+            statements = {
+                validate_cursor = {fetch = "one", binds = ["inventory_id", "cursor_id"]}
+                history = {fetch = "bounded_list", binds = ["inventory_id", "after_cursor", "previous_page"]}
+            }
+        }
+        "inventory.transaction" = manifest.Projection("inventory.transaction") {
+            lists = {key_field = "id"}
+            statements = {
+                effects = {fetch = "bounded_list", binds = ["transaction_id"]}
+            }
+        }
+        "inventory.trace" = manifest.Projection("inventory.trace") {
+            statements = {
+                neighbors = {
+                    fetch = "bounded_list"
+                    binds = ["inventory_id", "backward", "step_limit", "candidate_limit"]
+                }
+                effects = {fetch = "bounded_list", binds = ["inventory_ids", "effect_limit"]}
+                identities = {fetch = "bounded_list", binds = ["inventory_ids"]}
+            }
+        }
     }
     components = {wamn_inventory = {}}
     routes = {
@@ -394,6 +419,9 @@ manifest.Package {
             "inventory.split" = {id = "inventory-split-http", path = "/inventory/split"}
             "inventory.merge" = {id = "inventory-merge-http", path = "/inventory/merge"}
             "inventory.current" = {id = "inventory-current-http", path = "/inventory/current"}
+            "inventory.history" = {id = "inventory-history-http", path = "/inventory/history"}
+            "inventory.transaction" = {id = "inventory-transaction-http", path = "/inventory/transaction"}
+            "inventory.trace" = {id = "inventory-trace-http", path = "/inventory/trace"}
         }
     }
 }

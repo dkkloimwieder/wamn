@@ -640,6 +640,76 @@ async fn posting_fixture(
     ))
 }
 
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_trace_limits_only_edges_in_the_requested_direction() -> anyhow::Result<()> {
+    let neighbors = inventory_generated_sql("query/inventory/trace/neighbors.sql")?;
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_trace_direction").await?;
+    let [destination, source] = &fixture.stock;
+    const CANDIDATE_LIMIT: i32 = 128;
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let sources: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO inv.inventory
+             (id, item_id, quantity, uom_id, location_id, type_id, status_id,
+              created_at, created_by, updated_at, updated_by)
+         SELECT 'merge-source-' || ordinal, stock.item_id, 0, stock.uom_id, stock.location_id,
+                stock.type_id, stock.status_id, stock.created_at, stock.created_by, stock.updated_at, stock.updated_by
+         FROM inv.inventory AS stock
+         CROSS JOIN generate_series(1, $1::integer) AS fixture(ordinal)
+         WHERE stock.id = $2
+         RETURNING id",
+    )
+    .bind(CANDIDATE_LIMIT + 1)
+    .bind(&source.id)
+    .fetch_all(&mut writer)
+    .await?;
+    sqlx::query(
+        "WITH headers AS (
+             INSERT INTO inv.inv_trx (number, occurred_at, created_at, created_by, updated_at, updated_by)
+             SELECT id, created_at, created_at, created_by, updated_at, updated_by
+             FROM inv.inventory WHERE id = ANY($1::text[])
+             RETURNING id, number, created_at, created_by, updated_at, updated_by
+         )
+         INSERT INTO inv.inv_trx_line (inv_trx_id, line_number, inventory_id, type_id, ref,
+                                       src_quantity, dst_quantity, created_at, created_by, updated_at, updated_by)
+         SELECT header.id, line.number, line.inventory_id, action.id, '1',
+                line.src_quantity, line.dst_quantity, header.created_at, header.created_by, header.updated_at, header.updated_by
+         FROM headers AS header
+         CROSS JOIN LATERAL (VALUES (1, header.number, 2, 0), (2, $2::text, 2, 4))
+             AS line(number, inventory_id, src_quantity, dst_quantity)
+         JOIN inv.inv_trx_line_type AS action ON action.code = 'merge'",
+    )
+    .bind(&sources[..])
+    .bind(&destination.id)
+    .execute(&mut writer)
+    .await?;
+
+    let sources: BTreeSet<_> = sources.iter().map(String::as_str).collect();
+    for (backward, step_limit, candidate_limit, scan_limited, expected_count) in [
+        (false, CANDIDATE_LIMIT, CANDIDATE_LIMIT, true, 0),
+        (false, CANDIDATE_LIMIT, CANDIDATE_LIMIT + 1, false, 0),
+        (true, CANDIDATE_LIMIT, CANDIDATE_LIMIT, true, CANDIDATE_LIMIT),
+        (true, 1, CANDIDATE_LIMIT, true, 2),
+    ] {
+        let adjacent: Vec<(bool, Option<Uuid>, Option<Uuid>, Option<String>)> =
+            sqlx::query_as(AssertSqlSafe(neighbors.as_str()))
+            .bind(&destination.id)
+            .bind(backward)
+            .bind(step_limit)
+            .bind(candidate_limit)
+            .fetch_all(&mut reader)
+            .await?;
+        assert_eq!(adjacent.first().map(|row| row.0), Some(scan_limited));
+        let identities: Vec<_> = adjacent.iter().filter_map(|(_, _, _, id)| id.as_deref()).collect();
+        assert_eq!(identities.len(), usize::try_from(expected_count)?);
+        let distinct: BTreeSet<_> = identities.iter().copied().collect();
+        assert_eq!(distinct.len(), identities.len());
+        assert!(distinct.is_subset(&sources));
+    }
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct PostingPlan {
     #[sqlx(rename = "invalid_field?")]

@@ -9,9 +9,12 @@
 )]
 
 mod current;
+mod history;
 mod open;
 mod posting;
 mod quantity;
+mod trace;
+mod transaction;
 
 mod generated {
     pub(super) mod data {

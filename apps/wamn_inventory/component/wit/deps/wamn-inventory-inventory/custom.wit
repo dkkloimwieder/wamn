@@ -598,3 +598,202 @@ interface merge {
 
   run: async func(ctx: node-context, input: list<merge-item>) -> result<list<merge-outcome>, node-error>;
 }
+
+interface transaction {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type timestamp = string;
+
+  record transaction-request {
+    transaction-id: uuid,
+  }
+
+  record transaction-row {
+    id: uuid,
+    transaction-id: uuid,
+    transaction-number: string,
+    occurred-at: timestamp,
+    created-at: timestamp,
+    reason-id: option<s32>,
+    reason-code: option<string>,
+    reason-name: option<string>,
+    memo: option<string>,
+    inventory-id: string,
+    action-id: s32,
+    action: string,
+    action-name: string,
+    line-number: s32,
+    ref: option<string>,
+    src-quantity: numeric,
+    dst-quantity: numeric,
+    quantity-delta: numeric,
+    src-location-id: option<uuid>,
+    dst-location-id: option<uuid>,
+    src-location-number: option<string>,
+    dst-location-number: option<string>,
+    src-parent-inventory-id: option<string>,
+    dst-parent-inventory-id: option<string>,
+    src-status-id: option<s32>,
+    dst-status-id: option<s32>,
+    src-status-code: option<string>,
+    dst-status-code: option<string>,
+    src-inventory-type-id: option<s32>,
+    dst-inventory-type-id: option<s32>,
+    src-inventory-type-code: option<string>,
+    dst-inventory-type-code: option<string>,
+    src-item-revision-id: option<uuid>,
+    dst-item-revision-id: option<uuid>,
+    src-item-revision: option<string>,
+    dst-item-revision: option<string>,
+    effect-memo: option<string>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant transaction-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record transaction-item {
+    input: result<transaction-request, invalid-input-detail>,
+  }
+
+  record transaction-result {
+    rows: list<transaction-row>,
+  }
+
+  record transaction-outcome {
+    outcome: result<transaction-result, transaction-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<transaction-item>) -> result<list<transaction-outcome>, node-error>;
+}
+
+interface history {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+  use transaction.{transaction-row as ledger-effect};
+
+  record history-request {
+    inventory-id: string,
+    after-cursor: option<string>,
+    before-cursor: option<string>,
+  }
+
+  record history-row {
+    cursor: string,
+    effect: ledger-effect,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant history-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record history-item {
+    input: result<history-request, invalid-input-detail>,
+  }
+
+  record history-result {
+    rows: list<history-row>,
+  }
+
+  record history-outcome {
+    outcome: result<history-result, history-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<history-item>) -> result<list<history-outcome>, node-error>;
+}
+
+interface trace {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+  use transaction.{transaction-row as ledger-effect, uuid, numeric, timestamp};
+
+  enum direction {
+    forward,
+    backward,
+    between,
+  }
+
+  record trace-request {
+    inventory-id: string,
+    direction: direction,
+    target-inventory-id: option<string>,
+    depth: option<s32>,
+  }
+
+  record trace-identity {
+    id: string,
+    item-id: uuid,
+    item-number: string,
+    status-id: s32,
+    status-code: string,
+    quantity: numeric,
+  }
+
+  record trace-edge {
+    transaction-id: uuid,
+    ref: string,
+    source-inventory-id: string,
+    destination-inventory-id: string,
+    source-effect-id: uuid,
+    destination-effect-id: uuid,
+    occurred-at: timestamp,
+    created-at: timestamp,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant trace-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record trace-item {
+    input: result<trace-request, invalid-input-detail>,
+  }
+
+  record trace-result {
+    identities: list<trace-identity>,
+    effects: list<ledger-effect>,
+    edges: list<trace-edge>,
+    truncated: bool,
+  }
+
+  record trace-outcome {
+    outcome: result<trace-result, trace-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<trace-item>) -> result<list<trace-outcome>, node-error>;
+}

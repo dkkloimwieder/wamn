@@ -36,6 +36,9 @@ enum Task {
     NetsuiteLive(netsuite::Args),
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,
+    /// Build the staged inventory source with the child's Cargo target directory.
+    #[command(hide = true)]
+    BuildPreviousInventory { package: PathBuf, timestamp: u128 },
     /// Build, push, and stamp one platform chart.
     BuildPlatform(platform::Args),
     /// Write the two platform UI OpenAPI documents.
@@ -79,6 +82,9 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
         Task::PrepareTests => prepare_tests::run(&root).await,
+        Task::BuildPreviousInventory { package, timestamp } => {
+            prepare_tests::build_previous_inventory(&package, timestamp).await
+        }
         Task::BuildPlatform(args) => platform::run(args, registry_auth_file).await,
         Task::PlatformUiOpenapi => platform::write_ui_openapi(&root),
         Task::RequireTestResult(args) => process::require(&std::env::current_dir()?, &args).await,
