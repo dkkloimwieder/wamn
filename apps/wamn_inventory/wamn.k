@@ -329,6 +329,50 @@ manifest.Package {
                 }
             }
         }
+        "inventory.split" = manifest.Command("inventory.split") {
+            transaction = "explicit_per_input"
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+                envelope = {minimum = 1, maximum = 1}
+                revision_guards = {"expected_row_version" = "inventory_id"}
+                labels = {
+                    "reason_id" = {references = {model = "inv_trx_reason"}}
+                    "inventory_id" = {references = {model = "inventory"}}
+                }
+            }
+            statements = {
+                plan = {fetch = "one", binds = ["inventory_id", "expected_row_version", "split_quantity", "reason_id"]}
+                post = {
+                    fetch = "bounded_list"
+                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes", "inventory_number"]
+                }
+            }
+        }
+        "inventory.merge" = manifest.Command("inventory.merge") {
+            transaction = "explicit_per_input"
+            idempotent_by = "claim"
+            input: {
+                request_id = "request_id"
+                key = "idempotency_key"
+                envelope = {minimum = 1, maximum = 1}
+                line = {minimum = 2, maximum = 100}
+                revision_guards = {"line[].expected_row_version" = "line[].inventory_id"}
+                labels = {
+                    "reason_id" = {references = {model = "inv_trx_reason"}}
+                    "dst_inventory_id" = {references = {model = "inventory"}}
+                    "line[].inventory_id" = {references = {model = "inventory"}}
+                }
+            }
+            statements = {
+                plan = {fetch = "one", binds = ["requested_lines", "reason_id", "dst_inventory_id"]}
+                post = {
+                    fetch = "bounded_list"
+                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                }
+            }
+        }
         "inventory.current" = manifest.Projection("inventory.current") {
             lists = {key_field = "id"}
             statements = {
@@ -347,6 +391,8 @@ manifest.Package {
             "inventory.adjust" = {id = "inventory-adjust-http", path = "/inventory/adjust"}
             "inventory.move" = {id = "inventory-move-http", path = "/inventory/move"}
             "inventory.status_change" = {id = "inventory-status-change-http", path = "/inventory/status-change"}
+            "inventory.split" = {id = "inventory-split-http", path = "/inventory/split"}
+            "inventory.merge" = {id = "inventory-merge-http", path = "/inventory/merge"}
             "inventory.current" = {id = "inventory-current-http", path = "/inventory/current"}
         }
     }

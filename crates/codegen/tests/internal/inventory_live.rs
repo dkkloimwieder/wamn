@@ -581,7 +581,9 @@ async fn posting_fixture(
         .execute(&mut writer)
         .await?;
     sqlx::raw_sql(
-        "UPDATE inv.inventory_status SET adjust = true, move = true, status_change = true WHERE code = 'a1';
+        "UPDATE inv.inventory_status
+         SET adjust = true, move = true, status_change = true, split = true, merge = true
+         WHERE code = 'a1';
          UPDATE inv.inventory SET quantity = 2;
          INSERT INTO inv.inventory (id, item_id, item_revision_id, quantity, uom_id, location_id,
                                     type_id, status_id, created_at, created_by, updated_at, updated_by)
@@ -644,6 +646,12 @@ struct PostingPlan {
     invalid_field: Option<String>,
     #[sqlx(rename = "changes?")]
     changes: Option<Value>,
+    #[sqlx(rename = "stale_id?")]
+    stale_id: Option<String>,
+    #[sqlx(rename = "expected_row_version?")]
+    expected_row_version: Option<i32>,
+    #[sqlx(rename = "observed_row_version?")]
+    observed_row_version: Option<i32>,
 }
 
 async fn plan_posting(
@@ -814,6 +822,81 @@ async fn inventory_move_reads_destination_after_waiting_for_update() -> anyhow::
         plan.invalid_field.as_deref(),
         Some("value.line[].dst_location_id")
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_split_reads_source_revision_after_waiting_for_update() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_split_wait").await?;
+    let source = &fixture.stock[0];
+    let sql = inventory_generated_sql("command/inventory/split/plan.sql")?;
+
+    assert_posting_reads_committed_revision(&database, &mut reader, source, async |planner| {
+        sqlx::query_as(AssertSqlSafe(sql))
+            .bind(&source.id)
+            .bind(source.row_version)
+            .bind(1_i32)
+            .bind(fixture.reason)
+            .fetch_one(planner)
+            .await
+            .context("run the split posting plan")
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn inventory_merge_reads_participant_revision_after_waiting_for_update() -> anyhow::Result<()> {
+    let server = start_postgres().await?;
+    let (database, fixture, mut reader) = posting_fixture(&server, "inventory_merge_wait").await?;
+    let [destination, source] = &fixture.stock;
+    let sql = inventory_generated_sql("command/inventory/merge/plan.sql")?;
+    let lines = json!([source, destination].map(|stock| {
+        json!({"inventory_id": stock.id, "expected_row_version": stock.row_version})
+    }));
+
+    assert_posting_reads_committed_revision(&database, &mut reader, source, async |planner| {
+        sqlx::query_as(AssertSqlSafe(sql))
+            .bind(lines)
+            .bind(fixture.reason)
+            .bind(&destination.id)
+            .fetch_one(planner)
+            .await
+            .context("run the merge posting plan")
+    })
+    .await
+}
+
+async fn assert_posting_reads_committed_revision(
+    database: &url::Url,
+    reader: &mut PgConnection,
+    stock: &PostingStock,
+    plan: impl AsyncFnOnce(&mut PgConnection) -> anyhow::Result<PostingPlan>,
+) -> anyhow::Result<()> {
+    let (mut writer, blocker_pid) = posting_session(database).await?;
+    let (mut planner, planner_pid) = posting_session(database).await?;
+    let mut blocker = writer.begin().await?;
+    let observed_revision: i32 = sqlx::query_scalar(
+        "UPDATE inv.inventory
+         SET quantity = quantity + 1, row_version = row_version + 1
+         WHERE id = $1
+         RETURNING row_version",
+    )
+    .bind(&stock.id)
+    .fetch_one(&mut *blocker)
+    .await?;
+    let (result, ()) = tokio::try_join!(plan(&mut planner), async {
+        wait_for_posting_lock(reader, planner_pid, blocker_pid).await?;
+        blocker.commit().await?;
+        anyhow::Ok(())
+    })?;
+    assert_eq!(result.stale_id.as_deref(), Some(stock.id.as_str()));
+    assert_eq!(result.expected_row_version, Some(stock.row_version));
+    assert_eq!(result.observed_row_version, Some(observed_revision));
+    assert_eq!(result.invalid_field, None);
+    assert_eq!(result.changes, None);
     Ok(())
 }
 

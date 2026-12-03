@@ -424,3 +424,177 @@ interface status-change {
 
   run: async func(ctx: node-context, input: list<status-change-item>) -> result<list<status-change-outcome>, node-error>;
 }
+
+interface split {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record split-request {
+    idempotency-key: string,
+    occurred-at: timestamp,
+    reason-id: option<s32>,
+    memo: option<string>,
+    inventory-id: string,
+    expected-row-version: revision,
+    split-quantity: numeric,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    id: string,
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  record unique-violation-detail {
+    constraint: string,
+  }
+
+  variant split-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+    unique-violation(unique-violation-detail),
+  }
+
+  record split-item {
+    request-id: string,
+    input: result<split-request, invalid-input-detail>,
+  }
+
+  record changed-inventory {
+    id: string,
+    item-id: uuid,
+    item-revision-id: option<uuid>,
+    location-id: uuid,
+    type-id: s32,
+    status-id: s32,
+    quantity: numeric,
+    uom-id: uuid,
+    row-version: revision,
+  }
+
+  record split-result {
+    transaction-id: uuid,
+    transaction-number: string,
+    inventory: list<changed-inventory>,
+  }
+
+  record split-outcome {
+    request-id: string,
+    outcome: result<split-result, split-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<split-item>) -> result<list<split-outcome>, node-error>;
+}
+
+interface merge {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type numeric = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record merge-line {
+    inventory-id: string,
+    expected-row-version: revision,
+  }
+
+  record merge-request {
+    idempotency-key: string,
+    occurred-at: timestamp,
+    reason-id: option<s32>,
+    memo: option<string>,
+    dst-inventory-id: string,
+    line: list<merge-line>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    id: string,
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  record unique-violation-detail {
+    constraint: string,
+  }
+
+  variant merge-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+    unique-violation(unique-violation-detail),
+  }
+
+  record merge-item {
+    request-id: string,
+    input: result<merge-request, invalid-input-detail>,
+  }
+
+  record changed-inventory {
+    id: string,
+    item-id: uuid,
+    item-revision-id: option<uuid>,
+    location-id: uuid,
+    type-id: s32,
+    status-id: s32,
+    quantity: numeric,
+    uom-id: uuid,
+    row-version: revision,
+  }
+
+  record merge-result {
+    transaction-id: uuid,
+    transaction-number: string,
+    inventory: list<changed-inventory>,
+  }
+
+  record merge-outcome {
+    request-id: string,
+    outcome: result<merge-result, merge-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<merge-item>) -> result<list<merge-outcome>, node-error>;
+}

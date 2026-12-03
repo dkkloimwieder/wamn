@@ -20,6 +20,8 @@ const CURRENT: &str = "/inventory/current";
 const ADJUST: &str = "/inventory/adjust";
 const MOVE: &str = "/inventory/move";
 const STATUS_CHANGE: &str = "/inventory/status-change";
+const SPLIT: &str = "/inventory/split";
+const MERGE: &str = "/inventory/merge";
 const PAST: &str = "2020-01-02T03:04:05Z";
 const FUTURE: &str = "2999-01-02T03:04:05Z";
 
@@ -101,6 +103,19 @@ common::journey! {
         let pattern = parse(field(&manifest["sequences"][sequence], "pattern")?)?;
         let (counter, issued_value) = counter_value(&pattern, future_id)?;
         let path = set_counter.path().context("number_counter.set path")?;
+        let mut database = app.env.observe().await?;
+        let next: i64 = sqlx::query_scalar(
+            "SELECT counter.value
+             FROM platform.number_sequence AS sequence
+             JOIN platform.number_counter AS counter ON counter.sequence_id = sequence.id
+             WHERE sequence.app = $1 AND sequence.name = $2 AND counter.counter = $3
+               AND counter.key_value = ''",
+        )
+        .bind(APP)
+        .bind(sequence)
+        .bind(counter.name())
+        .fetch_one(&mut database.connection)
+        .await?;
         let mut set_request = json!({
             "request_id": "reuse\0-inventory-counter",
             "value": {
@@ -122,7 +137,6 @@ common::journey! {
 
         let postings = [(&first, PAST), (&future, FUTURE)];
         let actor = app.caller().to_string();
-        let mut database = app.env.observe().await?;
         let inventory = &manifest["models"]["inventory"];
         let constraint: String = sqlx::query_scalar(
             "SELECT conname::text FROM pg_catalog.pg_constraint
@@ -144,6 +158,13 @@ common::journey! {
         .await?;
         assert!(!logged, "the out-of-range opening cannot leave a write log entry");
         assert_sequence_numbers(&mut database, &manifest, &postings, &ids).await?;
+        success(routes.post(path, json!({
+            "request_id": "resume-inventory-counter",
+            "value": {
+                "app": APP, "sequence": sequence, "counter": counter.name(),
+                "key": "", "value": next,
+            },
+        })).await?)?;
 
         let sort_field = manifest["compiled_operations"]["inventory.query"]["input"]["pagination"]["default_sort"]["field"]
             .as_str().context("inventory query default sort field")?;
@@ -160,7 +181,7 @@ common::journey! {
         assert_eq!(status, 200);
         refusal(&answer[0], "invalid_input", "cursor");
 
-        exercise_postings(routes, &mut database, &actor, &master, &first, &future, future_stock).await?;
+        exercise_postings(routes, &mut database, &actor, &master, [&first, &future], future_stock, (&pattern, &ids)).await?;
 
         let operation = common::fixture_operation_tokens(&source)?("inventory.current")?;
         let reference = sealed_operation_reference(operation.as_str());
@@ -482,9 +503,9 @@ async fn exercise_postings(
     database: &mut Observed,
     actor: &str,
     master: &StockInputs,
-    open: &Value,
-    future: &Value,
+    [open, future]: [&Value; 2],
     unchanged: &Value,
+    inventory_numbers: (&Pattern, &BTreeSet<&str>),
 ) -> anyhow::Result<()> {
     let [one, two, ..] = rows(open, "inventory")? else {
         anyhow::bail!("the opening needs two identities");
@@ -608,7 +629,10 @@ async fn exercise_postings(
     ]);
     refusal(&routes.post(MOVE, inactive_move).await?, "invalid_input", "value.line[].dst_location_id");
 
-    let targets = [[json!("7.25"), json!("8.25")], [json!("9.25"), json!("10.25")]];
+    let targets = [
+        [json!("10.000000000000000000001"), json!("8.25")],
+        [json!("20.000000000000000000001"), json!("10.25")],
+    ];
     let forward = posting_input("pair-forward", reason, &[
         posting_line(updated, "target_quantity", &targets[0][0]),
         posting_line(unchanged, "target_quantity", &targets[0][1]),
@@ -631,7 +655,25 @@ async fn exercise_postings(
         (updated, json!({"quantity": targets[winner_index][0]})),
         (unchanged, json!({"quantity": targets[winner_index][1]})),
     ]).await?;
+    let adjusted_pair = rows(&pair, "inventory")?.iter()
+        .map(|row| Ok((field(row, "id")?, row)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    let adjusted_ids: Vec<_> = adjusted_pair.keys().copied().collect();
+    assert_stored_inventory(database, &adjusted_pair, Some(&adjusted_ids), &BTreeSet::new()).await?;
 
+    let merge_reason = lookup_id(routes, "inv_trx_reason", "consolidation").await?;
+    let [split, second_split, incompatible, merge, after_merge] = exercise_split_merge(
+        routes,
+        database,
+        master,
+        &merge_reason,
+        posting_row(&pair, updated)?,
+        [
+            ["6.666666666666666666668", "5.666666666666666666668"],
+            ["16.666666666666666666668", "15.666666666666666666668"],
+        ][winner_index],
+        inventory_numbers,
+    ).await?;
     let postings = [
         (open, PAST, reason),
         (future, FUTURE, reason),
@@ -639,9 +681,221 @@ async fn exercise_postings(
         (&changed_status, PAST, reason),
         (&adjusted, PAST, reason),
         (&pair, PAST, reason),
+        (&split, PAST, None),
+        (&second_split, PAST, None),
+        (&incompatible, PAST, reason),
+        (&merge, PAST, Some(&merge_reason)),
+        (&after_merge, PAST, None),
     ];
     assert_headers(database, actor, &postings).await?;
-    assert_reconciled(database, &postings).await
+    assert_reconciled(database, &postings, &[&merge, &after_merge]).await
+}
+
+async fn exercise_split_merge(
+    routes: &Routes,
+    database: &mut Observed,
+    master: &StockInputs,
+    merge_reason: &Value,
+    source: &Value,
+    remaining: [&str; 2],
+    (pattern, opening_ids): (&Pattern, &BTreeSet<&str>),
+) -> anyhow::Result<[Value; 5]> {
+    const SPLIT_QUANTITY: &str = "3.333333333333333333333";
+
+    let mut issued_ids = opening_ids.clone();
+    let original_quantity = field(source, "quantity")?;
+    for (index, quantity) in ["0", "-1", "NaN", "Infinity", "invalid", original_quantity, "100"]
+        .into_iter().enumerate()
+    {
+        let request = split_input(&format!("split-quantity-{index}"), source, quantity);
+        refusal(&routes.post(SPLIT, request).await?, "invalid_input", "value.split_quantity");
+    }
+    let mut unknown_reason = split_input("split-unknown-reason", source, SPLIT_QUANTITY);
+    unknown_reason["value"]["reason_id"] = master.unknown_reason.clone();
+    refusal(&routes.post(SPLIT, unknown_reason).await?, "invalid_input", "value.reason_id");
+
+    let first_request = split_input("split-first", source, SPLIT_QUANTITY);
+    let second_request = split_input("split-second", source, SPLIT_QUANTITY);
+    let (first, second) = tokio::try_join!(
+        routes.post(SPLIT, first_request.clone()),
+        routes.post(SPLIT, second_request.clone()),
+    )?;
+    let (split, refused, split_winner) = if first.get("value").is_some() {
+        (success(first)?, second, first_request)
+    } else {
+        (success(second)?, first, second_request)
+    };
+    let split_source = posting_row(&split, source)?;
+    assert_stale(&refused, split_source, &source["row_version"]);
+    let first_new = assert_split(database, &split, source, remaining[0], SPLIT_QUANTITY, pattern, &mut issued_ids).await?;
+
+    let request = split_input("split-again", split_source, "1");
+    let second_split = success(routes.post(SPLIT, request).await?)?;
+    let second_new = assert_split(database, &second_split, split_source, remaining[1], "1", pattern, &mut issued_ids).await?;
+    let destination = posting_row(&second_split, split_source)?;
+    let participants = [destination, second_new, first_new];
+
+    let request = merge_input("merge-one-line", destination, &[destination], None);
+    refusal(&routes.post(MERGE, request).await?, "invalid_input", "value.line[]");
+
+    for (key, selector, lines, field) in [
+        ("merge-missing", destination, [first_new, second_new], "value.dst_inventory_id"),
+        ("merge-duplicate", destination, [destination, destination], "value.line[].inventory_id"),
+    ] {
+        let request = merge_input(key, selector, &lines, None);
+        refusal(&routes.post(MERGE, request).await?, "invalid_input", field);
+    }
+    let incompatible = exercise_merge_mismatches(routes, destination, &master.reason).await?;
+    for row in rows(&incompatible, "inventory")? {
+        let id = field(row, "id")?;
+        assert!(issued_ids.insert(id), "opening reused inventory identity {id}");
+    }
+    let request = merge_input("merge-unknown-reason", destination, &participants, Some(&master.unknown_reason));
+    refusal(&routes.post(MERGE, request).await?, "invalid_input", "value.reason_id");
+    for (index, participant) in participants.iter().enumerate() {
+        let mut request = merge_input(&format!("merge-stale-{index}"), destination, &participants, None);
+        let stale = json!(revision(participant)? + 1);
+        request["value"]["line"][index]["expected_row_version"] = stale.clone();
+        assert_stale(&routes.post(MERGE, request).await?, participant, &stale);
+    }
+
+    let mut reversed = participants;
+    reversed.reverse();
+    let forward = merge_input("merge-forward", destination, &participants, Some(merge_reason));
+    let reverse = merge_input("merge-reverse", destination, &reversed, Some(merge_reason));
+    let (first, second) = tokio::try_join!(
+        routes.post(MERGE, forward.clone()),
+        routes.post(MERGE, reverse.clone()),
+    )?;
+    let (merge, refused, merge_winner) = if first.get("value").is_some() {
+        (success(first)?, second, forward)
+    } else {
+        (success(second)?, first, reverse)
+    };
+    let stale = participants.iter()
+        .find(|row| row["id"] == refused["error"]["detail"]["id"])
+        .with_context(|| format!("the refused merge must name a participant: {refused}"))?;
+    assert_stale(&refused, posting_row(&merge, stale)?, &stale["row_version"]);
+
+    let expected: Vec<_> = participants.iter().map(|&row| {
+        let change = if row["id"] == destination["id"] {
+            json!({"quantity": original_quantity})
+        } else {
+            json!({"quantity": "0", "status_id": master.closed_status})
+        };
+        (row, change)
+    }).collect();
+    assert_posting(database, &merge, "merge", &expected).await?;
+    assert_posting_replay(routes, database, SPLIT, split_winner, &split).await?;
+    let merged_destination = posting_row(&merge, destination)?;
+    assert_ne!(merged_destination["status_id"], master.closed_status);
+    for prior in [first_new, second_new] {
+        let closed = posting_row(&merge, prior)?;
+        let stored = read_stock(routes, closed).await?;
+        assert_eq!(stored["id"], closed["id"]);
+        assert_eq!(stored["status_code"], "closed");
+        assert_eq!(decimal_value(field(&stored, "quantity")?), "0");
+    }
+
+    let closed = posting_row(&merge, first_new)?;
+    let request = split_input("split-closed", closed, "1");
+    refusal(&routes.post(SPLIT, request).await?, "invalid_input", "value.inventory_id");
+    for (key, selector) in [("merge-closed-destination", closed), ("merge-closed-source", merged_destination)] {
+        let request = merge_input(key, selector, &[merged_destination, closed], None);
+        refusal(&routes.post(MERGE, request).await?, "invalid_input", "value.line[].inventory_id");
+    }
+    let request = split_input("split-after-merge", merged_destination, SPLIT_QUANTITY);
+    let after_merge = success(routes.post(SPLIT, request).await?)?;
+    assert_split(database, &after_merge, merged_destination, remaining[0], SPLIT_QUANTITY, pattern, &mut issued_ids).await?;
+    assert_posting_replay(routes, database, MERGE, merge_winner, &merge).await?;
+    Ok([split, second_split, incompatible, merge, after_merge])
+}
+
+async fn exercise_merge_mismatches(
+    routes: &Routes,
+    destination: &Value,
+    reason: &Value,
+) -> anyhow::Result<Value> {
+    let location = read_value(routes, "/location/get", &json!({"id": destination["location_id"]})).await?;
+    let alternate = create(routes, "location", json!({
+        "facility_id": location["facility_id"], "status_id": location["status_id"],
+        "type_id": location["type_id"], "number": "A03",
+    })).await?;
+    let active = lookup_id(routes, "inventory_status", "active").await?;
+    let cases = [
+        ("merge-different-location", "location_id", &alternate["id"]),
+        ("merge-different-status", "status_id", &active),
+    ];
+    let lines = cases.map(|(_, attribute, value)| {
+        let mut line = json!({
+            "item_id": destination["item_id"], "item_revision_id": destination["item_revision_id"],
+            "location_id": destination["location_id"], "status_id": destination["status_id"],
+            "type_id": destination["type_id"], "quantity": destination["quantity"],
+        });
+        line[attribute] = value.clone();
+        line
+    });
+    let opening = success(routes.post(OPEN, open_request("merge-mismatch-stock", PAST, reason, &lines)).await?)?;
+    let opened = rows(&opening, "inventory")?;
+    assert_eq!(opened.len(), lines.len());
+    for (key, attribute, value) in cases {
+        assert_ne!(&destination[attribute], value, "{attribute} must differ from the destination");
+        let candidate = opened.iter().find(|row| &row[attribute] == value)
+            .with_context(|| format!("no merge participant with {attribute} {value}"))?;
+        let mut expected = destination.clone();
+        expected[attribute] = value.clone();
+        expected["id"] = candidate["id"].clone();
+        expected["row_version"] = json!(1);
+        assert_decimal_quantity(candidate, field(destination, "quantity")?)?;
+        expected["quantity"] = candidate["quantity"].clone();
+        assert_eq!(candidate, &expected);
+
+        let request = merge_input(key, destination, &[destination, candidate], None);
+        refusal(&routes.post(MERGE, request).await?, "invalid_input", "value.line[].inventory_id");
+    }
+    Ok(opening)
+}
+
+async fn assert_posting_replay(
+    routes: &Routes,
+    database: &mut Observed,
+    path: &str,
+    mut request: Value,
+    original: &Value,
+) -> anyhow::Result<()> {
+    let before = posting_counts(database).await?;
+    let transaction_id = field(original, "transaction_id")?;
+    let effects = stored_effects(database, transaction_id).await?;
+    let request_id = field(&request, "request_id")?;
+    let mut retry = request.clone();
+    retry["request_id"] = json!(format!("{request_id}-replay"));
+    let changed_request_id = format!("{request_id}-changed-intent");
+    let replay = success(routes.post(path, retry).await?)?;
+    assert_eq!(&replay, original, "{path} replay returns the original posting");
+    assert_eq!(posting_counts(database).await?, before, "{path} replay adds no header or identity");
+    assert_eq!(stored_effects(database, transaction_id).await?, effects, "{path} replay preserves effects");
+
+    request["request_id"] = json!(changed_request_id);
+    request["value"]["memo"] = json!("Changed intent");
+    refusal(&routes.post(path, request).await?, "idempotency_conflict", "value.idempotency_key");
+    assert_eq!(stored_effects(database, transaction_id).await?, effects, "{path} changed intent preserves effects");
+    Ok(())
+}
+
+async fn stored_effects(database: &mut Observed, transaction_id: &str) -> anyhow::Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_jsonb(effect) || jsonb_build_object(
+                    'src_quantity', effect.src_quantity::text, 'dst_quantity', effect.dst_quantity::text)
+         FROM inv.inv_trx_line AS effect
+         WHERE effect.inv_trx_id = $1::text::uuid
+         ORDER BY effect.line_number",
+    ).bind(transaction_id).fetch_all(&mut database.connection).await?)
+}
+
+async fn posting_counts(database: &mut Observed) -> anyhow::Result<(i64, i64)> {
+    Ok(sqlx::query_as("SELECT (SELECT count(*) FROM inv.inv_trx), (SELECT count(*) FROM inv.inventory)")
+        .fetch_one(&mut database.connection)
+        .await?)
 }
 
 async fn exercise_location_update(routes: &Routes, location: &Value) -> anyhow::Result<()> {
@@ -693,6 +947,22 @@ fn posting_line(stock: &Value, field: &str, value: &Value) -> Value {
     json!({"inventory_id": stock["id"], "expected_row_version": stock["row_version"], field: value})
 }
 
+fn split_input(key: &str, stock: &Value, quantity: &str) -> Value {
+    json!({"request_id": key, "value": {
+        "idempotency_key": key, "occurred_at": PAST, "inventory_id": stock["id"],
+        "expected_row_version": stock["row_version"], "split_quantity": quantity,
+    }})
+}
+
+fn merge_input(key: &str, destination: &Value, participants: &[&Value], reason: Option<&Value>) -> Value {
+    let lines: Vec<_> = participants.iter().map(|row| {
+        json!({"inventory_id": row["id"], "expected_row_version": row["row_version"]})
+    }).collect();
+    let mut input = posting_input(key, reason, &lines);
+    input["value"]["dst_inventory_id"] = destination["id"].clone();
+    input
+}
+
 fn revision(stock: &Value) -> anyhow::Result<i64> {
     stock["row_version"].as_i64().context("inventory row version")
 }
@@ -725,34 +995,127 @@ async fn assert_posting(
     expected: &[(&Value, Value)],
 ) -> anyhow::Result<()> {
     assert_eq!(rows(result, "inventory")?.len(), expected.len());
-    let ledger = sqlx::query(
-        "SELECT effect.inventory_id, effect_type.code, effect.ref,
-                jsonb_build_object('quantity', effect.src_quantity::text, 'status_id', effect.src_status_id,
-                    'location_id', effect.src_location_id, 'type_id', effect.src_inventory_type_id,
-                    'item_revision_id', effect.src_item_revision_id) AS before,
-                jsonb_build_object('quantity', effect.dst_quantity::text, 'status_id', effect.dst_status_id,
-                    'location_id', effect.dst_location_id, 'type_id', effect.dst_inventory_type_id,
-                    'item_revision_id', effect.dst_item_revision_id) AS after
-         FROM inv.inv_trx_line AS effect
-         JOIN inv.inv_trx_line_type AS effect_type ON effect_type.id = effect.type_id
-         WHERE effect.inv_trx_id = $1::text::uuid",
-    ).bind(field(result, "transaction_id")?).fetch_all(&mut database.connection).await?;
-    assert_eq!(ledger.len(), expected.len());
+    let mut effects = Vec::with_capacity(expected.len());
     for (before, changes) in expected {
         let after = posting_row(result, before)?;
-        let id = field(before, "id")?;
         let mut expected_state = before.as_object().context("prior inventory state")?.clone();
         expected_state.extend(changes.as_object().context("inventory changes")?.clone());
         expected_state.insert("row_version".into(), json!(revision(before)? + 1));
-        assert_eq!(after.as_object().context("result inventory state")?, &expected_state, "state for {id}");
+        if effect == "merge" {
+            let quantity = expected_state.get("quantity").and_then(Value::as_str).context("expected quantity")?;
+            assert_decimal_quantity(after, quantity)?;
+            expected_state.insert("quantity".into(), after["quantity"].clone());
+        }
+        assert_eq!(after.as_object().context("result inventory state")?, &expected_state, "state for {}", before["id"]);
+        effects.push((Some(*before), after));
+    }
+    assert_effects(database, result, effect, &effects).await
+}
+
+fn decimal_value(quantity: &str) -> &str {
+    if quantity.contains('.') {
+        quantity.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        quantity
+    }
+}
+
+fn assert_decimal_quantity(row: &Value, expected: &str) -> anyhow::Result<()> {
+    assert_eq!(decimal_value(field(row, "quantity")?), decimal_value(expected), "quantity for {}", row["id"]);
+    Ok(())
+}
+
+async fn assert_split<'a>(
+    database: &mut Observed,
+    result: &'a Value,
+    source: &Value,
+    remaining: &str,
+    split_quantity: &str,
+    pattern: &Pattern,
+    issued_ids: &mut BTreeSet<&'a str>,
+) -> anyhow::Result<&'a Value> {
+    let inventory = rows(result, "inventory")?;
+    assert_eq!(inventory.len(), 2);
+    let updated = posting_row(result, source)?;
+    let opened = inventory.iter().find(|row| row["id"] != source["id"]).context("new split identity")?;
+    let id = field(opened, "id")?;
+    counter_value(pattern, id)?;
+    assert!(issued_ids.insert(id), "split reused inventory identity {id}");
+    let mut expected = source.clone();
+    expected["row_version"] = json!(revision(source)? + 1);
+    assert_decimal_quantity(updated, remaining)?;
+    expected["quantity"] = updated["quantity"].clone();
+    assert_eq!(updated, &expected);
+    expected["id"] = opened["id"].clone();
+    expected["row_version"] = json!(1);
+    assert_decimal_quantity(opened, split_quantity)?;
+    expected["quantity"] = opened["quantity"].clone();
+    assert_eq!(opened, &expected);
+    assert_effects(database, result, "split", &[(Some(source), updated), (None, opened)]).await?;
+    Ok(opened)
+}
+
+async fn assert_effects(
+    database: &mut Observed,
+    result: &Value,
+    effect: &str,
+    expected: &[(Option<&Value>, &Value)],
+) -> anyhow::Result<()> {
+    let ledger = sqlx::query(
+        "SELECT effect.inventory_id, effect_type.code, effect.ref,
+                sign(effect.dst_quantity - effect.src_quantity)::integer AS direction,
+                sum(effect.dst_quantity - effect.src_quantity) OVER () = 0 AS conserved,
+                stock.row_version,
+                CASE WHEN effect_type.code IN ('split', 'merge') THEN
+                    stock.quantity = effect.dst_quantity
+                    AND stock.quantity = (SELECT sum(history.dst_quantity - history.src_quantity)
+                        FROM inv.inv_trx_line AS history WHERE history.inventory_id = stock.id)
+                END AS reconciles,
+                jsonb_build_object('quantity', effect.src_quantity::text, 'status_id', effect.src_status_id,
+                    'location_id', effect.src_location_id, 'type_id', effect.src_inventory_type_id,
+                    'parent_inventory_id', effect.src_parent_inventory_id,
+                    'item_revision_id', effect.src_item_revision_id) AS before,
+                jsonb_build_object('quantity', effect.dst_quantity::text, 'status_id', effect.dst_status_id,
+                    'location_id', effect.dst_location_id, 'type_id', effect.dst_inventory_type_id,
+                    'parent_inventory_id', effect.dst_parent_inventory_id,
+                    'item_revision_id', effect.dst_item_revision_id) AS after
+         FROM inv.inv_trx_line AS effect
+         JOIN inv.inv_trx_line_type AS effect_type ON effect_type.id = effect.type_id
+         JOIN inv.inventory AS stock ON stock.id = effect.inventory_id
+         WHERE effect.inv_trx_id = $1::text::uuid",
+    ).bind(field(result, "transaction_id")?).fetch_all(&mut database.connection).await?;
+    assert_eq!(ledger.len(), expected.len());
+    let opening = json!({"quantity": "0"});
+    let grouped = matches!(effect, "split" | "merge");
+    for (before, changes) in expected {
+        let id = field(changes, "id")?;
         let stored = ledger.iter().find(|row| row.get::<&str, _>("inventory_id") == id)
             .with_context(|| format!("no stored {effect} effect for {id}"))?;
         assert_eq!(stored.get::<&str, _>("code"), effect);
-        assert_eq!(stored.get::<Option<&str>, _>("ref"), None);
-        for (column, expected_state) in [("before", before), ("after", &after)] {
+        assert_eq!(stored.get::<Option<&str>, _>("ref"), grouped.then_some("1"));
+        if grouped {
+            let gains_stock = if effect == "split" {
+                before.is_none()
+            } else {
+                decimal_value(field(changes, "quantity")?) != "0"
+            };
+            assert_eq!(stored.get::<i32, _>("direction"), if gains_stock { 1 } else { -1 });
+            assert!(stored.get::<bool, _>("conserved"), "{effect} must conserve quantity");
+            assert_eq!(i64::from(stored.get::<i32, _>("row_version")), revision(changes)?);
+            assert!(stored.get::<bool, _>("reconciles"), "{effect} quantity and ledger differ for {id}");
+        }
+        for (column, expected_state) in [("before", before.unwrap_or(&opening)), ("after", *changes)] {
             let state: Value = stored.try_get(column)?;
             for (name, value) in state.as_object().context("stored effect state")? {
-                assert_eq!(value, &expected_state[name], "{column} {name} for {id}");
+                if grouped && name == "quantity" {
+                    assert_eq!(
+                        decimal_value(field(&state, name)?),
+                        decimal_value(field(expected_state, name)?),
+                        "{column} {name} for {id}"
+                    );
+                } else {
+                    assert_eq!(value, &expected_state[name], "{column} {name} for {id}");
+                }
             }
         }
     }
@@ -762,27 +1125,54 @@ async fn assert_posting(
 async fn assert_reconciled(
     database: &mut Observed,
     postings: &[(&Value, &str, Option<&Value>)],
+    decimal_postings: &[&Value],
 ) -> anyhow::Result<()> {
+    let mut decimal_ids = BTreeSet::new();
+    for posting in decimal_postings {
+        for row in rows(posting, "inventory")? {
+            decimal_ids.insert(field(row, "id")?);
+        }
+    }
     let mut expected = BTreeMap::new();
     for (posting, _, _) in postings {
         for row in rows(posting, "inventory")? {
             expected.insert(field(row, "id")?, row);
         }
     }
+    assert_stored_inventory(database, &expected, None, &decimal_ids).await
+}
+
+async fn assert_stored_inventory(
+    database: &mut Observed,
+    expected: &BTreeMap<&str, &Value>,
+    selected_ids: Option<&[&str]>,
+    decimal_ids: &BTreeSet<&str>,
+) -> anyhow::Result<()> {
     let stored = sqlx::query(
-        "SELECT stock.id, stock.row_version, stock.quantity::text, stock.status_id, stock.location_id::text,
+        "SELECT stock.id,
+                to_jsonb(stock) || jsonb_build_object('quantity', stock.quantity::text) AS state,
                 stock.quantity = (SELECT sum(effect.dst_quantity - effect.src_quantity)
                     FROM inv.inv_trx_line AS effect WHERE effect.inventory_id = stock.id) AS reconciles
-         FROM inv.inventory AS stock",
-    ).fetch_all(&mut database.connection).await?;
+         FROM inv.inventory AS stock
+         WHERE $1::text[] IS NULL OR stock.id = ANY($1::text[])",
+    ).bind(selected_ids).fetch_all(&mut database.connection).await?;
     assert_eq!(stored.len(), expected.len());
     for row in stored {
         let id: &str = row.try_get("id")?;
         let state = expected.get(id).with_context(|| format!("unexpected inventory id {id}"))?;
-        assert_eq!(i64::from(row.try_get::<i32, _>("row_version")?), revision(state)?);
-        assert_eq!(row.try_get::<&str, _>("quantity")?, field(state, "quantity")?);
-        assert_eq!(json!(row.try_get::<i32, _>("status_id")?), state["status_id"]);
-        assert_eq!(row.try_get::<&str, _>("location_id")?, field(state, "location_id")?);
+        let stored_state: Value = row.try_get("state")?;
+        let stored_quantity = field(&stored_state, "quantity")?;
+        let expected_quantity = field(state, "quantity")?;
+        if decimal_ids.contains(id) {
+            assert_eq!(decimal_value(stored_quantity), decimal_value(expected_quantity), "quantity for {id}");
+        } else {
+            assert_eq!(stored_quantity, expected_quantity, "quantity for {id}");
+        }
+        for (name, value) in state.as_object().context("posting inventory row")? {
+            if name != "quantity" {
+                assert_eq!(stored_state.get(name), Some(value), "{name} for {id}");
+            }
+        }
         assert!(row.try_get::<bool, _>("reconciles")?, "quantity and ledger differ for {id}");
     }
     Ok(())
