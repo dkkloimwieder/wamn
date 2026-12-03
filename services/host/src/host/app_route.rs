@@ -97,6 +97,13 @@ fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal {
             field: (*field).into(),
             message: None,
         },
+        CounterSetRefusal::RequestIdContainsNul => {
+            let field = "request_id";
+            DeclaredRefusal::InvalidInput {
+                field: field.into(),
+                message: Some(format!("{field} must not contain a NUL character")),
+            }
+        }
         CounterSetRefusal::SequenceNotFound => DeclaredRefusal::SequenceNotFound {
             field: "sequence".into(),
         },
@@ -444,5 +451,25 @@ fn require_counter_app(
         Ok(())
     } else {
         Err(CounterSetRefusal::InvalidInput { field: "app" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CounterSetRefusal, DeclaredRefusal, Refusal, counter_set_refusal};
+
+    #[test]
+    fn counter_set_request_id_nul_message() {
+        let refusal = counter_set_refusal(&CounterSetRefusal::RequestIdContainsNul);
+        let Refusal::Declared(refusal) = refusal else {
+            panic!("expected a declared counter set refusal: {refusal:?}");
+        };
+        let DeclaredRefusal::InvalidInput { message, .. } = *refusal else {
+            panic!("expected an invalid input refusal: {refusal:?}");
+        };
+        assert_eq!(
+            message.as_deref(),
+            Some("request_id must not contain a NUL character"),
+        );
     }
 }

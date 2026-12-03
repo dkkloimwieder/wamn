@@ -101,13 +101,18 @@ common::journey! {
         let pattern = parse(field(&manifest["sequences"][sequence], "pattern")?)?;
         let (counter, issued_value) = counter_value(&pattern, future_id)?;
         let path = set_counter.path().context("number_counter.set path")?;
-        let set = success(routes.post(path, json!({
-            "request_id": "reuse-inventory-counter",
+        let mut set_request = json!({
+            "request_id": "reuse\0-inventory-counter",
             "value": {
                 "app": APP, "sequence": sequence, "counter": counter.name(),
                 "key": "", "value": issued_value,
             },
-        })).await?)?;
+        });
+        let answer = routes.post(path, set_request.clone()).await?;
+        refusal(&answer, "invalid_input", "request_id");
+
+        set_request["request_id"] = json!("reuse-inventory-counter");
+        let set = success(routes.post(path, set_request).await?)?;
         assert_eq!(set["value"], issued_value);
         let collision = open_request(
             "inventory-number-collision", FUTURE, &master.reason, std::slice::from_ref(ordinary_line),

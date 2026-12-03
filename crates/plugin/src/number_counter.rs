@@ -47,6 +47,8 @@ pub struct CounterSet {
 pub enum CounterSetRefusal {
     /// A request member the set cannot take, by its name.
     InvalidInput { field: &'static str },
+    /// The request id contains a NUL character.
+    RequestIdContainsNul,
     /// The application has no sequence of this name.
     SequenceNotFound,
     /// The sequence's pattern has no counter of this name.
@@ -162,6 +164,13 @@ pub async fn set_number_counter(
             CounterSetRefusal::InvalidInput {
                 field: "request_id",
             },
+        ));
+    }
+    if request_id.contains('\0') {
+        return Err(refused(
+            set,
+            request_id,
+            CounterSetRefusal::RequestIdContainsNul,
         ));
     }
     let scope = format!("wamn:number-counter-set:{}", uuid::Uuid::new_v4());
@@ -323,4 +332,84 @@ async fn set_counter(
         .set_counter(&sequence, &set.counter, &set.key, set.value)
         .await
         .map_err(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use wamn_app::ingress::CredentialType;
+    use wamn_authentication::authorization::Authorization;
+    use wamn_identity_protocol::AuthorityClass;
+    use wamn_postgres::{CredentialProvider, ResolvedCredential, WamnPostgres};
+    use wamn_registry::{ProjectEnvKey, ProjectId};
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    use super::{
+        AuthenticatedCaller, CounterSet, CounterSetRefusal, OperationHost, set_number_counter,
+    };
+
+    struct UnexpectedDatabaseAccess;
+
+    #[async_trait::async_trait]
+    impl CredentialProvider for UnexpectedDatabaseAccess {
+        async fn resolve(
+            &self,
+            _project: &ProjectId,
+            _class: AuthorityClass,
+            _project_env_key: Option<&ProjectEnvKey>,
+        ) -> anyhow::Result<Option<ResolvedCredential>> {
+            panic!("a refused counter set must not request database credentials");
+        }
+    }
+
+    #[tokio::test]
+    async fn request_id_with_nul_is_refused_before_database_access() -> anyhow::Result<()> {
+        let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
+            UnexpectedDatabaseAccess,
+        )));
+        let authorization = Authorization::new(Arc::clone(&pools));
+        let postgres = OperationHost::new(
+            pools,
+            Arc::new(authorization),
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
+            Arc::new(wamn_blobstore::client::ObjectStorage::default()),
+        );
+        let (attachment_id, attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberCounterSet)
+            .expect("the application counter set route exists");
+        let caller = AuthenticatedCaller::new(
+            attachment_id.clone(),
+            "00000000-0000-4000-8000-000000000081".parse()?,
+            CredentialType::Session,
+            false,
+            [attachment.reference.clone()].into(),
+            None,
+        );
+        let set = CounterSet {
+            app: "app".parse()?,
+            sequence: "sequence".into(),
+            counter: "counter".into(),
+            key: String::new(),
+            value: 1,
+        };
+
+        let error = set_number_counter(
+            &postgres,
+            &"default".parse()?,
+            &"org--dev--a".parse()?,
+            caller,
+            &attachment.operation,
+            "counter\0set",
+            &set,
+        )
+        .await
+        .expect_err("a NUL in the request id refuses the counter set");
+        assert_eq!(
+            error.refusal(),
+            Some(&CounterSetRefusal::RequestIdContainsNul),
+        );
+        Ok(())
+    }
 }
