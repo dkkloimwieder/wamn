@@ -84,12 +84,21 @@ common::journey! {
         assert_eq!(set["value"], issued_value);
         let collision = open_request("inventory-number-collision", FUTURE, &master.reason, future_lines);
         let answer = routes.post(OPEN, collision).await?;
-        // §2.4 names no public code for a collision; assert the refusal and that nothing commits.
-        ensure!(answer.get("error").is_some(), "a reused inventory number must refuse the posting: {answer}");
+        assert_eq!(answer["error"]["code"], "unique_violation", "{answer}");
 
         let postings = [(&first, PAST), (&future, FUTURE)];
         let actor = app.caller().to_string();
         let mut database = app.env.observe().await?;
+        let inventory = &manifest["models"]["inventory"];
+        let constraint: String = sqlx::query_scalar(
+            "SELECT conname::text FROM pg_catalog.pg_constraint
+             WHERE contype = 'p' AND conrelid = to_regclass(format('%I.%I', $1::text, $2::text))",
+        )
+        .bind(field(inventory, "schema")?)
+        .bind(field(inventory, "table")?)
+        .fetch_one(&mut database.connection)
+        .await?;
+        assert_eq!(answer["error"]["detail"]["constraint"], constraint);
         assert_headers(&mut database, &actor, &master.reason, &postings).await?;
         let ids = assert_ledger(&mut database, &actor, &postings).await?;
         assert_sequence_numbers(&mut database, &manifest, &postings, &ids).await?;
@@ -123,7 +132,7 @@ common::journey! {
         let (status, answer) = read(&app.routes, CURRENT, &json!({"id": future_id})).await?;
         assert_eq!(status, 403);
         assert_eq!(answer["error"]["code"], "permission-denied");
-        assert_eq!(answer["error"]["operation"], reference);
+        assert_eq!(answer["error"]["operation"], operation.as_str());
         Ok(())
     }
 }

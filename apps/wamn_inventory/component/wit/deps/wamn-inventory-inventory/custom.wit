@@ -38,6 +38,10 @@ interface open {
     operation: string,
   }
 
+  record unique-violation-detail {
+    constraint: string,
+  }
+
   variant open-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -45,6 +49,7 @@ interface open {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
+    unique-violation(unique-violation-detail),
   }
 
   record open-item {

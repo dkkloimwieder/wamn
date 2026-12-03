@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use wamn_guest::data_access::error::{Constraints, Error};
 use wamn_guest::postgres_statements::{Numeric, StatementError, TimestampTz, Transaction, Uuid};
 
@@ -21,26 +19,12 @@ mod operation {
     ));
 }
 
-fn validate_lines(lines: &[contract::OpenLine]) -> Result<(), Error> {
-    let mut seen = HashSet::with_capacity(lines.len());
-    for line in lines {
-        let fields = (
-            line.item_id.as_str(),
-            line.item_revision_id.as_deref(),
-            line.location_id.as_str(),
-            line.type_id,
-            line.status_id,
-            line.quantity.as_str(),
-        );
-        if !seen.insert(fields) {
-            return Err(Error::invalid("value.line"));
-        }
-    }
-    Ok(())
-}
-
 fn statement_error(error: &StatementError) -> Error {
-    Error::from_statement(error, &Constraints::NONE, "inventory.open")
+    const CONSTRAINTS: Constraints = Constraints {
+        unique: &["inventory_id_pkey"],
+        ..Constraints::NONE
+    };
+    Error::from_statement(error, &CONSTRAINTS, "inventory.open")
 }
 
 fn opened_inventory(row: statement::AddLineRow) -> Result<contract::OpenedInventory, Error> {
@@ -64,7 +48,6 @@ async fn post(
     transaction: &mut Transaction,
     request: contract::OpenRequest,
 ) -> Result<contract::OpenResult, Error> {
-    validate_lines(&request.line)?;
     let number = inv_trx::next()
         .await
         .map_err(|error| statement_error(&error))?;
@@ -127,7 +110,7 @@ operation::export_operation!(
 
 #[cfg(test)]
 mod tests {
-    use super::{contract, operation, validate_lines};
+    use super::{contract, operation};
 
     fn line(quantity: &str) -> contract::OpenLine {
         contract::OpenLine {
@@ -161,17 +144,5 @@ mod tests {
             let error = operation::normalize(&mut input).unwrap_err();
             assert_eq!(error.field, "value.line[].quantity");
         }
-    }
-
-    #[test]
-    fn open_refuses_repeated_canonical_lines() {
-        let mut input = request(vec![line("001.25"), line("1.25")]);
-        operation::normalize(&mut input).unwrap();
-        let error = validate_lines(&input.line).unwrap_err();
-        assert_eq!(error.literal(), "invalid_input");
-        assert_eq!(error.detail("field").as_deref(), Some("value.line"));
-
-        input.line[1].quantity = "2.25".to_owned();
-        assert!(validate_lines(&input.line).is_ok());
     }
 }
