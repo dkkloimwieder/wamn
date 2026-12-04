@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE, FIXTURE_PACKAGE, fixture, ready, runtime};
-use common::request::{until, wamn};
+use common::host::{FIXTURE, FIXTURE_PACKAGE, app_get, control, fixture, ready, runtime};
+use common::request::{delete_host, until, wait_host_restarted, wamn};
 use common::{
     App, Env, Org, Routes, active_project_cluster, observe_project_cluster, probe_image,
     probe_template, run, run_job,
@@ -559,7 +559,47 @@ common::journey! {
             "observe the new and retained Clusters",
             after_apply,
         )
-        .await
+        .await?;
+
+        env.deploy(&fixture(), FIXTURE)
+            .await
+            .context("redeploy the fixture in the new project")?;
+        let org = &env.org;
+        run(platform.env_create_command(&env.file))
+            .await
+            .context("provision the same environment again")?;
+        let (command, _) = platform.org_create_command(&org.name);
+        run(command).await.context("install the same org again")?;
+
+        let client = &platform.client;
+        let old = delete_host(client, env, None).await?;
+        wait_host_restarted(client, env, &old).await?;
+        // The new host reads the mounted data user.creds at startup before it can serve role.list.
+        let status = within(
+            CALL_DEADLINE,
+            "list fixture roles through web",
+            app_get(env, FIXTURE, "role.list", &org.token),
+        )
+        .await?;
+        ensure!(status == StatusCode::OK, "listing fixture roles answered {status}");
+
+        // org_install.rs::OrgInstaller::reload_control starts a new control pod
+        // that mounts wamn-control-db and waits for the rollout.
+        let triple = &env.triple;
+        let listed = within(
+            CALL_DEADLINE,
+            "list the project's environments through control",
+            control(org, "env.list", serde_json::json!({"project": triple.project})),
+        )
+        .await?;
+        let environments = listed["envs"].as_array().context("no environment list")?;
+        ensure!(
+            environments.iter().any(|entry| entry["name"] == triple.env.as_str()),
+            "control did not list {} for {}",
+            triple.env,
+            triple.project
+        );
+        Ok(())
     }
 }
 
