@@ -6829,6 +6829,7 @@ dependencies = [
  "wamn-postgres",
  "wamn-registry",
  "wamn-routes",
+ "wamn-test-infrastructure",
  "wamn-workflow-graph",
  "wash-runtime",
  "wasmtime-wasi-http",

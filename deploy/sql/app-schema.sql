@@ -26,9 +26,9 @@
 --
 --   The platform writes the account and configuration tables. It reads
 --   user, role, user_role, permission, and env to authorize requests.
---   wamn_app can only read these tables. The application advances
---   number_counter through platform.bump_counter, platform.assign_counter and
---   platform.set_counter, the three routines it can EXECUTE in this schema.
+--   wamn_app can read these tables. It writes number_counter through
+--   platform.bump_counter, platform.assign_counter and platform.set_counter.
+--   It writes number_sequence through platform.set_pattern.
 --
 --   WRITE LOG — write_log. INSERT, SELECT, UPDATE (result) and DELETE only.
 --   The engine claims the key of every create, update, delete and command here. It is outside
@@ -610,3 +610,20 @@ END;
 $$;
 REVOKE ALL ON FUNCTION platform.set_counter(uuid, text, text, bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION platform.set_counter(uuid, text, text, bigint) TO wamn_app;
+
+CREATE OR REPLACE FUNCTION platform.set_pattern(target_sequence uuid, target_pattern text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    UPDATE platform.number_sequence AS s SET pattern = target_pattern WHERE s.id = target_sequence;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'number sequence % does not exist', target_sequence
+            USING ERRCODE = 'undefined_object';
+    END IF;
+END;
+$$;
+REVOKE ALL ON FUNCTION platform.set_pattern(uuid, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION platform.set_pattern(uuid, text) TO wamn_app;

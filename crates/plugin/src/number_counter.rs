@@ -1,185 +1,165 @@
-//! The write of the `number_counter.set` host route
-//! (docs/architecture/data-access.md#setting-a-counter).
-//!
-//! A set runs in an operation transaction of the guest authority, under the
-//! caller, the route's operation and the application as identity, so the
-//! engine write log records it by its request id and the counter row's
-//! `updated_by` names the caller. The set resolves the sequence by the
-//! application that the host route validated against the release and the
-//! sequence name, never by the `app.app` identity, and passes its id to
-//! `platform.set_counter`. That function writes the value under the counter
-//! row's lock, so a set waits for a concurrent next number and a next number
-//! waits for the set.
-//!
-//! The set reads the sequence row to find the counter, and reads and writes
-//! counter rows only. It renders no number and reads no application table:
-//! a set that gives a number a record already carries is caught by that
-//! model's `UQ` on the insert that renders it. The set refuses a `per=`
-//! counter, whose values are mappings that never change.
+//! Change counters and patterns in the caller's operation transaction.
 
 use serde::Serialize;
-use wamn_number_pattern::Policy;
-
-use crate::OperationHost;
-use crate::invocation::{AuthorizedInvocation, InvocationRequest};
-use crate::operation_sql::Claim;
+use serde_json::Value;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_postgres::SessionIdentity;
-/// One set of one counter of a number sequence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CounterSet {
-    /// The declared application that owns the sequence.
-    pub app: wamn_registry::AppName,
-    /// The sequence name.
-    pub sequence: String,
-    /// The counter name in the sequence's pattern.
-    pub counter: String,
-    /// The key value of the counter: `''` for a counter with no key, the
-    /// field value for `reset=<field>`, the rendered value of the other
-    /// counter for `reset=<counter>`, and the date text for `reset=date:FMT`.
-    pub key: String,
-    /// The next value to render, 1 or more.
-    pub value: i64,
+use wamn_number_pattern::{Pattern, Policy};
+use wamn_package::registered_operation::RegisteredOperation;
+use wamn_postgres::{SessionIdentity, SqlError};
+use wamn_registry::{AppName, ProjectEnvKey, ProjectId};
+use wamn_routes::host_operations::{NUMBER_COUNTER_SET, NUMBER_SEQUENCE_SET};
+use wamn_routes::host_wire::{
+    NumberCounterSetRequest, NumberCounterSetResult, NumberSequenceSetRequest,
+    NumberSequenceSetResult,
+};
+
+use crate::invocation::{AuthorizedInvocation, InvocationRequest};
+use crate::operation_sql::{Claim, NumberSequenceLock};
+use crate::{OperationHost, OperationTransaction};
+
+/// A change to the counter or pattern of an application's number sequence.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum NumberSet<'a> {
+    Counter(&'a NumberCounterSetRequest),
+    Pattern(&'a NumberSequenceSetRequest),
+}
+
+impl NumberSet<'_> {
+    fn sequence(&self) -> (&AppName, &str) {
+        match self {
+            Self::Counter(set) => (&set.app, &set.sequence),
+            Self::Pattern(set) => (&set.app, &set.sequence),
+        }
+    }
+
+    fn answer(&self) -> serde_json::Result<Value> {
+        match self {
+            Self::Counter(set) => NUMBER_COUNTER_SET.answer(NumberCounterSetResult {
+                value: set.value,
+            }),
+            Self::Pattern(set) => serde_json::to_value(NumberSequenceSetResult {
+                pattern: set.pattern.as_str(),
+            }),
+        }
+    }
 }
 
 /// Why a set was refused. The route answers each with its declared literal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CounterSetRefusal {
-    /// A request member the set cannot take, by its name.
+pub enum NumberSetRefusal {
     InvalidInput { field: &'static str },
-    /// The request id contains a NUL character.
     RequestIdContainsNul,
-    /// The application has no sequence of this name.
     SequenceNotFound,
-    /// The sequence's pattern has no counter of this name.
     CounterNotFound,
-    /// The counter is a `per=` counter.
     AssignedPerKey,
-    /// The request id was used for a different set.
+    PatternCounterChanged,
+    PatternFieldsAdded,
+    PatternRequiresBareCounter,
     IdempotencyConflict,
 }
 
 /// Why a set did not commit.
 #[derive(Debug)]
-pub struct CounterSetError {
-    type_: CounterSetErrorType,
+pub struct NumberSetError {
+    type_: NumberSetErrorType,
     source: Option<anyhow::Error>,
     context: String,
-    set: Box<CounterSet>,
+    set: String,
     request_id: String,
 }
 
 #[derive(Debug)]
-enum CounterSetErrorType {
-    Refused(CounterSetRefusal),
+enum NumberSetErrorType {
+    Refused(NumberSetRefusal),
     Failed,
 }
 
-impl CounterSetError {
+impl NumberSetError {
     /// The refusal that the host route translates to its declared literal.
-    pub fn refusal(&self) -> Option<&CounterSetRefusal> {
+    pub fn refusal(&self) -> Option<&NumberSetRefusal> {
         match &self.type_ {
-            CounterSetErrorType::Refused(refusal) => Some(refusal),
-            CounterSetErrorType::Failed => None,
+            NumberSetErrorType::Refused(refusal) => Some(refusal),
+            NumberSetErrorType::Failed => None,
         }
     }
 }
 
-impl std::fmt::Display for CounterSetError {
+impl std::fmt::Display for NumberSetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}", self.context)?;
         if let Some(source) = &self.source {
             write!(formatter, ": {source:?}")?;
         }
-        write!(
-            formatter,
-            " (request {:?}, counter {:?})",
-            self.request_id, self.set
-        )
+        write!(formatter, " (request {:?}, set {})", self.request_id, self.set)
     }
 }
 
-impl std::error::Error for CounterSetError {
+impl std::error::Error for NumberSetError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.as_deref().map(|source| source as _)
     }
 }
 
-fn refused(set: &CounterSet, request_id: &str, refusal: CounterSetRefusal) -> CounterSetError {
-    CounterSetError {
-        context: format!("the counter set was refused: {refusal:?}"),
-        type_: CounterSetErrorType::Refused(refusal),
+fn refused(set: &NumberSet<'_>, request_id: &str, refusal: NumberSetRefusal) -> NumberSetError {
+    NumberSetError {
+        context: format!("the number set was refused: {refusal:?}"),
+        type_: NumberSetErrorType::Refused(refusal),
         source: None,
-        set: Box::new(set.clone()),
+        set: format!("{set:?}"),
         request_id: request_id.to_owned(),
     }
 }
 
 fn failed(
-    set: &CounterSet,
+    set: &NumberSet<'_>,
     request_id: &str,
     context: impl Into<String>,
     source: Option<anyhow::Error>,
-) -> CounterSetError {
-    CounterSetError {
-        type_: CounterSetErrorType::Failed,
+) -> NumberSetError {
+    NumberSetError {
+        type_: NumberSetErrorType::Failed,
         source,
         context: context.into(),
-        set: Box::new(set.clone()),
+        set: format!("{set:?}"),
         request_id: request_id.to_owned(),
     }
 }
 
-/// Set one counter of a sequence of `set.app` for the caller
-/// `caller`, in one operation transaction of the guest authority of
-/// `project_env_key` in `project`, logged in the write log under `operation` and
-/// `request_id`. Returns the value the counter renders next. A retry of a
-/// committed set answers its stored value.
+/// Change a counter or pattern in one operation transaction under the caller.
+/// A retry of a committed request returns its stored result.
 ///
 /// # Errors
 ///
-/// [`CounterSetError::refusal`] identifies a refused set. Other errors
-/// retain the cause of a failed statement or transaction.
-/// Neither commits anything.
-pub async fn set_number_counter(
+/// [`NumberSetError::refusal`] identifies a refused set. Other errors retain
+/// the cause of a failed statement or transaction.
+pub async fn set_number(
     postgres: &OperationHost,
-    project: &wamn_registry::ProjectId,
-    project_env_key: &wamn_registry::ProjectEnvKey,
+    project: &ProjectId,
+    project_env_key: &ProjectEnvKey,
     caller: AuthenticatedCaller,
-    operation: &wamn_package::registered_operation::RegisteredOperation,
+    operation: &RegisteredOperation,
     request_id: &str,
-    set: &CounterSet,
-) -> Result<i64, CounterSetError> {
-    if set.value < 1 {
-        return Err(refused(
-            set,
-            request_id,
-            CounterSetRefusal::InvalidInput { field: "value" },
-        ));
+    set: NumberSet<'_>,
+) -> Result<Value, NumberSetError> {
+    let refusal = |refusal| refused(&set, request_id, refusal);
+    if matches!(&set, NumberSet::Counter(counter) if counter.value < 1) {
+        return Err(refusal(NumberSetRefusal::InvalidInput { field: "value" }));
     }
     if request_id.is_empty() {
-        return Err(refused(
-            set,
-            request_id,
-            CounterSetRefusal::InvalidInput {
-                field: "request_id",
-            },
-        ));
+        return Err(refusal(NumberSetRefusal::InvalidInput { field: "request_id" }));
     }
     if request_id.contains('\0') {
-        return Err(refused(
-            set,
-            request_id,
-            CounterSetRefusal::RequestIdContainsNul,
-        ));
+        return Err(refusal(NumberSetRefusal::RequestIdContainsNul));
     }
-    let scope = format!("wamn:number-counter-set:{}", uuid::Uuid::new_v4());
+
+    let scope = format!("wamn:number-set:{}", uuid::Uuid::new_v4());
     let identity = SessionIdentity {
         project_env_key: Some(project_env_key.to_owned()),
         project: Some(project.to_owned()),
         user_id: Some(*caller.principal_id()),
         operation: Some(operation.clone().into()),
-        app: Some(set.app.clone()),
+        app: Some(set.sequence().0.clone()),
         ..SessionIdentity::default()
     };
     let invocation = AuthorizedInvocation::enter(
@@ -197,32 +177,33 @@ pub async fn set_number_counter(
     )
     .map_err(|error| {
         failed(
-            set,
+            &set,
             request_id,
             "bind the set's authenticated caller",
             Some(error),
         )
     })?;
-    set_in_transaction(postgres, invocation.id(), operation, request_id, set).await
+    set_in_transaction(postgres, invocation.id(), operation, request_id, &set).await
 }
 
 async fn set_in_transaction(
     postgres: &OperationHost,
     scope: &str,
-    operation: &wamn_package::registered_operation::RegisteredOperation,
+    operation: &RegisteredOperation,
     request_id: &str,
-    set: &CounterSet,
-) -> Result<i64, CounterSetError> {
-    let with_source =
-        |context: &str, error: anyhow::Error| failed(set, request_id, context, Some(error));
+    set: &NumberSet<'_>,
+) -> Result<Value, NumberSetError> {
+    let with_source = |context, error| failed(set, request_id, context, Some(error));
+    let answer = set
+        .answer()
+        .map_err(|error| with_source("encode the number set result", error.into()))?;
     let transaction = postgres
         .begin_operation_transaction(scope)
         .await
         .map_err(|error| with_source("begin the set's transaction", error.into()))?
-        .with_known_result(serde_json::json!({ "value": set.value }).to_string());
-    let request = wamn_digest::bytes_sha256(
-        &serde_json::to_vec(set).expect("a counter set serializes to JSON"),
-    );
+        .with_known_result(answer.to_string());
+    let request =
+        wamn_digest::bytes_sha256(&serde_json::to_vec(set).expect("a number set serializes to JSON"));
     let begun = match transaction
         .begin_opaque(
             &operation.clone().into(),
@@ -240,37 +221,34 @@ async fn set_in_transaction(
             ));
         }
     };
-    let stored = match begun {
-        Claim::New => None,
-        Claim::Finished(result) => Some(result),
+    match begun {
+        Claim::New => {}
+        Claim::Finished(result) => {
+            let _ = transaction.rollback().await;
+            let context = "the stored result of the number set is invalid";
+            return match set {
+                NumberSet::Counter(_) => serde_json::from_str(&result)
+                    .and_then(|result| NUMBER_COUNTER_SET.answer(result)),
+                NumberSet::Pattern(_) => serde_json::from_str(&result)
+                    .and_then(|result| NUMBER_SEQUENCE_SET.answer(result)),
+            }
+            .map_err(|error| with_source(context, error.into()));
+        }
         Claim::Conflict => {
             let _ = transaction.rollback().await;
-            return Err(refused(
-                set,
-                request_id,
-                CounterSetRefusal::IdempotencyConflict,
-            ));
+            return Err(refused(set, request_id, NumberSetRefusal::IdempotencyConflict));
         }
         Claim::InProgress | Claim::OutcomeUnknown => {
             let _ = transaction.rollback().await;
             return Err(failed(
                 set,
                 request_id,
-                format!("the write log holds an unfinished claim of request {request_id}"),
+                "the write log holds an unfinished claim",
                 None,
             ));
         }
-    };
-    if let Some(result) = stored {
-        let _ = transaction.rollback().await;
-        let context = format!("the stored result of request {request_id} names no value");
-        let result = serde_json::from_str::<serde_json::Value>(&result)
-            .map_err(|error| with_source(&context, error.into()))?;
-        return result["value"]
-            .as_i64()
-            .ok_or_else(|| failed(set, request_id, context, None));
     }
-    if let Err(error) = set_counter(&transaction, set, request_id).await {
+    if let Err(error) = write_number(&transaction, set, request_id).await {
         let _ = transaction.rollback().await;
         return Err(error);
     }
@@ -278,60 +256,117 @@ async fn set_in_transaction(
         .commit(postgres.scopes.execution(scope))
         .await
         .map_err(|error| with_source("commit the set", error.into()))?;
-    Ok(set.value)
+    Ok(answer)
 }
 
-/// Set the counter under its row lock. The caller rolls back a refusal.
-async fn set_counter(
-    transaction: &crate::OperationTransaction,
-    set: &CounterSet,
+async fn write_number(
+    transaction: &OperationTransaction,
+    set: &NumberSet<'_>,
     request_id: &str,
-) -> Result<(), CounterSetError> {
-    let refused = |refusal| refused(set, request_id, refusal);
-    let failed = |error| {
+) -> Result<(), NumberSetError> {
+    let refusal = |refusal| refused(set, request_id, refusal);
+    let database_error = |error: SqlError| {
         failed(
             set,
             request_id,
-            "set the counter",
+            "write the number sequence or counter",
             Some(crate::types::into_guest_error(error).into()),
         )
     };
-    let Some((sequence, pattern)) = transaction
-        .session
-        .counter_sequence(&set.app, &set.sequence)
-        .await
-        .map_err(failed)?
-    else {
-        return Err(refused(CounterSetRefusal::SequenceNotFound));
+    let (app, name) = set.sequence();
+    let lock = match set {
+        NumberSet::Counter(_) => NumberSequenceLock::Shared,
+        NumberSet::Pattern(_) => NumberSequenceLock::Exclusive,
     };
-    // A stored pattern that does not parse has no counter to set.
-    let pattern = match wamn_number_pattern::parse(&pattern) {
-        Ok(pattern) => pattern,
-        Err(source) => {
-            let mut error = refused(CounterSetRefusal::CounterNotFound);
-            error.source = Some(source.into());
-            return Err(error);
-        }
-    };
-    let Some(target) = pattern
-        .counters()
-        .find(|counter| counter.name() == set.counter)
-    else {
-        return Err(refused(CounterSetRefusal::CounterNotFound));
-    };
-    match target.policy() {
-        Policy::Per(_) => return Err(refused(CounterSetRefusal::AssignedPerKey)),
-        Policy::Always if !set.key.is_empty() => {
-            return Err(refused(CounterSetRefusal::InvalidInput { field: "key" }));
-        }
-        Policy::Always | Policy::Reset(_) => {}
-    }
-
+    // Validate against the pattern after any concurrent edit commits.
     transaction
         .session
-        .set_counter(&sequence, &set.counter, &set.key, set.value)
+        .lock_number_sequence(app, name, lock)
         .await
-        .map_err(failed)
+        .map_err(database_error)?;
+    let Some((sequence, stored)) = transaction
+        .session
+        .counter_sequence(app, name)
+        .await
+        .map_err(database_error)?
+    else {
+        return Err(refusal(NumberSetRefusal::SequenceNotFound));
+    };
+
+    let stored = wamn_number_pattern::parse(&stored).map_err(|source| match set {
+        NumberSet::Counter(_) => {
+            let mut error = refusal(NumberSetRefusal::CounterNotFound);
+            error.source = Some(source.into());
+            error
+        }
+        NumberSet::Pattern(_) => {
+            failed(set, request_id, "parse the stored pattern", Some(source.into()))
+        }
+    })?;
+    match set {
+        NumberSet::Counter(counter) => {
+            validate_counter(&stored, counter).map_err(refusal)?;
+            transaction
+                .session
+                .set_counter(&sequence, &counter.counter, &counter.key, counter.value)
+                .await
+                .map_err(database_error)
+        }
+        NumberSet::Pattern(pattern) => {
+            validate_pattern(&stored, pattern, request_id)?;
+            transaction
+                .session
+                .set_pattern(&sequence, &pattern.pattern)
+                .await
+                .map_err(database_error)
+        }
+    }
+}
+
+fn validate_counter(stored: &Pattern, set: &NumberCounterSetRequest) -> Result<(), NumberSetRefusal> {
+    let target = stored
+        .counters()
+        .find(|counter| counter.name() == set.counter)
+        .ok_or(NumberSetRefusal::CounterNotFound)?;
+    match target.policy() {
+        Policy::Per(_) => Err(NumberSetRefusal::AssignedPerKey),
+        Policy::Always if !set.key.is_empty() => Err(NumberSetRefusal::InvalidInput { field: "key" }),
+        Policy::Always | Policy::Reset(_) => Ok(()),
+    }
+}
+
+fn validate_pattern(
+    stored: &Pattern,
+    set: &NumberSequenceSetRequest,
+    request_id: &str,
+) -> Result<(), NumberSetError> {
+    let request = NumberSet::Pattern(set);
+    let refusal = |refusal| refused(&request, request_id, refusal);
+    let invalid = || refusal(NumberSetRefusal::InvalidInput { field: "pattern" });
+    if set.pattern.is_empty() || set.pattern.contains('\0') {
+        return Err(invalid());
+    }
+    let proposed = wamn_number_pattern::parse(&set.pattern).map_err(|source| {
+        let mut error = invalid();
+        error.source = Some(source.into());
+        error
+    })?;
+    if proposed.counters().any(|counter| {
+        stored
+            .counters()
+            .find(|previous| previous.name() == counter.name())
+            .is_some_and(|previous| previous.policy() != counter.policy())
+    }) {
+        return Err(refusal(NumberSetRefusal::PatternCounterChanged));
+    }
+    let fields = stored.fields();
+    if proposed.fields().iter().any(|field| !fields.contains(field)) {
+        return Err(refusal(NumberSetRefusal::PatternFieldsAdded));
+    }
+    if stored.is_bare_counter() && !proposed.is_bare_counter() {
+        return Err(refusal(NumberSetRefusal::PatternRequiresBareCounter));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,8 +381,54 @@ mod tests {
     use wamn_routes::{HostOperation, HostRouteSet};
 
     use super::{
-        AuthenticatedCaller, CounterSet, CounterSetRefusal, OperationHost, set_number_counter,
+        AuthenticatedCaller, NumberCounterSetRequest, NumberSequenceSetRequest, NumberSet,
+        NumberSetRefusal, OperationHost, set_number, validate_pattern,
     };
+
+    #[test]
+    fn pattern_change_respects_stored_fields_and_counter_options() -> anyhow::Result<()> {
+        use NumberSetRefusal::{
+            InvalidInput, PatternCounterChanged, PatternFieldsAdded, PatternRequiresBareCounter,
+        };
+
+        let formatted = wamn_number_pattern::parse("{field:site}-{seq:n,reset=year}")?;
+        let assigned = wamn_number_pattern::parse("{field:site}-{seq:n,per=year}")?;
+        let bare = wamn_number_pattern::parse("{seq:n}")?;
+        for (stored, pattern, expected) in [
+            (&formatted, "PO-2/{seq:n,reset=year,width=4,pad=X,hex}", None),
+            (&formatted, "PO-{seq:n", Some(InvalidInput { field: "pattern" })),
+            (&formatted, "", Some(InvalidInput { field: "pattern" })),
+            (&formatted, "PO-\0{seq:n}", Some(InvalidInput { field: "pattern" })),
+            (&formatted, "{field:warehouse}-{seq:n,reset=year}", Some(PatternFieldsAdded)),
+            (&formatted, "{seq:other,per=warehouse}", Some(PatternFieldsAdded)),
+            (&formatted, "{seq:n,per=warehouse}", Some(PatternCounterChanged)),
+            (&formatted, "PO-{seq:n}", Some(PatternCounterChanged)),
+            (&formatted, "PO-{seq:n,per=year}", Some(PatternCounterChanged)),
+            (&formatted, "PO-{seq:n,reset=site}", Some(PatternCounterChanged)),
+            (&assigned, "PO-{seq:n,per=site}", Some(PatternCounterChanged)),
+            (&assigned, "PO-{seq:n,reset=year}", Some(PatternCounterChanged)),
+            (&formatted, "PO-{seq:other,per=site}", None),
+            (&bare, "{seq:n,reset=date:YYYY}", Some(PatternCounterChanged)),
+            (&bare, "{seq:other}", None),
+            (&bare, "{seq:n,width=2}", Some(PatternRequiresBareCounter)),
+            (&bare, "PO-{seq:n}", Some(PatternRequiresBareCounter)),
+        ] {
+            let request = NumberSequenceSetRequest {
+                app: "receiving".parse()?,
+                sequence: "purchase_order".into(),
+                pattern: pattern.into(),
+            };
+            assert_eq!(
+                validate_pattern(stored, &request, "edit-pattern")
+                    .as_ref()
+                    .err()
+                    .and_then(super::NumberSetError::refusal),
+                expected.as_ref(),
+                "{pattern:?}",
+            );
+        }
+        Ok(())
+    }
 
     struct UnexpectedDatabaseAccess;
 
@@ -387,7 +468,7 @@ mod tests {
             [attachment.reference.clone()].into(),
             None,
         );
-        let set = CounterSet {
+        let set = NumberCounterSetRequest {
             app: "app".parse()?,
             sequence: "sequence".into(),
             counter: "counter".into(),
@@ -395,20 +476,20 @@ mod tests {
             value: 1,
         };
 
-        let error = set_number_counter(
+        let error = set_number(
             &postgres,
             &"default".parse()?,
             &"org--dev--a".parse()?,
             caller,
             &attachment.operation,
             "counter\0set",
-            &set,
+            NumberSet::Counter(&set),
         )
         .await
         .expect_err("a NUL in the request id refuses the counter set");
         assert_eq!(
             error.refusal(),
-            Some(&CounterSetRefusal::RequestIdContainsNul),
+            Some(&NumberSetRefusal::RequestIdContainsNul),
         );
         Ok(())
     }

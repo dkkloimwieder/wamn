@@ -19,7 +19,7 @@ pub use native::{
     administration_transaction, executor_write, prepare_administration,
     run_administration_transaction,
 };
-pub(crate) use transaction::Transaction;
+pub(crate) use transaction::{NumberSequenceLock, Transaction};
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
 use wamn_postgres::{ConnectionGuard, SessionIdentity, SqlError, WamnPostgres, prepare_identity};

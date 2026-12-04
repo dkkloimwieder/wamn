@@ -23,13 +23,16 @@ pub(super) fn validate_text<'a>(
 }
 
 pub(super) fn posting_statement_error(error: &StatementError, operation: &str) -> Error {
+    const TRANSACTION_NUMBER_CHECK: &str = "inv_trx_number_check";
     const CONSTRAINTS: Constraints = Constraints {
         unique: &["inv_trx_number_key"],
+        check: &[TRANSACTION_NUMBER_CHECK],
         ..Constraints::NONE
     };
     const NEW_IDENTITY_CONSTRAINTS: Constraints = Constraints {
         unique: &["inv_trx_number_key", "inventory_id_pkey"],
-        ..Constraints::NONE
+        check: &[TRANSACTION_NUMBER_CHECK, "inventory_id_check"],
+        ..CONSTRAINTS
     };
     let constraints = if matches!(operation, "inventory.open" | "inventory.split") {
         &NEW_IDENTITY_CONSTRAINTS

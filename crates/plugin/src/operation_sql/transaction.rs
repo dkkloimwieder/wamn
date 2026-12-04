@@ -13,6 +13,12 @@ use wamn_registry::AppName;
 use super::query::open_stream;
 use super::{Claim, CommitFailure, SqlRows, SqlValue};
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NumberSequenceLock {
+    Shared,
+    Exclusive,
+}
+
 #[derive(Debug)]
 pub(super) struct TxnState {
     conn: Option<Object>,
@@ -128,6 +134,45 @@ impl Transaction {
                     .fetch_optional(raw)
                     .await
             }.await;
+            (connection, result)
+        })
+        .await
+    }
+
+    pub(crate) async fn lock_number_sequence(
+        &self,
+        app: &AppName,
+        sequence: &str,
+        mode: NumberSequenceLock,
+    ) -> Result<(), SqlError> {
+        let statement = match mode {
+            NumberSequenceLock::Shared => {
+                "SELECT pg_advisory_xact_lock_shared(hashtext('number_sequence ' || $1), hashtext($2))"
+            }
+            NumberSequenceLock::Exclusive => {
+                "SELECT pg_advisory_xact_lock(hashtext('number_sequence ' || $1), hashtext($2))"
+            }
+        };
+        with_txn_conn(&self.state, |mut connection| async move {
+            let result = sqlx::query(statement)
+                .bind(app.as_str())
+                .bind(sequence)
+                .execute(connection.connection())
+                .await
+                .map(drop);
+            (connection, result)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_pattern(&self, sequence: &str, pattern: &str) -> Result<(), SqlError> {
+        with_txn_conn(&self.state, |mut connection| async move {
+            let result = sqlx::query("SELECT platform.set_pattern($1::text::uuid, $2)")
+                .bind(sequence)
+                .bind(pattern)
+                .execute(connection.connection())
+                .await
+                .map(drop);
             (connection, result)
         })
         .await

@@ -83,6 +83,15 @@ pub enum DeclaredRefusal {
     OperationNotServed {
         field: Value,
     },
+    PatternCounterChanged {
+        field: Value,
+    },
+    PatternFieldsAdded {
+        field: Value,
+    },
+    PatternRequiresBareCounter {
+        field: Value,
+    },
     PermissionDenied {
         operation: Value,
     },

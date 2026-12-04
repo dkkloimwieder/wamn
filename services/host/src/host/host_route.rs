@@ -139,7 +139,8 @@ impl HostRouteDelivery {
             | HostOperation::PermissionRevoke
             | HostOperation::UserRoleGrant
             | HostOperation::UserRoleRevoke
-            | HostOperation::NumberCounterSet => {
+            | HostOperation::NumberCounterSet
+            | HostOperation::NumberSequenceSet => {
                 AppRoutes {
                     postgres: &self.postgres,
                     pools: &workflow.database,

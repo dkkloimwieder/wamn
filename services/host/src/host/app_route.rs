@@ -2,8 +2,9 @@
 //! (docs/architecture/execution.md#host-run-routes).
 //!
 //! Administration requires `admin`, which the router tests before the handler
-//! runs. Counter writes require their operation grant. A route runs in one host-owned transaction under
-//! the environment's `wamn_platform` login, which binds `app.user_id`
+//! runs. Numbering writes require their operation grant and use the guest SQL
+//! login. Administration uses the environment's `wamn_platform` login. Each
+//! route runs in one host-owned transaction, which binds `app.user_id`
 //! to the caller and `app.operation` to the route's sealed operation id. A
 //! role or permission write first takes the project lock that `wamn` and
 //! release reconciliation take. The writes are the functions of
@@ -21,10 +22,9 @@ use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    AppUserListResult, AppUserListResultUser, DeclaredRefusal, NumberCounterSetRequest,
-    NumberCounterSetResult, PermissionGrantResult, PermissionListResult,
-    PermissionListResultOperation, PermissionRevokeResult, RoleActivateResult, RoleCreateResult,
-    RoleDeactivateResult, RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
+    AppUserListResult, AppUserListResultUser, DeclaredRefusal, PermissionGrantResult,
+    PermissionListResult, PermissionListResultOperation, PermissionRevokeResult, RoleActivateResult,
+    RoleCreateResult, RoleDeactivateResult, RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
 };
 
 use serde_json::Value;
@@ -38,7 +38,7 @@ use wamn_authentication::administration::{
     permission_rows, role_names,
 };
 use wamn_plugin::OperationHost;
-use wamn_plugin::number_counter::{CounterSet, CounterSetRefusal};
+use wamn_plugin::number_counter::{NumberSet, NumberSetRefusal};
 use wamn_plugin::operation_sql::administration_transaction;
 
 /// What the application routes of one host use.
@@ -89,31 +89,39 @@ fn declared(refusal: &AdministrationRefusal) -> Refusal {
     refusal.into()
 }
 
-/// The code and detail that the contract of `number_counter.set` declares
-/// for one refused set.
-fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal {
+/// The code and detail that the numbering routes declare for a refused set.
+fn number_set_refusal(refusal: &NumberSetRefusal) -> Refusal {
     let refusal = match refusal {
-        CounterSetRefusal::InvalidInput { field } => DeclaredRefusal::InvalidInput {
+        NumberSetRefusal::InvalidInput { field } => DeclaredRefusal::InvalidInput {
             field: (*field).into(),
             message: None,
         },
-        CounterSetRefusal::RequestIdContainsNul => {
+        NumberSetRefusal::RequestIdContainsNul => {
             let field = "request_id";
             DeclaredRefusal::InvalidInput {
                 field: field.into(),
                 message: Some(format!("{field} must not contain a NUL character")),
             }
         }
-        CounterSetRefusal::SequenceNotFound => DeclaredRefusal::SequenceNotFound {
+        NumberSetRefusal::SequenceNotFound => DeclaredRefusal::SequenceNotFound {
             field: "sequence".into(),
         },
-        CounterSetRefusal::CounterNotFound => DeclaredRefusal::CounterNotFound {
+        NumberSetRefusal::CounterNotFound => DeclaredRefusal::CounterNotFound {
             field: "counter".into(),
         },
-        CounterSetRefusal::AssignedPerKey => DeclaredRefusal::CounterAssignedPerKey {
+        NumberSetRefusal::AssignedPerKey => DeclaredRefusal::CounterAssignedPerKey {
             field: "counter".into(),
         },
-        CounterSetRefusal::IdempotencyConflict => DeclaredRefusal::IdempotencyConflict {
+        NumberSetRefusal::PatternCounterChanged => DeclaredRefusal::PatternCounterChanged {
+            field: "pattern".into(),
+        },
+        NumberSetRefusal::PatternFieldsAdded => DeclaredRefusal::PatternFieldsAdded {
+            field: "pattern".into(),
+        },
+        NumberSetRefusal::PatternRequiresBareCounter => DeclaredRefusal::PatternRequiresBareCounter {
+            field: "pattern".into(),
+        },
+        NumberSetRefusal::IdempotencyConflict => DeclaredRefusal::IdempotencyConflict {
             field: "request_id".into(),
         },
     };
@@ -122,7 +130,7 @@ fn counter_set_refusal(refusal: &CounterSetRefusal) -> Refusal {
 
 impl AppRoutes<'_> {
     /// Serve one application route. `request_id` is the request id of a
-    /// write, which `number_counter.set` logs in the write log.
+    /// numbering change, which the numbering routes record in the write log.
     pub(crate) async fn handle(
         &self,
         attachment: &HostAttachment,
@@ -130,15 +138,24 @@ impl AppRoutes<'_> {
         request_id: Option<&str>,
         payload: &Value,
     ) -> Result<Value, Refusal> {
-        if attachment.route.operation == HostOperation::NumberCounterSet {
-            let request = parse_route(&routes::NUMBER_COUNTER_SET, payload)?;
-            return self
-                .set_counter(attachment, caller, request_id, request)
-                .await;
+        match attachment.route.operation {
+            HostOperation::NumberCounterSet => {
+                let request = parse_route(&routes::NUMBER_COUNTER_SET, payload)?;
+                require_counter_app(&self.config.app, &request.app)?;
+                self.set_number(attachment, caller, request_id, NumberSet::Counter(&request))
+                    .await
+            }
+            HostOperation::NumberSequenceSet => {
+                let request = parse_route(&routes::NUMBER_SEQUENCE_SET, payload)?;
+                require_counter_app(&self.config.app, &request.app)?;
+                self.set_number(attachment, caller, request_id, NumberSet::Pattern(&request))
+                    .await
+            }
+            _ => {
+                self.serve(attachment, caller.principal_id(), payload, self.project_env_key)
+                    .await
+            }
         }
-        let project_env_key = self.project_env_key;
-        self.serve(attachment, caller.principal_id(), payload, project_env_key)
-            .await
     }
 
     async fn serve(
@@ -331,44 +348,27 @@ impl AppRoutes<'_> {
         }
     }
 
-    /// Set one counter of a sequence of the requested application in an
-    /// operation transaction of the guest authority, logged in the write log
-    /// under the route's operation and the request id
-    /// (docs/architecture/data-access.md#setting-a-counter). The application is
-    /// a declared application of the release.
-    async fn set_counter(
+    async fn set_number(
         &self,
         attachment: &HostAttachment,
         caller: AuthenticatedCaller,
         request_id: Option<&str>,
-        request: NumberCounterSetRequest,
+        set: NumberSet<'_>,
     ) -> Result<Value, Refusal> {
-        require_counter_app(&self.config.app, &request.app)
-            .map_err(|refusal| counter_set_refusal(&refusal))?;
-        let set = CounterSet {
-            app: request.app,
-            sequence: request.sequence,
-            counter: request.counter,
-            key: request.key,
-            value: request.value,
-        };
-        let value = wamn_plugin::number_counter::set_number_counter(
+        wamn_plugin::number_counter::set_number(
             self.postgres,
             self.project,
             self.project_env_key,
             caller,
             &attachment.operation,
             request_id.unwrap_or_default(),
-            &set,
+            set,
         )
         .await
         .map_err(|error| match error.refusal() {
-            Some(refusal) => counter_set_refusal(refusal),
+            Some(refusal) => number_set_refusal(refusal),
             None => Refusal::Failed(error.into()),
-        })?;
-        Ok(routes::NUMBER_COUNTER_SET
-            .answer(NumberCounterSetResult { value })
-            .map_err(anyhow::Error::from)?)
+        })
     }
 
     /// Run `work` in one administration transaction of the route. A role or
@@ -446,21 +446,345 @@ impl AppRoutes<'_> {
 fn require_counter_app(
     served: &wamn_registry::AppName,
     app: &wamn_registry::AppName,
-) -> Result<(), CounterSetRefusal> {
+) -> Result<(), Refusal> {
     if served == app {
         Ok(())
     } else {
-        Err(CounterSetRefusal::InvalidInput { field: "app" })
+        Err(number_set_refusal(&NumberSetRefusal::InvalidInput { field: "app" }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CounterSetRefusal, DeclaredRefusal, Refusal, counter_set_refusal};
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+    use wamn_app::ingress::CredentialType;
+    use wamn_app::native_routes::{http_result, resolve_authorized_host_route, serve};
+    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_package::canonical_name::CanonicalName;
+    use wamn_postgres::{CredentialProvider, ResolvedCredential, WamnPostgres};
+    use wamn_registry::{ProjectEnvKey, ProjectId};
+    use wamn_routes::HostRouteSet;
+
+    fn sequence_set_route() -> (&'static CanonicalName, &'static HostAttachment) {
+        HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
+            .expect("the application serves the number sequence set route")
+    }
+
+    #[test]
+    fn sequence_set_refuses_a_caller_without_its_grant() -> anyhow::Result<()> {
+        let (id, attachment) = sequence_set_route();
+        let caller = AuthenticatedCaller::new(
+            id.clone(),
+            "00000000-0000-4000-8000-000000000081".parse()?,
+            CredentialType::Session,
+            false,
+            Default::default(),
+            None,
+        );
+        let denial = resolve_authorized_host_route(HostRouteSet::App, id, Some(&caller))
+            .expect("the route is registered")
+            .expect_err("the caller lacks the number sequence set grant");
+        let (status, body) = http_result(attachment, Err(denial));
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], "permission-denied");
+        assert_eq!(body["error"]["operation"], attachment.operation.as_str());
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_validation_refusals_name_the_pattern() -> anyhow::Result<()> {
+        for (refusal, code) in [
+            (NumberSetRefusal::InvalidInput { field: "pattern" }, "invalid_input"),
+            (NumberSetRefusal::PatternFieldsAdded, "pattern_fields_added"),
+            (NumberSetRefusal::PatternRequiresBareCounter, "pattern_requires_bare_counter"),
+        ] {
+            let Refusal::Declared(refusal) = number_set_refusal(&refusal) else {
+                panic!("expected a declared refusal for {code}");
+            };
+            let body = serde_json::to_value(refusal)?;
+            assert_eq!(body["code"], code);
+            assert_eq!(body["detail"]["field"], "pattern");
+        }
+        Ok(())
+    }
+
+    struct LocalGuestCredential(ResolvedCredential);
+
+    #[async_trait::async_trait]
+    impl CredentialProvider for LocalGuestCredential {
+        async fn resolve(
+            &self,
+            _project: &ProjectId,
+            class: AuthorityClass,
+            _project_env_key: Option<&ProjectEnvKey>,
+        ) -> anyhow::Result<Option<ResolvedCredential>> {
+            // The container uses a local port instead of the cluster's database DNS name.
+            Ok((class == AuthorityClass::GuestSql).then(|| self.0.clone()))
+        }
+    }
+
+    async fn wait_for_edit(observer: &mut Client, blockers: &[i32]) -> anyhow::Result<i32> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiter = sqlx::query_scalar(
+                    "SELECT pid FROM pg_catalog.pg_locks
+                     WHERE NOT granted AND pid <> ALL($1::integer[])
+                       AND pg_blocking_pids(pid) && $1
+                     LIMIT 1",
+                )
+                .bind(blockers)
+                .fetch_optional(&mut *observer)
+                .await?;
+                if let Some(pid) = waiter {
+                    return Ok(pid);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn sequence_set_replays_committed_result_and_refuses_changed_intent() -> anyhow::Result<()> {
+        use chrono::{DateTime, Utc};
+        use sqlx::Connection as _;
+        use uuid::Uuid;
+        use wamn_authentication::authorization::Authorization;
+        use wamn_postgres::provisioning_transaction::provisioning_transaction;
+        use wamn_test_infrastructure::database;
+
+        const START_PATTERN: &str = "PO-{seq:po,reset=site}";
+        let database = database::project().await?;
+        let mut admin = database.admin().await?;
+        let actor: PrincipalId = "00000000-0000-4000-8000-000000000081".parse()?;
+        let config = AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "receiving".parse()?,
+            grant_cache_seconds: 0,
+            components: Vec::new(),
+        };
+        let mut seed = provisioning_transaction(&mut admin).await?;
+        sqlx::query(
+            "INSERT INTO platform.\"user\" (id, issuer, sub, type, email)
+             VALUES ($1, 'https://fixture.example', 'receiver', 'user', 'receiver@example.test')",
+        )
+        .bind(Uuid::from(actor))
+        .execute(&mut *seed)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform.number_sequence (app, name, pattern)
+             VALUES ($1, 'purchase_order', $2)",
+        )
+        .bind(config.app.as_str())
+        .bind(START_PATTERN)
+        .execute(&mut *seed)
+        .await?;
+        seed.commit().await?;
+
+        let credential = LocalGuestCredential(ResolvedCredential {
+            database_url: database.login_url(WorkloadRoleFamily::App.login_name())?.to_string(),
+            guest_pool_max_size: 3,
+            platform_pool_max_size: 1,
+            wait_timeout_ms: 2000,
+            statement_timeout_ms: 5000,
+        });
+        let pools = Arc::new(WamnPostgres::with_provider(Arc::new(credential)));
+        let authorization = Arc::new(Authorization::new(Arc::clone(&pools)));
+        let postgres = OperationHost::new(
+            Arc::clone(&pools),
+            authorization,
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
+            Arc::new(wamn_blobstore::client::ObjectStorage::default()),
+        );
+        let project_env_key =
+            wamn_registry::project_env_key(&config.org, &config.project, &config.env);
+        let routes = AppRoutes {
+            postgres: &postgres,
+            pools: &pools,
+            project: &config.project,
+            config: &config,
+            project_env_key: &project_env_key,
+        };
+        let (id, attachment) = sequence_set_route();
+        let (counter_id, counter_attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberCounterSet)
+            .expect("the application serves the number counter set route");
+        let call = async |id: &CanonicalName,
+                          attachment: &HostAttachment,
+                          request_id: &str,
+                          value: Value|
+               -> anyhow::Result<Value> {
+            let caller = AuthenticatedCaller::new(
+                id.clone(),
+                actor,
+                CredentialType::Session,
+                false,
+                [attachment.reference.clone()].into(),
+                None,
+            );
+            let payload = json!([{"request_id": request_id, "value": value}]);
+            serve(attachment, payload, caller, async |attachment, caller, request_id, value| {
+                routes.handle(attachment, caller, request_id, &value).await
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))
+        };
+        let set = async |request_id: &str, sequence: &str, pattern: &str| {
+            call(id, attachment, request_id, json!({
+                "app": config.app.as_str(), "sequence": sequence, "pattern": pattern,
+            }))
+            .await
+        };
+        let set_counter = async |request_id: &str, key: &str, value: i64| {
+            call(counter_id, counter_attachment, request_id, json!({
+                "app": config.app.as_str(), "sequence": "purchase_order",
+                "counter": "po", "key": key, "value": value,
+            }))
+            .await
+        };
+
+        let first_pattern = "PO-2/{seq:order}";
+        let second_pattern = "PO-3/{seq:order}";
+        let other_app = call(id, attachment, "other-app", json!({
+            "app": "shipping", "sequence": "purchase_order", "pattern": first_pattern,
+        })).await?;
+        assert_eq!(other_app[0]["error"]["code"], "invalid_input");
+        assert_eq!(other_app[0]["error"]["detail"]["field"], "app");
+        let missing = set("first", "missing", first_pattern).await?;
+        assert_eq!(missing[0]["error"]["code"], "sequence_not_found");
+        assert_eq!(missing[0]["error"]["detail"]["field"], "sequence");
+        for (request_id, pattern) in [
+            ("change-option", "PO-{seq:po,per=site}"),
+            ("change-key", "PO-{seq:po,reset=region}"),
+        ] {
+            let changed = set(request_id, "purchase_order", pattern).await?;
+            assert_eq!(changed[0]["error"]["code"], "pattern_counter_changed");
+            assert_eq!(changed[0]["error"]["detail"]["field"], "pattern");
+        }
+
+        let mut observer = database::observer(&database.postgres, &database.database).await?;
+        let (sequence, original_created_at, original_created_by): (Uuid, DateTime<Utc>, Uuid) =
+            sqlx::query_as(
+                "SELECT id, created_at, created_by FROM platform.number_sequence
+                 WHERE app = $1 AND name = 'purchase_order'",
+            )
+            .bind(config.app.as_str())
+            .fetch_one(&mut observer)
+            .await?;
+
+        assert_eq!(set_counter("initial-counter", "site-a", 1).await?[0]["value"]["value"], 1);
+        let mut held = admin.begin().await?;
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM platform.number_counter
+             WHERE sequence_id = $1 AND counter = 'po' AND key_value = 'site-a' FOR UPDATE",
+        )
+        .bind(sequence)
+        .fetch_one(&mut *held)
+        .await?;
+        let site_a = set_counter("edit-site-a", "site-a", 2);
+        tokio::pin!(site_a);
+        let blockers = [blocker];
+        tokio::select! {
+            result = &mut site_a => anyhow::bail!("site A completed before its counter row was released: {result:?}"),
+            waiter = wait_for_edit(&mut observer, &blockers) => { waiter?; }
+        }
+        let site_b = set_counter("edit-site-b", "site-b", 3).await?;
+        assert_eq!(site_b[0]["value"]["value"], 3);
+        held.commit().await?;
+        assert_eq!(site_a.await?[0]["value"]["value"], 2);
+
+        let mut held = admin.begin().await?;
+        // Hold the first edit at its UPDATE while the other requests start.
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM platform.number_sequence
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(sequence)
+        .fetch_one(&mut *held)
+        .await?;
+        let first = set("first", "purchase_order", first_pattern);
+        let queued = set("queued", "purchase_order", "PO-3/{field:site}/{seq:order}");
+        let counter = set_counter("old-counter", "site-a", 10);
+        tokio::pin!(first, queued, counter);
+        let blockers = [blocker];
+        let first_pid = tokio::select! {
+            result = &mut first => anyhow::bail!("the first edit completed before the row lock released: {result:?}"),
+            waiter = wait_for_edit(&mut observer, &blockers) => waiter?,
+        };
+        let blockers = [first_pid];
+        let queued_pid = tokio::select! {
+            result = &mut first => anyhow::bail!("the first edit completed before the row lock released: {result:?}"),
+            result = &mut queued => anyhow::bail!("the second edit completed before the first committed: {result:?}"),
+            waiter = wait_for_edit(&mut observer, &blockers) => waiter?,
+        };
+        let blockers = [first_pid, queued_pid];
+        tokio::select! {
+            result = &mut first => anyhow::bail!("the first edit completed before the row lock released: {result:?}"),
+            result = &mut queued => anyhow::bail!("the second edit completed before the first committed: {result:?}"),
+            result = &mut counter => anyhow::bail!("the counter edit completed before the pattern edit committed: {result:?}"),
+            waiter = wait_for_edit(&mut observer, &blockers) => { waiter?; }
+        }
+        held.commit().await?;
+        let (first, queued, counter) = tokio::try_join!(first, queued, counter)?;
+        assert_eq!(first[0]["value"]["pattern"], first_pattern);
+        assert_eq!(queued[0]["error"]["code"], "pattern_fields_added");
+        assert_eq!(counter[0]["error"]["code"], "counter_not_found");
+        assert_eq!(counter[0]["error"]["detail"]["field"], "counter");
+        let second = set("second", "purchase_order", second_pattern).await?;
+        assert_eq!(second[0]["value"]["pattern"], second_pattern);
+        assert_eq!(set("first", "purchase_order", first_pattern).await?, first);
+        let conflict = set("first", "purchase_order", second_pattern).await?;
+        assert_eq!(conflict[0]["error"]["code"], "idempotency_conflict");
+        assert_eq!(conflict[0]["error"]["detail"]["field"], "request_id");
+
+        let (stored, created_at, created_by, updated_at, updated_by):
+            (String, DateTime<Utc>, Uuid, DateTime<Utc>, Uuid) = sqlx::query_as(
+            "SELECT pattern, created_at, created_by, updated_at, updated_by
+             FROM platform.number_sequence WHERE id = $1",
+        )
+        .bind(sequence)
+        .fetch_one(&mut observer)
+        .await?;
+        assert_eq!(stored, second_pattern);
+        assert_eq!((created_at, created_by), (original_created_at, original_created_by));
+        assert_ne!(created_by, Uuid::from(actor));
+        assert_eq!(updated_by, Uuid::from(actor));
+
+        let changes: Vec<(String, Uuid, DateTime<Utc>, String, String)> = sqlx::query_as(
+            "SELECT operation, changed_by, changed_at, before->>'pattern', after->>'pattern'
+             FROM platform.number_sequence_history
+             WHERE row_key = jsonb_build_object('id', $1::uuid) AND type = 'update'
+             ORDER BY position",
+        )
+        .bind(sequence)
+        .fetch_all(&mut observer)
+        .await?;
+        let [first_change, second_change] = changes.as_slice() else {
+            anyhow::bail!("expected a history row for each committed pattern change: {changes:?}");
+        };
+        for ((operation, changed_by, _, before, after), expected) in [
+            (first_change, (START_PATTERN, first_pattern)),
+            (second_change, (first_pattern, second_pattern)),
+        ] {
+            assert_eq!(operation, attachment.operation.as_str());
+            assert_eq!(*changed_by, Uuid::from(actor));
+            assert_eq!((before.as_str(), after.as_str()), expected);
+        }
+        assert_eq!(updated_at, second_change.2);
+        Ok(())
+    }
 
     #[test]
     fn counter_set_request_id_nul_message() {
-        let refusal = counter_set_refusal(&CounterSetRefusal::RequestIdContainsNul);
+        let refusal = number_set_refusal(&NumberSetRefusal::RequestIdContainsNul);
         let Refusal::Declared(refusal) = refusal else {
             panic!("expected a declared counter set refusal: {refusal:?}");
         };

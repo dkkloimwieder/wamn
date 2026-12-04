@@ -367,7 +367,7 @@ After the component returns, the host finishes the claim and commits.
 SQLx runs each statement on the same connection.
 The [execution path](execution.md#native-dispatch) describes the transaction.
 
-Counter set and generated delete know their complete success result before the work.
+Counter set, pattern set, and generated delete know their complete success result before the work.
 The host stages that result and records it when the operation finishes.
 The claim stays open until host commit, including when its result is known in advance.
 The delete result is `{"value":{"outcome":"deleted"}}`.
@@ -625,6 +625,36 @@ Both use the host operation transaction. PostgreSQL privileges and row policies 
 - `sequences` defines a name and a default pattern. Environment apply creates the `number_sequence` row if it is absent. The admin owns the pattern after creation, and environment apply keeps it. A sequence needs no model field or declared caller. Its keys can use values from outside the model.
 
 - Every sequence a package declares is callable from any of its commands (`sequences::<name>::next` and `peek`). No build refusal depends on whether a field or a command uses it.
+
+### Changing a pattern
+
+The application host route `number_sequence.set` changes how a sequence renders future numbers.
+The caller needs the `admin` role or a grant for this operation.
+The request carries a request ID and names the served application, the sequence, and the new pattern.
+The route changes the stored pattern and returns it as `pattern`.
+
+The route answers `invalid_input` on `pattern` for empty text, a NUL character, or invalid pattern syntax.
+If the new pattern reuses a counter name, it must keep that counter's option and key.
+The route answers `pattern_counter_changed` if the new pattern adds, removes, or changes `reset=` or `per=` for that counter.
+The route checks the counter options first.
+It then answers `pattern_fields_added` if the new pattern names a field outside the stored pattern.
+Generated commands pass only the fields that the default pattern names.
+The pattern can use a new counter name. It can also change the width, pad character, hexadecimal format, or literal text.
+If the stored pattern is a single counter without options or other text, the new pattern must keep that form.
+The route answers `pattern_requires_bare_counter` if the new pattern changes that form.
+The other declared refusals are `sequence_not_found`, `idempotency_conflict`, and `permission_denied`.
+
+Pattern edits take an exclusive lock on the sequence.
+Counter edits take a shared lock, so edits to different keys can proceed together.
+The pattern route claims the request ID in the write log under the caller.
+It reads the stored pattern and calls `platform.set_pattern` in the same transaction.
+A retry of a committed request returns its stored result.
+The stamp and history triggers record each change to the stored pattern.
+In a write operation, each number uses the pattern that is committed when the renderer reads it.
+A pattern change can take effect between two numbers in the same posting.
+Read operations use `REPEATABLE READ` and render from their transaction snapshot.
+A peek can use the old pattern after an edit commits.
+The destination model checks the resulting number when an operation uses it.
 
 ## Record history
 
@@ -945,11 +975,13 @@ The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
 `wamn_app` can use the `platform` schema and read `user`, `role`, `user_role`, `permission`, `env`, and the platform configuration tables.
-It can run the counter functions and use the write log. The role has no grant on `platform.pat`.
+It can run the counter functions and `platform.set_pattern` and use the write log. The role has no grant on `platform.pat`.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`. It inserts the counter row at 1 when the row is absent, returns the value, and increments it, under the row lock. It tests no project and reads no claim. It refuses an id that is not a sequence with `undefined_object`. Guest numbering SQL resolves the sequence by `wamn_authority.current_app()` and the sequence name.
 The guest calls the counter functions in the host operation transaction.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It is the write of the `number_counter.set` host route: under the row lock, it inserts the counter row with the value or sets the value of the row. It refuses a value below 1 with `invalid_parameter_value`.
+`platform.set_pattern(sequence, pattern)` is `SECURITY DEFINER` and updates the sequence with that ID.
+It returns `undefined_object` if the sequence does not exist.
 The `wamn_platform` role holds project administration grants. History triggers record changes to the base tables. [Project grants](../../deploy/sql/project-platform-grants.sql)
 Role commands use the application host's `wamn_platform` grants of `SELECT`, `INSERT`, and `UPDATE` on `role`. The next authorization read sees changes to role activity.
 Identity password login reads active org membership in the system database and needs no project role reader.

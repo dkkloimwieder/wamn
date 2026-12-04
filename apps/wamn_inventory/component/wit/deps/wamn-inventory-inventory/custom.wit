@@ -42,6 +42,10 @@ interface open {
     constraint: string,
   }
 
+  record check-violation-detail {
+    constraint: string,
+  }
+
   variant open-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -50,6 +54,7 @@ interface open {
     retry,
     timeout,
     unique-violation(unique-violation-detail),
+    check-violation(check-violation-detail),
   }
 
   record open-item {
@@ -205,6 +210,10 @@ interface adjust {
     constraint: string,
   }
 
+  record check-violation-detail {
+    constraint: string,
+  }
+
   variant adjust-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -214,6 +223,7 @@ interface adjust {
     stale-revision(stale-revision-detail),
     timeout,
     unique-violation(unique-violation-detail),
+    check-violation(check-violation-detail),
   }
 
   record adjust-item {
@@ -294,6 +304,10 @@ interface move {
     constraint: string,
   }
 
+  record check-violation-detail {
+    constraint: string,
+  }
+
   variant move-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -303,6 +317,7 @@ interface move {
     stale-revision(stale-revision-detail),
     timeout,
     unique-violation(unique-violation-detail),
+    check-violation(check-violation-detail),
   }
 
   record move-item {
@@ -383,6 +398,10 @@ interface status-change {
     constraint: string,
   }
 
+  record check-violation-detail {
+    constraint: string,
+  }
+
   variant status-change-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -392,6 +411,7 @@ interface status-change {
     stale-revision(stale-revision-detail),
     timeout,
     unique-violation(unique-violation-detail),
+    check-violation(check-violation-detail),
   }
 
   record status-change-item {
@@ -468,6 +488,10 @@ interface split {
     constraint: string,
   }
 
+  record check-violation-detail {
+    constraint: string,
+  }
+
   variant split-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -477,6 +501,7 @@ interface split {
     stale-revision(stale-revision-detail),
     timeout,
     unique-violation(unique-violation-detail),
+    check-violation(check-violation-detail),
   }
 
   record split-item {
@@ -557,6 +582,10 @@ interface merge {
     constraint: string,
   }
 
+  record check-violation-detail {
+    constraint: string,
+  }
+
   variant merge-error {
     idempotency-conflict(idempotency-conflict-detail),
     internal-error,
@@ -566,6 +595,7 @@ interface merge {
     stale-revision(stale-revision-detail),
     timeout,
     unique-violation(unique-violation-detail),
+    check-violation(check-violation-detail),
   }
 
   record merge-item {

@@ -22,7 +22,8 @@ use crate::host_wire::{
     FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest, FilePutResult,
     IntegrationTypeListRequest, IntegrationTypeListResult, MemberGrantRequest, MemberGrantResult,
     MemberListRequest, MemberListResult, NumberCounterSetRequest, NumberCounterSetResult,
-    OrgAdminGrantRequest, OrgAdminGrantResult, PatIssueRequest, PatListRequest, PatListResult,
+    NumberSequenceSetRequest, NumberSequenceSetResult, OrgAdminGrantRequest, OrgAdminGrantResult,
+    PatIssueRequest, PatListRequest, PatListResult,
     PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
     PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
     ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
@@ -238,6 +239,8 @@ const ADMIN_FIXED_TEXT: &str =
 const ROLE_NOT_FOUND_TEXT: &str = "This role does not exist.";
 const ROLE_MISSING_OR_INACTIVE_TEXT: &str = "This role is missing or inactive.";
 const APP_USER_NOT_FOUND_TEXT: &str = "The application has no such user.";
+const SEQUENCE_NOT_FOUND_TEXT: &str = "The application has no number sequence of this name.";
+const SET_CONFLICT_TEXT: &str = "This request id was used for a different set.";
 const USER_IN_ANOTHER_ORG_TEXT: &str = "The user already belongs to another org.";
 const USER_REFUSED_TEXT: &str =
     "Identity refused the user of this email, for example a disabled user.";
@@ -570,16 +573,30 @@ host_routes! {
                 "counter_not_found",
                 Some("The pattern of the sequence has no counter of this name."),
             ),
-            TransactionInvariant(
-                "idempotency_conflict",
-                Some("This request id was used for a different set."),
-            ),
+            TransactionInvariant("idempotency_conflict", Some(SET_CONFLICT_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
+            TransactionInvariant("sequence_not_found", Some(SEQUENCE_NOT_FOUND_TEXT)),
+        ];
+    NumberSequenceSet(NUMBER_SEQUENCE_SET, NumberSequenceSetRequest, NumberSequenceSetResult):
+        App, "number_sequence.set", Command, "POST", Granted,
+        &[
+            TransactionInvariant("idempotency_conflict", Some(SET_CONFLICT_TEXT)),
+            MalformedInput("invalid_input", None),
             TransactionInvariant(
-                "sequence_not_found",
-                Some("The application has no number sequence of this name."),
+                "pattern_counter_changed",
+                Some("Keep the same reset or per option and key when you reuse a counter name."),
             ),
+            TransactionInvariant(
+                "pattern_fields_added",
+                Some("The new pattern must use only fields in the current pattern."),
+            ),
+            TransactionInvariant(
+                "pattern_requires_bare_counter",
+                Some("This sequence requires one counter without options or other text."),
+            ),
+            PermissionDenied,
+            TransactionInvariant("sequence_not_found", Some(SEQUENCE_NOT_FOUND_TEXT)),
         ];
     WorkflowAuthor(WORKFLOW_AUTHOR, WorkflowAuthorRequest, WorkflowAuthorResult):
         App, "workflow.author", Command, "POST", Admin,
@@ -976,6 +993,31 @@ fn wire_item(member: &str, value: Value, keyed: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_operations::NUMBER_SEQUENCE_SET;
+
+    #[test]
+    fn number_sequence_set_is_a_granted_app_command() {
+        let (_, attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
+            .expect("the application serves the number sequence set route");
+        assert_eq!(attachment.route.type_, OperationType::Command);
+        assert_eq!(attachment.route.authority, HostRouteAuthority::Granted);
+        assert_eq!(attachment.method(), "POST");
+
+        let request = NUMBER_SEQUENCE_SET.parse(json!({
+            "app": "receiving", "sequence": "purchase_order", "pattern": "PO-2/{seq:po}",
+        }))
+        .expect("the route accepts the number sequence set request");
+        assert_eq!(request.app.as_str(), "receiving");
+        assert_eq!(request.sequence, "purchase_order");
+        assert_eq!(
+            NUMBER_SEQUENCE_SET
+                .answer(NumberSequenceSetResult { pattern: request.pattern })
+                .expect("the route encodes the stored pattern"),
+            json!({"pattern": "PO-2/{seq:po}"}),
+        );
+    }
 
     #[test]
     fn openapi_generates_for_each_host_route_set() {

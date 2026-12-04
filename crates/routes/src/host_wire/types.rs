@@ -111,6 +111,21 @@ pub struct NumberCounterSetResult {
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct NumberSequenceSetRequest {
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
+    pub sequence: String,
+    pub pattern: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NumberSequenceSetResult<P = String> {
+    pub pattern: P,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PermissionGrantRequest {
     pub role: String,
     #[schemars(with = "String")]

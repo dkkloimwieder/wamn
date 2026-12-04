@@ -252,6 +252,7 @@ impl HostRouteDelivery {
             | HostOperation::UserRoleGrant
             | HostOperation::UserRoleRevoke
             | HostOperation::NumberCounterSet
+            | HostOperation::NumberSequenceSet
             | HostOperation::PermissionMine
             | HostOperation::FileGet
             | HostOperation::FileDelete

@@ -331,10 +331,16 @@ async fn exercise_inventory(
     let (_, set_counter) = HostRouteSet::App.attachments()
         .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberCounterSet)
         .context("number_counter.set attachment")?;
-    request::wamn(&app.env.org, &[
-        "grant-permission", "--app-url", &app.env.app_api_url(APP)?,
-        "--role", common::CALLER_ROLE, "--operation", &set_counter.reference,
-    ]).await?;
+    let (_, set_pattern) = HostRouteSet::App.attachments()
+        .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
+        .context("number_sequence.set attachment")?;
+    let app_url = app.env.app_api_url(APP)?;
+    for attachment in [set_counter, set_pattern] {
+        request::wamn(&app.env.org, &[
+            "grant-permission", "--app-url", &app_url,
+            "--role", common::CALLER_ROLE, "--operation", &attachment.reference,
+        ]).await?;
+    }
     let routes = &app.routes;
     let mut master = create_stock_inputs(routes, "").await?;
     let original = open_request("opening", PAST, &master.reason, &master.lines);
@@ -434,32 +440,23 @@ async fn exercise_inventory(
     success(routes.post(path, counter_request("resume-inventory-counter", INVENTORY_SEQUENCE, counter, next)).await?)?;
     assert_transaction_number_collision(routes, &mut database, path, &first, future_stock, &master).await?;
 
-    let sort_field = manifest["compiled_operations"]["inventory.query"]["input"]["pagination"]["default_sort"]["field"]
-        .as_str().context("inventory query default sort field")?;
     let mut all_ids = ids.clone();
     for stock in &baseline.inventory {
         assert!(all_ids.insert(field(stock, "id")?));
     }
-    let forward = walk_inventory(routes, sort_field, "ascending", &all_ids).await?;
-    let backward = walk_inventory(routes, sort_field, "descending", &all_ids).await?;
-    assert!(backward.iter().eq(forward.iter().rev()), "descending query must reverse ascending order");
-
     let generated = read_value(routes, "/inventory/get", &json!({"id": future_id})).await?;
     assert_eq!(generated["id"], future_stock["id"]);
     assert_eq!(generated["row_version"], future_stock["row_version"]);
 
     let missing_id = "missing/INV-7";
-    let (status, answer) = read(routes, "/inventory/get", &json!({"id": missing_id})).await?;
-    assert_eq!(status, 200);
-    refusal(&answer[0], "not_found", "id");
-    assert_eq!(answer[0]["error"]["detail"]["id"], missing_id);
     let (status, answer) = read(routes, CURRENT, &json!({"after_cursor": missing_id})).await?;
     assert_eq!(status, 200);
     refusal(&answer[0], "invalid_input", "cursor");
 
     exercise_postings(
         app, &mut database, actor, &mut master, [&first, &future], future_stock,
-        (path, &pattern, &all_ids), &manifest, baseline,
+        (path, &pattern, &all_ids), set_pattern.path().context("number_sequence.set path")?,
+        &manifest, baseline,
     ).await?;
     exercise_other_master_updates(routes, &manifest).await?;
 
@@ -799,6 +796,97 @@ fn counter_request(request_id: &str, sequence: &str, counter: &Counter, value: i
     }})
 }
 
+async fn exercise_pattern_changes(
+    routes: &Routes,
+    database: &mut Observed,
+    path: &str,
+    manifest: &Value,
+    master: &StockInputs,
+    location_id: &Value,
+) -> anyhow::Result<()> {
+    let set = async |request_id: &str, sequence: &str, pattern: &str| -> anyhow::Result<()> {
+        success(routes.post(path, json!({"request_id": request_id, "value": {
+            "app": APP, "sequence": sequence, "pattern": pattern,
+        }})).await?)?;
+        Ok(())
+    };
+    let default_pattern = field(&manifest["sequences"][INVENTORY_SEQUENCE], "pattern")?;
+    let pattern = parse(default_pattern)?;
+    let counter = pattern.counters().next().context("the inventory sequence has a counter")?;
+    let punctuation = format!("INV-2/{{seq:{},width=6}}", counter.name());
+    let proposed = parse(&punctuation)?;
+    let [Part::Literal(prefix), Part::Counter(counter)] = proposed.parts() else {
+        anyhow::bail!("the proposed pattern needs a prefix and a counter");
+    };
+    let next = next_counter(database, INVENTORY_SEQUENCE, counter).await?;
+    set("pattern-punctuation", INVENTORY_SEQUENCE, &punctuation).await?;
+    let mut lines = master.lines[..2].to_vec();
+    for line in &mut lines {
+        line["location_id"] = location_id.clone();
+    }
+    let opened = success(routes.post(OPEN, open_request("pattern-opening", PAST, &master.reason, &lines)).await?)?;
+    let new_stock = rows(&opened, "inventory")?;
+    assert_eq!(new_stock.len(), lines.len());
+    for (value, stock) in (next..).zip(new_stock) {
+        assert_eq!(field(stock, "id")?, format!("{prefix}{}", render_counter(counter, value)));
+    }
+
+    let stock = &new_stock[0];
+    set("pattern-existing-id", INVENTORY_SEQUENCE, field(stock, "id")?).await?;
+    let before = posting_records(database).await?;
+    let inventory = &manifest["models"]["inventory"];
+    let constraint = primary_key_constraint(database, field(inventory, "schema")?, field(inventory, "table")?).await?;
+    for (route, request) in [
+        (OPEN, open_request("pattern-open-collision", PAST, &master.reason, &lines[..1])),
+        (SPLIT, split_input("pattern-split-collision", stock, "1")),
+    ] {
+        let answer = routes.post(route, request).await?;
+        assert_eq!(answer["error"]["code"], "unique_violation", "{route}: {answer}");
+        assert_eq!(answer["error"]["detail"]["constraint"], constraint, "{route}");
+        assert_eq!(posting_records(database).await?, before, "{route} must preserve postings");
+    }
+
+    // The pattern renders spaces, so inventory.id fails its trimmed length check.
+    set("pattern-blank-id", INVENTORY_SEQUENCE, " ").await?;
+    for (route, request) in [
+        (OPEN, open_request("pattern-open-blank-id", PAST, &master.reason, &lines[..1])),
+        (SPLIT, split_input("pattern-split-blank-id", stock, "1")),
+    ] {
+        let answer = routes.post(route, request).await?;
+        assert_eq!(answer["error"]["code"], "check_violation", "{route}: {answer}");
+        assert_eq!(answer["error"]["detail"]["constraint"], "inventory_id_check", "{route}: {answer}");
+        assert_eq!(posting_records(database).await?, before, "{route} must preserve postings");
+    }
+    set("pattern-restore-id", INVENTORY_SEQUENCE, default_pattern).await?;
+
+    let transaction_pattern = field(&manifest["sequences"][TRANSACTION_SEQUENCE], "pattern")?;
+    set("pattern-blank-transaction", TRANSACTION_SEQUENCE, " ").await?;
+    let adjustment = posting_input("pattern-adjust-blank-transaction", Some(&master.reason), &[
+        posting_line(stock, "target_quantity", &json!("13")),
+    ]);
+    let answer = routes.post(ADJUST, adjustment).await?;
+    assert_eq!(answer["error"]["code"], "check_violation", "{answer}");
+    assert_eq!(answer["error"]["detail"]["constraint"], "inv_trx_number_check", "{answer}");
+    assert_eq!(posting_records(database).await?, before, "adjust must preserve postings");
+    set("pattern-restore-transaction", TRANSACTION_SEQUENCE, transaction_pattern).await?;
+
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM inv.inventory")
+        .fetch_all(&mut database.connection).await?;
+    let expected = ids.iter().map(String::as_str).collect();
+    let sort_field = manifest["compiled_operations"]["inventory.query"]["input"]["pagination"]["default_sort"]["field"]
+        .as_str().context("inventory query default sort field")?;
+    let forward = walk_inventory(routes, sort_field, "ascending", &expected).await?;
+    let backward = walk_inventory(routes, sort_field, "descending", &expected).await?;
+    assert!(backward.iter().eq(forward.iter().rev()), "descending query must reverse ascending order");
+
+    let missing_id = "missing/INV-7";
+    let (status, answer) = read(routes, "/inventory/get", &json!({"id": missing_id})).await?;
+    assert_eq!(status, 200);
+    refusal(&answer[0], "not_found", "id");
+    assert_eq!(answer[0]["error"]["detail"]["id"], missing_id);
+    Ok(())
+}
+
 async fn walk_inventory(
     routes: &Routes,
     field_name: &str,
@@ -834,6 +922,7 @@ async fn exercise_postings(
     [open, future]: [&Value; 2],
     unchanged: &Value,
     inventory_numbers: (&str, &Pattern, &BTreeSet<&str>),
+    pattern_path: &str,
     manifest: &Value,
     baseline: &InventoryRecords,
 ) -> anyhow::Result<()> {
@@ -1099,6 +1188,7 @@ async fn exercise_postings(
         &master.labels,
     ).await?;
 
+    exercise_pattern_changes(routes, database, pattern_path, manifest, master, &destination["id"]).await?;
     let mut opening_line = master.lines.first().context("inventory opening line")?.clone();
     opening_line["location_id"] = destination["id"].clone();
     let merge_line_maximum = usize::try_from(

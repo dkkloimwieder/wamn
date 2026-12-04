@@ -137,6 +137,7 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:user-role/grant@0.10.0` | Takes `user_id` of an application user and `role`, and gives the role. Answers `granted`. |
 | `wamn-control:user-role/revoke@0.10.0` | Takes `user_id` and `role`, and takes the role. Direct `admin` grants and revokes refuse. Administration comes from the system project or org role. Answers `revoked`. |
 | `wamn-control:number-counter/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, `counter`, `key` and the `int64` `value`, and sets that counter. Returns `value`. Declared refusals include `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`. |
+| `wamn-control:number-sequence/set@0.10.0` | Authority `Granted`. Takes `app`, `sequence`, and `pattern`. Returns the stored `pattern`. See [Changing a pattern](data-access.md#changing-a-pattern) for the declared refusals. |
 | `workflow.author` | Application admin. Takes a format 0.3 `graph` and optional `execution_role`. Stores a disabled immutable version. |
 | `workflow.enable`, `workflow.disable` | Application admin. Take `workflow_id` and `version`. Change which version accepts new runs. |
 | `workflow.list` | Application admin. Lists workflow versions for the application. |
@@ -495,7 +496,7 @@ The [record history log](data-access.md#history-tables-and-the-log-trigger) reco
 The same row stores the operation's application name from `env.yaml` in `app`.
 A base operation uses the map application that holds its declaring package.
 A component outside the composed entry uses the same map.
-The `number_counter.set` route binds the requested application after it finds the name in that map.
+The `number_counter.set` and `number_sequence.set` routes bind the requested application after they make sure that the release serves it.
 Other host routes, host queue transactions, and platform reads bind no application.
 
 An absent application binds an empty value, so a pooled connection keeps no earlier application.
