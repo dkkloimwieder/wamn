@@ -64,7 +64,7 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 ### T6. System database and key custody
 
 - The system database gets a backup. Production runs more than one instance. During development it runs one.
-- The NATS operator root key stays in the system database. Remove the signing-key layer. Its types in `identity.nats_key` are `operator-signing`, `system-signing`, `platform-signing`, and `env-signing`. Revocation entries then clear only when the account key rotates.
+- Direct NATS signing. Closed in A1 (`1fb3eb34e`). The operator root key stays in the system database and signs the operator JWT and every account JWT. Each account key signs its own user JWTs. Revocation entries never clear (`wamn-der5n.1`).
 - Identity is trusted with every key. The key table is encrypted under a cloud KMS key on GCP, and that key outlives the cluster so a restore works.
 - System connection budget. Closed in E5.6 (`c3eb6fb6c`) and kept by audit item M-07 (`b9b4c9474`). `deploy/charts/infrastructure/templates/system-database.yaml::spec.postgresql.parameters.max_connections` fixes the limit at 320. `deploy/charts/platform/templates/system-database-poolers.yaml::spec.pgbouncer.parameters` takes the Pooler totals from chart values for reload.
 
