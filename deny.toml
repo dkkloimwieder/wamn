@@ -3,8 +3,8 @@ unmaintained = "all"
 ignore = [
     { id = "RUSTSEC-2026-0440", reason = "The testcontainers dependency astral-tokio-tar has no fixed release." },
     { id = "RUSTSEC-2026-0542", reason = "humantime has no fixed release." },
-    { id = "RUSTSEC-2026-0543", reason = "chrono has no fixed release and wasmCloud v2.13.0 shares it." },
-    { id = "RUSTSEC-2026-0620", reason = "wasmCloud v2.13.0 shares curve25519-dalek. The owner requires leaving shared versions unchanged." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no fixed release and wasmCloud v2.13.1 shares it." },
+    { id = "RUSTSEC-2026-0620", reason = "wasmCloud v2.13.1 shares curve25519-dalek. The owner requires leaving shared versions unchanged." },
 ]
 
 [licenses]

@@ -1,6 +1,6 @@
 dependencies:
 - name: runtime-operator
   repository: oci://ghcr.io/wasmcloud/charts
-  version: 2.13.0
-digest: sha256:27680f7a2f04d5f3bb3672c1c874d941ed655dbb78995919985932a21748cfde
-generated: "2026-12-02T16:30:42.987836332-05:00"
+  version: 2.13.1
+digest: sha256:1b42acc3a6769496c98abd38523c0084a053db96f91f683748909b77c6766c6c
+generated: "2026-12-04T07:51:37.175445199-05:00"

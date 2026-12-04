@@ -6,7 +6,7 @@ use std::sync::Arc;
 use wamn_engine::ingress::IngressRouting;
 use wash_runtime::engine::workload::ResolvedWorkload;
 use wash_runtime::host::http::{
-    HostHandler, IngressRoute, NormalizedPathPrefix, RouteScope, ServiceHttpJob,
+    HostEgress, HostHandler, IngressRoute, NormalizedPathPrefix, RouteScope, ServiceHttpJob,
 };
 
 pub(super) struct PlatformHttp {
@@ -94,8 +94,8 @@ impl HostHandler for PlatformHttp {
     async fn inject_meters(&self, meters: &wash_runtime::observability::Meters) {
         self.ingress.inject_meters(meters).await;
     }
-    fn install_egress_gate(&self, gate: wash_runtime::host::egress_policy::EgressAddressGate) {
-        self.ingress.install_egress_gate(gate);
+    fn egress(&self) -> &dyn HostEgress {
+        self.ingress.egress()
     }
     async fn start(&self) -> anyhow::Result<()> {
         self.ingress.start().await
@@ -183,17 +183,6 @@ impl HostHandler for PlatformHttp {
             .has_trigger_service_messaging(workload_id)
             .await
     }
-    fn outgoing_request(
-        &self,
-        workload_id: &str,
-        request: hyper::Request<wasmtime_wasi_http::WasiBody>,
-        options: Option<wasmtime_wasi_http::RequestOptions>,
-        future: wash_runtime::host::http::RequestIoFuture,
-        allowed_hosts: &[wash_runtime::host::allowed_hosts::AllowedHost],
-    ) -> wash_runtime::host::http::SendFuture {
-        self.ingress
-            .outgoing_request(workload_id, request, options, future, allowed_hosts)
-    }
 }
 
 #[cfg(test)]
@@ -267,7 +256,7 @@ mod tests {
             .expect("request");
         let allowed: [AllowedHost; 1] = ["*".parse().expect("allow any")];
 
-        let sent = Box::into_pin(handler.outgoing_request(
+        let sent = Box::into_pin(handler.egress().outgoing_request(
             "workload",
             request,
             None,
