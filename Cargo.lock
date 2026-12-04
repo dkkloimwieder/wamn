@@ -7252,6 +7252,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "wamn-digest",
  "wamn-identity-protocol",
  "wamn-package",
  "wamn-principal",

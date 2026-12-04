@@ -2,12 +2,8 @@
 
 use postgres_protocol::escape::escape_literal;
 
-const ROLE_BOOTSTRAP_LOCK: &str = "pg_advisory_xact_lock(hashtext('wamn_role_bootstrap'))";
-
-/// Lock the database before inspecting its installation state.
-pub fn role_bootstrap_lock_sql() -> String {
-    format!("SELECT {ROLE_BOOTSTRAP_LOCK}")
-}
+/// Advisory lock key for shared database role setup.
+pub const ROLE_BOOTSTRAP_LOCK_KEY: &str = "wamn_role_bootstrap";
 
 /// Create shared roles without login access and refuse existing roles with unsafe attributes.
 pub fn ensure_acl_roles_sql(roles: &[&str]) -> String {
@@ -19,7 +15,7 @@ pub fn ensure_acl_roles_sql(roles: &[&str]) -> String {
     let body = format!(
         "DECLARE role_name text;
          BEGIN
-             PERFORM {ROLE_BOOTSTRAP_LOCK};
+             PERFORM pg_advisory_xact_lock(hashtextextended('{ROLE_BOOTSTRAP_LOCK_KEY}', 0));
              FOREACH role_name IN ARRAY ARRAY[{roles}]::text[] LOOP
                  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = role_name) THEN
                      EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS', role_name);

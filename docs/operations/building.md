@@ -25,8 +25,8 @@ For tests, see [running tests](running-tests.md#run-the-tests) for the required 
 Cargo writes its output to `CARGO_TARGET_DIR`, so commands in this repository use `$CARGO_TARGET_DIR` and not `target/` or `apps/target`.
 `wamn build` still writes package output to `apps/target/wamn`.
 
-Platform installations use the full schema files under `deploy/sql/`.
-These files own each schema.
+Platform installs and upgrades run the numbered system migrations under `deploy/sql/system/`.
+Every environment apply runs the numbered project migrations under `deploy/sql/project/`.
 
 ## Platform version
 
@@ -129,7 +129,7 @@ Publication repeats this comparison.
 
 The build writes each package component to `components/<name>.wasm` under its build output.
 Publication checks the fingerprint beside that output and hashes the files it reads.
-The dev loop watches package roots, `apps/guests/`, shared WIT, and the local Cargo dependency closure.
+The dev loop watches package roots, `apps/guests/`, shared WIT, and direct and indirect local Cargo dependencies.
 An edit to these inputs rebuilds the affected components.
 
 WIT bindings read canonical package directories through ordered `path` lists. Put dependencies before the consumer world.
@@ -150,8 +150,10 @@ The component builder runs Cargo separately for each guest. It builds the HTTP r
 It publishes the HTTP route and workflow guests as OCI components under `<registry>/wamn/ingress` and `<registry>/wamn/workflow`.
 
 It builds the Modbus integration before it accesses the registry.
-It publishes Modbus under `<registry>/wamn/integrations` when its OCI manifest digest matches the pin in `deploy/sql/system-schema.sql`.
-If a build reports an expected digest change, copy the built digest from the error into the Modbus row.
+It publishes Modbus under `<registry>/wamn/integrations` when its OCI manifest digest matches the pin in the newest system migration that sets one.
+If the pin needs to change, add a new numbered SQL file in `deploy/sql/system/`.
+Insert a new Modbus version with `INSERT INTO registry.integration_type_version ... VALUES` and use the built digest from the error.
+Keep applied migration files intact.
 Run the build again.
 
 The registry must already be available and authenticated through the Docker configuration.

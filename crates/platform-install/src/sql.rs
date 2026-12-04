@@ -11,6 +11,7 @@ pub use database_grants::revoke_public_connect_base_grants_sql;
 pub fn ensure_system_roles_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         wamn_postgres::ensure_acl_roles_sql(&[
+            wamn_role::APP_ROLE,
             wamn_role::SYSTEM_READER_ROLE,
             wamn_role::IDENTITY_ISSUER_ROLE,
             wamn_role::CONTROL_ROLE,

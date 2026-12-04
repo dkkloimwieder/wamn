@@ -11,8 +11,11 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let migration =
         wamn_test_infrastructure::database::bootstrap_project(&postgres, "project").await?;
-    crate::project_setup::install_project(&mut wamn_postgres::connect(migration.as_str()).await?)
-        .await?;
+    crate::project_setup::install_project(
+        &mut wamn_postgres::connect(migration.as_str()).await?,
+        "project",
+    )
+    .await?;
     let migration_input = String::from(migration);
     let mut database = url::Url::parse(postgres.admin_url())?;
     database.set_path("project");

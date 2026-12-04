@@ -226,12 +226,10 @@ The local collector uses debug export.
 
 Kubernetes and its operators own running resources. Helm owns release revisions.
 WAMN stores no generic installation-completion ConfigMaps and has no numbered resume steps.
-The database determines whether system initialization completed.
-A repeat preserves initialized system data. Incomplete initialization reports a repair action and does not reset the database.
-If the system baseline is missing from existing state, restore a trusted system database backup before repeating initialization.
+SQLx records the system migrations that ran. A repeat applies pending files and reapplies grants.
+If migration history is missing from an existing database, restore its matching backup.
 Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
-If the baseline differs, use the matching system artifact. Do not replay bootstrap SQL against that database.
-For a disposable local platform, use the separate cluster rebuild procedure under [cleanup](#cleanup).
+Rebuild old bootstrap databases on kind and in development. [Cleanup](#cleanup)
 
 ### Local access and owner invitation
 
@@ -604,6 +602,7 @@ The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
 It clears application catalog state and its history, runs, queued events, and authored workflows.
+It clears package migration history and keeps platform migration history.
 It then applies every selected package's migrations in dependency order.
 
 Platform-owned schemas, database credentials, CDC publications, and replication slots remain.
@@ -747,7 +746,7 @@ Control encrypts each new credential before it starts the write transaction.
 The transaction saves the credential record, the encrypted value, and the new generation together.
 Control removes a retired value after its replacement generation is five minutes old.
 Connection responses and CLI output include credential creation metadata.
-The baseline schema owns fresh installations.
+The first project migration creates the tables for connection credentials.
 
 The control routes use project administrator authority.
 The `external_system.*` and `connection.*` routes manage those records.
@@ -1051,11 +1050,23 @@ The `/readyz` probe succeeds when identity can read the public key set, includin
 
 ## Platform database initialization
 
-The `wamn-system-sql` Job runs `provision-system` in the `platform` namespace. It installs the control store on an empty system database.
+The `wamn-system-sql` Job runs `provision-system` in the `platform` namespace. It applies the numbered system migrations.
 Helm runs the Job before platform install and upgrade. Helm deletes the previous Job before it creates the next one.
-The Job configures grants and records the platform domain. It uses the infrastructure release's `wamn-system-sql` ConfigMap and database certificates.
+The Job sets up Pooler authentication and records the platform domain. It uses the infrastructure release's `wamn-system-sql` ConfigMap and database certificates.
 Org and environment provisioning use the same ConfigMap after the Job completes.
-Environment provisioning installs the catalog and project schemas in each new project database.
+`wamn env apply` runs the numbered project migrations before application migrations on every apply.
+
+Both installers use this order.
+
+1. Make sure that the required database roles exist.
+2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
+3. Apply pending numbered SQL files through SQLx. The system uses `deploy/sql/system/` and each project uses `deploy/sql/project/`.
+4. Run `definer-privileges.sql` and the remaining grants and revokes.
+
+SQLx creates and uses `wamn_history.migration_69188a4ff81578b6af7d07f4d41774713796d810` in the system database.
+It creates and uses `wamn_history.migration_f4c981355f757fa60b4ccb7578c0c5c2175c6b6e` in each project database.
+For a platform schema change, add a new numbered SQL file to its sequence.
+Keep every applied file intact. Keep shared SQL safe to rerun.
 
 ## Rollback and maintenance
 

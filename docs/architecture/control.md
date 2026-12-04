@@ -117,7 +117,7 @@ Cloud node pool administration belongs to the platform infrastructure tooling.
 `wamn env create` provisions the environment boundary. The `env.configure` Job applies the project configuration.
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
-The installer runs a separate initial SQL bootstrap only when the baseline is absent and no configuration is recorded.
-Its private worker repeats the baseline refusal before DDL. It cannot update an existing baseline.
-The environment chart removes the initial bootstrap account's access after successful initialization.
+On every environment apply, the worker runs the shared project SQL, applies pending project migrations, and reapplies runtime grants.
+For a platform SQL change, add a new numbered migration file to the system or project sequence. [Platform SQL migrations](data-access.md#platform-sql-migrations)
+CloudNativePG disables the initial database login when it creates the database.
 Lifecycle operations use configured restricted connections.

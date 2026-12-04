@@ -5,5 +5,4 @@
 .dolt
 .beads
 docs
-# deploy/ contains `include_str!` build inputs (including sql/run-state.sql),
-# so it must remain in the build context.
+# Rust builds read the SQL migrations and shared SQL from deploy/.

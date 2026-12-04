@@ -42,7 +42,7 @@ Each library has one concern.
 | `crates/component-admission` | `wamn-component-admission`: admission of component bytes |
 | `crates/oci` | `wamn-oci`: registry transport, artifact reads, and registry credentials |
 | `crates/env` | `wamn-env` owns environment lifecycle, application chart values, package apply, retention, and CDC reader lifecycle and recovery |
-| `crates/platform-install` | `wamn-platform-install`: chart installation and system and org database bootstrap |
+| `crates/platform-install` | `wamn-platform-install`: chart installation, system database migrations, and org database provisioning |
 | `crates/kubernetes-client` | `wamn-kubernetes-client`: Kubernetes API client |
 | `crates/kubernetes` | `wamn-kubernetes`: deployment resources, Helm releases, and Job execution |
 | `crates/broker` | `wamn-broker`: NATS connections and event streams |
@@ -235,7 +235,7 @@ Already issued access tokens have a 900-second lifetime. The disabled user canno
 
 Identity records password, invitation, session and NATS credential decisions in `identity.authentication_event` in the system database.
 Platform operators can read the table. Identity can add rows.
-The bootstrap creates the table on a fresh install.
+The first system migration creates the table.
 PostgreSQL refuses row updates and deletions. The system keeps every row.
 
 ## Native and cloud boundaries

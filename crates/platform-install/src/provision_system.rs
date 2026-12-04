@@ -1,18 +1,22 @@
 //! Initialize the control store and configure its logins.
 
-use std::{fmt, io};
+use std::{io, time::Duration};
 
 use anyhow::Context as _;
-use sqlx::PgConnection as Client;
-use sqlx::Row as _;
+use sqlx::{Connection as _, PgConnection as Client, migrate::Migrator};
+use tokio::time::Instant;
 
 use wamn_postgres::connection_readiness::{connect_with_retry, wait_group_role};
 use wamn_postgres::database::ConnectionConfig;
-use wamn_postgres::grant_identity_surface_sql;
+use wamn_postgres::{ROLE_BOOTSTRAP_LOCK_KEY, migrations, record_history_sql};
 use wamn_registry::name::SYSTEM_DATABASE;
 use wamn_registry::platform_domain::PlatformDomain;
 
-use crate::{CONTROL_PORTABLE_STORE_SQL, apply::apply_grants_sql, sql, system_schema_sql};
+use crate::sql;
+
+const SYSTEM_MIGRATIONS: Migrator = sqlx::migrate!("../../deploy/sql/system");
+
+const SYSTEM_LOCK_TIMEOUT: Duration = Duration::from_mins(10);
 
 const CONTROL_GRANTS_SQL: &str = include_str!("../../../deploy/sql/control-grants.sql");
 const IDENTITY_ISSUER_BOOTSTRAP_GRANTS_SQL: &str =
@@ -49,38 +53,30 @@ pub async fn provision_system(request: &ProvisionSystemRequest) -> anyhow::Resul
     install_system(&mut client, &pooler, &request.platform_domain).await
 }
 
-/// Install the control store and Pooler authentication, then grant its surfaces and record the platform domain.
+/// Install the control store and Pooler authentication, then record the platform domain.
 pub async fn install_system(
     client: &mut Client,
     pooler_input: &str,
     platform_domain: &PlatformDomain,
 ) -> anyhow::Result<()> {
+    let mut pooler = connect_system_database(pooler_input)
+        .await
+        .context("connect to postgres for Pooler authentication setup")?;
     install_control_store(client).await?;
-    install_pooler_auth(pooler_input).await?;
-    finalize(client, platform_domain).await
+    install_pooler_auth(&mut pooler).await?;
+    record_platform_domain(client, platform_domain).await
 }
 
-async fn finalize(client: &mut Client, platform_domain: &PlatformDomain) -> anyhow::Result<()> {
+async fn record_platform_domain(
+    client: &mut Client,
+    platform_domain: &PlatformDomain,
+) -> anyhow::Result<()> {
     let mut transaction =
         wamn_postgres::provisioning_transaction::provisioning_transaction(client).await?;
     sqlx::raw_sql("SET LOCAL ROLE wamn_system")
         .execute(&mut *transaction)
         .await
-        .context("assume the control owner to finalize system provisioning")?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        [
-            IDENTITY_ISSUER_GRANTS_SQL,
-            &grant_identity_surface_sql(wamn_role::IDENTITY_ISSUER_ROLE),
-        ]
-        .concat(),
-    ))
-    .execute(&mut *transaction)
-    .await
-    .context("grant the identity issuer surface")?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(apply_grants_sql()))
-        .execute(&mut *transaction)
-        .await
-        .context("grant the apply surface")?;
+        .context("assume the system database owner to record the platform domain")?;
     sqlx::query(crate::platform_sql::UPDATE_PLATFORM_META_SQL)
         .bind(platform_domain.as_str())
         .execute(&mut *transaction)
@@ -90,12 +86,7 @@ async fn finalize(client: &mut Client, platform_domain: &PlatformDomain) -> anyh
     Ok(())
 }
 
-async fn install_pooler_auth(database: &str) -> anyhow::Result<()> {
-    use sqlx::Connection as _;
-
-    let mut admin = connect_system_database(database)
-        .await
-        .context("connect to postgres for Pooler authentication setup")?;
+async fn install_pooler_auth(admin: &mut Client) -> anyhow::Result<()> {
     let mut transaction = admin
         .begin()
         .await
@@ -142,160 +133,137 @@ fn retries_connect(url: &str, error: &anyhow::Error) -> bool {
     refused || awaiting_hba
 }
 
-/// Database state recorded by the atomic system bootstrap.
-#[derive(Debug, PartialEq, Eq)]
-pub enum SystemState {
-    /// No control-store schema exists.
-    Absent,
-    /// The control store is initialized.
-    Complete,
-    /// Only part of the control store exists.
-    Incomplete,
+/// Install or update the control store on a direct administrator connection.
+pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<()> {
+    install_control_store_with(admin, SYSTEM_MIGRATIONS).await
 }
 
-impl fmt::Display for SystemState {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Absent => formatter.write_str("system initialization absent"),
-            Self::Complete => formatter.write_str("system initialization complete"),
-            Self::Incomplete => formatter.write_str(
-                "incomplete system initialization. Restore a verified system database backup before you rerun provision-system. Do not replay bootstrap or reset the database",
-            ),
-        }
-    }
-}
-
-/// Read the state of the control store.
-pub async fn system_state(client: &mut sqlx::PgConnection) -> anyhow::Result<SystemState> {
-    // Development resets retain the shared history schema. It does not identify
-    // a control-store installation on its own.
-    let present: bool = sqlx::query(
-        "SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname IN \
-         ('registry', 'provisioning', 'identity', 'catalog', 'wamn_run', 'wamn_authority'))",
+async fn install_control_store_with(admin: &mut Client, migrator: Migrator) -> anyhow::Result<()> {
+    let lock = migrations::lock_session(
+        admin,
+        ROLE_BOOTSTRAP_LOCK_KEY,
+        Instant::now() + SYSTEM_LOCK_TIMEOUT,
     )
-    .fetch_one(&mut *client)
-    .await
-    .context("look for control-store schemas")?
-    .get(0);
-    if !present {
-        return Ok(SystemState::Absent);
-    }
-    let complete: bool = sqlx::query_scalar(
-        "SELECT to_regclass('registry.meta') IS NOT NULL
-            AND to_regnamespace('catalog') IS NOT NULL",
-    )
-    .fetch_one(client)
-    .await
-    .context("look for the installed control store")?;
-    Ok(if complete {
-        SystemState::Complete
-    } else {
-        SystemState::Incomplete
-    })
-}
+    .await?;
+    let result: anyhow::Result<()> = async {
+        sqlx::raw_sql(sql::ensure_system_roles_sql())
+            .execute(&mut *admin)
+            .await
+            .context("ensure system roles")?;
+        sqlx::raw_sql("SET ROLE wamn_system")
+            .execute(&mut *admin)
+            .await
+            .context("assume the system database owner")?;
+        let install = apply_system_sql(admin, migrator).await;
+        let reset = sqlx::raw_sql("RESET ROLE").execute(&mut *admin).await;
+        install?;
+        reset.context("restore the system administrator role")?;
 
-/// Install the control store atomically. Return true only for a new installation.
-pub async fn install_control_store(admin: &mut Client) -> anyhow::Result<bool> {
-    sqlx::raw_sql("BEGIN")
-        .execute(&mut *admin)
-        .await
-        .map(drop)
-        .context("begin system initialization")?;
-    let result = async {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(wamn_postgres::role_bootstrap_lock_sql()))
+        // Grants on other databases require the administrator role.
+        sqlx::raw_sql(sql::revoke_public_connect_base_grants_sql())
             .execute(&mut *admin)
             .await
-            .map(drop)
-            .context("lock system initialization")?;
-        let absent = match system_state(admin).await? {
-            SystemState::Absent => true,
-            SystemState::Complete => false,
-            state @ SystemState::Incomplete => anyhow::bail!("{state}"),
-        };
-
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql::ensure_system_roles_sql()))
-            .execute(&mut *admin)
-            .await?;
-        if absent {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(
-                ("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO wamn_system', \
-                                                current_database()); END $$;")
-                    .to_string(),
-            ))
-            .execute(&mut *admin)
-            .await
-            .map(drop)
-            .context("give wamn_system the system database")?;
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(
-            (sql::revoke_public_connect_base_grants_sql()).to_string(),
-        ))
-        .execute(&mut *admin)
-        .await
-        .map(drop)
-        .context("converge the cluster PUBLIC CONNECT base grants")?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(
-            ("DO $$ BEGIN EXECUTE format(\
-                   'REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$;")
-                .to_string(),
-        ))
-        .execute(&mut *admin)
-        .await
-        .map(drop)
-        .context("converge the system database PUBLIC TEMPORARY base grants")?;
-        if absent {
-            sqlx::raw_sql("SET LOCAL ROLE wamn_system")
-                .execute(&mut *admin)
-                .await
-                .map(drop)
-                .context("assume the control owner")?;
-            for stage in [
-                system_schema_sql(),
-                CONTROL_PORTABLE_STORE_SQL,
-                CONTROL_GRANTS_SQL,
-                SYSTEM_OWNER_GRANTS_SQL,
-                IDENTITY_ISSUER_BOOTSTRAP_GRANTS_SQL,
-            ] {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(stage))
-                    .execute(&mut *admin)
-                    .await
-                    .map(drop)
-                    .context("install the control store")?;
-            }
-            sqlx::raw_sql(sqlx::AssertSqlSafe(
-                [
-                    SYSTEM_READER_GRANTS_SQL,
-                    &grant_identity_surface_sql(wamn_role::SYSTEM_READER_ROLE),
-                ]
-                .concat(),
-            ))
-            .execute(&mut *admin)
-            .await?;
-        }
-        sqlx::raw_sql("COMMIT")
-            .execute(&mut *admin)
-            .await
-            .map(drop)
-            .context("commit system initialization")?;
-        Ok(absent)
+            .context("revoke PUBLIC CONNECT across the system cluster")?;
+        Ok(())
     }
     .await;
-    match result {
-        Ok(initialized) => Ok(initialized),
-        Err(error) => {
-            sqlx::raw_sql("ROLLBACK")
-                .execute(&mut *admin)
-                .await
-                .map(drop)
-                .with_context(|| format!("roll back system initialization after {error:#}"))?;
-            Err(error)
-        }
+    let unlock = migrations::unlock_session(admin, lock).await;
+    result?;
+    unlock
+}
+
+async fn apply_system_sql(owner: &mut Client, migrator: Migrator) -> anyhow::Result<()> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(record_history_sql()))
+        .execute(&mut *owner)
+        .await
+        .context("install system record history helpers")?;
+    sqlx::raw_sql(include_str!("../../../deploy/sql/record-history-app-grants.sql"))
+        .execute(&mut *owner)
+        .await
+        .context("grant system record history access")?;
+    migrations::run(owner, migrator, migrations::platform_history_table("system"))
+        .await
+        .context("apply system migrations")?;
+
+    let mut tx = owner.begin().await?;
+    for sql in [
+        include_str!("../../../deploy/sql/definer-privileges.sql"),
+        CONTROL_GRANTS_SQL,
+        SYSTEM_OWNER_GRANTS_SQL,
+        IDENTITY_ISSUER_BOOTSTRAP_GRANTS_SQL,
+        SYSTEM_READER_GRANTS_SQL,
+        IDENTITY_ISSUER_GRANTS_SQL,
+        include_str!("../../../deploy/sql/apply-grants.sql"),
+        "DO $$ BEGIN
+            EXECUTE format('ALTER DATABASE %I OWNER TO wamn_system', current_database());
+            EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+        END $$;",
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&mut *tx)
+            .await
+            .context("apply system privileges")?;
     }
+    tx.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn system_setup_applies_a_new_migration_and_refuses_edits() -> anyhow::Result<()> {
+        use sqlx::migrate::MigrateError;
+        use std::{fs, path::Path};
+        use wamn_test_infrastructure::{containers::start_postgres, database};
+
+        let postgres = start_postgres().await?;
+        let url = database::bootstrap_system(&postgres).await?;
+        let mut client = wamn_postgres::connect(url.as_str()).await?;
+        install_control_store(&mut client).await?;
+
+        let dir = tempfile::tempdir()?;
+        let product = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/sql/system");
+        for entry in fs::read_dir(product)? {
+            let entry = entry?;
+            fs::copy(entry.path(), dir.path().join(entry.file_name()))?;
+        }
+        let version = Migrator::new(dir.path())
+            .await?
+            .iter()
+            .last()
+            .context("missing system migration")?
+            .version
+            + 1;
+        fs::write(
+            dir.path().join(format!("{version:04}_add_test_table.sql")),
+            "CREATE TABLE registry.migration_test (id integer PRIMARY KEY);",
+        )?;
+        install_control_store_with(&mut client, Migrator::new(dir.path()).await?).await?;
+
+        let mut observer = database::observer(&postgres, SYSTEM_DATABASE).await?;
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('registry.migration_test') IS NOT NULL")
+                .fetch_one(&mut observer)
+                .await?;
+        assert!(installed, "the new system migration did not create the table");
+
+        fs::write(dir.path().join("0001_initial.sql"), "SELECT 1;")?;
+        let error = install_control_store_with(&mut client, Migrator::new(dir.path()).await?)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<MigrateError>(),
+            Some(MigrateError::VersionMismatch(1))
+        ));
+        let restored: bool = sqlx::query_scalar("SELECT current_user = session_user")
+            .fetch_one(&mut client)
+            .await?;
+        assert!(restored, "system setup must restore the administrator role");
+        Ok(())
+    }
 
     const URL: &str = "postgresql://wamn@127.0.0.1:5432/system";
 

@@ -341,7 +341,7 @@ pub(crate) async fn install_project(
     let (connection, documents) = apply_project_chart(postgres, database).await?;
     let owner_url = postgres.database_url(database, connection.username.as_str(), PASSWORD)?;
     let mut project = wamn_postgres::connect(owner_url.as_str()).await?;
-    wamn_env::env::database::configure_database(&mut project, &connection, true).await?;
+    wamn_env::env::database::configure_database(&mut project, &connection).await?;
     Ok((project, connection, declared_extensions(documents)))
 }
 

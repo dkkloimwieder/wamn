@@ -55,7 +55,7 @@ Publication and activation refuse absent or incompatible bindings before executi
 
 Control writes the connection and its generations in a [project database transaction](../../services/control/src/connections/project/administration.rs).
 The active generation holds the parameters and a reference to private credentials.
-The system database holds a separate [public integration catalogue](../../deploy/sql/system-schema.sql) shared by all organizations.
+The system database holds a separate [public integration catalogue](../../deploy/sql/system/0001_initial.sql) shared by all organizations.
 
 A package declares each connection name, WIT interfaces, and access mode in `wamn.k`.
 Install refuses a declared interface that the component does not import.

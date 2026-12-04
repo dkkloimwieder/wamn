@@ -361,28 +361,35 @@ async fn publish_modbus(
     auth_file: Option<&Path>,
     stamp_only: bool,
 ) -> anyhow::Result<()> {
-    let schema = root.join("deploy/sql/system-schema.sql");
-    let sql =
-        std::fs::read_to_string(&schema).with_context(|| format!("read {}", schema.display()))?;
-    let (_, rows) = sql
-        .split_once("INSERT INTO registry.integration_type_version\n")
-        .and_then(|(_, statement)| statement.split_once("VALUES"))
-        .context("missing integration versions in system-schema.sql")?;
-    let (rows, _) = rows
-        .split_once(";\n")
-        .context("missing end of integration versions in system-schema.sql")?;
-    let row = Regex::new(r"(?m)^[ \t]*\('modbus',\s*[0-9]+,\s*'([^']+)'")?;
-    let mut pins = row.captures_iter(rows);
-    let pin = pins
-        .next()
-        .context("missing Modbus digest in system-schema.sql")?;
-    ensure!(
-        pins.next().is_none(),
-        "multiple Modbus digests in system-schema.sql"
-    );
-    let expected: Digest = pin[1]
-        .parse()
-        .context("invalid Modbus digest in system-schema.sql")?;
+    let migrations = sqlx::migrate::Migrator::new(root.join("deploy/sql/system")).await?;
+    let insert = Regex::new(
+        r"(?im)^[ \t]*INSERT\s+INTO\s+registry\.integration_type_version\b[^;]*?\bVALUES\b([^;]*);",
+    )?;
+    let row = Regex::new(r"\(\s*'modbus'\s*,\s*[0-9]+\s*,\s*'([^']+)'")?;
+    let mut expected = None;
+    for migration in migrations
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+    {
+        let version = migration.version;
+        let mut pins = insert
+            .captures_iter(migration.sql.as_str())
+            .flat_map(|statement| {
+                let (_, [rows]) = statement.extract();
+                row.captures_iter(rows)
+            });
+        if let Some(pin) = pins.next() {
+            ensure!(
+                pins.next().is_none(),
+                "multiple Modbus digests in system migration {version}"
+            );
+            let digest: Digest = pin[1]
+                .parse()
+                .with_context(|| format!("invalid Modbus digest in system migration {version}"))?;
+            expected = Some((digest, version));
+        }
+    }
+    let (expected, version) = expected.context("missing Modbus digest in the system migrations")?;
     let built = if stamp_only {
         None
     } else {
@@ -390,7 +397,7 @@ async fn publish_modbus(
         let actual = built.digest();
         ensure!(
             actual == expected,
-            "built Modbus manifest digest {actual} differs from {expected} in system-schema.sql"
+            "built Modbus manifest digest {actual} differs from {expected} in system migration {version}"
         );
         Some(built)
     };

@@ -34,7 +34,7 @@ Project setup revokes default `EXECUTE` access for `PUBLIC` on functions that th
 The connection logs in directly as the migration role, so `RESET ROLE` keeps the same restricted identity.
 Trusted catalog writes and grants use a separate connection.
 
-Application baseline initialization takes a separate migration database connection.
+Project setup uses a separate migration database connection on every environment apply.
 An explicit SQL connection must use the restricted migration login and its own credentials.
 The administrator connection prepares database privileges. It does not run package SQL.
 
@@ -50,7 +50,7 @@ The catalog reader skips them by name, as [record history](#record-history) desc
 
 Each project has its own CloudNativePG Cluster.
 CloudNativePG creates the project database with `wamn_migration` as owner and installs extensions from the Database resource.
-The worker connects as `wamn_migration` to install the platform schema before it applies migrations.
+The worker connects as `wamn_migration` to apply pending project migrations and run shared SQL before package migrations.
 The other logins are `wamn_app_login`, `wamn_platform_login`, and `wamn_cdc`.
 The runtime logins inherit the existing group roles.
 Project role provisioning sets default privileges on the package migration login.
@@ -343,7 +343,7 @@ Serialization and deadlock errors reach the caller without an automatic transact
 ### The write log
 
 `platform.write_log` holds the idempotency record of every create, update, delete and command in one project database.
-`deploy/sql/app-schema.sql` installs it, so no application migration names it.
+The first project migration installs it, so no application migration names it.
 It has no project column and no row policy, because the database is the project, and no record history: the rows the work writes carry the actor.
 `wamn_app` holds `INSERT`, `SELECT`, `UPDATE (result)` and `DELETE` on it.
 Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.
@@ -725,7 +725,7 @@ A stamp column needs no default, because the trigger sets every selected value.
 ### Stamp trigger
 
 [`deploy/sql/record-history.sql`](../../deploy/sql/record-history.sql) creates schema `wamn_history` and the trigger function `wamn_history.stamp_row`.
-The catalog bootstrap includes the file. The file applies again without error.
+Both platform installers apply this shared file every time.
 The function reads the actor from `wamn_authority.current_principal_id()` and the time from `transaction_timestamp()`.
 Every stamp in one transaction carries the same instant, and that instant is not the commit time.
 
@@ -821,10 +821,8 @@ Such a change moves the stamps and writes an entry. A true no-op moves no stamp 
 
 The log function calls `row_image` with the privileges of the migration login that owns the generated log function and its history table.
 [`deploy/sql/record-history-app-grants.sql`](../../deploy/sql/record-history-app-grants.sql) grants `wamn_app` schema access and permission to run `row_image` and `timestamptz_image`.
-The catalog bootstrap applies it after the record history schema and its transaction identity grants.
-Project initialization installs these shared helpers and grants before package migrations run.
+Both installers apply it after the shared record history schema and before the numbered migrations.
 Package apply uses the installed helpers.
-The system database never applies it, so the system database has no `wamn_app` grant.
 
 Generation refuses these declarations:
 
@@ -962,7 +960,7 @@ The development environment, the verification world, and the Rust identity journ
 
 Environment apply inserts missing number sequence rows in a transaction under `wamn:provisioning`. Each insert adds a history entry. [Counters](#counters)
 
-The stamped relations in [`deploy/sql/app-schema.sql`](../../deploy/sql/app-schema.sql) carry four stamp columns as `NOT NULL` and a `wamn_record_history_stamp` trigger.
+The stamped relations in the [first project migration](../../deploy/sql/project/0001_initial.sql) carry four `NOT NULL` stamp columns and a `wamn_record_history_stamp` trigger.
 The account relations are `user`, `role`, `user_role`, `permission`, `pat`, and `env`.
 The configuration relations are `file`, `number_sequence`, and `number_counter`.
 `env` holds at most one row. The host reads its boolean `active` flag. No row means active.
@@ -1001,7 +999,6 @@ Identity password login reads active org membership in the system database and n
 The retention task skips these history tables because their retention is `unlimited`.
 Foreign keys refuse deletion of a referenced user or role. Explicit grant revocations record the actor and operation in history.
 The `platform.pat` history includes the prefix and omits the hash.
-Project initialization installs the shared history helpers and the app history grants before `app-schema.sql`.
 `platform.write_log` and `platform.user_authority_version` have no history stamps or triggers.
 The rows that the work writes carry the actor. [The write log](#the-write-log)
 
@@ -1080,13 +1077,33 @@ Expose and unexpose are idempotent.
 
 If an object delete fails after the row deletion commits, the host logs the object key and does not retry.
 
-The full schema files own the platform schemas and build fresh installations.
-
 - `file` is the only file table. An image is a file with an image media type. `connection_id` names the store. Each row pins its app and connection. Reads and deletes use the active generation's bucket and prefix. The application links `file_id` from its own table (which record, which purpose). No generic attachment-by-(table, id) table.
 
 - `POST /api/<app>/files` streams bytes to the named store, commits the file row, and returns `file_id`. The application operation then carries `file_id` as a reference. No transaction waits on the store. A store connection uses an `s3` or `gcs` integration. The package declares it, and `env.yaml` binds it by name with `mode = write`.
 
 - `exposure` is per file: `app` (default; the session holds `file.get` on the owning application, at `/<project>/<app>/api/files/<id>`), `private` (only an operation that returns a short-lived signed url; so the roles holding that operation), `public` (anyone with the link, no login). `url` is stored only for `public`, so old links survive a CDN change. Another application never serves the row.
+
+### Platform SQL migrations
+
+The system and project databases have separate numbered SQL sequences. [System SQL](../../deploy/sql/system/), [Project SQL](../../deploy/sql/project/)
+SQLx creates a history table that records installed versions and checksums in each database.
+
+| Database | History table |
+| --- | --- |
+| System | `wamn_history.migration_69188a4ff81578b6af7d07f4d41774713796d810` |
+| Project | `wamn_history.migration_f4c981355f757fa60b4ccb7578c0c5c2175c6b6e` |
+
+Each installer holds a session advisory lock across these steps. A session advisory lock starts and ends on one database connection.
+
+1. Make sure that the required roles exist.
+2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
+3. Apply the pending numbered files for the database.
+4. Run `definer-privileges.sql` and the remaining grants and revokes.
+
+System provisioning takes the `wamn_role_bootstrap` lock and uses `wamn_system` for schema work.
+Project setup uses the project migration login and the same per-database lock as application migrations.
+Each environment apply runs the project sequence before application migrations.
+For a platform schema change, add a new numbered file. Keep applied files intact and shared SQL safe to rerun.
 
 ### System database
 
@@ -1105,7 +1122,7 @@ These system database paths pin a backend across statements or transactions.
 | `crates/identity/src/identity/session_keys.rs` — `rotate_session_keys` | Direct maintenance session serializes scheduled signing-key rotation with a session advisory lock. |
 | `crates/identity/src/identity/nats_store.rs`, `with_env_lock` | Identity publishes the NATS environment account after commit. It holds a session advisory lock through publication. |
 
-Control's serialized writer, the worker's environment mapping read, its final settings write, and its outcome journal use transaction poolers. Transaction-local settings and transaction advisory locks stay within the owning transaction. The install Job runs bootstrap and password lookup setup using its direct admin certificate.
+Control's serialized writer, the worker's environment mapping read, its final settings write, and its outcome journal use transaction poolers. Transaction-local settings and transaction advisory locks stay within the owning transaction. The install Job runs system migrations and sets up password lookup with its direct administrator certificate.
 
 Within its project database transaction, a connection write tries the env lock shared with deploy and deactivation and returns `deployment_in_progress` if busy.
 
@@ -1116,7 +1133,7 @@ The vendored CloudNativePG chart 0.29.2 exposes the Pooler mode and PgBouncer pa
 
 The system database owns the integration catalog, `registry.integration_type` and `registry.integration_type_version`.
 It also owns `registry.target`, the deployment target identities.
-The full system schema files install these tables.
+The first system migration creates these tables.
 The catalog seeds `http`, `gcs`, and `s3`, each with `runtime_type = host` and `exclusive = false`.
 The target table stores `id`, unique `name`, `type` (`local` or `cloud`), and `active`.
 It seeds one active target named `cloud`. Repeated schema upgrades create no additional seeds.
@@ -1147,9 +1164,6 @@ Project reactivation explicitly deletes capture gaps before deleting the old rea
 The system logs changes to the identity authority relations listed above and to `identity.password_credential`.
 The password credential history omits the password hash.
 History keeps the actor, operation, and row changes. A control route binds its sealed operation id.
-
-Platform installation installs the record history schema and its transaction identity grants before the system schema. [Platform installation](../../crates/platform-install/src/lib.rs), [System schema](../../deploy/sql/system-schema.sql)
-Initialization creates the `NOLOGIN` owner roles before installing these helpers.
 
 `identity.principal.type` is `user` or `platform`.
 A `platform` row carries its `wamn:<component>` name in `subject` and `display_name`.
@@ -1202,7 +1216,7 @@ An intermediate state inside one transaction was never visible to another caller
 
 Stamps and log entries are correct for writes through the supported platform paths.
 On those paths, the triggers exist and every writer binds its executing principal and its operation.
-`wamn env apply` applies `app-schema.sql` to the project database and writes its platform rows.
+`wamn env apply` runs the project migrations and writes the project platform rows.
 The release stage also creates one service principal for each application with a scheduled workflow, targeted to that environment.
 The stage writes the service row and its dependency grants in the project database.
 It reads the platform domain from `registry.meta.platform_domain`, and it refuses while that value is unset.

@@ -19,22 +19,19 @@ fn migrator(sources: &[Migration]) -> Migrator {
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> anyhow::Result<()> {
-    use sqlx::migrate::Migrate as _;
+    use sqlx::{Connection as _, migrate::Migrate as _};
+    use wamn_test_infrastructure::database;
 
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let database = postgres.create_database("project").await?;
-    let mut admin = wamn_postgres::connect(database.as_str()).await?;
-    sqlx::raw_sql(crate::project_setup::ensure_project_roles_sql())
-        .execute(&mut admin)
-        .await?;
-    sqlx::raw_sql(crate::project_setup::catalog_schema_sql())
-        .execute(&mut admin)
-        .await?;
-    sqlx::raw_sql(crate::project_setup::APP_SCHEMA_SQL)
-        .execute(&mut admin)
-        .await?;
+    let database_name = "project";
+    let migration_url = database::bootstrap_project(&postgres, database_name).await?;
+    let mut executor = wamn_postgres::connect(migration_url.as_str()).await?;
+    crate::project_setup::install_project(&mut executor, database_name).await?;
+    let admin_url = database::database_admin_url(&postgres, database_name)?;
+    let mut admin = wamn_postgres::connect(admin_url.as_str()).await?;
+    let mut observer = database::observer(&postgres, database_name).await?;
     let component = wamn_principal::PlatformComponent::ApplyPackage;
     let principal_id = uuid::Uuid::from(
         wamn_test_infrastructure::identity::platform_principal_id(
@@ -43,15 +40,12 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
         )
         .await?,
     );
-    sqlx::query("INSERT INTO platform.login_principal(login,principal_id) VALUES(current_user,$1) ON CONFLICT(login) DO UPDATE SET principal_id=EXCLUDED.principal_id")
-        .bind(principal_id)
-        .execute(&mut admin)
-        .await?;
     let table = project_migration::history_table(
         &"fixture--dev--one".parse().unwrap(),
         &"orders".parse().unwrap(),
     );
-    migrations::prepare_history(&mut admin, &table, &"postgres".parse().unwrap()).await?;
+    let login = wamn_postgres::database::project_migration_login();
+    migrations::prepare_history(&mut admin, &table, &login).await?;
     let first = source(
         10,
         r#"CREATE TABLE public.migration_effect(
@@ -71,7 +65,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     );
     assert!(
         migrations::run(
-            &mut admin,
+            &mut executor,
             migrator(&[first.clone(), failing]),
             table.clone()
         )
@@ -79,7 +73,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
         .is_err()
     );
     let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM public.migration_effect")
-        .fetch_all(&mut admin)
+        .fetch_all(&mut observer)
         .await?;
     assert!(rows.is_empty());
     let last = source(30, "INSERT INTO public.migration_effect(id) VALUES (1)");
@@ -92,8 +86,8 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
             "-- no-transaction\nUPDATE public.migration_effect SET id=1 WHERE id=2",
         ),
     ];
-    migrations::run(&mut admin, migrator(&sources), table.clone()).await?;
-    let applied = admin.list_applied_migrations(&table).await?;
+    migrations::run(&mut executor, migrator(&sources), table.clone()).await?;
+    let applied = observer.list_applied_migrations(&table).await?;
     for expected in migrator(&sources).iter() {
         assert!(applied.iter().any(
             |actual| actual.version == expected.version && actual.checksum == expected.checksum
@@ -103,18 +97,18 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
         "SELECT bool_and(created_by=$1 AND updated_by=$1) FROM {table}"
     )))
     .bind(principal_id)
-    .fetch_one(&mut admin)
+    .fetch_one(&mut observer)
     .await?;
     assert!(stamps);
     let actors: bool =
         sqlx::query_scalar("SELECT bool_and(changed_by=$1) FROM public.migration_effect_history")
             .bind(principal_id)
-            .fetch_one(&mut admin)
+            .fetch_one(&mut observer)
             .await?;
     assert!(actors);
     let principal: uuid::Uuid =
         sqlx::query_scalar("SELECT updated_by FROM public.migration_effect WHERE id=1")
-            .fetch_one(&mut admin)
+            .fetch_one(&mut observer)
             .await?;
     assert_eq!(principal, principal_id);
     sqlx::raw_sql(
@@ -130,23 +124,23 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     .execute(&mut admin)
     .await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.migration_effect")
-        .fetch_one(&mut admin)
+        .fetch_one(&mut observer)
         .await?;
     assert_eq!(count, 1);
     assert_eq!(
-        migrations::run(&mut admin, migrator(&sources), table.clone()).await?,
+        migrations::run(&mut executor, migrator(&sources), table.clone()).await?,
         0
     );
     let mut changed = sources.clone();
     changed[0] = source(10, "SELECT 1");
-    let error = migrations::run(&mut admin, migrator(&changed), table.clone())
+    let error = migrations::run(&mut executor, migrator(&changed), table.clone())
         .await
         .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<MigrateError>(),
         Some(MigrateError::VersionMismatch(_))
     ));
-    let error = migrations::run(&mut admin, migrator(&sources[..1]), table.clone())
+    let error = migrations::run(&mut executor, migrator(&sources[..1]), table.clone())
         .await
         .unwrap_err();
     assert!(matches!(
@@ -160,26 +154,26 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     let mut with_extra = sources.to_vec();
     with_extra.push(extra);
     assert!(
-        migrations::run(&mut admin, migrator(&with_extra), table.clone())
+        migrations::run(&mut executor, migrator(&with_extra), table.clone())
             .await
             .is_err()
     );
     let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM public.migration_effect ORDER BY id")
-        .fetch_all(&mut admin)
+        .fetch_all(&mut observer)
         .await?;
     assert_eq!(rows, [1]);
     // SQLx retries a nontransactional file whose effects committed before its history write failed.
     let mut nontransactional = sources.to_vec();
     nontransactional.push(source(60, "-- no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS migration_effect_idx ON public.migration_effect(id)"));
     assert!(
-        migrations::run(&mut admin, migrator(&nontransactional), table.clone())
+        migrations::run(&mut executor, migrator(&nontransactional), table.clone())
             .await
             .is_err()
     );
     let indexed: bool = sqlx::query_scalar(
         "SELECT indisvalid FROM pg_index WHERE indexrelid='public.migration_effect_idx'::regclass",
     )
-    .fetch_one(&mut admin)
+    .fetch_one(&mut observer)
     .await?;
     assert!(indexed);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
@@ -187,17 +181,91 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     )))
     .execute(&mut admin)
     .await?;
-    migrations::run(&mut admin, migrator(&nontransactional), table.clone()).await?;
+    migrations::run(&mut executor, migrator(&nontransactional), table.clone()).await?;
     for sql in [
         format!("DELETE FROM {table}"),
         format!("UPDATE {table} SET checksum='changed'::bytea"),
     ] {
+        let mut tx = admin.begin().await?;
+        wamn_postgres::bind_platform_principal(&mut tx, component).await?;
         assert!(
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(&mut admin)
+                .execute(&mut *tx)
                 .await
                 .is_err()
         );
+        tx.rollback().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> anyhow::Result<()> {
+    use crate::env::database::DatabaseConnection;
+    use crate::project_setup::{install_project, install_project_with};
+    use crate::registry::lifecycle_lock::LifecycleLock;
+    use std::{fs, path::Path};
+    use wamn_platform_install::provision_org::create_env_worker_login;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_registry::Triple;
+    use wamn_test_infrastructure::database;
+
+    let system = database::system().await?;
+    let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+    let system_url = database::database_admin_url(&system.postgres, &system.database)?;
+    let mut admin = system.admin().await?;
+    create_env_worker_login(&mut admin, &triple.org, &triple.env, false, None).await?;
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    crate::env_registry::record_project_env(
+        &mut tx,
+        &triple,
+        "cloud",
+        &"abcd1234".parse()?,
+        false,
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    let database_name = "project";
+    let url = database::bootstrap_project(&system.postgres, database_name).await?;
+    let mut client = wamn_postgres::connect(url.as_str()).await?;
+    install_project(&mut client, database_name).await?;
+    install_project(&mut client, database_name).await?;
+    let owner = database::database_admin_url(&system.postgres, database_name)?;
+    LifecycleLock::hold(
+        DatabaseConnection::Direct(system_url.as_str()),
+        &triple,
+        async |lock| {
+            crate::env_sql_effects::reset_database(lock, owner.as_str(), url.as_str(), &triple).await
+        },
+    )
+    .await?;
+
+    let dir = tempfile::tempdir()?;
+    let product = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/sql/project");
+    for entry in fs::read_dir(product)? {
+        let entry = entry?;
+        fs::copy(entry.path(), dir.path().join(entry.file_name()))?;
+    }
+    let version = Migrator::new(dir.path())
+        .await?
+        .iter()
+        .last()
+        .expect("missing project migration")
+        .version
+        + 1;
+    fs::write(
+        dir.path().join(format!("{version:04}_add_test_table.sql")),
+        "CREATE TABLE catalog.migration_test (id integer PRIMARY KEY);",
+    )?;
+    install_project_with(&mut client, database_name, Migrator::new(dir.path()).await?).await?;
+
+    let mut observer = database::observer(&system.postgres, database_name).await?;
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('catalog.migration_test') IS NOT NULL")
+            .fetch_one(&mut observer)
+            .await?;
+    assert!(installed, "the new project migration did not create the table");
     Ok(())
 }

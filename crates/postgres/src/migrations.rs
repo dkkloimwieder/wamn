@@ -4,8 +4,15 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use sqlx::PgConnection as Client;
+use sqlx::migrate::Migrate as _;
 use tokio::time::{Instant, timeout_at};
 use wamn_package::record_history::STAMP_TRIGGER;
+
+/// Name the history table for a platform migration sequence.
+pub fn platform_history_table(sequence: &str) -> String {
+    let digest = wamn_digest::canonical_json_sha256(&serde_json::json!(["platform", sequence]));
+    format!("wamn_history.migration_{}", &digest.hex()[..40])
+}
 
 /// Apply one SQLx sequence to its own history table.
 /// The caller owns a dedicated session and holds schema exclusion.
@@ -16,6 +23,7 @@ pub async fn run(
 ) -> anyhow::Result<usize> {
     migrator.dangerous_set_table_name(table.clone());
     migrator.set_locking(false);
+    client.ensure_migrations_table(&table).await?;
     let query = format!("SELECT count(*) FROM {table}");
     let before: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query.clone()))
         .fetch_one(&mut *client)
@@ -42,14 +50,14 @@ pub async fn lock_session(
             .bind(key_text)
             .fetch_one(&mut *client)
             .await
-            .context("read package schema lock key")?;
+            .context("read migration lock key")?;
         let mut delay = Duration::from_millis(25);
         loop {
             if sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
                 .bind(key)
                 .fetch_one(&mut *client)
                 .await
-                .context("try package schema session lock")?
+                .context("try migration session lock")?
             {
                 return Ok(key);
             }
@@ -62,9 +70,9 @@ pub async fn lock_session(
             .bind(key)
             .fetch_all(&mut *client)
             .await
-            .context("read package schema lock holders")?;
+            .context("read migration lock holders")?;
             if reported_holders.as_ref() != Some(&holders) {
-                tracing::info!(key = key_text, ?holders, "waiting for package schema lock");
+                tracing::info!(key = key_text, ?holders, "waiting for migration lock");
                 reported_holders = Some(holders);
             }
             tokio::time::sleep(delay).await;
@@ -74,9 +82,20 @@ pub async fn lock_session(
     .await
     .with_context(|| {
         format!(
-            "timed out waiting for package schema lock {key_text}. Last observed PostgreSQL holders: {reported_holders:?}"
+            "timed out waiting for migration lock {key_text}. Last observed PostgreSQL holders: {reported_holders:?}"
         )
     })?
+}
+
+/// Release a session lock acquired by [`lock_session`].
+pub async fn unlock_session(client: &mut Client, key: i64) -> anyhow::Result<()> {
+    let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .fetch_one(client)
+        .await
+        .context("release migration lock")?;
+    anyhow::ensure!(unlocked, "session did not hold migration lock {key}");
+    Ok(())
 }
 
 /// Create SQLx's history with platform-owned audit and immutable migration identity.

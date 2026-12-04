@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use wamn_postgres::database::ConnectionConfig;
 
-/// Restrict database access, install the project schema when needed, and grant workload access.
+/// Restrict database access, apply the project migrations, and grant workload access.
 /// The owner connection must authenticate as the project migration login.
 ///
 /// # Errors
@@ -12,18 +12,8 @@ use wamn_postgres::database::ConnectionConfig;
 pub async fn configure_database(
     client: &mut PgConnection,
     owner: &ConnectionConfig,
-    unconfigured: bool,
 ) -> anyhow::Result<()> {
-    let connections = crate::provision_project_env::workload::connections(owner)?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(crate::project_setup::privilege_sql(
-        &owner.database,
-    )))
-    .execute(&mut *client)
-    .await?;
-    if unconfigured {
-        crate::project_setup::install_project(client).await?;
-    }
-    crate::project_setup::grant(client, &connections).await
+    crate::project_setup::install_project(client, &owner.database).await
 }
 
 #[derive(Debug)]

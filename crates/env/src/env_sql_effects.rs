@@ -478,9 +478,20 @@ pub(crate) async fn reset_database(
             .execute(&mut *tx)
             .await?;
     }
-    // SQLx histories are trusted platform objects, separate from application DDL ownership.
-    for (table,) in sqlx::query_as::<_, (String,)>("SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='wamn_history' AND c.relname LIKE 'migration_%' AND c.relkind='r'").fetch_all(&mut *tx).await? {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}"))).execute(&mut *tx).await?;
+    // Reset clears package migration history and keeps platform migration history.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname)
+         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE n.nspname='wamn_history' AND starts_with(c.relname::text, 'migration_')
+           AND c.relkind='r' AND c.oid IS DISTINCT FROM to_regclass($1)::oid",
+    )
+    .bind(wamn_postgres::migrations::platform_history_table("project"))
+    .fetch_all(&mut *tx)
+    .await?;
+    for table in tables {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&mut *tx)
+            .await?;
     }
     let tables: Vec<String> = sqlx::query_scalar("SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN ('catalog','wamn_run') AND c.relkind='r'")
         .fetch_all(&mut *tx).await?;

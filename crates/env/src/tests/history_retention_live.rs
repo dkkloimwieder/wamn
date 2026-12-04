@@ -29,41 +29,6 @@ async fn connect(url: &str) -> Client {
         .expect("connect to disposable PostgreSQL")
 }
 
-/// Install the catalog and the application minimum on a clean database.
-async fn provision(admin: &mut Client) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        (crate::project_setup::ensure_project_roles_sql()).to_string(),
-    ))
-    .execute(&mut *admin)
-    .await
-    .map(drop)
-    .expect("ensure the package-owner role");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        ("DO $grant$ BEGIN \
-               EXECUTE format('GRANT CREATE ON DATABASE %I TO CURRENT_USER', current_database()); \
-             END $grant$;")
-            .to_string(),
-    ))
-    .execute(&mut *admin)
-    .await
-    .map(drop)
-    .expect("grant the package-owner role its database authority");
-}
-
-async fn drop_fixture_schemas(admin: &mut Client) {
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA IF EXISTS {SCHEMA} CASCADE; \
-             DROP SCHEMA IF EXISTS platform CASCADE; \
-             DROP SCHEMA IF EXISTS catalog CASCADE; \
-             DROP SCHEMA IF EXISTS wamn_authority CASCADE; \
-             DROP SCHEMA IF EXISTS wamn_history CASCADE;"
-    )))
-    .execute(&mut *admin)
-    .await
-    .map(drop)
-    .expect("drop the fixture schemas");
-}
-
 /// Write the fixture package: three logged relations, one migration.
 fn write_package(root: &Path) {
     let mut models = RELATIONS
@@ -244,14 +209,13 @@ async fn history_table_creation_waits_for_a_running_prune() {
     let migration = wamn_test_infrastructure::database::bootstrap_project(&postgres, "project")
         .await
         .unwrap();
-    crate::project_setup::install_project(&mut connect(migration.as_str()).await)
+    crate::project_setup::install_project(&mut connect(migration.as_str()).await, "project")
         .await
         .unwrap();
     let mut database = url::Url::parse(postgres.admin_url()).unwrap();
     database.set_path("project");
     let url = database.to_string();
     let mut admin = connect(&url).await;
-    provision(&mut admin).await;
     let package = tempfile::tempdir().expect("create a temporary package directory");
     write_package(package.path());
     apply(&url, migration.as_str(), package.path())
@@ -343,6 +307,4 @@ async fn history_table_creation_waits_for_a_running_prune() {
         .expect("join apply")
         .expect("repeat the exact package application");
     assert!(positions(&mut admin).await["parcel"].is_empty());
-
-    drop_fixture_schemas(&mut admin).await;
 }

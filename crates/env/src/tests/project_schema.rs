@@ -2,27 +2,37 @@
 
 use std::fmt::Write as _;
 
-use crate::project_setup::ensure_project_roles_sql;
 use sqlx::Row as _;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::{record_history_sql, transaction_identity_sql};
-use wamn_test_infrastructure::identity::{self, transaction};
+use wamn_test_infrastructure::{
+    containers::Postgres,
+    database,
+    identity::{self, transaction},
+};
 
 const WRONG_APP_PASSWORD: &str = "other-test-app-password";
 
 #[test]
 fn numbering_set_sql_matches_registered_operation_names_without_versions() {
-    use crate::project_setup::APP_SCHEMA_SQL;
+    use crate::project_setup::PROJECT_MIGRATIONS;
     use wamn_routes::{HostOperation, HostRouteSet};
 
+    let migrations = PROJECT_MIGRATIONS;
     for (function, route) in [
         ("set_counter", HostOperation::NumberCounterSet),
         ("set_pattern", HostOperation::NumberSequenceSet),
     ] {
         let declaration = format!("CREATE OR REPLACE FUNCTION platform.{function}(");
-        let body = APP_SCHEMA_SQL
-            .split_once(declaration.as_str())
-            .and_then(|(_, definition)| definition.split_once("\n$$;"))
+        let body = migrations
+            .iter()
+            .find_map(|migration| {
+                migration
+                    .sql
+                    .as_str()
+                    .split_once(declaration.as_str())
+                    .and_then(|(_, definition)| definition.split_once("\n$$;"))
+            })
             .unwrap_or_else(|| panic!("platform.{function} must be in the installed schema"))
             .0;
         let literal = body
@@ -40,8 +50,7 @@ fn numbering_set_sql_matches_registered_operation_names_without_versions() {
     }
 }
 
-/// Apply `deploy/sql/app-schema.sql` as the project database owner.
-/// Make sure that PostgreSQL enforces project isolation.
+/// Install the project database and exercise its access rules.
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn app_schema_applies_and_enforces_isolation_on_postgres() {
@@ -460,18 +469,18 @@ async fn timestamptz_image_spells_timestamptz_as_the_platform_canonicalizer_on_p
         "1969-12-31T23:59:59.999999Z",
         "infinity",
     ];
-    let mut script = ensure_project_roles_sql().to_owned();
-    script.push('\n');
-    script.push_str(&record_history_sql());
-    script.push_str(
-        "\nSET TimeZone = 'America/St_Johns';\n\
-         CREATE TEMPORARY TABLE spelled (id integer PRIMARY KEY, at timestamptz NOT NULL);",
-    );
     let mut connection = wamn_postgres::connect(&url).await.unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(record_history_sql()))
         .execute(&mut connection)
         .await
         .unwrap();
+    sqlx::raw_sql(
+        "SET TimeZone = 'America/St_Johns';
+         CREATE TEMPORARY TABLE spelled (id integer PRIMARY KEY, at timestamptz NOT NULL);",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO spelled
          SELECT ordinal, input::timestamptz
@@ -523,35 +532,46 @@ CREATE TRIGGER history_log AFTER INSERT OR UPDATE OR DELETE ON public.history_pr
 const HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000a";
 const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 
-async fn install_history_probe(url: &str) {
-    let mut script = ensure_project_roles_sql().to_owned();
-    script.push_str(crate::project_setup::catalog_schema_sql());
-    script.push_str(crate::project_setup::APP_SCHEMA_SQL);
-    write!(
-        script,
+async fn install_history_probe(postgres: &Postgres, name: &str) -> (url::Url, sqlx::PgConnection) {
+    let admin_url = identity::project(postgres, name).await;
+    let owner_url = postgres
+        .database_url(
+            name,
+            WorkloadRoleFamily::Migration.login_name(),
+            database::PASSWORD,
+        )
+        .unwrap();
+    let mut owner = wamn_postgres::connect(owner_url.as_str()).await.unwrap();
+    let script = format!(
         r#"
+BEGIN;
+{}
 INSERT INTO platform."user" (id, issuer, sub, type, email) VALUES
     ('{HISTORY_ACTOR}', 'https://fixture.invalid', 'history', 'user', 'history@fixture.invalid'),
     ('{OTHER_HISTORY_ACTOR}', 'https://fixture.invalid', 'other-history', 'user', 'other-history@fixture.invalid');
-"#
-    )
-    .expect("writing to a String cannot fail");
-    script.push_str(HISTORY_PROBE);
-    run(url, &script).await;
+COMMIT;
+"#,
+        wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    sqlx::raw_sql(HISTORY_PROBE)
+        .execute(&mut owner)
+        .await
+        .unwrap();
+    (admin_url, owner)
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn app_history_keeps_bound_actor_and_records_scale_changes() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres
-        .create_database("application_history")
-        .await
-        .unwrap();
+    let (database, _) = install_history_probe(&postgres, "application_history").await;
     let url = database.as_str();
-    install_history_probe(url).await;
 
     let actor = HISTORY_ACTOR.parse().unwrap();
     let other = OTHER_HISTORY_ACTOR.parse().unwrap();
@@ -669,27 +689,52 @@ COMMIT;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn history_refuses_unattributed_or_invalid_writes_atomically() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres.create_database("history_refusal").await.unwrap();
+    let (database, mut owner) = install_history_probe(&postgres, "history_refusal").await;
     let url = database.as_str();
-    install_history_probe(url).await;
 
     let actor = HISTORY_ACTOR.parse().unwrap();
-    let without_operation = transaction_identity_sql(&actor, "", "fixture", None, None);
-    let mut script = format!(
+    sqlx::raw_sql(
         r"
 CREATE TABLE public.keyless_history_probe (id integer);
 SELECT wamn_history.create_history_table('public', 'keyless_history_probe');
 CREATE TRIGGER history_log AFTER INSERT ON public.keyless_history_probe
     FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change('unlimited');
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.history_probe TO wamn_app;
+",
+    )
+    .execute(&mut owner)
+    .await
+    .unwrap();
 
+    let mut seed = transaction(&mut owner, &actor, "admin:seed-history-probe")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        r"
 INSERT INTO public.history_probe (id, amount) VALUES (1, 1);
 
+DO $$ BEGIN
+    BEGIN
+        INSERT INTO public.keyless_history_probe VALUES (1);
+        ASSERT false, 'logged write without a primary key';
+    EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
+    END;
+END $$;
+",
+    )
+    .execute(&mut *seed)
+    .await
+    .unwrap();
+    seed.commit().await.unwrap();
+
+    let without_operation = transaction_identity_sql(&actor, "", "fixture", None, None);
+    let mut script = format!(
+        r"
 BEGIN;
 SET LOCAL ROLE wamn_app;
 DO $$ BEGIN
@@ -713,14 +758,6 @@ DO $$ BEGIN
     END;
 END $$;
 COMMIT;
-
-DO $$ BEGIN
-    BEGIN
-        INSERT INTO public.keyless_history_probe VALUES (1);
-        ASSERT false, 'logged write without a primary key';
-    EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
-    END;
-END $$;
 "
     );
     for proposed in [
@@ -775,17 +812,14 @@ END $$;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn history_tables_keep_the_entry_shape_and_reject_truncated_names() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres.create_database("history_shape").await.unwrap();
-    let url = database.as_str();
-    install_history_probe(url).await;
+    let (_, mut owner) = install_history_probe(&postgres, "history_shape").await;
 
-    run(
-        url,
+    sqlx::raw_sql(
         r"
 SELECT wamn_history.create_history_table('public', 'history_probe');
 SELECT wamn_history.create_history_table('public', repeat('r', 31));
@@ -841,23 +875,20 @@ DO $$ BEGIN
 END $$;
 ",
     )
-    .await;
+    .execute(&mut owner)
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn run_queue_stamps_scheduled_runs() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres.create_database("run_queue_history").await.unwrap();
+    let database = identity::project(&postgres, "run_queue_history").await;
     let script = format!(
         r"
-{}
-{}
-{}
-{}
-{}
 BEGIN;
 {}
 INSERT INTO wamn_run.run
@@ -874,11 +905,6 @@ DO $$ BEGIN
 END $$;
 COMMIT;
 ",
-        crate::project_setup::ensure_project_roles_sql(),
-        crate::project_setup::catalog_schema_sql(),
-        crate::project_setup::APP_SCHEMA_SQL,
-        include_str!("../../../../deploy/sql/run-state.sql"),
-        include_str!("../../../../deploy/sql/run-queue.sql"),
         wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),
         provisioning = wamn_principal::PlatformComponent::Provisioning.principal_name(),
         workflow = wamn_identity_protocol::WORKFLOW_USER_NAME,
@@ -887,26 +913,25 @@ COMMIT;
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn concurrent_history_uses_the_last_committed_row_image() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
-    let database = postgres
-        .create_database("concurrent_history")
-        .await
-        .unwrap();
+    let name = "concurrent_history";
+    let (database, mut owner) = install_history_probe(&postgres, name).await;
     let url = database.as_str();
-    install_history_probe(url).await;
-    run(
-        url,
+    // The owner writes as provisioning so both updates change updated_by.
+    sqlx::query(
         "INSERT INTO public.history_probe (id, amount) VALUES (1, 1), (2, 1), (3, 1), (4, 1);",
     )
-    .await;
+    .execute(&mut owner)
+    .await
+    .unwrap();
 
     let mut first = wamn_postgres::connect(url).await.unwrap();
     let mut second = wamn_postgres::connect(url).await.unwrap();
-    let mut observer = wamn_postgres::connect(url).await.unwrap();
+    let mut observer = database::observer(&postgres, name).await.unwrap();
     let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut second)
         .await
@@ -984,10 +1009,8 @@ async fn concurrent_history_uses_the_last_committed_row_image() {
     .expect("writers on independent rows can commit out of order");
     earlier.commit().await.unwrap();
 
-    run(
-        url,
-        &format!(
-            r#"
+    let script = format!(
+        r#"
 DO $$ BEGIN
     ASSERT EXISTS (
         SELECT FROM public.history_probe_history AS first
@@ -1010,7 +1033,9 @@ DO $$ BEGIN
           AND first.after -> 'amount' = '2' AND second.after -> 'amount' = '2');
 END $$;
 "#
-        ),
-    )
-    .await;
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+        .execute(&mut observer)
+        .await
+        .unwrap();
 }

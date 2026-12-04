@@ -176,7 +176,7 @@ async fn configure_project(
         },
         triple,
         async |project_lock| {
-            configure_database(&mut *project_lock.client().await, connection, unconfigured).await?;
+            configure_database(&mut *project_lock.client().await, connection).await?;
             env_sql_effects::fill(
                 &platform.system_transaction_url,
                 &owner,

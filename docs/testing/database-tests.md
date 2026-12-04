@@ -51,7 +51,7 @@ The [stamp rules](../architecture/data-access.md#record-history) define the expe
 - The [identity live test](../../crates/identity/src/identity/live.rs) reads the system database stamp columns and triggers from the server. It also tests the seeded `wamn:provisioning` row, the platform CHECK, and the `actor-required` refusal.
 
 A fixture that installs triggers with its own SQL does not test installation by apply-package.
-These tests run only where test setup applies `app-schema.sql`, so they do not test production provisioning.
+The project database fixtures install the schema through the environment apply code.
 
 ## Contention
 

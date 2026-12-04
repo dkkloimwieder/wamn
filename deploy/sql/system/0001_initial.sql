@@ -1,6 +1,6 @@
 -- The system database stores control-plane state for the platform. The registry
 -- tracks orgs, environments, projects, and provisioned project databases.
--- Project databases install their catalog from deploy/sql/catalog-schema.sql.
+-- Project databases install their catalog from deploy/sql/project/0001_initial.sql.
 --
 -- Apply this schema as the `wamn_system` database owner.
 -- If you connect as a superuser, first run `SET ROLE wamn_system`.
@@ -8,9 +8,8 @@
 -- RECORD HISTORY: stamped registry and identity relations carry created_at,
 -- created_by, updated_at, and updated_by as NOT NULL columns, and a
 -- wamn_record_history_stamp trigger that calls wamn_history.stamp_row(). An applier
--- installs record history first. The system schema renderer in
--- wamn-platform-install includes it. The system database owner,
--- wamn_system, owns its record history helpers. Every write to these relations
+-- installs the shared record history helpers first. The system database
+-- owner, wamn_system, owns those helpers. Every write to these relations
 -- binds a transaction principal. The identity issuer binds wamn:identity-service
 -- for service writes. Provisioning binds wamn:provisioning. Logged relations
 -- keep unlimited row images with the actor and operation.
@@ -703,7 +702,16 @@ CREATE INDEX platform_event_command_id ON provisioning.platform_event (command_i
 CREATE INDEX platform_event_org_env_occurred_at ON provisioning.platform_event (org, env, occurred_at);
 CREATE INDEX platform_event_org_project_occurred_at ON provisioning.platform_event (org, project, occurred_at);
 
--- Include reject-immutable-row-change.sql for provisioning.
+CREATE FUNCTION provisioning.reject_immutable_row_change() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION USING
+        ERRCODE = '55000',
+        MESSAGE = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME || ' is immutable';
+END
+$$;
+REVOKE ALL ON FUNCTION provisioning.reject_immutable_row_change() FROM PUBLIC;
 CREATE TRIGGER platform_event_immutable
     BEFORE UPDATE OR DELETE ON provisioning.platform_event
     FOR EACH ROW EXECUTE FUNCTION provisioning.reject_immutable_row_change();
@@ -1361,7 +1369,7 @@ DO $control_security$
 DECLARE
     relation_name text;
     predicate text;
-    -- Resolve the group roles at query time so this also works before bootstrap creates them.
+    -- Resolve the group roles at query time to handle missing roles.
     org_login constant text := $predicate$
         (COALESCE(pg_has_role(session_user, to_regrole('wamn_control'), 'member'), false)
          OR COALESCE(pg_has_role(session_user, to_regrole('wamn_apply'), 'member'), false))
@@ -1469,3 +1477,13 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
     AND identity.project_access_grant(principal,org_id,env_name,project_id)
 $$;
 REVOKE ALL ON FUNCTION identity.has_project_access(uuid,text,text,text) FROM PUBLIC;
+
+-- Targeted reader authority in the control database.
+CREATE SCHEMA IF NOT EXISTS catalog AUTHORIZATION wamn_system;
+REVOKE ALL ON SCHEMA catalog FROM PUBLIC;
+
+CREATE SCHEMA IF NOT EXISTS wamn_authority AUTHORIZATION wamn_system;
+REVOKE ALL ON SCHEMA wamn_authority FROM PUBLIC;
+
+REVOKE ALL ON ALL TABLES IN SCHEMA catalog FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA catalog FROM PUBLIC;

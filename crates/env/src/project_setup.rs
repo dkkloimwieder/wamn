@@ -2,18 +2,15 @@
 
 use std::sync::LazyLock;
 
+use anyhow::Context as _;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
+use sqlx::{Connection as _, PgConnection, migrate::Migrator};
+use tokio::time::Instant;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::record_history_sql;
+use wamn_postgres::{migrations, package_lock_key, record_history_sql};
+use wamn_role::APP_ROLE;
 
-/// Idempotently create or harden one stable workload ACL role as NOLOGIN.
-pub fn ensure_workload_acl_role_sql(family: WorkloadRoleFamily) -> String {
-    if family == WorkloadRoleFamily::Migration {
-        String::new()
-    } else {
-        ensure_project_roles_sql().to_owned()
-    }
-}
+pub(crate) const PROJECT_MIGRATIONS: Migrator = sqlx::migrate!("../../deploy/sql/project");
 
 /// Grant database access after CNPG creates this login.
 pub fn grant_workload_login_sql(
@@ -27,8 +24,7 @@ pub fn grant_workload_login_sql(
         "CONNECT"
     };
     let mut grants = format!(
-        "{} GRANT {privileges} ON DATABASE {} TO {};",
-        stable_surface_sql(family).unwrap_or_else(|| ensure_workload_acl_role_sql(family)),
+        "GRANT {privileges} ON DATABASE {} TO {};",
         escape_identifier(database),
         escape_identifier(role.as_str())
     );
@@ -63,35 +59,6 @@ pub(crate) fn revoke_default_function_execute_sql(quoted_login: &str) -> String 
     )
 }
 
-const PLATFORM_SURFACE_SQL: &str = include_str!("../../../deploy/sql/project-platform-grants.sql");
-
-/// The per-project authorization and configuration schema, applied to a project
-/// database after its catalog schema.
-///
-/// The catalog bootstrap installs record history before this schema installs
-/// the triggers for its stamped relations.
-pub(crate) const APP_SCHEMA_SQL: &str = concat!(
-    include_str!("../../../deploy/sql/app-schema.sql"),
-    include_str!("../../../deploy/sql/definer-privileges.sql"),
-);
-
-/// Complete catalog bootstrap for a fresh project database.
-pub(crate) fn catalog_schema_sql() -> &'static str {
-    static SQL: LazyLock<String> = LazyLock::new(|| {
-        [
-            include_str!("../../../deploy/sql/catalog-schema-prefix.sql"),
-            &include_str!("../../../deploy/sql/reject-immutable-row-change.sql")
-                .replace("__SCHEMA__", "catalog"),
-            &record_history_sql(),
-            include_str!("../../../deploy/sql/record-history-app-grants.sql"),
-            include_str!("../../../deploy/sql/catalog-schema.sql"),
-            include_str!("../../../deploy/sql/definer-privileges.sql"),
-        ]
-        .concat()
-    });
-    &SQL
-}
-
 /// Create shared project roles before selecting the database owner.
 pub(crate) fn ensure_project_roles_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
@@ -100,14 +67,14 @@ pub(crate) fn ensure_project_roles_sql() -> &'static str {
     &SQL
 }
 
-pub(crate) fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<String> {
+fn stable_surface_sql(family: WorkloadRoleFamily) -> Option<&'static str> {
     match family {
-        WorkloadRoleFamily::Platform => Some(PLATFORM_SURFACE_SQL.to_owned()),
+        WorkloadRoleFamily::Platform => {
+            Some(include_str!("../../../deploy/sql/project-platform-grants.sql"))
+        }
         _ => None,
     }
 }
-
-use wamn_role::APP_ROLE;
 
 /// Keep database CONNECT privileges on individual logins. Shared ACL roles cannot connect.
 pub(crate) fn privilege_sql(database: &str) -> String {
@@ -120,54 +87,79 @@ pub(crate) fn privilege_sql(database: &str) -> String {
 }
 
 /// Grant each project login its database surface once CloudNativePG has created it.
-pub(crate) async fn grant(
-    project: &mut sqlx::PgConnection,
-    connections: &[(
-        WorkloadRoleFamily,
-        wamn_postgres::database::ConnectionConfig,
-    )],
-) -> anyhow::Result<()> {
-    for (family, connection) in connections {
-        wamn_postgres::connection_readiness::wait_role(project, &connection.username).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(
-            crate::project_setup::grant_workload_login_sql(
-                *family,
-                &connection.database,
-                &connection.username,
-            ),
-        ))
+async fn grant(project: &mut PgConnection, database: &str) -> anyhow::Result<()> {
+    for family in WorkloadRoleFamily::ALL {
+        let login = family.login_name().parse()?;
+        wamn_postgres::connection_readiness::wait_role(project, &login).await?;
+        if let Some(sql) = stable_surface_sql(family) {
+            sqlx::raw_sql(sql).execute(&mut *project).await?;
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(grant_workload_login_sql(
+            family, database, &login,
+        )))
         .execute(&mut *project)
         .await?;
     }
     Ok(())
 }
 
-/// Bootstrap the project schemas in one transaction as the database owner.
-pub(crate) async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::Result<()> {
-    use sqlx::Connection as _;
+/// Install or update the project schema as the database owner.
+pub(crate) async fn install_project(
+    client: &mut PgConnection,
+    database: &str,
+) -> anyhow::Result<()> {
+    install_project_with(client, database, PROJECT_MIGRATIONS).await
+}
 
+pub(crate) async fn install_project_with(
+    client: &mut PgConnection,
+    database: &str,
+    migrator: Migrator,
+) -> anyhow::Result<()> {
     let login = wamn_postgres::migration_scope::require_project_login(client).await?;
-    let mut tx = client.begin().await?;
-    let present: bool = sqlx::query_scalar(r#"SELECT to_regclass('platform."user"') IS NOT NULL"#)
-        .fetch_one(&mut *tx)
+    let lock = migrations::lock_session(
+        client,
+        &package_lock_key(database),
+        Instant::now() + crate::apply_package::SCHEMA_LOCK_TIMEOUT,
+    )
+    .await?;
+    let result = apply_project_sql(client, database, &login, migrator).await;
+    let unlock = migrations::unlock_session(client, lock).await;
+    result?;
+    unlock
+}
+
+async fn apply_project_sql(
+    client: &mut PgConnection,
+    database: &str,
+    login: &wamn_role::LoginName,
+    migrator: Migrator,
+) -> anyhow::Result<()> {
+    sqlx::raw_sql(ensure_project_roles_sql())
+        .execute(&mut *client)
         .await?;
-    if !present {
-        for sql in [
-            catalog_schema_sql(),
-            APP_SCHEMA_SQL,
-            include_str!("../../../deploy/sql/run-state.sql"),
-            include_str!("../../../deploy/sql/run-queue.sql"),
-            ensure_project_roles_sql(),
-            PLATFORM_SURFACE_SQL,
-        ] {
-            sqlx::raw_sql(sql).execute(&mut *tx).await?;
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(crate::project_migration::grants_sql(
-            &login,
-        )))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(record_history_sql()))
+        .execute(&mut *client)
+        .await?;
+    sqlx::raw_sql(include_str!("../../../deploy/sql/record-history-app-grants.sql"))
+        .execute(&mut *client)
+        .await?;
+    migrations::run(client, migrator, migrations::platform_history_table("project"))
+        .await
+        .context("apply project migrations")?;
+
+    let mut tx = client.begin().await?;
+    sqlx::raw_sql(include_str!("../../../deploy/sql/definer-privileges.sql"))
         .execute(&mut *tx)
         .await?;
+    for sql in [
+        crate::project_migration::grants_sql(login),
+        privilege_sql(database),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
-    Ok(())
+    grant(client, database).await
 }
