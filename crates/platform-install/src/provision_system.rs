@@ -146,14 +146,6 @@ async fn install_control_store_with(admin: &mut Client, migrator: Migrator) -> a
     )
     .await?;
     let result: anyhow::Result<()> = async {
-        sqlx::raw_sql(sql::ensure_system_roles_sql())
-            .execute(&mut *admin)
-            .await
-            .context("ensure system roles")?;
-        sqlx::raw_sql("SET ROLE wamn_system")
-            .execute(&mut *admin)
-            .await
-            .context("assume the system database owner")?;
         let install = apply_system_sql(admin, migrator).await;
         let reset = sqlx::raw_sql("RESET ROLE").execute(&mut *admin).await;
         install?;
@@ -172,19 +164,36 @@ async fn install_control_store_with(admin: &mut Client, migrator: Migrator) -> a
     unlock
 }
 
-async fn apply_system_sql(owner: &mut Client, migrator: Migrator) -> anyhow::Result<()> {
+async fn apply_system_sql(admin: &mut Client, migrator: Migrator) -> anyhow::Result<()> {
+    apply_system_migrations(admin, migrator).await?;
+    apply_system_grants(admin).await
+}
+
+// Prepare the roles and apply migrations. The caller resets the role after setup.
+async fn apply_system_migrations(admin: &mut Client, migrator: Migrator) -> anyhow::Result<()> {
+    sqlx::raw_sql(sql::ensure_system_roles_sql())
+        .execute(&mut *admin)
+        .await
+        .context("ensure system roles")?;
+    sqlx::raw_sql("SET ROLE wamn_system")
+        .execute(&mut *admin)
+        .await
+        .context("assume the system database owner")?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(record_history_sql()))
-        .execute(&mut *owner)
+        .execute(&mut *admin)
         .await
         .context("install system record history helpers")?;
     sqlx::raw_sql(include_str!("../../../deploy/sql/record-history-app-grants.sql"))
-        .execute(&mut *owner)
+        .execute(&mut *admin)
         .await
         .context("grant system record history access")?;
-    migrations::run(owner, migrator, migrations::platform_history_table("system"))
+    migrations::run(admin, migrator, migrations::platform_history_table("system"))
         .await
         .context("apply system migrations")?;
+    Ok(())
+}
 
+async fn apply_system_grants(owner: &mut Client) -> anyhow::Result<()> {
     let mut tx = owner.begin().await?;
     for sql in [
         include_str!("../../../deploy/sql/definer-privileges.sql"),
@@ -211,6 +220,55 @@ async fn apply_system_sql(owner: &mut Client, migrator: Migrator) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn system_history_denies_platform_access_before_grants() -> anyhow::Result<()> {
+        use sqlx::postgres::types::Oid;
+        use wamn_test_infrastructure::{containers::start_postgres, database};
+
+        let postgres = start_postgres().await?;
+        let url = database::bootstrap_system(&postgres).await?;
+        let mut admin = wamn_postgres::connect(url.as_str()).await?;
+        sqlx::raw_sql("CREATE ROLE wamn_platform")
+            .execute(&mut admin)
+            .await?;
+        apply_system_migrations(&mut admin, SYSTEM_MIGRATIONS).await?;
+
+        let mut observer = database::observer(&postgres, SYSTEM_DATABASE).await?;
+        let platform: Oid =
+            sqlx::query_scalar("SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1::text::name")
+                .bind(wamn_role::PLATFORM_ROLE)
+                .fetch_one(&mut observer)
+                .await
+                .context("wamn_platform must exist after the system migrations")?;
+        let history: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT format('%I.%I', namespace.nspname, relation.relname),
+                    has_table_privilege($1, relation.oid,
+                        'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')
+                    OR has_any_column_privilege($1, relation.oid,
+                        'SELECT, INSERT, UPDATE, REFERENCES')
+             FROM pg_catalog.pg_class AS relation
+             JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+             WHERE relation.relkind IN ('r', 'p')
+               AND relation.relname LIKE '%!_history' ESCAPE '!'
+             ORDER BY 1",
+        )
+        .bind(platform)
+        .fetch_all(&mut observer)
+        .await?;
+
+        assert!(!history.is_empty(), "system setup must create history tables");
+        let accessible: Vec<_> = history
+            .into_iter()
+            .filter_map(|(table, has_access)| has_access.then_some(table))
+            .collect();
+        assert!(
+            accessible.is_empty(),
+            "wamn_platform has privileges on history tables before step 4: {accessible:?}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]

@@ -1,0 +1,49 @@
+-- Run as the project database owner after the numbered migrations.
+GRANT USAGE ON SCHEMA catalog TO wamn_app;
+
+GRANT USAGE ON SCHEMA platform TO wamn_app;
+GRANT SELECT ON platform.external_system, platform.connection, platform.connection_generation TO wamn_app;
+REVOKE ALL ON platform.credential, platform.credential_value,
+    platform.oauth_token, platform.oauth_authorization FROM wamn_app;
+REVOKE ALL ON platform.connection_event, platform.connection_event_type,
+    platform.connection_event_outcome FROM wamn_app;
+
+-- The app role can read the package and workflow catalog.
+GRANT SELECT ON catalog.package,
+    catalog.connection_requirement,
+    catalog.workflow
+TO wamn_app;
+
+-- Provisioning installs the shared privilege roles before applying this schema.
+GRANT USAGE ON SCHEMA platform TO wamn_app;
+
+-- The platform writes the account and configuration tables. The app role reads
+-- the account tables below to authorize requests.
+GRANT SELECT ON platform."user" TO wamn_app;
+GRANT SELECT ON platform.role TO wamn_app;
+GRANT SELECT ON platform.user_role TO wamn_app;
+GRANT SELECT ON platform.permission TO wamn_app;
+GRANT SELECT ON platform.env TO wamn_app;
+
+-- The app role inserts and reads write log claims. It can update the result
+-- and delete refused claims.
+GRANT SELECT, INSERT ON platform.write_log TO wamn_app;
+GRANT UPDATE (result) ON platform.write_log TO wamn_app;
+GRANT DELETE ON platform.write_log TO wamn_app;
+
+GRANT SELECT ON platform.external_system, platform.connection TO wamn_app;
+-- The app role can read the configuration tables.
+GRANT SELECT ON platform.file, platform.number_sequence, platform.number_counter TO wamn_app;
+
+-- The app role writes counters and patterns through these functions.
+GRANT EXECUTE ON FUNCTION platform.bump_counter(uuid, text, text) TO wamn_app;
+GRANT EXECUTE ON FUNCTION platform.assign_counter(uuid, text, text) TO wamn_app;
+GRANT EXECUTE ON FUNCTION platform.set_counter(uuid, text, text, bigint) TO wamn_app;
+GRANT EXECUTE ON FUNCTION platform.set_pattern(uuid, text) TO wamn_app;
+
+GRANT USAGE ON SCHEMA wamn_run TO wamn_app;
+-- Application SQL reads run history.
+REVOKE ALL PRIVILEGES ON TABLE wamn_run.run FROM wamn_app;
+GRANT SELECT ON wamn_run.run TO wamn_app;
+-- Only host roles can read or write the queue.
+REVOKE ALL PRIVILEGES ON TABLE wamn_run.run_queue FROM wamn_app;

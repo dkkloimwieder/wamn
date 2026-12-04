@@ -1146,9 +1146,9 @@ BEGIN
                           FROM registry.integration_type_auth a WHERE a.integration_type=t.code)) ORDER BY t.code)
         FROM registry.integration_type t), '[]'::jsonb));
 END $$;
+REVOKE ALL ON FUNCTION registry.configure_integration_type(text,text,jsonb) FROM PUBLIC;
 
 ALTER FUNCTION registry.configure_integration_type(text,text,jsonb) OWNER TO wamn_system;
-REVOKE ALL ON FUNCTION registry.configure_integration_type(text,text,jsonb) FROM PUBLIC;
 
 CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON identity.password_attempt
@@ -1170,14 +1170,14 @@ BEGIN
         ) AS relations(relation, excluded_column)
     LOOP
         PERFORM wamn_history.create_history_table(source.schemaname, source.tablename);
-        EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
-                       'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited''%s)',
-                       source.schemaname, source.tablename,
-                       ', ' || quote_literal(source.excluded_column));
         IF to_regrole('wamn_platform') IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON %I.%I FROM wamn_platform',
                            source.schemaname, source.tablename || '_history');
         END IF;
+        EXECUTE format('CREATE TRIGGER wamn_record_history_log AFTER INSERT OR UPDATE OR DELETE '
+                       'ON %I.%I FOR EACH ROW EXECUTE FUNCTION wamn_history.log_row_change(''unlimited''%s)',
+                       source.schemaname, source.tablename,
+                       ', ' || quote_literal(source.excluded_column));
     END LOOP;
 END
 $record_history$;
@@ -1478,7 +1478,6 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalo
 $$;
 REVOKE ALL ON FUNCTION identity.has_project_access(uuid,text,text,text) FROM PUBLIC;
 
--- Targeted reader authority in the control database.
 CREATE SCHEMA IF NOT EXISTS catalog AUTHORIZATION wamn_system;
 REVOKE ALL ON SCHEMA catalog FROM PUBLIC;
 

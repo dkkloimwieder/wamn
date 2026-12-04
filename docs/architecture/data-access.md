@@ -1095,15 +1095,24 @@ SQLx creates a history table that records installed versions and checksums in ea
 
 Each installer holds a session advisory lock across these steps. A session advisory lock starts and ends on one database connection.
 
-1. Make sure that the required roles exist.
+1. For the system database, `postgres` makes sure that the required roles exist. Setup then switches to `wamn_system` to install the history helpers, apply the migrations, and apply the system grants. It restores `postgres` to revoke `CONNECT` from `PUBLIC` on other databases. For a project database, setup uses `wamn_migration` for all four steps.
 2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
 3. Apply the pending numbered files for the database.
-4. Run `definer-privileges.sql` and the remaining grants and revokes.
+4. If you set up a project database, run `project-grants.sql` as the migration owner. [Project grants](../../deploy/sql/project-grants.sql)
+   For both databases, run `definer-privileges.sql` and apply the grants and revokes for that database as the migration owner.
+   The system installer then restores the administrator role and revokes `CONNECT` from `PUBLIC` on other databases.
 
 System provisioning takes the `wamn_role_bootstrap` lock and uses `wamn_system` for schema work.
 Project setup uses the project migration login and the same per-database lock as application migrations.
 Each environment apply runs the project sequence before application migrations.
-For a platform schema change, add a new numbered file. Keep applied files intact and shared SQL safe to rerun.
+Numbered files define and seed database objects.
+For a platform schema change, add a new numbered file. Keep applied files intact.
+Revoke `PUBLIC` access to each new function in the same migration file, right after its definition.
+Run every migration that creates a function inside a transaction.
+A migration must never commit privileges wider than those it is meant to leave in place.
+Keep a revoke in the migration if it undoes a grant that the migration makes directly or through the history helper.
+Put only grants and revokes for named roles in the step 4 grant files.
+The installers run these files on every apply, even when no numbered file is pending.
 
 ### System database
 

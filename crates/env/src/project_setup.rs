@@ -135,6 +135,15 @@ async fn apply_project_sql(
     login: &wamn_role::LoginName,
     migrator: Migrator,
 ) -> anyhow::Result<()> {
+    apply_project_migrations(client, migrator).await?;
+    apply_project_grants(client, database, login).await
+}
+
+/// Prepare the project database and apply pending migrations.
+pub(crate) async fn apply_project_migrations(
+    client: &mut PgConnection,
+    migrator: Migrator,
+) -> anyhow::Result<()> {
     sqlx::raw_sql(ensure_project_roles_sql())
         .execute(&mut *client)
         .await?;
@@ -147,8 +156,18 @@ async fn apply_project_sql(
     migrations::run(client, migrator, migrations::platform_history_table("project"))
         .await
         .context("apply project migrations")?;
+    Ok(())
+}
 
+async fn apply_project_grants(
+    client: &mut PgConnection,
+    database: &str,
+    login: &wamn_role::LoginName,
+) -> anyhow::Result<()> {
     let mut tx = client.begin().await?;
+    sqlx::raw_sql(include_str!("../../../deploy/sql/project-grants.sql"))
+        .execute(&mut *tx)
+        .await?;
     sqlx::raw_sql(include_str!("../../../deploy/sql/definer-privileges.sql"))
         .execute(&mut *tx)
         .await?;

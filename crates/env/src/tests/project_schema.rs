@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use sqlx::Row as _;
+use sqlx::{Row as _, postgres::types::Oid};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::{record_history_sql, transaction_identity_sql};
 use wamn_test_infrastructure::{
@@ -12,6 +12,52 @@ use wamn_test_infrastructure::{
 };
 
 const WRONG_APP_PASSWORD: &str = "other-test-app-password";
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn project_functions_deny_public_execute_before_grants() {
+    use crate::project_setup::{PROJECT_MIGRATIONS, apply_project_migrations};
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres()
+        .await
+        .unwrap();
+    let name = "project_function_privileges";
+    let url = database::bootstrap_project(&postgres, name).await.unwrap();
+    let mut owner = wamn_postgres::connect(url.as_str()).await.unwrap();
+    let mut observer = database::observer(&postgres, name).await.unwrap();
+    let existing_oids: Vec<Oid> = sqlx::query_scalar("SELECT oid FROM pg_catalog.pg_proc")
+        .fetch_all(&mut observer)
+        .await
+        .unwrap();
+
+    apply_project_migrations(&mut owner, PROJECT_MIGRATIONS)
+        .await
+        .unwrap();
+
+    let functions: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT p.oid::regprocedure::text, EXISTS (
+             SELECT FROM aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner)))
+             WHERE grantee = 0 AND privilege_type = 'EXECUTE'
+         )
+         FROM pg_catalog.pg_proc p
+         WHERE p.oid <> ALL($1::oid[]) AND p.prokind <> 'p'
+         ORDER BY 1",
+    )
+    .bind(existing_oids)
+    .fetch_all(&mut observer)
+    .await
+    .unwrap();
+
+    assert!(!functions.is_empty(), "project setup must create functions");
+    let public_functions: Vec<_> = functions
+        .into_iter()
+        .filter_map(|(name, public)| public.then_some(name))
+        .collect();
+    assert!(
+        public_functions.is_empty(),
+        "PUBLIC can execute functions before step 4: {public_functions:?}"
+    );
+}
 
 #[test]
 fn numbering_set_sql_matches_registered_operation_names_without_versions() {

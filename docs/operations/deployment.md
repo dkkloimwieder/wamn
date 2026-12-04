@@ -226,7 +226,7 @@ The local collector uses debug export.
 
 Kubernetes and its operators own running resources. Helm owns release revisions.
 WAMN stores no generic installation-completion ConfigMaps and has no numbered resume steps.
-SQLx records the system migrations that ran. A repeat applies pending files and reapplies grants.
+SQLx records the system migrations that ran. Every apply runs pending migrations and reapplies system grants. [Apply order](#platform-database-initialization)
 If migration history is missing from an existing database, restore its matching backup.
 Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
 Rebuild old bootstrap databases on kind and in development. [Cleanup](#cleanup)
@@ -1058,15 +1058,23 @@ Org and environment provisioning use the same ConfigMap after the Job completes.
 
 Both installers use this order.
 
-1. Make sure that the required database roles exist.
+1. For the system database, `postgres` makes sure that the required roles exist. Setup then switches to `wamn_system` to install the history helpers, apply the migrations, and apply the system grants. It restores `postgres` to revoke `CONNECT` from `PUBLIC` on other databases. For a project database, setup uses `wamn_migration` for all four steps.
 2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
 3. Apply pending numbered SQL files through SQLx. The system uses `deploy/sql/system/` and each project uses `deploy/sql/project/`.
-4. Run `definer-privileges.sql` and the remaining grants and revokes.
+4. If you set up a project database, run `project-grants.sql` as the migration owner.
+   For both databases, run `definer-privileges.sql` and apply the grants and revokes for that database as the migration owner.
+   The system installer then restores the administrator role and revokes `CONNECT` from `PUBLIC` on other databases.
 
 SQLx creates and uses `wamn_history.migration_69188a4ff81578b6af7d07f4d41774713796d810` in the system database.
 It creates and uses `wamn_history.migration_f4c981355f757fa60b4ccb7578c0c5c2175c6b6e` in each project database.
-For a platform schema change, add a new numbered SQL file to its sequence.
-Keep every applied file intact. Keep shared SQL safe to rerun.
+Numbered files define and seed database objects.
+For a platform schema change, add a new numbered file. Keep applied files intact.
+Revoke `PUBLIC` access to each new function in the same migration file, right after its definition.
+Run every migration that creates a function inside a transaction.
+A migration must never commit privileges wider than those it is meant to leave in place.
+Keep a revoke in the migration if it undoes a grant that the migration makes directly or through the history helper.
+Put only grants and revokes for named roles in the step 4 grant files.
+The installers run these files on every apply, even when no numbered file is pending.
 
 ## Rollback and maintenance
 

@@ -8,8 +8,6 @@
 
 CREATE SCHEMA catalog AUTHORIZATION CURRENT_USER;
 
-GRANT USAGE ON SCHEMA catalog TO wamn_app;
-
 CREATE FUNCTION catalog.reject_immutable_row_change() RETURNS trigger
 LANGUAGE plpgsql
 AS $$
@@ -70,6 +68,8 @@ BEGIN
     RETURN NEW;
 END
 $$;
+REVOKE ALL ON FUNCTION catalog.guard_package_schema() FROM PUBLIC;
+
 CREATE TRIGGER package_schema_guard
     BEFORE UPDATE ON catalog.package
     FOR EACH ROW EXECUTE FUNCTION catalog.guard_package_schema();
@@ -264,13 +264,6 @@ REVOKE ALL ON FUNCTION platform.keep_external_system_name() FROM PUBLIC;
 CREATE TRIGGER external_system_name_immutable BEFORE UPDATE OF name ON platform.external_system
     FOR EACH ROW EXECUTE FUNCTION platform.keep_external_system_name();
 
-GRANT USAGE ON SCHEMA platform TO wamn_app;
-GRANT SELECT ON platform.external_system, platform.connection, platform.connection_generation TO wamn_app;
-REVOKE ALL ON platform.credential, platform.credential_value,
-    platform.oauth_token, platform.oauth_authorization FROM wamn_app;
-REVOKE ALL ON platform.connection_event, platform.connection_event_type,
-    platform.connection_event_outcome FROM wamn_app;
-
 CREATE TABLE catalog.connection_requirement (
     component_digest text NOT NULL CHECK (component_digest ~ '^sha256:[0-9a-f]{64}$'),
     package_id text NOT NULL,
@@ -366,9 +359,8 @@ CREATE TRIGGER workflow_delete_immutable
     BEFORE DELETE ON catalog.workflow
     FOR EACH ROW EXECUTE FUNCTION catalog.reject_immutable_row_change();
 
--- Project base grants are one mechanism applied to the complete current relation
--- set. The server catalog, rather than tracked SQL text, shows the result.
-DO $project_base_grants$
+-- Apply the same row policies to each catalog table below.
+DO $catalog_policies$
 DECLARE
     relation_name text;
 BEGIN
@@ -389,7 +381,7 @@ BEGIN
         );
     END LOOP;
 END
-$project_base_grants$;
+$catalog_policies$;
 
 -- Immutable facts reject both mutation and removal. Heads and connection
 -- instances are the deliberately mutable control rows.
@@ -407,11 +399,6 @@ BEGIN
     END LOOP;
 END
 $immutable_facts$;
-
-GRANT SELECT ON catalog.package,
-    catalog.connection_requirement,
-    catalog.workflow
-TO wamn_app;
 
 DO $record_history$
 DECLARE source record;
@@ -457,34 +444,14 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA catalog FROM PUBLIC;
 -- column, row policy, or project-key index. Shared catalog and run tables retain
 -- their existing project policies and use the authority functions below.
 --
--- Grants control which relations a caller can read or write.
---
---   The platform writes the account and configuration tables. It reads
---   user, role, user_role, permission, and env to authorize requests.
---   wamn_app can read these tables. It writes number_counter through
---   platform.bump_counter, platform.assign_counter and platform.set_counter.
---   It writes number_sequence through platform.set_pattern.
---   The two set functions require the sequence's application and the
---   registered host operation name in the bound transaction identity.
---   The operation comparison ignores any version suffix starting with @.
---   Both functions return SQLSTATE 42501 for a missing sequence or a mismatch.
---
---   WRITE LOG — write_log. INSERT, SELECT, UPDATE (result) and DELETE only.
---   The engine claims the key of every create, update, delete and command here. It is outside
---   the project base grants and the record history. See the write log below.
---
---   History triggers write to <table>_history as the table owner.
---   The platform login can read history and delete entries for retention.
---
+-- History triggers write to <table>_history as the table owner.
+-- The platform login can read history and delete entries for retention.
 -- The table owner holds TRUNCATE.
 --
 -- Row policies read the caller's `user.id` through the authority functions.
 -- The host inserts the caller before application SQL runs.
 
 CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION CURRENT_USER;
-
--- Provisioning installs the shared privilege roles before applying this schema.
-GRANT USAGE ON SCHEMA platform TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- Application accounts. The caller supplies the org-issued UUID as `id`.
@@ -578,7 +545,6 @@ CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON platform."user"
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
-GRANT SELECT ON platform."user" TO wamn_app;
 
 -- Retain the projection version even when there is no user row.
 CREATE TABLE platform.user_authority_version (
@@ -639,7 +605,6 @@ CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON platform.role
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
-GRANT SELECT ON platform.role TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- User↔role linkage (many-to-many). A grant prevents deletion of either
@@ -666,7 +631,6 @@ CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON platform.user_role
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
-GRANT SELECT ON platform.user_role TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- Permissions grant operations to an authored role. A permission names an
@@ -698,7 +662,6 @@ CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON platform.permission
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
-GRANT SELECT ON platform.permission TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- Admission mirror — active when both the project and its env are active.
@@ -722,7 +685,6 @@ CREATE TRIGGER wamn_record_history_stamp
     BEFORE INSERT OR UPDATE ON platform.env
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
-GRANT SELECT ON platform.env TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- HISTORY TABLES. The database separates environments, so these tables have
@@ -778,11 +740,9 @@ CREATE TRIGGER wamn_record_history_log
 -- operation without its @version, so a retry across a release answers the
 -- stored result, and two packages in one database do not collide.
 --
--- The table is outside the project base grants and the record history on purpose.
--- The database is the project, so it has no project_id and no row policy. The
--- rows that the work writes carry the actor, so it has no user columns and no
--- stamp or log trigger. wamn_app inserts a claim, reads a claim, writes the
--- result and deletes a refused two-step claim, and changes no other column.
+-- The database is the project, so the table has no project_id or row policy.
+-- The rows that the work writes carry the actor. The write log has no user
+-- columns, stamp trigger, or log trigger.
 --
 -- IF NOT EXISTS, so that this section runs again on a database that has it.
 -- ---------------------------------------------------------------------------
@@ -795,15 +755,11 @@ CREATE TABLE IF NOT EXISTS platform.write_log (
     CONSTRAINT write_log_pkey PRIMARY KEY (operation, idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS write_log_created_at_idx ON platform.write_log (created_at);
-GRANT SELECT, INSERT ON platform.write_log TO wamn_app;
-GRANT UPDATE (result) ON platform.write_log TO wamn_app;
-GRANT DELETE ON platform.write_log TO wamn_app;
 
 -- ---------------------------------------------------------------------------
 -- Platform configuration.
 -- The platform writes these rows through its routes and the host.
--- wamn_app can read each table and call the three counter functions below. An
--- integration is connector code, named here by its catalog code. A connection
+-- An integration is connector code, named here by its catalog code. A connection
 -- is a configured instance of an integration. An external system is the
 -- persistent identity that a group of connections reach. Credentials and
 -- targets stay in the control plane, so no table here holds them.
@@ -898,9 +854,7 @@ CREATE TABLE platform.number_counter (
         REFERENCES platform.number_sequence (id) ON DELETE RESTRICT
 );
 
-GRANT SELECT ON platform.external_system, platform.connection TO wamn_app;
-
--- The stamp trigger of each table, and the SELECT of wamn_app.
+-- Stamp each configuration table.
 DO $platform_configuration$
 DECLARE relation text;
 BEGIN
@@ -909,7 +863,6 @@ BEGIN
                    'FOR EACH ROW EXECUTE FUNCTION '
                    'wamn_history.stamp_row(''created_at'', ''created_by'', ''updated_at'', ''updated_by'')',
                    relation);
-    EXECUTE format('GRANT SELECT ON platform.%I TO wamn_app', relation);
   END LOOP;
 END $platform_configuration$;
 
@@ -928,9 +881,7 @@ END $platform_configuration_history$;
 
 -- ---------------------------------------------------------------------------
 -- Three platform functions write `number_counter`.
--- Each runs as its owner, the applier, so that wamn_app needs no write on
--- number_counter. None knows a pattern or parses one; the guest renderer
--- owns pattern parsing.
+-- Each runs as its owner. The guest renderer owns pattern parsing.
 --
 -- bump_counter advances one counter and returns the value to render: it
 -- locks the counter row, inserts it at 1 when it is absent, returns its value
@@ -982,7 +933,6 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION platform.bump_counter(uuid, text, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION platform.bump_counter(uuid, text, text) TO wamn_app;
 
 CREATE OR REPLACE FUNCTION platform.assign_counter(target_sequence uuid, target_counter text,
                                                    target_key text)
@@ -1023,7 +973,6 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION platform.assign_counter(uuid, text, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION platform.assign_counter(uuid, text, text) TO wamn_app;
 
 CREATE OR REPLACE FUNCTION platform.set_counter(target_sequence uuid, target_counter text,
                                                 target_key text, target_value bigint)
@@ -1059,7 +1008,6 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION platform.set_counter(uuid, text, text, bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION platform.set_counter(uuid, text, text, bigint) TO wamn_app;
 
 CREATE OR REPLACE FUNCTION platform.set_pattern(target_sequence uuid, target_pattern text)
 RETURNS void
@@ -1091,7 +1039,6 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION platform.set_pattern(uuid, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION platform.set_pattern(uuid, text) TO wamn_app;
 
 -- The host stores one row per workflow execution in `run`. It uses the row
 -- for run history and at-least-once execution.
@@ -1104,10 +1051,7 @@ GRANT EXECUTE ON FUNCTION platform.set_pattern(uuid, text) TO wamn_app;
 -- Admission writes the run and its queue entry in the same transaction.
 
 CREATE SCHEMA IF NOT EXISTS wamn_run AUTHORIZATION CURRENT_USER;
-
-REVOKE ALL PRIVILEGES ON SCHEMA wamn_run
-    FROM PUBLIC;
-GRANT USAGE ON SCHEMA wamn_run TO wamn_app;
+REVOKE ALL PRIVILEGES ON SCHEMA wamn_run FROM PUBLIC;
 
 -- Causation is fixed by the admission transaction. Normal run-state updates
 -- may advance status/checkpoints, but cannot rewrite event ancestry.
@@ -1262,10 +1206,7 @@ BEFORE UPDATE OF package_id, env,
                  execution_principal_id, execution_role, invoked_by, invoked_by_user_id
 ON wamn_run.run
 FOR EACH ROW EXECUTE FUNCTION wamn_run.guard_run_admission_pins_immutable();
--- Application SQL reads run history.
-REVOKE ALL PRIVILEGES ON TABLE wamn_run.run
-    FROM PUBLIC, wamn_app;
-GRANT SELECT ON wamn_run.run TO wamn_app;
+REVOKE ALL PRIVILEGES ON TABLE wamn_run.run FROM PUBLIC;
 
 -- The host writes the run state and its queue entry in one transaction.
 -- The host selects expired leases with FOR UPDATE SKIP LOCKED.
@@ -1274,9 +1215,7 @@ GRANT SELECT ON wamn_run.run TO wamn_app;
 --
 -- The platform schema seeds the project principals. The run schema creates the run table.
 --
--- Only host roles can read or write the queue. A project database holds one
--- project. FORCE RLS requires the protected caller row, and table grants
--- select the host roles that can use it.
+-- A project database holds one project. FORCE RLS requires the protected caller row.
 --
 -- The host selects queue entries in `(available_at, run_id)` order.
 -- Runs have no event ordering guarantee.
@@ -1327,5 +1266,4 @@ CREATE POLICY run_queue_identity ON wamn_run.run_queue
     TO wamn_platform
     USING ((SELECT wamn_authority.current_role()) IS NOT NULL)
     WITH CHECK ((SELECT wamn_authority.current_role()) IS NOT NULL);
-REVOKE ALL PRIVILEGES ON TABLE wamn_run.run_queue
-    FROM PUBLIC, wamn_app;
+REVOKE ALL PRIVILEGES ON TABLE wamn_run.run_queue FROM PUBLIC;
