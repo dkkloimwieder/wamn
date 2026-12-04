@@ -315,9 +315,12 @@ Each project has its own source stream. Length-prefixed stream names distinguish
 The stream keeps messages for up to seven days and holds up to 256 MiB. It discards the oldest messages first.
 
 The platform runs one NATS server in operator mode. TLS protects the connection, and NATS user JWTs authenticate clients.
-Identity signs account and user JWTs. NATS stores account JWTs in its full resolver.
+Identity uses the operator root key to sign the operator JWT and every account JWT.
+Each account key signs its own user JWTs. NATS stores account JWTs in its full resolver.
 The `purpose` field of a `POST /nats/users` request selects the NATS permissions for the user.
-The system database records the signing key type in `identity.nats_key.key_type`.
+The system database stores the operator root key. The `identity.nats_key.key_type` column records these key types.
+`operator-root` is the operator root key. `system-account`, `platform-account`, and `env` are account keys.
+`runtime-operator` is the runtime operator's user key.
 Identity encrypts each seed with the JSON context `["nats-key", issuer, key type, org, env]`.
 An absent org or env uses JSON null.
 The `PLATFORM` account contains a user for the runtime operator and a separate scheduler user for each host pod.

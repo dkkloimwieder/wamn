@@ -39,8 +39,6 @@ struct Operator<'a> {
     claim_type: &'static str,
     version: u8,
     system_account: &'a str,
-    signing_keys: [&'a str; 1],
-    strict_signing_key_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -49,8 +47,6 @@ struct Account<'a> {
     claim_type: &'static str,
     version: u8,
     limits: AccountLimits,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    signing_keys: &'a [String],
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     revocations: &'a BTreeMap<String, i64>,
 }
@@ -127,8 +123,6 @@ struct User<'a> {
     subs: i64,
     data: i64,
     payload: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    issuer_account: Option<&'a str>,
     #[serde(flatten)]
     permissions: &'a Permissions,
 }
@@ -163,7 +157,6 @@ pub struct Permissions {
 
 pub(super) fn operator(
     root: &KeyPair,
-    signing: &KeyPair,
     system_account: &str,
     issued_at: i64,
 ) -> Result<String, Error> {
@@ -176,8 +169,6 @@ pub(super) fn operator(
             claim_type: "operator",
             version: 2,
             system_account,
-            signing_keys: [&signing.public_key()],
-            strict_signing_key_usage: true,
         },
     )
 }
@@ -188,7 +179,7 @@ pub(super) fn account(
     name: &str,
     issued_at: i64,
     limits: Limits,
-    (signing_keys, revocations): (&[String], &BTreeMap<String, i64>),
+    revocations: &BTreeMap<String, i64>,
 ) -> Result<String, Error> {
     encode(
         issuer,
@@ -207,7 +198,6 @@ pub(super) fn account(
                 disallow_bearer: true,
                 mem_storage: 0,
             },
-            signing_keys,
             revocations,
         },
     )
@@ -215,7 +205,6 @@ pub(super) fn account(
 
 pub(super) fn user(
     issuer: &KeyPair,
-    issuer_account: Option<&str>,
     subject: &str,
     name: &str,
     validity: (i64, Option<i64>),
@@ -235,7 +224,6 @@ pub(super) fn user(
             subs: UNLIMITED,
             data: UNLIMITED,
             payload: UNLIMITED,
-            issuer_account,
             permissions,
         },
     )
@@ -311,15 +299,8 @@ mod tests {
             disk_bytes_per_project: 512 * 1024 * 1024,
         };
         let limits = super::super::env_limits(&configured, 3).unwrap();
-        let jwt = super::account(
-            &op,
-            &account.public_key(),
-            "env",
-            1,
-            limits,
-            (&[], &BTreeMap::new()),
-        )
-        .unwrap();
+        let jwt =
+            super::account(&op, &account.public_key(), "env", 1, limits, &BTreeMap::new()).unwrap();
         let revision = account_revision(jwt.as_bytes()).unwrap().unwrap();
         let payload = jwt.split('.').nth(1).unwrap();
         let claims: serde_json::Value =

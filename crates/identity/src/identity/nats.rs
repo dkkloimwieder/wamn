@@ -1,4 +1,4 @@
-//! Persist NATS signing keys and revisions around the authentication signer.
+//! Store NATS keys and publish environment account revisions.
 
 use std::error;
 
@@ -28,14 +28,6 @@ pub async fn bootstrap(
         KeyPairType::Operator,
     )
     .await?;
-    let signing = nats_store::platform_key(
-        client,
-        envelope,
-        issuer,
-        "operator-signing",
-        KeyPairType::Operator,
-    )
-    .await?;
     let system = nats_store::platform_key(
         client,
         envelope,
@@ -44,27 +36,11 @@ pub async fn bootstrap(
         KeyPairType::Account,
     )
     .await?;
-    let system_signing = nats_store::platform_key(
-        client,
-        envelope,
-        issuer,
-        "system-signing",
-        KeyPairType::Account,
-    )
-    .await?;
     let platform = nats_store::platform_key(
         client,
         envelope,
         issuer,
         "platform-account",
-        KeyPairType::Account,
-    )
-    .await?;
-    let platform_signing = nats_store::platform_key(
-        client,
-        envelope,
-        issuer,
-        "platform-signing",
         KeyPairType::Account,
     )
     .await?;
@@ -79,11 +55,8 @@ pub async fn bootstrap(
     nats::bootstrap(
         BootstrapKeys {
             root,
-            signing,
             system,
-            system_signing,
             platform,
-            platform_signing,
             runtime_operator,
         },
         file_store_bytes,
@@ -140,7 +113,7 @@ where
 {
     nats_store::with_env_lock(client, issuer, (org, env), async |client| {
         nats_store::stage_revocations(client, issuer, org, env).await?;
-        let Some((key, limits, revocations)) = nats_store::ensure_env(
+        let Some((public_key, issued_at, limits, revocations)) = nats_store::ensure_env(
             client,
             envelope,
             issuer,
@@ -166,7 +139,7 @@ where
         else {
             return Ok(None);
         };
-        let (public_key, jwt) = authority.env_account(org, env, key, limits, &revocations)?;
+        let jwt = authority.env_account(org, env, &public_key, issued_at, limits, &revocations)?;
         publish(&public_key, jwt)
             .await
             .map_err(|source| Error::new("publish NATS environment account", source))?;
@@ -188,7 +161,7 @@ pub async fn env_user(
 ) -> Result<Option<String>, Error> {
     let (org, env) = (&request.org, &request.env);
     nats_store::with_env_lock(client, issuer, (org, env), async |client| {
-        let Some(key) = nats_store::env_signer(client, envelope, issuer, org, env).await? else {
+        let Some(key) = nats_store::env_key(client, envelope, issuer, org, env).await? else {
             return Ok(None);
         };
         let Some(mapping) = workload_identity::mapped_env(client, namespace)
@@ -219,7 +192,7 @@ pub async fn env_user(
         {
             return Err(Error::scope_refused());
         }
-        let jwt = nats::sign_user(&key.signer, &key.subject, user, issued_at)?;
+        let jwt = nats::sign_user(&key, user, issued_at)?;
         if (!job_user || project.is_some())
             && !nats_store::record_user(
                 client,

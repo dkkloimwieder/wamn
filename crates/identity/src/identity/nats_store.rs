@@ -9,7 +9,7 @@ use wamn_envelope::encryption::{Encrypted, Envelope};
 use wamn_registry::{EnvName, OrgId, ProjectId};
 use zeroize::Zeroizing;
 
-use crate::nats::{Account, AccountRevision, EnvLimits, Error, Key, Limits, env_limits};
+use crate::nats::{AccountRevision, EnvLimits, Error, Key, Limits, env_limits};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Scope<'a> {
@@ -17,16 +17,17 @@ pub(super) struct Scope<'a> {
     pub env: Option<&'a str>,
 }
 
+#[derive(PartialEq, Eq, sqlx::FromRow)]
 struct StoredKey {
-    seed: Vec<u8>,
-    public: String,
+    private_key_envelope: Vec<u8>,
+    public_key: String,
     issued_at: i64,
 }
 
 #[derive(PartialEq, Eq, sqlx::FromRow)]
 struct StoredEnv {
-    public_key: String,
-    issued_at: i64,
+    #[sqlx(flatten)]
+    key: StoredKey,
     project_count: i32,
     claim_limits: sqlx::types::Json<Limits>,
     reserved_disk_bytes: i64,
@@ -39,7 +40,7 @@ enum PreparedEnv {
         resolver_revision: Option<AccountRevision>,
     },
     New {
-        subject: String,
+        public_key: String,
         packed: Vec<u8>,
     },
 }
@@ -116,7 +117,7 @@ pub(super) async fn platform_key(
     let scope = Scope::default();
     let context = nats_key_context(issuer, key_name, scope);
     if let Some(row) = read(client, issuer, key_name, scope).await? {
-        return open(envelope, row, &context).await;
+        return open(envelope, &row, &context).await;
     }
     let pair = KeyPair::new(key_type);
     let packed = seal(envelope, &pair, &context).await?;
@@ -142,7 +143,7 @@ pub(super) async fn platform_key(
     let row = read(client, issuer, key_name, scope)
         .await?
         .ok_or_else(|| database_error(sqlx::Error::RowNotFound))?;
-    open(envelope, row, &context).await
+    open(envelope, &row, &context).await
 }
 
 const ENV_LIMITS: &str = "nats_connections AS connections, nats_consumers AS consumers,
@@ -211,7 +212,8 @@ async fn read_env(
     env: &EnvName,
 ) -> Result<Option<StoredEnv>, Error> {
     sqlx::query_as(
-        "SELECT public_key, issued_at, project_count, claim_limits, reserved_disk_bytes, published
+        "SELECT private_key_envelope, public_key, issued_at, project_count, claim_limits,
+                reserved_disk_bytes, published
          FROM identity.nats_key
          WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3",
     )
@@ -231,11 +233,7 @@ pub(super) async fn ensure_env(
     project_count: Option<i32>,
     file_store_bytes: i64,
     observe: impl AsyncFnOnce(&str, Limits, Option<Limits>) -> Result<Option<AccountRevision>, Error>,
-) -> Result<Option<(Account, Limits, BTreeMap<String, i64>)>, Error> {
-    let scope = Scope {
-        org: Some(org.as_str()),
-        env: Some(env.as_str()),
-    };
+) -> Result<Option<(String, i64, Limits, BTreeMap<String, i64>)>, Error> {
     let mut tx = client.begin().await.map_err(database_error)?;
     let existing = read_env(&mut tx, issuer, org, env).await?;
     let Some(count) = project_count.or_else(|| existing.as_ref().map(|key| key.project_count))
@@ -276,7 +274,6 @@ pub(super) async fn ensure_env(
         return Ok(None);
     }
     let revocations = revoked_users(&mut tx, issuer, org, env).await?;
-    let stored_signer = read(&mut tx, issuer, "env-signing", scope).await?;
     tx.commit().await.map_err(database_error)?;
 
     let prepared = if let Some(account) = existing {
@@ -287,26 +284,23 @@ pub(super) async fn ensure_env(
                 disk_storage: account.reserved_disk_bytes,
                 ..committed
             });
-        let resolver_revision = observe(&account.public_key, limits, previous).await?;
+        let resolver_revision = observe(&account.key.public_key, limits, previous).await?;
         PreparedEnv::Existing {
             account,
             resolver_revision,
         }
     } else {
+        let scope = Scope {
+            org: Some(org.as_str()),
+            env: Some(env.as_str()),
+        };
+        let context = nats_key_context(issuer, "env", scope);
         let pair = KeyPair::new_account();
-        let packed = seal(envelope, &pair, &nats_key_context(issuer, "env", scope)).await?;
+        let packed = seal(envelope, &pair, &context).await?;
         PreparedEnv::New {
-            subject: pair.public_key(),
+            public_key: pair.public_key(),
             packed,
         }
-    };
-    let signer_context = nats_key_context(issuer, "env-signing", scope);
-    let (signer, new_signer) = if let Some(row) = stored_signer {
-        (open(envelope, row, &signer_context).await?.pair, None)
-    } else {
-        let pair = KeyPair::new_account();
-        let packed = seal(envelope, &pair, &signer_context).await?;
-        (pair, Some(packed))
     };
 
     let mut tx = client.begin().await.map_err(database_error)?;
@@ -336,7 +330,7 @@ pub(super) async fn ensure_env(
         bind_actor(&mut tx).await?;
     }
 
-    let (subject, issued_at) = match prepared {
+    let (public_key, issued_at) = match prepared {
         PreparedEnv::Existing {
             account,
             resolver_revision,
@@ -344,8 +338,8 @@ pub(super) async fn ensure_env(
             && account.project_count == count
             && account.claim_limits.0 == limits
             && resolver_revision.as_ref().is_none_or(|revision| {
-                revision.iat < account.issued_at
-                    || (revision.iat == account.issued_at
+                revision.iat < account.key.issued_at
+                    || (revision.iat == account.key.issued_at
                         && revision.limits() == limits
                         && revision.revocations() == &revocations)
             }) =>
@@ -353,7 +347,7 @@ pub(super) async fn ensure_env(
             if account.published
                 && resolver_revision
                     .as_ref()
-                    .is_none_or(|revision| revision.iat < account.issued_at)
+                    .is_none_or(|revision| revision.iat < account.key.issued_at)
             {
                 sqlx::query(
                     "UPDATE identity.nats_key SET published = false
@@ -366,7 +360,7 @@ pub(super) async fn ensure_env(
                 .await
                 .map_err(database_error)?;
             }
-            (account.public_key, account.issued_at)
+            (account.key.public_key, account.key.issued_at)
         }
         PreparedEnv::Existing {
             account,
@@ -382,16 +376,16 @@ pub(super) async fn ensure_env(
             .bind(issuer)
             .bind(org.as_str())
             .bind(env.as_str())
-            .bind(resolver_revision.map_or(account.issued_at, |revision| revision.iat))
+            .bind(resolver_revision.map_or(account.key.issued_at, |revision| revision.iat))
             .bind(count)
             .bind(sqlx::types::Json(limits))
             .bind(reservation)
             .fetch_one(&mut *tx)
             .await
             .map_err(database_error)?;
-            (account.public_key, issued_at)
+            (account.key.public_key, issued_at)
         }
-        PreparedEnv::New { subject, packed } => {
+        PreparedEnv::New { public_key, packed } => {
             let issued_at = sqlx::query_scalar(
                 "INSERT INTO identity.nats_key
                     (issuer, key_type, org, env, public_key, private_key_envelope, project_count,
@@ -401,7 +395,7 @@ pub(super) async fn ensure_env(
             .bind(issuer)
             .bind(org.as_str())
             .bind(env.as_str())
-            .bind(&subject)
+            .bind(&public_key)
             .bind(packed)
             .bind(count)
             .bind(sqlx::types::Json(limits))
@@ -409,34 +403,11 @@ pub(super) async fn ensure_env(
             .fetch_one(&mut *tx)
             .await
             .map_err(database_error)?;
-            (subject, issued_at)
+            (public_key, issued_at)
         }
     };
-    if let Some(packed) = new_signer {
-        sqlx::query(
-            "INSERT INTO identity.nats_key
-                (issuer, key_type, org, env, public_key, private_key_envelope)
-             VALUES ($1, 'env-signing', $2, $3, $4, $5)",
-        )
-        .bind(issuer)
-        .bind(org.as_str())
-        .bind(env.as_str())
-        .bind(signer.public_key())
-        .bind(packed)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-    }
     tx.commit().await.map_err(database_error)?;
-    Ok(Some((
-        Account {
-            subject,
-            signer,
-            issued_at,
-        },
-        limits,
-        revocations,
-    )))
+    Ok(Some((public_key, issued_at, limits, revocations)))
 }
 
 async fn reserve_storage(
@@ -574,19 +545,17 @@ pub(super) async fn record_user(
     Ok(updated.rows_affected() != 0)
 }
 
-pub(super) async fn env_signer(
+pub(super) async fn env_key(
     client: &mut PgConnection,
     envelope: &Envelope,
     issuer: &str,
     org: &OrgId,
     env: &EnvName,
-) -> Result<Option<Account>, Error> {
-    let row: Option<(String, i64, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT a.public_key, a.issued_at, s.private_key_envelope, s.public_key
-         FROM identity.nats_key a
-         JOIN identity.nats_key s USING (issuer, org, env)
-         WHERE a.issuer = $1 AND a.key_type = 'env' AND s.key_type = 'env-signing'
-               AND a.org = $2 AND a.env = $3 AND a.project_count > 0",
+) -> Result<Option<KeyPair>, Error> {
+    let row: Option<StoredKey> = sqlx::query_as(
+        "SELECT private_key_envelope, public_key, issued_at
+         FROM identity.nats_key
+         WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3 AND project_count > 0",
     )
     .bind(issuer)
     .bind(org.as_str())
@@ -594,29 +563,15 @@ pub(super) async fn env_signer(
     .fetch_optional(client)
     .await
     .map_err(database_error)?;
-    let Some((subject, issued_at, seed, public)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
     let scope = Scope {
         org: Some(org.as_str()),
         env: Some(env.as_str()),
     };
-    let signer = open(
-        envelope,
-        StoredKey {
-            seed,
-            public,
-            issued_at,
-        },
-        &nats_key_context(issuer, "env-signing", scope),
-    )
-    .await?
-    .pair;
-    Ok(Some(Account {
-        subject,
-        signer,
-        issued_at,
-    }))
+    let key = open(envelope, &row, &nats_key_context(issuer, "env", scope)).await?;
+    Ok(Some(key.pair))
 }
 
 async fn read(
@@ -625,7 +580,7 @@ async fn read(
     key_name: &str,
     scope: Scope<'_>,
 ) -> Result<Option<StoredKey>, Error> {
-    let row: Option<(Vec<u8>, String, i64)> = sqlx::query_as(
+    sqlx::query_as(
         "SELECT private_key_envelope, public_key, issued_at FROM identity.nats_key
          WHERE issuer = $1 AND key_type = $2
                AND org IS NOT DISTINCT FROM $3 AND env IS NOT DISTINCT FROM $4",
@@ -636,12 +591,7 @@ async fn read(
     .bind(scope.env)
     .fetch_optional(client)
     .await
-    .map_err(database_error)?;
-    Ok(row.map(|(seed, public, issued_at)| StoredKey {
-        seed,
-        public,
-        issued_at,
-    }))
+    .map_err(database_error)
 }
 
 fn nats_key_context(issuer: &str, key_type: &str, scope: Scope<'_>) -> Vec<u8> {
@@ -661,8 +611,8 @@ async fn seal(envelope: &Envelope, pair: &KeyPair, context: &[u8]) -> Result<Vec
     serde_json::to_vec(&encrypted).map_err(|source| Error::new("encode NATS seed envelope", source))
 }
 
-async fn open(envelope: &Envelope, row: StoredKey, context: &[u8]) -> Result<Key, Error> {
-    let encrypted: Encrypted = serde_json::from_slice(&row.seed)
+async fn open(envelope: &Envelope, row: &StoredKey, context: &[u8]) -> Result<Key, Error> {
+    let encrypted: Encrypted = serde_json::from_slice(&row.private_key_envelope)
         .map_err(|source| Error::new("decode NATS seed envelope", source))?;
     let plaintext = envelope
         .decrypt(&encrypted, context)
@@ -671,7 +621,7 @@ async fn open(envelope: &Envelope, row: StoredKey, context: &[u8]) -> Result<Key
     let seed = std::str::from_utf8(plaintext.expose())
         .map_err(|source| Error::new("decode NATS seed", source))?;
     let pair = KeyPair::from_seed(seed).map_err(|source| Error::new("decode NATS seed", source))?;
-    if pair.public_key() != row.public {
+    if pair.public_key() != row.public_key {
         return Err(Error::new(
             "verify stored NATS key",
             std::io::Error::other("NKey differs from stored public key"),

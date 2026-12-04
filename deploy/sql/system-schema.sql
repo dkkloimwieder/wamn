@@ -443,14 +443,12 @@ CREATE TRIGGER wamn_record_history_stamp
     FOR EACH ROW
     EXECUTE FUNCTION wamn_history.stamp_row('created_at', 'created_by', 'updated_at', 'updated_by');
 
--- Identity owns the NATS operator and account signing keys. Only the
--- identity issuer opens the envelopes and publishes account revisions.
+-- Identity owns the NATS operator root, account, and runtime operator keys.
+-- Only the identity issuer opens the envelopes and publishes account revisions.
 CREATE TABLE identity.nats_key (
     issuer text NOT NULL CHECK (btrim(issuer) <> ''),
     key_type text NOT NULL CHECK (key_type IN (
-        'operator-root', 'operator-signing', 'system-account',
-        'system-signing', 'platform-account', 'platform-signing',
-        'runtime-operator', 'env', 'env-signing'
+        'operator-root', 'system-account', 'platform-account', 'runtime-operator', 'env'
     )),
     org text REFERENCES registry.org (id) ON DELETE RESTRICT,
     env text,
@@ -467,7 +465,7 @@ CREATE TABLE identity.nats_key (
     updated_at timestamptz NOT NULL,
     updated_by uuid NOT NULL,
     UNIQUE NULLS NOT DISTINCT (issuer, key_type, org, env),
-    CHECK (CASE WHEN key_type IN ('env', 'env-signing')
+    CHECK (CASE WHEN key_type = 'env'
         THEN org IS NOT NULL AND env IS NOT NULL
         ELSE org IS NULL AND env IS NULL END),
     CHECK ((key_type = 'env') = (project_count IS NOT NULL)

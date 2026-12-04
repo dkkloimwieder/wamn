@@ -605,10 +605,10 @@ async fn each_env_has_one_account_and_no_traffic_crosses_accounts() -> Result<()
     );
 
     let (sender_claims, sender) = platform.env_user("dev").await?;
-    assert_eq!(sender_claims["nats"]["issuer_account"], dev.as_str());
+    assert_eq!(sender_claims["iss"], dev.as_str());
     let (_, peer) = platform.env_user("dev").await?;
     let (outsider_claims, outsider) = platform.env_user("prod").await?;
-    assert_eq!(outsider_claims["nats"]["issuer_account"], prod.as_str());
+    assert_eq!(outsider_claims["iss"], prod.as_str());
     let sender = platform.connect(&sender).await?;
     let peer = platform.connect(&peer).await?;
     let outsider = platform.connect(&outsider).await?;

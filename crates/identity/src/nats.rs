@@ -97,12 +97,11 @@ impl fmt::Debug for Bootstrap {
     }
 }
 
-/// Daily signing authority. The operator root and system account seeds are
-/// only opened during bootstrap.
+/// The operator root signs environment accounts. The platform account signs
+/// host scheduler users.
 pub struct Authority {
-    operator_signing: KeyPair,
-    platform: String,
-    platform_signing: KeyPair,
+    operator_root: KeyPair,
+    platform: KeyPair,
     file_store_bytes: i64,
 }
 
@@ -199,21 +198,9 @@ pub struct Key {
     pub issued_at: i64,
 }
 
-pub struct Account {
-    pub subject: String,
-    pub signer: KeyPair,
-    pub issued_at: i64,
-}
-
 impl fmt::Debug for Key {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Key").finish_non_exhaustive()
-    }
-}
-
-impl fmt::Debug for Account {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Account").finish_non_exhaustive()
     }
 }
 
@@ -221,11 +208,8 @@ impl fmt::Debug for Account {
 #[derive(Debug)]
 pub struct BootstrapKeys {
     pub root: Key,
-    pub signing: Key,
     pub system: Key,
-    pub system_signing: Key,
     pub platform: Key,
-    pub platform_signing: Key,
     pub runtime_operator: Key,
 }
 
@@ -238,31 +222,28 @@ pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap
     }
     let BootstrapKeys {
         root,
-        signing,
         system,
-        system_signing,
         platform,
-        platform_signing,
         runtime_operator,
     } = keys;
     let system_id = system.pair.public_key();
     let platform_id = platform.pair.public_key();
-    let operator_jwt = claims::operator(&root.pair, &signing.pair, &system_id, root.issued_at)?;
+    let operator_jwt = claims::operator(&root.pair, &system_id, root.issued_at)?;
     let system_jwt = claims::account(
-        &signing.pair,
+        &root.pair,
         &system_id,
         "SYS",
         system.issued_at,
         claims::PLATFORM_LIMITS,
-        (&[system_signing.pair.public_key()], &BTreeMap::new()),
+        &BTreeMap::new(),
     )?;
     let platform_jwt = claims::account(
-        &signing.pair,
+        &root.pair,
         &platform_id,
         "PLATFORM",
         platform.issued_at,
         claims::PLATFORM_LIMITS,
-        (&[platform_signing.pair.public_key()], &BTreeMap::new()),
+        &BTreeMap::new(),
     )?;
     let operator_include = format!(
         "operator: \"{operator_jwt}\"\nsystem_account: \"{system_id}\"\nresolver_preload: {{\n  \"{system_id}\": \"{system_jwt}\"\n  \"{platform_id}\": \"{platform_jwt}\"\n}}\n"
@@ -274,8 +255,7 @@ pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap
     let issued_at = session_token::unix_seconds()
         .map_err(|source| Error::new("read NATS signing time", source))?;
     let jwt = claims::user(
-        &system_signing.pair,
-        Some(&system_id),
+        &system.pair,
         &resolver_user_id,
         "wamn-identity-resolver",
         (issued_at, None),
@@ -286,8 +266,7 @@ pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap
     )?;
     let system_creds = claims::credentials(&jwt, &resolver_user)?;
     let jwt = claims::user(
-        &platform_signing.pair,
-        Some(&platform_id),
+        &platform.pair,
         &runtime_operator.pair.public_key(),
         "wasmcloud-operator",
         (runtime_operator.issued_at, None),
@@ -307,9 +286,8 @@ pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap
         system_creds,
         system_inbox,
         authority: Authority {
-            operator_signing: signing.pair,
-            platform: platform_id,
-            platform_signing: platform_signing.pair,
+            operator_root: root.pair,
+            platform: platform.pair,
             file_store_bytes,
         },
     })
@@ -325,26 +303,26 @@ impl Authority {
         &self,
         org: &OrgId,
         env: &EnvName,
-        key: Account,
+        public_key: &str,
+        issued_at: i64,
         limits: Limits,
         revocations: &BTreeMap<String, i64>,
-    ) -> Result<(String, String), Error> {
-        let jwt = claims::account(
-            &self.operator_signing,
-            &key.subject,
+    ) -> Result<String, Error> {
+        claims::account(
+            &self.operator_root,
+            public_key,
             &name::env_nats_account(org, env),
-            key.issued_at,
+            issued_at,
             limits,
-            (&[key.signer.public_key()], revocations),
-        )?;
-        Ok((key.subject, jwt))
+            revocations,
+        )
     }
 
     /// Issue a scoped JWT for a host connection to PLATFORM.
     pub fn platform_user(&self, user: &User<'_>) -> Result<String, Error> {
         let issued_at = session_token::unix_seconds()
             .map_err(|source| Error::new("read NATS signing time", source))?;
-        sign_user(&self.platform_signing, &self.platform, user, issued_at)
+        sign_user(&self.platform, user, issued_at)
     }
 }
 
@@ -358,14 +336,12 @@ pub struct User<'a> {
 }
 
 pub(crate) fn sign_user(
-    signer: &KeyPair,
-    account: &str,
+    account: &KeyPair,
     user: &User<'_>,
     issued_at: i64,
 ) -> Result<String, Error> {
     claims::user(
-        signer,
-        Some(account),
+        account,
         user.public_key,
         user.name,
         (issued_at, user.expires_at),
