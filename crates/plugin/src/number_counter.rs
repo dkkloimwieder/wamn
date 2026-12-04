@@ -57,6 +57,7 @@ pub enum NumberSetRefusal {
     PatternFieldsAdded,
     PatternRequiresBareCounter,
     IdempotencyConflict,
+    PermissionDenied { operation: String },
 }
 
 /// Why a set did not commit.
@@ -248,7 +249,7 @@ async fn set_in_transaction(
             ));
         }
     }
-    if let Err(error) = write_number(&transaction, set, request_id).await {
+    if let Err(error) = write_number(&transaction, operation, set, request_id).await {
         let _ = transaction.rollback().await;
         return Err(error);
     }
@@ -261,6 +262,7 @@ async fn set_in_transaction(
 
 async fn write_number(
     transaction: &OperationTransaction,
+    operation: &RegisteredOperation,
     set: &NumberSet<'_>,
     request_id: &str,
 ) -> Result<(), NumberSetError> {
@@ -303,6 +305,12 @@ async fn write_number(
             failed(set, request_id, "parse the stored pattern", Some(source.into()))
         }
     })?;
+    let write_error = |error| match error {
+        SqlError::PermissionDenied => refusal(NumberSetRefusal::PermissionDenied {
+            operation: wamn_package::sealed_operation_reference(operation.as_str()).to_owned(),
+        }),
+        error => database_error(error),
+    };
     match set {
         NumberSet::Counter(counter) => {
             validate_counter(&stored, counter).map_err(refusal)?;
@@ -310,7 +318,7 @@ async fn write_number(
                 .session
                 .set_counter(&sequence, &counter.counter, &counter.key, counter.value)
                 .await
-                .map_err(database_error)
+                .map_err(write_error)
         }
         NumberSet::Pattern(pattern) => {
             validate_pattern(&stored, pattern, request_id)?;
@@ -318,7 +326,7 @@ async fn write_number(
                 .session
                 .set_pattern(&sequence, &pattern.pattern)
                 .await
-                .map_err(database_error)
+                .map_err(write_error)
         }
     }
 }

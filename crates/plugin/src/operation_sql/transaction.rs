@@ -326,3 +326,84 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+    use sqlx::types::Uuid;
+    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_postgres::{SessionIdentity, prepare_identity};
+    use wamn_routes::{HostOperation, HostRouteSet};
+    use wamn_test_infrastructure::{database, identity};
+
+    use super::{ConnectionGuard, InvocationExecution, SqlError, SqlValue, Transaction};
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn guest_commit_closes_the_handle_before_a_pattern_set() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let mut admin = project.admin().await?;
+        let principal = identity::platform_principal_id(&mut admin, "wamn:provisioning").await?;
+        let mut seed =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+        let sequence: Uuid = sqlx::query_scalar(
+            "INSERT INTO platform.number_sequence (app, name, pattern)
+             VALUES ('receiving', 'orders', 'PO-{seq:n}') RETURNING id",
+        )
+        .fetch_one(&mut *seed)
+        .await?;
+        seed.commit().await?;
+
+        let (_, attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
+            .expect("the numbering route is registered");
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let pool = sqlx::PgPool::connect(login.as_str()).await?;
+        let mut connection = ConnectionGuard::new(pool.acquire().await?);
+        let identity = SessionIdentity {
+            user_id: Some(principal),
+            operation: Some(attachment.operation.clone().into()),
+            app: Some("receiving".parse()?),
+            ..SessionIdentity::default()
+        };
+        let identity = prepare_identity(AuthorityClass::GuestSql, false, &(&identity).into(), 5000)?;
+        let xid = identity.bind(connection.connection()).await?;
+        let transaction = Transaction::new(connection, xid, 5000);
+        let execution = InvocationExecution::default();
+
+        let mut commit = transaction
+            .query(execution.clone(), "COMMIT".into(), Vec::new())
+            .await?;
+        while commit.batches.next().await.is_some() {}
+        assert!(matches!(
+            commit.finished.await?,
+            Err(SqlError::QueryError((code, _))) if code == "WAMN2"
+        ));
+
+        let change = transaction
+            .query(
+                execution,
+                "SELECT platform.set_pattern($1::text::uuid, $2)".into(),
+                vec![
+                    SqlValue::Text(sequence.to_string()),
+                    SqlValue::Text("ORDER-{seq:n}".into()),
+                ],
+            )
+            .await;
+        assert!(matches!(
+            change,
+            Err(SqlError::QueryError((code, _))) if code == "WAMN2"
+        ));
+
+        let mut observer = database::observer(&project.postgres, &project.database).await?;
+        let stored: String = sqlx::query_scalar(
+            "SELECT pattern FROM platform.number_sequence WHERE id = $1",
+        )
+        .bind(sequence)
+        .fetch_one(&mut observer)
+        .await?;
+        assert_eq!(stored, "PO-{seq:n}");
+        Ok(())
+    }
+}

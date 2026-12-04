@@ -29,6 +29,10 @@
 --   wamn_app can read these tables. It writes number_counter through
 --   platform.bump_counter, platform.assign_counter and platform.set_counter.
 --   It writes number_sequence through platform.set_pattern.
+--   The two set functions require the sequence's application and the
+--   registered host operation in the bound transaction identity.
+--   Project initialization fills the operation names from the host route table.
+--   A missing sequence or a mismatch refuses with SQLSTATE 42501.
 --
 --   WRITE LOG — write_log. INSERT, SELECT, UPDATE (result) and DELETE only.
 --   The engine claims the key of every create, update, delete and command here. It is outside
@@ -512,12 +516,12 @@ END $platform_configuration_history$;
 -- per= counter. Neither reads an application table: a set that gives a
 -- number a record already carries is caught by that model's UQ.
 --
--- The database is the org boundary, so no function tests a project. No
--- function reads the application from the transaction caller.
--- Each takes a sequence id and refuses an id that is not a sequence with
--- undefined_object. The guest renderer resolves the sequence id from
--- wamn_authority.current_app() and the sequence name. It calls these
--- functions through SQL in the host operation transaction.
+-- The guest renderer resolves the sequence id from wamn_authority.current_app()
+-- and the sequence name. It calls bump_counter and assign_counter through SQL
+-- in the host operation transaction. These functions refuse an unknown id
+-- with undefined_object.
+-- set_counter and set_pattern check the bound application before the bound
+-- operation. A mismatch refuses with insufficient_privilege.
 --
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION platform.bump_counter(target_sequence uuid, target_counter text,
@@ -593,10 +597,21 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
+DECLARE
+    caller platform.tx_identity := wamn_authority.current_identity();
+    sequence_app text;
 BEGIN
-    IF NOT EXISTS (SELECT FROM platform.number_sequence AS s WHERE s.id = target_sequence) THEN
-        RAISE EXCEPTION 'number sequence % does not exist', target_sequence
-            USING ERRCODE = 'undefined_object';
+    SELECT s.app INTO sequence_app
+      FROM platform.number_sequence AS s
+      WHERE s.id = target_sequence
+      FOR SHARE;
+    IF sequence_app IS NULL OR caller.app IS DISTINCT FROM sequence_app THEN
+        RAISE EXCEPTION 'number sequence is unavailable to this application'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF caller.operation IS DISTINCT FROM '__NUMBER_COUNTER_SET_OPERATION__' THEN
+        RAISE EXCEPTION 'operation cannot set a number counter'
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
     IF target_value IS NULL OR target_value < 1 THEN
         RAISE EXCEPTION 'counter % takes a value of 1 or more, not %', target_counter, target_value
@@ -617,11 +632,26 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
+DECLARE
+    caller platform.tx_identity := wamn_authority.current_identity();
+    sequence_app text;
 BEGIN
+    SELECT s.app INTO sequence_app
+      FROM platform.number_sequence AS s
+      WHERE s.id = target_sequence
+      FOR UPDATE;
+    IF sequence_app IS NULL OR caller.app IS DISTINCT FROM sequence_app THEN
+        RAISE EXCEPTION 'number sequence is unavailable to this application'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF caller.operation IS DISTINCT FROM '__NUMBER_SEQUENCE_SET_OPERATION__' THEN
+        RAISE EXCEPTION 'operation cannot set a number sequence pattern'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
     UPDATE platform.number_sequence AS s SET pattern = target_pattern WHERE s.id = target_sequence;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'number sequence % does not exist', target_sequence
-            USING ERRCODE = 'undefined_object';
+        RAISE EXCEPTION 'number sequence is unavailable to this application'
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 END;
 $$;

@@ -41,6 +41,93 @@ async fn migration_login_refusals() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    use sqlx::types::Uuid;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    let project = database::project().await?;
+    let mut admin = project.admin().await?;
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut admin,
+        "wamn:provisioning",
+    )
+    .await?;
+    let mut seed = provisioning_transaction(&mut admin).await?;
+    let sequence: Uuid = sqlx::query_scalar(
+        "INSERT INTO platform.number_sequence (app, name, pattern)
+         VALUES ('receiving', 'orders', 'PO-{seq:n}') RETURNING id",
+    )
+    .fetch_one(&mut *seed)
+    .await?;
+    seed.commit().await?;
+
+    let operation = |route| {
+        HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == route)
+            .expect("the numbering route is registered")
+            .1
+            .operation
+            .as_str()
+    };
+    let counter = operation(HostOperation::NumberCounterSet);
+    let pattern = operation(HostOperation::NumberSequenceSet);
+    let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+    let mut guest = common::log_in(&login).await?;
+    for (statement, required, other) in [
+        ("SELECT platform.set_counter($1, 'n', '', 7)", counter, pattern),
+        ("SELECT platform.set_pattern($1, 'ORDER-{seq:n}')", pattern, counter),
+    ] {
+        for (app, bound) in [
+            ("receiving", Some(other)),
+            ("shipping", Some(required)),
+            ("receiving", None),
+        ] {
+            let mut transaction = guest.begin().await?;
+            wamn_postgres::bind_transaction_identity(
+                &mut transaction, &principal, "", app, bound, None,
+            )
+            .await?;
+            let error = sqlx::query(statement)
+                .bind(sequence)
+                .execute(&mut *transaction)
+                .await
+                .expect_err("the bound application and operation must both match");
+            assert_eq!(common::sqlstate(&error).as_deref(), Some("42501"));
+            transaction.rollback().await?;
+        }
+
+        let mut transaction = guest.begin().await?;
+        wamn_postgres::bind_transaction_identity(
+            &mut transaction, &principal, "", "receiving", Some(required), None,
+        )
+        .await?;
+        sqlx::query(statement)
+            .bind(sequence)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+    }
+
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let (pattern, value): (String, i64) = sqlx::query_as(
+        "SELECT s.pattern, c.value
+         FROM platform.number_sequence AS s
+         JOIN platform.number_counter AS c ON c.sequence_id = s.id
+         WHERE s.id = $1 AND c.counter = 'n' AND c.key_value = ''",
+    )
+    .bind(sequence)
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(pattern, "ORDER-{seq:n}");
+    assert_eq!(value, 7);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn app_login_refusals() -> anyhow::Result<()> {
     use sqlx::Connection as _;
 

@@ -124,6 +124,9 @@ fn number_set_refusal(refusal: &NumberSetRefusal) -> Refusal {
         NumberSetRefusal::IdempotencyConflict => DeclaredRefusal::IdempotencyConflict {
             field: "request_id".into(),
         },
+        NumberSetRefusal::PermissionDenied { operation } => DeclaredRefusal::PermissionDenied {
+            operation: operation.as_str().into(),
+        },
     };
     refusal.into()
 }
@@ -702,7 +705,7 @@ mod tests {
         assert_eq!(site_a.await?[0]["value"]["value"], 2);
 
         let mut held = admin.begin().await?;
-        // Hold the first edit at its UPDATE while the other requests start.
+        // Hold the first edit at the sequence row while the other requests start.
         let blocker: i32 = sqlx::query_scalar(
             "SELECT pg_backend_pid() FROM platform.number_sequence
              WHERE id = $1 FOR UPDATE",

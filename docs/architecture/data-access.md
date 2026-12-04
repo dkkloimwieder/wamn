@@ -613,10 +613,11 @@ The host uses HTTP 403 `permission-denied` when it refuses the route grant. [Hos
 
 On Postgres the three platform functions, `bump_counter`, `assign_counter` and `set_counter`, are the only writers of `number_counter`.
 The application role keeps no `UPDATE` on `number_counter`.
-Each function takes a sequence id and refuses an id that is not a sequence.
 Guest numbering SQL resolves the sequence through the protected transaction identity.
 The counter-set host route validates the requested application against the release and resolves its sequence id.
-Both use the host operation transaction. PostgreSQL privileges and row policies govern the SQL.
+`platform.set_counter` requires a transaction bound to the sequence's application and the registered `number_counter.set` operation.
+PostgreSQL checks the application first and refuses either mismatch with SQLSTATE `42501`.
+The route reports that refusal as `permission_denied`.
 
 - `per=` looks up `(counter, key_value)` without a lock because mappings never change. On a miss, `assign_counter(sequence, counter, key_value)` takes a `pg_advisory_xact_lock` for that key and looks again. The function returns the existing mapping or takes the next value from the `''` allocator and inserts the key row. Two concurrent misses for one key allocate once, so `per=` has no gaps. The first line of a batch takes the allocator lock. Each later line takes only its own counter lock.
 
@@ -644,10 +645,17 @@ If the stored pattern is a single counter without options or other text, the new
 The route answers `pattern_requires_bare_counter` if the new pattern changes that form.
 The other declared refusals are `sequence_not_found`, `idempotency_conflict`, and `permission_denied`.
 
-Pattern edits take an exclusive lock on the sequence.
-Counter edits take a shared lock, so edits to different keys can proceed together.
+Pattern edits take an exclusive advisory lock on the sequence.
+Counter edits take a shared advisory lock.
+`platform.set_pattern` locks the sequence row with `FOR UPDATE`.
+`platform.set_counter` locks it with `FOR SHARE`.
+Counter edits for different keys on the same sequence can proceed together.
+A counter edit waits for an uncommitted pattern edit.
 The pattern route claims the request ID in the write log under the caller.
 It reads the stored pattern and calls `platform.set_pattern` in the same transaction.
+`platform.set_pattern` requires a transaction bound to the sequence's application and the registered `number_sequence.set` operation.
+PostgreSQL checks the application first and refuses either mismatch with SQLSTATE `42501`.
+The route reports that refusal as `permission_denied`.
 A retry of a committed request returns its stored result.
 The stamp and history triggers record each change to the stored pattern.
 In a write operation, each number uses the pattern that is committed when the renderer reads it.
@@ -979,9 +987,12 @@ It can run the counter functions and `platform.set_pattern` and use the write lo
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`. It inserts the counter row at 1 when the row is absent, returns the value, and increments it, under the row lock. It tests no project and reads no claim. It refuses an id that is not a sequence with `undefined_object`. Guest numbering SQL resolves the sequence by `wamn_authority.current_app()` and the sequence name.
 The guest calls the counter functions in the host operation transaction.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
-`platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It is the write of the `number_counter.set` host route: under the row lock, it inserts the counter row with the value or sets the value of the row. It refuses a value below 1 with `invalid_parameter_value`.
+`platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and checks the application and operation in the bound transaction identity.
+It inserts or updates the counter row under the row lock. It refuses a value below 1 with `invalid_parameter_value`.
 `platform.set_pattern(sequence, pattern)` is `SECURITY DEFINER` and updates the sequence with that ID.
-It returns `undefined_object` if the sequence does not exist.
+It checks the application and operation in the same order.
+Both functions refuse a missing sequence with SQLSTATE `42501`.
+Project initialization takes the required operation tokens from the host route table.
 The `wamn_platform` role holds project administration grants. History triggers record changes to the base tables. [Project grants](../../deploy/sql/project-platform-grants.sql)
 Role commands use the application host's `wamn_platform` grants of `SELECT`, `INSERT`, and `UPDATE` on `role`. The next authorization read sees changes to role activity.
 Identity password login reads active org membership in the system database and needs no project role reader.

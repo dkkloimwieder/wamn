@@ -6769,6 +6769,7 @@ dependencies = [
  "wamn-postgres",
  "wamn-principal",
  "wamn-role",
+ "wamn-routes",
  "wamn-test-infrastructure",
 ]
 

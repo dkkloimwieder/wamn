@@ -496,7 +496,7 @@ const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 async fn install_history_probe(url: &str) {
     let mut script = ensure_project_roles_sql().to_owned();
     script.push_str(crate::project_setup::catalog_schema_sql());
-    script.push_str(crate::project_setup::APP_SCHEMA_SQL);
+    script.push_str(crate::project_setup::app_schema_sql());
     write!(
         script,
         r#"
@@ -846,7 +846,7 @@ COMMIT;
 ",
         crate::project_setup::ensure_project_roles_sql(),
         crate::project_setup::catalog_schema_sql(),
-        crate::project_setup::APP_SCHEMA_SQL,
+        crate::project_setup::app_schema_sql(),
         include_str!("../../../../deploy/sql/run-state.sql"),
         include_str!("../../../../deploy/sql/run-queue.sql"),
         wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),

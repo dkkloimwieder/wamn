@@ -17,6 +17,7 @@ wamn-platform-install = { workspace = true }
 wamn-postgres = { workspace = true }
 wamn-principal.workspace = true
 wamn-role = { workspace = true }
+wamn-routes.workspace = true
 wamn-test-infrastructure = { workspace = true }
 
 [lints]

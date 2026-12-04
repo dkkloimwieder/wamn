@@ -32,7 +32,7 @@ async fn sqlx_commits_files_with_their_history_and_refuses_checksum_drift() -> a
     sqlx::raw_sql(crate::project_setup::catalog_schema_sql())
         .execute(&mut admin)
         .await?;
-    sqlx::raw_sql(crate::project_setup::APP_SCHEMA_SQL)
+    sqlx::raw_sql(crate::project_setup::app_schema_sql())
         .execute(&mut admin)
         .await?;
     let component = wamn_principal::PlatformComponent::ApplyPackage;
