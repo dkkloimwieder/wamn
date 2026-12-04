@@ -30,9 +30,9 @@
 --   platform.bump_counter, platform.assign_counter and platform.set_counter.
 --   It writes number_sequence through platform.set_pattern.
 --   The two set functions require the sequence's application and the
---   registered host operation in the bound transaction identity.
---   Project initialization fills the operation names from the host route table.
---   A missing sequence or a mismatch refuses with SQLSTATE 42501.
+--   registered host operation name in the bound transaction identity.
+--   The operation comparison ignores any version suffix starting with @.
+--   Both functions return SQLSTATE 42501 for a missing sequence or a mismatch.
 --
 --   WRITE LOG — write_log. INSERT, SELECT, UPDATE (result) and DELETE only.
 --   The engine claims the key of every create, update, delete and command here. It is outside
@@ -520,8 +520,8 @@ END $platform_configuration_history$;
 -- and the sequence name. It calls bump_counter and assign_counter through SQL
 -- in the host operation transaction. These functions refuse an unknown id
 -- with undefined_object.
--- set_counter and set_pattern check the bound application before the bound
--- operation. A mismatch refuses with insufficient_privilege.
+-- set_counter and set_pattern check the bound application first. Then they
+-- compare the operation name before @. A mismatch returns insufficient_privilege.
 --
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION platform.bump_counter(target_sequence uuid, target_counter text,
@@ -609,7 +609,7 @@ BEGIN
         RAISE EXCEPTION 'number sequence is unavailable to this application'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
-    IF caller.operation IS DISTINCT FROM '__NUMBER_COUNTER_SET_OPERATION__' THEN
+    IF split_part(caller.operation, '@', 1) IS DISTINCT FROM 'wamn-control:number-counter/set' THEN
         RAISE EXCEPTION 'operation cannot set a number counter'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
@@ -644,7 +644,7 @@ BEGIN
         RAISE EXCEPTION 'number sequence is unavailable to this application'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
-    IF caller.operation IS DISTINCT FROM '__NUMBER_SEQUENCE_SET_OPERATION__' THEN
+    IF split_part(caller.operation, '@', 1) IS DISTINCT FROM 'wamn-control:number-sequence/set' THEN
         RAISE EXCEPTION 'operation cannot set a number sequence pattern'
             USING ERRCODE = 'insufficient_privilege';
     END IF;

@@ -615,7 +615,8 @@ On Postgres the three platform functions, `bump_counter`, `assign_counter` and `
 The application role keeps no `UPDATE` on `number_counter`.
 Guest numbering SQL resolves the sequence through the protected transaction identity.
 The counter-set host route validates the requested application against the release and resolves its sequence id.
-`platform.set_counter` requires a transaction bound to the sequence's application and the registered `number_counter.set` operation.
+`platform.set_counter` requires a transaction bound to the sequence's application and the registered name for `number_counter.set`.
+The function compares the part of the operation name before `@`.
 PostgreSQL checks the application first and refuses either mismatch with SQLSTATE `42501`.
 The route reports that refusal as `permission_denied`.
 
@@ -653,7 +654,8 @@ Counter edits for different keys on the same sequence can proceed together.
 A counter edit waits for an uncommitted pattern edit.
 The pattern route claims the request ID in the write log under the caller.
 It reads the stored pattern and calls `platform.set_pattern` in the same transaction.
-`platform.set_pattern` requires a transaction bound to the sequence's application and the registered `number_sequence.set` operation.
+`platform.set_pattern` requires a transaction bound to the sequence's application and the registered name for `number_sequence.set`.
+The function compares the part of the operation name before `@`.
 PostgreSQL checks the application first and refuses either mismatch with SQLSTATE `42501`.
 The route reports that refusal as `permission_denied`.
 A retry of a committed request returns its stored result.
@@ -992,7 +994,7 @@ It inserts or updates the counter row under the row lock. It refuses a value bel
 `platform.set_pattern(sequence, pattern)` is `SECURITY DEFINER` and updates the sequence with that ID.
 It checks the application and operation in the same order.
 Both functions refuse a missing sequence with SQLSTATE `42501`.
-Project initialization takes the required operation tokens from the host route table.
+Both functions compare the operation name without its version suffix.
 The `wamn_platform` role holds project administration grants. History triggers record changes to the base tables. [Project grants](../../deploy/sql/project-platform-grants.sql)
 Role commands use the application host's `wamn_platform` grants of `SELECT`, `INSERT`, and `UPDATE` on `role`. The next authorization read sees changes to role activity.
 Identity password login reads active org membership in the system database and needs no project role reader.

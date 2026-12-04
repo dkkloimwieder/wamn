@@ -10,6 +10,36 @@ use wamn_test_infrastructure::identity::{self, transaction};
 
 const WRONG_APP_PASSWORD: &str = "other-test-app-password";
 
+#[test]
+fn numbering_set_sql_matches_registered_operation_names_without_versions() {
+    use crate::project_setup::APP_SCHEMA_SQL;
+    use wamn_routes::{HostOperation, HostRouteSet};
+
+    for (function, route) in [
+        ("set_counter", HostOperation::NumberCounterSet),
+        ("set_pattern", HostOperation::NumberSequenceSet),
+    ] {
+        let declaration = format!("CREATE OR REPLACE FUNCTION platform.{function}(");
+        let body = APP_SCHEMA_SQL
+            .split_once(declaration.as_str())
+            .and_then(|(_, definition)| definition.split_once("\n$$;"))
+            .unwrap_or_else(|| panic!("platform.{function} must be in the installed schema"))
+            .0;
+        let literal = body
+            .split_once("split_part(caller.operation, '@', 1) IS DISTINCT FROM '")
+            .and_then(|(_, comparison)| comparison.split_once('\''))
+            .unwrap_or_else(|| panic!("platform.{function} must compare an operation name"))
+            .0;
+        let (_, attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == route)
+            .unwrap_or_else(|| panic!("the route for platform.{function} must be registered"));
+        let registered = attachment.operation.as_str();
+        let name = registered.split_once('@').map_or(registered, |(name, _)| name);
+        assert_eq!(literal, name, "platform.{function}");
+    }
+}
+
 /// Apply `deploy/sql/app-schema.sql` as the project database owner.
 /// Make sure that PostgreSQL enforces project isolation.
 #[tokio::test]
@@ -496,7 +526,7 @@ const OTHER_HISTORY_ACTOR: &str = "00000000-0000-4000-8000-00000000000b";
 async fn install_history_probe(url: &str) {
     let mut script = ensure_project_roles_sql().to_owned();
     script.push_str(crate::project_setup::catalog_schema_sql());
-    script.push_str(crate::project_setup::app_schema_sql());
+    script.push_str(crate::project_setup::APP_SCHEMA_SQL);
     write!(
         script,
         r#"
@@ -846,7 +876,7 @@ COMMIT;
 ",
         crate::project_setup::ensure_project_roles_sql(),
         crate::project_setup::catalog_schema_sql(),
-        crate::project_setup::app_schema_sql(),
+        crate::project_setup::APP_SCHEMA_SQL,
         include_str!("../../../../deploy/sql/run-state.sql"),
         include_str!("../../../../deploy/sql/run-queue.sql"),
         wamn_postgres::bind_platform_principal_sql(wamn_principal::PlatformComponent::Provisioning),

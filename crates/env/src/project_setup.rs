@@ -5,7 +5,6 @@ use std::sync::LazyLock;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::record_history_sql;
-use wamn_routes::{HostOperation, HostRouteSet};
 
 /// Idempotently create or harden one stable workload ACL role as NOLOGIN.
 pub fn ensure_workload_acl_role_sql(family: WorkloadRoleFamily) -> String {
@@ -71,32 +70,10 @@ const PLATFORM_SURFACE_SQL: &str = include_str!("../../../deploy/sql/project-pla
 ///
 /// The catalog bootstrap installs record history before this schema installs
 /// the triggers for its stamped relations.
-pub(crate) fn app_schema_sql() -> &'static str {
-    static SQL: LazyLock<String> = LazyLock::new(|| {
-        let operation = |route| {
-            HostRouteSet::App
-                .attachments()
-                .find(|(_, attachment)| attachment.route.operation == route)
-                .expect("the numbering route is registered")
-                .1
-                .operation
-                .as_str()
-        };
-        concat!(
-            include_str!("../../../deploy/sql/app-schema.sql"),
-            include_str!("../../../deploy/sql/definer-privileges.sql"),
-        )
-        .replace(
-            "'__NUMBER_COUNTER_SET_OPERATION__'",
-            &escape_literal(operation(HostOperation::NumberCounterSet)),
-        )
-        .replace(
-            "'__NUMBER_SEQUENCE_SET_OPERATION__'",
-            &escape_literal(operation(HostOperation::NumberSequenceSet)),
-        )
-    });
-    &SQL
-}
+pub(crate) const APP_SCHEMA_SQL: &str = concat!(
+    include_str!("../../../deploy/sql/app-schema.sql"),
+    include_str!("../../../deploy/sql/definer-privileges.sql"),
+);
 
 /// Complete catalog bootstrap for a fresh project database.
 pub(crate) fn catalog_schema_sql() -> &'static str {
@@ -177,7 +154,7 @@ pub(crate) async fn install_project(client: &mut sqlx::PgConnection) -> anyhow::
     if !present {
         for sql in [
             catalog_schema_sql(),
-            app_schema_sql(),
+            APP_SCHEMA_SQL,
             include_str!("../../../deploy/sql/run-state.sql"),
             include_str!("../../../deploy/sql/run-queue.sql"),
             ensure_project_roles_sql(),
