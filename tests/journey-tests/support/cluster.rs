@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
+use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::Api;
 use kube::api::ListParams;
@@ -15,7 +16,28 @@ pub(crate) use wamn_registry::name::SYSTEM_DATABASE;
 
 pub(crate) const OUTPUTS: &str = "target/journey";
 pub(crate) const PLATFORM: &str = "platform";
+pub(crate) const NATS: &str = "wamn-nats";
 pub(crate) const SYSTEM_CLUSTER: &str = "wamn-pg";
+
+pub(crate) fn nats_stateful_sets(client: &kube::Client) -> Api<StatefulSet> {
+    Api::namespaced(client.clone(), PLATFORM)
+}
+
+pub(crate) fn nats_replicas(set: &StatefulSet) -> anyhow::Result<i32> {
+    set.spec
+        .as_ref()
+        .and_then(|spec| spec.replicas)
+        .context("the NATS StatefulSet has no replica count")
+}
+
+pub(crate) fn nats_replicas_ready(set: &StatefulSet, replicas: i32) -> bool {
+    set.status.as_ref().is_some_and(|status| {
+        status.observed_generation == set.metadata.generation
+            && set.spec.as_ref().and_then(|spec| spec.replicas) == Some(replicas)
+            && status.replicas == replicas
+            && status.ready_replicas.unwrap_or(0) == replicas
+    })
+}
 
 /// The cluster inputs that journey-cluster writes and the journey tests read.
 #[derive(Deserialize, Serialize)]

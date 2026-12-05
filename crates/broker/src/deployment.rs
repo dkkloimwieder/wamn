@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::stream::RawMessageErrorKind;
 use chrono::{DateTime, Utc};
-use std::path::Path;
+use std::{num::NonZeroU32, path::Path};
 use std::time::Duration;
 use tokio::time::timeout;
 use wamn_event::{SourceEvent, verified_source_event_id};
@@ -16,10 +16,15 @@ use crate::nats::{CA_FILE, InitialConnect};
 const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Provision the project's source stream.
-pub async fn provision(url: &str, credentials: &str, triple: &Triple) -> anyhow::Result<()> {
+pub async fn provision(
+    url: &str,
+    credentials: &str,
+    triple: &Triple,
+    nats_members: NonZeroU32,
+) -> anyhow::Result<()> {
     timeout(DEPLOYMENT_TIMEOUT, async {
         let broker = admin(url, credentials).await?;
-        crate::streams::provision(&broker, triple).await
+        crate::streams::provision(&broker, triple, nats_members).await
     })
     .await
     .with_context(|| format!("NATS deadline elapsed provisioning the source stream for {triple}"))?

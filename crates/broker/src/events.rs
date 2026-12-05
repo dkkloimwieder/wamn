@@ -1,6 +1,6 @@
 //! Native broker declarations for one event environment.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 use async_nats::jetstream::stream::{self, Compression, RetentionPolicy, StorageType};
@@ -12,11 +12,10 @@ pub const EVENT_MAX_PULL_BYTES: i64 = 4 * 1024 * 1024;
 /// File storage limit in bytes for one project's source stream.
 pub const SOURCE_STREAM_MAX_BYTES: u32 = 256 * 1024 * 1024;
 
-const SOURCE_STREAM_REPLICAS: usize = 1;
 const SOURCE_STREAM_DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
 /// Declare the source stream with explicit broker defaults.
-pub fn source_stream_config(target: &Triple) -> stream::Config {
+pub fn source_stream_config(target: &Triple, nats_members: NonZeroU32) -> stream::Config {
     stream::Config {
         name: name::stream_name(&target.org, &target.project, &target.env),
         subjects: vec![name::stream_subjects(
@@ -25,7 +24,7 @@ pub fn source_stream_config(target: &Triple) -> stream::Config {
             &target.env,
         )],
         storage: StorageType::File,
-        num_replicas: SOURCE_STREAM_REPLICAS,
+        num_replicas: nats_members.get() as usize,
         retention: RetentionPolicy::Limits,
         duplicate_window: SOURCE_STREAM_DUPLICATE_WINDOW,
         max_consumers: -1,
@@ -157,12 +156,28 @@ mod tests {
     use async_nats::jetstream::stream::{DiscardPolicy, Republish, Source, SubjectTransform};
 
     #[test]
-    fn source_comparison_refuses_foreign_inputs_and_changed_delivery_policy() {
-        let expected = source_stream_config(&Triple::new(
+    fn source_stream_has_one_replica_per_nats_member() {
+        let target = Triple::new(
             "acme".parse().unwrap(),
             "dev".parse().unwrap(),
             "widgets".parse().unwrap(),
-        ));
+        );
+        for count in [1, 3] {
+            let nats_members = NonZeroU32::new(count).unwrap();
+            assert_eq!(source_stream_config(&target, nats_members).num_replicas, count as usize);
+        }
+    }
+
+    #[test]
+    fn source_comparison_refuses_foreign_inputs_and_changed_delivery_policy() {
+        let expected = source_stream_config(
+            &Triple::new(
+                "acme".parse().unwrap(),
+                "dev".parse().unwrap(),
+                "widgets".parse().unwrap(),
+            ),
+            NonZeroU32::MIN,
+        );
         assert!(stream_config_matches(&expected, &expected.clone()));
         let foreign = Source {
             name: "foreign".into(),

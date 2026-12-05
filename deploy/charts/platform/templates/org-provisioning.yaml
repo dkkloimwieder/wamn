@@ -32,4 +32,5 @@ data:
   {{- end }}
   identityIssuer: {{ .Values.global.identityIssuer | quote }}
   natsUrl: {{ .Values.global.nats.schedulerUrl | quote }}
+  natsMembers: {{ include "wamn-platform.natsMembers" . | quote }}
   oauthEncryption: {{ .Values.identity.oauthEncryption | toJson | quote }}

@@ -1,15 +1,18 @@
 //! Row-bound encrypted NKey seeds and the environment account's claim revision.
 //! The account's session lock spans SQL changes and resolver publication.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 use nkeys::{KeyPair, KeyPairType};
+use serde::{Deserialize, Serialize};
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
 use wamn_envelope::encryption::{Encrypted, Envelope};
 use wamn_registry::{EnvName, OrgId, ProjectId};
 use zeroize::Zeroizing;
 
-use crate::nats::{AccountRevision, EnvLimits, Error, Key, Limits, env_limits};
+use crate::nats::{
+    AccountRevision, Authority, EnvLimits, Error, Key, Limits, env_limits, per_member_disk_bytes,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Scope<'a> {
@@ -24,12 +27,20 @@ struct StoredKey {
     issued_at: i64,
 }
 
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct ClaimLimits {
+    #[serde(flatten)]
+    pub(super) committed: Limits,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pending: Option<Limits>,
+}
+
 #[derive(PartialEq, Eq, sqlx::FromRow)]
 struct StoredEnv {
     #[sqlx(flatten)]
     key: StoredKey,
     project_count: i32,
-    claim_limits: sqlx::types::Json<Limits>,
+    claim_limits: sqlx::types::Json<ClaimLimits>,
     reserved_disk_bytes: i64,
     published: bool,
 }
@@ -160,13 +171,15 @@ pub(super) async fn accounts_to_refresh(
     client: &mut PgConnection,
     issuer: &str,
     scope: Option<(&OrgId, &EnvName)>,
+    nats_members: Option<NonZeroU32>,
 ) -> Result<Vec<(String, String)>, Error> {
     #[derive(sqlx::FromRow)]
     struct Candidate {
         org: String,
         env: String,
         project_count: i32,
-        claim_limits: sqlx::types::Json<Limits>,
+        claim_limits: sqlx::types::Json<ClaimLimits>,
+        reserved_disk_bytes: i64,
         published: bool,
         active: bool,
         needs_revocation: bool,
@@ -176,7 +189,8 @@ pub(super) async fn accounts_to_refresh(
 
     let (org, env) = scope.unzip();
     let rows = sqlx::query_as::<_, Candidate>(sqlx::AssertSqlSafe(format!(
-        "SELECT e.org, e.env, k.project_count, k.claim_limits, k.published, e.active, {ENV_LIMITS},
+        "SELECT e.org, e.env, k.project_count, k.claim_limits, k.reserved_disk_bytes,
+                k.published, e.active, {ENV_LIMITS},
                 EXISTS (
                     SELECT FROM identity.nats_user u
                     WHERE u.issuer = k.issuer AND u.org = k.org AND u.env = k.env
@@ -195,11 +209,17 @@ pub(super) async fn accounts_to_refresh(
     Ok(rows
         .into_iter()
         .filter(|row| {
+            let mut committed = row.claim_limits.0.committed;
+            let members = nats_members.unwrap_or_else(|| {
+                // Without cluster configuration, compare disk bytes per member.
+                committed.disk_storage = row.reserved_disk_bytes;
+                NonZeroU32::MIN
+            });
             !row.published
                 || row.needs_revocation
                 || (row.active
-                    && !env_limits(&row.desired, row.project_count)
-                        .is_ok_and(|limits| row.claim_limits.0 == limits))
+                    && !env_limits(&row.desired, row.project_count, members)
+                        .is_ok_and(|limits| committed == limits))
         })
         .map(|row| (row.org, row.env))
         .collect())
@@ -231,9 +251,11 @@ pub(super) async fn ensure_env(
     issuer: &str,
     (org, env): (&OrgId, &EnvName),
     project_count: Option<i32>,
-    file_store_bytes: i64,
-    observe: impl AsyncFnOnce(&str, Limits, Option<Limits>) -> Result<Option<AccountRevision>, Error>,
+    authority: &Authority,
+    observe: impl AsyncFnOnce(&str, Limits, &ClaimLimits, bool)
+        -> Result<(Limits, Option<AccountRevision>), Error>,
 ) -> Result<Option<(String, i64, Limits, BTreeMap<String, i64>)>, Error> {
+    let nats_members = authority.nats_members();
     let mut tx = client.begin().await.map_err(database_error)?;
     let existing = read_env(&mut tx, issuer, org, env).await?;
     let Some(count) = project_count.or_else(|| existing.as_ref().map(|key| key.project_count))
@@ -245,50 +267,47 @@ pub(super) async fn ensure_env(
         tx.commit().await.map_err(database_error)?;
         return Ok(None);
     }
+    let refresh = project_count.is_none();
+    let retry = refresh && existing.as_ref().is_some_and(|account| !account.published);
     let desired: Option<EnvLimits> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ENV_LIMITS} FROM registry.env e JOIN registry.org o ON o.id = e.org
-         WHERE e.org = $1 AND e.env = $2 AND e.active AND o.active"
+         WHERE e.org = $1 AND e.env = $2 AND ((e.active AND o.active) OR $3)"
     )))
     .bind(org.as_str())
     .bind(env.as_str())
+    .bind(retry)
     .fetch_optional(&mut *tx)
     .await
     .map_err(database_error)?;
-    let limits = match (&existing, desired) {
-        (Some(account), _) if project_count.is_none() && !account.published => {
-            account.claim_limits.0
-        }
-        (_, Some(desired)) => env_limits(&desired, count)?,
-        (_, None) if project_count.is_some() => return Err(Error::scope_refused()),
-        _ => {
-            tx.commit().await.map_err(database_error)?;
-            return Ok(None);
-        }
-    };
-    if project_count.is_none()
-        && existing
-            .as_ref()
-            .is_some_and(|account| account.published && account.claim_limits.0 == limits)
-    {
+    let Some(limits) = limits_to_publish(
+        desired.as_ref(),
+        existing.as_ref(),
+        refresh,
+        count,
+        nats_members,
+    )?
+    else {
         tx.commit().await.map_err(database_error)?;
         return Ok(None);
-    }
+    };
     let revocations = revoked_users(&mut tx, issuer, org, env).await?;
     tx.commit().await.map_err(database_error)?;
 
-    let prepared = if let Some(account) = existing {
-        let committed = account.claim_limits.0;
-        let previous = (account.project_count > 0
-            && (account.published || account.reserved_disk_bytes > committed.disk_storage))
-            .then_some(Limits {
-                disk_storage: account.reserved_disk_bytes,
-                ..committed
-            });
-        let resolver_revision = observe(&account.key.public_key, limits, previous).await?;
-        PreparedEnv::Existing {
-            account,
-            resolver_revision,
-        }
+    let (prepared, limits) = if let Some(account) = existing {
+        let (limits, resolver_revision) = observe(
+            &account.key.public_key,
+            limits,
+            &account.claim_limits.0,
+            retry && !revocations.is_empty(),
+        )
+        .await?;
+        (
+            PreparedEnv::Existing {
+                account,
+                resolver_revision,
+            },
+            limits,
+        )
     } else {
         let scope = Scope {
             org: Some(org.as_str()),
@@ -297,10 +316,13 @@ pub(super) async fn ensure_env(
         let context = nats_key_context(issuer, "env", scope);
         let pair = KeyPair::new_account();
         let packed = seal(envelope, &pair, &context).await?;
-        PreparedEnv::New {
-            public_key: pair.public_key(),
-            packed,
-        }
+        (
+            PreparedEnv::New {
+                public_key: pair.public_key(),
+                packed,
+            },
+            limits,
+        )
     };
 
     let mut tx = client.begin().await.map_err(database_error)?;
@@ -323,9 +345,10 @@ pub(super) async fn ensure_env(
         _ => 0,
     };
     // An unacknowledged decrease cannot free bytes for another environment.
-    let reservation = limits.disk_storage.max(reserved).max(observed_disk);
+    let reservation = per_member_disk_bytes(limits.disk_storage.max(observed_disk), nats_members)
+        .max(reserved);
     if reservation > reserved {
-        reserve_storage(&mut tx, reservation - reserved, file_store_bytes).await?;
+        reserve_storage(&mut tx, reservation - reserved, authority.file_store_bytes()).await?;
     } else {
         bind_actor(&mut tx).await?;
     }
@@ -336,7 +359,7 @@ pub(super) async fn ensure_env(
             resolver_revision,
         } if reservation == reserved
             && account.project_count == count
-            && account.claim_limits.0 == limits
+            && account.claim_limits.0.pending.unwrap_or(account.claim_limits.0.committed) == limits
             && resolver_revision.as_ref().is_none_or(|revision| {
                 revision.iat < account.key.issued_at
                     || (revision.iat == account.key.issued_at
@@ -378,7 +401,10 @@ pub(super) async fn ensure_env(
             .bind(env.as_str())
             .bind(resolver_revision.map_or(account.key.issued_at, |revision| revision.iat))
             .bind(count)
-            .bind(sqlx::types::Json(limits))
+            .bind(sqlx::types::Json(ClaimLimits {
+                committed: account.claim_limits.0.committed,
+                pending: Some(limits),
+            }))
             .bind(reservation)
             .fetch_one(&mut *tx)
             .await
@@ -398,7 +424,10 @@ pub(super) async fn ensure_env(
             .bind(&public_key)
             .bind(packed)
             .bind(count)
-            .bind(sqlx::types::Json(limits))
+            .bind(sqlx::types::Json(ClaimLimits {
+                committed: Limits::default(),
+                pending: Some(limits),
+            }))
             .bind(reservation)
             .fetch_one(&mut *tx)
             .await
@@ -408,6 +437,24 @@ pub(super) async fn ensure_env(
     };
     tx.commit().await.map_err(database_error)?;
     Ok(Some((public_key, issued_at, limits, revocations)))
+}
+
+fn limits_to_publish(
+    desired: Option<&EnvLimits>,
+    existing: Option<&StoredEnv>,
+    refresh: bool,
+    count: i32,
+    nats_members: NonZeroU32,
+) -> Result<Option<Limits>, Error> {
+    let limits = match desired {
+        Some(desired) => env_limits(desired, count, nats_members)?,
+        None if refresh => return Ok(None),
+        None => return Err(Error::scope_refused()),
+    };
+    let unchanged = refresh
+        && existing
+            .is_some_and(|account| account.published && account.claim_limits.0.committed == limits);
+    Ok((!unchanged).then_some(limits))
 }
 
 async fn reserve_storage(
@@ -436,18 +483,23 @@ pub(super) async fn acknowledge(
     client: &mut PgConnection,
     issuer: &str,
     (org, env): (&OrgId, &EnvName),
+    limits: Limits,
     disk_bytes: i64,
 ) -> Result<(), Error> {
     let mut tx = client.begin().await.map_err(database_error)?;
     bind_actor(&mut tx).await?;
     sqlx::query(
-        "UPDATE identity.nats_key SET published = true, reserved_disk_bytes = $4
+        "UPDATE identity.nats_key SET published = true, claim_limits = $4, reserved_disk_bytes = $5
          WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3
-           AND (NOT published OR reserved_disk_bytes <> $4)",
+           AND (NOT published OR claim_limits <> $4 OR reserved_disk_bytes <> $5)",
     )
     .bind(issuer)
     .bind(org.as_str())
     .bind(env.as_str())
+    .bind(sqlx::types::Json(ClaimLimits {
+        committed: limits,
+        pending: None,
+    }))
     .bind(disk_bytes)
     .execute(&mut *tx)
     .await
@@ -631,4 +683,51 @@ async fn open(envelope: &Envelope, row: &StoredKey, context: &[u8]) -> Result<Ke
         pair,
         issued_at: row.issued_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClaimLimits, EnvLimits, Limits, NonZeroU32, StoredEnv, StoredKey, limits_to_publish};
+
+    #[test]
+    fn refresh_publishes_a_registry_raise_after_a_pending_decrease() {
+        let account = StoredEnv {
+            key: StoredKey {
+                private_key_envelope: Vec::new(),
+                public_key: String::new(),
+                issued_at: 1,
+            },
+            project_count: 1,
+            claim_limits: sqlx::types::Json(ClaimLimits {
+                committed: Limits {
+                    conn: 96,
+                    ..Limits::default()
+                },
+                pending: Some(Limits {
+                    conn: 64,
+                    ..Limits::default()
+                }),
+            }),
+            reserved_disk_bytes: 0,
+            published: false,
+        };
+        let registry = EnvLimits {
+            connections: 112,
+            consumers: 0,
+            subscriptions: 0,
+            payload_bytes: 0,
+            streams_per_project: 0,
+            disk_bytes_per_project: 0,
+        };
+        let limits = limits_to_publish(
+            Some(&registry),
+            Some(&account),
+            true,
+            account.project_count,
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+        .expect("the raised limit needs publication");
+        assert_eq!(limits.conn, 112);
+    }
 }

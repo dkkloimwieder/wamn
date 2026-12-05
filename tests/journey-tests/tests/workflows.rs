@@ -1,16 +1,19 @@
 //! Exercise workflows through `wamn workflow author|enable|run`.
 //!
-//! The graphs call the application's exports. The deployment provides no palette
-//! sibling to map an entry's output.
-
 mod common;
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE as APP, FIXTURE_PACKAGE, fixture};
+use common::cluster_support::{NATS, nats_replicas, nats_replicas_ready, nats_stateful_sets};
+use common::host::{FIXTURE as APP, FIXTURE_PACKAGE, fixture, host_pods, ready};
+use common::nats::{NATS_DEADLINE, members};
 use common::request;
-use common::{App, fixture_operation_tokens};
+use common::{App, Env, PLATFORM, fixture_operation_tokens};
+use k8s_openapi::api::core::v1::Pod;
+use kube::Api;
+use kube::api::{DeleteParams, Preconditions};
 use serde_json::{Value, json};
 
 /// A schedule each minute admits its first run within two minutes.
@@ -104,9 +107,66 @@ async fn runs(database: &mut common::Observed, id: &str) -> anyhow::Result<Vec<(
     .await?)
 }
 
+/// Each host pod UID and its container restart counts.
+async fn host_restarts(env: &Env) -> anyhow::Result<BTreeMap<String, BTreeMap<String, i32>>> {
+    let pods = host_pods(env).await?;
+    ensure!(!pods.is_empty(), "the environment has no host pods");
+    pods.into_iter()
+        .map(|pod| {
+            let uid = pod.metadata.uid.context("host pod UID")?;
+            let status = pod.status.context("host pod status")?;
+            let containers = status.container_statuses.context("host container statuses")?;
+            let restarts = containers
+                .into_iter()
+                .chain(status.init_container_statuses.into_iter().flatten())
+                .chain(status.ephemeral_container_statuses.into_iter().flatten())
+                .map(|container| (container.name, container.restart_count))
+                .collect();
+            Ok((uid, restarts))
+        })
+        .collect()
+}
+
+async fn replace_nats_member(env: &Env) -> anyhow::Result<()> {
+    let client = &env.org.cluster.client;
+    let sets = nats_stateful_sets(client);
+    let set = sets.get(NATS).await?;
+    let replicas = nats_replicas(&set)?;
+    request::until(NATS_DEADLINE, "all NATS members are Ready before replacement", async || {
+        Ok(nats_replicas_ready(&sets.get(NATS).await?, replicas).then_some(()))
+    })
+    .await?;
+    let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
+    let member = members(&pods, &set)
+        .await?
+        .into_iter()
+        .find(ready)
+        .context("no ready NATS member to replace")?;
+    let name = member.metadata.name.context("NATS pod name")?;
+    let uid = member.metadata.uid.context("NATS pod UID")?;
+    pods.delete(
+        &name,
+        &DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    request::until(NATS_DEADLINE, "the new NATS member and its peers are Ready", async || {
+        let replaced = pods.get_opt(&name).await?.is_some_and(|pod| {
+            pod.metadata.uid.as_deref().is_some_and(|new_uid| new_uid != uid) && ready(&pod)
+        });
+        Ok((replaced && nats_replicas_ready(&sets.get(NATS).await?, replicas)).then_some(()))
+    })
+    .await
+}
+
 common::journey! {
-    /// Read requests run inline, and write requests run durably. Run now,
-    /// Schedule, and Data change each admit a run.
+    /// After a NATS member is replaced, a durable web request and a data-change run
+    /// complete while the same host containers keep running.
     async fn each_trigger_runs_its_workflow() -> anyhow::Result<()> {
         let source = fixture();
         let app = App::prepare(&source, APP).await?;
@@ -117,8 +177,7 @@ common::journey! {
             app: &app,
             scratch: tempfile::tempdir()?,
         };
-        // The Schedule and Data change entries give an entry output that no operation
-        // export accepts, so their calls refuse; the contract is the admitted run.
+        // The schedule proves admission. Its output does not match the export's input.
         workflows
             .enable(
                 &graph(
@@ -130,10 +189,19 @@ common::journey! {
                 Some("admin"),
             )
             .await?;
-        let change =
-            json!({"data-change": {"package": FIXTURE_PACKAGE, "entity": "counter", "ops": ["insert"]}});
+        let change = json!({
+            "format-version": "0.3",
+            "graph-id": "change",
+            "version": 1,
+            "nodes": {
+                "entry": {"entry": {"data-change": {
+                    "package": FIXTURE_PACKAGE, "entity": "counter", "ops": ["insert"]
+                }}}
+            },
+            "edges": []
+        });
         workflows
-            .enable(&graph("change", &change, issue_token.as_str(), false), Some("admin"))
+            .enable(&change, Some("admin"))
             .await?;
         workflows
             .enable(
@@ -169,6 +237,9 @@ common::journey! {
             rows.is_empty(),
             "the inline request writes no run row: {rows:?}"
         );
+
+        let before = host_restarts(&app.env).await?;
+        replace_nats_member(&app.env).await?;
 
         let (status, body) = workflows.request("/durable", &issue("durable-request")).await?;
         ensure!(
@@ -221,18 +292,23 @@ common::journey! {
                 json!({"request_id": key, "idempotency_key": key, "label": key}),
             )
             .await?;
-        for (id, source, deadline) in [
-            ("change", "data_change", RUN_DEADLINE),
-            ("minute", "schedule", SCHEDULE_DEADLINE),
-        ] {
-            request::until(deadline, &format!("{id} admits a {source} run"), async || {
-                Ok(runs(&mut database, id)
-                    .await?
-                    .iter()
-                    .any(|(found, _)| found == source)
-                    .then_some(()))
-            }).await?;
-        }
+        request::until(RUN_DEADLINE, "the data-change run completes after NATS member replacement", async || {
+            Ok(runs(&mut database, "change")
+                .await?
+                .iter()
+                .any(|(source, status)| source == "data_change" && status == "completed")
+                .then_some(()))
+        }).await?;
+        let after = host_restarts(&app.env).await?;
+        ensure!(before == after, "host pod UIDs or restart counts changed: {before:?} to {after:?}");
+
+        request::until(SCHEDULE_DEADLINE, "minute admits a schedule run", async || {
+            Ok(runs(&mut database, "minute")
+                .await?
+                .iter()
+                .any(|(source, _)| source == "schedule")
+                .then_some(()))
+        }).await?;
         Ok(())
     }
 }

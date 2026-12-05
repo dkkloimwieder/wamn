@@ -122,10 +122,11 @@ The NATS reference comes from `deploy/charts/platform/values.yaml`.
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
 
-The tests call `render_platform_with` with the chart defaults. This function supplies the fixed Rust values and runs `helm template`.
+The single-server NATS fixture calls `render_platform_with` with clustering off.
+This function supplies the fixed Rust values and runs `helm template`.
 `start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.
 The operator Secret holds `operator_include`, the file that identity bootstrap returns.
-Each Certificate Secret holds a new self-signed certificate.
+The fixture uses one NATS certificate Secret with a new self-signed certificate.
 `Nats::connect_options()` requires TLS and trusts only that certificate.
 `crates/identity/tests/nats_isolation.rs` holds the NATS isolation tests. Each has the marker `requires: docker, bin:helm`.
 
@@ -334,7 +335,7 @@ If the journey already failed, the suite keeps its original failure and reports 
 If capture is enabled, the suite saves evidence before cleanup for a failed journey and after cleanup if only cleanup fails.
 The org stays.
 
-The `nats_outage` target stops the platform NATS server, so it must run alone.
+Run the `nats_outage` target alone because it stops every platform NATS member.
 Cargo runs the test targets one after another, so the command above runs it alone.
 Do not run it beside another journey run.
 
@@ -366,7 +367,9 @@ If a command runs zero cases, the smoke run is incomplete.
 [Deployment](deployment.md#local-platform) gives the `wamn platform deploy` and `wamn env apply` procedure for a local cluster.
 `cargo xtask kind-cluster-create` creates or reuses the `wamn-local` cluster and its registry on port 5001.
 
-The workflow journey covers a Data change workflow.
+The workflow journey replaces one NATS member and waits for all members to become ready.
+A web request succeeds and a data change starts a workflow that completes.
+The host pods keep their UIDs and container restart counts.
 Native application, identity, and session tests run at their own tiers.
 
 ## Deployed queue recovery on wamn-dev

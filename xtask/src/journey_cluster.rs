@@ -1,8 +1,9 @@
 //! Install the local kind platform for journey tests and record their inputs.
 
 use crate::journey_support::{
-    OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER, SYSTEM_DATABASE,
-    secret_key, system_primary_pod,
+    NATS, OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER,
+    SYSTEM_DATABASE, nats_replicas, nats_replicas_ready, nats_stateful_sets, secret_key,
+    system_primary_pod,
 };
 use crate::kind::REGISTRY_ADDRESS;
 use crate::{kind, platform, process};
@@ -456,6 +457,7 @@ async fn ensure_secret(client: &kube::Client, secret: Secret) -> anyhow::Result<
 /// Wait until each platform pod is ready, and print each restart with its last reason.
 async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + READY_DEADLINE;
+    let nats = nats_stateful_sets(client);
     loop {
         let mut pods = Vec::new();
         for namespace in PLATFORM_NAMESPACES {
@@ -474,11 +476,17 @@ async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
                 .flatten()
                 .any(|owner| owner.kind == "Job")
         });
-        let waiting: Vec<_> = pods
+        let mut waiting: Vec<_> = pods
             .iter()
             .filter(|pod| !is_ready(pod))
             .map(pod_name)
             .collect();
+        let set = nats.get(NATS).await.context("read the NATS StatefulSet")?;
+        let replicas = nats_replicas(&set)?;
+        if replicas == 0 || !nats_replicas_ready(&set, replicas) {
+            let ready = set.status.and_then(|status| status.ready_replicas).unwrap_or(0);
+            waiting.push(format!("{PLATFORM}/{NATS} ({ready}/{replicas} replicas ready)"));
+        }
         if waiting.is_empty() {
             for pod in &pods {
                 let statuses = pod

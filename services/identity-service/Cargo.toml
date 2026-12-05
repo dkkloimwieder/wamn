@@ -26,6 +26,7 @@ wamn-http-client.workspace = true
 zeroize = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
+futures-util.workspace = true
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }

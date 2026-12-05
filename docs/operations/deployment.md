@@ -17,6 +17,13 @@ The system SQL Job requires `credential_root` in `database.json` in the `wamn-sy
 If the field is missing, upgrade infrastructure with `--only infrastructure` from the same bundle before the platform upgrade.
 Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 
+NATS runs three members, including on kind. Each member runs JetStream.
+Project event streams use three replicas. The JetStream file store size and volume size apply to each member.
+Kubernetes prefers to place NATS members on different nodes and can place them together on one node.
+Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
+If a NATS member is down, `wamn env create` fails when it publishes an account, and account limit decreases fail.
+An otherwise valid operation succeeds on retry after the member returns.
+
 After a platform upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
 It brings each of those environments to the chart bundle pinned by the platform.
@@ -165,8 +172,8 @@ To run the Job again, repeat `wamn org create <org> --owner <email>` with the sa
 If the owner email belongs to another org, control refuses the invitation with HTTP 409.
 The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. The invitation Job's log shows the HTTP 409.
 
-The platform chart sets one JetStream file store to 16 GiB on a 20 GiB volume. The chart value `global.natsFileStoreBytes` gives NATS and identity the same byte limit.
-The full resolver has a separate volume. [Platform chart](../../deploy/charts/platform/README.md)
+Each of the three NATS members has its own 20 GiB JetStream volume and its own 1 GiB resolver volume.
+The chart value `global.natsFileStoreBytes` sets a 16 GiB file store limit per member for NATS and identity. [Platform chart](../../deploy/charts/platform/README.md)
 
 On kind, prepare the environment namespace and its Secrets before you create the environment.
 Set `org` and `env` to the slugs in `env.yaml`.
@@ -227,7 +234,8 @@ If the quota changes in the system database, run the command again to apply it.
 
 The system database stores each environment's NATS limits in `registry.env`.
 The defaults are 64 connections, 2,000 consumers per stream, 10,000 subscriptions per connection, and 1 MiB per message.
-Each project adds room for two streams and 512 MiB of file storage to the environment's account.
+Each project adds room for two streams and reserves 512 MiB on each member.
+It also increases the account's JetStream storage limit by 512 MiB times the number of members.
 Identity refuses storage increases that would exceed the platform limit.
 
 Use the system database's administrative connection to update the `nats_*` columns.
@@ -834,7 +842,8 @@ The deployed capture owner sets replican identity from the installed published p
 The development loop reconciles it directly from local source on each activation.
 Captured tables use REPLICA IDENTITY FULL so that events include the old row.
 
-The configure Job uses one stream replica and a 120-second duplicate detection window.
+The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
+It uses a 120-second duplicate detection window.
 It compares an existing stream with the source declaration before it starts the reader.
 The release chart scopes application access to the project stream and the `evt.<org>.<env>.<project>.>` subjects. See [broker accounts and retention](../architecture/platform-services.md#events).
 

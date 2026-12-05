@@ -1,7 +1,7 @@
 //! NATS isolation on the platform NATS server, with accounts and users signed
 //! by the identity authority.
 
-use std::{io::Write as _, time::Duration};
+use std::{io::Write as _, num::NonZeroU32, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
 use async_nats::{Client, ConnectErrorKind, Event, ServerError, Subscriber, jetstream};
@@ -44,6 +44,7 @@ struct DatabaseSettings {
 #[derive(Deserialize)]
 struct NatsSettings {
     file_store_bytes: i64,
+    nats_members: NonZeroU32,
 }
 
 /// The identity database, the bootstrapped authority and the NATS server that trusts it.
@@ -59,7 +60,10 @@ struct Platform {
 }
 
 async fn platform() -> Result<Platform> {
-    let rendered = containers::render_platform_with(json!({}), &[])?;
+    let rendered = containers::render_platform_with(
+        json!({"nats": {"config": {"cluster": {"enabled": false}}}}),
+        &[],
+    )?;
     let settings = identity_settings(&rendered)?;
     let system = database::system().await?;
     register_envs(&system).await?;
@@ -70,6 +74,7 @@ async fn platform() -> Result<Platform> {
         &settings.issuer,
         &envelope,
         settings.nats.file_store_bytes,
+        settings.nats.nats_members,
     )
     .await?;
     let nats = containers::start_nats(&rendered, &bootstrap.operator_include).await?;
@@ -155,13 +160,13 @@ impl Platform {
             &self.envelope,
             (&self.issuer, &ORG.parse()?, &env.parse()?),
             project_count,
-            |subject, body| async move {
+            |subject, body, _| async move {
                 let reply = self
                     .resolver
                     .request(subject, body.into())
                     .await
                     .map_err(std::io::Error::other)?;
-                Ok::<_, std::io::Error>(reply.payload)
+                Ok::<_, std::io::Error>(vec![reply.payload])
             },
             async |_, jwt| {
                 account_claims = claims(&jwt).map_err(std::io::Error::other)?;
@@ -299,13 +304,15 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
         issuer,
         &envelope,
         settings.nats.file_store_bytes,
+        settings.nats.nats_members,
     )
     .await?
     .authority;
     let org = ORG.parse()?;
     let dev = "dev".parse()?;
     let prod = "prod".parse()?;
-    let missing = |_: String, _: &'static [u8]| async { Ok::<_, std::io::Error>(Vec::<u8>::new()) };
+    let missing =
+        |_: String, _: &'static [u8], _| async { Ok::<_, std::io::Error>(vec![Vec::<u8>::new()]) };
     let (publishing, publication) = oneshot::channel();
     let (release, finish) = oneshot::channel();
     let initial = key_store::ensure_env(
@@ -407,6 +414,118 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn partial_acknowledgment_keeps_the_committed_limits() -> Result<()> {
+    let settings = identity_settings(&containers::render_platform_with(json!({}), &[])?)?;
+    let system = database::system().await?;
+    register_envs(&system).await?;
+    let connect = || connect_identity(&system, &settings.database.username);
+    let mut db = connect().await?;
+    let envelope = local_envelope()?;
+    let issuer = settings.issuer.as_str();
+    let members = settings.nats.nats_members;
+    let authority = key_store::bootstrap(
+        &mut db, issuer, &envelope, settings.nats.file_store_bytes, members,
+    )
+    .await?
+    .authority;
+    let org = ORG.parse()?;
+    let env = "dev".parse()?;
+    let scope = (issuer, &org, &env);
+    let mut initial_jwt = String::new();
+    let account = key_store::ensure_env(
+        &authority,
+        db,
+        &envelope,
+        scope,
+        Some(1),
+        |_, _, _| async { Ok::<_, std::io::Error>(Vec::<Vec<u8>>::new()) },
+        async |_, jwt| {
+            initial_jwt = jwt;
+            Ok(())
+        },
+    )
+    .await?
+    .context("initial account")?;
+    let old_limit = claims(&initial_jwt)?["nats"]["limits"]["conn"]
+        .as_i64()
+        .context("initial connection limit")?;
+    let new_limit = old_limit - 1;
+    let mut admin = system.admin().await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query("UPDATE registry.env SET nats_connections = $1 WHERE org = $2 AND env = $3")
+        .bind(new_limit)
+        .bind(ORG)
+        .bind("dev")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let zero = serde_json::to_vec(&json!({"data": {"account_statz": [
+        {"acc": account, "total_conns": 0, "num_subscriptions": 0}
+    ]}}))?;
+    let mut partial_jwt = String::new();
+    key_store::ensure_env(
+        &authority,
+        connect().await?,
+        &envelope,
+        scope,
+        None,
+        |_, _, replies| {
+            let reports = match replies {
+                nats::Replies::One => vec![initial_jwt.as_bytes()],
+                nats::Replies::All => vec![zero.as_slice(); members.get() as usize],
+            };
+            async move { Ok(reports) }
+        },
+        async |_, jwt| {
+            partial_jwt = jwt;
+            Err(std::io::Error::other(format!(
+                "{} of {members} NATS members acknowledged the account claim", members.get() - 1
+            )))
+        },
+    )
+    .await
+    .expect_err("partial publication must fail");
+    ensure!(!partial_jwt.is_empty(), "publication must reach NATS");
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let committed: i64 = sqlx::query_scalar(
+        "SELECT (claim_limits->>'conn')::bigint FROM identity.nats_key WHERE public_key = $1",
+    )
+    .bind(&account)
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(committed, old_limit);
+
+    let active = serde_json::to_vec(&json!({"data": {"account_statz": [
+        {"acc": account, "total_conns": old_limit, "num_subscriptions": 0}
+    ]}}))?;
+    let retry = key_store::ensure_env(
+        &authority,
+        connect().await?,
+        &envelope,
+        scope,
+        None,
+        |_, _, replies| {
+            let reports = match replies {
+                nats::Replies::One => vec![partial_jwt.as_bytes()],
+                nats::Replies::All => {
+                    let mut reports = vec![zero.as_slice(); members.get() as usize];
+                    reports[0] = active.as_slice();
+                    reports
+                }
+            };
+            async move { Ok::<_, std::io::Error>(reports) }
+        },
+        async |_, _| panic!("the retry must check active connections before publishing"),
+    )
+    .await;
+    assert!(retry.is_err_and(|error| error.is_limit_refused()));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> {
     let settings = identity_settings(&containers::render_platform_with(json!({}), &[])?)?;
     let system = database::system().await?;
@@ -421,6 +540,7 @@ async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> 
         issuer,
         &envelope,
         settings.nats.file_store_bytes,
+        settings.nats.nats_members,
     )
     .await?
     .authority;
@@ -434,7 +554,7 @@ async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> 
             &envelope,
             (issuer, &org, env),
             Some(1),
-            |_, _| async { Ok::<_, std::io::Error>(Vec::<u8>::new()) },
+            |_, _, _| async { Ok::<_, std::io::Error>(vec![Vec::<u8>::new()]) },
             async |_, _| Ok(()),
         )
         .await
@@ -466,12 +586,18 @@ async fn disk_shrink_waits_for_stream_capacity_to_be_released() -> Result<()> {
             name: "probe".into(),
             subjects: vec![SUBJECT.into()],
             max_bytes: initial_disk,
+            num_replicas: 1,
             ..Default::default()
         })
         .await?;
     let smaller = initial_disk / 2;
     edit_disk_limits(&platform.system, smaller).await?;
-    let pending = key_store::accounts_to_refresh(&mut platform.db, &platform.issuer).await?;
+    let pending = key_store::accounts_to_refresh(
+        &mut platform.db,
+        &platform.issuer,
+        &platform.bootstrap.authority,
+    )
+    .await?;
     assert!(pending.iter().any(|(org, env)| org == ORG && env == "dev"));
 
     let refused = platform

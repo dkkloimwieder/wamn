@@ -1,5 +1,5 @@
 //! The host serves requests that do not need NATS during an outage.
-//! This target stops the platform NATS server. Run it alone.
+//! This target stops every platform NATS member. Run it alone.
 //!
 //! A port-forward reaches the host pod directly. The test logs the web edge status
 //! during the outage as stock runtime-operator behaviour. After NATS returns, the
@@ -10,9 +10,11 @@ mod common;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use common::cluster_support::{NATS, nats_replicas, nats_replicas_ready, nats_stateful_sets};
 use common::host::{
     FIXTURE, app_objects, condition, declare, fixture, host_object, ready, ready_host_pod, reapply,
 };
+use common::nats::{NATS_DEADLINE, members};
 use common::request::until;
 use common::{App, PLATFORM, PortForward, Routes};
 use k8s_openapi::api::apps::v1::StatefulSet;
@@ -23,16 +25,12 @@ use kube::api::{ListParams, Patch, PatchParams};
 use serde::Deserialize as _;
 use serde_json::json;
 
-const NATS: &str = "wamn-nats";
-const NATS_POD: &str = "wamn-nats-0";
 /// The pod label of the stock runtime-operator Deployment.
 const OPERATOR: &str = "wasmcloud.com/name=runtime-operator";
 /// A second application with the fixture package, applied after the outage.
 const SECOND: &str = "second-fixture";
 /// How long the host pod or application workloads take to become Ready.
 const HOST_DEADLINE: Duration = Duration::from_secs(300);
-/// How long the NATS pod takes to stop or to become Ready again.
-const NATS_DEADLINE: Duration = Duration::from_secs(300);
 /// How long the operator takes to change the Host object's Reporting condition.
 const REPORTING_DEADLINE: Duration = Duration::from_secs(300);
 /// How long the operator takes to become Ready after NATS returns.
@@ -97,11 +95,16 @@ common::journey! {
 
         let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
 
-        let sets = Api::<StatefulSet>::namespaced(client.clone(), PLATFORM);
-        let restore = Restore(sets.clone());
+        let sets = nats_stateful_sets(client);
+        let set = sets.get(NATS).await?;
+        let replicas = nats_replicas(&set)?;
+        anyhow::ensure!(replicas > 0, "NATS is already scaled down");
+        let restore = Restore { sets: sets.clone(), replicas };
         scale(&sets, 0).await?;
-        until(NATS_DEADLINE, "the NATS pod stops", || async {
-            Ok(pods.get_opt(NATS_POD).await?.is_none().then_some(()))
+        until(NATS_DEADLINE, "all NATS members stop", || async {
+            let stopped = nats_replicas_ready(&sets.get(NATS).await?, 0)
+                && members(&pods, &set).await?.is_empty();
+            Ok(stopped.then_some(()))
         })
         .await?;
         let path = "/widget/create";
@@ -133,11 +136,11 @@ common::journey! {
         );
         drop(forward);
 
-        scale(&sets, 1).await?;
+        scale(&sets, replicas).await?;
         until(
             NATS_DEADLINE,
-            "the NATS pod is Ready after the outage",
-            || async { Ok(pods.get_opt(NATS_POD).await?.filter(ready).map(drop)) },
+            "all NATS members are Ready after the outage",
+            || async { Ok(nats_replicas_ready(&sets.get(NATS).await?, replicas).then_some(())) },
         )
         .await?;
         until(
@@ -226,7 +229,7 @@ common::journey! {
     }
 }
 
-async fn scale(sets: &Api<StatefulSet>, replicas: u32) -> anyhow::Result<()> {
+async fn scale(sets: &Api<StatefulSet>, replicas: i32) -> anyhow::Result<()> {
     sets.patch_scale(
         NATS,
         &PatchParams::default(),
@@ -236,16 +239,19 @@ async fn scale(sets: &Api<StatefulSet>, replicas: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Puts the NATS StatefulSet back to one replica when the test ends, also on a failure.
-struct Restore(Api<StatefulSet>);
+/// Restores the original NATS replica count if the test stops before recovery.
+struct Restore {
+    sets: Api<StatefulSet>,
+    replicas: i32,
+}
 
 impl Drop for Restore {
     fn drop(&mut self) {
         let restored = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(scale(&self.0, 1))
+            tokio::runtime::Handle::current().block_on(scale(&self.sets, self.replicas))
         });
         if let Err(error) = restored {
-            eprintln!("restore {NATS} to one replica: {error:#}");
+            eprintln!("restore {NATS} to {} replicas: {error:#}", self.replicas);
         }
     }
 }

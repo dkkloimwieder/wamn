@@ -1,6 +1,9 @@
 //! Install an org and invite its first owner.
 
-use std::{net::IpAddr, num::NonZeroU16};
+use std::{
+    net::IpAddr,
+    num::{NonZeroU16, NonZeroU32},
+};
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
@@ -127,6 +130,9 @@ pub fn org_values(
         .context("decode workloadNetwork from wamn-org-inputs")?;
     let oauth_encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
+    let nats_members: NonZeroU32 = field(inputs, "natsMembers")?
+        .parse()
+        .context("decode natsMembers from wamn-org-inputs")?;
     let mut network_policy = json!({"apiServer": api_server, "registry": registry_egress});
     if oauth_encryption["provider"] == "gcp" {
         network_policy["gcpEncryption"] = json!([
@@ -160,6 +166,7 @@ pub fn org_values(
                 },
                 "identity_issuer": field(inputs, "identityIssuer")?,
                 "nats_url": field(inputs, "natsUrl")?,
+                "nats_members": nats_members,
                 "registry": internal_registry,
                 "platform_registry": internal_registry,
                 "worker_image": image,

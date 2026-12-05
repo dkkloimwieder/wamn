@@ -347,7 +347,7 @@ gcloud container clusters list --project wamn-dev
 gcloud compute disks list --project wamn-dev --format="table(name,sizeGb,users.basename(),description)"
 ```
 
-The disks of the volumes of `wamn-pg-1`, `data-wamn-nats-0`, and `otel-collector-queue` stay after the delete.
+The disks for `wamn-pg-1`, the data and resolver volumes of each `wamn-nats` member, and `otel-collector-queue` stay after the delete.
 The collector's [volume claim](../../deploy/charts/platform/values-gcp.yaml) requests `1Gi`.
 Delete each one by name, one command for each disk:
 

@@ -20,6 +20,7 @@ pub mod stage;
 pub mod worker;
 pub mod write;
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,6 +55,8 @@ pub struct Platform {
     pub identity_issuer: String,
     /// The shared in-cluster NATS endpoint.
     pub nats_url: String,
+    /// The source stream replica count from the platform chart.
+    pub nats_members: NonZeroU32,
     /// Network settings from the platform chart.
     pub workload_network: WorkloadNetwork,
     /// Provider for the host's OAuth wrapping key.

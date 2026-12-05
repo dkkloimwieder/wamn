@@ -284,13 +284,16 @@ fn encode<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use super::*;
+    use crate::nats::{EnvLimits, env_limits, per_member_disk_bytes};
 
     #[test]
-    fn only_streams_and_disk_scale_with_the_project_count() {
+    fn account_claim_scales_replicated_disk_without_scaling_the_per_member_reservation() {
         let op = KeyPair::new_operator();
-        let account = KeyPair::new_account();
-        let configured = super::super::EnvLimits {
+        let account = KeyPair::new_account().public_key();
+        let configured = EnvLimits {
             connections: 52,
             consumers: 1400,
             subscriptions: 8000,
@@ -298,24 +301,29 @@ mod tests {
             streams_per_project: 3,
             disk_bytes_per_project: 512 * 1024 * 1024,
         };
-        let limits = super::super::env_limits(&configured, 3).unwrap();
-        let jwt =
-            super::account(&op, &account.public_key(), "env", 1, limits, &BTreeMap::new()).unwrap();
-        let revision = account_revision(jwt.as_bytes()).unwrap().unwrap();
-        let payload = jwt.split('.').nth(1).unwrap();
-        let claims: serde_json::Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-        assert_eq!(claims["nats"]["limits"]["data"], UNLIMITED);
-        assert_eq!(
-            revision.limits(),
-            Limits {
-                conn: configured.connections,
-                consumer: configured.consumers,
-                subs: configured.subscriptions,
-                payload: configured.payload_bytes,
-                streams: 9,
-                disk_storage: 1536 * 1024 * 1024,
-            }
-        );
+        let project_count = 3;
+        let disk_per_member = configured.disk_bytes_per_project * i64::from(project_count);
+        for count in [1, 3] {
+            let nats_members = NonZeroU32::new(count).unwrap();
+            let limits = env_limits(&configured, project_count, nats_members).unwrap();
+            let jwt = super::account(&op, &account, "env", 1, limits, &BTreeMap::new()).unwrap();
+            let revision = account_revision(jwt.as_bytes()).unwrap().unwrap();
+            let payload = jwt.split('.').nth(1).unwrap();
+            let claims: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+            assert_eq!(claims["nats"]["limits"]["data"], UNLIMITED);
+            assert_eq!(
+                revision.limits(),
+                Limits {
+                    conn: configured.connections,
+                    consumer: configured.consumers,
+                    subs: configured.subscriptions,
+                    payload: configured.payload_bytes,
+                    streams: configured.streams_per_project * i64::from(project_count),
+                    disk_storage: disk_per_member * i64::from(count),
+                }
+            );
+            assert_eq!(per_member_disk_bytes(limits.disk_storage, nats_members), disk_per_member);
+        }
     }
 }

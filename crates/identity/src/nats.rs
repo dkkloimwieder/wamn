@@ -3,7 +3,7 @@
 mod claims;
 mod monitor;
 
-use std::{collections::BTreeMap, error, fmt};
+use std::{collections::BTreeMap, error, fmt, num::NonZeroU32};
 
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,7 @@ pub struct Authority {
     operator_root: KeyPair,
     platform: KeyPair,
     file_store_bytes: i64,
+    nats_members: NonZeroU32,
 }
 
 /// Desired per-env limits read from the registry.
@@ -128,6 +129,17 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            conn: self.conn.max(other.conn),
+            consumer: self.consumer.max(other.consumer),
+            subs: self.subs.max(other.subs),
+            payload: self.payload.max(other.payload),
+            streams: self.streams.max(other.streams),
+            disk_storage: self.disk_storage.max(other.disk_storage),
+        }
+    }
+
     pub(crate) fn exceeds(self, other: Self) -> bool {
         self.conn > other.conn
             || self.consumer > other.consumer
@@ -138,7 +150,11 @@ impl Limits {
     }
 }
 
-pub(crate) fn env_limits(limits: &EnvLimits, project_count: i32) -> Result<Limits, Error> {
+pub(crate) fn env_limits(
+    limits: &EnvLimits,
+    project_count: i32,
+    nats_members: NonZeroU32,
+) -> Result<Limits, Error> {
     let scale = |limit: i64| {
         limit
             .checked_mul(i64::from(project_count))
@@ -150,8 +166,19 @@ pub(crate) fn env_limits(limits: &EnvLimits, project_count: i32) -> Result<Limit
         subs: limits.subscriptions,
         payload: limits.payload_bytes,
         streams: scale(limits.streams_per_project)?,
-        disk_storage: scale(limits.disk_bytes_per_project)?,
+        disk_storage: replicated_disk_bytes(scale(limits.disk_bytes_per_project)?, nats_members)
+            .ok_or_else(|| Error::limit_refused("project allocations exceed the NATS claim range"))?,
     })
+}
+
+pub(crate) fn replicated_disk_bytes(bytes: i64, nats_members: NonZeroU32) -> Option<i64> {
+    bytes.checked_mul(i64::from(nats_members.get()))
+}
+
+pub(crate) fn per_member_disk_bytes(bytes: i64, nats_members: NonZeroU32) -> i64 {
+    let bytes = bytes.max(0);
+    let members = i64::from(nats_members.get());
+    bytes / members + i64::from(bytes % members != 0)
 }
 
 impl fmt::Debug for Authority {
@@ -168,6 +195,14 @@ pub const LOOKUP_SUBJECT: &str = "$SYS.REQ.ACCOUNT.*.CLAIMS.LOOKUP";
 pub const STATZ_SUBJECT: &str = "$SYS.REQ.ACCOUNT.*.STATZ";
 /// Read an environment's current streams and their usage.
 pub const JSZ_SUBJECT: &str = "$SYS.REQ.ACCOUNT.*.JSZ";
+
+/// The NATS members that must reply to a resolver or monitoring request.
+#[derive(Debug, Clone, Copy)]
+pub enum Replies {
+    One,
+    All,
+}
+
 /// Inbox prefix for the platform runtime operator.
 pub const RUNTIME_OPERATOR_INBOX: &str = "_INBOX_wasmcloud-operator";
 
@@ -214,7 +249,11 @@ pub struct BootstrapKeys {
 }
 
 /// Sign the platform credentials with the keys loaded by the caller.
-pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap, Error> {
+pub fn bootstrap(
+    keys: BootstrapKeys,
+    file_store_bytes: i64,
+    nats_members: NonZeroU32,
+) -> Result<Bootstrap, Error> {
     if file_store_bytes <= 0 {
         return Err(Error::limit_refused(
             "the NATS file store size must be positive",
@@ -289,11 +328,17 @@ pub fn bootstrap(keys: BootstrapKeys, file_store_bytes: i64) -> Result<Bootstrap
             operator_root: root.pair,
             platform: platform.pair,
             file_store_bytes,
+            nats_members,
         },
     })
 }
 
 impl Authority {
+    /// The configured number of NATS members.
+    pub fn nats_members(&self) -> NonZeroU32 {
+        self.nats_members
+    }
+
     pub(crate) fn file_store_bytes(&self) -> i64 {
         self.file_store_bytes
     }
@@ -325,7 +370,6 @@ impl Authority {
         sign_user(&self.platform, user, issued_at)
     }
 }
-
 /// A user public key and the permissions derived by identity.
 #[derive(Debug)]
 pub struct User<'a> {

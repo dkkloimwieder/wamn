@@ -78,3 +78,29 @@ spec:
     kind: Issuer
     name: wasmcloud-ca
     group: cert-manager.io
+{{- $cluster := .Values.nats.config.cluster }}
+{{- if and $cluster.enabled $cluster.tls.enabled }}
+{{- $routeHost := .Values.nats.headlessService.name | default (printf "%s-headless" (include "nats.fullname" .Subcharts.nats)) }}
+{{- if $cluster.routeURLs.useFQDN }}
+{{- $routeHost = printf "%s.%s.svc.%s" $routeHost (include "nats.namespace" .Subcharts.nats) $cluster.routeURLs.k8sClusterDomain }}
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $cluster.tls.secretName }}
+  namespace: platform
+spec:
+  secretName: {{ $cluster.tls.secretName }}
+  dnsNames:
+    - {{ printf "*.%s" $routeHost | quote }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    kind: Issuer
+    name: wasmcloud-ca
+    group: cert-manager.io
+{{- end }}

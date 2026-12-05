@@ -13,8 +13,9 @@ The command requires one of these inputs. The chart writes `registryEgress` as J
 `wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
 The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.
 
-The chart defaults to a 16 GiB JetStream file store on a 20 GiB volume. `global.natsFileStoreBytes` sets both the NATS store size and identity's total budget for environment accounts.
-The full resolver has a separate 1 GiB volume. The NATS init container waits for identity to publish the operator JWT.
+The chart runs three NATS members. Each member runs JetStream and has a 16 GiB file store on a 20 GiB volume by default.
+`global.natsFileStoreBytes` sets the file store size per member and identity's budget for environment accounts.
+Each full resolver has a separate 1 GiB volume. Each NATS init container waits for identity to publish the operator JWT.
 
 The infrastructure chart owns the system database, its certificates, and the `wamn-system-sql` ConfigMap. The platform chart owns the Poolers.
 Before each platform install or upgrade, Helm runs a Job that calls `provision-system`. Platform artifact stamping pins its `wamn-control` image through `systemSql.image`.

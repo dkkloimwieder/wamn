@@ -314,7 +314,9 @@ Subjects use `evt.<org>.<env>.<project>.<entity>.<op>`.
 Each project has its own source stream. Length-prefixed stream names distinguish the full org, environment, and project coordinates.
 The stream keeps messages for up to seven days and holds up to 256 MiB. It discards the oldest messages first.
 
-The platform runs one NATS server in operator mode. TLS protects the connection, and NATS user JWTs authenticate clients.
+The platform runs three NATS members in operator mode. Each member runs JetStream, and each source stream uses three replicas.
+TLS protects client connections and traffic between members. NATS user JWTs authenticate clients.
+Clients reconnect through the NATS Service.
 Identity uses the operator root key to sign the operator JWT and every account JWT.
 Each account key signs its own user JWTs. NATS stores account JWTs in its full resolver.
 The `purpose` field of a `POST /nats/users` request selects the NATS permissions for the user.
@@ -329,9 +331,11 @@ It can publish and subscribe under its own key-based inbox prefix. It publishes 
 Each environment has its own account for project events and for the host group's data user.
 The system database stores the environment's limits. The defaults are 64 connections, 2,000 consumers per stream, and 10,000 subscriptions per connection.
 The account and server both default to a 1 MiB message limit. The account allows unlimited total data.
-Each project adds capacity for two streams and 512 MiB of file storage to the account. JetStream memory storage is zero for environment accounts.
-Identity reserves file storage across environments in a short SQL transaction.
-Identity publishes the signed account revision after commit and keeps the previous reservation until the resolver acknowledges a decrease.
+Each project adds capacity for two streams and 512 MiB of file storage per member. Identity multiplies the disk limit in the account JWT by the NATS member count.
+JetStream memory storage is zero for environment accounts.
+Identity reserves file storage across environments against the capacity of one member in a short SQL transaction.
+Identity reads usage from every NATS member before lowering account limits.
+Identity publishes the signed account revision after commit and keeps the previous reservation until every NATS member acknowledges a decrease.
 The account contains all the environment's project streams. Accounts exchange no imports or exports.
 
 The environment boundary chart owns the shared host Secrets and one CDC Secret for the environment.

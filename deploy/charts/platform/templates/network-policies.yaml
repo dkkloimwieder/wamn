@@ -1,12 +1,13 @@
 {{- $system := include "wamn-platform.systemDatabase" . | fromJson -}}
 {{- $poolers := include "wamn-platform.systemDatabasePoolers" . | fromJson -}}
 {{- $orgWorkloads := dict "matchLabels" (dict "wamn.dev/org-workloads" "true") -}}
+{{- $natsLabels := include "nats.selectorLabels" .Subcharts.nats | fromYaml -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: {name: allow-nats-clients, namespace: platform}
 spec:
   podSelector:
-    matchLabels: {app.kubernetes.io/name: nats, app.kubernetes.io/instance: wamn}
+    matchLabels: {{ $natsLabels | toJson }}
   policyTypes: [Ingress]
   ingress:
     - from:
@@ -27,6 +28,12 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: wamn-cdc-reader}
       ports: [{port: 4222, protocol: TCP}]
+    {{- if .Values.nats.config.cluster.enabled }}
+    - from:
+        - podSelector:
+            matchLabels: {{ $natsLabels | toJson }}
+      ports: [{port: {{ .Values.nats.config.cluster.port }}, protocol: TCP}]
+    {{- end }}
 {{- range $family, $name := $poolers.names }}
 {{- $clientNamespace := ternary (dict "matchLabels" (dict "wamn.dev/org" "true")) $orgWorkloads (eq $family "control") }}
 ---

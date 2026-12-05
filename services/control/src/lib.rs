@@ -18,6 +18,7 @@ mod writer;
 
 use std::{
     net::SocketAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -58,6 +59,7 @@ pub struct Configuration {
     pub apply_transaction_host: Option<String>,
     pub identity_issuer: String,
     pub nats_url: String,
+    pub nats_members: NonZeroU32,
     /// The org's package and application component origin.
     pub registry: String,
     /// The shared integration origin from the platform installation.
@@ -145,6 +147,7 @@ impl Configuration {
             package_artifact_base: Some(package_base),
             identity_issuer: self.identity_issuer.clone(),
             nats_url: self.nats_url.clone(),
+            nats_members: self.nats_members,
             workload_network: self.workload_network.clone(),
             oauth_encryption: self.oauth_encryption.clone(),
         })

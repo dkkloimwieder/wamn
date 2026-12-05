@@ -6989,6 +6989,7 @@ dependencies = [
  "async-nats",
  "bytes",
  "clap",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",

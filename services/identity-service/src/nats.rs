@@ -1,8 +1,9 @@
 //! NATS resolver publication and the permission templates owned by identity.
 
-use std::{path::PathBuf, sync::Weak, time::Duration};
+use std::{collections::HashSet, io, num::NonZeroU32, path::PathBuf, sync::Weak, time::Duration};
 
-use async_nats::{Client, ConnectOptions, ServerAddr};
+use async_nats::{Client, ConnectOptions, ServerAddr, Subject, Subscriber};
+use futures_util::StreamExt as _;
 use http_body_util::Full;
 use hyper::{Response, StatusCode, body::Bytes};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,7 @@ use sqlx::PgConnection;
 use tokio::sync::OnceCell;
 use wamn_identity::authentication_event::{Event, Outcome};
 use wamn_identity::identity::nats as key_store;
-use wamn_identity::nats::{self, Authority};
+use wamn_identity::nats::{self, Authority, Replies};
 use wamn_identity::workload_identity;
 use wamn_identity_protocol::nats::{
     Account, EnsureAccount, RefreshAccount, SignHostUser, SignUser, SignedUser, UserPurpose,
@@ -34,6 +35,7 @@ pub(super) struct Settings {
     url: String,
     tls_ca: PathBuf,
     file_store_bytes: i64,
+    nats_members: NonZeroU32,
 }
 
 pub(super) struct State {
@@ -50,61 +52,112 @@ impl State {
             .await
     }
 
+    async fn subscribe_request(&self, subject: Subject, body: Bytes) -> Result<Subscriber, io::Error> {
+        let client = self
+            .client()
+            .await
+            .map_err(|_| io::Error::other("connect to NATS resolver failed"))?;
+        let inbox = client.new_inbox();
+        let subscription = client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|_| io::Error::other("subscribe to NATS account replies failed"))?;
+        client
+            .publish_with_reply(subject, inbox, body)
+            .await
+            .map_err(|_| io::Error::other("send NATS account request failed"))?;
+        Ok(subscription)
+    }
+
     async fn request(
         &self,
         subject: String,
         body: &'static [u8],
-    ) -> Result<Bytes, IdentityServiceError> {
+        replies: Replies,
+    ) -> Result<Vec<Bytes>, io::Error> {
         tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let client = self
-                .client()
-                .await
-                .map_err(|_| IdentityServiceError::new("connect to NATS resolver failed"))?;
-            client
-                .request(subject, Bytes::from_static(body))
-                .await
-                .map(|message| message.payload)
-                .map_err(|_| IdentityServiceError::new("request NATS account information failed"))
+            if matches!(replies, Replies::One) {
+                let client = self
+                    .client()
+                    .await
+                    .map_err(|_| io::Error::other("connect to NATS resolver failed"))?;
+                return client
+                    .request(subject, Bytes::from_static(body))
+                    .await
+                    .map(|message| vec![message.payload])
+                    .map_err(|_| io::Error::other("request NATS account information failed"));
+            }
+            let mut subscription = self
+                .subscribe_request(subject.into(), Bytes::from_static(body))
+                .await?;
+            let expected = self.authority.nats_members().get() as usize;
+            let mut received = Vec::with_capacity(expected);
+            let mut members = HashSet::with_capacity(expected);
+            while received.len() < expected {
+                let message = subscription.next().await.ok_or_else(|| {
+                    io::Error::other("NATS monitoring subscription closed")
+                })?;
+                let reply: MemberReply = serde_json::from_slice(&message.payload)
+                    .map_err(|_| io::Error::other("decode NATS monitoring reply failed"))?;
+                if members.insert(reply.server.id) {
+                    received.push(message.payload);
+                }
+            }
+            Ok(received)
         })
         .await
-        .map_err(|_| IdentityServiceError::new("NATS account information request timed out"))?
+        .map_err(|_| io::Error::other("NATS account information request timed out"))?
     }
 
-    async fn resolver_request(
-        &self,
-        subject: &'static str,
-        account: Option<&str>,
-        jwt: String,
-    ) -> Result<(), IdentityServiceError> {
-        let message = tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let client = self
-                .client()
-                .await
-                .map_err(|_| IdentityServiceError::new("connect to NATS resolver failed"))?;
-            client
-                .request(subject, jwt.into())
-                .await
-                .map_err(|_| IdentityServiceError::new("request NATS account update failed"))
+    async fn publish_claim(&self, account: &str, jwt: String) -> Result<(), io::Error> {
+        let expected = self.authority.nats_members().get() as usize;
+        let mut acknowledged = HashSet::with_capacity(expected);
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let mut subscription = self
+                .subscribe_request(nats::UPDATE_SUBJECT.into(), jwt.into())
+                .await?;
+            while acknowledged.len() < expected {
+                let Some(message) = subscription.next().await else {
+                    break;
+                };
+                if let Ok(reply) = serde_json::from_slice::<UpdateReply>(&message.payload)
+                    && reply.error.is_none()
+                    && reply
+                        .data
+                        .is_some_and(|data| data.code == 200 && data.account == account)
+                {
+                    acknowledged.insert(reply.server.id);
+                }
+            }
+            Ok::<_, io::Error>(())
         })
-        .await
-        .map_err(|_| IdentityServiceError::new("NATS account update timed out"))??;
-        let reply: UpdateReply = serde_json::from_slice(&message.payload)
-            .map_err(|_| IdentityServiceError::new("decode NATS account update reply failed"))?;
-        if reply.data.is_some_and(|data| {
-            data.code == 200 && account.is_none_or(|account| data.account == account)
-        }) && reply.error.is_none()
-        {
-            Ok(())
-        } else {
-            Err(IdentityServiceError::new(
-                "NATS resolver refused account update",
-            ))
+        .await;
+        if let Ok(result) = result {
+            result?;
         }
+        if acknowledged.len() < expected {
+            return Err(io::Error::other(format!(
+                "NATS account update received {} of {expected} member acknowledgments",
+                acknowledged.len()
+            )));
+        }
+        Ok(())
     }
 }
 
 #[derive(Deserialize)]
+struct MemberReply {
+    server: Member,
+}
+
+#[derive(Deserialize)]
+struct Member {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct UpdateReply {
+    server: Member,
     data: Option<UpdateStatus>,
     error: Option<serde::de::IgnoredAny>,
 }
@@ -127,6 +180,7 @@ pub(super) async fn start(
         url,
         tls_ca,
         file_store_bytes,
+        nats_members,
     }) = settings
     else {
         return Ok(None);
@@ -150,7 +204,7 @@ pub(super) async fn start(
             "identity NATS bootstrap requires the platform namespace",
         ));
     }
-    let bootstrap = key_store::bootstrap(db, issuer, envelope, file_store_bytes)
+    let bootstrap = key_store::bootstrap(db, issuer, envelope, file_store_bytes, nats_members)
         .await
         .map_err(|error| {
             tracing::error!(%error, "NATS bootstrap failed");
@@ -300,11 +354,12 @@ async fn publish_account(
         &inner.envelope,
         (&inner.issuer, org, env),
         project_count,
-        |subject, body| state.request(subject, body),
+        |subject, body, replies| state.request(subject, body, replies),
         async |account, jwt| {
             state
-                .resolver_request(nats::UPDATE_SUBJECT, Some(account), jwt)
+                .publish_claim(account, jwt)
                 .await
+                .inspect_err(|error| tracing::warn!(%error, "publish NATS account failed"))
         },
     )
     .await
@@ -339,7 +394,7 @@ async fn refresh_pending(inner: &Inner, state: &State) -> Result<(), nats::Error
         let mut db = inner.pool.acquire().await.map_err(|source| {
             nats::Error::new("acquire connection for NATS refresh scan", source)
         })?;
-        key_store::accounts_to_refresh(&mut db, &inner.issuer).await?
+        key_store::accounts_to_refresh(&mut db, &inner.issuer, &state.authority).await?
     };
     for (org, env) in pending {
         let org = org

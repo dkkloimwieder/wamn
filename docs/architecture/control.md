@@ -22,6 +22,7 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | `apply_transaction_host` | Worker endpoint for SQL that needs no session state. It uses the port, login, and TLS settings from `apply_database`. |
 | `identity_issuer` | Shared identity endpoint for token verification and user administration |
 | `nats_url` | Shared in-cluster NATS endpoint |
+| `nats_members` | NATS member count from the platform chart |
 | `worker_image` | Pinned control image for operation Jobs |
 | `chart` | Installed immutable chart reference |
 | `registry` | Org origin for package artifacts and application components |

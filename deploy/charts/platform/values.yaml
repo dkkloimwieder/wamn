@@ -54,6 +54,12 @@ nats:
   fullnameOverride: wamn-nats
   namespaceOverride: platform
   config:
+    cluster:
+      enabled: true
+      replicas: 3
+      tls:
+        enabled: true
+        secretName: wasmcloud-nats-route-tls
     jetstream:
       enabled: true
       fileStore:
@@ -89,6 +95,15 @@ nats:
   podTemplate:
     merge:
       spec:
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                podAffinityTerm:
+                  topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      $tplYaml: '{{ include "nats.selectorLabels" . }}'
         securityContext:
           # The reloader signals the NATS process with the same UID.
           runAsNonRoot: true

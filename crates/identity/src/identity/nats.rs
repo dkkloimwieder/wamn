@@ -1,8 +1,11 @@
 //! Store NATS keys and publish environment account revisions.
 
-use std::error;
+use std::{error, num::NonZeroU32};
 
-use crate::nats::{self, Authority, Bootstrap, BootstrapKeys, Error, User};
+use crate::nats::{
+    self, AccountRevision, Authority, Bootstrap, BootstrapKeys, Error, Limits, User,
+    per_member_disk_bytes,
+};
 use nkeys::KeyPairType;
 use sqlx::PgConnection;
 use wamn_envelope::encryption::Envelope;
@@ -11,7 +14,7 @@ use wamn_registry::{EnvName, OrgId};
 
 use crate::{session_token, workload_identity};
 
-use super::nats_store;
+use super::nats_store::{self, ClaimLimits};
 
 /// Create or load the platform's immutable keys before signing its credentials.
 pub async fn bootstrap(
@@ -19,6 +22,7 @@ pub async fn bootstrap(
     issuer: &str,
     envelope: &Envelope,
     file_store_bytes: i64,
+    nats_members: NonZeroU32,
 ) -> Result<Bootstrap, Error> {
     let root = nats_store::platform_key(
         client,
@@ -60,6 +64,7 @@ pub async fn bootstrap(
             runtime_operator,
         },
         file_store_bytes,
+        nats_members,
     )
 }
 
@@ -67,8 +72,9 @@ pub async fn bootstrap(
 pub async fn accounts_to_refresh(
     client: &mut PgConnection,
     issuer: &str,
+    authority: &Authority,
 ) -> Result<Vec<(String, String)>, Error> {
-    nats_store::accounts_to_refresh(client, issuer, None).await
+    nats_store::accounts_to_refresh(client, issuer, None, Some(authority.nats_members())).await
 }
 
 /// Check whether the stored account needs a resolver update under its environment lock.
@@ -79,7 +85,7 @@ pub async fn account_needs_refresh(
     env: &EnvName,
 ) -> Result<bool, Error> {
     nats_store::with_env_lock(client, issuer, (org, env), async |client| {
-        nats_store::accounts_to_refresh(client, issuer, Some((org, env)))
+        nats_store::accounts_to_refresh(client, issuer, Some((org, env)), None)
             .await
             .map(|accounts| !accounts.is_empty())
     })
@@ -103,12 +109,12 @@ pub async fn ensure_env<B, E, F>(
     envelope: &Envelope,
     (issuer, org, env): (&str, &OrgId, &EnvName),
     project_count: Option<i32>,
-    request: impl Fn(String, &'static [u8]) -> F + Sync,
+    request: impl Fn(String, &'static [u8], nats::Replies) -> F + Sync,
     publish: impl AsyncFnOnce(&str, String) -> Result<(), E>,
 ) -> Result<Option<String>, Error>
 where
     B: AsRef<[u8]>,
-    F: Future<Output = Result<B, E>> + Send,
+    F: Future<Output = Result<Vec<B>, E>> + Send,
     E: error::Error + Send + Sync + 'static,
 {
     nats_store::with_env_lock(client, issuer, (org, env), async |client| {
@@ -119,20 +125,9 @@ where
             issuer,
             (org, env),
             project_count,
-            authority.file_store_bytes(),
-            async |subject, desired, committed| {
-                let lookup = nats::LOOKUP_SUBJECT.replacen('*', subject, 1);
-                let jwt = request(lookup, b"").await.map_err(|source| {
-                    Error::new("look up NATS environment account claim", source)
-                })?;
-                let observed = nats::account_revision(jwt.as_ref())?;
-                let current = observed.as_ref().map(nats::AccountRevision::limits);
-                if let Some(current) = current.or(committed)
-                    && current.exceeds(desired)
-                {
-                    nats::check_shrink(subject, current, desired, &request).await?;
-                }
-                Ok(observed)
+            authority,
+            async |subject, desired, stored, revocations_pending| {
+                observe_account(subject, desired, stored, revocations_pending, &request).await
             },
         )
         .await?
@@ -143,10 +138,53 @@ where
         publish(&public_key, jwt)
             .await
             .map_err(|source| Error::new("publish NATS environment account", source))?;
-        nats_store::acknowledge(client, issuer, (org, env), limits.disk_storage).await?;
+        let disk_bytes = per_member_disk_bytes(limits.disk_storage, authority.nats_members());
+        nats_store::acknowledge(client, issuer, (org, env), limits, disk_bytes).await?;
         Ok(Some(public_key))
     })
     .await
+}
+
+async fn observe_account<B, E, F>(
+    subject: &str,
+    desired: Limits,
+    stored: &ClaimLimits,
+    revocations_pending: bool,
+    request: &(impl Fn(String, &'static [u8], nats::Replies) -> F + Sync),
+) -> Result<(Limits, Option<AccountRevision>), Error>
+where
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<Vec<B>, E>> + Send,
+    E: error::Error + Send + Sync + 'static,
+{
+    let lookup = nats::LOOKUP_SUBJECT.replacen('*', subject, 1);
+    let jwt = request(lookup, b"", nats::Replies::One)
+        .await
+        .map_err(|source| Error::new("look up NATS environment account claim", source))?
+        .pop()
+        .ok_or_else(|| {
+            Error::new(
+                "look up NATS environment account claim",
+                std::io::Error::other("the NATS resolver sent no reply"),
+            )
+        })?;
+    let observed = nats::account_revision(jwt.as_ref())?;
+    let baseline = stored
+        .committed
+        .max(stored.pending.unwrap_or(stored.committed));
+    let current = observed
+        .as_ref()
+        .map_or(baseline, |revision| baseline.max(revision.limits()));
+    if current.exceeds(desired)
+        && let Err(error) = nats::check_shrink(subject, current, desired, request).await
+    {
+        if revocations_pending && error.is_limit_refused() {
+            // Publish the revocations without reducing any member's limits.
+            return Ok((current, observed));
+        }
+        return Err(error);
+    }
+    Ok((desired, observed))
 }
 
 /// Authorize the workload against its current mapping and sign under the account lock.
@@ -208,4 +246,101 @@ pub async fn env_user(
         Ok(Some(jwt))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    use super::{ClaimLimits, Limits, nats, observe_account};
+
+    #[tokio::test]
+    async fn stale_observed_claim_does_not_skip_the_usage_check() {
+        let desired = Limits {
+            conn: 80,
+            ..Limits::default()
+        };
+        let stale = Limits { conn: 64, ..desired };
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "iat": 1,
+            "nats": { "limits": stale }
+        }))
+        .unwrap();
+        let jwt = format!("header.{}.signature", URL_SAFE_NO_PAD.encode(payload));
+        let request = |subject, _, replies| {
+            let jwt = &jwt;
+            async move {
+                let body = match replies {
+                    nats::Replies::One => {
+                        assert_eq!(subject, "$SYS.REQ.ACCOUNT.account.CLAIMS.LOOKUP");
+                        jwt.as_bytes()
+                    }
+                    nats::Replies::All => {
+                        assert_eq!(subject, "$SYS.REQ.ACCOUNT.account.STATZ");
+                        br#"{"data":{"account_statz":[{"acc":"account","total_conns":81,"num_subscriptions":0}]}}"#
+                    }
+                };
+                Ok::<_, Infallible>(vec![body])
+            }
+        };
+        for (committed, pending) in [(96, None), (64, Some(96))] {
+            let stored = ClaimLimits {
+                committed: Limits {
+                    conn: committed,
+                    ..desired
+                },
+                pending: pending.map(|conn| Limits { conn, ..desired }),
+            };
+            let result = observe_account("account", desired, &stored, false, &request).await;
+            assert!(
+                result.is_err_and(|error| error.is_limit_refused()),
+                "expected a usage refusal with committed {committed} and pending {pending:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_storage_decrease_allows_pending_revocations() {
+        let committed = Limits {
+            disk_storage: 512,
+            streams: 1,
+            ..Limits::default()
+        };
+        let stored = ClaimLimits {
+            committed,
+            pending: None,
+        };
+        let desired = Limits {
+            disk_storage: 128,
+            ..committed
+        };
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "iat": 1,
+            "nats": { "limits": committed }
+        }))
+        .unwrap();
+        let jwt = format!("header.{}.signature", URL_SAFE_NO_PAD.encode(payload));
+        let request = |subject, _, replies| {
+            let jwt = &jwt;
+            async move {
+                let body = match replies {
+                    nats::Replies::One => jwt.as_bytes(),
+                    nats::Replies::All => {
+                        assert_eq!(subject, "$SYS.REQ.ACCOUNT.account.JSZ");
+                        br#"{"data":{"id":"account","storage":1,"stream_detail":[{"name":"events","config":{"max_bytes":256,"num_replicas":1},"state":{"consumer_count":0}}]}}"#
+                    }
+                };
+                Ok::<_, Infallible>(vec![body])
+            }
+        };
+        let result = observe_account("account", desired, &stored, false, &request).await;
+        assert!(result.is_err_and(|error| error.is_limit_refused()));
+
+        let (limits, _) = observe_account("account", desired, &stored, true, &request)
+            .await
+            .expect("the existing stream must not block revocation publication");
+        assert_eq!(limits, committed);
+    }
 }
