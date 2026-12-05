@@ -420,8 +420,8 @@ The suite reads the file through the collector pod's `trace-reader` container.
 After the journey ends, the suite waits five seconds for the OpenTelemetry SDK batch delay.
 Then it sends a unique marker span to the collector through its loopback OTLP HTTP receiver.
 If the marker does not appear on a complete line within 30 seconds or the collector pod changes, capture fails.
-The collector removes URL queries from `http.uri` and `url.full` on every span.
 Capture keeps the URL attributes as the collector wrote them, subject to credential masking in the captured batch.
+[Collector URL rules](deployment.md#collector-url-queries)
 Control worker Jobs export spans.
 The SQL Jobs for system, org, and environment provisioning, org activation and deactivation, and rollout listing export no spans.
 The first-owner invitation Job also exports no spans.

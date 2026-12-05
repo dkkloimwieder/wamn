@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, ensure};
 use common::{
     Org,
-    failure::check_saved_traces,
+    failure::{check_saved_traces, new_span, send_trace_spans},
     host::{self, FIXTURE, FIXTURE_PACKAGE},
     request::OtherEnv,
     run, service_account_can,
@@ -37,11 +37,35 @@ use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::name;
 use wamn_routes::HostOperation;
 
+type ExpectedTraceAttributes = BTreeMap<String, (&'static str, &'static str, &'static str)>;
+
 common::journey! {
     /// Serve the prod and preview app mounts and org control over trusted HTTPS.
     async fn the_owner_reaches_an_app_and_control_through_web() -> anyhow::Result<()> {
         let request_path = "/widget/list";
-        check_saved_traces(move |file| check_trace_queries(file, request_path))?;
+        let mut spans = Vec::new();
+        let mut expected = BTreeMap::new();
+        let at_in_path = "https://h.example/a@b";
+        let url_key = "url.full";
+        for (input, output) in [
+            ("https://user:pass@h.example/p?key=s", "https://h.example/p"),
+            (at_in_path, at_in_path),
+        ] {
+            let (id, mut span) = new_span("journey span URL")?;
+            span["attributes"] = json!([{"key": url_key, "value": {"stringValue": input}}]);
+            spans.push(span);
+            expected.insert(id, ("/attributes", url_key, output));
+        }
+        let event_key = "uri";
+        let (id, mut span) = new_span("journey span event URI")?;
+        span["events"] = json!([{
+            "name": "request",
+            "timeUnixNano": span["startTimeUnixNano"],
+            "attributes": [{"key": event_key, "value": {"stringValue": "/a/b?token=x"}}],
+        }]);
+        spans.push(span);
+        expected.insert(id, ("/events/0/attributes", event_key, "/a/b"));
+        check_saved_traces(move |file| check_trace_queries(file, request_path, expected))?;
         let source = host::fixture();
         let env = Org::create().await?.apply(FIXTURE).await?;
         // Kind serves the route metadata without an object store.
@@ -54,6 +78,7 @@ common::journey! {
         env.deploy(&source, FIXTURE).await?;
 
         let org = &env.org;
+        send_trace_spans(&spans).await?;
         let outputs = &org.cluster.outputs;
         let preview_app = "fixture-preview";
         let preview = OtherEnv::apply(org, "preview", preview_app).await?;
@@ -154,35 +179,55 @@ common::journey! {
     }
 }
 
-fn check_trace_queries(file: &Path, request_path: &str) -> anyhow::Result<()> {
+fn check_trace_queries(
+    file: &Path,
+    request_path: &str,
+    mut expected: ExpectedTraceAttributes,
+) -> anyhow::Result<()> {
     let mut found_request = false;
     for line in BufReader::new(File::open(file)?).lines() {
         let batch: Value = serde_json::from_str(&line?).context("decode a captured trace batch")?;
-        let attributes = batch["resourceSpans"]
+        let spans = batch["resourceSpans"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|resource| resource["scopeSpans"].as_array().into_iter().flatten())
-            .flat_map(|scope| scope["spans"].as_array().into_iter().flatten())
-            .flat_map(|span| span["attributes"].as_array().into_iter().flatten());
-        for attribute in attributes {
-            let Some(key @ ("http.uri" | "url.full")) = attribute["key"].as_str() else {
-                continue;
-            };
-            let value = attribute
-                .pointer("/value/stringValue")
-                .and_then(Value::as_str)
-                .with_context(|| format!("expected a string for span attribute {key}"))?;
-            ensure!(
-                !value.contains('?'),
-                "span attribute {key} contains a query"
-            );
-            found_request |= key == "http.uri" && value == request_path;
+            .flat_map(|scope| scope["spans"].as_array().into_iter().flatten());
+        for span in spans {
+            if let Some(id) = span["traceId"].as_str()
+                && let Some((path, key, output)) = expected.remove(id)
+            {
+                let value = span
+                    .pointer(path)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|attribute| attribute["key"].as_str() == Some(key))
+                    .and_then(|attribute| attribute.pointer("/value/stringValue"))
+                    .and_then(Value::as_str);
+                ensure!(value == Some(output), "trace {id} must save {key} as {output}");
+            }
+            for attribute in span["attributes"].as_array().into_iter().flatten() {
+                let Some(key @ ("http.uri" | "url.full")) = attribute["key"].as_str() else {
+                    continue;
+                };
+                let value = attribute
+                    .pointer("/value/stringValue")
+                    .and_then(Value::as_str)
+                    .with_context(|| format!("expected a string for span attribute {key}"))?;
+                ensure!(!value.contains('?'), "span attribute {key} contains a query");
+                found_request |= key == "http.uri" && value == request_path;
+            }
         }
     }
     ensure!(
         found_request,
         "traces.jsonl has no span with http.uri {request_path}"
+    );
+    ensure!(
+        expected.is_empty(),
+        "traces.jsonl is missing test traces {:?}",
+        expected.keys()
     );
     Ok(())
 }

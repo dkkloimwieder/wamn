@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, ensure};
 use futures_util::io::AsyncBufReadExt as _;
@@ -27,6 +27,8 @@ use super::{Capacity, Cluster, Org, OwnerSession, PLATFORM, host, load_cluster, 
 pub(crate) mod nats;
 mod traces;
 
+const MISSING_RESULTS: &str = "WAMN_RESULTS must name a writable result directory for this journey";
+
 tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
 }
@@ -36,6 +38,7 @@ type TraceCheck = Box<dyn FnOnce(&Path) -> anyhow::Result<()> + Send>;
 #[derive(Default)]
 struct Capture {
     results: Option<PathBuf>,
+    trace_start: Option<traces::Position>,
     trace_check: Option<TraceCheck>,
     errors: Vec<anyhow::Error>,
     started: Option<k8s_openapi::jiff::Timestamp>,
@@ -85,6 +88,7 @@ where
         .scope(
             RefCell::new(Capture {
                 results,
+                trace_start,
                 started: Some(started),
                 ..Capture::default()
             }),
@@ -126,7 +130,7 @@ where
         if let Some(cluster) = &cluster {
             let (traces, nats) = tokio::join!(
                 async {
-                    if let Some(start) = &trace_start {
+                    if let Some(start) = &capture.trace_start {
                         collect("capture traces", async {
                             let path = traces::save(cluster, root, start).await?;
                             if !journey_failed && let Some(check) = capture.trace_check.take() {
@@ -195,13 +199,41 @@ pub(crate) fn check_saved_traces(
 ) -> anyhow::Result<()> {
     CAPTURE.with(|capture| {
         let mut capture = capture.borrow_mut();
-        ensure!(
-            capture.results.is_some(),
-            "WAMN_RESULTS must name a writable result directory for this journey"
-        );
+        ensure!(capture.results.is_some(), MISSING_RESULTS);
         capture.trace_check = Some(Box::new(check));
         Ok(())
     })
+}
+
+/// Create a span with a unique trace ID for the sender and the saved trace.
+pub(crate) fn new_span(name: &str) -> anyhow::Result<(String, Value)> {
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .to_string();
+    let span = json!({
+        "name": name,
+        "traceId": trace_id,
+        "spanId": &trace_id[16..],
+        "startTimeUnixNano": time,
+        "endTimeUnixNano": time,
+    });
+    Ok((trace_id, span))
+}
+
+/// Send test spans to the collector pod recorded at the start of the journey.
+pub(crate) async fn send_trace_spans(spans: &[Value]) -> anyhow::Result<()> {
+    let (pods, pod) = CAPTURE.with(|capture| -> anyhow::Result<_> {
+        let capture = capture.borrow();
+        ensure!(capture.results.is_some(), MISSING_RESULTS);
+        let start = capture
+            .trace_start
+            .as_ref()
+            .context("the collector trace start is missing")?;
+        Ok((start.pods.clone(), start.pod.clone()))
+    })?;
+    traces::post_spans(&pods, &pod, spans).await
 }
 
 pub(crate) async fn save_nats_before_outage(cluster: &Cluster) {

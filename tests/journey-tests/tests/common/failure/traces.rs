@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use k8s_openapi::api::core::v1::Pod;
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::time::{sleep, timeout};
 
-use super::{Cluster, PLATFORM, scrub_status};
+use super::{Cluster, PLATFORM, new_span, scrub_status};
 use crate::common::{exec, host};
 
 const FILE: &str = "/var/run/wamn-traces/traces.jsonl";
@@ -20,7 +20,8 @@ const SDK_BATCH_DELAY: Duration = Duration::from_secs(5);
 const MARKER_DEADLINE: Duration = Duration::from_secs(30);
 
 pub(super) struct Position {
-    pod: String,
+    pub(super) pods: Api<Pod>,
+    pub(super) pod: String,
     uid: String,
     bytes: u64,
 }
@@ -29,12 +30,13 @@ pub(super) async fn position(cluster: &Cluster) -> anyhow::Result<Position> {
     let pods = Api::namespaced(cluster.client.clone(), PLATFORM);
     let pod = collector(&pods).await?;
     let mut start = Position {
+        pods,
         pod: pod.name_any(),
         uid: pod.metadata.uid.context("the collector pod has no UID")?,
         bytes: 0,
     };
-    start.bytes = checked_size(&pods, &start).await?;
-    check_pod(&pods, &start).await?;
+    start.bytes = checked_size(&start.pods, &start).await?;
+    check_pod(&start.pods, &start).await?;
     Ok(start)
 }
 
@@ -43,26 +45,32 @@ pub(super) async fn save(
     root: &Path,
     start: &Position,
 ) -> anyhow::Result<PathBuf> {
-    let pods = Api::namespaced(cluster.client.clone(), PLATFORM);
+    let pods = &start.pods;
     sleep(SDK_BATCH_DELAY).await;
-    check_ready_collector(&pods, start).await?;
+    check_ready_collector(pods, start).await?;
 
-    let marker = uuid::Uuid::new_v4().simple().to_string();
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_nanos()
-        .to_string();
-    let payload = json!({"resourceSpans": [{"scopeSpans": [{"spans": [{
-        "name": "journey capture complete",
-        "traceId": marker,
-        "spanId": &marker[16..],
-        "startTimeUnixNano": time,
-        "endTimeUnixNano": time,
-    }]}]}]})
-    .to_string();
+    let (marker, span) = new_span("journey capture complete")?;
+    post_spans(pods, &start.pod, &[span])
+        .await
+        .context("send the trace marker")?;
+
+    let path = root.join("traces.jsonl");
+    let mut file = BufWriter::new(File::create(&path)?);
+    timeout(
+        MARKER_DEADLINE,
+        read_through_marker(pods, start, &marker, &mut file, &cluster.observer_password),
+    )
+    .await
+    .with_context(|| format!("the trace marker did not appear within {MARKER_DEADLINE:?}"))??;
+    file.flush()?;
+    Ok(path)
+}
+
+pub(super) async fn post_spans(pods: &Api<Pod>, pod: &str, spans: &[Value]) -> anyhow::Result<()> {
+    let payload = json!({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}).to_string();
     exec(
-        &pods,
-        &start.pod,
+        pods,
+        pod,
         &reader(),
         [
             "wget",
@@ -76,18 +84,8 @@ pub(super) async fn save(
         ],
     )
     .await
-    .context("send the trace marker")?;
-
-    let path = root.join("traces.jsonl");
-    let mut file = BufWriter::new(File::create(&path)?);
-    timeout(
-        MARKER_DEADLINE,
-        read_through_marker(&pods, start, &marker, &mut file, &cluster.observer_password),
-    )
-    .await
-    .with_context(|| format!("the trace marker did not appear within {MARKER_DEADLINE:?}"))??;
-    file.flush()?;
-    Ok(path)
+    .context("post spans to the collector")?;
+    Ok(())
 }
 
 async fn read_through_marker(

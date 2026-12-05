@@ -250,7 +250,13 @@ The local collector uses debug export.
 
 <a id="collector-url-queries"></a>
 
-In every environment, the collector removes URL queries from `http.uri` and `url.full` on every span.
+In every environment, the collector removes the query from `http.uri` and `url.full` on every span.
+It removes the user name and password from `url.full`.
+It removes the query from the `uri` attribute of span events and log records.
+A host at debug level still writes the full URI to its own pod log.
+
+Put trace statements in separate, explicit context groups.
+A flat list that mixes span and span event contexts silently skips spans without events in collector version 0.166.0.
 
 Kubernetes and its operators own running resources. Helm owns release revisions.
 WAMN stores no generic installation-completion ConfigMaps and has no numbered resume steps.
@@ -353,7 +359,7 @@ wamn platform deploy platform-gcp.yaml
 ```
 
 The GCP collector uses its workload identity to export traces and logs to the telemetry bucket. It uses a persistent queue.
-The same [URL query removal rule](#collector-url-queries) applies on GCP.
+The collector applies the same rules on GCP. [Collector URL rules](#collector-url-queries)
 
 ## Application and schema operations
 

@@ -224,9 +224,20 @@ opentelemetry-collector:
     processors:
       transform:
         error_mode: propagate
+        # Keep contexts in separate groups. In the 2026-12-05 test of
+        # otel/opentelemetry-collector-contrib 0.166.0, a flat list with a spanevent
+        # path skipped spans without events and gave no warning.
         trace_statements:
-        - 'replace_pattern(span.attributes["http.uri"], "\\?.*$", "")'
-        - 'replace_pattern(span.attributes["url.full"], "\\?.*$", "")'
+        - context: span
+          statements:
+          - 'replace_pattern(span.attributes["http.uri"], "\\?.*$", "")'
+          - 'replace_pattern(span.attributes["url.full"], "\\?.*$", "")'
+          - 'replace_pattern(span.attributes["url.full"], "://[^/@]*@", "://")'
+        - context: spanevent
+          statements:
+          - 'replace_pattern(spanevent.attributes["uri"], "\\?.*$", "")'
+        log_statements:
+        - 'replace_pattern(log.attributes["uri"], "\\?.*$", "")'
     service:
       pipelines:
         traces:
@@ -240,6 +251,10 @@ opentelemetry-collector:
           exporters:
           - debug
         logs:
+          processors:
+          - memory_limiter
+          - transform
+          - batch
           exporters:
           - debug
 identity:
