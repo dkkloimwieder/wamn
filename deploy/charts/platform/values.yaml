@@ -221,9 +221,19 @@ opentelemetry-collector:
   config:
     exporters:
       debug: {}
+    processors:
+      transform:
+        error_mode: propagate
+        trace_statements:
+        - 'replace_pattern(span.attributes["http.uri"], "\\?.*$", "")'
+        - 'replace_pattern(span.attributes["url.full"], "\\?.*$", "")'
     service:
       pipelines:
         traces:
+          processors:
+          - memory_limiter
+          - transform
+          - batch
           exporters:
           - debug
         metrics:

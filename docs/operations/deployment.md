@@ -248,6 +248,10 @@ A decrease in the payload limit requires no active connections or stored message
 
 The local collector uses debug export.
 
+<a id="collector-url-queries"></a>
+
+In every environment, the collector removes URL queries from `http.uri` and `url.full` on every span.
+
 Kubernetes and its operators own running resources. Helm owns release revisions.
 WAMN stores no generic installation-completion ConfigMaps and has no numbered resume steps.
 SQLx records the system migrations that ran. Every apply runs pending migrations and reapplies system grants. [Apply order](#platform-database-initialization)
@@ -349,6 +353,7 @@ wamn platform deploy platform-gcp.yaml
 ```
 
 The GCP collector uses its workload identity to export traces and logs to the telemetry bucket. It uses a persistent queue.
+The same [URL query removal rule](#collector-url-queries) applies on GCP.
 
 ## Application and schema operations
 

@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, ensure};
@@ -38,7 +38,11 @@ pub(super) async fn position(cluster: &Cluster) -> anyhow::Result<Position> {
     Ok(start)
 }
 
-pub(super) async fn save(cluster: &Cluster, root: &Path, start: &Position) -> anyhow::Result<()> {
+pub(super) async fn save(
+    cluster: &Cluster,
+    root: &Path,
+    start: &Position,
+) -> anyhow::Result<PathBuf> {
     let pods = Api::namespaced(cluster.client.clone(), PLATFORM);
     sleep(SDK_BATCH_DELAY).await;
     check_ready_collector(&pods, start).await?;
@@ -74,14 +78,16 @@ pub(super) async fn save(cluster: &Cluster, root: &Path, start: &Position) -> an
     .await
     .context("send the trace marker")?;
 
-    let mut file = BufWriter::new(File::create(root.join("traces.jsonl"))?);
+    let path = root.join("traces.jsonl");
+    let mut file = BufWriter::new(File::create(&path)?);
     timeout(
         MARKER_DEADLINE,
         read_through_marker(&pods, start, &marker, &mut file, &cluster.observer_password),
     )
     .await
     .with_context(|| format!("the trace marker did not appear within {MARKER_DEADLINE:?}"))??;
-    Ok(file.flush()?)
+    file.flush()?;
+    Ok(path)
 }
 
 async fn read_through_marker(
@@ -138,7 +144,6 @@ async fn read_through_marker(
                     batch["resourceSpans"].is_array(),
                     "expected an OTLP trace batch"
                 );
-                strip_http_queries(&mut batch);
                 scrub_status(&mut batch, password);
                 serde_json::to_writer(&mut *file, &batch)?;
                 writeln!(file)?;
@@ -168,29 +173,6 @@ async fn read_through_marker(
             );
         }
         sleep(Duration::from_millis(250)).await;
-    }
-}
-
-fn strip_http_queries(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            for value in fields.values_mut() {
-                strip_http_queries(value);
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                strip_http_queries(value);
-            }
-        }
-        Value::String(uri) => {
-            if (uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with('/'))
-                && let Some(query) = uri.find('?')
-            {
-                uri.truncate(query);
-            }
-        }
-        _ => {}
     }
 }
 

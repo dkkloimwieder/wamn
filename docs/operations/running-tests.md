@@ -349,7 +349,8 @@ cargo xtask journey-cluster --chart <bundle>
 
 ### Kind smoke run
 
-After preflight and cluster setup, run the smoke and cross-org network cases.
+After preflight and cluster setup, set `WAMN_RESULTS` as shown in [Capture a run](#capture-a-run).
+Run the smoke and cross-org network cases.
 
 ```bash
 cargo test --locked -p wamn-journey-tests --test smoke -- --ignored
@@ -406,6 +407,7 @@ export WAMN_RESULTS="$(mktemp -d)"
 ```
 
 If `WAMN_RESULTS` is unset or empty, the suite skips capture.
+The web smoke journey fails if `WAMN_RESULTS` is unset or empty.
 If it names a directory, the suite creates a folder there for every passing or failing journey on kind.
 It captures traces and NATS diagnostics before cleanup.
 The file `traces.jsonl` contains one OTLP JSON batch per line.
@@ -418,8 +420,8 @@ The suite reads the file through the collector pod's `trace-reader` container.
 After the journey ends, the suite waits five seconds for the OpenTelemetry SDK batch delay.
 Then it sends a unique marker span to the collector through its loopback OTLP HTTP receiver.
 If the marker does not appear on a complete line within 30 seconds or the collector pod changes, capture fails.
-The suite removes the first `?` and all text after it from each URI string in the batch.
-It treats strings that start with `http://`, `https://`, or `/` as URIs.
+The collector removes URL queries from `http.uri` and `url.full` on every span.
+Capture keeps the URL attributes as the collector wrote them, subject to credential masking in the captured batch.
 Control worker Jobs export spans.
 The SQL Jobs for system, org, and environment provisioning, org activation and deactivation, and rollout listing export no spans.
 The first-owner invitation Job also exports no spans.

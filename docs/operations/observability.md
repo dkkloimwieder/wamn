@@ -3,6 +3,7 @@
 Hosts and services send telemetry only to `platform/otel-collector`, the single collector in each cluster.
 OTLP is the OpenTelemetry protocol.
 The collector receives spans from hosts, control, control operation Jobs, and identity. It also receives host logs.
+The collector applies the [URL query removal rule](deployment.md#collector-url-queries).
 On GCP, it writes the spans and logs to the bucket `gs://wamn-dev-otel`.
 Each gzip file contains one OTLP JSON batch. Object paths use UTC hours.
 

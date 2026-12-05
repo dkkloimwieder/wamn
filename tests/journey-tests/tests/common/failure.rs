@@ -31,9 +31,12 @@ tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
 }
 
+type TraceCheck = Box<dyn FnOnce(&Path) -> anyhow::Result<()> + Send>;
+
 #[derive(Default)]
 struct Capture {
     results: Option<PathBuf>,
+    trace_check: Option<TraceCheck>,
     errors: Vec<anyhow::Error>,
     started: Option<k8s_openapi::jiff::Timestamp>,
     orgs: BTreeSet<String>,
@@ -124,7 +127,14 @@ where
             let (traces, nats) = tokio::join!(
                 async {
                     if let Some(start) = &trace_start {
-                        collect("save traces", traces::save(cluster, root, start)).await
+                        collect("capture traces", async {
+                            let path = traces::save(cluster, root, start).await?;
+                            if !journey_failed && let Some(check) = capture.trace_check.take() {
+                                check(&path)?;
+                            }
+                            Ok(())
+                        })
+                        .await
                     } else {
                         Ok(())
                     }
@@ -177,6 +187,21 @@ where
         Ok(result) => result.and(cleanup_result).and(evidence),
         Err(payload) => resume_unwind(payload),
     }
+}
+
+/// Require trace capture and check the saved file after the journey body passes.
+pub(crate) fn check_saved_traces(
+    check: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    CAPTURE.with(|capture| {
+        let mut capture = capture.borrow_mut();
+        ensure!(
+            capture.results.is_some(),
+            "WAMN_RESULTS must name a writable result directory for this journey"
+        );
+        capture.trace_check = Some(Box::new(check));
+        Ok(())
+    })
 }
 
 pub(crate) async fn save_nats_before_outage(cluster: &Cluster) {

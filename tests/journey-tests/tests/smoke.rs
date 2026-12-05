@@ -4,12 +4,16 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{BufRead as _, BufReader},
+    path::Path,
     time::Duration,
 };
 
 use anyhow::{Context as _, ensure};
 use common::{
     Org,
+    failure::check_saved_traces,
     host::{self, FIXTURE, FIXTURE_PACKAGE},
     request::OtherEnv,
     run, service_account_can,
@@ -36,6 +40,8 @@ use wamn_routes::HostOperation;
 common::journey! {
     /// Serve the prod and preview app mounts and org control over trusted HTTPS.
     async fn the_owner_reaches_an_app_and_control_through_web() -> anyhow::Result<()> {
+        let request_path = "/widget/list";
+        check_saved_traces(move |file| check_trace_queries(file, request_path))?;
         let source = host::fixture();
         let env = Org::create().await?.apply(FIXTURE).await?;
         // Kind serves the route metadata without an object store.
@@ -67,8 +73,9 @@ common::journey! {
             &source,
             &format!("http://{preview_host}{preview_mount}api"),
         ).await?;
-        let prod_path = format!("{prod_mount}api/widget/list?selector=%7B%7D");
-        let preview_path = format!("{preview_mount}api/widget/list?selector=%7B%7D");
+        let widget_list = format!("{request_path}?selector=%7B%7D");
+        let prod_path = format!("{prod_mount}api{widget_list}");
+        let preview_path = format!("{preview_mount}api{widget_list}");
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
         let mut tls_address = outputs.web_address;
         tls_address.set_port(443);
@@ -145,6 +152,39 @@ common::journey! {
         assert_eq!(app.url, format!("https://{prod_host}{mount}"));
         Ok(())
     }
+}
+
+fn check_trace_queries(file: &Path, request_path: &str) -> anyhow::Result<()> {
+    let mut found_request = false;
+    for line in BufReader::new(File::open(file)?).lines() {
+        let batch: Value = serde_json::from_str(&line?).context("decode a captured trace batch")?;
+        let attributes = batch["resourceSpans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|resource| resource["scopeSpans"].as_array().into_iter().flatten())
+            .flat_map(|scope| scope["spans"].as_array().into_iter().flatten())
+            .flat_map(|span| span["attributes"].as_array().into_iter().flatten());
+        for attribute in attributes {
+            let Some(key @ ("http.uri" | "url.full")) = attribute["key"].as_str() else {
+                continue;
+            };
+            let value = attribute
+                .pointer("/value/stringValue")
+                .and_then(Value::as_str)
+                .with_context(|| format!("expected a string for span attribute {key}"))?;
+            ensure!(
+                !value.contains('?'),
+                "span attribute {key} contains a query"
+            );
+            found_request |= key == "http.uri" && value == request_path;
+        }
+    }
+    ensure!(
+        found_request,
+        "traces.jsonl has no span with http.uri {request_path}"
+    );
+    Ok(())
 }
 
 common::journey! {
