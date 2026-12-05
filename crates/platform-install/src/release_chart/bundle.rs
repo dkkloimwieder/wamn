@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
 
-use super::{PodRegistry, pod_registry_reference, registry_uses_http};
+use super::{PodRegistry, oci_chart_digest, pod_registry_reference, registry_uses_http};
 use crate::platform_registry::require_image_digest;
 
 /// A prepared platform chart validated before provider setup.
@@ -21,9 +21,15 @@ pub struct SelectedChart {
     pub version: String,
     values: Value,
     host: String,
+    digest: Option<wamn_digest::Digest>,
 }
 
 impl SelectedChart {
+    /// Return the digest when the chart was pulled by OCI reference.
+    pub fn digest(&self) -> Option<wamn_digest::Digest> {
+        self.digest
+    }
+
     /// Borrow the parsed chart defaults.
     pub fn values(&self) -> &Value {
         &self.values
@@ -68,11 +74,11 @@ pub async fn select(
     pod_registry: Option<&PodRegistry>,
 ) -> anyhow::Result<SelectedChart> {
     let reference = chart.to_str().context("chart reference must be UTF-8")?;
+    let digest = reference
+        .starts_with("oci://")
+        .then(|| oci_chart_digest(reference))
+        .transpose()?;
     let download = if let Some(oci_reference) = reference.strip_prefix("oci://") {
-        let (_, digest) = reference
-            .rsplit_once('@')
-            .context("chart requires an immutable digest")?;
-        digest.parse::<wamn_digest::Digest>()?;
         let directory = tempfile::tempdir()?;
         oci_reference.split_once('/').context("chart repository")?;
         let pull_reference = pod_registry_reference(reference, pod_registry);
@@ -163,6 +169,7 @@ pub async fn select(
         version,
         values,
         host,
+        digest,
     })
 }
 

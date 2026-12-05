@@ -20,7 +20,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde-saphyr.workspace = true
 tokio = { workspace = true, features = ["fs", "macros"] }
+uuid = { workspace = true, features = ["v4"] }
 wamn-digest.workspace = true
+wamn-identity-client.workspace = true
 wamn-identity-protocol.workspace = true
 wamn-postgres.workspace = true
 wamn-principal.workspace = true

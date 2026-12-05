@@ -96,10 +96,22 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
                 continue;
             };
             let test = format!("cargo test --manifest-path {manifest} -p {}", package.name);
-            println!(
-                "{manifest}\t{}\t{reason}\t{test}\t{test} -- --ignored",
-                package.name
-            );
+            let row = format!("{manifest}\t{}\t{reason}", package.name);
+            if package.name == "wamn-journey-tests" {
+                let mut targets: Vec<_> = package
+                    .targets
+                    .iter()
+                    .filter(|target| target.is_test())
+                    .map(|target| target.name.as_str())
+                    .collect();
+                targets.sort_unstable_by_key(|&name| (name != "rollout", name));
+                for target in targets {
+                    let command = format!("{test} --test {target}");
+                    println!("{row}\t{command}\t{command} -- --ignored");
+                }
+            } else {
+                println!("{row}\t{test}\t{test} -- --ignored");
+            }
         }
     }
     Ok(())

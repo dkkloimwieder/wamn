@@ -26,7 +26,8 @@ GRANT SELECT (principal_id, org, active), UPDATE (active)
 GRANT SELECT ON identity.project_authority_version TO wamn_apply;
 
 GRANT SELECT ON registry.env TO wamn_apply;
-GRANT UPDATE (disposable, target_id, readiness_budget_seconds, drain_bound_seconds, revocation_seconds)
+GRANT UPDATE (disposable, target_id, readiness_budget_seconds, drain_bound_seconds, revocation_seconds,
+              applied_bundle_digest)
     ON registry.env TO wamn_apply;
 
 GRANT USAGE ON SCHEMA provisioning TO wamn_apply;

@@ -89,7 +89,7 @@ The workspace is the one with the deepest directory that holds the file.
 So an unowned file under `apps/` selects the apps workspace, and other unowned files select the root workspace.
 A change set with no files prints nothing.
 
-The command prints one line for each selected package. The fields are separated by tabs:
+The command prints five tab-separated fields. It prints one line for most selected packages.
 
 1. the workspace manifest
 2. the package name
@@ -98,6 +98,8 @@ The command prints one line for each selected package. The fields are separated 
 5. the same command with `-- --ignored`
 
 Use the separate [kind procedure](#development-on-kind) for `wamn-journey-tests`.
+For that package, the command prints a separate line for each journey target, with `rollout` first.
+Cargo discovers the targets from `tests/journey-tests/tests`.
 Run `prepare-tests` before the printed commands.
 
 ## Test-database isolation
@@ -281,11 +283,20 @@ Run `prepare-tests` and load its new exports before each `installed_digest` run.
 Read stored results through a read-only login and a port-forward.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.
+Run `rollout` alone and first on that cluster.
+The test applies two environments, then runs rollout twice with the installed bundle.
 
 ```bash
-cargo xtask preflight
-cargo xtask journey-cluster
-cargo test -p wamn-journey-tests -- --ignored
+cargo xtask preflight --chart <bundle>
+cargo xtask journey-cluster --chart <bundle>
+cargo test -p wamn-journey-tests --test rollout -- --ignored
+```
+
+After `rollout` passes, run each remaining journey target separately.
+Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
+
+```bash
+cargo test -p wamn-journey-tests --test <name> -- --ignored
 ```
 
 `cargo xtask preflight` checks the charts before a platform deploy.
@@ -408,12 +419,14 @@ Set `WAMN_RESULTS` before running the journey tests.
 On failure, the test saves the collector's pod logs under `platform/pods/` in the test's result directory.
 You can change the result directory between runs on the same kind cluster.
 Pass the path of an existing bundle to reuse its images.
+Use a fresh cluster for the sequence below.
 
 ```bash
 cargo xtask journey-cluster --chart <bundle>
-cargo test --locked -p wamn-journey-tests -- --ignored
+cargo test --locked -p wamn-journey-tests --test rollout -- --ignored
 ```
 
+After `rollout` passes, run each remaining target with `--locked --test <name>` as above.
 Keep the source unchanged while a command runs.
 Keep credentials in private files and out of shared output.
 [Result interpretation](../testing/evidence.md) defines passes, failures and unexecuted cases.

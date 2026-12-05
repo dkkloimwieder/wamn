@@ -18,6 +18,8 @@ use wamn_platform_install::{
 pub enum ProductPlatformCommand {
     /// Install or upgrade the shared Kubernetes platform.
     Deploy(DeployArgs),
+    /// Apply the installed platform bundle to all active environments.
+    Rollout,
 }
 
 #[derive(Debug, Args)]
@@ -42,8 +44,16 @@ pub async fn run_product(
     command: ProductPlatformCommand,
     registry_auth_file: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let ProductPlatformCommand::Deploy(args) = command;
-    interruptible(pin!(deploy(&args, registry_auth_file)), None).await
+    match command {
+        ProductPlatformCommand::Deploy(args) => {
+            interruptible(pin!(deploy(&args, registry_auth_file)), None).await
+        }
+        ProductPlatformCommand::Rollout => {
+            let ca_paths = crate::package_verbs::registry_ca_paths();
+            let rollout = wamn_platform_install::rollout::run(registry_auth_file, &ca_paths);
+            interruptible(pin!(rollout), None).await
+        }
+    }
 }
 
 async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {

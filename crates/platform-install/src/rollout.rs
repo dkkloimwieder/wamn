@@ -1,0 +1,214 @@
+//! Roll out the installed platform bundle to active environments.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, ensure};
+use serde::{Deserialize, Serialize};
+use wamn_digest::Digest;
+use wamn_kubernetes::{Target, job};
+use wamn_postgres::database::ConnectionConfig;
+use wamn_registry::{EnvName, OrgId};
+
+use crate::{
+    env_install,
+    org::{self, control_image},
+    org_install::{
+        DEADLINE, ENV_SQL_COMPONENT, ENV_SQL_RESULT_PATH, OrgInstaller, PLATFORM,
+        platform_sql_result_job, provisioning_inputs,
+    },
+    provision_system::connect_system_database,
+};
+
+// Names are ASCII and at most 40 bytes each. With a 71-byte digest and a false prod value,
+// one row is at most 210 bytes. With brackets and commas, 19 rows use at most 4010 bytes.
+const PAGE_SIZE: usize = 19;
+const TERMINATION_MESSAGE_LIMIT: usize = 4096;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Environment {
+    org: OrgId,
+    env: EnvName,
+    prod: bool,
+    applied_bundle_digest: Option<Digest>,
+}
+
+impl Environment {
+    fn is_current(&self, digest: Digest) -> bool {
+        self.applied_bundle_digest == Some(digest)
+    }
+}
+
+fn next_cursor(page: &[Environment]) -> Option<(OrgId, EnvName)> {
+    page.last()
+        .filter(|_| page.len() == PAGE_SIZE)
+        .map(|row| (row.org.clone(), row.env.clone()))
+}
+
+/// Update the org releases and their active environments from the pinned platform bundle.
+///
+/// # Errors
+/// Returns the first SQL Job, org install, or environment creation error.
+pub async fn run(
+    registry_auth_file: Option<&Path>,
+    registry_ca_paths: &[PathBuf],
+) -> anyhow::Result<()> {
+    let target = Target::developer(PLATFORM).await?;
+    let inputs = provisioning_inputs(&target).await?;
+    let bundle = env_install::select_bundle(&inputs, registry_auth_file, registry_ca_paths).await?;
+    let digest = bundle
+        .digest()
+        .context("the platform bundle has no OCI digest")?;
+    let installer = OrgInstaller::from_bundle(target.clone(), &bundle);
+    let image = control_image(&inputs.values["data"])?;
+
+    let mut cursor = None;
+    let mut installed = None;
+    loop {
+        let page = read_page(&target, image, &inputs.database, cursor.as_ref()).await?;
+        let next = next_cursor(&page);
+        for row in page {
+            if installed.as_ref() != Some(&row.org) {
+                org::install(&row.org, &installer, &inputs)
+                    .await
+                    .with_context(|| format!("install org {}", row.org))?;
+                installed = Some(row.org.clone());
+            }
+            if row.is_current(digest) {
+                println!("skipped {}/{}", row.org, row.env);
+                continue;
+            }
+            env_install::create_in(&target, &inputs, &bundle, &row.org, &row.env, row.prod)
+                .await
+                .with_context(|| format!("refresh env {}/{}", row.org, row.env))?;
+        }
+        let Some(next) = next else {
+            return Ok(());
+        };
+        cursor = Some(next);
+    }
+}
+
+async fn read_page(
+    target: &Target,
+    image: &str,
+    database: &ConnectionConfig,
+    after: Option<&(OrgId, EnvName)>,
+) -> anyhow::Result<Vec<Environment>> {
+    let mut args = vec!["list-rollout-envs"];
+    if let Some((org, env)) = after {
+        args.extend(["--after-org", org.as_str(), "--after-env", env.as_str()]);
+    }
+    let manifest = platform_sql_result_job(ENV_SQL_COMPONENT, image, database, &args, None);
+    let result = job::run_with_termination_message(target, &manifest, DEADLINE)
+        .await
+        .context("list active environments in the platform SQL Job")?;
+    serde_json::from_str(&result).context("decode the rollout page")
+}
+
+/// Write a page of active environments in active orgs to the SQL Job termination message.
+///
+/// # Errors
+/// Returns an error if the database read, page encoding, or result write fails.
+pub async fn list_in_cluster(
+    database: &str,
+    after: Option<(&OrgId, &EnvName)>,
+) -> anyhow::Result<()> {
+    let mut connection = connect_system_database(database).await?;
+    let (org, env) = after.unzip();
+    let rows = sqlx::query_as::<_, (String, String, bool, Option<String>)>(
+        "SELECT e.org, e.env, e.prod,
+                CASE WHEN EXISTS (
+                    SELECT FROM registry.project_env p
+                     WHERE p.org=e.org AND p.env=e.env AND p.active AND p.applied IS NOT NULL
+                ) THEN e.applied_bundle_digest END
+           FROM registry.env e JOIN registry.org o ON o.id = e.org
+          WHERE e.active AND o.active AND ($1::text IS NULL OR (e.org, e.env) > ($1, $2::text))
+          ORDER BY e.org, e.env LIMIT $3",
+    )
+    .bind(org.map(OrgId::as_str))
+    .bind(env.map(EnvName::as_str))
+    .bind(i64::try_from(PAGE_SIZE)?)
+    .fetch_all(&mut connection)
+    .await?;
+    let page = rows
+        .into_iter()
+        .map(|(org, env, prod, digest)| {
+            Ok(Environment {
+                org: org.parse()?,
+                env: env.parse()?,
+                prod,
+                applied_bundle_digest: digest.map(|digest| digest.parse()).transpose()?,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let result = encode_page(&page)?;
+    tokio::fs::write(ENV_SQL_RESULT_PATH, result)
+        .await
+        .context("publish the rollout page")
+}
+
+fn encode_page(page: &[Environment]) -> anyhow::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(page)?;
+    ensure!(
+        bytes.len() <= TERMINATION_MESSAGE_LIMIT,
+        "the rollout page exceeds the Kubernetes termination message limit"
+    );
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Environment, PAGE_SIZE, TERMINATION_MESSAGE_LIMIT, encode_page, next_cursor};
+
+    #[test]
+    fn full_rollout_page_continues_after_its_last_coordinate() {
+        let rows: Vec<_> = (0..PAGE_SIZE)
+            .map(|index| Environment {
+                org: "shop".parse().unwrap(),
+                env: format!("preview-{index:02}").parse().unwrap(),
+                prod: false,
+                applied_bundle_digest: None,
+            })
+            .collect();
+        assert_eq!(next_cursor(&[]), None);
+        assert_eq!(next_cursor(&rows[..PAGE_SIZE - 1]), None);
+        let last = rows.last().unwrap();
+        assert_eq!(
+            next_cursor(&rows),
+            Some((last.org.clone(), last.env.clone()))
+        );
+    }
+
+    #[test]
+    fn largest_rollout_page_fits_in_the_termination_message() {
+        let rows: Vec<_> = (0..PAGE_SIZE)
+            .map(|index| Environment {
+                org: "o".repeat(40).parse().unwrap(),
+                env: format!("{}{index:02}", "e".repeat(38)).parse().unwrap(),
+                prod: false,
+                applied_bundle_digest: Some([0xff; 32].into()),
+            })
+            .collect();
+        let encoded = encode_page(&rows).unwrap();
+        assert!(encoded.len() <= TERMINATION_MESSAGE_LIMIT);
+        let decoded: Vec<Environment> = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(next_cursor(&decoded), next_cursor(&rows));
+    }
+
+    #[test]
+    fn rollout_skips_only_the_current_digest() {
+        let mut row = Environment {
+            org: "shop".parse().unwrap(),
+            env: "prod".parse().unwrap(),
+            prod: true,
+            applied_bundle_digest: None,
+        };
+        let current = [0x42; 32].into();
+        assert!(!row.is_current(current));
+        row.applied_bundle_digest = Some([0x41; 32].into());
+        assert!(!row.is_current(current));
+        row.applied_bundle_digest = Some(current);
+        assert!(row.is_current(current));
+    }
+}

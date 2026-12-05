@@ -4,14 +4,14 @@ use anyhow::Context as _;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use std::fmt;
 use wamn_kubernetes_client::client::KubernetesApi;
-use wamn_principal::PlatformComponent;
+use wamn_postgres::advisory_lock::wait_env_lock;
 use wamn_registry::{EnvName, OrgId};
 use wamn_role::LoginName;
 
 use crate::{
     env_install::EnvSettings,
     org_install::{PLATFORM, PROVISION_JOB},
-    platform_event::{Command, EventType, Outcome, record},
+    platform_event::{EventType, Outcome, provisioning_command, record},
     provision_system::connect_system_database,
 };
 
@@ -40,22 +40,7 @@ pub async fn provision_org(
     let mut connection = connect_system_database(database)
         .await
         .context("connect to the system database for org provisioning")?;
-    let (id, principal_id): (sqlx::types::Uuid, sqlx::types::Uuid) =
-        sqlx::query_as("SELECT uuidv7(), wamn_authority.platform_principal($1)")
-            .bind(PlatformComponent::Provisioning.principal_name())
-            .fetch_one(&mut connection)
-            .await
-            .context("allocate the org provisioning command ID and resolve its principal")?;
-    let command = Command {
-        id,
-        event_type: EventType::OrgCreate,
-        principal_id: principal_id.into(),
-        env: None,
-        project: None,
-        app: None,
-        package_digest: None,
-        helm_revision: None,
-    };
+    let command = provisioning_command(&mut connection, EventType::OrgCreate, None, None).await?;
     let job = Some((PLATFORM, PROVISION_JOB));
     record(&mut connection, org, &command, Outcome::Started, job).await?;
     let result = match setup {
@@ -245,9 +230,13 @@ pub(crate) async fn record_env(
     prod: bool,
     default_cpu_millicores: Option<i64>,
 ) -> anyhow::Result<(LoginName, EnvSettings)> {
+    wait_env_lock(connection, org, env)
+        .await
+        .with_context(|| format!("lock environment {org}/{env} for provisioning"))?;
     let mut transaction =
         wamn_postgres::provisioning_transaction::provisioning_transaction(connection).await?;
     let result = provision_env(&mut transaction, org, env, prod, default_cpu_millicores).await?;
+    crate::env_install::record_applied_bundle(&mut transaction, org, env, None).await?;
     transaction
         .commit()
         .await
@@ -306,6 +295,22 @@ async fn provision_env(
             quota,
         },
     ))
+}
+
+pub(crate) async fn has_applied_projects(
+    connection: &mut sqlx::PgConnection,
+    org: &OrgId,
+    env: &EnvName,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM registry.project_env WHERE org=$1 AND env=$2 AND active AND applied IS NOT NULL
+        )",
+    )
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .fetch_one(connection)
+    .await
 }
 
 fn login_password() -> anyhow::Result<String> {

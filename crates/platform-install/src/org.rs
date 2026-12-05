@@ -9,7 +9,7 @@ use wamn_registry::{OrgId, name};
 
 use crate::org_install::OrgInstaller;
 use crate::provision_org::{CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT, SQL_ACCOUNT};
-use crate::release_chart::{PodRegistry, pod_registry_reference};
+use crate::release_chart::{PodRegistry, oci_chart_digest, pod_registry_reference};
 use wamn_postgres::database::ConnectionConfig;
 
 /// The ConfigMap with the public system database CA in each org and env namespace.
@@ -65,23 +65,39 @@ pub struct OrgInputs {
 /// Install the org release, provision its logins, wait for kind TLS, then invite its owner.
 pub async fn create(org: &OrgId, owner: &str, installation: &OrgInstaller) -> anyhow::Result<()> {
     wamn_principal::require_email(owner)?;
+    let inputs = installation.inputs().await?;
+    install(org, installation, &inputs).await?;
+    installation
+        .invite_owner(org, control_image(&inputs.values["data"])?, owner)
+        .await
+}
+
+/// Install the org release and provision its logins without sending an invitation.
+///
+/// # Errors
+/// Returns an error if the inputs are invalid or a cluster operation fails.
+pub async fn install(
+    org: &OrgId,
+    installation: &OrgInstaller,
+    inputs: &OrgInputs,
+) -> anyhow::Result<()> {
     let OrgInputs {
         values: inputs,
         database,
         api_server,
-    } = installation.inputs().await?;
+    } = inputs;
     let inputs = &inputs["data"];
     let image = control_image(inputs)?;
     let provider = Provider::from_inputs(inputs)?;
-    let values = org_values(inputs, provider, &database, org, &api_server)?;
+    let values = org_values(inputs, provider, database, org, api_server)?;
     installation.install_release(org, &values).await?;
-    let job_uid = installation.provision_logins(org, image, &database).await?;
+    let job_uid = installation.provision_logins(org, image, database).await?;
     installation.wait_for_trust(org).await?;
     installation.reload_control(org, &values, &job_uid).await?;
     if provider == Provider::Kind {
         installation.wait_for_public_certificate(org).await?;
     }
-    installation.invite_owner(org, image, owner).await
+    Ok(())
 }
 
 pub(crate) fn control_image(inputs: &Value) -> anyhow::Result<&str> {
@@ -103,14 +119,7 @@ pub fn org_values(
 ) -> anyhow::Result<Value> {
     let image = field(inputs, "controlImage")?;
     let app_chart = field(inputs, "appChart")?;
-    let (_, digest) = app_chart
-        .strip_prefix("oci://")
-        .and_then(|reference| reference.rsplit_once('@'))
-        .filter(|(repository, _)| !repository.is_empty())
-        .context("pin appChart in the platform release to an OCI chart digest")?;
-    digest
-        .parse::<wamn_digest::Digest>()
-        .context("invalid appChart digest in the platform release")?;
+    oci_chart_digest(app_chart).context("read the platform release's appChart digest")?;
     let registry = field(inputs, "registry")?;
     let pod_registry = provider.pod_registry(inputs)?;
     let registry_egress = registry_destinations(inputs)?;

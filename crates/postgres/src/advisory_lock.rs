@@ -1,5 +1,7 @@
 //! Session advisory locks shared by database clients.
 
+use std::time::Duration;
+
 use sqlx::PgConnection;
 use wamn_registry::{EnvName, OrgId};
 
@@ -17,6 +19,21 @@ pub async fn try_env_lock(
         .bind(env.as_str())
         .fetch_one(connection)
         .await
+}
+
+/// Wait for the environment lock and hold it on the caller's session.
+///
+/// # Errors
+/// Returns an error if the database cannot attempt the lock.
+pub async fn wait_env_lock(
+    connection: &mut PgConnection,
+    org: &OrgId,
+    env: &EnvName,
+) -> Result<(), sqlx::Error> {
+    while !try_env_lock(connection, org, env).await? {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// Release all advisory locks on the caller's database session.

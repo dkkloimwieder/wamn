@@ -46,6 +46,7 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
     };
     let job = ("worker-namespace", "op-fixture");
     record(&mut control, &org, &command, Outcome::Started, None).await?;
+    record(&mut worker, &org, &command, Outcome::Started, Some(job)).await?;
     record(
         &mut worker,
         &org,
@@ -54,14 +55,17 @@ async fn a_platform_command_keeps_two_immutable_events() -> anyhow::Result<()> {
         Some(job),
     )
     .await?;
-    record(
-        &mut worker,
-        &org,
-        &command,
-        Outcome::Failed("A retried result."),
-        Some(job),
-    )
-    .await?;
+    let duplicate = record(&mut worker, &org, &command, Outcome::Succeeded, Some(job))
+        .await
+        .expect_err("a second command result must fail");
+    assert_eq!(
+        duplicate
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(sqlx::error::DatabaseError::code)
+            .as_deref(),
+        Some("23505")
+    );
 
     let mut observer = database::observer(&postgres, SYSTEM_DATABASE).await?;
     let events = sqlx::query_as::<

@@ -136,7 +136,7 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
 - Connection responses (E5.1, `6d0bdcd6d`). `services/control/src/control_route/integration.rs::summary` constructs the wire `ConnectionSummary`.
 - Connection parameter schemas. E5.2 (`1958ec397`) made the `api_key`, `oauth2_client_credentials`, `oauth2_authorization_code`, and `aws_sigv4` schemas reject undeclared fields.
 - System schema migrations. Closed in A2 (`f1959dbaf`). SQLx tracks separate sequences for the system and project databases.
-- A fleet rollout command (Epic 7), run after `wamn platform deploy`. It applies every org and environment again, records each environment's bundle digest, and can resume.
+- Fleet rollout (Epic 7), done. Run `wamn platform rollout` after `wamn platform deploy`. It installs orgs with active environments and uses the recorded bundle digests to resume.
 - NATS as a cluster of 3 with three-replica streams (Epic 7). The Epic 15 NATS outage showed that web lost the application endpoint until the operator placed the application again (`8fe6959fd`).
 - A PriorityClass for production environments (Epic 7).
 - Readiness probes for control, which needs a health route, and for the CDC reader, which needs a check that its replication session is open (Epic 7).

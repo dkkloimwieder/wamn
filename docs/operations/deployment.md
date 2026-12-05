@@ -16,7 +16,20 @@ Use `--only platform` for the shared platform workloads on an existing infrastru
 The system SQL Job requires `credential_root` in `database.json` in the `wamn-system-sql` ConfigMap.
 If the field is missing, upgrade infrastructure with `--only infrastructure` from the same bundle before the platform upgrade.
 Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
-Use `wamn env apply` to roll out a host image.
+
+After a platform upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
+The command installs each active org with an active environment without sending another owner invitation.
+It brings each of those environments to the chart bundle pinned by the platform.
+The command prints `skipped <org>/<env>` for environments that meet both skip conditions.
+The stored digest must match the current `appChart` digest, and the environment must have active projects with applied settings.
+A platform upgrade changes the current `appChart` digest. The rollout refreshes environments that have an older digest and applied project settings.
+For an environment without applied projects, every rollout runs `wamn env create` again.
+Both `wamn env create` and `wamn env apply` clear the stored digest. Only a standalone `env.refresh` Job sets it.
+If a step fails, the command reports the first error and stops.
+Fix the error and run `wamn platform rollout` again to continue.
+The command reads active environments in active orgs in org and environment order.
+Each SQL Job returns up to 19 rows, at most 4,010 bytes of the 4,096-byte termination message.
+Each page starts after the last org and environment pair from the previous page.
 
 Set `registryEgress` to the registry's CIDR blocks and TCP ports. If the list is empty, the command uses the IP address and port from `registryEndpoint`.
 The platform install requires one of these inputs and records the resolved list in `wamn-org-inputs`.
@@ -186,6 +199,7 @@ Set `prod: true` in the environment file to mark the environment as prod. An org
 Before the first apply, run `wamn env create --env env.yaml` with the admin kubeconfig.
 The first commit of the environment fixes this value in `registry.env.prod`.
 The command checks that the names fit and commits the env and quota through a SQL Job in `platform`.
+The same Job clears the recorded bundle digest before the command upgrades the environment boundary.
 The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
 The chart adopts the workload namespace and creates the environment Helm storage namespace.
 It adds `wamn.dev/prod=true` to the prod workload namespace.
@@ -194,6 +208,12 @@ The chart also prepares the NATS user Secrets. The worker fills the host credent
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
+The command also brings the environment to the current platform release.
+If the environment has applied projects, the command starts an environment refresh Job and waits for its result.
+The worker upgrades the project and host releases from the registry and runs pending platform project migrations.
+The worker keeps application configuration and deployed application releases.
+On success, the worker records the bundle digest and the refresh result in one transaction.
+If the refresh Job fails, `wamn env create` fails with its error.
 Control reads the environment OAuth key for authorize and callback.
 If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
 If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
@@ -454,14 +474,18 @@ The kstatus watcher retains `list` and `watch` on the non-Secret kinds that envi
 
 `wamn env apply --env env.yaml` holds one environment lock.
 The worker requires a provisioned environment with the same `prod` value as the file.
+The worker clears the recorded bundle digest before it changes any resources.
 The worker reserves the selected projects and asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
 Before it applies the project chart, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
 The reader mounts only that key as `user.creds`.
 The worker upgrades each project chart and runs its SQL in file order.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
-After the last project succeeds, the worker stages the three timing settings in the registry and upgrades the environment chart with `--wait=watcher`, using the stored drain bound.
-The worker commits the settings and, on a full apply, removes unused connection pins after Helm succeeds.
-A failed apply keeps the previous environment timing settings. If a project fails, the worker stops and names it. Fix the error and run the command again to continue.
+After the last project succeeds, the worker refreshes all active projects with applied settings.
+It then uses the file's drain bound to upgrade the host.
+After the Helm upgrade succeeds, the worker commits the timing settings.
+On a full apply, the same transaction removes unused connection pins.
+Only a standalone environment refresh Job records the bundle digest.
+If an earlier project configuration step fails, the worker stops and names the project. Fix the error and run the command again.
 New projects later in the file stay reserved without applied configuration.
 An omitted project schema mode follows the environment's disposable setting.
 To allow schema reset, set `disposable: true` in the environment file.
@@ -533,7 +557,8 @@ The worker starts the Helm upgrade only if at least 120 seconds remain in the Jo
 The upgrade and readiness check share at most half of the remaining time. The worker reserves time for recovery and for reporting the result.
 Helm uses the upgrade timeout for its own rollback.
 The worker sets a separate process deadline that allows time for Helm to start, upgrade, roll back, and exit.
-Environment apply refuses unfinished runs in the selected application.
+Configure checks for unfinished runs during its project steps.
+Environment refresh upgrades project releases and applies platform migrations while runs are active.
 When the env file omits an app, `wamn env apply` stops its release and marks the app inactive.
 The app keeps its data. Add it back to the file and apply again to reactivate it.
 Run `wamn deploy` to serve the app again.

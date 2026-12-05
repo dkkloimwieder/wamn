@@ -64,8 +64,22 @@ impl OrgInstaller {
         Ok(())
     }
 
-    pub(crate) async fn inputs(&self) -> anyhow::Result<OrgInputs> {
+    /// Read the platform inputs used to install an org.
+    ///
+    /// # Errors
+    /// Returns an error if the cluster inputs are unavailable or invalid.
+    pub async fn inputs(&self) -> anyhow::Result<OrgInputs> {
         provisioning_inputs(&self.target).await
+    }
+
+    pub(crate) fn from_bundle(
+        target: Target,
+        bundle: &crate::release_chart::bundle::SelectedChart,
+    ) -> Self {
+        Self {
+            chart: bundle.directory().join("platform/org"),
+            target,
+        }
     }
 
     pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
@@ -241,15 +255,32 @@ pub fn env_provision_job(
     if prod {
         args.push("--prod");
     }
-    let mut job = platform_sql_job(ENV_SQL_COMPONENT, image, database, &args);
+    let account = match step {
+        EnvSqlStep::Record => None,
+        EnvSqlStep::PublishWorker => Some(env_sql_account(&name::env_key(org, env))),
+    };
+    platform_sql_result_job(
+        ENV_SQL_COMPONENT,
+        image,
+        database,
+        &args,
+        account.as_deref(),
+    )
+}
+
+pub(crate) fn platform_sql_result_job(
+    component: &str,
+    image: &str,
+    database: &ConnectionConfig,
+    args: &[&str],
+    account: Option<&str>,
+) -> Value {
+    let mut job = platform_sql_job(component, image, database, args);
     job["metadata"]["namespace"] = PLATFORM.into();
     let spec = &mut job["spec"]["template"]["spec"];
-    spec["serviceAccountName"] = match step {
-        EnvSqlStep::Record => "default".into(),
-        EnvSqlStep::PublishWorker => env_sql_account(&name::env_key(org, env)).into(),
-    };
+    spec["serviceAccountName"] = account.unwrap_or("default").into();
     spec["containers"][0]["terminationMessagePath"] = ENV_SQL_RESULT_PATH.into();
-    spec["automountServiceAccountToken"] = matches!(step, EnvSqlStep::PublishWorker).into();
+    spec["automountServiceAccountToken"] = account.is_some().into();
     job
 }
 
@@ -259,7 +290,7 @@ fn sql_job(org: &OrgId, image: &str, database: &ConnectionConfig, verb: &str) ->
     job
 }
 
-fn platform_sql_job(
+pub(crate) fn platform_sql_job(
     component: &str,
     image: &str,
     database: &ConnectionConfig,

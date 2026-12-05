@@ -7,12 +7,14 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+use wamn_digest::Digest;
 use wamn_identity_protocol::nats::ENV_USERS;
 use wamn_kubernetes::deployment_components::{
     POSTGRES_SETTINGS_CONFIG_MAP, POSTGRES_SETTINGS_KEY, PostgresSettings,
 };
 use wamn_kubernetes::{Target, env_resources, helm, job};
 use wamn_kubernetes_client::client::KubernetesApi;
+use wamn_postgres::advisory_lock::wait_env_lock;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
@@ -23,10 +25,11 @@ use crate::{
     },
     platform_database::lock_env_login,
     provision_org::{
-        APPLY_SECRET, OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, create_env_worker_login, record_env,
+        APPLY_SECRET, OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, create_env_worker_login,
+        has_applied_projects, record_env,
     },
     provision_system::connect_system_database,
-    release_chart::bundle,
+    release_chart::bundle::{self, SelectedChart},
 };
 
 /// The ServiceAccount used for environment-wide Jobs.
@@ -34,6 +37,28 @@ pub use wamn_registry::name::ENV_WORKER_ACCOUNT as ENV_ACCOUNT;
 
 /// Optional file in the platform SQL Job's mounted ConfigMap.
 pub const ENV_DEFAULT_CPU_MILLICORES_FILE: &str = "env-default-cpu-millicores";
+
+/// Set or clear the applied bundle in the caller's provisioning transaction.
+///
+/// # Errors
+/// Returns an error if the environment is missing or the update fails.
+pub async fn record_applied_bundle(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &OrgId,
+    env: &EnvName,
+    digest: Option<Digest>,
+) -> anyhow::Result<()> {
+    sqlx::query_scalar::<_, i32>(
+        "UPDATE registry.env SET applied_bundle_digest=$3 WHERE org=$1 AND env=$2 RETURNING 1",
+    )
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .bind(digest.map(|digest| digest.to_string()))
+    .fetch_one(&mut **transaction)
+    .await
+    .with_context(|| format!("record the applied bundle for {org}/{env}"))?;
+    Ok(())
+}
 
 /// Provision the env mapping, quota, worker login and Kubernetes boundary.
 ///
@@ -47,13 +72,42 @@ pub async fn create(
     registry_auth_file: Option<&Path>,
     registry_ca_paths: &[PathBuf],
 ) -> anyhow::Result<()> {
-    validate_names(org, env)?;
     let target = Target::developer(PLATFORM).await?;
+    let inputs = provisioning_inputs(&target).await?;
+    let bundle = select_bundle(&inputs, registry_auth_file, registry_ca_paths).await?;
+    create_in(&target, &inputs, &bundle, org, env, prod).await
+}
+
+pub(crate) async fn select_bundle(
+    inputs: &OrgInputs,
+    registry_auth_file: Option<&Path>,
+    registry_ca_paths: &[PathBuf],
+) -> anyhow::Result<SelectedChart> {
+    let chart_reference = field(&inputs.values["data"], "appChart")?;
+    bundle::select(
+        Path::new(chart_reference),
+        registry_auth_file,
+        registry_ca_paths,
+        None,
+    )
+    .await
+    .context("load the platform's pinned chart bundle")
+}
+
+pub(crate) async fn create_in(
+    target: &Target,
+    inputs: &OrgInputs,
+    bundle: &SelectedChart,
+    org: &OrgId,
+    env: &EnvName,
+    prod: bool,
+) -> anyhow::Result<()> {
+    validate_names(org, env)?;
     let OrgInputs {
         values,
         database,
         api_server,
-    } = provisioning_inputs(&target).await?;
+    } = inputs;
     let inputs = &values["data"];
     let provider = Provider::from_inputs(inputs)?;
     ensure!(
@@ -78,22 +132,16 @@ pub async fn create(
             "operator OAuth Secret {namespace}/{OAUTH_SECRET} needs a 32-byte key"
         );
     }
-    let mut values = chart_inputs(org, env, inputs, &database, &api_server)?;
-    let chart_reference = field(inputs, "appChart")?;
-    let bundle = bundle::select(
-        Path::new(chart_reference),
-        registry_auth_file,
-        registry_ca_paths,
-        None,
-    )
-    .await
-    .context("load the platform's pinned chart bundle")?;
+    let mut values = chart_inputs(org, env, inputs, database, api_server)?;
     let chart = bundle.directory().join("platform/env-boundary");
     let image = control_image(inputs)?;
-    let sql_job = env_provision_job(org, env, prod, image, &database, EnvSqlStep::Record);
-    let (committed, login) = run_sql_job(&target, &sql_job)
+    let sql_job = env_provision_job(org, env, prod, image, database, EnvSqlStep::Record);
+    let EnvSqlResult::Recorded(committed, login) = run_sql_job(target, &sql_job)
         .await
-        .with_context(|| format!("provision env {org}/{env} in the platform SQL Job"))?;
+        .with_context(|| format!("provision env {org}/{env} in the platform SQL Job"))?
+    else {
+        bail!("expected the env record Job result");
+    };
     let namespace = namespace.as_str();
     async {
         set_chart_settings(&mut values, &committed, &login)?;
@@ -102,10 +150,10 @@ pub async fn create(
         serde_json::to_writer(values_file.as_file(), &values).context("write env chart values")?;
         let storage = helm::org_release_namespace(org.as_str());
         let release = boundary_release(env);
-        helm::recover_pending(&target, &storage, &release, helm::Wait::None).await?;
+        helm::recover_pending(target, &storage, &release, helm::Wait::None).await?;
         // Helm records a pending release before it changes the boundary.
         helm::upgrade(
-            &target,
+            target,
             &storage,
             &chart,
             &release,
@@ -114,33 +162,34 @@ pub async fn create(
             helm::Install::ExistingNamespace,
         )
         .await?;
+        crate::org_install::wait_for_trust(target, namespace).await?;
         let worker_job = env_provision_job(
             org,
             env,
             committed.prod,
             image,
-            &database,
+            database,
             EnvSqlStep::PublishWorker,
         );
-        run_sql_job(&target, &worker_job).await?;
-        crate::org_install::wait_for_trust(&target, namespace).await
+        let EnvSqlResult::WorkerPublished { has_applied_projects } =
+            run_sql_job(target, &worker_job).await?
+        else {
+            bail!("expected the worker login publication Job result");
+        };
+        if has_applied_projects {
+            crate::worker_job::refresh_env(target, image, org, env).await?;
+        }
+        Ok::<(), anyhow::Error>(())
     }
     .await
-    .with_context(|| {
-        format!(
-            "env {org}/{env} is recorded. Run wamn env create again with the same environment file"
-        )
-    })
+    .with_context(|| format!("env {org}/{env} is recorded. Run env create again to continue"))
 }
 
-async fn run_sql_job(
-    target: &Target,
-    manifest: &Value,
-) -> anyhow::Result<(EnvSettings, wamn_role::LoginName)> {
+async fn run_sql_job(target: &Target, manifest: &Value) -> anyhow::Result<EnvSqlResult> {
     let result = job::run_with_termination_message(target, manifest, DEADLINE).await?;
     match serde_json::from_str(&result).context("decode the env provisioning result")? {
-        EnvSqlResult::Committed(settings, login) => Ok((settings, login)),
         EnvSqlResult::Refused(message) => bail!("{message}"),
+        result => Ok(result),
     }
 }
 
@@ -310,15 +359,16 @@ pub async fn provision_in_cluster(
     validate_names(org, env)?;
     let mut connection = connect_system_database(database).await?;
     let result = match step {
-        EnvSqlStep::Record => {
-            record_env(&mut connection, org, env, prod, default_cpu_millicores).await
-        }
+        EnvSqlStep::Record => record_env(&mut connection, org, env, prod, default_cpu_millicores)
+            .await
+            .map(|(login, settings)| EnvSqlResult::Recorded(settings, login)),
         EnvSqlStep::PublishWorker => {
             publish_worker(&mut connection, org, env, prod, default_cpu_millicores).await
+                .map(|has_applied_projects| EnvSqlResult::WorkerPublished { has_applied_projects })
         }
     };
     let result = match result {
-        Ok((login, settings)) => EnvSqlResult::Committed(settings, login),
+        Ok(result) => result,
         Err(error) => match error
             .downcast_ref::<sqlx::Error>()
             .and_then(sqlx::Error::as_database_error)
@@ -346,9 +396,12 @@ async fn publish_worker(
     env: &EnvName,
     prod: bool,
     default_cpu_millicores: Option<i64>,
-) -> anyhow::Result<(wamn_role::LoginName, EnvSettings)> {
+) -> anyhow::Result<bool> {
     let api = KubernetesApi::in_cluster()?;
-    // Keep the same session lock through publication, after the SQL transaction commits.
+    // The Job closes this session after publication, which releases both locks.
+    wait_env_lock(connection, org, env)
+        .await
+        .with_context(|| format!("lock environment {org}/{env} for worker login rotation"))?;
     lock_env_login(connection, org, env).await?;
     let worker =
         create_env_worker_login(connection, org, env, prod, default_cpu_millicores).await?;
@@ -362,15 +415,18 @@ async fn publish_worker(
     .await
     .context(
         "The Secret update failed. The environment worker login is unusable until the provisioning Job succeeds. \
-         Run `wamn env create --env <file>` again with the same environment file.",
+         Run env create again to continue.",
     )?;
-    Ok((worker.login, worker.settings))
+    has_applied_projects(connection, org, env)
+        .await
+        .context("find applied projects after publishing the worker login")
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum EnvSqlResult {
-    Committed(EnvSettings, wamn_role::LoginName),
+    Recorded(EnvSettings, wamn_role::LoginName),
+    WorkerPublished { has_applied_projects: bool },
     Refused(String),
 }
 

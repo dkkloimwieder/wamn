@@ -137,6 +137,10 @@ impl Packages {
 
 pub(super) async fn operation_job_deadline(platform: &Platform) -> anyhow::Result<Instant> {
     let job = platform.cluster.current_job().await?;
+    job_deadline(&job)
+}
+
+pub(super) fn job_deadline(job: &Value) -> anyhow::Result<Instant> {
     let start = job["status"]["startTime"]
         .as_str()
         .context("operation Job start time is absent")?;
@@ -501,7 +505,6 @@ pub(super) async fn reset(
                 system,
                 &triple.org,
                 &triple.env,
-                &[],
                 None,
                 None,
             )

@@ -36,6 +36,13 @@ enum Command {
     #[command(hide = true)]
     ProvisionEnvWorker(ProvisionEnv),
     #[command(hide = true)]
+    ListRolloutEnvs {
+        #[arg(long, requires = "after_env")]
+        after_org: Option<wamn_registry::OrgId>,
+        #[arg(long, requires = "after_org")]
+        after_env: Option<wamn_registry::EnvName>,
+    },
+    #[command(hide = true)]
     ActivateOrg {
         org: wamn_registry::OrgId,
     },
@@ -118,8 +125,19 @@ async fn main() -> anyhow::Result<()> {
             wamn_platform_install::provision_org::provision_org(&database, &org, setup).await
         }
         Command::ProvisionEnv(args) => args.run(database_path, EnvSqlStep::Record).await,
-        Command::ProvisionEnvWorker(args) => {
-            args.run(database_path, EnvSqlStep::PublishWorker).await
+        Command::ProvisionEnvWorker(args) => args.run(database_path, EnvSqlStep::PublishWorker).await,
+        Command::ListRolloutEnvs {
+            after_org,
+            after_env,
+        } => {
+            let database = wamn_postgres::read_connection_config(database_path)
+                .await?
+                .to_json()?;
+            wamn_platform_install::rollout::list_in_cluster(
+                &database,
+                after_org.as_ref().zip(after_env.as_ref()),
+            )
+            .await
         }
         Command::ActivateOrg { org } => {
             let database = wamn_postgres::read_connection_config(database_path)

@@ -13,6 +13,7 @@ use wamn_registry::{AppName, EnvName, OrgId, ProjectId};
 pub enum EventType {
     OrgCreate,
     EnvApply,
+    EnvRefresh,
     ProjectEnvDeactivate,
     Deploy,
     Rollback,
@@ -26,6 +27,7 @@ impl EventType {
         match self {
             Self::OrgCreate => "org_create",
             Self::EnvApply => "env_apply",
+            Self::EnvRefresh => "env_refresh",
             Self::ProjectEnvDeactivate => "project_env_deactivate",
             Self::Deploy => "deploy",
             Self::Rollback => "rollback",
@@ -59,11 +61,40 @@ pub struct Command {
     pub helm_revision: Option<i32>,
 }
 
-/// Append a command phase once, using the supplied caller and optional Job reference.
+/// Use the supplied command ID or allocate one, and resolve the provisioning principal.
+///
+/// # Errors
+/// Returns an error if PostgreSQL cannot resolve the principal.
+pub async fn provisioning_command(
+    connection: &mut PgConnection,
+    event_type: EventType,
+    env: Option<EnvName>,
+    id: Option<Uuid>,
+) -> anyhow::Result<Command> {
+    let (id, principal_id): (Uuid, Uuid) =
+        sqlx::query_as("SELECT coalesce($1, uuidv7()), wamn_authority.platform_principal($2)")
+            .bind(id)
+            .bind(wamn_principal::PlatformComponent::Provisioning.principal_name())
+            .fetch_one(connection)
+            .await
+            .context("allocate a command ID and resolve the provisioning principal")?;
+    Ok(Command {
+        id,
+        event_type,
+        principal_id: principal_id.into(),
+        env,
+        project: None,
+        app: None,
+        package_digest: None,
+        helm_revision: None,
+    })
+}
+
+/// Append a command phase using the supplied caller and optional Job reference.
 ///
 /// # Errors
 ///
-/// Returns the database error if the caller binding or journal write fails.
+/// Returns the database error if the caller binding or journal write fails, including a second result.
 pub async fn record(
     connection: &mut PgConnection,
     org: &OrgId,
@@ -71,6 +102,32 @@ pub async fn record(
     outcome: Outcome,
     job: Option<(&str, &str)>,
 ) -> anyhow::Result<()> {
+    let mut transaction = connection.begin().await?;
+    sqlx::query("INSERT INTO platform.tx_identity (principal_id, role, app) VALUES ($1, '', '')")
+        .bind(Uuid::from(command.principal_id))
+        .execute(&mut *transaction)
+        .await
+        .context("bind the platform event principal")?;
+    record_in(&mut transaction, org, command, outcome, job).await?;
+    transaction
+        .commit()
+        .await
+        .context("commit the platform event")
+}
+
+/// Append a command phase in a transaction bound to the command's principal.
+///
+/// Returns `false` when the start already exists. Otherwise, returns `true` after insertion.
+///
+/// # Errors
+/// Returns the database error if the journal write fails, including a second result.
+pub async fn record_in(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &OrgId,
+    command: &Command,
+    outcome: Outcome,
+    job: Option<(&str, &str)>,
+) -> anyhow::Result<bool> {
     let (outcome, summary) = match outcome {
         Outcome::Started => ("started", None),
         Outcome::Succeeded => ("succeeded", None),
@@ -78,34 +135,12 @@ pub async fn record(
         Outcome::RolledBack => ("rolled_back", None),
         Outcome::Refused => ("refused", None),
     };
-    let mut transaction = connection.begin().await?;
-    wamn_postgres::bind_transaction_identity(
-        &mut transaction,
-        &command.principal_id,
-        "",
-        "",
-        None,
-        None,
-    )
-    .await
-    .context("bind the platform event principal")?;
-    // A timed-out Job submission and the worker can both observe a terminal result.
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('platform_event:' || $1::uuid::text, 0))",
-    )
-    .bind(command.id)
-    .execute(&mut *transaction)
-    .await
-    .context("serialize journal writes for the command")?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO provisioning.platform_event
             (command_id, event_type, outcome, principal_id, org, env, project,
              app, package_digest, helm_revision, job_namespace, job_name, failure_summary)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, left($13, 500)
-         WHERE NOT EXISTS (
-             SELECT FROM provisioning.platform_event
-             WHERE command_id = $1 AND (outcome = 'started') = ($3 = 'started')
-         )",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, left($13, 500))
+         ON CONFLICT (command_id) WHERE outcome = 'started' DO NOTHING",
     )
     .bind(command.id)
     .bind(command.event_type.code())
@@ -120,11 +155,8 @@ pub async fn record(
     .bind(job.map(|(namespace, _)| namespace))
     .bind(job.map(|(_, name)| name))
     .bind(summary)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await
     .with_context(|| format!("record {} {outcome}", command.event_type.code()))?;
-    transaction
-        .commit()
-        .await
-        .context("commit the platform event")
+    Ok(inserted.rows_affected() != 0)
 }

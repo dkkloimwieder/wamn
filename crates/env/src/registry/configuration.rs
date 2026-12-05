@@ -286,6 +286,32 @@ pub(crate) async fn read_applied(
         .transpose()
 }
 
+/// Read the chart settings of active projects, including partially configured projects.
+pub(crate) async fn active_applied(
+    connection: &mut sqlx::PgConnection,
+    org: &wamn_registry::OrgId,
+    env: &wamn_registry::EnvName,
+) -> Result<Vec<(wamn_registry::ProjectId, InstanceSuffix, AppliedProjectSettings)>, sqlx::Error> {
+    sqlx::query_as::<_, (String, String, sqlx::types::Json<AppliedProjectSettings>)>(
+        "SELECT project, instance_suffix, applied
+           FROM registry.project_env WHERE org=$1 AND env=$2 AND active AND applied IS NOT NULL
+          ORDER BY project",
+    )
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|(project, instance, settings)| {
+        Ok((
+            wamn_postgres::decode_text(project, 0)?,
+            wamn_postgres::decode_text(instance, 1)?,
+            settings.0,
+        ))
+    })
+    .collect()
+}
+
 /// Set the chart settings for the active database instance.
 pub(crate) async fn write_applied(
     connection: &mut sqlx::PgConnection,
@@ -393,7 +419,7 @@ pub async fn write(
     Ok(true)
 }
 
-/// Write the applied timing settings after project configuration and the host upgrade.
+/// Save the timing settings for the next environment host upgrade.
 pub(crate) async fn write_env(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,

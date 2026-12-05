@@ -11,7 +11,12 @@ use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wamn_registry::{OrgId, Triple};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+use wamn_registry::{EnvName, OrgId, Triple};
+
+// Leave time to record the outcome and return it before Kubernetes stops the Job.
+const ENV_RESULT_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +182,11 @@ pub enum EnvOperation {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Task {
+    #[serde(rename = "env.refresh")]
+    EnvRefresh {
+        env: EnvName,
+        command_id: uuid::Uuid,
+    },
     ProjectOperation {
         operation: Operation,
         request: Request,
@@ -192,18 +202,18 @@ pub enum Task {
     },
 }
 
-/// Execute an authorized task. Record the project outcome before releasing its lock.
+/// Execute an authorized task. Record outcomes before releasing the task's lock.
 pub async fn execute_task(
     mut platform: Platform,
     org: &OrgId,
     org_origin: &str,
     platform_origin: &str,
     request: Task,
-    complete: impl AsyncFnMut(&anyhow::Result<Value>, Option<WorkloadRelease>) -> anyhow::Result<()>,
+    mut complete: impl AsyncFnMut(&anyhow::Result<Value>, Option<WorkloadRelease>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
     let env = match &request {
         Task::ProjectOperation { request, .. } => &request.env,
-        Task::Env { env, .. } => env,
+        Task::Env { env, .. } | Task::EnvRefresh { env, .. } => env,
     };
     let mut system = wamn_postgres::connect(&platform.system_transaction_url).await?;
     let (login_env, namespace): (bool, String) = sqlx::query_as(
@@ -221,6 +231,9 @@ pub async fn execute_task(
     );
     drop(system);
     match request {
+        Task::EnvRefresh { env, command_id } => {
+            super::refresh::run(&mut platform, org, &env, command_id).await
+        }
         Task::ProjectOperation { operation, request } => {
             execute(
                 org,
@@ -265,8 +278,51 @@ pub async fn execute_task(
                     && triple.env == document.env,
                 "environment document differs from its authorized coordinate"
             );
-            super::lifecycle::configure(&mut platform, document, app.as_ref()).await?;
-            Ok(json!({"configured":true}))
+            let deadline = operation::operation_job_deadline(&platform).await?;
+            run_environment_task(
+                &mut platform,
+                org,
+                &triple.env,
+                deadline,
+                async |platform, lock| {
+                    super::lifecycle::configure(platform, lock, document, app.as_ref()).await?;
+                    Ok(json!({"configured":true}))
+                },
+                async |_, result| {
+                    complete(&result, None).await?;
+                    result
+                },
+            )
+            .await
         }
     }
+}
+
+pub(super) async fn run_environment_task(
+    platform: &mut Platform,
+    org: &OrgId,
+    env: &EnvName,
+    job_deadline: Instant,
+    task: impl AsyncFnOnce(&mut Platform, &LifecycleLock) -> anyhow::Result<Value>,
+    complete: impl AsyncFnOnce(&str, anyhow::Result<Value>) -> anyhow::Result<Value>,
+) -> anyhow::Result<Value> {
+    let deadline = job_deadline - ENV_RESULT_TIME;
+    let limit = "environment task reached its time limit";
+    let lock = timeout_at(
+        deadline,
+        LifecycleLock::open(
+            DatabaseConnection::Direct(&platform.system_database_url),
+            org,
+            env,
+        ),
+    )
+    .await
+    .context(limit)??;
+    let result = timeout_at(deadline, lock.protect(task(platform, &lock)))
+        .await
+        .context(limit)
+        .and_then(|result| result);
+    let result = complete(&platform.system_transaction_url, result).await;
+    lock.release().await;
+    result
 }

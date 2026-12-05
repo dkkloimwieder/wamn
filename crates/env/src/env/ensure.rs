@@ -27,7 +27,6 @@ pub(super) async fn suspend_project(
         system,
         &triple.org,
         &triple.env,
-        &[],
         Some(&triple.project),
         drain_bound_seconds,
     )
@@ -86,13 +85,42 @@ pub(super) async fn read_host_values(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-    reserved: &[&str],
     excluded: Option<&ProjectId>,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<Value> {
     let (projects, drain_bound_seconds) =
-        env_sql_effects::host_projects(system, org, env, reserved, excluded, drain_bound_seconds)
-            .await?;
+        read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
+    render_host_values(platform, org, env, &projects, drain_bound_seconds).await
+}
+
+pub(super) async fn read_host_projects(
+    system: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+    excluded: Option<&ProjectId>,
+    drain_bound_seconds: Option<i32>,
+) -> anyhow::Result<(Map<String, Value>, i32)> {
+    let (projects, drain_bound_seconds) =
+        env_sql_effects::host_projects(system, org, env, excluded, drain_bound_seconds).await?;
+    let mut eligible = Map::new();
+    for project in projects {
+        let triple = Triple::new(org.clone(), env.clone(), project);
+        let connection = env_sql_effects::connection(system, &triple).await?;
+        eligible.insert(
+            triple.project.to_string(),
+            host_project_values(&triple, &connection)?,
+        );
+    }
+    Ok((eligible, drain_bound_seconds))
+}
+
+pub(super) async fn render_host_values(
+    platform: &Platform,
+    org: &OrgId,
+    env: &EnvName,
+    projects: &Map<String, Value>,
+    drain_bound_seconds: i32,
+) -> anyhow::Result<Value> {
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
     }
@@ -103,15 +131,6 @@ pub(super) async fn read_host_values(
         .context("release chart is not selected")?
         .image("host")?;
 
-    let mut eligible = Map::new();
-    for project in projects {
-        let triple = Triple::new(org.clone(), env.clone(), project);
-        let connection = env_sql_effects::connection(system, &triple).await?;
-        eligible.insert(
-            triple.project.to_string(),
-            host_project_values(&triple, &connection)?,
-        );
-    }
     let workflow = super::broker::workflow_inbox(platform, org, env).await?;
     Ok(host_values(
         org,
@@ -119,7 +138,7 @@ pub(super) async fn read_host_values(
         &platform.cluster.namespace,
         image,
         drain_bound_seconds,
-        &eligible,
+        projects,
         &platform.nats_url,
         &platform.identity_issuer,
         platform.workload_network.host_http_port,

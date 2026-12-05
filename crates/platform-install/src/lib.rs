@@ -12,5 +12,7 @@ mod platform_sql;
 pub mod provision_org;
 pub mod provision_system;
 pub mod release_chart;
+pub mod rollout;
 pub(crate) mod sql;
+pub mod worker_job;
 pub mod worker_mounts;

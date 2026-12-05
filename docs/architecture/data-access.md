@@ -1159,6 +1159,15 @@ Identity uses this mapping after Kubernetes TokenReview to authorize NATS creden
 It records revocable public keys in `identity.nats_user`, including shared host user keys.
 Account publication runs after its database transaction commits.
 
+The rollout skips an environment only if `registry.env.applied_bundle_digest` matches the current `appChart` digest and the environment has active projects with applied settings.
+A platform upgrade changes the current digest. The rollout refreshes environments that have an older digest and applied project settings.
+The environment apply role can update this column under the existing environment row policy.
+At the start of `wamn env create`, the record Job clears the digest.
+During `wamn env apply`, the `env.configure` Job clears the digest after it takes the environment lock and before it changes any resources.
+Only a standalone `env.refresh` Job sets the digest. It records the digest and success event in the same transaction.
+The column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
+The environment history trigger includes the column in its JSON row images.
+
 The system database (`wamn_system`) stamps its identity authority relations.
 These relations are `identity.principal`, `identity.org_membership`, `identity.org_role`, `identity.project_role`, and `identity.project_env_membership`.
 Each relation carries the four stamp columns as `NOT NULL` with no default, and a static `wamn_record_history_stamp` trigger.

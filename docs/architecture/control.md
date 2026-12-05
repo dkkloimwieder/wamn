@@ -115,6 +115,13 @@ The service selects the worker image.
 Cloud node pool administration belongs to the platform infrastructure tooling.
 
 `wamn env create` provisions the environment boundary. The `env.configure` Job applies the project configuration.
+`env.refresh` uses the pinned platform bundle and registry settings to upgrade the project and host releases.
+The CLI uses the operator's kubeconfig to start and wait for the Job during `wamn env create` and `wamn platform rollout`.
+The env worker records the start and result in the platform journal as `wamn:provisioning`.
+It records the start after it takes the environment lock.
+Only a standalone `env.refresh` Job sets the bundle digest, in the same transaction as its success event.
+`wamn env create` and `env.configure` clear the digest at the start.
+The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
 On every environment apply, the worker runs the record history SQL, applies pending project migrations, and reapplies project grants.

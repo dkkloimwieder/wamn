@@ -216,8 +216,8 @@ pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
         .recursive(true)
         .create(path)
         .with_context(|| format!("create {}", path.display()))?;
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect {}", path.display()))?;
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
         metadata.is_dir()
             && metadata.mode() & 0o7777 == 0o700

@@ -17,6 +17,12 @@ use crate::{
     registry::configuration::AppliedProjectSettings,
 };
 
+struct ReaderChart<'a> {
+    image: &'a str,
+    nats_url: &'a str,
+    registry_token_metadata: bool,
+}
+
 pub(super) fn project_values<'a>(
     platform: &Platform,
     triple: &Triple,
@@ -24,6 +30,33 @@ pub(super) fn project_values<'a>(
     connection: &ConnectionConfig,
     applied: Option<&AppliedProjectSettings>,
     apps: impl Iterator<Item = &'a AppName>,
+) -> anyhow::Result<Value> {
+    let image = platform
+        .selected_chart
+        .as_ref()
+        .context("release chart is not selected")?
+        .image("host")?;
+    render_project_values(
+        triple,
+        instance,
+        connection,
+        applied,
+        apps,
+        ReaderChart {
+            image,
+            nats_url: &platform.nats_url,
+            registry_token_metadata: platform.packages.registry_token_metadata,
+        },
+    )
+}
+
+fn render_project_values<'a>(
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    connection: &ConnectionConfig,
+    applied: Option<&AppliedProjectSettings>,
+    apps: impl Iterator<Item = &'a AppName>,
+    reader: ReaderChart<'_>,
 ) -> anyhow::Result<Value> {
     let mut values = if let Some(applied) = applied {
         database_values(
@@ -43,23 +76,21 @@ pub(super) fn project_values<'a>(
         publication_values(triple, instance, &cluster, &publication, schemas)["publication"].take();
     values["databaseConfig"] =
         workload::configuration_values(triple, instance, &workload::connections(connection)?)?;
-    let image = platform
-        .selected_chart
-        .as_ref()
-        .context("release chart is not selected")?
-        .image("host")?;
     values["cdcReader"] = reader_values(
         triple,
         &capture_configuration(connection.clone())?,
-        image,
-        &platform.nats_url,
-        platform.packages.registry_token_metadata,
+        reader.image,
+        reader.nats_url,
+        reader.registry_token_metadata,
     );
     if let Some(applied) = applied {
         values["cdcReader"]["natsPublicKey"] = json!(applied.nats_public_key);
     }
     Ok(values)
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Set worker and control login values on the project release.
 ///

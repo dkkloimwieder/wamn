@@ -3,12 +3,11 @@
 use serde_json::{Value, json};
 pub(crate) use wamn_env::env::worker::{Operation, Request};
 use wamn_identity_protocol::PrincipalId;
+use wamn_platform_install::worker_job::worker_job;
 use wamn_routes::host_wire::{AppDeployResult, DeclaredRefusal, EnvOperationStatusResult};
 use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
 use super::{ControlRoutes, Refusal, decode_route, invalid_input};
-
-use crate::platform::worker_job;
 
 type Answer = fn(AppDeployResult) -> serde_json::Result<Value>;
 

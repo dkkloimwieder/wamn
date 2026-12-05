@@ -162,7 +162,6 @@ pub(crate) async fn host_projects(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-    reserved: &[&str],
     excluded: Option<&ProjectId>,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<(Vec<ProjectId>, i32)> {
@@ -172,12 +171,11 @@ pub(crate) async fn host_projects(
     let projects: Vec<ProjectId> = sqlx::query_scalar::<_, String>(
         "SELECT project FROM registry.project_env WHERE org=$1 AND env=$2 AND active
          AND ($3::text IS NULL OR project<>$3)
-         AND (schema_mode IS NOT NULL OR project=ANY($4)) ORDER BY project",
+         AND schema_mode IS NOT NULL ORDER BY project",
     )
     .bind(org.as_str())
     .bind(env.as_str())
     .bind(excluded.map(wamn_registry::ProjectId::as_str))
-    .bind(reserved)
     .fetch_all(&mut *tx)
     .await?
     .into_iter()

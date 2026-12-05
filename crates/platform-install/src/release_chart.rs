@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use wamn_digest::Digest;
 
 /// The publishing address of a registry and the address that pods use.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -46,6 +47,19 @@ pub fn registry_uses_http(reference: &str, pod_registry: Option<&PodRegistry>) -
         .filter(|registry| authority == registry.address)
         .map_or(authority, |registry| registry.publishing.as_str());
     wamn_registry::registry_is_loopback(publishing)
+}
+
+/// Read the digest from an immutable OCI chart reference.
+///
+/// # Errors
+/// Returns an error if the reference lacks a repository or a valid digest.
+pub fn oci_chart_digest(reference: &str) -> anyhow::Result<Digest> {
+    let (_, digest) = reference
+        .strip_prefix("oci://")
+        .and_then(|reference| reference.rsplit_once('@'))
+        .filter(|(repository, _)| !repository.is_empty())
+        .context("chart requires an OCI repository and an immutable digest")?;
+    digest.parse().context("invalid OCI chart digest")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

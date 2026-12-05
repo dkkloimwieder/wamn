@@ -215,6 +215,19 @@ async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<
     Ok(())
 }
 
+/// Wait for a submitted Job to succeed.
+///
+/// # Errors
+/// Returns an error if the Job fails, the deadline expires, or Kubernetes returns an error.
+pub async fn wait_submitted(
+    api: &KubernetesApi,
+    name: &str,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let jobs = Api::<Job>::namespaced(api.client(), &api.namespace);
+    wait(&jobs, name, timeout).await
+}
+
 async fn clear(jobs: &Api<Job>, name: &str) -> anyhow::Result<()> {
     loop {
         let Some(job) = jobs.get_opt(name).await? else {
