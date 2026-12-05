@@ -57,4 +57,13 @@ spec:
         - namespaceSelector: {{ $orgWorkloads | toJson }}
           podSelector:
             matchLabels: {wasmcloud.com/name: hostgroup}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: wamn-identity}
+        - namespaceSelector:
+            matchLabels: {wamn.dev/org: "true"}
+          podSelector:
+            matchLabels: {app.kubernetes.io/component: wamn-control}
+        - namespaceSelector: {{ $orgWorkloads | toJson }}
+          podSelector:
+            matchLabels: {app.kubernetes.io/component: wamn-worker}
       ports: [{port: 4317, protocol: TCP}]

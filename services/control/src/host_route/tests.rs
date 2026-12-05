@@ -712,6 +712,11 @@ async fn control_delivery(
             configuration: "control-test".into(),
             service_account: "control-test".into(),
         },
+        worker_tracing: wamn_platform_install::org::TraceSettings {
+            endpoint: "http://collector.example:4317".into(),
+            sampler: "always_on".into(),
+            sampling_ratio: "1".into(),
+        },
         kubernetes,
         registry_token_metadata: false,
         connection_health: crate::connection_health::ConnectionHealth::new(Arc::new(

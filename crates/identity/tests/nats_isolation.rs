@@ -163,7 +163,7 @@ impl Platform {
                     .map_err(std::io::Error::other)?;
                 Ok::<_, std::io::Error>(reply.payload)
             },
-            async |_, jwt| {
+            async |_, _, jwt| {
                 account_claims = claims(&jwt).map_err(std::io::Error::other)?;
                 let reply = self
                     .resolver
@@ -315,7 +315,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
         (issuer, &org, &dev),
         Some(1),
         missing,
-        async move |_, jwt| {
+        async move |_, _, jwt| {
             publishing
                 .send(jwt)
                 .map_err(|_| std::io::Error::other("publication was not observed"))?;
@@ -335,7 +335,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
             (issuer, &org, &dev),
             Some(1),
             missing,
-            async |_, jwt| {
+            async |_, _, jwt| {
                 retry_jwt = jwt;
                 Ok(())
             },
@@ -378,7 +378,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
                     (issuer, &org, &prod),
                     Some(1),
                     missing,
-                    async |_, _| Ok(()),
+                    async |_, _, _| Ok(()),
                 ),
             )
             .await
@@ -435,7 +435,7 @@ async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> 
             (issuer, &org, env),
             Some(1),
             |_, _| async { Ok::<_, std::io::Error>(Vec::<u8>::new()) },
-            async |_, _| Ok(()),
+            async |_, _, _| Ok(()),
         )
         .await
     };

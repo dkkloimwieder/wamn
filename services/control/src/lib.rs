@@ -29,9 +29,11 @@ use hyper::{Method, Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+use tracing::Instrument as _;
 use wamn_authentication::route_authentication::ControlRouteAuthenticator;
 use wamn_env::database_files::DatabaseFiles;
 use wamn_env::env::Platform;
+use wamn_platform_install::org::TraceSettings;
 use wamn_identity_client::{IDENTITY_CA, users::UserClient};
 use wamn_platform_install::org::WorkloadNetwork;
 use wamn_platform_install::release_chart::{PodRegistry, registry_uses_http};
@@ -125,6 +127,7 @@ impl Configuration {
         database: &wamn_postgres::database::ConnectionConfig,
         namespace: &str,
         database_files: DatabaseFiles,
+        tracing: TraceSettings,
     ) -> anyhow::Result<Platform> {
         let insecure_registry = registry_uses_http(&self.registry, self.pod_registry.as_ref());
         let (package_base, _) = wamn_registry::org_artifact_bases(&self.registry);
@@ -146,6 +149,7 @@ impl Configuration {
             identity_issuer: self.identity_issuer.clone(),
             nats_url: self.nats_url.clone(),
             workload_network: self.workload_network.clone(),
+            host_tracing: tracing,
             oauth_encryption: self.oauth_encryption.clone(),
         })
     }
@@ -189,7 +193,7 @@ async fn wait_for_system_schema(
 }
 
 /// Serve org routes on native HTTP and drain active requests on shutdown.
-pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
+pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow::Result<()> {
     let identity_ca = Path::new(IDENTITY_CA);
     let database = config
         .database
@@ -253,6 +257,7 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
         org: config.org.clone(),
         control_authenticator: ControlRouteAuthenticator::new(verifier),
         worker: config.worker(),
+        worker_tracing: tracing,
         kubernetes: kubernetes.clone(),
         registry_token_metadata: config.registry_token_metadata,
         connection_health: connection_health::ConnectionHealth::new(transport),
@@ -324,10 +329,20 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
                                 return Ok(response);
                             }
                             let request = body::incoming(request);
-                            let response = if request.uri().path() == "/oauth/callback" && let Some(oauth) = oauth {
-                                control_route::oauth_callback::response(&oauth, &logins, request).await
-                            } else { handlers.http(request).await };
-                            Ok::<_, std::convert::Infallible>(response)
+                            let span = tracing::info_span!(
+                                "control request",
+                                otel.kind = "server",
+                                http.route = tracing::field::Empty,
+                                http.response.status_code = tracing::field::Empty,
+                            );
+                            async {
+                                let response = if request.uri().path() == "/oauth/callback" && let Some(oauth) = oauth {
+                                    tracing::Span::current().record("http.route", "/oauth/callback");
+                                    control_route::oauth_callback::response(&oauth, &logins, request).await
+                                } else { handlers.http(request).await };
+                                tracing::Span::current().record("http.response.status_code", response.status().as_u16());
+                                Ok::<_, std::convert::Infallible>(response)
+                            }.instrument(span).await
                         }
                     });
                     if let Err(error) = hyper::server::conn::http1::Builder::new()

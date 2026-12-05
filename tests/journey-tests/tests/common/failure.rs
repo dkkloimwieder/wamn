@@ -1,4 +1,4 @@
-//! Run deferred project cleanup and save evidence when a journey or its cleanup fails.
+//! Save journey evidence and run deferred project cleanup.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::io::{BufWriter, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,12 +24,18 @@ use wamn_registry::{OrgId, Triple, name};
 
 use super::{Capacity, Cluster, Org, OwnerSession, PLATFORM, host, load_cluster, postgres_clusters};
 
+pub(crate) mod nats;
+mod traces;
+
 tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
 }
 
 #[derive(Default)]
 struct Capture {
+    results: Option<PathBuf>,
+    errors: Vec<anyhow::Error>,
+    started: Option<k8s_openapi::jiff::Timestamp>,
     orgs: BTreeSet<String>,
     envs: BTreeSet<String>,
     project_stems: BTreeSet<String>,
@@ -37,19 +43,56 @@ struct Capture {
     capacity: Vec<Capacity>,
 }
 
-/// Run a journey and its cleanup. Save evidence on error or panic if capture is enabled.
+/// Save traces and NATS evidence before cleanup. Save more evidence on failure.
 pub async fn capture<F>(test: &str, journey: impl FnOnce() -> F) -> anyhow::Result<()>
 where
     F: Future<Output = anyhow::Result<()>>,
 {
+    let mut errors = Vec::new();
+    let results =
+        if let Some(path) = std::env::var_os("WAMN_RESULTS").filter(|path| !path.is_empty()) {
+            record(
+                collect("create the journey result directory", async {
+                    result_directory(Path::new(&path), test)
+                })
+                .await,
+                &mut errors,
+            )
+        } else {
+            None
+        };
+    let mut cluster = None;
+    let trace_start = if results.is_some() {
+        record(
+            collect("record the trace start", async {
+                let loaded = load_cluster_inputs().await?;
+                let position = traces::position(&loaded).await;
+                cluster = Some(loaded);
+                position
+            })
+            .await,
+            &mut errors,
+        )
+    } else {
+        None
+    };
+    let started = k8s_openapi::jiff::Timestamp::now();
     let journey = Box::pin(journey());
-    let results = std::env::var_os("WAMN_RESULTS").filter(|path| !path.is_empty());
     let (outcome, mut capture) = CAPTURE
-        .scope(RefCell::default(), async {
-            let outcome = AssertUnwindSafe(journey).catch_unwind().await;
-            (outcome, CAPTURE.with(RefCell::take))
-        })
+        .scope(
+            RefCell::new(Capture {
+                results,
+                started: Some(started),
+                ..Capture::default()
+            }),
+            async {
+                let outcome = AssertUnwindSafe(journey).catch_unwind().await;
+                (outcome, CAPTURE.with(RefCell::take))
+            },
+        )
         .await;
+    errors.append(&mut capture.errors);
+    let results = capture.results.take();
     let journey_failed = !matches!(outcome, Ok(Ok(())));
     let deletes = std::mem::take(&mut capture.deletes);
     let cleanup = async move {
@@ -70,30 +113,86 @@ where
         }
         result
     };
-    let save = async {
-        let Some(results) = results else { return };
-        let save =
-            AssertUnwindSafe(Box::pin(capture.save(Path::new(&results), test))).catch_unwind();
-        match tokio::time::timeout(Duration::from_secs(60), save).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => note(error),
-            Ok(Err(_)) => note("collection panicked"),
-            Err(_) => note("collection exceeded 60 seconds"),
+    if let Some(root) = &results {
+        if cluster.is_none() {
+            cluster = record(
+                collect("load the capture inputs", load_cluster_inputs()).await,
+                &mut errors,
+            );
+        }
+        if let Some(cluster) = &cluster {
+            let (traces, nats) = tokio::join!(
+                async {
+                    if let Some(start) = &trace_start {
+                        collect("save traces", traces::save(cluster, root, start)).await
+                    } else {
+                        Ok(())
+                    }
+                },
+                collect(
+                    "save NATS diagnostics",
+                    nats::save(cluster, root, started, false),
+                ),
+            );
+            errors.extend([traces, nats].into_iter().filter_map(Result::err));
+        }
+    }
+    let save_failure = async {
+        if let Some((root, cluster)) = results.as_ref().zip(cluster.as_ref()) {
+            collect(
+                "save failure diagnostics",
+                capture.save_failure(cluster, root),
+            )
+            .await
+        } else {
+            Ok(())
         }
     };
-    let cleanup_result = if journey_failed {
-        save.await;
+    let cleanup_result = if journey_failed || !errors.is_empty() {
+        errors.extend(save_failure.await.err());
         cleanup.await
     } else {
         let result = cleanup.await;
         if result.is_err() {
-            save.await;
+            errors.extend(save_failure.await.err());
         }
         result
     };
+    let evidence = if errors.is_empty() {
+        Ok(())
+    } else {
+        let details = errors
+            .iter()
+            .map(|error| format!("{error:#}"))
+            .collect::<Vec<_>>();
+        let details = details.join("\n");
+        if journey_failed || cleanup_result.is_err() {
+            note(details);
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("journey evidence incomplete: {details}"))
+        }
+    };
     match outcome {
-        Ok(result) => result.and(cleanup_result),
+        Ok(result) => result.and(cleanup_result).and(evidence),
         Err(payload) => resume_unwind(payload),
+    }
+}
+
+pub(crate) async fn save_nats_before_outage(cluster: &Cluster) {
+    let Ok(Some((root, started))) = CAPTURE.try_with(|capture| {
+        let capture = capture.borrow();
+        Some((capture.results.as_ref()?.clone(), capture.started?))
+    }) else {
+        return;
+    };
+    let result = collect(
+        "save NATS logs before the outage",
+        nats::save(cluster, &root, started, true),
+    )
+    .await;
+    if let Err(error) = result {
+        CAPTURE.with(|capture| capture.borrow_mut().errors.push(error));
     }
 }
 
@@ -170,18 +269,46 @@ fn note(action: impl Display) {
     eprintln!("journey evidence incomplete: {action}");
 }
 
-impl Capture {
-    async fn save(&self, results: &Path, test: &str) -> anyhow::Result<()> {
-        let root = results.join(format!("{test}-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .with_context(|| format!("create {}", root.display()))?;
-        eprintln!("journey evidence: {}", root.display());
-        let cluster = load_cluster()
-            .await
-            .map_err(|_| anyhow::anyhow!("load the journey cluster inputs"))?;
+async fn collect<T>(
+    action: &str,
+    save: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let save = AssertUnwindSafe(save).catch_unwind();
+    match tokio::time::timeout(Duration::from_secs(60), save).await {
+        Ok(Ok(result)) => result.with_context(|| action.to_owned()),
+        Ok(Err(_)) => anyhow::bail!("{action}: collection panicked"),
+        Err(_) => anyhow::bail!("{action}: collection exceeded 60 seconds"),
+    }
+}
 
+fn record<T>(result: anyhow::Result<T>, errors: &mut Vec<anyhow::Error>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            errors.push(error);
+            None
+        }
+    }
+}
+
+fn result_directory(results: &Path, test: &str) -> anyhow::Result<PathBuf> {
+    let root = results.join(format!("{test}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .with_context(|| format!("create {}", root.display()))?;
+    eprintln!("journey evidence: {}", root.display());
+    Ok(root)
+}
+
+async fn load_cluster_inputs() -> anyhow::Result<Cluster> {
+    load_cluster()
+        .await
+        .map_err(|_| anyhow::anyhow!("load the journey cluster inputs"))
+}
+
+impl Capture {
+    async fn save_failure(&self, cluster: &Cluster, root: &Path) -> anyhow::Result<()> {
         // Collect the org namespace and the provisioned environment namespaces.
         let mut namespaces: BTreeSet<_> = self.orgs.iter().cloned().collect();
         namespaces.extend([PLATFORM.to_owned(), "kube-system".to_owned()]);
@@ -221,9 +348,9 @@ impl Capture {
             Err(_) => note("list namespaces"),
         }
         let collect_namespaces = stream::iter(&namespaces)
-            .for_each_concurrent(3, |namespace| capture_namespace(&cluster, &root, namespace));
+            .for_each_concurrent(3, |namespace| capture_namespace(cluster, root, namespace));
         let collect_releases = stream::iter(&release_namespaces)
-            .for_each_concurrent(2, |namespace| collect_releases(&cluster, &root, namespace));
+            .for_each_concurrent(2, |namespace| collect_releases(cluster, root, namespace));
         tokio::join!(collect_namespaces, collect_releases);
         Ok(())
     }
@@ -405,6 +532,15 @@ async fn capture_status(api: &Api<DynamicObject>, path: &Path, password: &str) {
 fn scrub_status(status: &mut Value, password: &str) {
     match status {
         Value::Object(fields) => {
+            if let Some(key) = fields.get("key").and_then(Value::as_str)
+                && (credential_key(key)
+                    || ["authorization", "cookie"]
+                        .iter()
+                        .any(|marker| contains_ignoring_ascii_case(key, marker)))
+                && let Some(value) = fields.get_mut("value")
+            {
+                *value = json!({"stringValue": "[redacted]"});
+            }
             fields.retain(|key, value| {
                 if redact_line(key, password, &mut None) != key {
                     return false;
@@ -459,6 +595,16 @@ fn credential_marker(text: &str) -> bool {
     text.contains(PAT_TOKEN_PREFIX)
         || text.contains("eyJ")
         || contains_ignoring_ascii_case(text, "bearer ")
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| {
+                // A NATS seed uses 58 Base32 characters and starts with S.
+                word.len() == 58
+                    && word.starts_with('S')
+                    && word
+                        .bytes()
+                        .all(|byte| matches!(byte, b'A'..=b'Z' | b'2'..=b'7'))
+            })
         || text.split("://").skip(1).any(|url| {
             let authority = url
                 .split(|c: char| c.is_whitespace() || "/?#\"'<>".contains(c))

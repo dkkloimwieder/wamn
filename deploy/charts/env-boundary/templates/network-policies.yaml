@@ -48,6 +48,12 @@ spec:
           podSelector:
             matchLabels: {app.kubernetes.io/name: nats, app.kubernetes.io/instance: wamn}
       ports: [{port: 4222, protocol: TCP}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $platform | quote }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: wamn}
+      ports: [{port: 4317, protocol: TCP}]
     {{- range .Values.poolers }}
     - to:
         - namespaceSelector:

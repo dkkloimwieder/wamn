@@ -1311,7 +1311,7 @@ The [runtime tests](../operations/running-tests.md#host-and-package-runtime) cov
 OpenTelemetry records invocation and effect spans, request timing, and delivery outcomes.
 A head sampler decides whether to export a trace at its start.
 The existing head sampler decides at the request's entry span, the upstream `handle_http_request`.
-The `wamn-host` subscriber (`services/host/src/observability.rs`) then creates no other span in an unsampled trace.
+The `wamn-host` subscriber (`crates/observability/src/lib.rs`) then creates no other span in an unsampled trace.
 It wraps the layers that wash-runtime installs. The wrapper refuses a span while the active OpenTelemetry span is a local, unsampled one.
 A refused span reaches no layer, and the tracing registry stores nothing for it. Span call sites, WAMN and upstream, do not make sure of sampling.
 An unsampled request therefore creates only its entry span.
@@ -1319,7 +1319,8 @@ A caller's remote trace context does not stop the entry span, so the sampler sti
 Sampled requests retain their span names, fields, levels, and parent links. Log events remain unchanged, but console lines in an unsampled trace name no span below the entry.
 Without a valid context, startup and local tracing keep their existing behavior.
 Native dispatch and spawned request tasks carry the entered entry span, so they read the same decision.
-Operational logs use INFO. Hosts send request traces to the platform OpenTelemetry collector.
+Operational logs use INFO.
+Hosts, control, control operation Jobs, and identity send traces to the platform OpenTelemetry collector. See [observability](../operations/observability.md).
 
 The [deployment guide](../operations/deployment.md) owns probe ports, grace periods, and rollout commands.
 The [native alignment page](native-alignment.md#current-limits) retains the unresolved operator retry and liveness limits.

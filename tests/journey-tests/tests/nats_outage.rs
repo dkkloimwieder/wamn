@@ -10,6 +10,7 @@ mod common;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use common::failure::{nats::NATS, save_nats_before_outage};
 use common::host::{
     FIXTURE, app_objects, condition, declare, fixture, host_object, ready, ready_host_pod, reapply,
 };
@@ -23,7 +24,6 @@ use kube::api::{ListParams, Patch, PatchParams};
 use serde::Deserialize as _;
 use serde_json::json;
 
-const NATS: &str = "wamn-nats";
 const NATS_POD: &str = "wamn-nats-0";
 /// The pod label of the stock runtime-operator Deployment.
 const OPERATOR: &str = "wasmcloud.com/name=runtime-operator";
@@ -97,6 +97,7 @@ common::journey! {
 
         let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
 
+        save_nats_before_outage(&env.org.cluster).await;
         let sets = Api::<StatefulSet>::namespaced(client.clone(), PLATFORM);
         let restore = Restore(sets.clone());
         scale(&sets, 0).await?;

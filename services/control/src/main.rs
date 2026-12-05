@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use std::path::Path;
+use tracing::Instrument as _;
 
 use wamn_control::{Configuration, SETTINGS_FILE};
 
@@ -89,24 +90,26 @@ impl ProvisionEnv {
 async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false)
-        .init();
-    let configuration = || Configuration::read(Path::new(SETTINGS_FILE));
+    wamn_observability::initialize(tracing::Level::INFO, false)?;
+    let result = run(Cli::parse().command).await;
+    wamn_observability::flush().await;
+    result
+}
+
+async fn run(command: Command) -> anyhow::Result<()> {
     let database_path = Path::new(SQL_CONFIG_PATH);
-    match Cli::parse().command {
-        Command::Platform => wamn_control::serve(configuration()?).await,
-        Command::Worker => {
-            let config = configuration()?;
+    match command {
+        Command::Platform | Command::Worker => {
+            let config = Configuration::read(Path::new(SETTINGS_FILE))?;
+            let tracing = wamn_platform_install::worker_job::read_trace_environment()?;
+            if matches!(command, Command::Platform) {
+                return wamn_control::serve(config, tracing).await;
+            }
             let request = std::fs::read_to_string(wamn_kubernetes::job::REQUEST_FILE)?;
-            println!(
-                "{}",
-                wamn_control::platform::execute(&config, &request).await?
-            );
+            let result = wamn_control::platform::execute(&config, &request, tracing)
+                .instrument(tracing::info_span!("control worker"))
+                .await?;
+            println!("{result}");
             Ok(())
         }
         Command::ProvisionSystem { platform_domain } => {

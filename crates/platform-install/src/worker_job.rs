@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use wamn_kubernetes::Target;
 use wamn_kubernetes::job::{
@@ -9,6 +10,37 @@ use wamn_kubernetes::job::{
     Worker,
 };
 use wamn_registry::{EnvName, OrgId, name};
+
+use crate::org::TraceSettings;
+
+const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+const SAMPLER: &str = "OTEL_TRACES_SAMPLER";
+const SAMPLING_RATIO: &str = "OTEL_TRACES_SAMPLER_ARG";
+
+/// Read the trace settings that control passes to Jobs and environment hosts.
+pub fn read_trace_environment() -> anyhow::Result<TraceSettings> {
+    let read = |name: &str| {
+        let value = std::env::var(name).with_context(|| format!("read {name}"))?;
+        ensure!(!value.is_empty(), "{name} is empty");
+        Ok(value)
+    };
+    Ok(TraceSettings {
+        endpoint: read(ENDPOINT)?,
+        sampler: read(SAMPLER)?,
+        sampling_ratio: read(SAMPLING_RATIO)?,
+    })
+}
+
+fn trace_environment(settings: &TraceSettings) -> [(&str, &str); 6] {
+    [
+        (ENDPOINT, &settings.endpoint),
+        (SAMPLER, &settings.sampler),
+        (SAMPLING_RATIO, &settings.sampling_ratio),
+        ("OTEL_SERVICE_NAME", "wamn-control"),
+        ("OTEL_LOGS_EXPORTER", "none"),
+        ("OTEL_METRICS_EXPORTER", "none"),
+    ]
+}
 
 /// Build an operation Job with the mounted worker inputs.
 pub fn worker_job(
@@ -19,6 +51,7 @@ pub fn worker_job(
     operation: &str,
     account: &str,
     registry_token_metadata: bool,
+    tracing: &TraceSettings,
 ) -> Value {
     let mut job = wamn_kubernetes::job::manifest(
         name,
@@ -55,6 +88,7 @@ pub fn worker_job(
     }
     super::worker_mounts::mount_database_files(&mut job);
     wamn_kubernetes::worker_mounts::mount_registry(&mut job, registry_token_metadata);
+    job::environment(&mut job, &trace_environment(tracing));
     job
 }
 
@@ -64,6 +98,7 @@ pub(crate) async fn refresh_env(
     image: &str,
     org: &OrgId,
     env: &EnvName,
+    tracing: &TraceSettings,
 ) -> anyhow::Result<()> {
     let mut api = target.client.clone();
     api.namespace = name::env_key(org, env);
@@ -82,6 +117,7 @@ pub(crate) async fn refresh_env(
         ENV_OPERATION,
         &worker.service_account,
         false,
+        tracing,
     );
     let request = json!({"type":"env.refresh","env":env,"command_id":command_id}).to_string();
     job::submit(&api, &mut manifest, &request).await?;

@@ -41,6 +41,7 @@ pub(crate) struct HostRouteHandlers {
     pub(crate) registry_token_metadata: bool,
     pub(crate) kubernetes: wamn_kubernetes_client::client::KubernetesApi,
     pub(crate) worker: wamn_kubernetes::job::Worker,
+    pub(crate) worker_tracing: wamn_platform_install::org::TraceSettings,
     pub(crate) connection_health: crate::connection_health::ConnectionHealth,
     pub(crate) oauth: Option<Arc<oauth_authorization::Authorization>>,
     pub(crate) control_authenticator:
@@ -278,13 +279,20 @@ impl HostRouteDelivery {
         use crate::body::empty_response;
 
         if request.uri().path() == wamn_platform_install::provision_org::FIRST_OWNER_PATH {
+            tracing::Span::current().record(
+                "http.route",
+                wamn_platform_install::provision_org::FIRST_OWNER_PATH,
+            );
             let status = crate::first_owner::respond(&self.handlers, request).await;
             return empty_response(status);
         }
         wamn_http::native_routes::respond(
             HostRouteSet::Control,
             request,
-            async |id, _, headers, _| {
+            async |id, attachment, headers, _| {
+                if let Some(path) = attachment.path() {
+                    tracing::Span::current().record("http.route", path);
+                }
                 self.handlers
                     .control_authenticator
                     .authenticate_control(id, headers)

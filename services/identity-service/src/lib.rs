@@ -37,6 +37,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tracing::Instrument as _;
 
 use tokio_rustls::TlsAcceptor;
 use wamn_identity::authentication_event::{ClientAddress, Event, Outcome};
@@ -308,14 +309,30 @@ impl IdentityService {
             || authentication_event::workload_event(path).is_some()
             || authentication_event::password_event(path).is_some())
         .then(|| path.to_owned());
-        let reply = self.handle(request, peer, listener).await?;
-        if !probe || reply.status() != StatusCode::OK {
-            let route = route.as_deref().unwrap_or("unknown");
+        let route = route.as_deref().unwrap_or("unknown");
+        let span = if probe {
+            tracing::Span::none()
+        } else {
+            tracing::info_span!(
+                "identity request",
+                otel.kind = "server",
+                http.request.method = method,
+                http.route = route,
+                http.response.status_code = tracing::field::Empty,
+            )
+        };
+        async {
+            let reply = self.handle(request, peer, listener).await?;
             let status = reply.status().as_u16();
-            let elapsed_ms = started.elapsed().as_millis();
-            tracing::info!(method, route, status, elapsed_ms, "identity request");
+            tracing::Span::current().record("http.response.status_code", status);
+            if !probe || reply.status() != StatusCode::OK {
+                let elapsed_ms = started.elapsed().as_millis();
+                tracing::info!(method, route, status, elapsed_ms, "identity request");
+            }
+            Ok(reply)
         }
-        Ok(reply)
+        .instrument(span)
+        .await
     }
 
     async fn handle(

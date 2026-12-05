@@ -3,6 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "traceSamplingRatio": {"type": "number", "minimum": 0, "maximum": 1},
     "workloadNetwork": {
       "type": "object",
       "description": "Fixed values supplied by wamn platform deploy.",
@@ -401,6 +402,7 @@
     "provider",
     "platformDomain",
     "registry",
+    "traceSamplingRatio",
     "workloadNetwork",
     "global"
   ],

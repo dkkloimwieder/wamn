@@ -147,6 +147,7 @@ pub(super) async fn render_host_values(
         &platform.packages.oci_ca_paths,
         &serde_json::to_value(&platform.oauth_encryption)?,
         &workflow,
+        &platform.host_tracing,
     ))
 }
 
@@ -196,6 +197,7 @@ pub fn host_values(
     oci_ca_paths: &[PathBuf],
     oauth_encryption: &Value,
     workflow_inbox: &str,
+    tracing: &wamn_platform_install::org::TraceSettings,
 ) -> Value {
     json!({
         "org":org,
@@ -214,6 +216,9 @@ pub fn host_values(
         "ociCaPaths":oci_ca_paths,
         "oauthEncryption":oauth_encryption,
         "oauthSecret":wamn_platform_install::provision_org::OAUTH_SECRET,
+        "traceEndpoint":tracing.endpoint,
+        "traceSampler":tracing.sampler,
+        "traceSamplingRatio":tracing.sampling_ratio,
         "envNats":{
             "data":name::env_nats_secret(org,env,"data"),
             "native":name::env_nats_secret(org,env,"workflow-native"),

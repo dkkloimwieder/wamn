@@ -417,6 +417,7 @@ async fn render(
         &[],
         &control["oauth_encryption"],
         &inbox,
+        &wamn_platform_install::org::trace_settings(inputs)?,
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
     rendered.push(

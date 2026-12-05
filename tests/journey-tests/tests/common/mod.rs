@@ -61,7 +61,7 @@ pub(crate) use cluster::{Cluster, Observed, exec, run};
 #[path = "../../support/cluster.rs"]
 mod cluster_support;
 pub(crate) use cluster_support::{PLATFORM, PortForward, secret_key};
-mod failure;
+pub(crate) mod failure;
 pub(super) use failure::capture;
 pub mod host;
 pub mod request;

@@ -1,6 +1,10 @@
 # Observability
 
-The collector `platform/otel-collector` receives the spans and logs of every host over OTLP. It writes them to the bucket `gs://wamn-dev-otel`. The objects are gzip OTLP JSON, one object per flush:
+Hosts and services send telemetry only to `platform/otel-collector`, the single collector in each cluster.
+OTLP is the OpenTelemetry protocol.
+The collector receives spans from hosts, control, control operation Jobs, and identity. It also receives host logs.
+On GCP, it writes the spans and logs to the bucket `gs://wamn-dev-otel`.
+Each gzip file contains one OTLP JSON batch. Object paths use UTC hours.
 
 ```text
 gs://wamn-dev-otel/traces/year=YYYY/month=MM/day=DD/hour=HH/traces_<uuid>.gz
@@ -9,23 +13,23 @@ gs://wamn-dev-otel/logs/year=YYYY/month=MM/day=DD/hour=HH/logs_<uuid>.gz
 
 The hour in the path is UTC. The collector writes no metrics.
 
-The existing head sampler controls request span creation as well as trace export.
-An unsampled request creates only its upstream `handle_http_request` entry span, where the sampler decides.
-See [execution observability](../architecture/execution.md) for context propagation and behavior without an active trace.
+Services use the `parentbased_traceidratio` sampler. By default, they sample 10% of new traces and follow the sampling decision for a parent span.
+The collector keeps the traces it receives.
+The host uses the sampling decision to skip child spans on unsampled requests. See [execution observability](../architecture/execution.md).
 
+On kind, `traceSamplingRatio` in `deploy/charts/platform/values-kind.yaml` sets the ratio to 1.
+The platform chart uses the ratio for identity and publishes it in `wamn-org-inputs` for org provisioning.
+The org chart sets the ratio in the control environment. Control passes it to operation Jobs and to the environment host chart.
+The operator reads the same org inputs for the worker Jobs it creates.
+On kind, the collector uses a 200 ms batch timeout and writes traces to a local file. [Capture a run](running-tests.md#capture-a-run)
 
-**The backend is object storage. No per-event-priced service receives platform telemetry.**
+The services use `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_TRACES_SAMPLER`, and `OTEL_TRACES_SAMPLER_ARG`.
+The `env` chart sets `OTEL_SERVICE_NAME` on every host it renders.
 
-**One OpenTelemetry Collector per cluster, in `platform`, is the only thing the hosts talk to.**
-
-The host samples 10% of new traces at their start and keeps sampled parents. The collector does not sample traces.
-
-The `env` chart sets `OTEL_EXPORTER_OTLP_ENDPOINT` to the collector Service. It sets `OTEL_SERVICE_NAME` on every host it renders.
-The chart sets `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` to configure trace sampling.
-
-**The bucket has a 30-day lifecycle. Nothing deletes objects by hand.**
-
-**Batch 60 s or 50,000 items, whichever first; a persistent sending queue; a memory limiter.**
+The GCP backend uses object storage. It uses no telemetry service that charges per event.
+The GCP collector sends a batch when it reaches 50,000 items or after 60 seconds. A batch holds at most 100,000 items.
+The GCP collector uses a persistent sending queue and a memory limiter.
+The bucket lifecycle deletes objects after 30 days. Operators leave deletion to that lifecycle.
 
 ## Query one hour
 

@@ -8,27 +8,24 @@ use wamn_identity_service::cli::{Cli, run};
 fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    // The stderr fmt layer of the other services, with RUST_LOG over info.
-    // A supervisor can close stderr after it reads the readiness line. The
-    // subscriber then drops events; its internal-error report would panic in
-    // `eprintln!` and stop the process.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false)
-        .init();
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("identity runtime initialization failed");
-    match runtime.block_on(run(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            tracing::error!("{error}");
-            ExitCode::FAILURE
+    runtime.block_on(async {
+        if let Err(error) = wamn_observability::initialize(tracing::Level::INFO, false) {
+            eprintln!("{error:#}");
+            return ExitCode::FAILURE;
         }
-    }
+        let result = match run(cli).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+        wamn_observability::flush().await;
+        result
+    })
 }

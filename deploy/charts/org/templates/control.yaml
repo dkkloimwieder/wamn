@@ -74,6 +74,12 @@ spec:
               path: /readyz
               port: http
           env:
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ required "Set traceEndpoint." .Values.traceEndpoint | quote }}}
+            - {name: OTEL_SERVICE_NAME, value: wamn-control}
+            - {name: OTEL_TRACES_SAMPLER, value: {{ required "Set traceSampler." .Values.traceSampler | quote }}}
+            - {name: OTEL_TRACES_SAMPLER_ARG, value: {{ required "Set traceSamplingRatio." .Values.traceSamplingRatio | quote }}}
+            - {name: OTEL_LOGS_EXPORTER, value: "none"}
+            - {name: OTEL_METRICS_EXPORTER, value: "none"}
             - {name: DOCKER_CONFIG, value: /credentials/registry}
           volumeMounts:
             - {name: configuration, mountPath: /etc/wamn/control, readOnly: true}

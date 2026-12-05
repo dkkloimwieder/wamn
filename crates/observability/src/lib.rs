@@ -1,4 +1,4 @@
-//! The host's tracing subscriber.
+//! The process tracing subscriber for host, control, and identity.
 //!
 //! It installs the layers of `wash_runtime::observability::initialize_observability`
 //! through the embedder path that function documents, and wraps them in
@@ -15,23 +15,37 @@ use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{Layer as _, Registry};
-use wash_runtime::observability::{flush, install_providers, log_configuration};
+use wash_runtime::observability::{install_providers, log_configuration};
 
-/// Install the process subscriber and return the flush to run on exit.
+/// Flush pending telemetry while the runtime can still send it.
+pub async fn flush() {
+    use wash_runtime::observability::{FLUSH_BUDGET, flush_within};
+    if !flush_within(FLUSH_BUDGET).await {
+        tracing::warn!("OTLP export did not finish before shutdown");
+    }
+}
+
+/// Install the process subscriber and configure OTLP export.
 ///
-/// The layers and their filters decide what wash-runtime's do.
-pub fn initialize(level: Level) -> anyhow::Result<Box<dyn FnOnce()>> {
-    let fmt_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(level.as_str()))
-        .add_directive("async_nats=error".parse()?)
-        .add_directive("wasm_pkg_client=error".parse()?)
-        .add_directive("wasm_pkg_core=error".parse()?);
+/// The OTEL environment variables configure the exporters and sampler.
+pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
+    let mut fmt_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
+    if host_console {
+        fmt_filter = fmt_filter
+            .add_directive("async_nats=error".parse()?)
+            .add_directive("wasm_pkg_client=error".parse()?)
+            .add_directive("wasm_pkg_core=error".parse()?);
+    }
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .log_internal_errors(false)
-        .with_target(false)
-        .with_ansi(false)
-        .with_filter(fmt_filter);
+        .log_internal_errors(false);
+    let fmt_layer = if host_console {
+        fmt_layer.with_target(false).with_ansi(false)
+    } else {
+        fmt_layer
+    }
+    .with_filter(fmt_filter);
 
     // Telemetry that cannot be set up is worth a warning, not an exit.
     let providers = match install_providers() {
@@ -42,7 +56,7 @@ pub fn initialize(level: Level) -> anyhow::Result<Box<dyn FnOnce()>> {
                 .context("failed to install the tracing subscriber")?;
             tracing::warn!("failed to set up OTLP export: {error:#}; continuing without it");
             log_configuration();
-            return Ok(Box::new(flush));
+            return Ok(());
         }
     };
     // wash-runtime gives the exported signals an `EnvFilter` of the bare level.
@@ -61,7 +75,7 @@ pub fn initialize(level: Level) -> anyhow::Result<Box<dyn FnOnce()>> {
     .try_init()
     .context("failed to install the tracing subscriber")?;
     log_configuration();
-    Ok(Box::new(flush))
+    Ok(())
 }
 
 /// Whether the active OpenTelemetry span lets a new span be created.
