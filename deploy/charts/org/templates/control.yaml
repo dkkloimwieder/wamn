@@ -68,6 +68,11 @@ spec:
           resources: {{- toYaml .Values.control.resources | nindent 12 }}
           args: [platform]
           ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            httpGet:
+              scheme: HTTP
+              path: /readyz
+              port: http
           env:
             - {name: DOCKER_CONFIG, value: /credentials/registry}
           volumeMounts:

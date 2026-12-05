@@ -25,6 +25,7 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use host_route::{HostRouteDelivery, HostRouteHandlers};
+use hyper::{Method, Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -319,6 +320,9 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
                         let oauth = oauth.as_ref().map(Arc::clone);
                         let logins = Arc::clone(&logins);
                         async move {
+                            if let Some(response) = readiness_response(&request) {
+                                return Ok(response);
+                            }
                             let request = body::incoming(request);
                             let response = if request.uri().path() == "/oauth/callback" && let Some(oauth) = oauth {
                                 control_route::oauth_callback::response(&oauth, &logins, request).await
@@ -348,6 +352,21 @@ pub async fn serve(mut config: Configuration) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn readiness_response<B>(request: &Request<B>) -> Option<Response<body::HttpBody>> {
+    if request.method() != Method::GET
+        || request.uri().path() != "/readyz"
+        || request.uri().query().is_some()
+    {
+        return None;
+    }
+    let mut response = Response::new(body::full(bytes::Bytes::from_static(b"ok\n")));
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain"),
+    );
+    Some(response)
+}
+
 async fn shutdown() -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -357,4 +376,30 @@ async fn shutdown() -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::{Method, Request, StatusCode};
+
+    use super::readiness_response;
+
+    #[test]
+    fn readiness_get_succeeds_without_credentials() {
+        let request = Request::get("/readyz").body(()).unwrap();
+        let response = readiness_response(&request).expect("serve the readiness probe");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn readiness_matches_only_get_on_the_probe_path_without_a_query() {
+        for (method, path) in [
+            (Method::POST, "/readyz"),
+            (Method::GET, "/readyz?probe=1"),
+            (Method::GET, "/wamn_control/app/mine"),
+        ] {
+            let request = Request::builder().method(method).uri(path).body(()).unwrap();
+            assert!(readiness_response(&request).is_none());
+        }
+    }
 }

@@ -36,7 +36,7 @@ pub async fn read_limited(mut body: HttpBody, maximum: u64) -> Result<Vec<u8>, R
     .map_err(|_| ReadError::Timeout)?
 }
 
-fn full(bytes: Bytes) -> HttpBody {
+pub(super) fn full(bytes: Bytes) -> HttpBody {
     Full::new(bytes)
         .map_err(|never| match never {})
         .boxed_unsync()
