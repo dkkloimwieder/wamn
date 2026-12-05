@@ -7,6 +7,8 @@ license.workspace = true
 
 [dev-dependencies]
 wamn-build-output.workspace = true
+wamn-broker.workspace = true
+wamn-event.workspace = true
 wamn-number-pattern.workspace = true
 wamn-package.workspace = true
 url.workspace = true
@@ -36,9 +38,10 @@ tower-service.workspace = true
 kube = { workspace = true, features = ["ws"] }
 k8s-openapi = { workspace = true }
 rustls.workspace = true
-# The host user check connects to NATS with a signed user, as the host does.
+# The host user and CDC checks connect to NATS with signed users.
 async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
 nkeys.workspace = true
+zeroize.workspace = true
 wamn-identity-client.workspace = true
 # The host journeys find control and application route paths in the route table.
 wamn-routes.workspace = true

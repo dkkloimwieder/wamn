@@ -1,7 +1,9 @@
 //! Run change capture from one mounted JSON configuration.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -19,6 +21,9 @@ struct Cli {
     /// Mounted reader settings as JSON.
     #[arg(long)]
     settings: PathBuf,
+    /// HTTP readiness port.
+    #[arg(long)]
+    probe_port: u16,
 }
 
 #[derive(serde::Deserialize)]
@@ -54,7 +59,6 @@ async fn main() -> anyhow::Result<()> {
     let bytes = std::fs::read(&cli.settings)
         .with_context(|| format!("read reader settings {}", cli.settings.display()))?;
     let settings: Settings = serde_json::from_slice(&bytes).context("decode reader settings")?;
-    let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
     let token = CancellationToken::new();
     let signalled = token.clone();
     // The process can run as PID 1, which needs a signal handler.
@@ -68,6 +72,22 @@ async fn main() -> anyhow::Result<()> {
         signalled.cancel();
     });
 
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cli.probe_port)))
+        .await
+        .context("bind the CDC readiness port")?;
+    let session_open = Arc::new(AtomicBool::new(false));
+    tokio::select! {
+        result = wamn_cdc_reader::readiness::serve(listener, Arc::clone(&session_open)) => match result {},
+        result = capture(settings, &token, &session_open) => result,
+    }
+}
+
+async fn capture(
+    settings: Settings,
+    token: &CancellationToken,
+    session_open: &AtomicBool,
+) -> anyhow::Result<()> {
+    let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
     let source = tokio::select! {
         biased;
         () = token.cancelled() => return Ok(()),
@@ -83,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),
     };
-    wamn_cdc_reader::run(&source, &config, &publisher, &token).await
+    wamn_cdc_reader::run(&source, &config, &publisher, token, session_open).await
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -101,7 +121,7 @@ mod tests {
         }
 
         // /dev/full fails both the event write and any internal diagnostic.
-        // A subprocess keeps the failing stderr away from the parent harness.
+        // A subprocess keeps the failing stderr away from the test runner.
         let stderr = OpenOptions::new().write(true).open("/dev/full").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([

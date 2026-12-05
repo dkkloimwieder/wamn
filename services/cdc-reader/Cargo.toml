@@ -16,7 +16,10 @@ wamn-package.workspace = true
 wamn-broker = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros", "signal"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros", "net", "signal"] }
 tokio-util = { workspace = true, features = ["rt"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }

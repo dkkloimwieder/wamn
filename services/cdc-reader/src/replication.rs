@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -21,6 +21,8 @@ use wamn_event::reader::{
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
+
+use crate::readiness::SessionReadiness;
 
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
@@ -112,17 +114,21 @@ impl ReplicationSource {
     }
 
     /// Open a session on the existing publication and replication position.
-    pub async fn open(
-        &self,
+    pub async fn open<'a>(
+        &'a self,
         token: CancellationToken,
-    ) -> Result<ReplicationSession<'_>, SessionFailure> {
-        open_session(self, token).await.map_err(session_failure)
+        session_open: &'a AtomicBool,
+    ) -> Result<ReplicationSession<'a>, SessionFailure> {
+        open_session(self, token, session_open)
+            .await
+            .map_err(session_failure)
     }
 }
 
 /// An open replication session with its source identity and timeline history.
 pub struct ReplicationSession<'a> {
     source: &'a ReplicationSource,
+    readiness: Option<SessionReadiness<'a>>,
     stream: EventStream,
     identity: pg_walstream::ServerIdentity,
     history: Vec<pg_walstream::TimelineSwitch>,
@@ -168,6 +174,7 @@ impl fmt::Debug for ReplicationSession<'_> {
 impl ReplicationSession<'_> {
     /// Stop reading and release the replication connection.
     pub async fn shutdown(&mut self) {
+        self.readiness = None;
         let _ = self.stream.shutdown().await;
     }
 
@@ -384,21 +391,23 @@ fn session_failure(error: ReplicationError) -> SessionFailure {
     }
 }
 
-/// Classify a pg_walstream error. Invalidation keywords are validated across
-/// ALL variants (the server message may surface as a connection error).
 fn classify(e: &ReplicationError) -> SessionFate {
-    let msg = e.to_string().to_ascii_lowercase();
-    if msg.contains("invalidat")
-        || msg.contains("can no longer be used")
-        || (msg.contains("replication slot") && msg.contains("does not exist"))
-    {
-        return SessionFate::CaptureGap;
-    }
     match e {
         ReplicationError::Cancelled(_) => SessionFate::Cancelled,
         ReplicationError::ReplicationSlot(_) => SessionFate::CaptureGap,
-        ReplicationError::Authentication(_) | ReplicationError::Config(_) => SessionFate::Fatal,
-        _ => SessionFate::Reopen,
+        ReplicationError::Authentication(_)
+        | ReplicationError::Config(_)
+        | ReplicationError::PermanentConnection(_) => SessionFate::Fatal,
+        ReplicationError::Protocol(_)
+        | ReplicationError::Buffer(_)
+        | ReplicationError::TransientConnection(_)
+        | ReplicationError::ReplicationConnection(_)
+        | ReplicationError::Timeout(_)
+        | ReplicationError::Io(_)
+        | ReplicationError::StringConversion(_)
+        | ReplicationError::Deserialize(_)
+        | ReplicationError::Backend(_)
+        | ReplicationError::StreamStopped(_) => SessionFate::Reopen,
     }
 }
 
@@ -582,10 +591,11 @@ async fn wait_for_replication(
         .with_context(|| format!("read replication slot {name} during startup"))
 }
 
-async fn open_session(
-    source: &ReplicationSource,
+async fn open_session<'a>(
+    source: &'a ReplicationSource,
     token: CancellationToken,
-) -> Result<ReplicationSession<'_>, ReplicationError> {
+    session_open: &'a AtomicBool,
+) -> Result<ReplicationSession<'a>, ReplicationError> {
     let url = replication_url(&source.replication_url)
         .map_err(|e| ReplicationError::Config(e.to_string()))?;
     let cfg = ReplicationStreamConfig::new(
@@ -617,6 +627,7 @@ async fn open_session(
     stream.start(None).await?;
     Ok(ReplicationSession {
         source,
+        readiness: Some(SessionReadiness::open(session_open)),
         stream: stream.into_stream(token),
         identity,
         history,
@@ -770,33 +781,31 @@ mod tests {
 
     #[test]
     fn classify_routes_the_session_fates() {
-        use SessionFate::*;
-        assert_eq!(
-            classify(&ReplicationError::Cancelled("x".into())),
-            Cancelled
-        );
-        assert_eq!(
-            classify(&ReplicationError::Authentication("x".into())),
-            Fatal
-        );
-        assert_eq!(classify(&ReplicationError::Config("x".into())), Fatal);
-        assert_eq!(
-            classify(&ReplicationError::TransientConnection("reset".into())),
-            Reopen
-        );
-        // Invalidation messages classify the failure as a capture gap.
-        assert_eq!(
-            classify(&ReplicationError::ReplicationConnection(
-                "ERROR: this slot has been invalidated because of wal_removed".into()
-            )),
-            CaptureGap
-        );
-        assert_eq!(
-            classify(&ReplicationError::Protocol(
-                "slot can no longer be used".into()
-            )),
-            CaptureGap
-        );
+        use ReplicationError::*;
+        use SessionFate::{CaptureGap, Fatal, Reopen};
+        let cases = [
+            (Protocol(String::new()), Reopen),
+            (Buffer(String::new()), Reopen),
+            (TransientConnection(String::new()), Reopen),
+            (PermanentConnection(String::new()), Fatal),
+            (ReplicationConnection(String::new()), Reopen),
+            (Authentication(String::new()), Fatal),
+            (ReplicationSlot(String::new()), CaptureGap),
+            (Timeout(String::new()), Reopen),
+            (Cancelled(String::new()), SessionFate::Cancelled),
+            (Config("invalidated_at".into()), Fatal),
+            (Io(std::io::Error::other("")), Reopen),
+            (
+                StringConversion(std::ffi::CString::new(b"\0").unwrap_err()),
+                Reopen,
+            ),
+            (Deserialize(String::new()), Reopen),
+            (Backend(String::new()), Reopen),
+            (StreamStopped(0_u64.into()), Reopen),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(classify(&error), expected, "{error:?}");
+        }
     }
 
     #[test]

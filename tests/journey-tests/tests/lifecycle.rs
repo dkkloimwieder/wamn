@@ -9,24 +9,31 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE, FIXTURE_PACKAGE, app_get, control, fixture, ready, runtime};
+use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
+use common::host::{FIXTURE, FIXTURE_PACKAGE, Forward, app_get, control, fixture, ready, runtime};
 use common::request::{delete_host, until, wait_host_restarted, wamn};
 use common::{
-    App, Env, Org, Routes, active_project_cluster, observe_project_cluster, probe_image,
-    probe_template, run, run_job,
+    App, Env, Org, PLATFORM, Routes, active_project_cluster, observe_project_cluster,
+    prepare_caller, probe_image, probe_template, run, run_job, secret_key,
 };
+use futures_util::StreamExt as _;
 use futures_util::future::try_join_all;
 use hyper::StatusCode;
-use k8s_openapi::api::core::v1::{Pod, Secret};
+use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
 use kube::Api;
-use kube::api::{ApiResource, DynamicObject, GroupVersionKind, ListParams};
+use kube::api::{ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams};
+use kube::core::Selector;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
+use wamn_broker::nats::{CREDENTIALS_KEY, InitialConnect, connect, tls_options, user_options};
 use wamn_env::app_chart::plan::workload_name;
+use wamn_event::{Op, SourceEvent};
 use wamn_http_client::HttpClient;
 use wamn_registry::{name, resource_names};
+use zeroize::Zeroizing;
 
 /// The CLI allows 16 minutes for a Job after submission, including the host drain.
 const COMMAND_DEADLINE: Duration = Duration::from_mins(17);
@@ -599,8 +606,114 @@ common::journey! {
             triple.env,
             triple.project
         );
+        let (_, bearer) = prepare_caller(
+            org,
+            triple,
+            &env.file,
+            &fixture(),
+            &env.app_api_url(FIXTURE)?,
+        )
+        .await
+        .context("authorize a fixture writer in the new project")?;
+        let routes = Routes {
+            endpoint: app.routes.endpoint.clone(),
+            host: app.routes.host.clone(),
+            bearer,
+            client: app.routes.client.clone(),
+        };
+        within(
+            OBSERVE_DEADLINE,
+            "observe a CDC publication after reinstall",
+            require_cdc_publication(env, &routes),
+        )
+        .await?;
         Ok(())
     }
+}
+
+async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<()> {
+    let triple = &env.triple;
+    let client = &env.org.cluster.client;
+    let namespace = env.namespace();
+    let deployments = Api::<Deployment>::namespaced(client.clone(), &namespace);
+    let reader = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+    let spec = deployments
+        .get(&reader)
+        .await?
+        .spec
+        .context("CDC reader deployment spec")?;
+    let selector = Selector::try_from(spec.selector)?;
+    let pods = Api::<Pod>::namespaced(client.clone(), &namespace);
+    let params = ListParams::default().labels_from(&selector);
+    // A new pod must open NATS with the credential mounted after the chart reruns.
+    pods.delete_collection(&DeleteParams::default(), &params)
+        .await?;
+    until(
+        OBSERVE_DEADLINE,
+        "the replacement CDC reader is ready",
+        || async {
+            Ok(pods
+                .list(&params)
+                .await?
+                .items
+                .iter()
+                .any(|pod| pod.metadata.deletion_timestamp.is_none() && ready(pod))
+                .then_some(()))
+        },
+    )
+    .await?;
+
+    let ca = Api::<ConfigMap>::namespaced(client.clone(), &namespace)
+        .get("nats-ca")
+        .await?
+        .data
+        .and_then(|mut data| data.remove("ca.crt"))
+        .context("the NATS CA has no ca.crt")?;
+    let scratch = tempfile::tempdir()?;
+    let ca_file = scratch.path().join("nats-ca.crt");
+    std::fs::write(&ca_file, ca)?;
+    let forward = Forward::start(client, PLATFORM, "wamn-nats-0", 4222).await?;
+    let secret = name::env_nats_secret(&triple.org, &triple.env, "workflow-native");
+    let creds = Zeroizing::new(secret_key(client, &namespace, &secret, CREDENTIALS_KEY).await?);
+    let options = user_options(
+        async_nats::ConnectOptions::new().ignore_discovered_servers(),
+        std::str::from_utf8(&creds).context("decode the workflow NATS credential")?,
+    )?;
+    drop(creds);
+    let broker = connect(
+        tls_options(options, Some(&ca_file)),
+        &forward.address().to_string(),
+        InitialConnect::Once,
+    )
+    .await?;
+    let stream = name::stream_name(&triple.org, &triple.project, &triple.env);
+    let consumer = async_nats::jetstream::new(broker)
+        .create_consumer_on_stream(
+            pull::Config {
+                ack_policy: AckPolicy::None,
+                deliver_policy: DeliverPolicy::New,
+                inactive_threshold: OBSERVE_DEADLINE,
+                ..Default::default()
+            },
+            &stream,
+        )
+        .await?;
+    let mut messages = consumer.messages().await?;
+    let widget = create_widget(routes).await?;
+    while let Some(message) = messages.next().await {
+        let SourceEvent::Cdc(event) = SourceEvent::decode(&message?.payload)?;
+        if event.op == Op::Insert
+            && event
+                .new
+                .as_ref()
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str)
+                == Some(widget.as_str())
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the stream ended before the CDC reader published widget {widget}")
 }
 
 async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyhow::Result<()> {

@@ -271,7 +271,7 @@ impl Watches {
             let reader_name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
             let reader = self.deployments.get(&reader_name).await?;
             let deploying = stage == Stage::Deploy;
-            // The reader has no readiness probe. Availability shows that the pod runs.
+            // The readiness probe reports when the replication session opens.
             self.deployments
                 .check(&reader, returned, deploying, deployment_available)?;
             self.check_workloads(returned, deploying).await?;

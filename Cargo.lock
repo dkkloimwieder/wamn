@@ -6352,6 +6352,9 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "pg_walstream",
  "postgres-protocol",
  "rustls",
@@ -7041,8 +7044,10 @@ dependencies = [
  "url",
  "uuid",
  "wamn-authentication",
+ "wamn-broker",
  "wamn-build-output",
  "wamn-env",
+ "wamn-event",
  "wamn-http-client",
  "wamn-identity-client",
  "wamn-identity-protocol",
@@ -7053,6 +7058,7 @@ dependencies = [
  "wamn-postgres",
  "wamn-registry",
  "wamn-routes",
+ "zeroize",
 ]
 
 [[package]]

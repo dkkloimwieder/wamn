@@ -5,6 +5,7 @@
 {{- $_ := set $database "credential_root" $databaseRoot }}
 {{- $login := required "Set cdcReader.database.credentials.name" $database.credentials.name }}
 {{- $publication := $.Values.publication }}
+{{- $probePort := 8081 }}
 {{- $settings := dict "org" $publication.org "project" $publication.project "env" $publication.env "database" $database "cdc_name" $publication.name "nats_url" (required "cdcReader.natsUrl is required" .natsUrl) "nats_creds" "/etc/wamn/nats/user.creds" | toJson }}
 apiVersion: v1
 kind: ConfigMap
@@ -61,7 +62,10 @@ spec:
           image: {{ .image | quote }}
           resources: {{- toYaml $.Values.cdcReaderResources | nindent 12 }}
           command: [/usr/local/bin/wamn-cdc-reader]
-          args: [--settings, /etc/wamn/cdc/settings.json]
+          args: [--settings, /etc/wamn/cdc/settings.json, --probe-port, {{ $probePort | quote }}]
+          ports: [{name: readiness, containerPort: {{ $probePort }}}]
+          readinessProbe:
+            httpGet: {path: /readyz, port: readiness}
           volumeMounts:
             - {name: cdc, mountPath: /etc/wamn/cdc, readOnly: true}
             - {name: database, mountPath: {{ $databaseRoot | quote }}, readOnly: true}

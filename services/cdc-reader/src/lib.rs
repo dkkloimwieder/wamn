@@ -1,8 +1,10 @@
 //! Run the change capture process.
 
+pub mod readiness;
 pub mod replication;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tokio_util::sync::CancellationToken;
 use wamn_broker::publisher::JetStreamPublisher;
@@ -23,6 +25,7 @@ pub async fn run(
     config: &ReaderConfig,
     publisher: &JetStreamPublisher,
     token: &CancellationToken,
+    session_open: &AtomicBool,
 ) -> anyhow::Result<()> {
     let monitor = token.child_token();
     source.start_monitor(monitor.clone());
@@ -39,7 +42,7 @@ pub async fn run(
         }
     };
 
-    let mut session = match source.open(token.child_token()).await {
+    let mut session = match source.open(token.child_token(), session_open).await {
         Ok(session) => session,
         Err(error) => match error.fate {
             SessionFate::Cancelled => return Ok(()),
