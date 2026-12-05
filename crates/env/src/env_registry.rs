@@ -4,7 +4,35 @@ use crate::registry::deployment;
 use anyhow::Context as _;
 use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
 
-/// Record the project and its deployment in a provisioned environment.
+pub(crate) async fn require_active_project(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    triple: &Triple,
+) -> anyhow::Result<()> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT p.active AND o.active FROM registry.project p JOIN registry.org o ON o.id=p.org
+         WHERE p.org=$1 AND p.id=$2",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.project.as_str())
+    .fetch_optional(&mut **transaction)
+    .await
+    .context("read project activity")?
+    .with_context(|| {
+        format!(
+            "project {}/{} does not exist; create it with project.create first",
+            triple.org, triple.project
+        )
+    })?;
+    anyhow::ensure!(
+        active,
+        "project {}/{} is inactive",
+        triple.org,
+        triple.project
+    );
+    Ok(())
+}
+
+/// Record the deployment of an existing project in a provisioned environment.
 ///
 /// Returns the stored instance suffix. A new or re-added deployment uses `candidate`.
 pub(crate) async fn record_project_env(
@@ -15,25 +43,10 @@ pub(crate) async fn record_project_env(
     prod: bool,
     disposable: bool,
 ) -> anyhow::Result<InstanceSuffix> {
-    // Refuse an unprovisioned environment before recording the project.
     deployment::namespace(transaction, &triple.org, &triple.env)
         .await?
         .with_context(|| format!("env {}/{} is not provisioned", triple.org, triple.env))?;
-    deployment::record_project(transaction, &triple.org, &triple.project)
-        .await
-        .context("record project")?;
-    let active: bool = sqlx::query_scalar(wamn_identity::identity_sql::PROJECT_IN_ORG_SQL)
-        .bind(triple.org.as_str())
-        .bind(triple.project.as_str())
-        .fetch_one(&mut **transaction)
-        .await
-        .context("read project activity")?;
-    anyhow::ensure!(
-        active,
-        "project {}/{} is inactive",
-        triple.org,
-        triple.project
-    );
+    require_active_project(transaction, triple).await?;
     let target_id = deployment::target_id(transaction, target)
         .await
         .context("read deployment target")?

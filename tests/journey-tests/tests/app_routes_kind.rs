@@ -269,7 +269,7 @@ common::journey! {
 /// Run the role verb `args` on the application host with the org owner session, because
 /// the role routes need `admin` and an API service cannot hold it.
 async fn owner(app: &App, args: &[&str]) -> anyhow::Result<()> {
-    let mut command = app.env.org.command();
+    let mut command = app.env.org.command().await?;
     command
         .args(args)
         .args(["--app-url", &app.env.app_api_url(common::host::FIXTURE)?]);

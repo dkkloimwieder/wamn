@@ -49,6 +49,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use wamn_build_output::COMPILED_MANIFEST_NAME;
 use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
+use wamn_identity_protocol::wire::{
+    PASSWORD_ENROLL_PATH, PASSWORD_RENEW_PATH, PASSWORD_SESSION_PATH, SessionResponse,
+};
 use wamn_package::local_operation::LocalOperation;
 use wamn_package::registered_operation::RegisteredOperation;
 use wamn_registry::{OrgId, Triple, name};
@@ -215,7 +218,7 @@ pub struct Org {
     pub cluster: Cluster,
     pub name: OrgId,
     pub owner: PrincipalId,
-    pub token: String,
+    session: Arc<OwnerSession>,
     _capacity: Option<Capacity>,
 }
 
@@ -231,12 +234,17 @@ impl Org {
         let (command, email) = cluster.org_create_command(&name);
         run(command).await?;
         let (owner, invitation) = invitation(&cluster.client, &email).await?;
-        let token = session(&cluster.client, &name, &email, &owner, &invitation).await?;
+        let credentials = session(&cluster.client, &name, &email, &owner, &invitation).await?;
+        let session = Arc::new(OwnerSession {
+            client: cluster.client.clone(),
+            audience: name::org_audience(&name),
+            credentials: tokio::sync::Mutex::new(credentials),
+        });
         Ok(Self {
             cluster,
             name,
             owner,
-            token,
+            session,
             _capacity: capacity,
         })
     }
@@ -247,12 +255,20 @@ impl Org {
     }
 
     /// A `wamn` child with the owner session.
-    pub fn command(&self) -> std::process::Command {
+    pub async fn command(&self) -> anyhow::Result<std::process::Command> {
+        let mut command = self.control_command();
+        command.env("WAMN_TOKEN", self.session.command_token().await?);
+        Ok(command)
+    }
+
+    fn control_command(&self) -> std::process::Command {
         let mut command = self.cluster.command();
+        command.env("WAMN_CONTROL_URL", self.control_url());
         command
-            .env("WAMN_CONTROL_URL", self.control_url())
-            .env("WAMN_TOKEN", &self.token);
-        command
+    }
+
+    pub async fn token(&self) -> anyhow::Result<String> {
+        self.session.token(300).await
     }
 
     /// Provision an env through the operator command.
@@ -266,14 +282,15 @@ impl Org {
 
     /// Write an environment file with one project and one application, and run `wamn env apply`.
     pub async fn apply(self, app: &str) -> anyhow::Result<Env> {
-        let env = self.prepare_env(app)?;
+        let env = self.prepare_env(app).await?;
         env.org.create_env(&env.file).await?;
         env.apply().await?;
         Ok(env)
     }
 
-    /// Write the production environment file for create and apply.
-    pub fn prepare_env(self, app: &str) -> anyhow::Result<Env> {
+    /// Create the project and write the production environment file.
+    pub async fn prepare_env(self, app: &str) -> anyhow::Result<Env> {
+        host::control(&self, "project.create", json!({"project": PROJECT})).await?;
         let scratch = tempfile::tempdir()?;
         let file = scratch.path().join("env.yaml");
         // A JSON document is a YAML document.
@@ -316,7 +333,7 @@ pub struct Env {
 impl Env {
     /// Apply the prepared environment file.
     pub async fn apply(&self) -> anyhow::Result<()> {
-        let mut command = self.org.command();
+        let mut command = self.org.command().await?;
         command.args(["env", "apply", "--env"]).arg(&self.file);
         run(command).await.map(drop)
     }
@@ -352,7 +369,7 @@ impl Env {
 
     /// Run `wamn deploy` for the application's source package.
     pub async fn deploy(&self, package: &Path, app: &str) -> anyhow::Result<()> {
-        let mut command = self.org.command();
+        let mut command = self.org.command().await?;
         command
             .arg("deploy")
             .arg(package)
@@ -487,13 +504,13 @@ pub(super) async fn prepare_caller(
             operations.insert(reference(&base.package, &base.version, local)?);
         }
     }
-    let mut command = org.command();
+    let mut command = org.command().await?;
     command
         .args(["create-role", "--app-url", app_url])
         .args(["--role", CALLER_ROLE]);
     run(command).await?;
     for operation in &operations {
-        let mut command = org.command();
+        let mut command = org.command().await?;
         command
             .args(["grant-permission", "--app-url", app_url])
             .args(["--role", CALLER_ROLE, "--operation", operation]);
@@ -1060,19 +1077,64 @@ async fn invitation(client: &kube::Client, email: &str) -> anyhow::Result<(Princ
     bail!("no identity pod holds an invitation for {email}")
 }
 
-/// Enroll the owner's password and open a session for the org audience.
+pub(super) struct OwnerSession {
+    client: kube::Client,
+    audience: String,
+    credentials: tokio::sync::Mutex<SessionResponse>,
+}
+
+impl OwnerSession {
+    async fn command_token(&self) -> anyhow::Result<String> {
+        // A fresh token lasts 15 minutes. Allow five minutes between renewals.
+        self.token(10 * 60).await
+    }
+
+    async fn token(&self, minimum_seconds: i64) -> anyhow::Result<String> {
+        let mut credentials = self.credentials.lock().await;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        )
+        .context("system time in seconds exceeds the session timestamp range")?;
+        if credentials.expires_at.saturating_sub(now) < minimum_seconds {
+            *credentials = renew_owner(&self.client, &self.audience, &credentials.renewal_token)
+                .await
+                .context("renew the journey owner session")?;
+        }
+        Ok(credentials.access_token.clone())
+    }
+}
+
+async fn renew_owner(
+    client: &kube::Client,
+    audience: &str,
+    renewal_token: &str,
+) -> anyhow::Result<SessionResponse> {
+    let (identity, base, _forward) = host::identity_client(client, "password").await?;
+    // Identity revokes the session if a consumed renewal token is replayed.
+    let response = identity
+        .send(json_request(
+            Request::post(format!("{base}{PASSWORD_RENEW_PATH}")),
+            &json!({"renewal_token": renewal_token, "aud": audience}),
+        )?)
+        .await?;
+    read_session(response).await
+}
+
+/// Enroll a password and open a session for the org audience.
 async fn session(
     client: &kube::Client,
     org: &OrgId,
     email: &str,
     owner: &PrincipalId,
     invitation: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<SessionResponse> {
     let (identity, base, _forward) = host::identity_client(client, "password").await?;
     let password = uuid::Uuid::new_v4().simple().to_string();
     let enrolled = identity
         .send(json_request(
-            Request::post(format!("{base}/password/enroll")),
+            Request::post(format!("{base}{PASSWORD_ENROLL_PATH}")),
             &json!({"principal_id": owner, "invitation": invitation, "password": password}),
         )?)
         .await?;
@@ -1084,20 +1146,18 @@ async fn session(
     );
     let session = identity
         .send(json_request(
-            Request::post(format!("{base}/password/session")),
+            Request::post(format!("{base}{PASSWORD_SESSION_PATH}")),
             &json!({"email": email, "password": password, "aud": name::org_audience(org)}),
         )?)
         .await?;
-    let status = session.status;
-    let body: Value = serde_json::from_slice(&session.body().await?)?;
-    ensure!(
-        status == hyper::StatusCode::OK,
-        "session answered {status}: {body}"
-    );
-    body["access_token"]
-        .as_str()
-        .map(str::to_owned)
-        .with_context(|| format!("the session has no access token: {body}"))
+    read_session(session).await
+}
+
+async fn read_session(response: HttpsResponse) -> anyhow::Result<SessionResponse> {
+    let status = response.status;
+    ensure!(status == StatusCode::OK, "session answered {status}");
+    serde_json::from_slice(&response.body().await?)
+        .map_err(|_| anyhow::anyhow!("decode the session"))
 }
 
 /// One of [`CAPACITY`] places. Each test thread waits here before it creates an org.

@@ -26,10 +26,16 @@ pub async fn create_project(
         ));
     }
     lock_org_memberships(client, org).await?;
-    let created = crate::registry::deployment::record_project(client, org, project)
-        .await
-        .map_err(|error| database_error(&error))?;
-    if !created {
+    let created = sqlx::query(
+        "INSERT INTO registry.project (org, id) VALUES ($1, $2)
+         ON CONFLICT (org, id) DO NOTHING",
+    )
+    .bind(org.as_str())
+    .bind(project.as_str())
+    .execute(client)
+    .await
+    .map_err(|error| database_error(&error))?;
+    if created.rows_affected() == 0 {
         return Err(IdentityError::refused(
             IdentityErrorType::Conflict,
             IdentityRefusal::ProjectExists,

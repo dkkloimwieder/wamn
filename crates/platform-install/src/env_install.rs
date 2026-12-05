@@ -341,7 +341,7 @@ pub async fn read_env_default_cpu_millicores(database: &Path) -> anyhow::Result<
 pub enum EnvSqlStep {
     /// Record the environment before Helm installs its boundary chart.
     Record,
-    /// Rotate and publish the worker login after the `env-boundary` chart creates its Secret.
+    /// Complete the worker login and Secret after the boundary chart runs.
     PublishWorker,
 }
 
@@ -397,29 +397,50 @@ async fn publish_worker(
     prod: bool,
     default_cpu_millicores: Option<i64>,
 ) -> anyhow::Result<bool> {
-    let api = KubernetesApi::in_cluster()?;
+    let mut api = KubernetesApi::in_cluster()?;
+    api.namespace = name::env_key(org, env);
     // The Job closes this session after publication, which releases both locks.
     wait_env_lock(connection, org, env)
         .await
-        .with_context(|| format!("lock environment {org}/{env} for worker login rotation"))?;
-    lock_env_login(connection, org, env).await?;
-    let worker =
-        create_env_worker_login(connection, org, env, prod, default_cpu_millicores).await?;
-    env_resources::publish_login(
-        &api,
-        &worker.settings.namespace,
-        APPLY_SECRET,
-        worker.login.as_str(),
-        &worker.password,
-    )
-    .await
-    .context(
-        "The Secret update failed. The environment worker login is unusable until the provisioning Job succeeds. \
-         Run env create again to continue.",
-    )?;
+        .with_context(|| format!("lock environment {org}/{env} for worker login publication"))?;
+    let login = lock_env_login(connection, org, env).await?;
+    let (has_credentials, resource_version) = api
+        .secret_key_presence(APPLY_SECRET, &["username", "password"])
+        .await
+        .context("read the worker Secret keys and resource version")?;
+    if worker_login_needs_publication(connection, &login, has_credentials).await? {
+        // Leave the password key absent if the Job stops before publication.
+        let resource_version =
+            env_resources::patch_login_password(&api, APPLY_SECRET, &resource_version, None).await?;
+        let worker =
+            create_env_worker_login(connection, org, env, prod, default_cpu_millicores).await?;
+        env_resources::patch_login_password(
+            &api,
+            APPLY_SECRET,
+            &resource_version,
+            Some(&worker.password),
+        )
+        .await
+        .context("publish the worker password. Run env create again to continue")?;
+    }
     has_applied_projects(connection, org, env)
         .await
-        .context("find applied projects after publishing the worker login")
+        .context("find applied projects before refreshing the environment")
+}
+
+async fn worker_login_needs_publication(
+    connection: &mut sqlx::PgConnection,
+    login: &wamn_role::LoginName,
+    has_credentials: bool,
+) -> anyhow::Result<bool> {
+    if !has_credentials {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT NOT EXISTS (SELECT FROM pg_roles WHERE rolname=$1 AND rolcanlogin)")
+        .bind(login.as_str())
+        .fetch_one(connection)
+        .await
+        .context("find the environment worker login")
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -471,6 +492,24 @@ mod tests {
         validate_names(&org, &"b".repeat(9).parse()?)?;
         assert!(validate_names(&org, &"b".repeat(10).parse()?).is_err());
         assert!(validate_names(&org, &"b".repeat(23).parse()?).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn worker_login_publication_requires_a_missing_login_or_key() -> anyhow::Result<()> {
+        let system = wamn_test_infrastructure::database::system().await?;
+        let mut admin = system.admin().await?;
+        let org = "acme".parse()?;
+        let env = "dev".parse()?;
+
+        let login = lock_env_login(&mut admin, &org, &env).await?;
+        let mut observer =
+            wamn_test_infrastructure::database::observer(&system.postgres, &system.database).await?;
+        assert!(worker_login_needs_publication(&mut observer, &login, true).await?);
+        create_env_worker_login(&mut admin, &org, &env, false, None).await?;
+        assert!(!worker_login_needs_publication(&mut observer, &login, true).await?);
+        assert!(worker_login_needs_publication(&mut observer, &login, false).await?);
         Ok(())
     }
 

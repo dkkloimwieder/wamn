@@ -323,6 +323,7 @@ A missing file or entry fails the test.
 
 Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace and its pull Secret.
 It creates its own org with `wamn org create` and a unique owner email, then opens the owner session.
+It creates the project through `project.create`.
 The test calls `journey-inputs` again to prepare the environment namespace, pull Secret, and OAuth key.
 The pull Secrets contain empty entries for the publishing and pod addresses.
 Then it provisions the environment with `wamn env create` and applies it with `wamn env apply`.

@@ -1149,12 +1149,18 @@ It seeds one active target named `cloud`. Repeated schema upgrades create no add
 These catalog and target tables exist only in the system database and grant no application access.
 An environment stores its target identity on first apply. The target cannot change. `target_application` and the target platform connection remain separate work.
 Provisioning records the unique Kubernetes namespace in `registry.env.namespace`.
-It creates the env worker login and initializes the budgets and container defaults in `registry.env_quota` in the same transaction.
-On kind, a Job in `platform` commits these rows and publishes the worker login to its assigned Secret.
+It initializes the budgets and container defaults in `registry.env_quota` in the same transaction.
+The environment boundary chart renders the worker's basic-auth Secret with its fixed username.
+On kind, a second Job in `platform` creates or repairs the worker login if the login or either Secret key is missing after Helm runs.
+The Job's Role grants `get` and `patch` on `wamn-apply-db` only. The Job reads the key names and publishes only the password after commit.
 The operator command reads the public quota from the Job result and applies the remaining Kubernetes objects.
 `registry.login_org()` and `registry.login_env()` resolve the worker's coordinates from its authenticated login.
 Row policies restrict environment data to that worker's environment. Control still spans its org's environments.
 Only provisioning can add a mapping. Environment apply requires an existing mapping.
+Control creates `registry.project` rows through `project.create`. The apply role reads project definitions and writes project deployments.
+The control role reads `identity.principal`. The identity issuer creates and updates principal rows.
+The apply role deletes project environment memberships on deactivation. Control inserts the memberships.
+The apply role can update `identity.org_membership.active` to lock membership rows in `identity::org::lock_org_memberships`.
 Identity uses this mapping after Kubernetes TokenReview to authorize NATS credentials.
 It records revocable public keys in `identity.nats_user`, including shared host user keys.
 Account publication runs after its database transaction commits.
@@ -1163,7 +1169,7 @@ The rollout skips an environment only if `registry.env.applied_bundle_digest` ma
 A platform upgrade changes the current digest. The rollout refreshes environments that have an older digest and applied project settings.
 The environment apply role can update this column under the existing environment row policy.
 At the start of `wamn env create`, the record Job clears the digest.
-The env worker clears the digest for `env.configure` and `project_env.deactivate` after it takes the environment lock and before it changes any resources.
+For `env.configure`, the env worker clears the digest in the project reservation transaction. For `project_env.deactivate`, it clears the digest after it takes the environment lock.
 Only a standalone `env.refresh` Job sets the digest. It records the digest and success event in the same transaction.
 The column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
 The environment history trigger includes the column in its JSON row images.

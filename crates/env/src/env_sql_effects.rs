@@ -615,12 +615,23 @@ pub(crate) async fn reserve(
     wamn_identity::identity::org::lock_org_memberships(&mut transaction, &first.settings.org)
         .await?;
     for project in projects {
+        crate::env_registry::require_active_project(&mut transaction, &project.triple()).await?;
+    }
+    for project in projects {
         reserved.push(
             reserve_project(&mut transaction, project, prod, disposable)
                 .await
                 .with_context(|| format!("reserve project {}", project.settings.project))?,
         );
     }
+    wamn_platform_install::env_install::record_applied_bundle(
+        &mut transaction,
+        &first.settings.org,
+        &first.settings.env,
+        None,
+    )
+    .await
+    .context("clear the applied bundle before changing the environment")?;
     transaction
         .commit()
         .await

@@ -19,12 +19,6 @@ pub(super) async fn configure(
     document: EnvFile,
     app: Option<&AppName>,
 ) -> anyhow::Result<()> {
-    env_sql_effects::clear_applied_bundle(
-        &platform.system_transaction_url,
-        &document.org,
-        &document.env,
-    )
-    .await?;
     super::runtime::resolve_platform(platform).await?;
     let database = document.database.clone();
     let readiness_budget_seconds = document.readiness_budget_seconds;

@@ -62,7 +62,7 @@ pub struct OtherEnv<'a> {
 }
 
 impl<'a> OtherEnv<'a> {
-    /// Write the file for a non-production environment and run `wamn env apply`.
+    /// Apply the org's existing fixture project in another environment.
     pub async fn apply(org: &'a Org, env: &str, app: &str) -> anyhow::Result<Self> {
         let scratch = tempfile::tempdir()?;
         let file = scratch.path().join("env.yaml");
@@ -78,7 +78,7 @@ impl<'a> OtherEnv<'a> {
         };
         failure::env(&env.triple);
         org.create_env(&env.file).await?;
-        let mut command = org.command();
+        let mut command = org.command().await?;
         command.args(["env", "apply", "--env"]).arg(&env.file);
         run(command).await?;
         Ok(env)
@@ -93,7 +93,7 @@ impl Drop for OtherEnv<'_> {
 
 /// Run one `wamn` child with the owner session and return its output.
 pub async fn wamn(org: &Org, args: &[&str]) -> anyhow::Result<String> {
-    let mut command = org.command();
+    let mut command = org.command().await?;
     command.args(args);
     run(command).await
 }
@@ -108,7 +108,7 @@ pub async fn caller(
 ) -> anyhow::Result<(PrincipalId, String)> {
     let scratch = tempfile::tempdir()?;
     let secret = scratch.path().join("caller.json");
-    let mut command = org.command();
+    let mut command = org.command().await?;
     command
         .args(["create-api-service", "--project", triple.project.as_str()])
         .arg("--env")

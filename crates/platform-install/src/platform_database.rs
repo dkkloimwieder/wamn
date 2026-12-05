@@ -15,12 +15,12 @@ pub async fn lock_org_login(
     Ok(())
 }
 
-/// Hold the worker login lock across SQL commit and Secret publication.
+/// Return the worker login name and hold its lock across SQL commit and Secret publication.
 pub async fn lock_env_login(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     env: &wamn_registry::EnvName,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<wamn_role::LoginName> {
     let login: String =
         sqlx::query_scalar("SELECT registry.env_worker_login($1, $2, current_database())")
             .bind(org.as_str())
@@ -30,7 +30,8 @@ pub async fn lock_env_login(
             .context("resolve the env worker login")?;
     lock_login(connection, &login)
         .await
-        .context("lock the env worker login")
+        .context("lock the env worker login")?;
+    Ok(login.parse()?)
 }
 
 async fn lock_login(connection: &mut sqlx::PgConnection, login: &str) -> anyhow::Result<()> {

@@ -161,7 +161,6 @@ pub struct EnvWorkerLogin {
     pub login: LoginName,
     /// The password to publish in the worker's Secret.
     pub password: String,
-    pub(crate) settings: EnvSettings,
 }
 
 impl fmt::Debug for EnvWorkerLogin {
@@ -202,7 +201,7 @@ pub async fn create_env_worker_login(
     .execute(&mut *transaction)
     .await
     .context("lock the env worker login")?;
-    let (login, settings) =
+    let (login, _) =
         provision_env(&mut transaction, org, env, prod, default_cpu_millicores).await?;
     write_login(
         &mut transaction,
@@ -216,11 +215,7 @@ pub async fn create_env_worker_login(
         .commit()
         .await
         .context("commit env worker provisioning")?;
-    Ok(EnvWorkerLogin {
-        login,
-        password,
-        settings,
-    })
+    Ok(EnvWorkerLogin { login, password })
 }
 
 pub(crate) async fn record_env(

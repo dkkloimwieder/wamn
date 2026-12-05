@@ -64,23 +64,6 @@ pub async fn disposable(
         .bind(triple.org.as_str()).bind(triple.project.as_str()).bind(triple.env.as_str()).fetch_one(&mut *connection).await
 }
 
-/// Record a project and return whether it was inserted.
-pub(crate) async fn record_project(
-    connection: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-    project: &wamn_registry::ProjectId,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "INSERT INTO registry.project (org, id) VALUES ($1, $2) \
-         ON CONFLICT (org, id) DO NOTHING",
-    )
-    .bind(org.as_str())
-    .bind(project.as_str())
-    .execute(connection)
-    .await?;
-    Ok(result.rows_affected() != 0)
-}
-
 /// Find a deployment target by name.
 pub async fn target_id(
     connection: &mut sqlx::PgConnection,

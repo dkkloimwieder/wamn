@@ -59,7 +59,7 @@ async fn system_setup_runs_twice_and_keeps_seed_history() -> anyhow::Result<()> 
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn env_provisioning_retries_keep_the_mapping_and_rotate_the_worker_password()
+async fn worker_login_repair_keeps_the_environment_mapping_and_replaces_the_password()
 -> anyhow::Result<()> {
     use wamn_platform_install::provision_org::create_env_worker_login;
     use wamn_postgres::provisioning_transaction::provisioning_transaction;
@@ -117,7 +117,7 @@ async fn env_provisioning_retries_keep_the_mapping_and_rotate_the_worker_passwor
     assert_eq!(first.login, retried.login);
     assert!(
         first.password != retried.password,
-        "retry rotates the worker password"
+        "repair replaces the worker password"
     );
     let url = system.login_url(retried.login.as_str(), &retried.password)?;
     let mut worker = wamn_postgres::connect(url.as_str()).await?;

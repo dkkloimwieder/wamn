@@ -203,7 +203,9 @@ The same Job clears the recorded bundle digest before the command upgrades the e
 The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
 The chart adopts the workload namespace and creates the environment Helm storage namespace.
 It adds `wamn.dev/prod=true` to the prod workload namespace.
-The chart prepares the worker Secret. A second Job creates the login in SQL and publishes its credentials after commit.
+The chart prepares the worker's basic-auth Secret and restores its fixed username if it is missing.
+A second Job creates or repairs the login and writes the password if the login or either Secret key is missing after Helm runs.
+A later `wamn env create` keeps the password when the login and password key exist, even if Helm restores the username.
 The chart also prepares the NATS user Secrets. The worker fills the host credentials before Helm starts the host group.
 For each new environment on kind, the chart sets the default container CPU request to `10m` (10 millicores).
 If the chart supplies no value, the database sets the request to `100m`.
@@ -215,7 +217,9 @@ The worker keeps application configuration and deployed application releases.
 On success, the worker records the bundle digest and the refresh result in one transaction.
 If the refresh Job fails, `wamn env create` fails with its error.
 Control reads the environment OAuth key for authorize and callback.
-If the Job fails to update the worker Secret, the worker login stays unusable until the Job succeeds.
+If the Job fails to publish the worker credentials, repeat `wamn env create` to complete the worker Secret.
+If the worker cannot log in after an interrupted `wamn env create` from an older release, repair its Secret.
+Remove the `password` key from the `wamn-apply-db` Secret, then rerun `wamn env create`.
 If provisioning fails, repeat `wamn env create --env env.yaml` with the original environment file and `prod` value.
 If Helm reports a pending boundary release, make sure that no installer is active.
 On retry, the command uninstalls a pending first install or rolls back a pending upgrade.
@@ -474,8 +478,9 @@ The kstatus watcher retains `list` and `watch` on the non-Secret kinds that envi
 
 `wamn env apply --env env.yaml` holds one environment lock.
 The worker requires a provisioned environment with the same `prod` value as the file.
-The worker clears the recorded bundle digest before it changes any resources.
-The worker reserves the selected projects and asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
+Before the first apply, create each project with the [`project.create` control route](../architecture/control.md#native-control).
+The worker reserves the selected projects and clears the recorded bundle digest in the same transaction.
+The worker asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
 Before it applies the project chart, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
 The reader mounts only that key as `user.creds`.
 The worker upgrades each project chart and runs its SQL in file order.

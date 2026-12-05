@@ -36,7 +36,7 @@ common::journey! {
         timeout(OBSERVE, check_org(&org))
             .await
             .context("read the control rollout after org create")??;
-        let env = org.prepare_env(FIXTURE)?;
+        let env = org.prepare_env(FIXTURE).await?;
         env.org.create_env(&env.file).await.context("create the waits environment")?;
         let namespace = env.namespace();
         let mut watches = timeout(OBSERVE, Watches::start(&env.org, &namespace))

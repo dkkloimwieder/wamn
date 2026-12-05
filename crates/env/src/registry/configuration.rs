@@ -492,6 +492,7 @@ mod tests {
             }"#,
         )?;
         let instance = "abcd1234".parse()?;
+        crate::tests::create_projects(&system, &triple.org, [&triple.project]).await?;
         let worker = create_env_worker_login(
             &mut system.admin().await?,
             &triple.org,

@@ -31,7 +31,7 @@ pub async fn reapply(env: &Env, edit: impl FnOnce(&mut Value)) -> anyhow::Result
     edit(&mut file);
     // A JSON document is a YAML document.
     std::fs::write(&env.file, serde_json::to_vec(&file)?)?;
-    let mut command = env.org.command();
+    let mut command = env.org.command().await?;
     command.args(["env", "apply", "--env"]).arg(&env.file);
     run(command).await.map(drop)
 }
@@ -231,7 +231,7 @@ pub async fn control_response(
     };
     Ok(request
         .header("Host", format!("{}.{}", org.name, outputs.base_domain))
-        .bearer_auth(&org.token)
+        .bearer_auth(org.token().await?)
         .send()
         .await?)
 }
@@ -282,7 +282,7 @@ pub async fn member(
     let client = &org.cluster.client;
     let (principal, invitation) = super::invitation(client, email).await?;
     let token = super::session(client, &org.name, email, &principal, &invitation).await?;
-    Ok((principal, token))
+    Ok((principal, token.access_token))
 }
 
 pub(super) async fn identity_client(

@@ -38,6 +38,7 @@ common::journey! {
             Triple::new(org.name.clone(), target.env.clone(), "beta".parse()?),
         );
         let sibling = &sibling_cleanup.triple;
+        control(org, "project.create", json!({"project": sibling.project})).await?;
         reapply(&env, |file| {
             file["projects"].as_array_mut().expect("projects").push(json!({
                 "name": sibling.project,

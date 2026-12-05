@@ -47,7 +47,7 @@ impl Workflows<'_> {
     /// Run one `wamn workflow` verb on the application host with the owner session: an
     /// API service cannot hold the admin role that workflow administration needs.
     async fn wamn(&self, args: &[&str]) -> anyhow::Result<String> {
-        let mut command = self.app.env.org.command();
+        let mut command = self.app.env.org.command().await?;
         command
             .arg("workflow")
             .args(args)
@@ -83,7 +83,7 @@ impl Workflows<'_> {
             .client
             .post(format!("{}/flow{path}", routes.endpoint))
             .header("Host", &routes.host)
-            .bearer_auth(&self.app.env.org.token)
+            .bearer_auth(self.app.env.org.token().await?)
             .json(body)
             .send()
             .await?;

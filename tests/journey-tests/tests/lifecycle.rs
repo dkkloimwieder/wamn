@@ -218,7 +218,7 @@ common::journey! {
         );
         require_version(routes, &widget, Version::Two).await?;
 
-        let mut command = env.org.command();
+        let mut command = env.org.command().await?;
         command
             .args([
                 "rollback",
@@ -585,7 +585,7 @@ common::journey! {
         let status = within(
             CALL_DEADLINE,
             "list fixture roles through web",
-            app_get(env, FIXTURE, "role.list", &org.token),
+            app_get(env, FIXTURE, "role.list", &org.token().await?),
         )
         .await?;
         ensure!(status == StatusCode::OK, "listing fixture roles answered {status}");

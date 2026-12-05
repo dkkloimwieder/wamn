@@ -8,6 +8,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -21,7 +22,7 @@ use wamn_identity_protocol::PAT_TOKEN_PREFIX;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::{OrgId, Triple, name};
 
-use super::{Capacity, Cluster, Org, PLATFORM, host, load_cluster, postgres_clusters};
+use super::{Capacity, Cluster, Org, OwnerSession, PLATFORM, host, load_cluster, postgres_clusters};
 
 tokio::task_local! {
     static CAPTURE: RefCell<Capture>;
@@ -32,7 +33,7 @@ struct Capture {
     orgs: BTreeSet<String>,
     envs: BTreeSet<String>,
     project_stems: BTreeSet<String>,
-    deletes: Vec<(Command, String)>,
+    deletes: Vec<(Command, String, Arc<OwnerSession>)>,
     capacity: Vec<Capacity>,
 }
 
@@ -51,10 +52,15 @@ where
         .await;
     let journey_failed = !matches!(outcome, Ok(Ok(())));
     let deletes = std::mem::take(&mut capture.deletes);
-    let cleanup = || {
+    let cleanup = async move {
         let mut result = Ok(());
-        for (command, coordinate) in deletes {
-            if let Err(error) = delete(command, &coordinate, "") {
+        for (command, coordinate, session) in deletes {
+            let deleted = async {
+                let token = session.command_token().await?;
+                delete(command, &coordinate, "", &token)
+            }
+            .await;
+            if let Err(error) = deleted {
                 if journey_failed || result.is_err() {
                     eprintln!("{error:#}");
                 } else {
@@ -77,9 +83,9 @@ where
     };
     let cleanup_result = if journey_failed {
         save.await;
-        cleanup()
+        cleanup.await
     } else {
-        let result = cleanup();
+        let result = cleanup.await;
         if result.is_err() {
             save.await;
         }
@@ -118,20 +124,38 @@ pub(super) fn env(triple: &Triple) {
 }
 
 pub(super) fn delete_env(org: &Org, triple: &Triple) {
-    let mut command = org.command();
+    let mut command = org.control_command();
     let coordinate = triple.to_string();
     command.args(["env", "deactivate-project", &coordinate]);
-    let mut pending = Some((command, coordinate));
+    let mut pending = Some((command, coordinate, Arc::clone(&org.session)));
     let _ = CAPTURE.try_with(|capture| capture.borrow_mut().deletes.extend(pending.take()));
-    if let Some((command, coordinate)) = pending
-        && let Err(error) = delete(command, &coordinate, &org.cluster.observer_password)
-    {
-        eprintln!("{error:#}");
+    if let Some((command, coordinate, session)) = pending {
+        let result = (|| {
+            let credentials = session
+                .credentials
+                .try_lock()
+                .context("read the last owner session")?;
+            delete(
+                command,
+                &coordinate,
+                &org.cluster.observer_password,
+                &credentials.access_token,
+            )
+        })();
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+        }
     }
 }
 
-fn delete(mut command: Command, coordinate: &str, password: &str) -> anyhow::Result<()> {
+fn delete(
+    mut command: Command,
+    coordinate: &str,
+    password: &str,
+    token: &str,
+) -> anyhow::Result<()> {
     let output = command
+        .env("WAMN_TOKEN", token)
         .output()
         .with_context(|| format!("wamn env deactivate-project {coordinate}"))?;
     ensure!(

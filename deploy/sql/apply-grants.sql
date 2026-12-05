@@ -9,18 +9,21 @@ GRANT SELECT ON registry.org, registry.project_env,
     identity.project_env_membership, identity.principal TO wamn_apply;
 GRANT SELECT ON registry.integration_type, registry.integration_type_version TO wamn_apply;
 GRANT SELECT (platform_domain) ON registry.meta TO wamn_apply;
-GRANT SELECT (org, id, active), INSERT (org, id) ON registry.project TO wamn_apply;
+REVOKE INSERT (org, id) ON registry.project FROM wamn_apply;
+GRANT SELECT (org, id, active) ON registry.project TO wamn_apply;
 GRANT INSERT (org, env, project, instance_suffix) ON registry.project_env TO wamn_apply;
 GRANT UPDATE (instance_suffix, active, schema_mode, applied) ON registry.project_env TO wamn_apply;
 GRANT SELECT, INSERT, UPDATE ON registry.env_app TO wamn_apply;
 GRANT SELECT, INSERT, UPDATE, DELETE ON registry.env_app_connection, registry.env_integration
     TO wamn_apply;
-GRANT INSERT (principal_id, org, project, env) ON identity.project_env_membership TO wamn_apply;
+REVOKE INSERT (principal_id, org, project, env) ON identity.project_env_membership FROM wamn_apply;
+-- The apply worker deletes memberships when it deactivates a project in an environment (env::registry::deployment).
 GRANT DELETE ON identity.project_env_membership TO wamn_apply;
 GRANT SELECT, INSERT, DELETE ON registry.event_reader TO wamn_apply;
 GRANT SELECT, INSERT, UPDATE (end_lsn, resync_at), DELETE ON registry.capture_gap TO wamn_apply;
 
--- The grant projection locks the org membership row.
+-- wamn_apply uses UPDATE (active) on identity.org_membership only for row locks.
+-- Callers use identity::org::lock_org_memberships and env::env_fill::lock_membership.
 GRANT SELECT (principal_id, org, active), UPDATE (active)
     ON identity.org_membership TO wamn_apply;
 GRANT SELECT ON identity.project_authority_version TO wamn_apply;

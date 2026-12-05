@@ -15,6 +15,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata: {name: {{ .Values.sqlRole | quote }}, namespace: {{ $namespace | quote }}}
 rules:
-  - {apiGroups: [""], resources: [secrets], resourceNames: [{{ $credentials.credentials.name | quote }}], verbs: [get, update, patch]}
+  # The SQL Job reads the keys and patches the password when required.
+  - {apiGroups: [""], resources: [secrets], resourceNames: [{{ $credentials.credentials.name | quote }}], verbs: [get, patch]}
 ---
 {{ include "wamn-env-boundary.roleBinding" (dict "name" .Values.sqlRole "namespace" $namespace "account" .Values.sqlAccount "accountNamespace" .Values.platformNamespace) }}

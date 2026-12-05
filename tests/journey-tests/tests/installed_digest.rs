@@ -28,7 +28,7 @@ common::journey! {
         let schemas_a = schemas(&manifest_a)?;
         assert!(!schemas_a.is_empty(), "A must declare a publication schema");
 
-        let mut deploy = env.org.command();
+        let mut deploy = env.org.command().await?;
         deploy
             .args(["deploy", "--release", &a, "--app", APP, "--env"])
             .arg(&env.file);
@@ -74,7 +74,7 @@ common::journey! {
         assert_eq!(installed_digest(&mut project.connection).await?, a);
         drop(project);
 
-        let mut apply = env.org.command();
+        let mut apply = env.org.command().await?;
         apply.args(["env", "apply", "--env"]).arg(&env.file);
         run(apply).await?;
 
@@ -144,13 +144,13 @@ fn prepared_output(export: &str) -> anyhow::Result<PathBuf> {
 }
 
 async fn publish(env: &Env, output: &Path) -> anyhow::Result<String> {
-    let mut publish = env.org.command();
+    let mut publish = env.org.command().await?;
     publish.arg("publish").arg(output);
     Ok(run(publish).await?.trim().to_owned())
 }
 
 async fn inspect(env: &Env, digest: &str) -> anyhow::Result<Value> {
-    let mut inspect = env.org.command();
+    let mut inspect = env.org.command().await?;
     inspect.args(["inspect", digest]);
     Ok(serde_json::from_str(&run(inspect).await?)?)
 }

@@ -11,9 +11,10 @@ use common::cluster::SYSTEM_DATABASE;
 use common::cluster::pooler::{APPLY_TRANSACTION, CONTROL, Pooler, pooler_hosts, ready_pooler};
 use common::request::until;
 use common::{Env, Org, PLATFORM, PortForward, exec};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::Api;
-use kube::api::AttachParams;
+use kube::api::{AttachParams, Patch, PatchParams};
+use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions as _, Connection as _, PgConnection};
 use tokio::task::JoinSet;
@@ -42,6 +43,43 @@ common::journey! {
         let pod = ready_pooler(&pods, host).await?;
         let limit = backend_limit(&pods, &pod).await?;
         assert_queue(&holder, &waiter, &pods, &pod, host, limit).await
+    }
+}
+
+common::journey! {
+    async fn env_create_keeps_a_complete_worker_login_and_repairs_missing_keys() -> anyhow::Result<()> {
+        let env = Org::create().await?.prepare_env(common::host::FIXTURE).await?;
+        env.org.create_env(&env.file).await?;
+        let client = &env.org.cluster.client;
+        let namespace = env.namespace();
+        let secrets = Api::<Secret>::namespaced(client.clone(), &namespace);
+        let password = common::secret_key(client, &namespace, APPLY_SECRET, "password").await?;
+
+        env.org.create_env(&env.file).await?;
+        let unchanged = common::secret_key(client, &namespace, APPLY_SECRET, "password").await?;
+        ensure!(unchanged == password, "env create changed the complete worker login");
+        env.apply().await.context("configure with the unchanged worker login")?;
+
+        secrets.patch_metadata(
+            APPLY_SECRET,
+            &PatchParams::default(),
+            &Patch::Merge(&json!({"data": {"username": null}})),
+        ).await?;
+        env.org.create_env(&env.file).await?;
+        common::secret_key(client, &namespace, APPLY_SECRET, "username").await?;
+        let unchanged = common::secret_key(client, &namespace, APPLY_SECRET, "password").await?;
+        ensure!(unchanged == password, "env create changed the password when it restored the username");
+
+        secrets.patch_metadata(
+            APPLY_SECRET,
+            &PatchParams::default(),
+            &Patch::Merge(&json!({"data": {"password": null}})),
+        ).await?;
+        env.org.create_env(&env.file).await?;
+        let repaired = common::secret_key(client, &namespace, APPLY_SECRET, "password").await?;
+        ensure!(repaired != password, "env create did not replace the missing password");
+        env.apply().await.context("configure with the repaired worker login")?;
+        Ok(())
     }
 }
 

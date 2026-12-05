@@ -51,7 +51,7 @@ common::journey! {
         let outputs = &org.cluster.outputs;
         let preview_app = "fixture-preview";
         let preview = OtherEnv::apply(org, "preview", preview_app).await?;
-        let mut deploy = org.command();
+        let mut deploy = org.command().await?;
         deploy.arg("deploy").arg(&source).args(["--app", preview_app, "--env"]).arg(&preview.file);
         run(deploy).await?;
 
@@ -78,8 +78,8 @@ common::journey! {
         for (host, path, token) in [
             (&prod_host, prod_path.as_str(), &prod_token),
             (&preview_host, preview_path.as_str(), &preview_token),
-            (&prod_host, control_path, &org.token),
-            (&preview_host, control_path, &org.token),
+            (&prod_host, control_path, &org.token().await?),
+            (&preview_host, control_path, &org.token().await?),
         ] {
             let url = format!("https://{host}{path}");
             let refused = client.send(Request::get(&url).body(Bytes::new())?).await?;
@@ -118,7 +118,7 @@ common::journey! {
             .path().context("app default path")?;
         let request = common::json_request(
             Request::put(format!("https://{prod_host}{default_path}"))
-                .header(AUTHORIZATION, format!("Bearer {}", org.token)),
+                .header(AUTHORIZATION, format!("Bearer {}", org.token().await?)),
             &json!([{"request_id": "save-default", "value": choice}]),
         )?;
         let saved = client.send(request).await?;
@@ -129,7 +129,7 @@ common::journey! {
         let apps_path = host::control_route(HostOperation::AppMine.name())?
             .path().context("app mine path")?;
         let request = Request::get(format!("https://{prod_host}{apps_path}"))
-            .header(AUTHORIZATION, format!("Bearer {}", org.token))
+            .header(AUTHORIZATION, format!("Bearer {}", org.token().await?))
             .body(Bytes::new())?;
         let listed = client.send(request).await?;
         ensure!(listed.status == hyper::StatusCode::OK, "list apps answered {}", listed.status);

@@ -216,6 +216,7 @@ async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> a
     let system_url = database::database_admin_url(&system.postgres, &system.database)?;
     let mut admin = system.admin().await?;
     create_env_worker_login(&mut admin, &triple.org, &triple.env, false, None).await?;
+    crate::tests::create_projects(&system, &triple.org, [&triple.project]).await?;
     let mut tx = provisioning_transaction(&mut admin).await?;
     crate::env_registry::record_project_env(
         &mut tx,

@@ -188,6 +188,36 @@ async fn env_worker_login_refusals() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn system_apply_revokes_legacy_control_and_worker_writes() -> Result<()> {
+    let system = database::system().await?;
+    let mut admin = system.admin().await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let legacy_write = "SELECT
+        has_any_column_privilege('wamn_control', 'identity.principal', 'INSERT,UPDATE')
+        OR has_any_column_privilege('wamn_apply', 'identity.project_env_membership', 'INSERT')
+        OR has_any_column_privilege('wamn_apply', 'registry.project', 'INSERT')";
+    let granted: bool = sqlx::query_scalar(legacy_write)
+        .fetch_one(&mut observer)
+        .await?;
+    assert!(!granted);
+
+    sqlx::raw_sql(
+        "GRANT INSERT, UPDATE ON identity.principal TO wamn_control;
+         GRANT INSERT (principal_id, org, project, env) ON identity.project_env_membership TO wamn_apply;
+         GRANT INSERT (org, id) ON registry.project TO wamn_apply;",
+    )
+    .execute(&mut admin)
+    .await?;
+    wamn_platform_install::provision_system::install_control_store(&mut admin).await?;
+    let granted: bool = sqlx::query_scalar(legacy_write)
+        .fetch_one(&mut observer)
+        .await?;
+    assert!(!granted);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn pooler_auth_login_refusals() -> anyhow::Result<()> {
     let system = database::system().await?;
     let login = "wamn_pooler_auth";

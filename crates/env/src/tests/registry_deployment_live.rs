@@ -41,6 +41,7 @@ async fn system_schema_enforces_project_roots_and_app_slugs() -> anyhow::Result<
     let mut client = system.admin().await?;
     let triple = Triple::new("acme".parse()?, "dev".parse()?, "inventory".parse()?);
     provision_fixture_env(&mut client, &triple).await?;
+    super::create_projects(&system, &triple.org, [&triple.project]).await?;
     let mut transaction = provisioning_transaction(&mut client).await?;
     crate::env_registry::record_project_env(
         &mut transaction,
@@ -120,9 +121,12 @@ async fn system_schema_enforces_project_roots_and_app_slugs() -> anyhow::Result<
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Result<()> {
-    let system = wamn_test_infrastructure::database::system().await?;
+    use wamn_test_infrastructure::database;
+
+    let system = database::system().await?;
     let mut admin = system.admin().await?;
     let triple = Triple::new("acme".parse()?, "dev".parse()?, "inventory".parse()?);
+    super::create_projects(&system, &triple.org, [&triple.project]).await?;
     let mut transaction = provisioning_transaction(&mut admin).await?;
     assert!(
         crate::env_registry::record_project_env(
@@ -137,15 +141,10 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
         .is_err()
     );
     transaction.commit().await?;
-    let created: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM registry.project WHERE org=$1 AND id=$2)")
-            .bind(triple.org.as_str())
-            .bind(triple.project.as_str())
-            .fetch_one(&mut admin)
-            .await?;
-    assert!(
-        !created,
-        "refused reservations leave no project declaration"
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    assert_eq!(
+        deployment::instance_suffix(&mut observer, &triple).await?,
+        None
     );
     let mut worker = connect_env_worker(&system, &triple).await?;
     let mut transaction = provisioning_transaction(&mut worker).await?;
@@ -166,6 +165,85 @@ async fn applying_an_unprovisioned_env_refuses_the_reservation() -> anyhow::Resu
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn env_apply_requires_a_project_and_leaves_no_changes_on_refusal() -> anyhow::Result<()> {
+    use crate::env::{database::DatabaseConnection, document::EnvDocument};
+    use crate::registry::lifecycle_lock::LifecycleLock;
+    use wamn_test_infrastructure::database;
+
+    let system = database::system().await?;
+    let document = EnvDocument::from_json(
+        br#"{"org":"acme","project":"inventory","env":"dev","target":"cloud",
+             "revocation_seconds":60,"apps":{}}"#,
+    )?;
+    let triple = document.triple();
+    let existing = "existing".parse()?;
+    super::create_projects(&system, &triple.org, [&existing]).await?;
+    let existing_document = EnvDocument::from_json(
+        br#"{"org":"acme","project":"existing","env":"dev","target":"cloud",
+             "revocation_seconds":60,"apps":{}}"#,
+    )?;
+    let mut admin = system.admin().await?;
+    let worker = create_env_worker_login(&mut admin, &triple.org, &triple.env, false, None).await?;
+    let worker_url = system.login_url(worker.login.as_str(), &worker.password)?;
+    let mut transaction = provisioning_transaction(&mut admin).await?;
+    let digest = wamn_digest::bytes_sha256(b"applied bundle");
+    wamn_platform_install::env_install::record_applied_bundle(
+        &mut transaction,
+        &triple.org,
+        &triple.env,
+        Some(digest),
+    )
+    .await?;
+    transaction.commit().await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let projects = [existing_document, document];
+    let apply = || {
+        LifecycleLock::hold(
+            DatabaseConnection::Direct(worker_url.as_str()),
+            &triple,
+            async |lock| crate::env_sql_effects::reserve(lock, &projects, false, true).await,
+        )
+    };
+    let error = apply().await.expect_err("the second project was not created");
+    assert_eq!(
+        error.root_cause().to_string(),
+        "project acme/inventory does not exist; create it with project.create first"
+    );
+    let deployment_written: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM registry.project_env)")
+            .fetch_one(&mut observer)
+            .await?;
+    assert!(!deployment_written);
+    let project_written: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM registry.project WHERE org=$1 AND id=$2)")
+            .bind(triple.org.as_str())
+            .bind(triple.project.as_str())
+            .fetch_one(&mut observer)
+            .await?;
+    assert!(!project_written);
+    let digest_unchanged: bool = sqlx::query_scalar(
+        "SELECT applied_bundle_digest = $3 AND NOT disposable
+         FROM registry.env WHERE org=$1 AND env=$2",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.env.as_str())
+    .bind(digest.to_string())
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(digest_unchanged);
+    super::create_projects(&system, &triple.org, [&triple.project]).await?;
+    let reserved = apply().await?;
+    for (project, suffix) in projects.iter().zip(reserved) {
+        assert_eq!(
+            deployment::instance_suffix(&mut observer, &project.triple()).await?,
+            Some(suffix)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Result<()> {
     use crate::{env::document::EnvDocument, registry::configuration};
     use wamn_identity::identity::{create_or_reuse_user, org};
@@ -180,6 +258,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     let triple = document.triple();
     let mut apply = connect_env_worker(&system, &triple).await?;
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
+    super::create_projects(&system, org, [project]).await?;
     let original = "abcd1234".parse()?;
     let candidate = "efgh5678".parse()?;
     let target = deployment::target_id(&mut apply, &document.settings.target)
@@ -193,7 +272,6 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
         target_id: &target,
     };
     let mut tx = provisioning_transaction(&mut apply).await?;
-    deployment::record_project(&mut tx, org, project).await?;
     deployment::record(&mut tx, &registration).await?;
     assert!(configuration::write(&mut tx, &document.configuration()).await?);
     sqlx::raw_sql(
@@ -302,6 +380,7 @@ projects:
     let omitted = serde_saphyr::to_string(&omitted)?;
 
     let system = database::system().await?;
+    super::create_projects(&system, &triple.org, [&triple.project]).await?;
     let mut client = connect_env_worker(&system, &triple).await?;
     let mut transaction = provisioning_transaction(&mut client).await?;
     crate::env_registry::record_project_env(

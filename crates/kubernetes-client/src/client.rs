@@ -12,11 +12,15 @@ use k8s_openapi::api::{
 };
 use kube::{
     Api, Client, Config, Resource,
-    api::{ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams, PostParams},
+    api::{ApiResource, DynamicObject, GetParams, GroupVersionKind, Patch, PatchParams, PostParams},
     client::{Body, ClientBuilder, DynBody},
 };
-use serde::de::DeserializeOwned;
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use std::{
+    collections::BTreeMap,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -153,6 +157,50 @@ impl KubernetesApi {
     pub async fn secret(&self, name: &str) -> anyhow::Result<Secret> {
         let secrets = Api::<Secret>::namespaced(self.client(), &self.namespace);
         Ok(tokio::time::timeout(REQUEST_TIMEOUT, secrets.get(name)).await??)
+    }
+
+    /// Return whether every named key exists and the Secret's resource version.
+    ///
+    /// Secret values are skipped during deserialization.
+    pub async fn secret_key_presence(
+        &self,
+        name: &str,
+        keys: &[&str],
+    ) -> anyhow::Result<(bool, String)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SecretMetadata {
+            resource_version: String,
+        }
+
+        #[derive(Deserialize)]
+        struct SecretKeys {
+            metadata: SecretMetadata,
+            data: Option<BTreeMap<String, IgnoredAny>>,
+        }
+
+        let secrets = Api::<Secret>::namespaced(self.client(), &self.namespace);
+        let request = kube::core::Request::new(secrets.resource_url())
+            .get(name, &GetParams::default())?
+            .map(Body::from);
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let response = self.client.send(request).await?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "Secret get returned {}",
+                response.status()
+            );
+            let body = response.into_body().collect().await?.to_bytes();
+            let secret: SecretKeys = serde_json::from_slice(&body)
+                .map_err(|_| anyhow::anyhow!("decode Secret metadata and key names"))?;
+            let resource_version = secret.metadata.resource_version;
+            anyhow::ensure!(!resource_version.is_empty(), "Secret has no resource version");
+            let has_keys = secret
+                .data
+                .is_some_and(|data| keys.iter().all(|key| data.contains_key(*key)));
+            Ok((has_keys, resource_version))
+        })
+        .await?
     }
 
     /// Read a public root from the named ConfigMap in the selected namespace.

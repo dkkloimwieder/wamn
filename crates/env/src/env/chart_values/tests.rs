@@ -48,6 +48,12 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     let reader_key = "reader-key";
 
     let system = wamn_test_infrastructure::database::system().await?;
+    crate::tests::create_projects(
+        &system,
+        org,
+        documents.iter().map(|doc| &doc.settings.project),
+    )
+    .await?;
     let worker = wamn_platform_install::provision_org::create_env_worker_login(
         &mut system.admin().await?,
         org,
@@ -174,6 +180,8 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
     let (org, env) = (&first.org, &first.env);
     let namespace = name::env_key(org, env);
     let system = wamn_test_infrastructure::database::system().await?;
+    crate::tests::create_projects(&system, org, documents.iter().map(|doc| &doc.settings.project))
+        .await?;
     let worker = wamn_platform_install::provision_org::create_env_worker_login(
         &mut system.admin().await?,
         org,

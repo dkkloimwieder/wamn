@@ -35,6 +35,10 @@ Control derives the JWKS URL and org audience and verifies EdDSA signatures.
 Control authenticates native JSON requests before it reads their bodies. It allows 30 seconds to read the headers and 30 seconds to read the body.
 The registry provides the environment namespace for Job submission.
 
+An org administrator creates each project through `project.create` before running `wamn env apply`.
+Send `POST /wamn_control/project/create` with the project name in the request item value, for example `[{"request_id":"create-fixture","value":{"project":"fixture"}}]`.
+The route creates one project for the org. The `env.configure` Job refuses any selected project that the org has yet to create.
+
 Control commits grant changes before it copies authority to project databases.
 Route projection and periodic reconciliation read the authority version under the system membership lock.
 They commit the system read before they start a project transaction.
@@ -60,7 +64,7 @@ For a journaled command, the ConfigMap also carries the command ID and authentic
 The worker mounts the request and reads applied project configuration from the registry.
 The request cannot select an image, command, credential, namespace, or chart path.
 
-Deploy resolves the package closure and bindings under the lifecycle lock.
+Deploy resolves the package, its dependencies, and their bindings under the lifecycle lock.
 It reads the manifest of each application and integration image and of the ingress and workflow images pinned in the chart.
 After those reads and the workflow checks pass, deploy applies SQL and upgrades the application.
 Control reads the current package digest and content revision from the WorkloadDeployment.
@@ -120,7 +124,7 @@ The CLI uses the operator's kubeconfig to start and wait for the Job during `wam
 The env worker records the start and result in the platform journal as `wamn:provisioning`.
 It records the start after it takes the environment lock.
 Only a standalone `env.refresh` Job sets the bundle digest, in the same transaction as its success event.
-`wamn env create`, `env.configure`, and `project_env.deactivate` clear the digest at the start.
+`wamn env create` and `project_env.deactivate` clear the digest at the start. `env.configure` clears it when it reserves the selected projects.
 The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
