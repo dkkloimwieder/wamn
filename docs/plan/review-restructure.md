@@ -138,7 +138,7 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
 - System schema migrations. Closed in A2 (`f1959dbaf`). SQLx tracks separate sequences for the system and project databases.
 - Fleet rollout (Epic 7), done. Run `wamn platform rollout` after `wamn platform deploy`. It installs orgs with active environments and uses the recorded bundle digests to resume.
 - NATS as a cluster of 3 with three-replica streams (Epic 7). The Epic 15 NATS outage showed that web lost the application endpoint until the operator placed the application again (`8fe6959fd`).
-- A PriorityClass for production environments (Epic 7).
+- A PriorityClass for production environments (Epic 7, deferred until a deployed product). Host pods come from the upstream runtime-operator chart, which exposes no priorityClassName per host group (charts/runtime-operator/templates/runtime/deployment.yaml, v2.13.1).
 - Control readiness probe (Epic 7, wamn-ogv6k), done. Control serves `/readyz` after the system schema wait succeeds and the HTTP listener starts.
 - CDC reader readiness probe (Epic 7, wamn-der5n.9), done. The `/readyz` probe on port `readiness` returns 200 while the replication session is open.
 - Web proxy egress on GKE (Epic 7, owner ruling 2026-11-26). The web proxy's egress policy exists only on kind (`deploy/charts/platform/templates/edge-egress-policy.yaml`, `provider == kind`). On GKE the web proxy has no egress limit. Add a GKE egress policy with the GCP addresses.
