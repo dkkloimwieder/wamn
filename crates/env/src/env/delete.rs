@@ -64,8 +64,9 @@ async fn deactivate_locked(
     data: bool,
     system: &LifecycleLock,
 ) -> anyhow::Result<Vec<String>> {
-    let deadline = super::operation::operation_job_deadline(platform).await?;
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
+    env_sql_effects::clear_applied_bundle(&platform.system_transaction_url, org, env).await?;
+    let deadline = super::operation::operation_job_deadline(platform).await?;
     let release = name::project_env_resource_name(org, project, env);
     let mut lines = Vec::new();
     let active = env_sql_effects::deactivation_inputs(system, triple).await?;

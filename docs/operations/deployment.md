@@ -24,7 +24,7 @@ The command prints `skipped <org>/<env>` for environments that meet both skip co
 The stored digest must match the current `appChart` digest, and the environment must have active projects with applied settings.
 A platform upgrade changes the current `appChart` digest. The rollout refreshes environments that have an older digest and applied project settings.
 For an environment without applied projects, every rollout runs `wamn env create` again.
-Both `wamn env create` and `wamn env apply` clear the stored digest. Only a standalone `env.refresh` Job sets it.
+Environment creation, environment apply, and project deactivation clear the stored digest. Only a standalone `env.refresh` Job sets it.
 If a step fails, the command reports the first error and stops.
 Fix the error and run `wamn platform rollout` again to continue.
 The command reads active environments in active orgs in org and environment order.

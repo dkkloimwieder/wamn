@@ -9,7 +9,6 @@ use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use wamn_kubernetes::deployment_components::PostgresSettings;
-use wamn_platform_install::env_install::record_applied_bundle;
 use wamn_postgres::database::{ConnectionConfig, connection_for};
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::{AppName, Triple, instance_suffix::InstanceSuffix, name};
@@ -20,15 +19,12 @@ pub(super) async fn configure(
     document: EnvFile,
     app: Option<&AppName>,
 ) -> anyhow::Result<()> {
-    {
-        let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
-        let mut transaction = provisioning_transaction(&mut connection).await?;
-        record_applied_bundle(&mut transaction, &document.org, &document.env, None).await?;
-        transaction
-            .commit()
-            .await
-            .context("clear the applied bundle before environment configuration")?;
-    }
+    env_sql_effects::clear_applied_bundle(
+        &platform.system_transaction_url,
+        &document.org,
+        &document.env,
+    )
+    .await?;
     super::runtime::resolve_platform(platform).await?;
     let database = document.database.clone();
     let readiness_budget_seconds = document.readiness_budget_seconds;

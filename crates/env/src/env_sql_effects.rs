@@ -564,6 +564,22 @@ pub(crate) async fn observe_package_migrations(
     )
     .await
 }
+/// Clear the applied bundle while the caller holds the environment lock.
+pub(crate) async fn clear_applied_bundle(
+    system_transaction_url: &str,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<()> {
+    let mut connection = connect(system_transaction_url).await?;
+    let mut transaction = provision_project_env::provisioning_transaction(&mut connection).await?;
+    wamn_platform_install::env_install::record_applied_bundle(&mut transaction, org, env, None)
+        .await?;
+    transaction
+        .commit()
+        .await
+        .context("clear the applied bundle before changing the environment")
+}
+
 /// Record deactivation after teardown while the caller holds the lifecycle lock.
 pub(crate) async fn deactivate_registry_row(
     system: &LifecycleLock,

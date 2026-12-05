@@ -67,6 +67,8 @@ pub(super) async fn run(
             let terminal = {
                 let mut client = lock.client().await;
                 let mut transaction = provisioning_transaction(&mut client).await?;
+                // PostgreSQL can commit the start before the worker receives confirmation.
+                record_failure.set(true);
                 let inserted = platform_event::record_in(
                     &mut transaction,
                     org,
@@ -87,6 +89,7 @@ pub(super) async fn run(
                     .await
                     .context("read the recorded refresh result")?
                 };
+                record_failure.set(terminal.is_none());
                 transaction
                     .commit()
                     .await
@@ -97,7 +100,7 @@ pub(super) async fn run(
                 Some("succeeded") => return Ok(json!({"refreshed":true})),
                 Some("failed") => anyhow::bail!(FAILURE_SUMMARY),
                 Some(outcome) => anyhow::bail!("unexpected refresh result: {outcome}"),
-                None => record_failure.set(true),
+                None => {}
             }
             super::runtime::resolve_platform(platform).await?;
             let digest = platform
@@ -135,14 +138,27 @@ pub(super) async fn run(
             };
             let recorded = async {
                 let mut connection = wamn_postgres::connect(transaction_url).await?;
-                platform_event::record(
-                    &mut connection,
+                let mut transaction = provisioning_transaction(&mut connection).await?;
+                platform_event::record_in(
+                    &mut transaction,
+                    org,
+                    &command,
+                    Outcome::Started,
+                    Some(job),
+                )
+                .await?;
+                platform_event::record_in(
+                    &mut transaction,
                     org,
                     &command,
                     Outcome::Failed(FAILURE_SUMMARY),
                     Some(job),
                 )
-                .await
+                .await?;
+                transaction
+                    .commit()
+                    .await
+                    .context("commit the refresh failure")
             }
             .await;
             match recorded {

@@ -24,8 +24,8 @@ use wamn_kubernetes_client::{
 
 use crate::Target;
 
-// Bound operation Jobs even if the caller exits.
-const INSTALL_DEADLINE: Duration = Duration::from_mins(15);
+/// Default deadline for operation Jobs, even if the caller exits.
+pub const WORKER_JOB_DEADLINE: Duration = Duration::from_mins(15);
 
 /// Seconds that Kubernetes retains completed operation and provisioning Jobs.
 pub const JOB_TTL: i32 = 3600;
@@ -110,7 +110,7 @@ pub async fn credential_expiry(
     let start = job.status.and_then(|status| status.start_time);
     let duration = job.spec.and_then(|spec| spec.active_deadline_seconds);
     Ok(start.zip(duration).and_then(|(start, duration)| {
-        let max = i64::try_from(INSTALL_DEADLINE.as_secs()).ok()?;
+        let max = i64::try_from(WORKER_JOB_DEADLINE.as_secs()).ok()?;
         let deadline = start.0.as_second().checked_add(duration)?;
         let now = std::time::SystemTime::UNIX_EPOCH.elapsed().ok()?.as_secs();
         (duration > 0 && duration <= max && deadline > i64::try_from(now).ok()?).then_some(deadline)
@@ -140,7 +140,7 @@ fn container_resources() -> Value {
 
 pub fn manifest(name: &str, image: &str, command: &[&str], arguments: &[&str]) -> Value {
     json!({"apiVersion":"batch/v1", "kind":"Job", "metadata":{"name":name},
-        "spec":{"suspend":true, "backoffLimit":0, "activeDeadlineSeconds":INSTALL_DEADLINE.as_secs(),
+        "spec":{"suspend":true, "backoffLimit":0, "activeDeadlineSeconds":WORKER_JOB_DEADLINE.as_secs(),
             "template":{"metadata":{"labels":{"app.kubernetes.io/component":"wamn-worker"}},
                 "spec":{"restartPolicy":"Never", "automountServiceAccountToken":false,
                 "securityContext":pod_security_context(),

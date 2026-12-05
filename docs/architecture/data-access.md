@@ -1163,7 +1163,7 @@ The rollout skips an environment only if `registry.env.applied_bundle_digest` ma
 A platform upgrade changes the current digest. The rollout refreshes environments that have an older digest and applied project settings.
 The environment apply role can update this column under the existing environment row policy.
 At the start of `wamn env create`, the record Job clears the digest.
-During `wamn env apply`, the `env.configure` Job clears the digest after it takes the environment lock and before it changes any resources.
+The env worker clears the digest for `env.configure` and `project_env.deactivate` after it takes the environment lock and before it changes any resources.
 Only a standalone `env.refresh` Job sets the digest. It records the digest and success event in the same transaction.
 The column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
 The environment history trigger includes the column in its JSON row images.

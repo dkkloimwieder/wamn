@@ -120,7 +120,7 @@ The CLI uses the operator's kubeconfig to start and wait for the Job during `wam
 The env worker records the start and result in the platform journal as `wamn:provisioning`.
 It records the start after it takes the environment lock.
 Only a standalone `env.refresh` Job sets the bundle digest, in the same transaction as its success event.
-`wamn env create` and `env.configure` clear the digest at the start.
+`wamn env create`, `env.configure`, and `project_env.deactivate` clear the digest at the start.
 The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.

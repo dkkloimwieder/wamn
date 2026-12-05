@@ -3,14 +3,19 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::{Org, host::FIXTURE, request::OtherEnv, run};
+use common::{Org, cluster::run_with_deadline, host::FIXTURE, request::OtherEnv};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{Api, api::ListParams};
 use wamn_kubernetes::helm::org_release_namespace;
+use wamn_kubernetes::job::WORKER_JOB_DEADLINE;
 use wamn_platform_install::release_chart::oci_chart_digest;
 use wamn_registry::name;
+
+// Allow time for the org install and the environment create steps before refresh.
+const ROLLOUT_SETUP_TIME: Duration = Duration::from_mins(20);
 
 common::journey! {
     /// Upgrade both environments of one org and skip them on a second rollout.
@@ -19,6 +24,8 @@ common::journey! {
         let org = &prod.org;
         let preview = OtherEnv::apply(org, "preview", FIXTURE).await?;
         let environments = [&prod.triple.env, &preview.triple.env];
+        let rollout_deadline = WORKER_JOB_DEADLINE * u32::try_from(environments.len())?
+            + ROLLOUT_SETUP_TIME;
         let outputs = &org.cluster.outputs;
         let reference = std::fs::read_to_string(outputs.bundle.join("chart.ref"))?;
         let digest = oci_chart_digest(reference.trim())?.to_string();
@@ -68,7 +75,7 @@ common::journey! {
             command
         };
         let before = release_revisions(org, &releases).await?;
-        run(rollout()).await?;
+        run_with_deadline(rollout(), rollout_deadline).await?;
         let upgraded = release_revisions(org, &releases).await?;
         for ((namespace, release), (before, after)) in releases.iter().zip(before.iter().zip(&upgraded)) {
             assert!(after > before, "{namespace}/{release} kept Helm revision {before} (now {after})");
@@ -114,7 +121,7 @@ common::journey! {
             assert_eq!(outcomes, ["started", "succeeded"], "{namespace}");
         }
 
-        let output = run(rollout()).await?;
+        let output = run_with_deadline(rollout(), rollout_deadline).await?;
         let skipped: Vec<_> = output.lines().filter(|line| line.starts_with("skipped ")).collect();
         let expected = environments.map(|env| format!("skipped {}/{env}", org.name));
         assert_eq!(skipped.len(), expected.len());

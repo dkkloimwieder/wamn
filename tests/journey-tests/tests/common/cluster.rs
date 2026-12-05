@@ -212,8 +212,15 @@ pub(crate) async fn exec<const N: usize>(
 }
 
 pub(crate) async fn run(command: std::process::Command) -> anyhow::Result<String> {
+    run_with_deadline(command, COMMAND_DEADLINE).await
+}
+
+pub(crate) async fn run_with_deadline(
+    command: std::process::Command,
+    deadline: Duration,
+) -> anyhow::Result<String> {
     let mut command = tokio::process::Command::from(command);
-    let output = timeout(COMMAND_DEADLINE, command.kill_on_drop(true).output())
+    let output = timeout(deadline, command.kill_on_drop(true).output())
         .await
         .with_context(|| {
             let command = command.as_std();
@@ -227,7 +234,7 @@ pub(crate) async fn run(command: std::process::Command) -> anyhow::Result<String
             } else {
                 action
             };
-            format!("{program} {action} exceeded {COMMAND_DEADLINE:?}")
+            format!("{program} {action} exceeded {deadline:?}")
         })??;
     ensure!(
         output.status.success(),
