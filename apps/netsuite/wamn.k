@@ -11,7 +11,7 @@ manifest.Package {
         integration = {
             package = "wamn_integration"
             version = "0.1.2"
-            digest = "sha256:7993c493cbe7ce643a5ddf2e8510a14e1d9af4cabef7e21838c62b27b6265675"
+            digest = "sha256:b8e080d6468cb2fc44489ab98f4e5ecf252b6c88c1ed726ff5155b1f307023ec"
             operations = ["setting.read", "setting.write"]
         }
     }
