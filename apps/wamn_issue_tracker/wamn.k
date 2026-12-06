@@ -162,6 +162,29 @@ manifest.Package {
             }
             statements = {change_status = {fetch = "one", binds = ["id", "expected_row_version", "status_id"]}}
         }
+        "issue.reorder" = manifest.Command("issue.reorder") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    id = {references = {model = "issue"}}
+                    before_id = {references = {model = "issue"}}
+                    after_id = {references = {model = "issue"}}
+                }
+            }
+            statements = {move_issue = {fetch = "one", binds = ["id", "target_id", "after"]}}
+        }
+        "issue.list" = manifest.Projection("issue.list") {
+            lists = {key_field = "id"}
+            statements = {
+                list = {
+                    fetch = "bounded_list"
+                    binds = ["search", "status_ids", "type_ids", "priority_ids", "app", "assignee_id",
+                             "blocks", "blocked_by", "unassigned", "parent_id", "roots_only", "leaves_only",
+                             "ready_to_start", "blocked", "include_closed", "by_priority", "after_cursor", "limit"]
+                }
+                validate_cursor = {fetch = "one", binds = ["after_id"]}
+            }
+        }
         "issue.ancestors" = manifest.Projection("issue.ancestors") {
             lists = {key_field = "id"}
             statements = {ancestors = {fetch = "bounded_list", binds = ["id"]}}
@@ -247,6 +270,8 @@ manifest.Package {
             "issue.open" = {id = "issue-open-http", path = "/issue/open"}
             "issue.edit" = {id = "issue-edit-http", path = "/issue/edit"}
             "issue.status_change" = {id = "issue-status-change-http", path = "/issue/status-change"}
+            "issue.reorder" = {id = "issue-reorder-http", path = "/issue/reorder"}
+            "issue.list" = {id = "issue-list-http", path = "/issue/list"}
             "issue.ancestors" = {id = "issue-ancestors-http", path = "/issue/ancestors"}
             "issue.add_dependency" = {id = "issue-add-dependency-http", path = "/issue/add-dependency"}
             "issue.remove_dependency" = {id = "issue-remove-dependency-http", path = "/issue/remove-dependency"}

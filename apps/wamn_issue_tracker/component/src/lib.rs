@@ -16,7 +16,9 @@ mod documents;
 mod edit;
 mod file_link;
 mod files;
+mod list;
 mod open;
+mod reorder;
 mod status_change;
 
 mod generated {

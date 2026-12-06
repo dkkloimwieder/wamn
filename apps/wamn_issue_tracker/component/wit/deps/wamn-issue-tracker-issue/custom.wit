@@ -230,6 +230,152 @@ interface status-change {
   run: async func(ctx: node-context, input: list<status-change-item>) -> result<list<status-change-outcome>, node-error>;
 }
 
+interface reorder {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record reorder-request {
+    idempotency-key: string,
+    id: uuid,
+    before-id: option<uuid>,
+    after-id: option<uuid>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant reorder-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record reorder-item {
+    request-id: string,
+    input: result<reorder-request, invalid-input-detail>,
+  }
+
+  record reorder-result {
+    id: uuid,
+  }
+
+  record reorder-outcome {
+    request-id: string,
+    outcome: result<reorder-result, reorder-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<reorder-item>) -> result<list<reorder-outcome>, node-error>;
+}
+
+interface %list {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type timestamp = string;
+  type revision = s32;
+
+  enum %list-order { manual, priority }
+
+  record %list-request {
+    search: option<string>,
+    status-ids: list<s32>,
+    type-ids: list<s32>,
+    priority-ids: list<s32>,
+    app: option<string>,
+    assignee-id: option<uuid>,
+    blocks: option<uuid>,
+    blocked-by: option<uuid>,
+    unassigned: option<bool>,
+    parent-id: option<uuid>,
+    roots-only: option<bool>,
+    leaves-only: option<bool>,
+    ready-to-start: option<bool>,
+    blocked: option<bool>,
+    include-closed: option<bool>,
+    order: option<%list-order>,
+    after-cursor: option<string>,
+    limit: option<s32>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant %list-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record %list-item {
+    input: result<%list-request, invalid-input-detail>,
+  }
+
+  record %list-row {
+    id: uuid,
+    number: string,
+    title: string,
+    type-code: string,
+    type-name: string,
+    status-code: string,
+    status-name: string,
+    priority-code: string,
+    priority-name: string,
+    app: option<string>,
+    assignee-id: option<uuid>,
+    parent-id: option<uuid>,
+    parent-number: option<string>,
+    scheduled-start-at: option<timestamp>,
+    scheduled-end-at: option<timestamp>,
+    actual-start-at: option<timestamp>,
+    actual-end-at: option<timestamp>,
+    open-child-count: s64,
+    done-child-count: s64,
+    cancelled-child-count: s64,
+    unsatisfied-blocker-count: s64,
+    row-version: revision,
+    cursor: string,
+  }
+
+  record %list-result {
+    rows: list<%list-row>,
+  }
+
+  record %list-outcome {
+    outcome: result<%list-result, %list-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<%list-item>) -> result<list<%list-outcome>, node-error>;
+}
+
 interface ancestors {
   use wamn:node/types@0.2.0.{node-context, node-error};
 
