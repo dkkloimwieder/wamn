@@ -130,6 +130,8 @@ impl HostRouteDelivery {
                     refusal.into()
                 }),
             HostOperation::AppUserList
+            | HostOperation::AppUserLookup
+            | HostOperation::FileLookup
             | HostOperation::RoleList
             | HostOperation::RoleCreate
             | HostOperation::RoleDeactivate

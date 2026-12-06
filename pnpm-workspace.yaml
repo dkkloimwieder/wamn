@@ -4,6 +4,7 @@ packages:
   - web/runtime
   - apps/platform_ui
   # These wfe packages come from the pinned web/wfe Git submodule.
+  - web/wfe/packages/agent
   - web/wfe/packages/components
   - web/wfe/packages/form
   - web/wfe/packages/generator
@@ -11,35 +12,32 @@ packages:
   - web/wfe/packages/sync
 
 catalog:
-  solid-js: &solid-version 2.0.0-rc.18
+  solid-js: &solid-version 2.0.4
   "@solidjs/web": *solid-version
 
 # esbuild installs the platform binary that Vite uses.
 allowBuilds:
   esbuild: true
 
-minimumReleaseAgeExclude:
-  - solid-js@2.0.0-rc.18
-  - "@solidjs/babel-plugin@2.0.0-rc.18"
-  - "@solidjs/compiler-darwin-arm64@2.0.0-rc.18"
-  - "@solidjs/compiler-darwin-x64@2.0.0-rc.18"
-  - "@solidjs/compiler-linux-arm64-gnu@2.0.0-rc.18"
-  - "@solidjs/compiler-linux-x64-gnu@2.0.0-rc.18"
-  - "@solidjs/compiler-wasm32-wasi@2.0.0-rc.18"
-  - "@solidjs/compiler-win32-x64-msvc@2.0.0-rc.18"
-  - "@solidjs/compiler@2.0.0-rc.18"
-  - "@solidjs/signals@2.0.0-rc.18"
-  - "@solidjs/web@2.0.0-rc.18"
-
 # The dependency repairs that the pinned wfe declares, read from the submodule.
 patchedDependencies:
-  "@solid-primitives/interaction@1.0.0-next.4": web/wfe/patches/solid-primitives-interaction-1.0.0-next.4.patch
-  "@solid-primitives/scroll@3.0.0-next.4": web/wfe/patches/solid-primitives-scroll-3.0.0-next.4.patch
+  "@solid-primitives/interaction@1.0.1": web/wfe/patches/solid-primitives-interaction-1.0.1.patch
+  "@solid-primitives/scroll@3.0.0": web/wfe/patches/solid-primitives-scroll-3.0.0.patch
+
+# ESLint needs the JavaScript compiler API. The wfe build uses the root TypeScript 7 CLI.
+packageExtensions:
+  typescript-eslint:
+    dependencies:
+      typescript: "npm:@typescript/typescript6@^6.0.2"
 
 overrides:
+  # Use the dependency above as the TypeScript provider for ESLint.
+  "typescript-eslint>typescript:peer": "-"
   # Keep the Solid 2 runtime and compiler aligned with the wfe pin.
-  "@solidjs/compiler": *solid-version
-  "@solidjs/babel-plugin": *solid-version
+  solid-js: *solid-version
+  "@solidjs/web": *solid-version
   "@solidjs/signals": *solid-version
+  "@solidjs/compiler": &solid-compiler-version 2.0.3
+  "@solidjs/babel-plugin": *solid-compiler-version
   # Replace the parser's exact js-yaml pin with the fixed release.
   "@hey-api/json-schema-ref-parser>js-yaml@4.2.0": 4.3.2

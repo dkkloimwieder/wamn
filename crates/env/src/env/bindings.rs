@@ -246,6 +246,57 @@ pub(super) async fn analyse(
 #[cfg(test)]
 mod tests {
     use super::plan::interface_compatible;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_package_file_store_requires_an_environment_binding() -> anyhow::Result<()> {
+        use super::{EnvDocument, LifecycleLock, PackageManifest, analyse};
+        use crate::env::database::DatabaseConnection;
+        use anyhow::Context as _;
+        use std::path::Path;
+        use wamn_test_infrastructure::{containers::start_postgres, identity};
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_issue_tracker");
+        let path = wamn_build_output::package_manifest_path(&source);
+        let manifest = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let package = PackageManifest::from_slice(&manifest)?;
+        let mut document = EnvDocument::from_json(
+            br#"{"org":"acme","project":"tracker","env":"dev","target":"cloud",
+                 "revocation_seconds":0,"apps":{"wamn-issue-tracker":{}}}"#,
+        )?;
+        let app = document
+            .apps
+            .values_mut()
+            .next()
+            .expect("the selected application");
+        app.current = Some(wamn_digest::bytes_sha256(&manifest));
+        app.packages.insert(package.package.id.clone());
+        let triple = document.triple();
+
+        let postgres = start_postgres().await?;
+        let system = identity::system(&postgres).await;
+        let project = postgres.create_database("tracker").await?;
+        let system = LifecycleLock::open(
+            DatabaseConnection::Direct(system.as_str()),
+            &triple.org,
+            &triple.env,
+        )
+        .await?;
+        let project = LifecycleLock::open(
+            DatabaseConnection::Direct(project.as_str()),
+            &triple.org,
+            &triple.env,
+        )
+        .await?;
+        let result = analyse(&system, &project, &document, [&package]).await;
+        project.release().await;
+        system.release().await;
+        let refusal = result.expect_err("the files alias is unbound");
+        assert_eq!(refusal.code, "connection_unbound");
+        assert_eq!(refusal.context, "wamn-issue-tracker.files");
+        Ok(())
+    }
+
     #[test]
     fn a_read_requirement_refuses_a_write_interface() {
         use wamn_package::manifest::ConnectionMode::{Read, Write};

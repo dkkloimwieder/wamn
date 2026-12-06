@@ -20,6 +20,9 @@ pub struct AppConfig {
     pub app: wamn_registry::AppName,
     /// Lifetime of cached environment status, subjects, and PATs, from 0 to 60 seconds.
     pub grant_cache_seconds: u32,
+    /// Bound package connections that no component lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<AppConnection>,
     pub components: Vec<AppComponent>,
 }
 
@@ -78,7 +81,7 @@ impl AppOperationType {
     }
 }
 
-/// One component declaration resolved by deploy, without runtime storage or secrets.
+/// One connection declaration resolved by deploy, without runtime storage or secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AppConnection {
@@ -169,6 +172,7 @@ mod tests {
             env: "dev".parse().unwrap(),
             app: "app".parse().unwrap(),
             grant_cache_seconds: 60,
+            connections: Vec::new(),
             components: exports
                 .iter()
                 .map(|(sibling, operations)| AppComponent {

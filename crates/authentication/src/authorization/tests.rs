@@ -44,6 +44,7 @@ async fn user_operation_permissions_reuse_only_the_callable_http_authority() {
         env: "a".parse().unwrap(),
         app: "app".parse().unwrap(),
         grant_cache_seconds: 1,
+        connections: Vec::new(),
         components: Vec::new(),
     };
     authorization.configure_app(&app).unwrap();

@@ -67,6 +67,20 @@ pub fn roles(
         .map(|(package, component)| component_name(package, &component.descriptor.component))
         .chain(std::iter::once(INGRESS_COMPONENT.to_owned()))
         .collect();
+    let mut connections = Vec::new();
+    for binding in bindings
+        .clone()
+        .filter(|binding| binding.components.is_empty())
+    {
+        let alias: CanonicalName = binding.alias.parse()?;
+        require_binding_name(binding, &component_names, &mut connection_plan.declared)?;
+        connections.push(app_connection(
+            binding,
+            alias.clone(),
+            alias.into(),
+            binding.mode.into(),
+        ));
+    }
     let mut typed_operations = BTreeSet::new();
     for (package_id, component) in published_components(package_manifests) {
         let name = component_name(package_id, &component.descriptor.component);
@@ -104,6 +118,7 @@ pub fn roles(
         env: env.clone(),
         app: app.clone(),
         grant_cache_seconds,
+        connections,
         components,
     };
     let mut config = Map::new();
@@ -168,34 +183,13 @@ fn component_connections<'a>(
                 }
         });
         let (selector, mode) = if binding.components.contains(name) {
-            (
-                wamn_package::ComponentConnectionAlias::Name(alias.clone()),
-                match binding.mode {
-                    wamn_package::manifest::ConnectionMode::Read => {
-                        wamn_package::ConnectionMode::Read
-                    }
-                    wamn_package::manifest::ConnectionMode::Write => {
-                        wamn_package::ConnectionMode::Write
-                    }
-                },
-            )
+            (alias.clone().into(), binding.mode.into())
         } else if let Some(connection) = selector {
             (connection.store_alias.clone(), connection.mode.clone())
         } else {
             continue;
         };
-        ensure!(
-            !component_names.contains(&binding.alias),
-            "declared connection {} conflicts with a component name",
-            binding.alias
-        );
-        if let Some(previous) = plan.declared.insert(&binding.alias, &binding.connection_id) {
-            ensure!(
-                previous == binding.connection_id,
-                "declared name {} is bound to two connections in one workload",
-                binding.alias
-            );
-        }
+        require_binding_name(binding, component_names, &mut plan.declared)?;
         if binding.runtime_type == wamn_connection_type::RuntimeType::Wasm {
             let base = integration_repository.as_ref().map_err(Clone::clone)?;
             let digest = binding
@@ -229,22 +223,53 @@ fn component_connections<'a>(
                     .flatten(),
             );
         }
-        connections.push(AppConnection {
-            name: alias,
-            selector,
-            connection_id: binding.connection_id.clone(),
-            mode,
-            interface: if host_connection_type == Some(ComponentConnectionType::Blobstore) {
-                ComponentConnectionType::Blobstore.import_package().into()
-            } else {
-                binding.interface.clone()
-            },
-            integration_type: binding.integration_type.clone(),
-            runtime_type: binding.runtime_type,
-            target_type: binding.target_type.clone(),
-        });
+        connections.push(app_connection(binding, alias, selector, mode));
     }
     Ok(connections)
+}
+
+fn require_binding_name<'a>(
+    binding: &'a Binding,
+    component_names: &BTreeSet<String>,
+    declared: &mut BTreeMap<&'a str, &'a str>,
+) -> anyhow::Result<()> {
+    ensure!(
+        !component_names.contains(&binding.alias),
+        "declared connection {} conflicts with a component name",
+        binding.alias
+    );
+    if let Some(previous) = declared.insert(&binding.alias, &binding.connection_id) {
+        ensure!(
+            previous == binding.connection_id,
+            "declared name {} is bound to two connections in one workload",
+            binding.alias
+        );
+    }
+    Ok(())
+}
+
+fn app_connection(
+    binding: &Binding,
+    name: CanonicalName,
+    selector: wamn_package::ComponentConnectionAlias,
+    mode: wamn_package::ConnectionMode,
+) -> AppConnection {
+    AppConnection {
+        name,
+        selector,
+        connection_id: binding.connection_id.clone(),
+        mode,
+        interface: if ComponentConnectionType::from_import(&binding.interface)
+            == Some(ComponentConnectionType::Blobstore)
+        {
+            ComponentConnectionType::Blobstore.import_package().into()
+        } else {
+            binding.interface.clone()
+        },
+        integration_type: binding.integration_type.clone(),
+        runtime_type: binding.runtime_type,
+        target_type: binding.target_type.clone(),
+    }
 }
 
 fn component_operations<'a>(
@@ -589,6 +614,45 @@ mod tests {
     fn sibling(packages: &BTreeMap<PackageName, PackageManifest>, component: &str) -> String {
         let (package, _) = packages.first_key_value().unwrap();
         super::component_name(package, &component.parse().unwrap())
+    }
+
+    #[test]
+    fn package_connections_are_projected_without_component_access() {
+        let packages = packages(&[component("a", &[], &[])]);
+        let mut store = binding("files", "c1", "a");
+        store.components.clear();
+        store.interface = super::ComponentConnectionType::Blobstore
+            .interfaces()
+            .next()
+            .expect("blobstore interface")
+            .into();
+        store.integration_type = "gcs".parse().unwrap();
+        let mut upstream = binding("upstream", "c2", "a");
+        upstream.components.clear();
+        let bindings = [store, upstream];
+        let role = render(&packages, &bindings).unwrap();
+        let config: wamn_app::app_config::AppConfig = serde_json::from_str(
+            role.config[wamn_app::app_config::APP_CONFIG]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.connections.len(), bindings.len());
+        for binding in &bindings {
+            let connection = config
+                .connections
+                .iter()
+                .find(|connection| connection.name.as_str() == binding.alias)
+                .expect("the package connection is in the release");
+            assert_eq!(connection.connection_id, binding.connection_id);
+            assert_eq!(connection.mode, binding.mode.into());
+        }
+        assert!(
+            config
+                .components
+                .iter()
+                .all(|component| component.connections.is_empty())
+        );
     }
 
     #[test]

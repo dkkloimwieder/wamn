@@ -1,11 +1,13 @@
 //! File row queries and their administration transactions.
 
-use sqlx::Row as _;
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 use wamn_connection::connection_facts::ConnectionSource;
 use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::{AppName, ProjectId};
+use wamn_routes::host_wire::FileLookupResultFile;
 
 use wamn_postgres::{BoundIdentity, Object, WamnPostgres};
 
@@ -17,6 +19,39 @@ use crate::operation_sql::{
 };
 
 const FILE_COLUMNS: &str = "id::text, connection_id, media_type, size, exposure, url, blob_key";
+
+/// Read metadata for the given IDs from the calling application.
+///
+/// # Errors
+///
+/// Returns a catalog error if the query fails.
+pub async fn lookup_metadata(
+    client: &mut PgConnection,
+    app: &AppName,
+    ids: &[Uuid],
+) -> Result<Vec<FileLookupResultFile>, FileError> {
+    let rows: Vec<(Uuid, String, String, i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, name, media_type, size, created_at
+         FROM platform.file WHERE app = $1 AND id = ANY($2) ORDER BY id",
+    )
+    .bind(app.as_str())
+    .bind(ids)
+    .fetch_all(client)
+    .await
+    .map_err(|error| failed("catalog", error))?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, name, media_type, size, created_at)| FileLookupResultFile {
+                id,
+                name,
+                media_type,
+                size,
+                created_at: created_at.to_rfc3339(),
+            },
+        )
+        .collect())
+}
 
 /// Metadata returned by the short catalog read.
 #[derive(Debug, Clone)]
@@ -287,4 +322,87 @@ fn decode_record(row: &sqlx::postgres::PgRow) -> Result<FileRecord, FileError> {
         ));
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_metadata;
+    use chrono::{DateTime, Utc};
+    use uuid::Uuid;
+    use wamn_test_infrastructure::database;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn file_lookup_reads_metadata_for_the_calling_app() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let mut admin = project.admin().await?;
+        let mut tx =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+        let connection: Uuid = sqlx::query_scalar(
+            "WITH store AS (
+                 INSERT INTO platform.connection
+                     (name, integration_type, auth_type, target_id, active_generation, service_principal_id)
+                 VALUES ('files', 'gcs', 'none', uuidv7(), 1, uuidv7()) RETURNING id
+             )
+             INSERT INTO platform.connection_generation (connection_id, generation)
+             SELECT id, 1 FROM store RETURNING connection_id",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let orders = "orders".parse::<wamn_registry::AppName>()?;
+        let own = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let other_app = Uuid::new_v4();
+        let unrequested = Uuid::new_v4();
+        let mut expected = Vec::new();
+        for (id, app, name, media_type, size) in [
+            (own, orders.as_str(), "report.txt", "text/plain", 34_i64),
+            (other_app, "support", "support.txt", "text/plain", 12),
+            (second, orders.as_str(), "diagram.png", "image/png", 512),
+            (unrequested, orders.as_str(), "draft.txt", "text/plain", 24),
+        ] {
+            let stored_at: DateTime<Utc> = sqlx::query_scalar(
+                "INSERT INTO platform.file
+                     (id, app, connection_id, name, media_type, size, sha256, blob_key)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 RETURNING created_at",
+            )
+            .bind(id)
+            .bind(app)
+            .bind(connection)
+            .bind(name)
+            .bind(media_type)
+            .bind(size)
+            .bind(wamn_digest::bytes_sha256(name.as_bytes()).to_string())
+            .bind(format!("_wamn_files/live/{id}"))
+            .fetch_one(&mut *tx)
+            .await?;
+            if id == own || id == second {
+                expected.push((id, name, media_type, size, stored_at));
+            }
+        }
+        tx.commit().await?;
+
+        let mut observer = database::observer(&project.postgres, &project.database).await?;
+        let files = lookup_metadata(
+            &mut observer,
+            &orders,
+            &[own, other_app, second, Uuid::new_v4()],
+        )
+        .await?;
+        let mut actual = Vec::new();
+        for file in &files {
+            actual.push((
+                file.id,
+                file.name.as_str(),
+                file.media_type.as_str(),
+                file.size,
+                file.created_at.parse::<DateTime<Utc>>()?,
+            ));
+        }
+        expected.sort_unstable_by_key(|file| file.0);
+        actual.sort_unstable_by_key(|file| file.0);
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 }

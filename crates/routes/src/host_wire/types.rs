@@ -92,6 +92,49 @@ pub struct FileGetRequest {
     pub file_id: uuid::Uuid,
 }
 
+const FILE_LOOKUP_MAX_IDS: usize = 100;
+
+/// IDs whose metadata the caller needs.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileLookupRequest {
+    #[schemars(length(min = 1, max = "FILE_LOOKUP_MAX_IDS"))]
+    #[serde(deserialize_with = "file_lookup_ids")]
+    pub ids: Vec<uuid::Uuid>,
+}
+
+fn file_lookup_ids<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<uuid::Uuid>, D::Error> {
+    let ids = Vec::deserialize(input)?;
+    if (1..=FILE_LOOKUP_MAX_IDS).contains(&ids.len()) {
+        Ok(ids)
+    } else {
+        Err(serde::de::Error::custom(format_args!(
+            "expected 1 to {FILE_LOOKUP_MAX_IDS} file IDs, got {}",
+            ids.len()
+        )))
+    }
+}
+
+/// One file's metadata from the calling application.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileLookupResultFile {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub media_type: String,
+    pub size: i64,
+    pub created_at: String,
+}
+
+/// Metadata for the requested files that belong to the calling application.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileLookupResult {
+    pub files: Vec<FileLookupResultFile>,
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NumberCounterSetRequest {
@@ -228,6 +271,27 @@ pub struct AppUserListResultUser {
 #[serde(deny_unknown_fields)]
 pub struct AppUserListResult {
     pub users: Vec<AppUserListResultUser>,
+}
+
+/// One project user, service principal, or platform principal.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppUserLookupResultUser {
+    pub id: uuid::Uuid,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub display_name: Option<String>,
+    pub active: bool,
+}
+
+/// The project users in email and ID order.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppUserLookupResult {
+    pub users: Vec<AppUserLookupResultUser>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

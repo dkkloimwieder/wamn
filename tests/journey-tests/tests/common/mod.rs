@@ -1038,8 +1038,11 @@ pub(crate) fn identity_port(pod: &Pod, name: &str) -> anyhow::Result<u16> {
     Ok(u16::try_from(port.container_port)?)
 }
 
-/// Read the owner's invitation from the identity pods' local outbox.
-async fn invitation(client: &kube::Client, email: &str) -> anyhow::Result<(PrincipalId, String)> {
+/// Read a user's invitation from the identity pods' local outbox.
+pub(super) async fn invitation(
+    client: &kube::Client,
+    email: &str,
+) -> anyhow::Result<(PrincipalId, String)> {
     let api = Api::<Pod>::namespaced(client.clone(), PLATFORM);
     let (_, pods) = identity_pods(client).await?;
     for pod in pods {
@@ -1124,11 +1127,11 @@ async fn renew_owner(
 }
 
 /// Enroll a password and open a session for the org audience.
-async fn session(
+pub(super) async fn session(
     client: &kube::Client,
     org: &OrgId,
     email: &str,
-    owner: &PrincipalId,
+    principal: &PrincipalId,
     invitation: &str,
 ) -> anyhow::Result<SessionResponse> {
     let (identity, base, _forward) = host::identity_client(client, "password").await?;
@@ -1136,7 +1139,7 @@ async fn session(
     let enrolled = identity
         .send(json_request(
             Request::post(format!("{base}{PASSWORD_ENROLL_PATH}")),
-            &json!({"principal_id": owner, "invitation": invitation, "password": password}),
+            &json!({"principal_id": principal, "invitation": invitation, "password": password}),
         )?)
         .await?;
     let status = enrolled.status;

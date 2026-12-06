@@ -93,6 +93,10 @@ interface call {
             r#"interface = "wamn:connection/http@0.1.0", mode = "write""#,
             true,
         ),
+        (
+            r#"interface = "wasmcloud:blobstore/blobstore@0.1.0", mode = "write""#,
+            true,
+        ),
         (r#"integration = "http""#, false),
         (r#"mode = "read""#, false),
         (r#"interfaces = [], mode = "read""#, false),
