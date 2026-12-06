@@ -510,7 +510,7 @@ async fn tracker_lists_document_links_both_ways() -> anyhow::Result<()> {
     let page: Vec<(Uuid, Uuid)> = sqlx::query(ISSUE_DOCUMENTS)
         .bind(first)
         .bind(None::<Uuid>)
-        .try_map(|row| Ok((row.try_get("id!")?, row.try_get("cursor!")?)))
+        .try_map(|row: PgRow| Ok((row.try_get("id!")?, row.try_get("cursor!")?)))
         .fetch_all(&mut reader)
         .await?;
     assert_eq!(
