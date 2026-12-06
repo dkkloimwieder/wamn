@@ -80,4 +80,19 @@ spec:
             matchExpressions:
               - {key: cnpg.io/cluster, operator: In, values: {{ $clusters | uniq | toJson }}}
       ports: [{port: 5432, protocol: TCP}]
+{{- with .Values.objectStore }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ $name }}-allow-host-to-object-store, namespace: {{ $namespace | quote }}}
+spec:
+  podSelector:
+    matchLabels: {{ $host | toJson }}
+  policyTypes: [Egress]
+  egress:{{ if not .egress }} []{{ end }}
+    {{- range .egress }}
+    - to: [{ipBlock: {cidr: {{ .cidr | quote }}}}]
+      ports: [{port: {{ .port | int }}, protocol: TCP}]
+    {{- end }}
+{{- end }}
 {{- end }}

@@ -13,6 +13,7 @@ The command requires one of these inputs. The chart writes `registryEgress` as J
 For kind, copy the `objectStore` block that `cargo xtask kind-cluster-create` prints.
 It supplies `addressType`, `address`, `port`, and an `egress` list of `cidr` and `port` pairs.
 The chart creates the `wamn-object-store` Service on port 9000 and points it at the RustFS container.
+The chart passes the Service origin and egress list through `wamn-org-inputs` for environment provisioning.
 The default and GCP values leave `objectStore` null.
 Create the credentials Secret outside Helm. [Local platform](../../../docs/operations/deployment.md#local-platform)
 

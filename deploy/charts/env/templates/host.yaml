@@ -58,14 +58,18 @@
     (dict "id" "wasmcloud-nats" "workloadConfig" "deny" "config" $natsConfig "bindings" $bindings)
 }}
 
-{{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "identity_ca" $identityCa "drain_bound_seconds" $drain "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "database_credential_root" $databaseRoot "projects" $projects | toJson }}
+{{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "identity_ca" $identityCa "drain_bound_seconds" $drain "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "database_credential_root" $databaseRoot "projects" $projects }}
+{{- with .Values.objectStore }}
+{{- $_ := set $settings "object_store_origin" (required "Set objectStore.origin." .origin) }}
+{{- end }}
+{{- $settingsJson := $settings | toJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $settingsName }}
   namespace: {{ $namespace | quote }}
 data:
-  settings.json: {{ $settings | quote }}
+  settings.json: {{ $settingsJson | quote }}
 
 {{- /* Render the pinned upstream host resources with this group's generated values.
        The subchart's own render has no groups. Copy its values before applying ours. */}}
@@ -110,7 +114,7 @@ data:
 {{- $_ := set $runtime "hostGroups" (list $group) }}
 {{- $_ := set $runtime "terminationGracePeriodSeconds" $drain }}
 {{- $_ := set $runtime.serviceAccount "name" (required "Set serviceAccount." .Values.serviceAccount) }}
-{{- $_ := set $runtime "podAnnotations" (dict "checksum/host-settings" (sha256sum $settings)) }}
+{{- $_ := set $runtime "podAnnotations" (dict "checksum/host-settings" (sha256sum $settingsJson)) }}
 {{- if not .Values.registryTokenMetadata }}
 {{- $_ := set $stockValues.global.image "pullSecrets" (list (dict "name" "wamn-registry-pull")) }}
 {{- end }}

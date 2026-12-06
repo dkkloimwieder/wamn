@@ -184,6 +184,7 @@ struct Settings {
     identity_issuer: Option<String>,
     identity_ca: PathBuf,
     insecure_registry: bool,
+    object_store_origin: Option<String>,
     oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
     database_credential_root: PathBuf,
     projects: BTreeMap<wamn_registry::ProjectId, wamn_postgres::HostProject>,
@@ -687,7 +688,13 @@ async fn plugins(
         .map(Arc::new);
     let authorization =
         Arc::new(Authorization::new(Arc::clone(&pools)).with_oauth_encryption(envelope));
-    let storage = Arc::new(wamn_blobstore::client::ObjectStorage::default());
+    let store_origin = settings
+        .object_store_origin
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .context("parse the platform object store origin")?;
+    let storage = Arc::new(wamn_blobstore::client::ObjectStorage::new(store_origin));
     let postgres = Arc::new(OperationHost::new(
         Arc::clone(&pools),
         Arc::clone(&authorization),

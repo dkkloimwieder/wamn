@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use url::Url;
 use wamn_app::MAX_HOST_CALL_DURATION;
 use wamn_connection::connection_facts::{
     ConnectionAnswer, ConnectionDefinition, ConnectionFacts, ConnectionSource,
@@ -20,6 +21,7 @@ use crate::store::{BoundContainer, ConnectionAuthority, ContainerObjects};
 /// Shares clients by connection identity and active generation.
 pub struct ObjectStorage {
     stores: moka::sync::Cache<(uuid::Uuid, i64), Arc<StoreClient>>,
+    store_origin: Option<Url>,
 }
 
 impl std::fmt::Debug for ObjectStorage {
@@ -32,13 +34,19 @@ impl std::fmt::Debug for ObjectStorage {
 
 impl Default for ObjectStorage {
     fn default() -> Self {
-        Self {
-            stores: wamn_connection::connection_memory::bounded(),
-        }
+        Self::new(None)
     }
 }
 
 impl ObjectStorage {
+    /// Share storage clients that can reach the optional platform object store origin.
+    pub fn new(store_origin: Option<Url>) -> Self {
+        Self {
+            stores: wamn_connection::connection_memory::bounded(),
+            store_origin,
+        }
+    }
+
     /// Open a confined container for a declared guest binding.
     pub async fn container(
         &self,
@@ -170,7 +178,7 @@ impl ObjectStorage {
                         &bound.container,
                         secret.expose(),
                         MAX_HOST_CALL_DURATION,
-                        wamn_http::permits_cloud_address,
+                        wamn_http::object_store_address_rule(endpoint, self.store_origin.as_ref()),
                     )
                     .map(Arc::new)
                 })

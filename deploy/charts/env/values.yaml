@@ -5,6 +5,7 @@ hostName: ""
 serviceAccount: ""
 image: ""
 workloadNetwork: {}
+objectStore: null
 placement:
   replicas: 1
 drainBoundSeconds: null

@@ -178,6 +178,22 @@ Install the platform.
 wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only platform
 ```
 
+For app file storage on kind, bind a connection with `integration_type` and `auth_type` set to `s3`.
+Set the connection's `parameters` to these values. Use a nonempty `prefix` for the app's files.
+
+```json
+{
+  "endpoint": "http://wamn-object-store.platform.svc.cluster.local:9000",
+  "container": "wamn-files",
+  "prefix": "my-app/files"
+}
+```
+
+Set `ACCESS_KEY_ID` in the credential JSON to the `access-key` value from the `platform/wamn-object-store` Secret.
+Set `ACCESS_SECRET_KEY` to the `secret-key` value from the same Secret.
+`wamn connection test` reports `storage health failed` for the kind store.
+The control probe requires HTTPS and applies the cloud address rule, which refuses private addresses.
+
 `cargo xtask build-platform` writes the bundle's digest reference to `chart.ref` in the bundle folder.
 `wamn platform deploy` records the reference in `wamn-org-inputs`, and `wamn org create` uses it for control's `chart` setting.
 
@@ -822,6 +838,8 @@ wamn connection test --file /private/connection-test.json
 
 The command uses project administrator authority and answers `{"ok":true}` or `{"ok":false,"error":"..."}`.
 It writes no connection generation or credential and stops after ten seconds.
+For the kind object store, it reports `storage health failed`.
+The control probe requires HTTPS and applies the cloud address rule, which refuses private addresses.
 
 An optional integer `version` in the request selects a published version.
 Without it, control uses the version pinned in the environment.

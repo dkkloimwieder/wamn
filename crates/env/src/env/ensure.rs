@@ -148,6 +148,7 @@ pub(super) async fn render_host_values(
         &serde_json::to_value(&platform.oauth_encryption)?,
         &workflow,
         &platform.host_tracing,
+        platform.object_store.as_ref(),
     ))
 }
 
@@ -198,8 +199,9 @@ pub fn host_values(
     oauth_encryption: &Value,
     workflow_inbox: &str,
     tracing: &wamn_platform_install::org::TraceSettings,
+    object_store: Option<&Value>,
 ) -> Value {
-    json!({
+    let mut values = json!({
         "org":org,
         "env":env,
         "namespace":namespace,
@@ -225,7 +227,11 @@ pub fn host_values(
             "workflow":{"secret":name::env_nats_secret(org,env,"workflow"), "inbox":workflow_inbox},
             "subjects":name::env_event_subjects(org, env),
         },
-    })
+    });
+    if let Some(object_store) = object_store {
+        values["objectStore"].clone_from(object_store);
+    }
+    values
 }
 
 /// Provision the project source stream through its environment account.

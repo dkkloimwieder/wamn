@@ -1,7 +1,8 @@
-//! Address rules for administrator-bound HTTP destinations.
+//! Address rules for bound HTTP and object store destinations.
 
 use std::net::{IpAddr, SocketAddr};
 
+use url::Url;
 use wash_runtime::host::egress_policy::EgressAddressPolicy;
 
 use wamn_connection::bound_http::Target;
@@ -16,20 +17,59 @@ pub fn permits_cloud_address(address: IpAddr) -> bool {
     CLOUD.permits(address)
 }
 
+/// Select the private address rule only for the configured object store origin.
+pub fn object_store_address_rule(endpoint: &Url, store_origin: Option<&Url>) -> fn(IpAddr) -> bool {
+    if store_origin.is_some_and(|origin| endpoint.origin() == origin.origin()) {
+        permits_private_address
+    } else {
+        permits_cloud_address
+    }
+}
+
+fn permits_private_address(address: IpAddr) -> bool {
+    EgressAddressPolicy {
+        allow_private: true,
+        ..CLOUD
+    }
+    .permits(address)
+}
+
 pub(crate) fn allows(target: Target, address: SocketAddr) -> bool {
     match target {
         Target::Cloud => permits_cloud_address(address.ip()),
-        Target::Local => EgressAddressPolicy {
-            allow_private: true,
-            ..CLOUD
-        }
-        .permits(address.ip()),
+        Target::Local => permits_private_address(address.ip()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_platform_object_store_origin_may_use_private_addresses() {
+        let origin =
+            Url::parse("http://wamn-object-store.platform.svc.cluster.local:9000").unwrap();
+        let endpoint =
+            Url::parse("http://WAMN-OBJECT-STORE.platform.svc.cluster.local:9000/").unwrap();
+        let private = "172.18.0.4".parse().unwrap();
+        let store_rule = object_store_address_rule(&endpoint, Some(&origin));
+        assert!(store_rule(private));
+        for special in ["127.0.0.1", "fe80::1", "169.254.169.254", "fd00:ec2::254"] {
+            assert!(!store_rule(special.parse().unwrap()), "{special}");
+        }
+        assert!(!object_store_address_rule(&endpoint, None)(private));
+        for other in [
+            "https://wamn-object-store.platform.svc.cluster.local:9000",
+            "http://wamn-object-store.platform.svc.cluster.local:9001",
+            "http://wamn-object-store.platform.svc.cluster.local.example:9000",
+        ] {
+            let endpoint = Url::parse(other).unwrap();
+            assert!(
+                !object_store_address_rule(&endpoint, Some(&origin))(private),
+                "{other}"
+            );
+        }
+    }
 
     #[test]
     fn bound_address_minimum_preserves_private_targets() {

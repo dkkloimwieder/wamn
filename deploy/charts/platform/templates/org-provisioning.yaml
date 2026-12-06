@@ -25,6 +25,9 @@ data:
   podRegistry: {{ .Values.podRegistry | default "wamn-registry.platform.svc.cluster.local:5000" | quote }}
   {{- end }}
   registryEgress: {{ .Values.registryEgress | toJson | quote }}
+  {{- with .Values.objectStore }}
+  objectStore: {{ dict "origin" (include "wamn-platform.objectStoreOrigin" $) "egress" .egress | toJson | quote }}
+  {{- end }}
   workloadNetwork: {{ .Values.workloadNetwork | toJson | quote }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}

@@ -1,4 +1,4 @@
-//! Private Postgres and NATS servers using the platform images.
+//! Private Postgres, NATS, and object store servers using the platform images.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use testcontainers::{
     ContainerAsync, ContainerRequest, GenericImage, ImageExt as _,
     bollard::models::PortBinding,
-    core::{IntoContainerPort as _, WaitFor},
+    core::{CmdWaitFor, ExecCommand, IntoContainerPort as _, WaitFor},
     runners::AsyncRunner as _,
 };
 use url::Url;
@@ -24,6 +24,8 @@ pub const PLATFORM_CHART: &str =
 const PLATFORM_VALUES: &str = include_str!("../../deploy/charts/platform/values.yaml");
 const POSTGRES_IMAGE: &str = include_str!("../../deploy/charts/infrastructure/postgres-image");
 const POSTGRES_PORT: u16 = 5432;
+const OBJECT_STORE_IMAGE: &str = include_str!("../../deploy/kind/object-store-image");
+const OBJECT_STORE_PORT: u16 = 9000;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The Secret and key to which identity-service writes the bootstrap operator include.
 const OPERATOR_SECRET: (&str, &str) = ("wamn-nats-operator", "operator.conf");
@@ -205,6 +207,50 @@ impl Postgres {
         set_database(&mut url, name);
         Ok(url)
     }
+}
+
+/// Start a fresh RustFS server and return its container, loopback URL, and S3 credential.
+///
+/// # Errors
+/// Returns an error if the container fails to start or the test bucket cannot be created.
+pub async fn start_object_store(
+    bucket: &str,
+) -> Result<(ContainerAsync<GenericImage>, Url, String)> {
+    let access_key = "wamn-test";
+    let mut secret_key = random_password()?;
+    // Match the 40-character secret used by the kind store.
+    secret_key.truncate(40);
+    let image = pinned_image(OBJECT_STORE_IMAGE.trim())?;
+    let container = publish_on_loopback(image, OBJECT_STORE_PORT)
+        .with_env_var("RUSTFS_ACCESS_KEY", access_key)
+        .with_env_var("RUSTFS_SECRET_KEY", &secret_key)
+        .with_env_var("RUSTFS_CONSOLE_ENABLE", "false")
+        .with_startup_timeout(Duration::from_secs(120))
+        .start()
+        .await
+        .context("start the RustFS test container")?;
+    let port = OBJECT_STORE_PORT.to_string();
+    let prepare = ExecCommand::new([
+        "sh",
+        "-ec",
+        r#"
+        curl -fsS --retry 30 --retry-connrefused --retry-max-time 45 --max-time 5 "http://127.0.0.1:$1/health/ready" > /dev/null
+        export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
+        rc bucket create "local/$2"
+        "#,
+        "sh",
+        &port,
+        bucket,
+    ])
+    .with_cmd_ready_condition(CmdWaitFor::exit_code(0));
+    tokio::time::timeout(Duration::from_secs(60), container.exec(prepare))
+        .await
+        .context("wait for the RustFS test server and bucket")?
+        .context("prepare the RustFS test bucket")?;
+    let host_port = container.get_host_port_ipv4(OBJECT_STORE_PORT).await?;
+    let endpoint = Url::parse(&format!("http://127.0.0.1:{host_port}"))?;
+    let credential = json!({"ACCESS_KEY_ID": access_key, "ACCESS_SECRET_KEY": secret_key});
+    Ok((container, endpoint, credential.to_string()))
 }
 
 /// Render the platform release with values and optional template paths.
@@ -447,6 +493,6 @@ pub(crate) fn validate_database_name(name: &str) -> Result<()> {
 
 pub(crate) fn random_password() -> Result<String> {
     let random = ring::rand::generate::<[u8; 24]>(&ring::rand::SystemRandom::new())
-        .map_err(|_| anyhow!("generate test database password"))?;
+        .map_err(|_| anyhow!("generate test password"))?;
     Ok(hex::encode(random.expose()))
 }

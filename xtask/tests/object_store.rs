@@ -24,11 +24,12 @@ fn kind_object_store_renders_only_the_service_and_endpoint_slice() -> anyhow::Re
     )?)?;
     values["objectStore"] = Value::Null;
     let disabled = render_platform_with(values.clone(), &[])?;
+    let egress = json!([{"cidr": "172.18.0.4/32", "port": 9000}]);
     values["objectStore"] = json!({
         "addressType": "IPv4",
         "address": "172.18.0.4",
         "port": 9000,
-        "egress": [{"cidr": "172.18.0.4/32", "port": 9000}],
+        "egress": egress,
     });
     let enabled = render_platform_with(values, &[])?;
     let name = "wamn-object-store";
@@ -57,6 +58,29 @@ fn kind_object_store_renders_only_the_service_and_endpoint_slice() -> anyhow::Re
     );
     let port = &service["spec"]["ports"][0];
     assert_eq!(port["port"], 9000);
+    let inputs = enabled
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap" && object["metadata"]["name"] == "wamn-org-inputs"
+        })
+        .expect("the platform provisioning inputs render");
+    let store: Value = serde_json::from_str(
+        inputs["data"]["objectStore"]
+            .as_str()
+            .expect("object store inputs"),
+    )?;
+    let service_name = service["metadata"]["name"].as_str().expect("Service name");
+    let namespace = service["metadata"]["namespace"]
+        .as_str()
+        .expect("Service namespace");
+    assert_eq!(
+        store["origin"],
+        format!(
+            "http://{service_name}.{namespace}.svc.cluster.local:{}",
+            port["port"]
+        ),
+    );
+    assert_eq!(store["egress"], egress);
     assert_eq!(port["targetPort"], slice["ports"][0]["port"]);
     assert_eq!(port["name"], slice["ports"][0]["name"]);
     assert_eq!(slice["ports"][0]["port"], 9000);

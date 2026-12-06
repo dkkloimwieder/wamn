@@ -105,7 +105,7 @@ Run `prepare-tests` before the printed commands.
 ## Test-database isolation
 
 No test connects to an interactive or shared database.
-Each test that needs PostgreSQL or NATS starts its own container through `wamn-test-infrastructure`.
+Each test that needs PostgreSQL, NATS, or RustFS starts its own container through `wamn-test-infrastructure`.
 The test owns the returned value. Dropping the value removes the container.
 There is no shared server, no lock, no `#[sqlx::test]` and no `DATABASE_URL` input.
 Tests run in parallel, because each test has its own server.
@@ -115,12 +115,14 @@ Roles belong to the whole server, so a private server keeps the fixed product ro
 | --- | --- | --- |
 | `wamn_test_infrastructure::containers::start_postgres()` | `deploy/charts/infrastructure/postgres-image` | `Postgres` |
 | `wamn_test_infrastructure::containers::start_nats(platform, operator_include)` | `nats.container.image.fullImageName` | `Nats` |
+| `wamn_test_infrastructure::containers::start_object_store(bucket)` | `deploy/kind/object-store-image` | Container, loopback URL, and S3 credential |
 
-At compile time, the helpers read the same image references as the charts.
+At compile time, the helpers read the same image references as the charts and the kind cluster setup.
 The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
 - PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
+- RustFS: `rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
 
 The single-server NATS fixture calls `render_platform_with` with clustering off.
 This function supplies the fixed Rust values and runs `helm template`.
