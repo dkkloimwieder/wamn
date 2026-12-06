@@ -9,8 +9,16 @@
 )]
 
 mod ancestors;
+mod blocker_summary;
+mod dependency;
+mod document_link;
+mod documents;
 mod edit;
+mod file_link;
+mod files;
+mod list;
 mod open;
+mod reorder;
 mod status_change;
 
 mod generated {
@@ -102,6 +110,20 @@ fn issue_constraint_field(
         _ => return None,
     };
     Some(("invalid_input", field))
+}
+
+fn relationship_constraint_refusal(
+    error: &StatementError,
+) -> Option<(&'static str, Option<&'static str>)> {
+    let field = match error.constraint()? {
+        "issue_dependency_blocker_id_blocked_id_key"
+        | "issue_document_issue_id_document_id_key"
+        | "issue_file_issue_id_file_id_key" => return Some(("duplicate", None)),
+        "issue_document_document_id_fkey" => "document",
+        "issue_file_file_id_fkey" => "file",
+        _ => return None,
+    };
+    Some(("invalid_reference", Some(field)))
 }
 
 impl generated::issue::get::Action for Component {}

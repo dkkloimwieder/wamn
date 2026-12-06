@@ -162,9 +162,106 @@ manifest.Package {
             }
             statements = {change_status = {fetch = "one", binds = ["id", "expected_row_version", "status_id"]}}
         }
+        "issue.reorder" = manifest.Command("issue.reorder") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    id = {references = {model = "issue"}}
+                    before_id = {references = {model = "issue"}}
+                    after_id = {references = {model = "issue"}}
+                }
+            }
+            statements = {move_issue = {fetch = "one", binds = ["id", "target_id", "after"]}}
+        }
+        "issue.list" = manifest.Projection("issue.list") {
+            lists = {key_field = "id"}
+            statements = {
+                list = {
+                    fetch = "bounded_list"
+                    binds = ["search", "status_ids", "type_ids", "priority_ids", "app", "assignee_id",
+                             "blocks", "blocked_by", "unassigned", "parent_id", "roots_only", "leaves_only",
+                             "ready_to_start", "blocked", "include_closed", "by_priority", "after_cursor", "limit"]
+                }
+                validate_cursor = {fetch = "one", binds = ["after_id"]}
+            }
+        }
         "issue.ancestors" = manifest.Projection("issue.ancestors") {
             lists = {key_field = "id"}
             statements = {ancestors = {fetch = "bounded_list", binds = ["id"]}}
+        }
+        "issue.add_dependency" = manifest.Command("issue.add_dependency") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    blocker_id = {references = {model = "issue"}}
+                    blocked_id = {references = {model = "issue"}}
+                }
+            }
+            statements = {insert_dependency = {fetch = "one", binds = ["blocker_id", "blocked_id"]}}
+        }
+        "issue.remove_dependency" = manifest.Command("issue.remove_dependency") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    blocker_id = {references = {model = "issue"}}
+                    blocked_id = {references = {model = "issue"}}
+                }
+            }
+            statements = {delete_dependency = {fetch = "one", binds = ["blocker_id", "blocked_id"]}}
+        }
+        "issue.link_document" = manifest.Command("issue.link_document") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    issue_id = {references = {model = "issue"}}
+                    document_id = {references = {model = "document"}}
+                }
+            }
+            statements = {insert_link = {fetch = "one", binds = ["issue_id", "document_id"]}}
+        }
+        "issue.unlink_document" = manifest.Command("issue.unlink_document") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    issue_id = {references = {model = "issue"}}
+                    document_id = {references = {model = "document"}}
+                }
+            }
+            statements = {delete_link = {fetch = "one", binds = ["issue_id", "document_id"]}}
+        }
+        "issue.attach_file" = manifest.Command("issue.attach_file") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    issue_id = {references = {model = "issue"}}
+                }
+            }
+            statements = {insert_link = {fetch = "one", binds = ["issue_id", "file_id"]}}
+        }
+        "issue.detach_file" = manifest.Command("issue.detach_file") {
+            idempotent_by = "claim"
+            input: _command_input | {
+                labels = {
+                    issue_id = {references = {model = "issue"}}
+                }
+            }
+            statements = {delete_link = {fetch = "one", binds = ["issue_id", "file_id"]}}
+        }
+        "issue.blocker_summary" = manifest.Projection("issue.blocker_summary") {
+            lists = {key_field = ["type_id", "status_id"]}
+            statements = {blocker_summary = {fetch = "bounded_list", binds = ["issue_id"]}}
+        }
+        "issue.documents" = manifest.Projection("issue.documents") {
+            lists = {key_field = "id"}
+            statements = {documents = {fetch = "bounded_list", binds = ["issue_id", "after_cursor"]}}
+        }
+        "document.issues" = manifest.Projection("document.issues") {
+            lists = {key_field = "id"}
+            statements = {issues = {fetch = "bounded_list", binds = ["document_id", "after_cursor"]}}
+        }
+        "issue.files" = manifest.Projection("issue.files") {
+            lists = {key_field = "file_id"}
+            statements = {files = {fetch = "bounded_list", binds = ["issue_id", "after_cursor"]}}
         }
     }
     components = {wamn_issue_tracker = {}}
@@ -173,7 +270,19 @@ manifest.Package {
             "issue.open" = {id = "issue-open-http", path = "/issue/open"}
             "issue.edit" = {id = "issue-edit-http", path = "/issue/edit"}
             "issue.status_change" = {id = "issue-status-change-http", path = "/issue/status-change"}
+            "issue.reorder" = {id = "issue-reorder-http", path = "/issue/reorder"}
+            "issue.list" = {id = "issue-list-http", path = "/issue/list"}
             "issue.ancestors" = {id = "issue-ancestors-http", path = "/issue/ancestors"}
+            "issue.add_dependency" = {id = "issue-add-dependency-http", path = "/issue/add-dependency"}
+            "issue.remove_dependency" = {id = "issue-remove-dependency-http", path = "/issue/remove-dependency"}
+            "issue.link_document" = {id = "issue-link-document-http", path = "/issue/link-document"}
+            "issue.unlink_document" = {id = "issue-unlink-document-http", path = "/issue/unlink-document"}
+            "issue.attach_file" = {id = "issue-attach-file-http", path = "/issue/attach-file"}
+            "issue.detach_file" = {id = "issue-detach-file-http", path = "/issue/detach-file"}
+            "issue.blocker_summary" = {id = "issue-blocker-summary-http", path = "/issue/blocker-summary"}
+            "issue.documents" = {id = "issue-documents-http", path = "/issue/documents"}
+            "document.issues" = {id = "document-issues-http", path = "/document/issues"}
+            "issue.files" = {id = "issue-files-http", path = "/issue/files"}
         }
     }
 }
