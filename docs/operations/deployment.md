@@ -18,6 +18,7 @@ If the field is missing, upgrade infrastructure with `--only infrastructure` fro
 Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 
 NATS runs three members, including on kind. Each member runs JetStream.
+On kind, each NATS member pod requests 70 millicores of CPU, for a total of 210 millicores across all three pods.
 Project event streams use three replicas. Consumers inherit the three replicas from their stream.
 The JetStream file store size and volume size apply to each member.
 Kubernetes prefers to place NATS members on different nodes and can place them together on one node.
