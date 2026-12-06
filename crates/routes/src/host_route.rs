@@ -23,19 +23,22 @@ use crate::host_wire::{
     IntegrationTypeListRequest, IntegrationTypeListResult, MemberGrantRequest, MemberGrantResult,
     MemberListRequest, MemberListResult, NumberCounterSetRequest, NumberCounterSetResult,
     NumberSequenceSetRequest, NumberSequenceSetResult, OrgAdminGrantRequest, OrgAdminGrantResult,
-    PatIssueRequest, PatListRequest, PatListResult,
-    PatRevokeRequest, PermissionGrantRequest, PermissionGrantResult, PermissionListRequest,
-    PermissionListResult, PermissionMineResult, PermissionRevokeResult, ProjectAdminGrantRequest,
-    ProjectAdminGrantResult, ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest,
-    ProjectListResult, ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult,
-    RoleDeactivateResult, RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest,
-    ServicePrincipalCreateResult, ServicePrincipalDisableResult, UserAccessRequest,
-    UserAccessResult, UserActivateResult, UserCreateRequest, UserCreateResult, UserInviteRequest,
-    UserInviteResult, UserListResult, UserRoleGrantRequest, UserRoleGrantResult,
-    UserRoleRevokeResult, WorkflowAuthorRequest, WorkflowAuthorResult, WorkflowDisableRequest,
-    WorkflowRunRequest, WorkflowRunResult, schema, schemas,
+    PatIssueRequest, PatListRequest, PatListResult, PatRevokeRequest, PermissionGrantRequest,
+    PermissionGrantResult, PermissionListRequest, PermissionListResult, PermissionMineResult,
+    PermissionRevokeResult, ProjectAdminGrantRequest, ProjectAdminGrantResult,
+    ProjectCreateRequest, ProjectCreated, ProjectEnvDeactivateRequest, ProjectListResult,
+    ProjectRequest, ProjectStatus, RoleActivateResult, RoleCreateResult, RoleDeactivateResult,
+    RoleListResult, SchemaDiffRequest, ServicePrincipalCreateRequest, ServicePrincipalCreateResult,
+    ServicePrincipalDisableResult, UserAccessRequest, UserAccessResult, UserActivateResult,
+    UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult, UserListResult,
+    UserRoleGrantRequest, UserRoleGrantResult, UserRoleRevokeResult, WorkflowAuthorRequest,
+    WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult, schema,
+    schemas,
 };
-use crate::host_wire::{ConnectionEventsRequest, ConnectionEventsResult};
+use crate::host_wire::{
+    AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
+    FileLookupResult,
+};
 use crate::{route_attachment_id, route_path};
 use RefusalSource::{MalformedInput, PermissionDenied, TransactionInvariant};
 use std::collections::BTreeMap;
@@ -189,7 +192,7 @@ macro_rules! host_routes {
 
             /// Whether this operation serves the JSON file contract.
             pub fn is_file_json(self) -> bool {
-                matches!(self, Self::FileGet | Self::FileDelete | Self::FileExpose)
+                matches!(self, Self::FileGet | Self::FileLookup | Self::FileDelete | Self::FileExpose)
             }
         }
 
@@ -348,6 +351,9 @@ host_routes! {
     FileGet(FILE_GET, FileGetRequest, FileExposeResult):
         App, "file.get", Get, "GET", Granted,
         FILE_REFUSALS;
+    FileLookup(FILE_LOOKUP, FileLookupRequest, FileLookupResult):
+        App, "file.lookup", Get, "GET", Granted,
+        &[MalformedInput("invalid_input", None), PermissionDenied];
     FileDelete(FILE_DELETE, FileDeleteRequest, FileDeleteResult):
         App, "file.delete", Command, "POST", Granted,
         FILE_REFUSALS;
@@ -494,6 +500,9 @@ host_routes! {
         PERMISSION_REFUSALS;
     AppUserList(APP_USER_LIST, Empty, AppUserListResult):
         App, "user.list", Get, "GET", Admin,
+        PERMISSION_REFUSALS;
+    AppUserLookup(APP_USER_LOOKUP, Empty, AppUserLookupResult):
+        App, "user.lookup", Get, "GET", Granted,
         PERMISSION_REFUSALS;
     RoleList(ROLE_LIST, Empty, RoleListResult):
         App, "role.list", Get, "GET", Admin,
@@ -1016,6 +1025,36 @@ mod tests {
                 .answer(NumberSequenceSetResult { pattern: request.pattern })
                 .expect("the route encodes the stored pattern"),
             json!({"pattern": "PO-2/{seq:po}"}),
+        );
+    }
+
+    #[test]
+    fn file_lookup_accepts_only_the_published_id_range() {
+        let (_, route) = HostRouteSet::App
+            .attachments()
+            .find(|(_, route)| route.route.operation == HostOperation::FileLookup)
+            .expect("file lookup attachment");
+        let openapi = HostRouteSet::App.openapi();
+        let ids = &openapi["paths"][route.path().expect("file lookup path")]["get"]["parameters"]
+            [0]["content"]["application/json"]["schema"];
+        assert_eq!(ids["minItems"], 1);
+        assert_eq!(ids["maxItems"], 100);
+        let min = 1;
+        let max = usize::try_from(ids["maxItems"].as_u64().expect("maximum ID count"))
+            .expect("maximum ID count fits in usize");
+        for (count, accepted) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+            let ids = vec![uuid::Uuid::nil(); count];
+            assert_eq!(
+                host_operations::FILE_LOOKUP
+                    .parse(json!({ "ids": ids }))
+                    .is_ok(),
+                accepted
+            );
+        }
+        assert!(
+            host_operations::FILE_LOOKUP
+                .parse(json!({"ids": ["not-a-uuid"]}))
+                .is_err()
         );
     }
 

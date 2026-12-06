@@ -243,6 +243,7 @@ impl HostRouteDelivery {
                 .await
             }
             HostOperation::AppUserList
+            | HostOperation::AppUserLookup
             | HostOperation::RoleList
             | HostOperation::RoleCreate
             | HostOperation::RoleDeactivate
@@ -256,6 +257,7 @@ impl HostRouteDelivery {
             | HostOperation::NumberSequenceSet
             | HostOperation::PermissionMine
             | HostOperation::FileGet
+            | HostOperation::FileLookup
             | HostOperation::FileDelete
             | HostOperation::FileExpose
             | HostOperation::FilePut

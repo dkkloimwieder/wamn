@@ -27,6 +27,9 @@ mod host;
 pub(crate) mod result_signing;
 mod wit_error;
 
+#[doc(inline)]
+pub use crate::file_catalog::lookup_metadata;
+
 /// The WAMN blobstore host service.
 pub struct WamnBlobstore {
     scopes: Arc<InvocationScopes>,

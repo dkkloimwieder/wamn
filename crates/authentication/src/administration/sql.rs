@@ -5,6 +5,7 @@ use crate::identity_error::{IdentityError, IdentityErrorType};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 use wamn_identity_protocol::{ADMIN_ROLE, PrincipalId};
+use wamn_routes::host_wire::AppUserLookupResultUser;
 
 use crate::identity_error::database_error;
 
@@ -87,6 +88,9 @@ const USER_LIST_SQL: &str = "SELECT u.id, u.email, u.display_name, \
     WHERE u.type = 'user' AND u.active \
     GROUP BY u.id, u.email, u.display_name ORDER BY u.email, u.id";
 
+const USER_LOOKUP_SQL: &str =
+    "SELECT id, type, email, display_name, active FROM platform.\"user\" ORDER BY email, id";
+
 const ROLE_LIST_SQL: &str = "SELECT name FROM platform.role WHERE active ORDER BY name";
 
 const PERMISSION_LIST_SQL: &str = "SELECT permission FROM platform.permission \
@@ -113,6 +117,32 @@ pub async fn app_users(
             })
         })
         .collect()
+}
+
+/// Read every project user, including inactive users and service principals.
+///
+/// # Errors
+///
+/// Returns the database error if the lookup fails.
+pub async fn user_lookup(
+    client: &mut PgConnection,
+) -> Result<Vec<AppUserLookupResultUser>, IdentityError> {
+    let rows: Vec<(Uuid, String, String, Option<String>, bool)> = sqlx::query_as(USER_LOOKUP_SQL)
+        .fetch_all(client)
+        .await
+        .map_err(|error| database_error(&error))?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, type_, email, display_name, active)| AppUserLookupResultUser {
+                id,
+                type_,
+                email,
+                display_name,
+                active,
+            },
+        )
+        .collect())
 }
 
 /// The active role names of the database, `admin` included.

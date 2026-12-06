@@ -8,6 +8,82 @@ use common::{App, Routes, fixture_operation_tokens};
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use wamn_package::sealed_operation_reference;
+use wamn_routes::host_wire::{AppUserLookupResult, FileLookupResult};
+use wamn_routes::{HostOperation, HostRouteSet};
+
+common::journey! {
+    async fn app_lookups_require_their_grants_and_show_inactive_users() -> anyhow::Result<()> {
+        let mut app = fixture(FIXTURE_PACKAGE, FIXTURE).await?;
+        let org = &app.env.org;
+        let client = &org.cluster.client;
+        let editor_email = format!("editor-{}@example.test", org.name);
+        common::host::control(org, "user.invite", json!({
+            "email": editor_email, "display_name": "Tracker Editor",
+            "memberships": [{"project": app.env.triple.project, "env": app.env.triple.env}],
+        })).await?;
+        let (editor, invitation) = common::invitation(client, &editor_email).await?;
+        app.routes.bearer = common::session(client, &org.name, &editor_email, &editor, &invitation)
+            .await?.access_token;
+        let editor_role = "tracker-editor";
+        owner(&app, &["create-role", "--role", editor_role]).await?;
+        owner(&app, &["grant-role", "--user-id", &editor.to_string(), "--role", editor_role]).await?;
+        let paths = &app.routes;
+        let [users, files] = [HostOperation::AppUserLookup, HostOperation::FileLookup].map(|operation| {
+            HostRouteSet::App.attachments()
+                .find(|(_, attachment)| attachment.route.operation == operation)
+                .map(|(_, attachment)| attachment)
+                .expect("the app lookup has an attachment")
+        });
+        let users_path = users.path().context("user lookup path")?;
+        let files_path = files.path().context("file lookup path")?;
+        let no_input = json!([{}]);
+        let file_input = json!([{"ids": [uuid::Uuid::new_v4()]}]);
+        for (path, input) in [(users_path, &no_input), (files_path, &file_input)] {
+            let (status, _) = get(paths, path, input).await?;
+            assert_eq!(status, 403, "{path} requires its grant");
+        }
+        owner(&app, &[
+            "grant-permission", "--role", editor_role, "--operation", &users.reference,
+        ]).await?;
+        let (status, _) = get(paths, files_path, &file_input).await?;
+        assert_eq!(status, 403, "the user lookup grant does not permit file lookup");
+
+        let (email, display_name) = (format!("assignee-{}@example.test", org.name), "Available Assignee");
+        let created = common::host::control(org, "user.create", json!({
+            "email": email, "display_name": display_name,
+        })).await?;
+        let user_id = created["principal_id"].as_str().context("created user ID")?;
+        common::host::control(org, "member.grant", json!({
+            "principal_id": user_id, "project": app.env.triple.project, "env": app.env.triple.env,
+        })).await?;
+        for active in [true, false] {
+            if !active {
+                common::host::control(org, "user.deactivate", json!({"principal_id": user_id})).await?;
+            }
+            let (status, mut answer) = get(paths, users_path, &no_input).await?;
+            assert_eq!(status, 200, "{answer}");
+            let users: AppUserLookupResult = serde_json::from_value(answer[0]["value"].take())?;
+            let user = users.users.iter()
+                .find(|user| user.display_name.as_deref() == Some(display_name))
+                .context("the granted caller can find the assignee by name")?;
+            assert_eq!(user.id, user_id.parse::<uuid::Uuid>()?);
+            assert_eq!(user.active, active);
+        }
+        owner(&app, &[
+            "revoke-permission", "--role", editor_role, "--operation", &users.reference,
+        ]).await?;
+        owner(&app, &[
+            "grant-permission", "--role", editor_role, "--operation", &files.reference,
+        ]).await?;
+        let (status, _) = get(paths, users_path, &no_input).await?;
+        assert_eq!(status, 403, "the file lookup grant does not permit user lookup");
+        let (status, mut answer) = get(paths, files_path, &file_input).await?;
+        assert_eq!(status, 200, "{answer}");
+        let files: FileLookupResult = serde_json::from_value(answer[0]["value"].take())?;
+        assert!(files.files.is_empty());
+        Ok(())
+    }
+}
 
 common::journey! {
     /// An identical retry of `widget.record_batch` answers the recorded result. A retry

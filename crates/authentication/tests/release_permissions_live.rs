@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use wamn_authentication::administration::{
     AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
-    create_role, deactivate_role, mutate_grant,
+    create_role, deactivate_role, mutate_grant, user_lookup,
 };
 use wamn_authentication::authorization::Authorization;
 use wamn_identity_protocol::AuthorityClass;
@@ -57,6 +57,43 @@ macro_rules! change {
         }
         result
     }};
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn user_lookup_reads_all_types_in_email_order() {
+    let database = wamn_test_infrastructure::database::project().await.unwrap();
+    let mut admin = database.admin().await.unwrap();
+    let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin)
+        .await
+        .unwrap();
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO platform.\"user\" (id, issuer, sub, type, email, active)
+         VALUES (uuidv7(), 'https://fixture.example', 'inactive', 'user', 'a@example.test', false)
+         RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut observer =
+        wamn_test_infrastructure::database::observer(&database.postgres, &database.database)
+            .await
+            .unwrap();
+    let rows = user_lookup(&mut observer).await.unwrap();
+    let expected_users: Vec<(uuid::Uuid, String)> =
+        sqlx::query_as("SELECT id, type FROM platform.\"user\" ORDER BY email, id")
+            .fetch_all(&mut observer)
+            .await
+            .unwrap();
+    let user = rows
+        .iter()
+        .find(|user| user.id == id)
+        .expect("inactive user");
+    assert!(!user.active);
+    let actual_users: Vec<_> = rows.into_iter().map(|user| (user.id, user.type_)).collect();
+    assert_eq!(actual_users, expected_users);
 }
 
 #[tokio::test]

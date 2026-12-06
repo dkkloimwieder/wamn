@@ -1,8 +1,8 @@
 //! The application administration routes of every application audience
 //! (docs/architecture/execution.md#host-run-routes).
 //!
-//! Administration requires `admin`, which the router tests before the handler
-//! runs. Numbering writes require their operation grant and use the guest SQL
+//! The router tests each route's authority before its handler runs.
+//! Numbering writes require their operation grant and use the guest SQL
 //! login. Administration uses the environment's `wamn_platform` login. Each
 //! route runs in one host-owned transaction, which binds `app.user_id`
 //! to the caller and `app.operation` to the route's sealed operation id. A
@@ -22,9 +22,10 @@ use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    AppUserListResult, AppUserListResultUser, DeclaredRefusal, PermissionGrantResult,
-    PermissionListResult, PermissionListResultOperation, PermissionRevokeResult, RoleActivateResult,
-    RoleCreateResult, RoleDeactivateResult, RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
+    AppUserListResult, AppUserListResultUser, AppUserLookupResult, DeclaredRefusal,
+    FileLookupResult, PermissionGrantResult, PermissionListResult, PermissionListResultOperation,
+    PermissionRevokeResult, RoleActivateResult, RoleCreateResult, RoleDeactivateResult,
+    RoleListResult, UserRoleGrantResult, UserRoleRevokeResult,
 };
 
 use serde_json::Value;
@@ -35,7 +36,7 @@ use wamn_app::native_routes::{Refusal, parse_route};
 use wamn_authentication::administration::{
     AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
     app_users, create_role, deactivate_role, mutate_grant, permission_is_grantable,
-    permission_rows, role_names,
+    permission_rows, role_names, user_lookup,
 };
 use wamn_plugin::OperationHost;
 use wamn_plugin::number_counter::{NumberSet, NumberSetRefusal};
@@ -169,6 +170,45 @@ impl AppRoutes<'_> {
         project_env_key: &wamn_registry::ProjectEnvKey,
     ) -> Result<Value, Refusal> {
         match attachment.route.operation {
+            HostOperation::AppUserLookup => {
+                parse_route(&routes::APP_USER_LOOKUP, payload)?;
+                self.run(attachment, principal, false, async |client| {
+                    let users = user_lookup(client).await.map_err(anyhow::Error::from)?;
+                    Ok(routes::APP_USER_LOOKUP
+                        .answer(AppUserLookupResult { users })
+                        .map_err(anyhow::Error::from)?)
+                })
+                .await
+            }
+            HostOperation::FileLookup => {
+                let request = routes::FILE_LOOKUP.parse(payload).map_err(|_| {
+                    let field = if payload
+                        .as_object()
+                        .is_some_and(|fields| fields.keys().all(|name| name == "ids"))
+                    {
+                        "ids"
+                    } else {
+                        "input"
+                    };
+                    DeclaredRefusal::InvalidInput {
+                        field: field.into(),
+                        message: None,
+                    }
+                })?;
+                self.run(attachment, principal, false, async |client| {
+                    let files = wamn_plugin::blobstore::lookup_metadata(
+                        client,
+                        &self.config.app,
+                        &request.ids,
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                    Ok(routes::FILE_LOOKUP
+                        .answer(FileLookupResult { files })
+                        .map_err(anyhow::Error::from)?)
+                })
+                .await
+            }
             HostOperation::AppUserList => {
                 parse_route(&routes::APP_USER_LIST, payload)?;
                 self.run(attachment, principal, false, async |client| {
@@ -475,6 +515,62 @@ mod tests {
             .attachments()
             .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
             .expect("the application serves the number sequence set route")
+    }
+
+    #[tokio::test]
+    async fn file_lookup_reports_invalid_ids_and_unknown_fields() -> anyhow::Result<()> {
+        let config = AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "receiving".parse()?,
+            grant_cache_seconds: 0,
+            components: Vec::new(),
+        };
+        let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
+            wamn_postgres::StaticCredentialProvider::default(),
+        )));
+        let authorization = Arc::new(wamn_authentication::authorization::Authorization::new(
+            Arc::clone(&pools),
+        ));
+        let postgres = OperationHost::new(
+            Arc::clone(&pools),
+            authorization,
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
+            Arc::new(wamn_blobstore::client::ObjectStorage::default()),
+        );
+        let project_env_key =
+            wamn_registry::project_env_key(&config.org, &config.project, &config.env);
+        let host = AppRoutes {
+            postgres: &postgres,
+            pools: &pools,
+            project: &config.project,
+            config: &config,
+            project_env_key: &project_env_key,
+        };
+        let (_, attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::FileLookup)
+            .expect("file lookup attachment");
+        let actor = "00000000-0000-4000-8000-000000000081".parse()?;
+        for (value, expected_field) in [
+            (json!({"ids": []}), "ids"),
+            (json!({"ids": ["invalid"]}), "ids"),
+            (json!({"ids": [uuid::Uuid::nil()], "extra": true}), "input"),
+        ] {
+            let error = host
+                .serve(attachment, &actor, &value, &project_env_key)
+                .await
+                .unwrap_err();
+            let Refusal::Declared(error) = error else {
+                anyhow::bail!("expected a declared file lookup refusal: {error:?}");
+            };
+            let DeclaredRefusal::InvalidInput { field, .. } = *error else {
+                anyhow::bail!("expected an invalid input refusal: {error:?}");
+            };
+            assert_eq!(field, expected_field, "{value}");
+        }
+        Ok(())
     }
 
     #[test]
