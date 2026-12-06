@@ -53,6 +53,13 @@ spec:
         {{- range $apiCidrs | uniq }}
         - ipBlock: {cidr: {{ . | quote }}}
         {{- end }}
+        {{- if eq .Values.provider "gcp" }}
+        {{- /* GKE uses Konnectivity for control plane requests to nodes and webhooks. https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/kubectl */}}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: konnectivity-agent}
+        {{- end }}
       ports: [{port: 9443, protocol: TCP}]
 {{- end }}
 {{- if (index .Values "plugin-barman-cloud").enabled }}
