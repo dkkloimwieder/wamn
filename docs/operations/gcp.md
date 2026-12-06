@@ -175,32 +175,30 @@ The owner supplies these external cloud inputs.
    [GKE workload authentication](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity) describes the direct principal format.
 
 5. The telemetry bucket and its writer. The bucket `wamn-dev-otel` deletes an object 30 days after upload.
-   The Google service account `wamn-otel` needs permission to write objects and read bucket metadata (`storage.buckets.get`).
-   A teardown keeps the bucket, Google service account, and IAM grants.
+   The collector reads bucket metadata at startup. `roles/storage.legacyBucketReader` grants `storage.buckets.get` for that read.
+   `roles/storage.objectCreator` lets the collector write objects.
+   A teardown keeps the bucket and its IAM grants.
 
    ```bash
    echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > /tmp/otel-lifecycle.json
    gcloud storage buckets create gs://wamn-dev-otel --project wamn-dev --location us-central1 \
      --uniform-bucket-level-access --lifecycle-file=/tmp/otel-lifecycle.json
-   gcloud iam service-accounts create wamn-otel --project wamn-dev
-   for role in roles/storage.objectCreator roles/storage.legacyBucketReader
-   do
-     gcloud storage buckets add-iam-policy-binding gs://wamn-dev-otel \
-       --member serviceAccount:wamn-otel@wamn-dev.iam.gserviceaccount.com --role $role
-   done
-   gcloud iam service-accounts add-iam-policy-binding wamn-otel@wamn-dev.iam.gserviceaccount.com --project wamn-dev \
-     --role roles/iam.workloadIdentityUser --member "serviceAccount:wamn-dev.svc.id.goog[platform/otel-collector]"
    ```
 
-   The platform chart leaves `iam.gke.io/gcp-service-account` unset on `platform/otel-collector`.
-   The collector runs without the `wamn-otel` identity.
-   On 2026-12-06, the collector failed at startup with this error for `wamn-dev-otel`.
+   Set `NUMBER` as in owner input 4. Grant both roles directly to `platform/otel-collector`.
 
-   ```text
-   Error 403: Caller does not have storage.buckets.get access to the Google Cloud Storage bucket
+   ```bash
+   gcloud storage buckets add-iam-policy-binding gs://wamn-dev-otel --project wamn-dev \
+     --member "principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns/platform/sa/otel-collector" \
+     --role roles/storage.objectCreator
+   gcloud storage buckets add-iam-policy-binding gs://wamn-dev-otel --project wamn-dev \
+     --member "principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns/platform/sa/otel-collector" \
+     --role roles/storage.legacyBucketReader
    ```
 
-   The collector Deployment caused the platform release to fail. Bead `wamn-der5n.13` tracks the fix.
+   The chart renders no `iam.gke.io` annotation, so the collector uses its direct principal.
+   On 2026-12-06 at 17:45 UTC, the collector started and the platform release deployed.
+   The bucket received a trace object under `traces/year=2026/month=12/day=06/hour=17/`.
 
 6. The approval of the teardown of section 3. The teardown deletes every database.
 
@@ -526,6 +524,8 @@ These cleanup items are pending. The agent left the resources in place.
 - Firewall rule `wamn-edge-health-check`.
 - VM `wamn-bench-client` (`TERMINATED`) and its 30 GB `pd-standard` disk.
 - Network `default` and its SSH and RDP firewall rules.
+- The unused Google service account `wamn-otel` and its `roles/iam.workloadIdentityUser` binding for `wamn-dev.svc.id.goog[platform/otel-collector]`.
+  The account's `roles/storage.objectCreator` and `roles/storage.legacyBucketReader` bindings on `gs://wamn-dev-otel` are also unused.
 
 ## 3. Teardown
 

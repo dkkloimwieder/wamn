@@ -404,8 +404,12 @@ Use the chart bundle published to your registry.
 wamn platform deploy platform-gcp.yaml
 ```
 
-The GCP collector uses a persistent queue and needs telemetry bucket access to export traces and logs. See the observed startup failure in [owner input 5](gcp.md#1-owner-inputs).
+The GCP collector uses a persistent queue and exports traces and logs to the telemetry bucket through its direct grants. See [owner input 5](gcp.md#1-owner-inputs).
 The collector applies the same rules on GCP. [Collector URL rules](#collector-url-queries)
+
+With only the platform and infrastructure charts installed, identity is the only service that sends telemetry.
+Identity samples 10 percent of new traces by default and sets `OTEL_LOGS_EXPORTER=none`.
+Log objects appear only after a workload sends logs over the OpenTelemetry Protocol (OTLP).
 
 On 2026-12-06, the third install of commit `45cecb18d` on cluster `wamn` used only the platform and infrastructure charts.
 The cluster ran GKE `1.36.4-gke.2377003` on three `e2-standard-2` nodes.
