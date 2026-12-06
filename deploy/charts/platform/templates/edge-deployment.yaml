@@ -38,10 +38,10 @@ spec:
           args: ["--settings", "/etc/wamn-edge/web.json"]
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ include "wamn-platform.edgeContainerPort" . }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: {{ include "wamn-platform.edgeHealthPath" . }}
               port: http
           volumeMounts:
             - name: config

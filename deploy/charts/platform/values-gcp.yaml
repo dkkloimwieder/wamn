@@ -14,7 +14,9 @@ identity:
     project: wamn-dev
     region: us-central1
 edge:
-  neg: true
+  gateway:
+    address: wamn-edge
+    certificateMap: wamn-edge
   trustedProxyHops: 2
 opentelemetry-collector:
   useGOMEMLIMIT: true

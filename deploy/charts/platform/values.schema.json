@@ -277,8 +277,14 @@
           "type": "integer",
           "minimum": 0
         },
-        "neg": {
-          "type": "boolean"
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["address", "certificateMap"],
+          "properties": {
+            "address": {"type": "string", "minLength": 1},
+            "certificateMap": {"type": "string", "minLength": 1}
+          }
         },
         "resources": {
           "$ref": "#/definitions/resources"
@@ -415,8 +421,12 @@
   },
   "then": {
     "required": [
-      "gcp"
-    ]
+      "gcp",
+      "edge"
+    ],
+    "properties": {
+      "edge": {"required": ["gateway"]}
+    }
   },
   "definitions": {
     "systemPooler": {

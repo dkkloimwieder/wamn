@@ -1,15 +1,11 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: wamn-edge
+  name: {{ include "wamn-platform.edgeServiceName" . }}
   namespace: hosts
   labels:
     app.kubernetes.io/name: wamn-edge
     app.kubernetes.io/instance: wamn-edge
-  {{- if .Values.edge.neg }}
-  annotations:
-    cloud.google.com/neg: '{"exposed_ports":{"80":{"name":"wamn-edge"}}}'
-  {{- end }}
 spec:
   type: ClusterIP
   selector:
@@ -17,5 +13,5 @@ spec:
     app.kubernetes.io/instance: wamn-edge
   ports:
     - name: http
-      port: 80
+      port: {{ include "wamn-platform.edgeServicePort" . }}
       targetPort: http

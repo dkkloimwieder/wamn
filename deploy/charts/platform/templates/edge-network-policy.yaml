@@ -16,5 +16,5 @@ spec:
             matchLabels: {kubernetes.io/metadata.name: platform}
           podSelector:
             matchLabels: {app.kubernetes.io/name: traefik}
-      ports: [{port: 8080, protocol: TCP}]
+      ports: [{port: {{ include "wamn-platform.edgeContainerPort" . }}, protocol: TCP}]
 {{- end }}

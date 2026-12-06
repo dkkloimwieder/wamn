@@ -10,7 +10,7 @@ metadata:
 spec:
   defaultBackend:
     service:
-      name: wamn-edge
+      name: {{ include "wamn-platform.edgeServiceName" . }}
       port:
         name: http
 {{- end }}

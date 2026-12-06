@@ -293,7 +293,6 @@ identity:
 edge:
   image: ""
   trustedProxyHops: 1
-  neg: false
   resources:
     requests:
       cpu: 50m
