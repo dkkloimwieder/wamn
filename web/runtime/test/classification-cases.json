@@ -9,6 +9,12 @@
   "contract": {
     "errors": [
       { "literal": "invalid_input", "required": ["field"], "sources": ["malformed_input"], "text": null },
+      {
+        "literal": "concurrency_conflict",
+        "required": ["expected_row_version", "observed_row_version"],
+        "sources": ["transaction_invariant"],
+        "text": null
+      },
       { "literal": "unsourced", "required": [], "sources": ["invented_source"], "text": null }
     ]
   },
@@ -50,6 +56,17 @@
         "outcome": "refused",
         "code": "invalid_input",
         "detail": { "detail": { "field": "role" } }
+      }
+    },
+    {
+      "name": "a declared refusal with numeric required details",
+      "request_id": "r1",
+      "status": 200,
+      "body": "[{\"request_id\":\"r1\",\"error\":{\"code\":\"concurrency_conflict\",\"detail\":{\"expected_row_version\":0,\"observed_row_version\":1}}}]",
+      "expect": {
+        "outcome": "refused",
+        "code": "concurrency_conflict",
+        "detail": { "detail": { "expected_row_version": 0, "observed_row_version": 1 } }
       }
     },
     {

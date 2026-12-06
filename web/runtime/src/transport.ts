@@ -137,9 +137,11 @@ function confirmed(contract: ResponseContract, error: { code?: string | undefine
   }
   const detail = error.detail;
   const present = declared.required.every((name) => {
-    const value =
-      detail !== null && typeof detail === "object" ? (detail as { [key: string]: unknown })[name] : undefined;
-    return typeof value === "string" && value !== "";
+    if (detail === null || typeof detail !== "object" || !Object.hasOwn(detail, name)) {
+      return false;
+    }
+    const value = (detail as { [key: string]: unknown })[name];
+    return value !== undefined && value !== null && value !== "";
   });
   return present && declared.sources.length > 0 && declared.sources.every((source) => KNOWN_SOURCES.includes(source));
 }
