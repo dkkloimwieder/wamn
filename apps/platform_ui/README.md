@@ -4,7 +4,7 @@ This application owns the Solid 2 shell for the org console.
 [Execution](../../docs/architecture/execution.md) owns those rules.
 The application uses wfe components from the `web/wfe` submodule and the shared session and transport in `web/runtime`.
 The lint, test, and build scripts run `wfe:build` first. Only `tsc` uses the `wfe-source` export condition.
-The runtime and compiler use Solid `2.0.0-rc.18`.
+The [workspace configuration](../../pnpm-workspace.yaml) pins the Solid runtime and compiler versions.
 The build requires all bundled Solid modules to use the pinned version.
 
 The shell core owns addresses, permission filtering, navigation, and query values.
