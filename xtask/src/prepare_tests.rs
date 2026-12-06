@@ -305,7 +305,11 @@ pub(super) async fn build_previous_inventory(package: &Path, timestamp: u128) ->
     fs::write(&authored, source.replace(&original, &format!("version = \"{version}\"")))
         .with_context(|| format!("write {}", authored.display()))?;
     let output = default_output_root(package);
-    let request = BuildRequest::new(package, &output, DescribeMode::Cached);
+    // The old revision's evidence carries an older generator id, so refresh it.
+    let database_url = std::env::var("DATABASE_URL")
+        .context("set DATABASE_URL to build the previous inventory with PostgreSQL")?;
+    let describe = DescribeMode::from_options(Some(&database_url), true, false)?;
+    let request = BuildRequest::new(package, &output, describe);
     wamn_build::build_package(&request).await.with_context(|| format!("build {}", package.display()))?;
     Ok(())
 }
