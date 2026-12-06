@@ -11,6 +11,7 @@ _command_input = {request_id = "request_id", key = "idempotency_key", envelope =
 
 manifest.Package {
     package = {id = _package_id, version = "0.1.0"}
+    client_package = {name = "wamn-issue-tracker"}
     connections = {files = {interface = "wasmcloud:blobstore/blobstore@0.1.0", mode = "write"}}
     sequences = {issue = {pattern = "ISS{seq:n,width=6}"}}
     models = {

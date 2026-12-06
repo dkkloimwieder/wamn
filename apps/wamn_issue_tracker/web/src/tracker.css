@@ -1,0 +1,127 @@
+.tracker-theme {
+  --tracker-type-epic: #6b3faf;
+  --tracker-type-milestone: #2761a0;
+  --tracker-type-feature: #146f62;
+  --tracker-type-task: #525e76;
+  --tracker-type-bug: #ac3636;
+  --tracker-status-backlog: #566274;
+  --tracker-status-ready: #5258a9;
+  --tracker-status-in_progress: #1858a0;
+  --tracker-status-review: #795609;
+  --tracker-status-done: #287144;
+  --tracker-status-cancelled: #795a5a;
+  --tracker-priority-urgent: #ac3636;
+  --tracker-priority-high: #8b4c12;
+  --tracker-priority-normal: #4f5e74;
+  --tracker-priority-low: #326f67;
+}
+.tracker-theme[data-ui-mode="dark"] {
+  --tracker-type-epic: #c2a2fc;
+  --tracker-type-milestone: #8abff6;
+  --tracker-type-feature: #6cd6c3;
+  --tracker-type-task: #b2bed5;
+  --tracker-type-bug: #ff9c9c;
+  --tracker-status-backlog: #b1bdd0;
+  --tracker-status-ready: #b7b8ff;
+  --tracker-status-in_progress: #91bfff;
+  --tracker-status-review: #ecc362;
+  --tracker-status-done: #88d9a0;
+  --tracker-status-cancelled: #d1acab;
+  --tracker-priority-urgent: #ff9c9c;
+  --tracker-priority-high: #efb07c;
+  --tracker-priority-normal: #adbed6;
+  --tracker-priority-low: #8cd6cc;
+}
+
+body {
+  margin: 0;
+}
+.tracker-header,
+.tracker-toolbar,
+.tracker-actions,
+.tracker-badges,
+.tracker-file,
+.tracker-message,
+.tracker-path {
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.tracker-header,
+.tracker-message {
+  justify-content: space-between;
+  padding: 0.5rem 1rem;
+}
+.tracker-header h1,
+.tracker-nav h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+.tracker-nav h2 {
+  margin-block: 0.75rem 0.25rem;
+}
+.tracker-screen {
+  display: grid;
+  gap: 1rem;
+  margin: 0 auto;
+  padding: 1.25rem;
+  max-width: 90rem;
+}
+.tracker-screen h2,
+.tracker-screen h3,
+.tracker-screen p {
+  margin-block: 0.35em;
+}
+.tracker-toolbar {
+  justify-content: flex-start;
+}
+.tracker-form,
+.tracker-editor,
+.tracker-columns {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+.tracker-form label {
+  display: grid;
+  gap: 0.25rem;
+}
+.tracker-form fieldset {
+  border: 0;
+  padding: 0;
+  min-inline-size: 0;
+}
+.tracker-editor {
+  grid-template-columns: 1fr;
+  padding: 1rem;
+  border: 1px solid var(--ui-border, currentColor);
+  border-radius: 0.4rem;
+}
+.tracker-table {
+  overflow-x: auto;
+}
+.tracker-table table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.tracker-table th,
+.tracker-table td {
+  padding: 0.55rem;
+  text-align: start;
+  border-block-end: 1px solid var(--ui-border, currentColor);
+}
+.tracker-badges > span {
+  color: var(--tracker-badge);
+  padding: 0.2em 0.5em;
+  border: 1px solid currentColor;
+  border-radius: 0.5rem;
+}
+.tracker-record {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 0.75rem;
+}
+.tracker-record dd {
+  margin: 0;
+}
