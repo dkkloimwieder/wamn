@@ -83,16 +83,24 @@ pub struct Project {
 }
 
 impl EnvFile {
+    /// Read and decode an authored YAML environment.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or decoded.
+    pub fn decode(path: &Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        serde_saphyr::from_slice(&bytes)
+            .with_context(|| format!("decode environment YAML {}", path.display()))
+    }
+
     /// Read and validate an authored YAML environment.
     pub fn compile(path: &Path) -> anyhow::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let file: Self = serde_saphyr::from_slice(&bytes)
-            .with_context(|| format!("decode environment YAML {}", path.display()))?;
+        let file = Self::decode(path)?;
         file.require_valid()?;
         Ok(file)
     }
 
-    /// Check cross-project and connection constraints before any provisioning.
+    /// Check the project, connection, and environment settings required for apply.
     pub fn require_valid(&self) -> anyhow::Result<()> {
         ensure!(!self.projects.is_empty(), "environment has no projects");
         super::plan::require_settings(

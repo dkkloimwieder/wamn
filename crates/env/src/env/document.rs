@@ -157,4 +157,34 @@ mod tests {
         assert_eq!(applied.revocation_seconds, 0);
         Ok(())
     }
+
+    #[test]
+    fn decode_accepts_an_environment_without_projects() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("env.yaml");
+        std::fs::write(
+            &path,
+            "\
+org: dkk
+env: prod
+prod: true
+target: cloud
+revocation_seconds: 60
+database:
+  instances: 1
+  storage: 10Gi
+  cpu: 100m
+  memory: 256Mi
+projects: []
+",
+        )?;
+
+        let file = EnvFile::decode(&path)?;
+        assert_eq!(file.org.as_str(), "dkk");
+        assert_eq!(file.env.as_str(), "prod");
+        assert!(file.prod);
+        assert!(file.projects.is_empty());
+        assert!(EnvFile::compile(&path).is_err());
+        Ok(())
+    }
 }

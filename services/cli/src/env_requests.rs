@@ -71,7 +71,7 @@ pub async fn revoke_pat(args: RevokePat) -> anyhow::Result<()> {
 pub async fn run(command: Command, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let (operation, triple, value) = match command {
         Command::Create { env } => {
-            let document = EnvFile::compile(&env)?;
+            let document = EnvFile::decode(&env)?;
             return wamn_platform_install::env_install::create(
                 &document.org,
                 &document.env,
