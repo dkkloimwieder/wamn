@@ -50,7 +50,7 @@ mod rollout_tests;
 pub struct WebConfig {
     /// Base domain used for org and environment public hosts.
     pub platform_domain: PlatformDomain,
-    /// Empty on kind, otherwise `gs://<buckets.web>`.
+    /// Empty if there is no bucket, otherwise `gs://<bucket>` or `s3://<bucket>`.
     pub bucket: String,
     /// HTTPS origin of identity's password listener.
     pub identity_password_url: String,
@@ -556,25 +556,37 @@ fn native_connector() -> anyhow::Result<TlsConnector> {
     ))
 }
 
+fn parse_bucket(setting: &str) -> anyhow::Result<Option<(&str, &str)>> {
+    if setting.is_empty() {
+        return Ok(None);
+    }
+    let (scheme, bucket) = setting
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "gs" | "s3"))
+        .context("web bucket must use gs:// or s3://")?;
+    ensure!(valid_resource_segment(bucket), "invalid web bucket");
+    Ok(Some((scheme, bucket)))
+}
+
 /// Run the cluster web server until interrupted.
 ///
 /// # Errors
 /// Returns an error if the configuration, bucket client, Kubernetes CA or listener fails.
 pub async fn serve(path: &Path) -> anyhow::Result<()> {
     let config: WebConfig = serde_json::from_slice(&std::fs::read(path)?)?;
-    let store: Option<Arc<dyn ObjectStore>> = if config.bucket.is_empty() {
-        None
-    } else {
-        let bucket = config
-            .bucket
-            .strip_prefix("gs://")
-            .context("web bucket must use gs://")?;
-        ensure!(valid_resource_segment(bucket), "invalid web bucket");
-        Some(Arc::new(
+    let store: Option<Arc<dyn ObjectStore>> = match parse_bucket(&config.bucket)? {
+        None => None,
+        Some(("s3", bucket)) => Some(Arc::new(
+            object_store::aws::AmazonS3Builder::from_env()
+                .with_bucket_name(bucket)
+                .build()
+                .context("configure the web bucket from the AWS_* variables")?,
+        )),
+        Some((_, bucket)) => Some(Arc::new(
             object_store::gcp::GoogleCloudStorageBuilder::from_env()
                 .with_bucket_name(bucket)
                 .build()?,
-        ))
+        )),
     };
     let web = Arc::new(Web { store });
     let releases = Arc::new(Releases::new(
@@ -649,6 +661,17 @@ mod tests {
     use super::*;
     use http_body_util::Empty;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn web_bucket_accepts_s3_and_gcs() -> anyhow::Result<()> {
+        assert_eq!(parse_bucket("s3://wamn-web")?, Some(("s3", "wamn-web")));
+        assert_eq!(parse_bucket("gs://wamn-web")?, Some(("gs", "wamn-web")));
+        assert_eq!(parse_bucket("")?, None);
+        for setting in ["https://wamn-web", "wamn-web", "s3://", "gs://bucket/path"] {
+            assert!(parse_bucket(setting).is_err(), "accepted {setting:?}");
+        }
+        Ok(())
+    }
 
     fn row(digit: char) -> LiveRelease {
         let org = "acme".parse().unwrap();

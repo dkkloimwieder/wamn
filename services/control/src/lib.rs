@@ -75,6 +75,8 @@ pub struct Configuration {
     #[serde(default)]
     pub oci_ca_paths: Vec<PathBuf>,
     pub workload_network: WorkloadNetwork,
+    /// Platform object store settings for environment host releases.
+    pub object_store: Option<serde_json::Value>,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
 }
 
@@ -152,6 +154,7 @@ impl Configuration {
             nats_url: self.nats_url.clone(),
             nats_members: self.nats_members,
             workload_network: self.workload_network.clone(),
+            object_store: self.object_store.clone(),
             host_tracing: tracing,
             oauth_encryption: self.oauth_encryption.clone(),
         })

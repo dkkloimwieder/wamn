@@ -1,0 +1,30 @@
+{{- with .Values.objectStore }}
+{{- $name := include "wamn-platform.objectStoreServiceName" $ }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: platform
+spec:
+  ports:
+    - name: s3
+      port: {{ include "wamn-platform.objectStoreServicePort" $ }}
+      targetPort: {{ .port }}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: {{ $name }}
+  namespace: platform
+  labels:
+    kubernetes.io/service-name: {{ $name }}
+    endpointslice.kubernetes.io/managed-by: wamn
+addressType: {{ .addressType }}
+ports:
+  - name: s3
+    protocol: TCP
+    port: {{ .port }}
+endpoints:
+  - addresses: [{{ .address | quote }}]
+    conditions: {ready: true}
+{{- end }}

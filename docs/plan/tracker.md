@@ -441,7 +441,7 @@ The web package follows `apps/platform_ui`: its scripts, Vite settings and types
 | Plan | `/documents` | `document.query` | Document list, title search, archived toggle |
 | Plan | `/documents/:id` | `document.get` | Document editor, linked issues |
 
-- Detail tab **Dependencies**: two lists from `issue.list`. "Blocked by" uses `blocks` = this issue; "Blocks" uses `blocked_by` = this issue. A blocker shows as satisfied when its status has `completed` (§3.1). Each list links to `/issues` and `/board` with the same filter.
+- Detail tab **Dependencies**: two lists from `issue.list`. "Blocked by" uses `blocks` = this issue; "Blocks" uses `blocked_by` = this issue. Both lists set include_closed, so done and cancelled blockers stay visible. A blocker shows as satisfied when its status has `completed` (§3.1). Each list links to `/issues` and `/board` with the same filter.
 - Detail tab **Files**: pick the file with wfe `FileInput`; upload the bytes with `POST <app mount>/api/files?binding=files&name=<encoded name>` (authority `file.put`), then call `issue.attach_file` with the returned id; download with `GET <app mount>/api/files/<file_id>` (authority `file.get`); list with `issue.files` + `file.lookup`; detach with `issue.detach_file`. Web translates the mount path to the host path `/api/<app>/files` (`crates/plugin/src/blobstore/file_route.rs`, `docs/architecture/data-access.md`). The JSON `file.put` and `file.get` routes do not carry bytes.
 - Detail actions: Edit, Status, Assign, Assign to me (`SessionState.userId`), Set parent, Add blocker, Link document, Comment.
 - Children use wfe `TableDetailRow` to expand rows; children are paged with `issue.list`.

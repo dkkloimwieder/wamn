@@ -1,0 +1,31 @@
+{
+  "name": "wamn-issue-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "openapi": "pnpm --workspace-root exec cargo xtask platform-ui-openapi",
+    "generate:clients": "node scripts/operation-references.mjs",
+    "lint": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && tsc --noEmit",
+    "test": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && vitest run",
+    "build": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && vite build"
+  },
+  "dependencies": {
+    "@wfe/components": "workspace:*",
+    "@wfe/shell": "workspace:*",
+    "@solidjs/web": "catalog:",
+    "solid-js": "catalog:",
+    "@wamn/web-runtime": "workspace:*"
+  },
+  "devDependencies": {
+    "@hey-api/openapi-ts": "0.99.0",
+    "@solidjs/testing-library": "1.0.0-rc.2",
+    "@solidjs/vite-plugin": "3.0.1",
+    "@types/d3-shape": "3.1.8",
+    "@types/node": "^26.6.11",
+    "jsdom": "^31.0.1",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vite": "^8.3.3",
+    "vitest": "^5.0.3"
+  }
+}

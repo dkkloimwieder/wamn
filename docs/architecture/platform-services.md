@@ -263,7 +263,10 @@ Raw-socket admission owns a separate, stricter address policy.
 The current contract is `wasmcloud:blobstore@0.1.0`, implemented through `object_store`.
 The environment owns endpoint, container, and prefix.
 An S3 endpoint must be an HTTP or HTTPS origin.
-The S3 client refuses private and special addresses, including any DNS result in those ranges.
+The S3 client refuses special addresses, including loopback, link-local, and metadata addresses.
+The host allows private addresses only for the exact origin that the platform supplies through `objectStore`.
+The environment chart permits host egress to the CIDR and TCP port pairs in that setting.
+The connection supplies its own S3 credential.
 The client does not follow redirects.
 The guest supplies a key relative to that prefix.
 Path confinement refuses a `..` segment without refusing a harmless substring.

@@ -217,6 +217,10 @@ pub fn chart_inputs(
         .context("missing worker settings")?
         .remove("database");
     configuration["public_origin"] = format!("https://{org}.{base}").into();
+    if inputs.get("objectStore").is_some() {
+        configuration["object_store"] = serde_json::from_str(field(inputs, "objectStore")?)
+            .context("decode objectStore from wamn-org-inputs")?;
+    }
     configuration["apply_transaction_host"] = transaction_host.into();
     configuration["apply_database"] = json!({
         "host": apply_host,

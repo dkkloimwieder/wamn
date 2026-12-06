@@ -5,6 +5,7 @@ registry: localhost:5001
 podRegistry: null
 registryEndpoint: null
 registryEgress: []
+objectStore: null
 # Populated by wamn platform deploy from the Kubernetes API Service and endpoints.
 apiServer: []
 global:

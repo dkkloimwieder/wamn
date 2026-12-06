@@ -36,6 +36,23 @@ spec:
               drop: [ALL]
           image: {{ .Values.edge.image | default (printf "%s/wamn-edge-web:%s" .Values.registry .Chart.Version) | quote }}
           args: ["--settings", "/etc/wamn-edge/web.json"]
+          {{- if .Values.objectStore }}
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: wamn-object-store
+                  key: access-key
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: wamn-object-store
+                  key: secret-key
+            - name: AWS_ENDPOINT
+              value: {{ include "wamn-platform.objectStoreOrigin" . | quote }}
+            - name: AWS_ALLOW_HTTP
+              value: "true"
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ include "wamn-platform.edgeContainerPort" . }}

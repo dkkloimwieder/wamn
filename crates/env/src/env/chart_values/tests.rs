@@ -248,6 +248,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
                 sampler: "always_on".into(),
                 sampling_ratio: "1".into(),
             },
+            None,
         )
     };
     let configure = render_host(configured_drain, &configured_projects);

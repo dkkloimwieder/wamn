@@ -59,6 +59,8 @@ pub struct Platform {
     pub nats_members: NonZeroU32,
     /// Network settings from the platform chart.
     pub workload_network: WorkloadNetwork,
+    /// Origin and egress destinations for the platform object store, if configured.
+    pub object_store: Option<serde_json::Value>,
     /// Settings passed to the host chart.
     pub host_tracing: wamn_platform_install::org::TraceSettings,
     /// Provider for the host's OAuth wrapping key.

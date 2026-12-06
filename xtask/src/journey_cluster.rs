@@ -31,12 +31,14 @@ use wamn_platform_install::{
     env_install::boundary_release,
     org::{Provider, field},
     org_install::ORG_RELEASE,
+    platform_install::PLATFORM_RELEASE,
     provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET},
 };
 use wamn_registry::{EnvName, OrgId, name};
 
+const HOSTS: &str = "hosts";
 /// The namespaces that the infrastructure and platform charts fill.
-const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, "hosts", "cert-manager"];
+const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, HOSTS, "cert-manager"];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
 const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
@@ -55,7 +57,7 @@ pub struct Args {
 
 /// Create or reuse the cluster and platform, then write the outputs file.
 pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
-    let endpoint = kind::create_cluster(root).await?;
+    let (endpoint, object_store) = kind::create_cluster(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
     let private = private_directory()?;
@@ -110,7 +112,8 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
-    let (values, base_domain, oauth_secret) = platform_values(&bundle, &endpoint)?;
+    let (values, base_domain, oauth_secret) =
+        platform_values(&bundle, &endpoint, object_store.values)?;
     let registry_auth_file = directory.join("registry-auth.json");
     std::fs::write(
         &registry_auth_file,
@@ -141,24 +144,30 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .and_then(|binding| binding.spec)
         .and_then(|spec| spec.validation_actions)
         .is_some_and(|actions| actions == ["Deny"]);
-    if installed.as_deref() == Some(reference.trim()) && denies {
-        println!("The platform is installed at {}.", reference.trim());
-    } else {
-        let deploy = |chart| {
-            let mut command = tokio::process::Command::new(&wamn);
-            command
-                .current_dir(root)
-                .args(["platform", "deploy"])
-                .arg(values.path())
-                .arg("--chart")
-                .arg(&bundle)
-                .args(["--only", chart])
-                .env("KUBECONFIG", &kubeconfig)
-                .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
-            command
-        };
+    let platform_installed = installed.as_deref() == Some(reference.trim()) && denies;
+    let deploy = |chart| {
+        let mut command = tokio::process::Command::new(&wamn);
+        command
+            .current_dir(root)
+            .args(["platform", "deploy"])
+            .arg(values.path())
+            .arg("--chart")
+            .arg(&bundle)
+            .args(["--only", chart])
+            .env("KUBECONFIG", &kubeconfig)
+            .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
+        command
+    };
+    if !platform_installed {
         process::execute(&mut deploy("infrastructure")).await?;
         ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
+    }
+    ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
+    reconcile_object_store_secret(&client, object_store.access_key, object_store.secret_key)
+        .await?;
+    if platform_installed {
+        println!("The platform is installed at {}.", reference.trim());
+    } else {
         process::execute(&mut deploy("platform")).await?;
     }
     check_startup(&client).await?;
@@ -229,10 +238,11 @@ pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Write the bundle's kind values with the registry endpoint.
+/// Write the bundle's kind values with the registry and object store addresses.
 fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
+    object_store: Value,
 ) -> anyhow::Result<(tempfile::NamedTempFile, String, String)> {
     let charts = bundle.join("platform/platform");
     let mut values: Value = serde_saphyr::from_slice_with_options(
@@ -251,6 +261,7 @@ fn platform_values(
             "port": endpoint.port,
         }),
     );
+    values.insert("objectStore".into(), object_store);
     let defaults: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("values.yaml"))?,
         serde_saphyr::options! { with_snippet: false },
@@ -426,6 +437,52 @@ async fn ensure_oauth_key(
         },
     )
     .await
+}
+
+async fn reconcile_object_store_secret(
+    client: &kube::Client,
+    access_key: String,
+    secret_key: String,
+) -> anyhow::Result<()> {
+    let name = kind::OBJECT_STORE_NAME;
+    let secrets = Api::<Secret>::namespaced(client.clone(), HOSTS);
+    let access_key = k8s_openapi::ByteString(access_key.into_bytes());
+    let secret_key = k8s_openapi::ByteString(secret_key.into_bytes());
+    let data = Some(
+        [
+            ("access-key".to_owned(), access_key),
+            ("secret-key".to_owned(), secret_key),
+        ]
+        .into(),
+    );
+    let params = PostParams::default();
+    let result = match secrets.get_opt(name).await {
+        Ok(Some(mut secret)) if secret.data != data => {
+            secret.data = data;
+            secrets.replace(name, &params, &secret).await
+        }
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {
+            let secret = Secret {
+                metadata: ObjectMeta {
+                    name: Some(name.to_owned()),
+                    namespace: Some(HOSTS.to_owned()),
+                    ..ObjectMeta::default()
+                },
+                data,
+                ..Secret::default()
+            };
+            secrets.create(&params, &secret).await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) => {
+            anyhow::bail!("reconcile Secret {HOSTS}/{name} (HTTP {})", status.code)
+        }
+        Err(_) => anyhow::bail!("send the request to reconcile Secret {HOSTS}/{name}"),
+    }
 }
 
 /// Preserve the operator's existing input on a retry.

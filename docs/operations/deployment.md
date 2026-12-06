@@ -112,16 +112,17 @@ cargo build --locked --offline -p wamn-cli
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
 ```
 
-From the source checkout, create the local cluster and OCI registry.
+From the source checkout, create the local cluster, OCI registry, and object store.
 
 ```bash
 cargo xtask kind-cluster-create
 ```
 
 The command reuses the `wamn-local` cluster and the registry at `localhost:5001` if they already exist.
+It creates or reuses the RustFS container at `127.0.0.1:9100` and prepares the `wamn-files` and `wamn-web` buckets.
 It uses the pinned node image when it creates a cluster. [Kind configuration](../../deploy/kind/kind-config.yaml)
 Copy the kind values file to `platform-kind.yaml`.
-Add the printed `registryEndpoint` block.
+Add the printed `registryEndpoint` and `objectStore` blocks.
 The kind values file sets the publishing address to `localhost:5001`.
 If you set `registryEndpoint`, pods use the chart's registry Service by default.
 Set `podRegistry` to override the address that pods use. [Kind values](../../deploy/charts/platform/values-kind.yaml)
@@ -151,11 +152,63 @@ If the Secret is missing, create it with a random 32-byte key.
 )
 ```
 
-Install the platform.
+Create the `hosts` namespace with the ownership metadata for the platform Helm release.
+
+```bash
+kubectl --context kind-wamn-local apply --server-side -f - <<'EOF'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hosts
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: wamn
+    meta.helm.sh/release-namespace: platform
+EOF
+```
+
+Create or update `hosts/wamn-object-store` with the current keys from the RustFS container.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  key_dir=$(mktemp -d)
+  trap 'rm -f -- "$key_dir/access-key" "$key_dir/secret-key"; rmdir -- "$key_dir"' EXIT
+  store_env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' wamn-object-store)
+  access_key=$(printf '%s\n' "$store_env" | sed -n 's/^RUSTFS_ACCESS_KEY=//p')
+  secret_key=$(printf '%s\n' "$store_env" | sed -n 's/^RUSTFS_SECRET_KEY=//p')
+  test -n "$access_key" && test -n "$secret_key" || exit 1
+  printf '%s' "$access_key" > "$key_dir/access-key"
+  printf '%s' "$secret_key" > "$key_dir/secret-key"
+  kubectl --context kind-wamn-local -n hosts create secret generic wamn-object-store --dry-run=client -o yaml \
+    --from-file="$key_dir/access-key" --from-file="$key_dir/secret-key" |
+    kubectl --context kind-wamn-local -n hosts apply --server-side --force-conflicts --field-manager=wamn-object-store -f -
+)
+```
+
+Install the platform. Helm adopts the `hosts` namespace.
 
 ```bash
 wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only platform
 ```
+
+For app file storage on kind, bind a connection with `integration_type` and `auth_type` set to `s3`.
+Set the connection's `parameters` to these values. Use a nonempty `prefix` for the app's files.
+
+```json
+{
+  "endpoint": "http://wamn-object-store.platform.svc.cluster.local:9000",
+  "container": "wamn-files",
+  "prefix": "my-app/files"
+}
+```
+
+Set `ACCESS_KEY_ID` in the credential JSON to the `access-key` value from the `hosts/wamn-object-store` Secret.
+Set `ACCESS_SECRET_KEY` to the `secret-key` value from the same Secret.
+`wamn connection test` reports `storage health failed` for the kind store.
+The control probe requires HTTPS and applies the cloud address rule, which refuses private addresses.
 
 `cargo xtask build-platform` writes the bundle's digest reference to `chart.ref` in the bundle folder.
 `wamn platform deploy` records the reference in `wamn-org-inputs`, and `wamn org create` uses it for control's `chart` setting.
@@ -861,6 +914,8 @@ wamn connection test --file /private/connection-test.json
 
 The command uses project administrator authority and answers `{"ok":true}` or `{"ok":false,"error":"..."}`.
 It writes no connection generation or credential and stops after ten seconds.
+For the kind object store, it reports `storage health failed`.
+The control probe requires HTTPS and applies the cloud address rule, which refuses private addresses.
 
 An optional integer `version` in the request selects a published version.
 Without it, control uses the version pinned in the environment.
@@ -963,6 +1018,16 @@ Without `client`, the host serves no application web client, even when the relea
 `wamn web upload --web` pulls the artifact by digest from `<org-origin>/wamn/packages` and writes its files to the bucket.
 The app Service annotation carries the client package and web digest from the revision values.
 
+On the development machine, use the local RustFS port to upload a web client for kind.
+Set `access_key` and `secret_key` to the keys from the RustFS container.
+Set `WEB_DIGEST` to the digest that `wamn web push` printed.
+
+```bash
+AWS_ENDPOINT=http://127.0.0.1:9100 AWS_ALLOW_HTTP=true \
+  AWS_ACCESS_KEY_ID="$access_key" AWS_SECRET_ACCESS_KEY="$secret_key" \
+  wamn web upload --bucket s3://wamn-web --web "$WEB_DIGEST"
+```
+
 The same immutable web artifact can serve more than one environment.
 Deploy a published release through control:
 
@@ -1011,7 +1076,8 @@ Web serves the app configuration at `/<project>/<app>/config.json` and the org c
 Browser sign-in uses the web host over HTTPS.
 For unsafe requests with a session cookie, web accepts `Sec-Fetch-Site: same-origin` or `Sec-Fetch-Site: none`.
 If that header is absent, web requires an HTTPS `Origin` that matches the incoming `Host`.
-The bucket must allow reads without credentials.
+On kind, the `wamn-web` bucket is private.
+The edge reads `s3://wamn-web` with the keys from `hosts/wamn-object-store`.
 
 The app HTTP Service carries native files, workflows, and other application calls.
 Web translates `/<project>/<app>/api/files` and `/<project>/<app>/api/flow` to the host paths `/api/<app>/files` and `/api/<app>/flow`.
@@ -1041,7 +1107,7 @@ The command writes to `platform-ui/sha256-<hex>/` under the specified bucket and
 The chart puts the UI digest and org in the `wamn.dev/web-release` annotation on the control Service.
 The edge selects shared files by that digest and generates the org configuration.
 Deployment needs no source checkout, pnpm installation, or local UI output.
-Kind keeps an empty web bucket and selects no platform UI.
+The kind deployment selects no platform UI.
 
 The control root is `https://<org>.<base>`, where `<base>` is the platform chart's `platformDomain`.
 The org chart runs `wamn-control platform` in the org namespace.
@@ -1305,6 +1371,7 @@ The infrastructure chart denies ingress by default in `platform` and allows traf
 The platform chart allows specific callers of its shared services.
 `wamn platform deploy` discovers Kubernetes API addresses for the CloudNativePG webhook and for edge egress on kind.
 On kind, edge egress allows org and env host groups, org control, identity, DNS, and the Kubernetes API.
+If `objectStore` is set, edge egress also allows its listed CIDR blocks and TCP ports.
 Application deploy adds a public IPv4 egress policy for the TCP ports of that release's wasm integration authorities.
 The rule excludes the platform's fixed private and special-use ranges. The runtime still checks each integration's allowed hosts.
 

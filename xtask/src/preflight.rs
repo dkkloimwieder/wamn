@@ -8,7 +8,7 @@
 //! - the project instance suffix (`STAND_IN_INSTANCE`);
 //! - the NATS public key for the workflow inbox (`STAND_IN_NATS_KEY`).
 //! - the release package digest and the component image digests.
-//! - with `--print-cluster-requests` only, the registry endpoint and the API server addresses.
+//! - with `--print-cluster-requests` only, the registry, object store, and API server addresses.
 //!
 //! Cluster steps use kube-rs, not kubectl: kube-rs is already a dependency, it
 //! sends one server-side apply per object without a process for each, and it
@@ -55,7 +55,7 @@ use wamn_registry::{OrgId, name};
 
 use crate::journey_cluster::registry_secret;
 use crate::journey_support::PLATFORM;
-use crate::kind::{self, REGISTRY_ADDRESS, RegistryEndpoint};
+use crate::kind::{self, OBJECT_STORE_IMAGE, REGISTRY_ADDRESS, RegistryEndpoint};
 
 const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const FIELD_MANAGER: &str = "helm";
@@ -153,20 +153,28 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
-    let (endpoint, client) = if args.print_cluster_requests {
+    let (endpoint, object_store, client) = if args.print_cluster_requests {
         let endpoint = RegistryEndpoint {
             address: STAND_IN_REGISTRY_ADDRESS.into(),
             port: 5000,
         };
-        (endpoint, None)
+        (
+            endpoint,
+            kind::object_store_values([172, 18, 0, 4].into()),
+            None,
+        )
     } else {
-        let endpoint = kind::create_cluster(root).await?;
+        let (endpoint, object_store) = kind::create_cluster(root).await?;
         let options = kube::config::KubeConfigOptions {
             context: Some(kind::context()),
             ..Default::default()
         };
         let config = kube::Config::from_kubeconfig(&options).await?;
-        (endpoint, Some(kube::Client::try_from(config)?))
+        (
+            endpoint,
+            object_store.values,
+            Some(kube::Client::try_from(config)?),
+        )
     };
     let api_addresses = match &client {
         Some(client) => org_resources::api_addresses(client.clone()).await?,
@@ -179,8 +187,16 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
     let oci_ca_paths = parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref());
     let chart = bundle::select(&bundle, registry_auth_file, &oci_ca_paths, None).await?;
     let mut tally = Tally::default();
-    let (rendered, deploy_bases, pod_registry) =
-        render(root, &chart, &endpoint, &api_server, &directory, &mut tally).await?;
+    let (rendered, deploy_bases, pod_registry) = render(
+        root,
+        &chart,
+        &endpoint,
+        object_store,
+        &api_server,
+        &directory,
+        &mut tally,
+    )
+    .await?;
     images(root, &rendered, &deploy_bases, &pod_registry, &mut tally).await?;
     arguments(&rendered, &pod_registry, &mut tally).await?;
     match client {
@@ -203,6 +219,7 @@ async fn render(
     root: &Path,
     chart: &SelectedChart,
     endpoint: &RegistryEndpoint,
+    object_store: Value,
     api_server: &[Value],
     directory: &Path,
     tally: &mut Tally,
@@ -210,7 +227,7 @@ async fn render(
     let charts = chart.directory().join("platform");
     let mut rendered = Vec::new();
 
-    // wamn platform deploy: the kind values file with the registryEndpoint block.
+    // Use the kind values file with the registry and object store addresses.
     let mut platform_values: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("platform/values-kind.yaml"))?,
         serde_saphyr::options! { with_snippet: false },
@@ -219,6 +236,7 @@ async fn render(
     platform_values["registryEndpoint"] = json!({
         "addressType": "IPv4", "address": endpoint.address, "port": endpoint.port,
     });
+    platform_values["objectStore"] = object_store;
     let platform_file = directory.join("platform-kind.yaml");
     std::fs::write(&platform_file, serde_saphyr::to_string(&platform_values)?)?;
     let chart_reference = std::fs::read_to_string(chart.directory().join("chart.ref"))
@@ -418,6 +436,7 @@ async fn render(
         &control["oauth_encryption"],
         &inbox,
         &wamn_platform_install::org::trace_settings(inputs)?,
+        boundary["workerSettings"].get("object_store"),
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
     rendered.push(
@@ -774,7 +793,10 @@ async fn images(
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let argument = regex::Regex::new(r"^--[A-Za-z0-9-]*image=(\S+)$")?;
-    let mut references = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut references = BTreeMap::<String, BTreeSet<String>>::from([(
+        OBJECT_STORE_IMAGE.into(),
+        BTreeSet::from(["kind object store".into()]),
+    )]);
     for chart in rendered {
         for object in &chart.objects {
             let mut found = Vec::new();
