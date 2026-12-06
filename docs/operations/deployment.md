@@ -112,16 +112,17 @@ cargo build --locked --offline -p wamn-cli
 export PATH="$CARGO_TARGET_DIR/debug:$PATH"
 ```
 
-From the source checkout, create the local cluster and OCI registry.
+From the source checkout, create the local cluster, OCI registry, and object store.
 
 ```bash
 cargo xtask kind-cluster-create
 ```
 
 The command reuses the `wamn-local` cluster and the registry at `localhost:5001` if they already exist.
+It creates or reuses the RustFS container at `127.0.0.1:9100` and prepares the `wamn-files` and `wamn-web` buckets.
 It uses the pinned node image when it creates a cluster. [Kind configuration](../../deploy/kind/kind-config.yaml)
 Copy the kind values file to `platform-kind.yaml`.
-Add the printed `registryEndpoint` block.
+Add the printed `registryEndpoint` and `objectStore` blocks.
 The kind values file sets the publishing address to `localhost:5001`.
 If you set `registryEndpoint`, pods use the chart's registry Service by default.
 Set `podRegistry` to override the address that pods use. [Kind values](../../deploy/charts/platform/values-kind.yaml)
@@ -148,6 +149,26 @@ If the Secret is missing, create it with a random 32-byte key.
     openssl rand -out "$key_file" 32
     kubectl -n platform create secret generic wamn-oauth --from-file="key=$key_file"
   fi
+)
+```
+
+Create or update the object store Secret with the current keys from the RustFS container.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  key_dir=$(mktemp -d)
+  trap 'rm -f -- "$key_dir/access-key" "$key_dir/secret-key"; rmdir -- "$key_dir"' EXIT
+  store_env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' wamn-object-store)
+  access_key=$(printf '%s\n' "$store_env" | sed -n 's/^RUSTFS_ACCESS_KEY=//p')
+  secret_key=$(printf '%s\n' "$store_env" | sed -n 's/^RUSTFS_SECRET_KEY=//p')
+  test -n "$access_key" && test -n "$secret_key" || exit 1
+  printf '%s' "$access_key" > "$key_dir/access-key"
+  printf '%s' "$secret_key" > "$key_dir/secret-key"
+  kubectl -n platform create secret generic wamn-object-store --dry-run=client -o yaml \
+    --from-file="$key_dir/access-key" --from-file="$key_dir/secret-key" |
+    kubectl -n platform apply --server-side --force-conflicts --field-manager=wamn-object-store -f -
 )
 ```
 

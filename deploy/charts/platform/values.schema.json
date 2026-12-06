@@ -108,6 +108,17 @@
     "apiServer": {
       "$ref": "#/properties/registryEgress"
     },
+    "objectStore": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "addressType": {"type": "string", "enum": ["IPv4", "IPv6"]},
+        "address": {"type": "string", "minLength": 1},
+        "port": {"$ref": "#/definitions/port"},
+        "egress": {"$ref": "#/properties/registryEgress"}
+      },
+      "required": ["addressType", "address", "port", "egress"]
+    },
     "global": {
       "type": "object",
       "additionalProperties": false,

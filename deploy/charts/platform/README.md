@@ -10,6 +10,12 @@ Set `registryEgress` to a list of `cidr` and `port` pairs for registry access fr
 If the list is empty, `wamn platform deploy` derives one entry from `registryEndpoint` using `/32` for IPv4 or `/128` for IPv6.
 The command requires one of these inputs. The chart writes `registryEgress` as JSON in `wamn-org-inputs`.
 
+For kind, copy the `objectStore` block that `cargo xtask kind-cluster-create` prints.
+It supplies `addressType`, `address`, `port`, and an `egress` list of `cidr` and `port` pairs.
+The chart creates the `wamn-object-store` Service on port 9000 and points it at the RustFS container.
+The default and GCP values leave `objectStore` null.
+Create the credentials Secret outside Helm. [Local platform](../../../docs/operations/deployment.md#local-platform)
+
 `wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
 The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.
 
