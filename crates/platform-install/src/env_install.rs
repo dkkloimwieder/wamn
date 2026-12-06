@@ -1,4 +1,4 @@
-//! Provision an environment on kind with the platform operator's kubeconfig.
+//! Provision an environment with the platform operator's kubeconfig.
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ pub async fn record_applied_bundle(
 /// Provision the env mapping, quota, worker login and Kubernetes boundary.
 ///
 /// # Errors
-/// Returns an error if the platform is not kind, SQL refuses the request, or installation fails.
+/// Returns an error if SQL refuses the request or installation fails.
 /// Retry with the same prod choice to finish a partial installation.
 pub async fn create(
     org: &OrgId,
@@ -109,11 +109,6 @@ pub(crate) async fn create_in(
         api_server,
     } = inputs;
     let inputs = &values["data"];
-    let provider = Provider::from_inputs(inputs)?;
-    ensure!(
-        provider == Provider::Kind,
-        "env create requires a kind platform"
-    );
     let encryption: Value = serde_json::from_str(field(inputs, OAUTH_ENCRYPTION_INPUT)?)
         .context("decode the platform OAuth encryption configuration")?;
     let namespace = name::env_key(org, env);
@@ -249,6 +244,7 @@ pub fn chart_inputs(
     };
     Ok(json!({
         "org": org,
+        "provider": provider,
         "namespace": namespace,
         "storageNamespace": helm::org_release_namespace(&namespace),
         "platformNamespace": PLATFORM,

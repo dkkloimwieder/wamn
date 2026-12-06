@@ -12,7 +12,7 @@ use wamn_registry::{ProjectId, Triple};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Provision an env using the admin kubeconfig for a kind platform.
+    /// Provision an environment with the platform admin kubeconfig.
     Create {
         /// The environment file.
         #[arg(long)]
