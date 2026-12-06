@@ -208,6 +208,7 @@ impl ControlRoutes<'_> {
             operation.command(),
             &account,
             self.execution.handlers.registry_token_metadata,
+            &self.execution.handlers.worker_tracing,
         );
         let input = json!(wamn_env::env::worker::Task::ProjectOperation { operation, request });
         let result = crate::platform::submit(&api, &mut job, &input, command).await?;
@@ -256,6 +257,11 @@ mod tests {
             Operation::Deploy.command(),
             &account,
             false,
+            &wamn_platform_install::org::TraceSettings {
+                endpoint: "http://collector.example:4317".into(),
+                sampler: "always_on".into(),
+                sampling_ratio: "1".into(),
+            },
         );
         assert_eq!(job["metadata"]["namespace"], namespace);
         let pod = &job["spec"]["template"]["spec"];

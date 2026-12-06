@@ -49,6 +49,13 @@ spec:
               scheme: HTTPS
               path: /readyz
               port: https
+          env:
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ include "wamn-platform.traceEndpoint" . | quote }}}
+            - {name: OTEL_SERVICE_NAME, value: wamn-identity}
+            - {name: OTEL_TRACES_SAMPLER, value: {{ include "wamn-platform.traceSampler" . | quote }}}
+            - {name: OTEL_TRACES_SAMPLER_ARG, value: {{ .Values.traceSamplingRatio | quote }}}
+            - {name: OTEL_LOGS_EXPORTER, value: "none"}
+            - {name: OTEL_METRICS_EXPORTER, value: "none"}
           volumeMounts:
             - {name: settings, mountPath: /etc/wamn/identity, readOnly: true}
             {{- if .Values.identity.resendSecret }}

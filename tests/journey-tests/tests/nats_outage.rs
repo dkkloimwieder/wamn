@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use common::cluster_support::{NATS, nats_replicas, nats_replicas_ready, nats_stateful_sets};
+use common::failure::save_nats_before_outage;
 use common::host::{
     FIXTURE, app_objects, condition, declare, fixture, host_object, ready, ready_host_pod, reapply,
 };
@@ -95,6 +96,7 @@ common::journey! {
 
         let pods = Api::<Pod>::namespaced(client.clone(), PLATFORM);
 
+        save_nats_before_outage(&env.org.cluster).await;
         let sets = nats_stateful_sets(client);
         let set = sets.get(NATS).await?;
         let replicas = nats_replicas(&set)?;

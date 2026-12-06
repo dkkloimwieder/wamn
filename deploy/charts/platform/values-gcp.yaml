@@ -99,6 +99,7 @@ opentelemetry-collector:
           processors:
           - memory_limiter
           - resource
+          - transform
           - batch
           exporters:
           - google_cloud_storage/traces
@@ -108,6 +109,7 @@ opentelemetry-collector:
           processors:
           - memory_limiter
           - resource
+          - transform
           - batch
           exporters:
           - google_cloud_storage/logs

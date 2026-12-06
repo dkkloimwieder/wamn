@@ -26,6 +26,23 @@ pub struct WorkloadNetwork {
     pub excluded_ipv4_ranges: Vec<String>,
 }
 
+/// The collector endpoint and sampler settings for hosts and operation Jobs.
+#[derive(Debug)]
+pub struct TraceSettings {
+    pub endpoint: String,
+    pub sampler: String,
+    pub sampling_ratio: String,
+}
+
+/// Read trace settings from the platform's public org inputs.
+pub fn trace_settings(inputs: &Value) -> anyhow::Result<TraceSettings> {
+    Ok(TraceSettings {
+        endpoint: field(inputs, "traceEndpoint")?.into(),
+        sampler: field(inputs, "traceSampler")?.into(),
+        sampling_ratio: field(inputs, "traceSamplingRatio")?.into(),
+    })
+}
+
 /// The cluster provider named by the platform chart.
 #[derive(Debug, Copy, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -144,6 +161,7 @@ pub fn org_values(
         ]);
     }
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
+    let tracing = trace_settings(inputs)?;
     Ok(json!({
         "org": org, "base": field(inputs, "base")?, "registry": internal_registry,
         "provider": provider,
@@ -152,6 +170,9 @@ pub fn org_values(
         "controlLoginSecret": CONTROL_SECRET,
         "orgSqlAccount": SQL_ACCOUNT,
         "networkPolicy": network_policy,
+        "traceEndpoint": tracing.endpoint,
+        "traceSampler": tracing.sampler,
+        "traceSamplingRatio": tracing.sampling_ratio,
         "control": {
             "image": image,
             "registrySecret": if provider == Provider::Kind { name::REGISTRY_PULL } else { "" },

@@ -59,6 +59,8 @@ pub struct Platform {
     pub nats_members: NonZeroU32,
     /// Network settings from the platform chart.
     pub workload_network: WorkloadNetwork,
+    /// Settings passed to the host chart.
+    pub host_tracing: wamn_platform_install::org::TraceSettings,
     /// Provider for the host's OAuth wrapping key.
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
 }

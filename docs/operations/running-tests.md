@@ -332,7 +332,8 @@ At most 4 tests hold an org at one time.
 At the end of a test, `wamn env deactivate-project` tears down its project deployment and retains its data for recovery.
 The suite runs all cleanup commands. A cleanup error makes the journey fail even when evidence capture is off.
 If the journey already failed, the suite keeps its original failure and reports the cleanup failure in the test output.
-If capture is enabled, the suite saves evidence before cleanup for a failed journey and after cleanup if only cleanup fails.
+If capture is enabled, the suite saves traces and NATS diagnostics before cleanup for every journey.
+It saves extra diagnostics before cleanup if the journey fails, or afterward if only cleanup fails.
 The org stays.
 
 Run the `nats_outage` target alone because it stops every platform NATS member.
@@ -349,7 +350,8 @@ cargo xtask journey-cluster --chart <bundle>
 
 ### Kind smoke run
 
-After preflight and cluster setup, run the smoke and cross-org network cases.
+After preflight and cluster setup, set `WAMN_RESULTS` as shown in [Capture a run](#capture-a-run).
+Run the smoke and cross-org network cases.
 
 ```bash
 cargo test --locked -p wamn-journey-tests --test smoke -- --ignored
@@ -407,8 +409,41 @@ For a command that needs a result directory, create a temporary one:
 export WAMN_RESULTS="$(mktemp -d)"
 ```
 
-The suite creates a folder under `WAMN_RESULTS` for each journey that returns an error, panics, or fails cleanup.
-It records pod logs, including the previous logs of restarted containers, and Kubernetes events.
+If `WAMN_RESULTS` is unset or empty, the suite skips capture.
+The web smoke journey fails if `WAMN_RESULTS` is unset or empty.
+If it names a directory, the suite creates a folder there for every passing or failing journey on kind.
+It captures traces and NATS diagnostics before cleanup.
+The file `traces.jsonl` contains one OTLP JSON batch per line.
+The suite records the collector file's byte offset before the journey.
+It seeks to that offset and streams complete batches through the end of the line that contains its marker span.
+It skips the first batch if it started before that offset.
+The shared collector can include spans from concurrent journeys.
+The suite reads the file through the collector pod's `trace-reader` container.
+
+After the journey ends, the suite waits five seconds for the OpenTelemetry SDK batch delay.
+Then it sends a unique marker span to the collector through its loopback OTLP HTTP receiver.
+If the marker does not appear on a complete line within 30 seconds or the collector pod changes, capture fails.
+Capture keeps the URL attributes as the collector wrote them, subject to credential masking in the captured batch.
+[Collector URL rules](deployment.md#collector-url-queries)
+Control worker Jobs export spans.
+The SQL Jobs for system, org, and environment provisioning, org activation and deactivation, and rollout listing export no spans.
+The first-owner invitation Job also exports no spans.
+
+The suite reads the NATS loopback monitoring port at `127.0.0.1:8222` through Kubernetes pod exec.
+The `nats/` folder contains these files for each member.
+
+- `<pod>.jsz.json` lists JetStream accounts, streams, and consumers other than direct consumers.
+- `<pod>.accountz.json` lists the server's accounts.
+- `<pod>.routez.json` lists the server's routes.
+- `<pod>.log` and any available `<pod>.previous.log` contain server logs from the journey start.
+- Before the outage, `<pod>.before-outage.log` contains each member's current logs from the journey start.
+- If a member restarted before the outage, `<pod>.before-outage.previous.log` contains its previous logs from the journey start.
+
+The outage steps continue after a log capture error.
+NATS uses debug logging on kind. Identity logs the account public key and the claim's issue time.
+
+If the journey, capture, or cleanup fails, the suite also records pod logs and Kubernetes events.
+It includes the previous logs of restarted containers.
 It also records WorkloadDeployment, WorkloadReplicaSet and CloudNativePG Cluster status.
 The capture covers the org, environment and project namespaces, plus `platform` and `kube-system`.
 Helm history contains revision, time, state, chart and app version.
@@ -417,10 +452,10 @@ The capture omits Helm notes, values, manifests and Kubernetes Secret data.
 Pod logs, events and resource status keep references such as Secret names and token types.
 The suite masks credential assignments with a value, credentials in URLs, tokens and PEM blocks.
 It also masks the observer password.
-If collection is incomplete, the test output names the missing evidence.
+A capture error, panic, or timeout fails the journey after cleanup.
+If the journey already failed, the suite keeps its original failure and reports the capture failure in the test output.
 
 Set `WAMN_RESULTS` before running the journey tests.
-On failure, the test saves the collector's pod logs under `platform/pods/` in the test's result directory.
 You can change the result directory between runs on the same kind cluster.
 Pass the path of an existing bundle to reuse its images.
 Use a fresh cluster for the sequence below.

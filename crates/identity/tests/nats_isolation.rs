@@ -168,7 +168,7 @@ impl Platform {
                     .map_err(std::io::Error::other)?;
                 Ok::<_, std::io::Error>(vec![reply.payload])
             },
-            async |_, jwt| {
+            async |_, _, jwt| {
                 account_claims = claims(&jwt).map_err(std::io::Error::other)?;
                 let reply = self
                     .resolver
@@ -322,7 +322,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
         (issuer, &org, &dev),
         Some(1),
         missing,
-        async move |_, jwt| {
+        async move |_, _, jwt| {
             publishing
                 .send(jwt)
                 .map_err(|_| std::io::Error::other("publication was not observed"))?;
@@ -342,7 +342,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
             (issuer, &org, &dev),
             Some(1),
             missing,
-            async |_, jwt| {
+            async |_, _, jwt| {
                 retry_jwt = jwt;
                 Ok(())
             },
@@ -385,7 +385,7 @@ async fn env_account_publication_serializes_one_env_and_retries_its_committed_re
                     (issuer, &org, &prod),
                     Some(1),
                     missing,
-                    async |_, _| Ok(()),
+                    async |_, _, _| Ok(()),
                 ),
             )
             .await
@@ -439,7 +439,7 @@ async fn partial_acknowledgment_keeps_the_committed_limits() -> Result<()> {
         scope,
         Some(1),
         |_, _, _| async { Ok::<_, std::io::Error>(Vec::<Vec<u8>>::new()) },
-        async |_, jwt| {
+        async |_, _, jwt| {
             initial_jwt = jwt;
             Ok(())
         },
@@ -478,7 +478,7 @@ async fn partial_acknowledgment_keeps_the_committed_limits() -> Result<()> {
             };
             async move { Ok(reports) }
         },
-        async |_, jwt| {
+        async |_, _, jwt| {
             partial_jwt = jwt;
             Err(std::io::Error::other(format!(
                 "{} of {members} NATS members acknowledged the account claim", members.get() - 1
@@ -517,7 +517,7 @@ async fn partial_acknowledgment_keeps_the_committed_limits() -> Result<()> {
             };
             async move { Ok::<_, std::io::Error>(reports) }
         },
-        async |_, _| panic!("the retry must check active connections before publishing"),
+        async |_, _, _| panic!("the retry must check active connections before publishing"),
     )
     .await;
     assert!(retry.is_err_and(|error| error.is_limit_refused()));
@@ -555,7 +555,7 @@ async fn concurrent_env_allocations_share_the_file_store_budget() -> Result<()> 
             (issuer, &org, env),
             Some(1),
             |_, _, _| async { Ok::<_, std::io::Error>(vec![Vec::<u8>::new()]) },
-            async |_, _| Ok(()),
+            async |_, _, _| Ok(()),
         )
         .await
     };

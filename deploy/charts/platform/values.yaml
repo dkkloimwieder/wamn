@@ -1,4 +1,5 @@
 provider: kind
+traceSamplingRatio: 0.1
 platformDomain: wamn.localhost
 registry: localhost:5001
 podRegistry: null
@@ -120,7 +121,7 @@ nats:
         path: /spec/initContainers
         value:
           - name: wait-for-operator
-            image: nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
+            image: &natsImage nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
             resources:
               requests: {cpu: 100m, memory: 256Mi}
               limits: {memory: 2Gi}
@@ -181,7 +182,7 @@ nats:
         - /dev/null
         - http://127.0.0.1:8222/healthz?js-enabled-only=true
     image:
-      fullImageName: nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
+      fullImageName: *natsImage
     resources:
       requests:
         cpu: 200m
@@ -207,6 +208,8 @@ nats:
         limits:
           memory: 64Mi
 opentelemetry-collector:
+  global:
+    natsImage: *natsImage
   mode: deployment
   fullnameOverride: otel-collector
   # Keep the kind collector's environment unchanged when setting its memory limit.
@@ -233,15 +236,40 @@ opentelemetry-collector:
   config:
     exporters:
       debug: {}
+    processors:
+      transform:
+        error_mode: propagate
+        # Keep contexts in separate groups. In the 2026-12-05 test of
+        # otel/opentelemetry-collector-contrib 0.166.0, a flat list with a spanevent
+        # path skipped spans without events and gave no warning.
+        trace_statements:
+        - context: span
+          statements:
+          - 'replace_pattern(span.attributes["http.uri"], "\\?.*$", "")'
+          - 'replace_pattern(span.attributes["url.full"], "\\?.*$", "")'
+          - 'replace_pattern(span.attributes["url.full"], "://[^/@]*@", "://")'
+        - context: spanevent
+          statements:
+          - 'replace_pattern(spanevent.attributes["uri"], "\\?.*$", "")'
+        log_statements:
+        - 'replace_pattern(log.attributes["uri"], "\\?.*$", "")'
     service:
       pipelines:
         traces:
+          processors:
+          - memory_limiter
+          - transform
+          - batch
           exporters:
           - debug
         metrics:
           exporters:
           - debug
         logs:
+          processors:
+          - memory_limiter
+          - transform
+          - batch
           exporters:
           - debug
 identity:

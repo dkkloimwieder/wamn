@@ -93,10 +93,10 @@ data:
     "env" (list
         (dict "name" "DOCKER_CONFIG" "value" "/etc/wamn/registry")
         (dict "name" "POD_NAME" "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.name")))
-        (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" "http://otel-collector.platform.svc.cluster.local:4317")
+        (dict "name" "OTEL_EXPORTER_OTLP_ENDPOINT" "value" (required "Set traceEndpoint." .Values.traceEndpoint))
         (dict "name" "OTEL_SERVICE_NAME" "value" "wamn-host")
-        (dict "name" "OTEL_TRACES_SAMPLER" "value" "parentbased_traceidratio")
-        (dict "name" "OTEL_TRACES_SAMPLER_ARG" "value" "0.1")
+        (dict "name" "OTEL_TRACES_SAMPLER" "value" (required "Set traceSampler." .Values.traceSampler))
+        (dict "name" "OTEL_TRACES_SAMPLER_ARG" "value" (required "Set traceSamplingRatio." .Values.traceSamplingRatio | toString))
     )
     "plugins" $plugins
     "volumes" $volumes

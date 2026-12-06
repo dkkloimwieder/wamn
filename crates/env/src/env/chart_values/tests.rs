@@ -243,6 +243,11 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
             &[],
             &Value::Null,
             "workflow-inbox",
+            &wamn_platform_install::org::TraceSettings {
+                endpoint: "http://collector.example:4317".into(),
+                sampler: "always_on".into(),
+                sampling_ratio: "1".into(),
+            },
         )
     };
     let configure = render_host(configured_drain, &configured_projects);

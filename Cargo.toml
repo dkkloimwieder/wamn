@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/role", "crates/jsonata", "crates/event", "crates/postgres", "crates/digest", "crates/scalar", "services/host", "services/control", "services/edge", "services/web", "services/identity-service", "services/cli", "services/cdc-reader", "xtask", "crates/build", "crates/build-output", "tests/journey-tests", "test-support/fixture-package", "test-support/infrastructure", "crates/connection-type", "crates/oci-reference", "crates/codegen", "crates/schema", "crates/number-pattern", "crates/component-policy", "crates/component-admission", "crates/app", "crates/engine", "crates/authority", "crates/connection", "crates/envelope", "crates/plugin", "crates/http", "crates/http-client", "crates/blobstore", "crates/storage", "crates/authentication", "crates/release", "crates/env", "crates/platform-install", "crates/registry", "crates/identity", "crates/identity-client", "crates/identity-protocol", "crates/principal", "crates/kubernetes", "crates/kubernetes-client", "crates/broker", "crates/oci", "crates/gcp-metadata", "crates/key", "crates/package", "crates/routes", "crates/workflow-graph", "crates/edge-document", "test-support/grant-tests"]
+members = ["crates/role", "crates/jsonata", "crates/event", "crates/postgres", "crates/digest", "crates/scalar", "services/host", "services/control", "services/edge", "services/web", "services/identity-service", "services/cli", "services/cdc-reader", "xtask", "crates/build", "crates/build-output", "tests/journey-tests", "test-support/fixture-package", "test-support/infrastructure", "crates/connection-type", "crates/oci-reference", "crates/codegen", "crates/schema", "crates/number-pattern", "crates/component-policy", "crates/component-admission", "crates/app", "crates/engine", "crates/authority", "crates/connection", "crates/envelope", "crates/plugin", "crates/http", "crates/http-client", "crates/observability", "crates/blobstore", "crates/storage", "crates/authentication", "crates/release", "crates/env", "crates/platform-install", "crates/registry", "crates/identity", "crates/identity-client", "crates/identity-protocol", "crates/principal", "crates/kubernetes", "crates/kubernetes-client", "crates/broker", "crates/oci", "crates/gcp-metadata", "crates/key", "crates/package", "crates/routes", "crates/workflow-graph", "crates/edge-document", "test-support/grant-tests"]
 default-members = [
   "crates/connection-type",
   "crates/oci-reference",
@@ -14,6 +14,7 @@ default-members = [
   "crates/authentication",
   "crates/identity",
   "crates/oci",
+  "crates/observability",
   "services/host",
   "services/identity-service",
   "crates/event",
@@ -89,6 +90,7 @@ wamn-kubernetes-client = { path = "crates/kubernetes-client", version = "0.1.0" 
 kube = { version = "=5.2.0", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs"] }
 k8s-openapi = { version = "=0.29.0", default-features = false, features = ["v1_35"] }
 wamn-http-client = { path = "crates/http-client", version = "0.1.0" }
+wamn-observability = { path = "crates/observability", version = "0.1.0" }
 mimalloc = "0.1.52"
 # Stock wasmCloud v2.13.1.
 # default-features off keeps the excluded `wasi-webgpu` surface disabled.

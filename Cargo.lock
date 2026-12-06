@@ -6538,7 +6538,6 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "wamn-app",
@@ -6555,6 +6554,7 @@ dependencies = [
  "wamn-key",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
+ "wamn-observability",
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
@@ -6809,16 +6809,12 @@ dependencies = [
  "hyper",
  "mimalloc",
  "opentelemetry",
- "opentelemetry_sdk",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sqlx",
  "tokio",
  "tracing",
- "tracing-core",
- "tracing-opentelemetry",
- "tracing-subscriber",
  "uuid",
  "wamn-app",
  "wamn-authentication",
@@ -6833,6 +6829,7 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-key",
+ "wamn-observability",
  "wamn-oci-reference",
  "wamn-package",
  "wamn-plugin",
@@ -7002,7 +6999,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "tracing-subscriber",
  "url",
  "wamn-authentication",
  "wamn-digest",
@@ -7014,6 +7010,7 @@ dependencies = [
  "wamn-key",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
+ "wamn-observability",
  "wamn-postgres",
  "wamn-registry",
  "wamn-test-infrastructure",
@@ -7133,6 +7130,22 @@ dependencies = [
 [[package]]
 name = "wamn-number-pattern"
 version = "0.1.0"
+
+[[package]]
+name = "wamn-observability"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "tokio",
+ "tracing",
+ "tracing-core",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "wamn-engine",
+ "wash-runtime",
+]
 
 [[package]]
 name = "wamn-oci"

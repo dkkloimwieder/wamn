@@ -110,7 +110,7 @@ pub async fn ensure_env<B, E, F>(
     (issuer, org, env): (&str, &OrgId, &EnvName),
     project_count: Option<i32>,
     request: impl Fn(String, &'static [u8], nats::Replies) -> F + Sync,
-    publish: impl AsyncFnOnce(&str, String) -> Result<(), E>,
+    publish: impl AsyncFnOnce(&str, i64, String) -> Result<(), E>,
 ) -> Result<Option<String>, Error>
 where
     B: AsRef<[u8]>,
@@ -135,7 +135,7 @@ where
             return Ok(None);
         };
         let jwt = authority.env_account(org, env, &public_key, issued_at, limits, &revocations)?;
-        publish(&public_key, jwt)
+        publish(&public_key, issued_at, jwt)
             .await
             .map_err(|source| Error::new("publish NATS environment account", source))?;
         let disk_bytes = per_member_disk_bytes(limits.disk_storage, authority.nats_members());

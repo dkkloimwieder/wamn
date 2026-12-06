@@ -62,6 +62,7 @@ impl Execution<'_> {
             ENV_OPERATION,
             &worker.service_account,
             self.handlers.registry_token_metadata,
+            &self.handlers.worker_tracing,
         );
         submit(&api, &mut job, task, command).await
     }
@@ -87,7 +88,11 @@ pub(crate) async fn submit(
 }
 
 /// Run an authorized lifecycle operation in its Job.
-pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Value> {
+pub async fn execute(
+    config: &Configuration,
+    payload: &str,
+    tracing: wamn_platform_install::org::TraceSettings,
+) -> anyhow::Result<Value> {
     #[derive(Deserialize)]
     #[serde(untagged, deny_unknown_fields)]
     enum Request {
@@ -125,7 +130,7 @@ pub async fn execute(config: &Configuration, payload: &str) -> anyhow::Result<Va
     );
     files.materialize_system(database).await?;
     let result = async {
-        let platform = config.platform(database, &api.namespace, files)?;
+        let platform = config.platform(database, &api.namespace, files, tracing)?;
         worker::execute_task(
             platform,
             &config.org,

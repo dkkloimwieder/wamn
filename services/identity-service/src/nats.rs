@@ -9,6 +9,7 @@ use hyper::{Response, StatusCode, body::Bytes};
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use tokio::sync::OnceCell;
+use tracing::Instrument as _;
 use wamn_identity::authentication_event::{Event, Outcome};
 use wamn_identity::identity::nats as key_store;
 use wamn_identity::nats::{self, Authority, Replies};
@@ -355,9 +356,19 @@ async fn publish_account(
         (&inner.issuer, org, env),
         project_count,
         |subject, body, replies| state.request(subject, body, replies),
-        async |account, jwt| {
+        async |account, issued_at, jwt| {
+            tracing::info!(
+                account_public_key = account,
+                issued_at,
+                "publish NATS account claim"
+            );
             state
                 .publish_claim(account, jwt)
+                .instrument(tracing::info_span!(
+                    "publish NATS account claim",
+                    account_public_key = account,
+                    issued_at
+                ))
                 .await
                 .inspect_err(|error| tracing::warn!(%error, "publish NATS account failed"))
         },

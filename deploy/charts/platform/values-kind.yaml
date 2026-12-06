@@ -1,7 +1,50 @@
 provider: kind
+traceSamplingRatio: 1
 registry: localhost:5001
 envDefaultCpuMillicores: 10
 traefik:
   enabled: true
 identity:
   localMail: /var/run/wamn-identity/mail/outbox.jsonl
+nats:
+  config:
+    merge:
+      debug: true
+opentelemetry-collector:
+  config:
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+    processors:
+      batch:
+        timeout: 200ms
+    exporters:
+      file:
+        path: /var/run/wamn-traces/traces.jsonl
+        format: json
+        append: true
+        flush_interval: 200ms
+    service:
+      pipelines:
+        traces:
+          exporters: [debug, file]
+  extraVolumes:
+    - name: traces
+      emptyDir: {}
+  extraVolumeMounts:
+    - name: traces
+      mountPath: /var/run/wamn-traces
+  extraContainers:
+    - name: trace-reader
+      image: '{{ .Values.global.natsImage }}'
+      command: [sleep, infinity]
+      volumeMounts:
+        - name: traces
+          mountPath: /var/run/wamn-traces
+          readOnly: true
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
