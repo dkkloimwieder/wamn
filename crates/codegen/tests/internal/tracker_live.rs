@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use sqlx::types::Uuid;
 use sqlx::types::chrono::{DateTime, Utc};
-use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row as _};
 use wamn_test_infrastructure::containers::{Postgres, start_postgres};
 use wamn_test_infrastructure::database::observer;
 
@@ -22,6 +23,18 @@ const EDIT: &str =
 const CHANGE_STATUS: &str = include_str!(
     "../../../../apps/wamn_issue_tracker/command/issue/status_change/change_status.sql"
 );
+const ADD_DEPENDENCY: &str = include_str!(
+    "../../../../apps/wamn_issue_tracker/command/issue/add_dependency/insert_dependency.sql"
+);
+const LINK_DOCUMENT: &str =
+    include_str!("../../../../apps/wamn_issue_tracker/command/issue/link_document/insert_link.sql");
+const UNLINK_DOCUMENT: &str = include_str!(
+    "../../../../apps/wamn_issue_tracker/command/issue/unlink_document/delete_link.sql"
+);
+const ISSUE_DOCUMENTS: &str =
+    include_str!("../../../../apps/wamn_issue_tracker/query/issue/documents/documents.sql");
+const DOCUMENT_ISSUES: &str =
+    include_str!("../../../../apps/wamn_issue_tracker/query/document/issues/issues.sql");
 
 fn read_output(path: &Path, file: &str) -> anyhow::Result<String> {
     let path = path.join(file);
@@ -121,6 +134,30 @@ async fn reparent(
     let refusal = edit(&mut transaction, id, revision, None, Some(parent)).await?;
     transaction.commit().await?;
     Ok(refusal)
+}
+
+async fn wait_for_graph_lock(
+    reader: &mut PgConnection,
+    holder_pid: i32,
+    waiter_pid: i32,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool =
+                sqlx::query_scalar("SELECT $1::integer = ANY(pg_blocking_pids($2))")
+                    .bind(holder_pid)
+                    .bind(waiter_pid)
+                    .fetch_one(&mut *reader)
+                    .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the second graph write waits for the first transaction")??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -233,22 +270,7 @@ async fn tracker_concurrent_reparents_refuse_a_cycle() -> anyhow::Result<()> {
         None
     );
     let release_first = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let waiting: bool =
-                    sqlx::query_scalar("SELECT $1::integer = ANY(pg_blocking_pids($2))")
-                        .bind(first_pid)
-                        .bind(second_pid)
-                        .fetch_one(&mut reader)
-                        .await?;
-                if waiting {
-                    return Ok::<(), sqlx::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("opposing reparent waits for the first transaction")??;
+        wait_for_graph_lock(&mut reader, first_pid, second_pid).await?;
         pending.commit().await?;
         Ok::<(), anyhow::Error>(())
     };
@@ -415,6 +437,202 @@ async fn tracker_database_content_byte_bounds() -> anyhow::Result<()> {
             .as_database_error()
             .and_then(sqlx::error::DatabaseError::constraint),
         Some("document_body_check")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn tracker_lists_document_links_both_ways() -> anyhow::Result<()> {
+    let package = tracker_output();
+    let create = read_output(&package, "sql/document/create.sql")?;
+    let server = start_postgres().await?;
+    let (_, mut writer, mut reader) = install(&server, "tracker_documents", &package).await?;
+    let task = sqlx::query_scalar("SELECT id FROM tracker.issue_type WHERE code = 'task'")
+        .fetch_one(&mut reader)
+        .await?;
+    let (_, first) = open(&mut writer, 1, task, None, None, None).await?;
+    let (_, second) = open(&mut writer, 2, task, None, None, None).await?;
+    let first = first.context("opened the first independent issue")?;
+    let second = second.context("opened the second independent issue")?;
+
+    let mut documents = Vec::new();
+    for title in ["Shared specification", "Related decision", "Unlinked draft"] {
+        let id: Uuid = sqlx::query_scalar("SELECT uuidv7()")
+            .fetch_one(&mut reader)
+            .await?;
+        sqlx::query(AssertSqlSafe(create.as_str()))
+            .bind(id)
+            .bind(title)
+            .bind("")
+            .execute(&mut writer)
+            .await?;
+        documents.push(id);
+    }
+    let [shared, related, draft] = <[Uuid; 3]>::try_from(documents)
+        .ok()
+        .context("created the shared, related, and unlinked documents")?;
+    let mut links = BTreeMap::new();
+    for (issue, document) in [(first, shared), (first, related), (second, shared)] {
+        let (_, link): (Uuid, Option<Uuid>) = sqlx::query_as(LINK_DOCUMENT)
+            .bind(issue)
+            .bind(document)
+            .fetch_one(&mut writer)
+            .await?;
+        links.insert((issue, document), link.context("created document link")?);
+    }
+
+    let page: Vec<(Uuid, Uuid)> = sqlx::query(ISSUE_DOCUMENTS)
+        .bind(first)
+        .bind(None::<Uuid>)
+        .try_map(|row| Ok((row.try_get("id!")?, row.try_get("cursor!")?)))
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(
+        page.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([shared, related])
+    );
+    let issues: Vec<Uuid> = sqlx::query_scalar(DOCUMENT_ISSUES)
+        .bind(shared)
+        .bind(None::<Uuid>)
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(
+        issues.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([first, second])
+    );
+    let draft_issues: Vec<Uuid> = sqlx::query_scalar(DOCUMENT_ISSUES)
+        .bind(draft)
+        .bind(None::<Uuid>)
+        .fetch_all(&mut reader)
+        .await?;
+    assert!(draft_issues.is_empty());
+
+    let (document, cursor) = page[0];
+    let remaining: Vec<Uuid> = sqlx::query_scalar(ISSUE_DOCUMENTS)
+        .bind(first)
+        .bind(Some(cursor))
+        .fetch_all(&mut reader)
+        .await?;
+    assert_eq!(remaining, [page[1].0]);
+
+    let link = links[&(first, document)];
+    let (_, deleted): (Uuid, Option<Uuid>) = sqlx::query_as(UNLINK_DOCUMENT)
+        .bind(first)
+        .bind(document)
+        .fetch_one(&mut writer)
+        .await?;
+    assert_eq!(deleted, Some(link));
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM tracker.issue_document_history
+             WHERE row_key = jsonb_build_object('id', $1::uuid) AND type = 'delete'
+         )",
+    )
+    .bind(link)
+    .fetch_one(&mut reader)
+    .await?;
+    assert!(recorded);
+    Ok(())
+}
+
+async fn insert_dependency(
+    transaction: &mut PgConnection,
+    blocker: Uuid,
+    target: Uuid,
+) -> Result<(Option<Uuid>, Option<String>, Option<Uuid>), sqlx::Error> {
+    sqlx::query(LOCK).fetch_one(&mut *transaction).await?;
+    sqlx::query_as(ADD_DEPENDENCY)
+        .bind(blocker)
+        .bind(target)
+        .fetch_one(transaction)
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn tracker_dependencies_refuse_self_duplicate_and_concurrent_cycle() -> anyhow::Result<()> {
+    let package = tracker_output();
+    read_output(&package, wamn_build_output::COMPILED_MANIFEST_NAME)?;
+    let server = start_postgres().await?;
+    let (database, mut first, mut reader) =
+        install(&server, "tracker_dependencies", &package).await?;
+    let mut second = wamn_postgres::connect(database.as_str()).await?;
+    let task = sqlx::query_scalar("SELECT id FROM tracker.issue_type WHERE code = 'task'")
+        .fetch_one(&mut reader)
+        .await?;
+    let (_, start) = open(&mut first, 1, task, None, None, None).await?;
+    let (_, middle) = open(&mut first, 2, task, None, None, None).await?;
+    let (_, end) = open(&mut first, 3, task, None, None, None).await?;
+    let start = start.context("opened the first issue")?;
+    let middle = middle.context("opened the second issue")?;
+    let end = end.context("opened the third issue")?;
+
+    let mut initial = first.begin().await?;
+    let missing = Uuid::new_v4();
+    for (blocker, target, field) in [
+        (missing, middle, "blocker_id"),
+        (start, missing, "blocked_id"),
+    ] {
+        let (id, missing_field, missing_id) =
+            insert_dependency(&mut initial, blocker, target).await?;
+        assert_eq!(id, None);
+        assert_eq!(missing_field.as_deref(), Some(field));
+        assert_eq!(missing_id, Some(missing));
+    }
+    assert_eq!(
+        insert_dependency(&mut initial, start, start).await?,
+        (None, None, None)
+    );
+    let (added, _, _) = insert_dependency(&mut initial, start, middle).await?;
+    assert!(added.is_some());
+    initial.commit().await?;
+
+    let mut duplicate = first.begin().await?;
+    let error = insert_dependency(&mut duplicate, start, middle)
+        .await
+        .expect_err("an existing dependency must be refused");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::constraint),
+        Some("issue_dependency_blocker_id_blocked_id_key")
+    );
+    duplicate.rollback().await?;
+
+    let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut first)
+        .await?;
+    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut second)
+        .await?;
+    let mut pending = first.begin().await?;
+    let (added, _, _) = insert_dependency(&mut pending, middle, end).await?;
+    assert!(added.is_some());
+    let release_first = async {
+        wait_for_graph_lock(&mut reader, first_pid, second_pid).await?;
+        pending.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let attempt_second = async {
+        let mut transaction = second.begin().await?;
+        let added = insert_dependency(&mut transaction, end, start).await?;
+        transaction.commit().await?;
+        Ok::<_, anyhow::Error>(added)
+    };
+    let (added, ()) = tokio::try_join!(attempt_second, release_first)?;
+    assert_eq!(
+        added,
+        (None, None, None),
+        "the second add would form a cycle"
+    );
+    let dependencies: Vec<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT blocker_id, blocked_id FROM tracker.issue_dependency")
+            .fetch_all(&mut reader)
+            .await?;
+    assert_eq!(
+        dependencies.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([(start, middle), (middle, end)])
     );
     Ok(())
 }

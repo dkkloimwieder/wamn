@@ -275,3 +275,508 @@ interface ancestors {
 
   run: async func(ctx: node-context, input: list<ancestors-item>) -> result<list<ancestors-outcome>, node-error>;
 }
+
+interface add-dependency {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record add-dependency-request {
+    idempotency-key: string,
+    blocker-id: uuid,
+    blocked-id: uuid,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  variant add-dependency-error {
+    dependency-cycle,
+    duplicate,
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record add-dependency-item {
+    request-id: string,
+    input: result<add-dependency-request, invalid-input-detail>,
+  }
+
+  record add-dependency-result {
+    id: uuid,
+  }
+
+  record add-dependency-outcome {
+    request-id: string,
+    outcome: result<add-dependency-result, add-dependency-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<add-dependency-item>) -> result<list<add-dependency-outcome>, node-error>;
+}
+
+interface remove-dependency {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record remove-dependency-request {
+    idempotency-key: string,
+    blocker-id: uuid,
+    blocked-id: uuid,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  variant remove-dependency-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record remove-dependency-item {
+    request-id: string,
+    input: result<remove-dependency-request, invalid-input-detail>,
+  }
+
+  record remove-dependency-result {
+    id: uuid,
+  }
+
+  record remove-dependency-outcome {
+    request-id: string,
+    outcome: result<remove-dependency-result, remove-dependency-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<remove-dependency-item>) -> result<list<remove-dependency-outcome>, node-error>;
+}
+
+interface link-document {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record link-document-request {
+    idempotency-key: string,
+    issue-id: uuid,
+    document-id: uuid,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record invalid-reference-detail {
+    field: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  variant link-document-error {
+    duplicate,
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    invalid-reference(invalid-reference-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record link-document-item {
+    request-id: string,
+    input: result<link-document-request, invalid-input-detail>,
+  }
+
+  record link-document-result {
+    id: uuid,
+  }
+
+  record link-document-outcome {
+    request-id: string,
+    outcome: result<link-document-result, link-document-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<link-document-item>) -> result<list<link-document-outcome>, node-error>;
+}
+
+interface unlink-document {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record unlink-document-request {
+    idempotency-key: string,
+    issue-id: uuid,
+    document-id: uuid,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  variant unlink-document-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record unlink-document-item {
+    request-id: string,
+    input: result<unlink-document-request, invalid-input-detail>,
+  }
+
+  record unlink-document-result {
+    id: uuid,
+  }
+
+  record unlink-document-outcome {
+    request-id: string,
+    outcome: result<unlink-document-result, unlink-document-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<unlink-document-item>) -> result<list<unlink-document-outcome>, node-error>;
+}
+
+interface attach-file {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record attach-file-request {
+    idempotency-key: string,
+    issue-id: uuid,
+    file-id: uuid,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record invalid-reference-detail {
+    field: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  variant attach-file-error {
+    duplicate,
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    invalid-reference(invalid-reference-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record attach-file-item {
+    request-id: string,
+    input: result<attach-file-request, invalid-input-detail>,
+  }
+
+  record attach-file-result {
+    id: uuid,
+  }
+
+  record attach-file-outcome {
+    request-id: string,
+    outcome: result<attach-file-result, attach-file-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<attach-file-item>) -> result<list<attach-file-outcome>, node-error>;
+}
+
+interface detach-file {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record detach-file-request {
+    idempotency-key: string,
+    issue-id: uuid,
+    file-id: uuid,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  variant detach-file-error {
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record detach-file-item {
+    request-id: string,
+    input: result<detach-file-request, invalid-input-detail>,
+  }
+
+  record detach-file-result {
+    id: uuid,
+  }
+
+  record detach-file-outcome {
+    request-id: string,
+    outcome: result<detach-file-result, detach-file-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<detach-file-item>) -> result<list<detach-file-outcome>, node-error>;
+}
+
+interface blocker-summary {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record blocker-summary-request {
+    issue-id: uuid,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant blocker-summary-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record blocker-summary-item {
+    input: result<blocker-summary-request, invalid-input-detail>,
+  }
+
+  record blocker-summary-row {
+    type-id: s32,
+    status-id: s32,
+    count: s64,
+  }
+
+  record blocker-summary-result {
+    rows: list<blocker-summary-row>,
+  }
+
+  record blocker-summary-outcome {
+    outcome: result<blocker-summary-result, blocker-summary-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<blocker-summary-item>) -> result<list<blocker-summary-outcome>, node-error>;
+}
+
+interface documents {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record documents-request {
+    issue-id: uuid,
+    after-cursor: option<uuid>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant documents-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record documents-item {
+    input: result<documents-request, invalid-input-detail>,
+  }
+
+  record documents-row {
+    id: uuid,
+    title: string,
+    archived: bool,
+    cursor: uuid,
+  }
+
+  record documents-result {
+    rows: list<documents-row>,
+  }
+
+  record documents-outcome {
+    outcome: result<documents-result, documents-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<documents-item>) -> result<list<documents-outcome>, node-error>;
+}
+
+interface files {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type timestamp = string;
+
+  record files-request {
+    issue-id: uuid,
+    after-cursor: option<uuid>,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant files-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record files-item {
+    input: result<files-request, invalid-input-detail>,
+  }
+
+  record files-row {
+    file-id: uuid,
+    created-at: timestamp,
+    created-by: uuid,
+    cursor: uuid,
+  }
+
+  record files-result {
+    rows: list<files-row>,
+  }
+
+  record files-outcome {
+    outcome: result<files-result, files-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<files-item>) -> result<list<files-outcome>, node-error>;
+}
