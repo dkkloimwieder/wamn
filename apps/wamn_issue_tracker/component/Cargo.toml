@@ -1,0 +1,23 @@
+[package]
+name = "wamn-issue-tracker"
+version.workspace = true
+edition.workspace = true
+description = "Issue tracker application component"
+license.workspace = true
+
+[package.metadata.cargo-machete]
+# Generated data functions and operation adapters use wamn-guest.
+ignored = ["wamn-guest"]
+
+[dependencies]
+uuid = { workspace = true }
+wamn-guest = { workspace = true }
+wit-bindgen = { workspace = true }
+
+[lib]
+crate-type = ["cdylib"]
+test = true
+bench = false
+
+[lints]
+workspace = true

@@ -219,6 +219,7 @@ pub async fn generate_prepared(
         output: &output,
         sources: &sql,
         bases,
+        wit: &source.wit,
     };
     let input = describe_cache::inputs(root, provisional, bases, &request.output_root)?;
     let generated = match request.describe {
@@ -434,6 +435,7 @@ struct Generation<'a> {
     output: &'a Path,
     sources: &'a [crate::materialize::SourceFile],
     bases: &'a [PackageManifest],
+    wit: &'a crate::authored_wit::Sources,
 }
 
 // PostgreSQL's raw tree preserves every expression inside RETURNING, including
@@ -544,6 +546,7 @@ async fn generate_from_evidence(
         output,
         sources,
         bases,
+        wit,
     } = *generation;
     for source in sources {
         ensure!(
@@ -598,8 +601,9 @@ async fn generate_from_evidence(
         );
     }
     verdicts.described = std::mem::take(&mut evidence.statements);
-    let input =
-        GenerationInput::new(catalog, &authored_sql, &verdicts).with_output_paths(output, output);
+    let input = GenerationInput::new(catalog, &authored_sql, &verdicts)
+        .with_output_paths(output, output)
+        .with_authored_wit(wit);
     let mut package = crate::generate::generate_described(&input, &manifest, &corpus)?;
     evidence.statements = verdicts.described;
     manifest.compiled_operations = package.take_operations();

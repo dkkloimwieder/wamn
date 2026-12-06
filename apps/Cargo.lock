@@ -1043,6 +1043,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wamn-issue-tracker"
+version = "0.1.0"
+dependencies = [
+ "uuid",
+ "wamn-guest",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "wamn-jsonata"
 version = "0.1.0"
 dependencies = [

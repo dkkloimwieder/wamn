@@ -432,7 +432,12 @@ fn emit_custom_export(local_name: &str, compiled: &CustomDescription<'_>) -> Tok
     let request = rust_ident(&[&name, "Request"].concat());
     let mut source = support();
     let generated_export = operation.changes == Some(true);
-    let mut validation = emit_tree_validation(compiled.request_fields(), &quote!(request));
+    let mut validation = emit_tree_validation(
+        compiled.request_fields(),
+        &quote!(request),
+        None,
+        compiled.nested_options,
+    );
     if let Some(result) = &compiled.result {
         let (min, max) = if generated_export {
             (1, 1)
@@ -520,8 +525,12 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
             FieldType::Scalar(SqlValueType::Int32 | SqlValueType::Int64)
         )
     {
-        let check = if field.required && !field.nullable {
+        let check = if !field.nullable {
             quote!(!(#minimum..=#maximum).contains(&request.limit))
+        } else if compiled.nested_options.contains(&field.path) {
+            quote!(
+                matches!(request.limit, Some(Some(limit)) if !(#minimum..=#maximum).contains(&limit))
+            )
         } else {
             quote!(
                 request
@@ -542,17 +551,26 @@ fn custom_limits(compiled: &CustomDescription<'_>) -> TokenStream {
     source
 }
 
-fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream {
+fn emit_tree_validation(
+    fields: &[FieldIr],
+    access: &TokenStream,
+    array_path: Option<&str>,
+    nested_options: &[String],
+) -> TokenStream {
     let mut source = TokenStream::new();
     for field in fields.iter().filter(|field| field.path != "request_id") {
         let path = &field.path;
-        let member = rust_ident(
-            path.rsplit('.')
-                .next()
-                .expect("declared field has a member")
-                .trim_end_matches("[]"),
-        );
-        let field_access = quote!(#access.#member);
+        let field_access = if array_path == Some(path.as_str()) {
+            quote!(*#access)
+        } else {
+            let member = rust_ident(
+                path.rsplit('.')
+                    .next()
+                    .expect("declared field has a member")
+                    .trim_end_matches("[]"),
+            );
+            quote!(#access.#member)
+        };
         if !field.children.is_empty() {
             if field.ty == FieldType::Array {
                 if let Some(minimum) = field.minimum {
@@ -570,12 +588,22 @@ fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream
                         quote!(if #field_access.len() > #maximum { return Err(invalid(#path)); }),
                     );
                 }
-                let children = emit_tree_validation(&field.children, &quote!(value));
+                let children = emit_tree_validation(
+                    &field.children,
+                    &quote!(value),
+                    Some(path),
+                    nested_options,
+                );
                 if !children.is_empty() {
                     source.extend(quote!(for value in &mut #field_access { #children }));
                 }
             } else {
-                source.extend(emit_tree_validation(&field.children, &field_access));
+                source.extend(emit_tree_validation(
+                    &field.children,
+                    &field_access,
+                    None,
+                    nested_options,
+                ));
             }
             continue;
         }
@@ -586,8 +614,13 @@ fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream
             continue;
         };
         if field.nullable {
+            let pattern = if nested_options.contains(path) {
+                quote!(Some(Some(value)))
+            } else {
+                quote!(Some(value))
+            };
             source.extend(quote! {
-                if let Some(value) = &mut #field_access && (#condition) { return Err(invalid(#path)); }
+                if let #pattern = &mut #field_access && (#condition) { return Err(invalid(#path)); }
             });
         } else {
             source.extend(quote! {
@@ -599,4 +632,231 @@ fn emit_tree_validation(fields: &[FieldIr], access: &TokenStream) -> TokenStream
         }
     }
     source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf, process::Command};
+
+    use super::super::publication::COMPONENTS;
+    use super::super::sql_layout_tests::{compile_guest_source, guest_artifacts};
+    use super::super::{
+        GenerationInput, StatementTransactionality, generate_described, sql_corpus,
+    };
+    use crate::authored_wit::{DEPS, Sources};
+    use serde_json::json;
+    use wamn_package::manifest::AuthoredManifest;
+    use wamn_package::manifest::deploy::CompiledComponentDeclaration;
+    use wamn_schema::ir::CatalogIr;
+
+    #[test]
+    fn authored_adapter_preserves_absent_null_and_value() {
+        let root = tempfile::tempdir().unwrap();
+        let wit = PathBuf::from(DEPS).join("sample-entity/custom.wit");
+        let path = root.path().join(&wit);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let authored = r"
+            interface update {
+                use wamn:node/types@0.2.0.{node-context, node-error};
+                type uuid = string;
+                type nullable-id = option<uuid>;
+                record update-request {
+                    id: option<nullable-id>,
+                    ids: list<option<nullable-id>>,
+                    owner: option<uuid>,
+                    payload: option<option<list<u8>>>,
+                }
+                variant update-error { invalid-input }
+                run: async func(ctx: node-context, input: update-request) -> result<update-request, node-error>;
+            }
+            ";
+        let mut manifest: AuthoredManifest = serde_json::from_value(json!({
+            "package": {"id": "sample", "version": "1.0.0"},
+            "models": {}, "connections": {}, "components": {"entity": {}},
+            "custom_operations": {"entity.update": {
+                "type": "event_handler", "visibility": "private", "input": {}
+            }}
+        }))
+        .unwrap();
+        let read_with_changes = r"
+            interface update {
+                use wamn:node/types@0.2.0.{node-context, node-error};
+                record changes-input { cursor: option<string>, limit: option<u32> }
+                record update-request { changes: option<changes-input> }
+                record invalid-input-detail { field: string }
+                record update-item { input: result<update-request, invalid-input-detail> }
+                record update-row { value: option<option<option<string>>> }
+                record update-page { item: list<update-row> }
+                variant update-result { page(update-page) }
+                variant update-error { invalid-input(invalid-input-detail) }
+                record update-outcome { outcome: result<update-result, update-error> }
+                run: async func(ctx: node-context, input: list<update-item>) -> result<list<update-outcome>, node-error>;
+            }
+            ";
+        let mut read_manifest = manifest.clone();
+        let read = read_manifest
+            .custom_operations
+            .get_mut("entity.update")
+            .unwrap();
+        read.type_ = wamn_package::OperationType::Projection;
+        read.changes = Some(true);
+        for (member, with_nested_option) in [
+            (
+                "limit: option<u32>",
+                "limit: option<u32>, extra: option<option<string>>",
+            ),
+            (
+                "input: result<update-request, invalid-input-detail>",
+                "input: result<update-request, invalid-input-detail>, extra: option<option<string>>",
+            ),
+        ] {
+            fs::write(&path, read_with_changes.replace(member, with_nested_option)).unwrap();
+            assert!(
+                Sources::read(
+                    root.path(),
+                    std::slice::from_ref(&wit),
+                    &mut read_manifest.clone()
+                )
+                .is_err()
+            );
+        }
+        fs::write(&path, read_with_changes).unwrap();
+        Sources::read(root.path(), std::slice::from_ref(&wit), &mut read_manifest).unwrap();
+
+        fs::write(
+            &path,
+            authored.replace(
+                "id: option<nullable-id>",
+                "invalid-depth: option<option<nullable-id>>",
+            ),
+        )
+        .unwrap();
+        assert!(
+            Sources::read(
+                root.path(),
+                std::slice::from_ref(&wit),
+                &mut manifest.clone(),
+            )
+            .is_err()
+        );
+        fs::write(path, authored).unwrap();
+        let wit = Sources::read(root.path(), &[wit], &mut manifest).unwrap();
+        let manifest = manifest
+            .into_described(|_, _, _, _| -> Result<_, ()> { unreachable!() })
+            .unwrap();
+        let catalog = CatalogIr::new(Vec::new());
+        let transactionality = StatementTransactionality::default();
+        let input = GenerationInput::new(&catalog, &[], &transactionality).with_authored_wit(&wit);
+        let corpus = sql_corpus(&input, &manifest).unwrap();
+        let package = generate_described(&input, &manifest, &corpus).unwrap();
+        let components: BTreeMap<String, CompiledComponentDeclaration> = serde_json::from_slice(
+            package
+                .files()
+                .iter()
+                .find(|file| file.path() == COMPONENTS)
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap();
+        let (_, operation) = components["entity"].operations.first_key_value().unwrap();
+        let mut compiler = boon::Compiler::new();
+        compiler
+            .add_resource("mem://input.json", operation.input_ports[0].schema.clone())
+            .unwrap();
+        compiler
+            .add_resource(
+                "mem://output.json",
+                operation.output_ports[0].schema.clone(),
+            )
+            .unwrap();
+        let mut schemas = boon::Schemas::new();
+        let input_schema = compiler.compile("mem://input.json", &mut schemas).unwrap();
+        assert!(
+            schemas
+                .validate(&json!({"ids": [null]}), input_schema)
+                .is_ok()
+        );
+        assert!(
+            schemas
+                .validate(
+                    &json!({"id": null, "ids": [], "payload": null}),
+                    input_schema
+                )
+                .is_ok()
+        );
+        assert!(
+            schemas
+                .validate(&json!({"ids": [], "payload": [42]}), input_schema)
+                .is_ok()
+        );
+        assert!(schemas.validate(&json!({}), input_schema).is_err());
+        let output_schema = compiler.compile("mem://output.json", &mut schemas).unwrap();
+        let mut output = json!({"id": null, "ids": [], "payload": null});
+        assert!(schemas.validate(&output, output_schema).is_err());
+        output["owner"] = json!(null);
+        assert!(schemas.validate(&output, output_schema).is_ok());
+        fs::write(
+            root.path().join("adapter.rs"),
+            package
+                .files()
+                .iter()
+                .find(|file| file.path() == "generated/wit/entity_update_operation.rs")
+                .unwrap()
+                .bytes(),
+        )
+        .unwrap();
+
+        let source = root.path().join("authored_optional_input.rs");
+        fs::write(
+            &source,
+            r#"
+            mod contract {
+                pub struct UpdateRequest {
+                    pub id: Option<Option<String>>,
+                    pub ids: Vec<Option<Option<String>>>,
+                    pub owner: Option<String>,
+                    pub payload: Option<Option<Vec<u8>>>,
+                }
+            }
+            mod operation {
+                use super::contract;
+                include!("adapter.rs");
+            }
+            #[test]
+            fn normalize() {
+                let id = "123e4567-e89b-12d3-a456-426614174000";
+                for (input, expected, payload) in [
+                    (None, None, None),
+                    (Some(None), Some(None), Some(None)),
+                    (Some(Some(id.to_ascii_uppercase())), Some(Some(id.to_owned())), Some(Some(vec![42]))),
+                ] {
+                    let mut request = contract::UpdateRequest {
+                        id: input.clone(),
+                        ids: vec![input],
+                        owner: Some(id.to_ascii_uppercase()),
+                        payload: payload.clone(),
+                    };
+                    operation::normalize(&mut request).unwrap();
+                    assert_eq!(request.id, expected);
+                    assert_eq!(request.ids, [expected]);
+                    assert_eq!(request.owner.as_deref(), Some(id));
+                    assert_eq!(request.payload, payload);
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        let (libraries, dependencies) = guest_artifacts(&[("wamn_guest", None)]);
+        compile_guest_source(&source, &libraries, &dependencies, &["--test"]);
+        let output = Command::new(root.path().join("authored_optional_input"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "generated adapter test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
 }

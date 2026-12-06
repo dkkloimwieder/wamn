@@ -416,3 +416,7 @@ mod changes_live;
 #[cfg(test)]
 #[path = "../tests/internal/inventory_live.rs"]
 mod inventory_live;
+
+#[cfg(test)]
+#[path = "../tests/internal/tracker_live.rs"]
+mod tracker_live;

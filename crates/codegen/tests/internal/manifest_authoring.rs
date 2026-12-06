@@ -194,3 +194,48 @@ fn a_hand_written_wamn_json_beside_wamn_k_is_refused() {
         .expect("write the hand-written manifest");
     package.refusal();
 }
+
+pub(crate) fn tracker_output() -> PathBuf {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_issue_tracker");
+    wamn_build_output::output_root(&package)
+}
+
+#[test]
+fn tracker_published_request_bounds() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let path = tracker_output().join(COMPILED_MANIFEST_NAME);
+    let manifest = std::fs::read_to_string(&path)
+        .with_context(|| format!("read the built tracker manifest {}", path.display()))?;
+    let manifest: PackageManifest = serde_json::from_str(&manifest)?;
+    let deploy = manifest
+        .deploy
+        .as_ref()
+        .context("tracker has HTTP routes")?;
+    for (name, route) in &deploy.routes {
+        assert_eq!(
+            route.definition["raw-body-bytes"]["maximum"].as_u64(),
+            Some(1_048_576),
+            "{name}"
+        );
+    }
+
+    for command in manifest
+        .compiled_operations
+        .values()
+        .filter(|entry| entry.operation.type_ == wamn_package::OperationType::Command)
+    {
+        let envelope = command
+            .input
+            .envelope
+            .as_ref()
+            .context("command has request bounds")?;
+        assert_eq!(
+            (envelope.limit.minimum, envelope.limit.maximum),
+            (1, 1),
+            "{}",
+            command.operation.operation
+        );
+    }
+    Ok(())
+}

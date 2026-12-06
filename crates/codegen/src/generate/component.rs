@@ -185,24 +185,15 @@ fn handler(
         CrudAction::Query => {
             let members = operation.filters.iter().map(|filter| {
                 let member = rust_ident(&filter.field);
-                let json = is_json(&filter.field)?;
-                let value = match (filter.match_mode, json) {
-                    (FilterMatch::Range, true) => quote! {
-                        request.#member.map(|range| model::Range {
-                            min: range.min.map(|value| value.encoded_json),
-                            max: range.max.map(|value| value.encoded_json)
-                        })
-                    },
-                    (FilterMatch::Range, false) => quote! {
+                let value = if filter.match_mode == FilterMatch::Range {
+                    quote! {
                         request.#member.map(|range| model::Range { min: range.min, max: range.max })
-                    },
-                    (FilterMatch::IsNull, _) | (_, false) => quote!(request.#member),
-                    (_, true) => quote! {
-                        request.#member.map(|values| values.into_iter().map(|value| value.encoded_json).collect())
-                    },
+                    }
+                } else {
+                    quote!(request.#member)
                 };
-                Ok(quote!(#member: #value,))
-            }).collect::<Result<Vec<_>, GenerateError>>()?;
+                quote!(#member: #value,)
+            });
             let search = operation
                 .search
                 .as_ref()

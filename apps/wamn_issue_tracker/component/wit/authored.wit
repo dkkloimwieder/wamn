@@ -1,0 +1,5 @@
+package wamn-issue-tracker:component@0.1.0;
+
+world wamn-issue-tracker {
+  include wamn-issue-tracker:generated/generated;
+}

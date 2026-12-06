@@ -797,6 +797,15 @@ fn validate_filters(
         // A value domain is matched whole, and only text holds a part. A range
         // orders numbers and times, and only a nullable column is ever empty.
         let takes = match filter.match_mode {
+            FilterMatch::Exact if column.column_type() == SqlValueType::Json => {
+                return Err(GenerateError::new(
+                    GenerateErrorType::InvalidOperation,
+                    format!(
+                        "{context} filter {} cannot use exact matching on a json or jsonb column",
+                        filter.field,
+                    ),
+                ));
+            }
             FilterMatch::Exact => None,
             FilterMatch::Contains | FilterMatch::Prefix => Some((
                 column.column_type() == SqlValueType::Text
