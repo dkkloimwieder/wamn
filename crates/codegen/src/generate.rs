@@ -92,6 +92,7 @@ pub(crate) struct GenerationInput<'catalog, 'a> {
     catalog: &'catalog CatalogIr,
     authored_sql: &'a [AuthoredSql<'a>],
     transactional: &'a StatementTransactionality,
+    wit: Option<&'a crate::authored_wit::Sources>,
     paths: OutputPaths<'a>,
 }
 
@@ -112,6 +113,7 @@ impl<'catalog, 'a> GenerationInput<'catalog, 'a> {
             catalog,
             authored_sql,
             transactional,
+            wit: None,
             paths: OutputPaths {
                 generated: Path::new("generated"),
                 authored: Path::new(""),
@@ -125,6 +127,11 @@ impl<'catalog, 'a> GenerationInput<'catalog, 'a> {
             generated,
             authored,
         };
+        self
+    }
+
+    pub(crate) const fn with_authored_wit(mut self, wit: &'a crate::authored_wit::Sources) -> Self {
+        self.wit = Some(wit);
         self
     }
 }
@@ -322,6 +329,9 @@ pub(crate) fn generate_described(
             operation_name,
             operation,
             corpus.authored_changes.get(operation_name),
+            input
+                .wit
+                .map_or(&[], |wit| wit.nested_options(operation_name)),
         )?;
         emit_custom_operation(
             &mut files,

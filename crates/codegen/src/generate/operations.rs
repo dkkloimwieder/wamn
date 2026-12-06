@@ -101,6 +101,7 @@ pub(super) struct CustomDescription<'a> {
         wamn_package::manifest::StaticSqlStatementDeclaration,
     >,
     input_fields: Vec<FieldIr>,
+    pub nested_options: &'a [String],
     pub request_wrapped: bool,
     pub changes: Option<&'a PreparedChanges<'a>>,
     pub result: Option<std::borrow::Cow<'a, CustomOperationResultDeclaration>>,
@@ -192,6 +193,7 @@ pub(super) fn compile_custom<'a>(
     name: &wamn_package::local_operation::LocalOperation,
     operation: &'a CustomOperationDeclaration,
     changes: Option<&'a PreparedChanges<'a>>,
+    nested_options: &'a [String],
 ) -> Result<CustomDescription<'a>, GenerateError> {
     let mut result = operation.result.as_ref().map(std::borrow::Cow::Borrowed);
     let mut refusals: BTreeMap<_, _> = operation
@@ -254,6 +256,7 @@ pub(super) fn compile_custom<'a>(
         statements: &sql.statements,
         changes,
         input_fields: authored_input_fields(&operation.input),
+        nested_options,
         request_wrapped,
         result,
         revision,

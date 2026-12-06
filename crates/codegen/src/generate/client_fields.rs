@@ -4,8 +4,7 @@ use serde::Deserialize;
 use wamn_scalar::SqlValueType;
 
 use wamn_package::manifest::{
-    ContractFieldDeclaration, CountLimitDeclaration, CustomOperationInputDeclaration, FieldText,
-    FilterDeclaration,
+    ContractFieldDeclaration, CustomOperationInputDeclaration, FieldText, FilterDeclaration,
 };
 use wamn_package::operation_contract::{
     ExplicitNull, FilterBinding, Omitted, ScalarInput, WritableInput,
@@ -41,7 +40,7 @@ fn insert(tree: &mut Vec<FieldIr>, leaf: FieldIr, segments: &[&str], prefix: &st
         // A leaf path ending in `[]` declares repeated scalars: an array
         // whose one child is the element, at the same path.
         let leaf = if segment.ends_with("[]") {
-            let mut array = field(leaf.path.clone(), FieldType::Array, leaf.required, false);
+            let mut array = field(leaf.path.clone(), FieldType::Array, true, false);
             array.children.push(leaf);
             array
         } else {
@@ -78,13 +77,17 @@ fn insert(tree: &mut Vec<FieldIr>, leaf: FieldIr, segments: &[&str], prefix: &st
 }
 
 pub(super) fn fields_of(fields: &[ContractFieldDeclaration]) -> Vec<FieldIr> {
+    declared_fields(fields, false)
+}
+
+fn declared_fields(fields: &[ContractFieldDeclaration], input: bool) -> Vec<FieldIr> {
     let mut tree = Vec::new();
     for declared in fields {
         let path = &declared.path;
         let mut leaf = field(
             path.clone(),
             FieldType::Scalar(declared.ty),
-            true,
+            !input || !declared.nullable,
             declared.nullable,
         );
         leaf.values = values(&declared.values);
@@ -96,16 +99,9 @@ pub(super) fn fields_of(fields: &[ContractFieldDeclaration]) -> Vec<FieldIr> {
 }
 
 pub(super) fn authored_input_fields(declaration: &CustomOperationInputDeclaration) -> Vec<FieldIr> {
-    custom_fields(&declaration.fields, declaration.line.as_ref())
-}
-
-fn custom_fields(
-    fields: &[ContractFieldDeclaration],
-    bounds: Option<&CountLimitDeclaration>,
-) -> Vec<FieldIr> {
-    let mut tree = fields_of(fields);
+    let mut tree = declared_fields(&declaration.fields, true);
     // The line bound owns the repeated group and its text.
-    if let Some(bounds) = bounds
+    if let Some(bounds) = &declaration.line
         && let Some(value) = tree.iter_mut().find(|field| field.path == "value")
         && let Some(line) = value
             .children

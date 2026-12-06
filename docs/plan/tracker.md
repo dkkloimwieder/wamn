@@ -194,7 +194,7 @@ CREATE TABLE tracker.issue (
     CONSTRAINT issue_title_check CHECK (char_length(btrim(title)) >= 1),
     CONSTRAINT issue_description_check CHECK (octet_length(description) <= 65536),
     CONSTRAINT issue_acceptance_criteria_check CHECK (octet_length(acceptance_criteria) <= 65536),
-    CONSTRAINT issue_app_check CHECK (octet_length(app) <= 40 AND app ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
+    CONSTRAINT issue_app_check CHECK (octet_length(app) <= 40),
     CONSTRAINT issue_id_parent_id_check CHECK (parent_id <> id),
     CONSTRAINT issue_scheduled_start_at_scheduled_end_at_check CHECK (scheduled_end_at >= scheduled_start_at),
     CONSTRAINT issue_actual_start_at_actual_end_at_check CHECK (actual_end_at >= actual_start_at)
@@ -282,7 +282,7 @@ Seeds are INSERT statements in the migration; only the unstamped lookups are see
 | `issue_position` | `columns = []`, `none` | no generated operations; written only by `issue.open` and `issue.reorder` |
 | `issue_type`, `issue_status`, `issue_priority` | `columns = []`, `none` | generated `get`, `query`; default sort `sort_order` |
 
-- **Connection** `files = {interface = "wasmcloud:blobstore/blobstore@0.1.0", mode = "write"}`: the file store, a `gcs` connection bound by name in the environment document (`docs/architecture/data-access.md`, file storage).
+- **Connection** `files = {interface = "wasmcloud:blobstore/blobstore@0.1.0", mode = "write"}`: the file store, a `gcs` connection bound by name in the environment document (`docs/architecture/data-access.md`, file storage). No component lists it; the package-level declaration serves the native file route (§6.4).
 - **Sequence** `issue`, pattern `ISS{seq:n,width=6}`. `issue.number` has no `number` field metadata: command SQL may not write a numbered field (`crates/codegen/src/generate/numbering.rs::refuse_supplied_fields`). `issue.open` calls `sequences::issue::next` and binds the value. Gaps in numbers are acceptable.
 - **Bounds not in SQL.** `issue.title`, `document.title` ≤ 512 bytes; `issue_comment.body` ≤ 16 KiB. Command code and the generated-mutation overrides (`crates/codegen/src/generate/component.rs`) refuse longer values with the field-level `invalid_input`. All sizes are decoded UTF-8 bytes; no truncation. A request also fits the 1 MiB body bound.
 - **Default sort.** Every model declares `default_sort = {field, direction}` (`crates/codegen/kcl/manifest/manifest.k::Model`). The field is non-null and not float, bytes or json; a generated `query` lists it among its sorts; `id` breaks ties; limit 1..100, default 100 (`crates/codegen/src/generate/validation.rs`).
@@ -327,6 +327,7 @@ All authored commands: `idempotent_by = "claim"`, `transaction = "explicit_per_i
 - **Parent check.** Setting parent P on issue X walks up from P with `WITH RECURSIVE ... UNION`. Refuse `hierarchy_cycle` when the walk reaches X. Refuse `hierarchy_too_deep` when depth(P) + height(X) > 16. Both count from 1: a root has depth 1, an issue without children has height 1. `UNION` drops repeated rows, so every walk ends.
 - **Dependency check.** Adding blocker B → blocked D walks forward from D over existing edges. Refuse `dependency_cycle` when the walk reaches B. No size bound: the walk is complete and bounded by the edge count.
 - **Assignee.** The foreign key checks that the user exists. The verification database holds only `platform."user" (id)` (`crates/codegen/src/build_database.rs`), so command SQL cannot check user type or `active`; the UI offers only active users of type `user`.
+- **App.** `issue.open` and `issue.edit` check `app` against the AppName pattern in one shared function and return `invalid_input` for `app`. SQL bounds only its length. The function copies the grammar that `crates/registry/src/env_app.rs` owns.
 - Errors are authored WIT cases: `stale_revision` (with `expected-row-version`, `observed-row-version`), `content_required`, `hierarchy_cycle`, `hierarchy_too_deep`, `dependency_cycle`, `duplicate`, `not_found` (the target issue), `invalid_reference` (with the field name: type, status, priority, assignee, parent, document, file). A reference that does not exist returns `invalid_reference` with its field. A value that fails a date or app check returns `invalid_input` with its field. The command handlers return both; neither is declared in `constraint_errors`, which takes one constraint per error, a `constraint` detail and no reserved error (`crates/package/src/manifest.rs::validate_custom_operation_errors`).
 
 ### 5.2 Reads
@@ -389,6 +390,18 @@ The verification database holds only `platform.file (id)` (`crates/codegen/src/b
 | Route | App host route `file.lookup`, authority `Granted`, `Get`, input `ids` (1..100 uuids). Beside the `file.*` routes; served in `services/host/src/host/app_route.rs::serve`. |
 | Result | `{files: [{id, name, media_type, size, created_at}]}` for the given ids of the calling app. Unknown ids are omitted. |
 | Cost | Host image rebuild; ships with `user.lookup`. |
+
+### 6.3 Nested option in authored input
+
+An authored input field of type `option<option<T>>` keeps both levels: absent keeps, `null` clears, a value sets. This is the rule the generated update already follows (`crates/codegen/src/generate/data.rs`). The fix starts at `crates/codegen/src/authored_wit.rs::read_field` and `crates/codegen/src/generate/adapter.rs::emit_tree_validation`. The wire stays as §5.1 says; there are no clear flags. An authored `option<T>` input is optional in the published schema.
+
+### 6.4 Package-level file store
+
+The package declares `files` in `connections`, and no component lists it. Component admission (`normalize_connections`) does not change, and no component makes a blobstore call for it. The build accepts a package connection that no component lists; the release configuration carries it, in its own list. `crates/plugin/src/blobstore/file_route.rs::declares_store` accepts the package-level declaration. The environment binding for the alias `files` is still required.
+
+### 6.5 Exact filter on a non-text field
+
+The generated query accepts an exact filter on every column type the build admits. Today `crates/codegen/src/generate/data.rs` binds `FilterMatch::Exact` as text values only, so an exact filter on `document.archived` does not compile. `document.query` declares its `archived` filter once this lands.
 
 ## 7. UI
 
@@ -534,11 +547,13 @@ flowchart TD
 
 | Slice | Scope | Invariants | Tests |
 |---|---|---|---|
+| A0 — Nested option | §6.3 codegen fix; A1 does not close before it | I8 (authored edit path) | Codegen test of absent, `null` and value |
 | A1 — Records | Package, schema and seeds; `issue.open`, `issue.edit`, `issue.status_change` with the parent checks and the graph lock; generated document and comment operations; lookup queries; `issue.ancestors` | I1, I3, I4, I8, I10, I11, I12, I13 (parent) | T2, T11 |
 | A2 — Relationships | `issue.add_dependency`, `issue.remove_dependency`, `issue.link_document`, `issue.unlink_document`, `issue.attach_file`, `issue.detach_file`; `issue.blocker_summary`, `issue.documents`, `document.issues`, `issue.files` | I2, I9, I13 | T1, T3 |
 | A3 — Backlog | `issue.reorder`, `issue.list`; cursor | I5, I6, I7 | T4, T5, T6, T7 |
-| A4 — Platform | `user.lookup` (§6.1), `file.lookup` (§6.2) | I12 | T8 |
-| A5 — UI | Web package (§7), `client_package`; wfe `MarkdownView`; permission display | I14 | UI tests, T7 (time zone display), T12 |
+| A4 — Platform | `user.lookup` (§6.1), `file.lookup` (§6.2), package-level file store (§6.4) | I12 | T8 |
+| A0b — Exact filter | §6.5 codegen fix; A5 depends on it | — | Codegen test of an exact filter on each admitted non-text type |
+| A5 — UI | Web package (§7), `client_package`; wfe `MarkdownView`; permission display; depends on §6.4 and §6.5 | I14 | UI tests, T7 (time zone display), T12 |
 | A6 — Acceptance | `cargo xtask tracker-example-data`; package README (permissions, roles, example data); journeys | all | T9, T10 |
 
 The package layout follows `apps/wamn_inventory`. Each slice works end to end before the next. A4 may run beside A1–A3.
@@ -555,7 +570,8 @@ Only facts a design choice rests on.
 | Column names | A column name that PostgreSQL would need quoted refuses (`crates/codegen/src/generate/validation.rs`). | `sort_order`, not `order` |
 | Default sort | Every model declares `default_sort`; the field is non-null; `id` breaks ties (`crates/codegen/kcl/manifest/manifest.k::Model`). | The sort table in §4.1 |
 | Numbering | Command SQL may not write a field with `number` metadata (`crates/codegen/src/generate/numbering.rs::refuse_supplied_fields`). | `issue.open` calls `sequences::issue::next` |
-| Edit input | `option<option<T>>` separates absent, `null` and a value (`crates/engine/src/operation/json.rs::decode`). | `issue.edit` clears a field with `null` |
+| Edit input | `option<option<T>>` separates absent, `null` and a value (`crates/engine/src/operation/json.rs::decode`). | `issue.edit` clears a field with `null`. The authored path needs §6.3. |
+| Text checks | A CHECK with a quoted value on a text column must be `col IN ('a', ...)` (`crates/codegen/src/generate.rs::model_enum_fields`). | The app name pattern is checked in command code |
 | Held operations | `permission.mine` returns the caller's `admin` flag and held stable references, through the same grant lookup as route authorization (`crates/authentication/src/authorization/store.rs::user_operation_permissions`). | Permission display (§7.2) |
 
 ## 14. Deferred

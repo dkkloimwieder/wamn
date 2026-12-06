@@ -1875,7 +1875,12 @@ fn text_keys_use_string_data_and_operation_contracts() {
     )
     .unwrap();
     let (library, dependencies) = super::sql_layout_tests::guest_library();
-    super::sql_layout_tests::compile_guest_source(&source, &library, &dependencies);
+    super::sql_layout_tests::compile_guest_source(
+        &source,
+        &library,
+        &dependencies,
+        &["--crate-type=lib", "--emit=metadata"],
+    );
 }
 
 #[test]

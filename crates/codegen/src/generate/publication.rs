@@ -271,7 +271,7 @@ fn publish_component_operation(
     let description = &compiled.description;
     let identity = &description.operation.operation;
     let input = input_schema(compiled);
-    let result = result_schema(description, &input);
+    let result = result_schema(compiled);
     let registered = description.operation.visibility == OperationVisibility::Public;
     let published = ComponentOperationDeclaration {
         registered_operation: registered.then(|| identity.clone()),
@@ -308,7 +308,7 @@ fn input_schema(compiled: &CompiledOperation) -> Value {
     if description.input.writable_fields.is_some() {
         return super::routes::route_input_schema(&description.input, &compiled.input_fields);
     }
-    let mut object = object_schema(&compiled.input_fields);
+    let mut object = object_schema(&compiled.input_fields, false);
     if description.operation.lists.is_some() && description.result.is_some() {
         let (path, pointer) = if compiled.request_wrapped {
             ("value.limit", "/properties/value/properties/limit")
@@ -356,11 +356,11 @@ fn page_limit_schema(field: &ContractFieldDeclaration) -> Option<Value> {
     Some(nullable_schema(schema, field.nullable))
 }
 
-fn field_schema(field: &FieldIr) -> Value {
+fn field_schema(field: &FieldIr, all_required: bool) -> Value {
     let mut schema = match field.ty {
-        FieldType::Object => object_schema(&field.children),
+        FieldType::Object => object_schema(&field.children, all_required),
         FieldType::Array => {
-            let mut schema = json!({"type": "array", "items": if let [item] = field.children.as_slice() && item.path == field.path { field_schema(item) } else { object_schema(&field.children) }});
+            let mut schema = json!({"type": "array", "items": if let [item] = field.children.as_slice() && item.path == field.path { field_schema(item, all_required) } else { object_schema(&field.children, all_required) }});
             if let Some(minimum) = field.minimum {
                 schema["minItems"] = json!(minimum);
             }
@@ -389,7 +389,7 @@ fn nullable_schema(mut schema: Value, nullable: bool) -> Value {
     schema
 }
 
-fn object_schema(fields: &[FieldIr]) -> Value {
+fn object_schema(fields: &[FieldIr], all_required: bool) -> Value {
     let mut properties = serde_json::Map::new();
     let mut required = Vec::new();
     for field in fields {
@@ -399,9 +399,9 @@ fn object_schema(fields: &[FieldIr]) -> Value {
             .next()
             .unwrap_or(&field.path)
             .trim_end_matches("[]");
-        let schema = field_schema(field);
+        let schema = field_schema(field, all_required);
         properties.insert(name.to_owned(), schema);
-        if field.required {
+        if all_required || field.required {
             required.push(name);
         }
     }
@@ -447,11 +447,12 @@ fn document_fields(schema: &mut Value, fields: &[FieldIr]) {
     }
 }
 
-fn result_schema(description: &OperationDescription, input: &Value) -> Value {
+fn result_schema(compiled: &CompiledOperation) -> Value {
+    let description = &compiled.description;
     let Some(result) = &description.result else {
-        return input.clone();
+        return object_schema(&compiled.input_fields, true);
     };
-    let row = object_schema(&fields_of(&result.fields));
+    let row = object_schema(&fields_of(&result.fields), true);
     let mut value = match result.class {
         ResultClass::One => row.clone(),
         ResultClass::BoundedList => {
@@ -568,10 +569,7 @@ fn openapi(
                     .iter()
                     .find(|port| port.name == "main")
             })
-            .map_or_else(
-                || result_schema(operation, &input),
-                |port| port.schema.clone(),
-            );
+            .map_or_else(|| result_schema(compiled), |port| port.schema.clone());
         // The attachment and port schemas participate in release identity.
         // Add documentation only to the OpenAPI copies.
         let input_fields = &compiled.input_fields;

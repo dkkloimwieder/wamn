@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize as _;
 use serde::de::value::{Error as ValueError, StrDeserializer};
 use wamn_package::OperationType;
+use wamn_package::local_operation::LocalOperation;
 use wamn_package::manifest::AuthoredManifest;
 use wamn_package::manifest::authored::{AuthoredOperation, FieldLabel};
 use wamn_package::manifest::{
@@ -15,7 +16,7 @@ use wamn_package::manifest::{
     OperationErrorDetailDeclaration, OperationErrorDetailKey, ResultClass, Revision,
 };
 use wamn_scalar::SqlValueType;
-use wit_parser::{Interface, Resolve, Type, TypeDefKind};
+use wit_parser::{Interface, Resolve, Type, TypeDefKind, TypeId};
 
 pub(crate) const DEPS: &str = "component/wit/deps";
 
@@ -23,6 +24,7 @@ pub(crate) const DEPS: &str = "component/wit/deps";
 pub(crate) struct Sources {
     namespace: String,
     groups: BTreeMap<String, PathBuf>,
+    nested_options: BTreeMap<LocalOperation, Vec<String>>,
 }
 
 impl Sources {
@@ -55,7 +57,11 @@ impl Sources {
                 "WIT group {group} needs one authored file"
             );
         }
-        let sources = Self { namespace, groups };
+        let mut sources = Self {
+            namespace,
+            groups,
+            nested_options: BTreeMap::new(),
+        };
         let mut world = Resolve::default();
         if !sources.groups.is_empty() {
             world.push_source(
@@ -93,8 +99,14 @@ impl Sources {
                     candidates.next().is_none(),
                     "more than one KCL operation matches {interface_name}"
                 );
-                read_operation(&world, &world.interfaces[*interface], name, operation)
-                    .with_context(|| format!("read WIT contract for {local}"))?;
+                let nested_options =
+                    read_operation(&world, &world.interfaces[*interface], name, operation)
+                        .with_context(|| format!("read WIT contract for {local}"))?;
+                if !nested_options.is_empty() {
+                    sources
+                        .nested_options
+                        .insert(local.to_owned(), nested_options);
+                }
                 matched.insert(local.to_owned());
             }
         }
@@ -105,6 +117,12 @@ impl Sources {
             );
         }
         Ok(sources)
+    }
+
+    pub(crate) fn nested_options(&self, operation: &LocalOperation) -> &[String] {
+        self.nested_options
+            .get(operation)
+            .map_or(&[], Vec::as_slice)
     }
 
     fn package_line(&self, group: &str, version: &str) -> Result<String> {
@@ -143,7 +161,7 @@ fn read_operation(
     interface: &Interface,
     name: &str,
     operation: &mut AuthoredOperation,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let request = named_type(interface, name, "request").context("missing request type")?;
     let result = named_type(interface, name, "result");
     let event = operation.type_ == OperationType::EventHandler;
@@ -156,21 +174,26 @@ fn read_operation(
     } else {
         named_type(interface, name, "item").context("missing request item")?
     };
-    let input_matches = run.params.iter().any(|param| {
-        param.name == "input"
-            && if event {
-                param.ty == input
-            } else {
-                matches!(definition(world, param.ty), Ok(TypeDefKind::List(ty)) if *ty == input)
-            }
-    });
-    ensure!(
-        input_matches && event == result.is_none(),
-        "run must use the request and result for this operation"
-    );
-    read_input(world, interface, name, operation, request)?;
+    let run_input = run
+        .params
+        .iter()
+        .find(|param| {
+            param.name == "input"
+                && event == result.is_none()
+                && if event {
+                    param.ty == input
+                } else {
+                    matches!(definition(world, param.ty), Ok(TypeDefKind::List(ty)) if *ty == input)
+                }
+        })
+        .context("run must use the request and result for this operation")?;
+    if operation.changes == Some(true) {
+        refuse_changes_nested_options(world, run_input.ty, "input", false, &mut BTreeSet::new())?;
+    }
+    let nested_options = read_input(world, interface, name, operation, request)?;
     read_result(world, interface, name, operation, result)?;
-    read_errors(world, interface, name, operation)
+    read_errors(world, interface, name, operation)?;
+    Ok(nested_options)
 }
 
 pub(crate) fn request_is_wrapped(
@@ -190,7 +213,7 @@ fn read_input(
     name: &str,
     operation: &mut AuthoredOperation,
     request: Type,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let wrapped = request_is_wrapped(operation.type_, operation.idempotent_by.as_ref());
     let prefix = if wrapped { "value." } else { "" };
     let changes = operation.changes == Some(true);
@@ -198,6 +221,7 @@ fn read_input(
     let key = input.key.take();
     let guards = std::mem::take(&mut input.revision_guards);
     let mut request_fields = Vec::new();
+    let mut nested_options = Vec::new();
     if let Some(correlation) = input.request_id.take() {
         let item = named_type(interface, name, "item").context("missing WIT request item")?;
         ensure!(
@@ -219,6 +243,7 @@ fn read_input(
                         world,
                         field.ty,
                         &format!("{prefix}{}", public_name(&field.name)),
+                        Some(&mut nested_options),
                         &mut request_fields,
                     )?;
                 }
@@ -270,7 +295,50 @@ fn read_input(
     }
     input.fields = request_fields;
 
-    Ok(())
+    Ok(nested_options)
+}
+
+fn refuse_changes_nested_options(
+    world: &Resolve,
+    ty: Type,
+    path: &str,
+    in_option: bool,
+    checked: &mut BTreeSet<(TypeId, bool)>,
+) -> Result<()> {
+    let Type::Id(id) = ty else {
+        return Ok(());
+    };
+    if !checked.insert((id, in_option)) {
+        return Ok(());
+    }
+    let mut check = |ty| refuse_changes_nested_options(world, ty, path, false, checked);
+    match &world.types[id].kind {
+        TypeDefKind::Type(ty) => {
+            refuse_changes_nested_options(world, *ty, path, in_option, checked)
+        }
+        TypeDefKind::Option(ty) => {
+            ensure!(
+                !in_option,
+                "WIT input field {path} uses a nested option, which a read with changes cannot bind"
+            );
+            refuse_changes_nested_options(world, *ty, path, true, checked)
+        }
+        TypeDefKind::Record(record) => record.fields.iter().try_for_each(|field| {
+            let path = format!("{path}.{}", public_name(&field.name));
+            refuse_changes_nested_options(world, field.ty, &path, false, checked)
+        }),
+        TypeDefKind::List(ty) | TypeDefKind::FixedLengthList(ty, _) => check(*ty),
+        TypeDefKind::Tuple(tuple) => tuple.types.iter().copied().try_for_each(check),
+        TypeDefKind::Variant(variant) => variant
+            .cases
+            .iter()
+            .filter_map(|case| case.ty)
+            .try_for_each(check),
+        TypeDefKind::Result(result) => result.ok.into_iter().chain(result.err).try_for_each(check),
+        TypeDefKind::Map(key, value) => check(*key).and_then(|()| check(*value)),
+        TypeDefKind::Future(ty) | TypeDefKind::Stream(ty) => ty.iter().copied().try_for_each(check),
+        _ => Ok(()),
+    }
 }
 
 fn read_result(
@@ -310,7 +378,13 @@ fn read_result(
             if changes && field.name == "row-version" {
                 ensure!(field.ty == Type::S64, "changes row-version must be s64");
             } else {
-                read_fields(world, field.ty, &public_name(&field.name), &mut fields)?;
+                read_fields(
+                    world,
+                    field.ty,
+                    &public_name(&field.name),
+                    None,
+                    &mut fields,
+                )?;
             }
         }
         let output = operation.result.take().unwrap_or_default();
@@ -460,18 +534,21 @@ fn read_fields(
     world: &Resolve,
     ty: Type,
     path: &str,
+    nested_options: Option<&mut Vec<String>>,
     fields: &mut Vec<ContractFieldDeclaration>,
 ) -> Result<()> {
-    read_field(world, ty, path, false, fields)
+    read_field(world, ty, path, nested_options, 0, fields)
 }
 
 fn read_field(
     world: &Resolve,
     ty: Type,
     path: &str,
-    nullable: bool,
+    mut nested_options: Option<&mut Vec<String>>,
+    option_depth: u8,
     fields: &mut Vec<ContractFieldDeclaration>,
 ) -> Result<()> {
+    let nullable = option_depth != 0;
     let mut field = contract_field(path, SqlValueType::Text, nullable);
     field.ty = match ty {
         Type::Bool => SqlValueType::Boolean,
@@ -498,12 +575,28 @@ fn read_field(
                 }
                 (Some("json-value"), _) => SqlValueType::Json,
                 (_, TypeDefKind::Type(ty)) => {
-                    return read_field(world, *ty, path, nullable, fields);
+                    return read_field(world, *ty, path, nested_options, option_depth, fields);
                 }
-                (_, TypeDefKind::Option(ty)) => return read_field(world, *ty, path, true, fields),
+                (_, TypeDefKind::Option(ty)) => {
+                    let depth = if nested_options.is_some() {
+                        ensure!(
+                            option_depth < 2,
+                            "WIT input field {path} uses more than two option levels"
+                        );
+                        option_depth + 1
+                    } else {
+                        1
+                    };
+                    return read_field(world, *ty, path, nested_options, depth, fields);
+                }
                 (_, TypeDefKind::List(Type::U8)) => SqlValueType::Bytes,
+                (_, TypeDefKind::List(_) | TypeDefKind::Record(_)) if option_depth == 2 => {
+                    bail!(
+                        "WIT input field {path} uses a nested option, which is supported only on a scalar"
+                    );
+                }
                 (_, TypeDefKind::List(ty)) if !nullable => {
-                    return read_fields(world, *ty, &format!("{path}[]"), fields);
+                    return read_fields(world, *ty, &format!("{path}[]"), nested_options, fields);
                 }
                 (_, TypeDefKind::Record(record)) if !nullable => {
                     for member in &record.fields {
@@ -511,6 +604,7 @@ fn read_field(
                             world,
                             member.ty,
                             &format!("{path}.{}", public_name(&member.name)),
+                            nested_options.as_deref_mut(),
                             fields,
                         )?;
                     }
@@ -529,6 +623,11 @@ fn read_field(
         }
         _ => bail!("unsupported WIT field {path}"),
     };
+    if option_depth == 2
+        && let Some(nested_options) = nested_options
+    {
+        nested_options.push(path.to_owned());
+    }
     fields.push(field);
     Ok(())
 }

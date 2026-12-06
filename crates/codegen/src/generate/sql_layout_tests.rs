@@ -66,9 +66,11 @@ pub(super) fn compile_guest_source(
     source: &Path,
     library: &Path,
     dependencies: &BTreeSet<PathBuf>,
+    mode: &[&str],
 ) {
     let output = std::process::Command::new("rustc")
-        .args(["--edition=2024", "--crate-type=lib", "--emit=metadata"])
+        .arg("--edition=2024")
+        .args(mode)
         .arg("--extern")
         .arg(format!("wamn_guest={}", library.display()))
         .args(dependencies.iter().flat_map(|directory| {
@@ -165,7 +167,12 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
                 let _ = location_lookup::lookup(connection).await;
             }
         "#).unwrap();
-        compile_guest_source(&consumer, &library, &dependencies);
+        compile_guest_source(
+            &consumer,
+            &library,
+            &dependencies,
+            &["--crate-type=lib", "--emit=metadata"],
+        );
     }
     std::fs::remove_dir_all(root).unwrap();
 }
