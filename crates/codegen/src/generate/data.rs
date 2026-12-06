@@ -112,6 +112,7 @@ pub(super) fn emit_model_data(
         let value = facts.validated.declaration.permission.as_str();
         quote!(const #name: &str = #value;)
     });
+    let mut uses_scalar = false;
     let handlers = compiled
         .operations
         .iter()
@@ -119,14 +120,18 @@ pub(super) fn emit_model_data(
             let operation = facts.validated.declaration;
             match action {
                 CrudAction::Get => Ok(emit_get(model_name, &row, table)),
-                CrudAction::Query => emit_query(
-                    model_name,
-                    &model_type,
-                    table,
-                    operation,
-                    default_sort,
-                    compiled.changes,
-                ),
+                CrudAction::Query => {
+                    let (handler, needs_scalar) = emit_query(
+                        model_name,
+                        &model_type,
+                        table,
+                        operation,
+                        default_sort,
+                        compiled.changes,
+                    )?;
+                    uses_scalar = needs_scalar;
+                    Ok(handler)
+                }
                 CrudAction::Create => {
                     emit_create(model_name, &row, table, operation, api, compiled.number)
                 }
@@ -146,23 +151,26 @@ pub(super) fn emit_model_data(
             }
         })
         .collect::<Result<Vec<_>, GenerateError>>()?;
-    let query = compiled.operations.get(&CrudAction::Query).map(|facts| {
-        let scalar = (!facts.validated.declaration.filters.is_empty()).then(|| {
-            quote!(
-                use wamn_guest::data_access::scalar;
-            )
+    let query = compiled
+        .operations
+        .contains_key(&CrudAction::Query)
+        .then(|| {
+            let scalar = uses_scalar.then(|| {
+                quote!(
+                    use wamn_guest::data_access::scalar;
+                )
+            });
+            let changes = compiled.changes.then(|| {
+                quote!(
+                    use wamn_guest::data_access::changes;
+                )
+            });
+            quote! {
+                use wamn_guest::data_access::{Direction, Invalid, Page, cursor};
+                #scalar
+                #changes
+            }
         });
-        let changes = compiled.changes.then(|| {
-            quote!(
-                use wamn_guest::data_access::changes;
-            )
-        });
-        quote! {
-            use wamn_guest::data_access::{Direction, Invalid, Page, cursor};
-            #scalar
-            #changes
-        }
-    });
     let source = quote! {
         #query
         #connection
@@ -495,7 +503,7 @@ fn emit_query(
     operation: &OperationDeclaration,
     default_sort: &SortKey,
     changes: bool,
-) -> Result<TokenStream, GenerateError> {
+) -> Result<(TokenStream, bool), GenerateError> {
     let row_name = if changes {
         changes_record_name(model_type)
     } else {
@@ -508,23 +516,85 @@ fn emit_query(
     let mut members = TokenStream::new();
     let mut binds = TokenStream::new();
     let mut arguments = TokenStream::new();
+    let mut derive_eq = true;
+    let mut uses_scalar = false;
     for filter in &operation.filters {
         let name = rust_ident(&filter.field);
         let parameter = rust_ident(&[&filter.field, "_filter"].concat());
-        let (member, bind) = match filter.match_mode {
-            FilterMatch::Exact | FilterMatch::Contains | FilterMatch::Prefix => (
+        let (member, bind, needs_scalar) = match filter.match_mode {
+            FilterMatch::Exact => {
+                let ty = table.column(&filter.field)?.column_type();
+                let member = request_type(ty);
+                derive_eq &= ty != SqlValueType::Float64;
+                // The SQL predicate casts each JSON array element from text.
+                let encode = match ty {
+                    SqlValueType::Boolean | SqlValueType::Int32 | SqlValueType::Int64 => {
+                        Some(quote! {
+                            write!(encoded, "{value}").expect("write to a string");
+                        })
+                    }
+                    SqlValueType::Float64 => Some(quote! {
+                        if value.is_finite() {
+                            write!(encoded, "{value}").expect("write to a string");
+                        } else if value.is_nan() {
+                            encoded.push_str("NaN");
+                        } else if value.is_sign_negative() {
+                            encoded.push_str("-Infinity");
+                        } else {
+                            encoded.push_str("Infinity");
+                        }
+                    }),
+                    SqlValueType::Bytes => Some(quote! {
+                        encoded.push_str(r"\\x");
+                        for byte in value {
+                            write!(encoded, "{byte:02x}").expect("write to a string");
+                        }
+                    }),
+                    SqlValueType::Text
+                    | SqlValueType::Numeric
+                    | SqlValueType::Timestamptz
+                    | SqlValueType::Uuid => None,
+                    SqlValueType::Json => unreachable!("validation refuses exact JSON filters"),
+                };
+                let needs_scalar = encode.is_none();
+                let bind = encode.map_or_else(
+                    || quote!(input.#name.as_deref().map(scalar::json_list)),
+                    |encode| {
+                        quote!(input.#name.as_deref().map(|values| {
+                            use std::fmt::Write as _;
+                            let mut encoded = String::from("[");
+                            for (index, value) in values.iter().enumerate() {
+                                if index != 0 {
+                                    encoded.push(',');
+                                }
+                                encoded.push('"');
+                                #encode
+                                encoded.push('"');
+                            }
+                            encoded.push(']');
+                            wamn_guest::postgres_statements::Json(encoded)
+                        }))
+                    },
+                );
+                (quote!(Option<Vec<#member>>), bind, needs_scalar)
+            }
+            FilterMatch::Contains | FilterMatch::Prefix => (
                 quote!(Option<Vec<String>>),
                 quote!(input.#name.as_deref().map(scalar::json_list)),
+                true,
             ),
             FilterMatch::IsNull => (
                 quote!(Option<bool>),
                 quote!(input.#name.map(scalar::json_boolean)),
+                true,
             ),
             FilterMatch::Range => (
                 quote!(Option<wamn_guest::data_access::Range>),
                 quote!(input.#name.as_ref().map(|range| scalar::json_range(range.min.as_deref(), range.max.as_deref()))),
+                true,
             ),
         };
+        uses_scalar |= needs_scalar;
         members.extend(quote!(pub #name: #member,));
         binds.extend(quote!(let #parameter = #bind;));
         arguments.extend(quote!(#parameter,));
@@ -584,10 +654,11 @@ fn emit_query(
     let query_doc = format!(" `{model}.query`: one keyset page in the requested sort.");
     let permission = permission_constant(CrudAction::Query);
     let changes = changes.then(|| emit_changes(model, &row, table, &binds, &arguments));
-    Ok(quote! {
+    let eq = derive_eq.then(|| quote!(Eq,));
+    let handler = quote! {
         #range
         #[doc = #input_doc]
-        #[derive(Clone, Debug, Default, Eq, PartialEq)]
+        #[derive(Clone, Debug, Default, #eq PartialEq)]
         pub struct QueryInput {
             #members
             pub sort_field: Option<String>,
@@ -620,7 +691,8 @@ fn emit_query(
             }
         }
         #changes
-    })
+    };
+    Ok((handler, uses_scalar))
 }
 
 /// Emit the page helper and the changes read.

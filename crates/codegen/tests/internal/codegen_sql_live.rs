@@ -55,6 +55,124 @@ fn generated_sql(
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn exact_filters_accept_each_non_text_column_type() -> anyhow::Result<()> {
+    const DATABASE: &str = "exact_filters";
+    let server = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database = server.create_database(DATABASE).await?;
+    let admin = wamn_postgres::pool(database.as_str(), 1).await?;
+    sqlx::raw_sql(
+        r"CREATE TABLE filter_row (
+            id uuid CONSTRAINT filter_row_id_not_null NOT NULL CONSTRAINT filter_row_id_pkey PRIMARY KEY,
+            flag boolean, small_number int4, large_number int8, ratio float8,
+            payload bytea, amount numeric, moment timestamptz, reference uuid
+        );
+        INSERT INTO filter_row VALUES
+            ('00000000-0000-0000-0000-000000000001', true, 42, 9007199254740993, 'Infinity',
+             '\x00ff', 0.123456789012345678901, '2026-12-05T00:00:00Z',
+             '00000000-0000-0000-0000-000000000003'),
+            ('00000000-0000-0000-0000-000000000002', false, 43, 9007199254740992, 1.5,
+             '\x00fe', 0.123456789012345678902, '2026-12-05T00:00:01Z',
+             '00000000-0000-0000-0000-000000000004');
+        INSERT INTO filter_row (id, ratio) VALUES ('00000000-0000-0000-0000-000000000003', 1.25);",
+    )
+    .execute(&admin)
+    .await?;
+    let catalog =
+        crate::catalog::read_catalog_excluding_relations(&admin, &["public"], &[]).await?;
+    let observer = wamn_test_infrastructure::database::observer_url(&server, DATABASE).await?;
+    let package = exact_filter_package(&catalog)?;
+    let consumer = compile_exact_filter_consumer(&package)?;
+    for filter in package.operations["filter_row.query"]
+        .input
+        .filters
+        .as_ref()
+        .unwrap()
+    {
+        let output = std::process::Command::new(consumer.path().join("consumer"))
+            .arg(&filter.field)
+            .env("DATABASE_URL", observer.as_str())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "generated query for {} failed: {}",
+            filter.field,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+fn exact_filter_package(catalog: &CatalogIr) -> anyhow::Result<super::GeneratedPackage> {
+    let table = catalog.table("public", "filter_row").unwrap();
+    let filters = table
+        .columns()
+        .iter()
+        .filter(|column| column.name() != "id")
+        .map(|column| json!({"field": column.name()}))
+        .collect::<Vec<_>>();
+    let manifest = json!({
+        "package": {"id": "fixture", "version": "1.0.0"},
+        "models": {"filter_row": {
+            "schema": "public", "table": "filter_row", "owner": "fixture",
+            "default_sort": {"field": "id", "direction": "ascending"},
+            "audit_log": {"columns": [], "retention": "none"},
+            "operations": {"query": {
+                "permission": "filter_row.query", "result": "page", "filters": filters,
+            }},
+        }},
+        "components": {"fixture": {}}, "connections": {},
+    });
+    Ok(super::generation_fixture::run(catalog, &manifest, &[])?)
+}
+
+// Compile the actual generated adapter and data code for a native consumer.
+fn compile_exact_filter_consumer(
+    package: &super::GeneratedPackage,
+) -> anyhow::Result<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
+    for file in package.files() {
+        let path = root.path().join(file.path());
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, file.bytes())?;
+    }
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wit = repo.join("wit");
+    let source = root.path().join("consumer.rs");
+    std::fs::write(
+        &source,
+        format!(
+            r#"#[path = {:?}]
+            mod database_values;
+            wit_bindgen::generate!({{
+                world: "fixture:generated/generated",
+                path: [{:?}, {:?}, "generated/wit"],
+                generate_all,
+                async: true,
+            }});
+            {}"#,
+            repo.join("crates/plugin/src/operation_sql/values.rs"),
+            wit.join("wamn-node"),
+            wit.join("wamn-postgres"),
+            include_str!("../common/exact_filter_consumer.rs"),
+        ),
+    )?;
+    let (libraries, dependencies) = super::sql_layout_tests::guest_artifacts(&[
+        ("chrono", Some("serde")),
+        ("serde_json", Some("alloc")),
+        ("sqlx", None),
+        ("tokio", Some("macros")),
+        ("uuid", Some("v4")),
+        ("wamn_guest", None),
+        ("wamn_postgres", None),
+        ("wamn_scalar", None),
+        ("wit_bindgen", None),
+    ]);
+    super::sql_layout_tests::compile_guest_source(&source, &libraries, &dependencies, &[]);
+    Ok(root)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn create_returns_database_generated_integer_ids() {
     use wamn_schema::ir::{ColumnGeneration, IdentityMode};
     let server = wamn_test_infrastructure::containers::start_postgres()

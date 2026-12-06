@@ -367,6 +367,7 @@ fn prefix_range_and_is_null_filters_match_their_fields() {
     let ir = catalog_with_columns(&[
         ("note", SqlValueType::Text, true),
         ("weight", SqlValueType::Numeric, false),
+        ("metadata", SqlValueType::Json, true),
     ]);
     let mut modes = manifest();
     let query = &mut modes["models"]["gadget"]["operations"]["query"];
@@ -434,6 +435,7 @@ fn prefix_range_and_is_null_filters_match_their_fields() {
     // A uuid holds no prefix, text has no order a range reads, and a column
     // that is never empty takes no is-null filter.
     for (field, mode) in [
+        ("metadata", "exact"),
         ("stock_id", "prefix"),
         ("status", "prefix"),
         ("part_code", "range"),
@@ -1874,10 +1876,11 @@ fn text_keys_use_string_data_and_operation_contracts() {
     "#,
     )
     .unwrap();
-    let (library, dependencies) = super::sql_layout_tests::guest_library();
+    let (libraries, dependencies) =
+        super::sql_layout_tests::guest_artifacts(&[("wamn_guest", None)]);
     super::sql_layout_tests::compile_guest_source(
         &source,
-        &library,
+        &libraries,
         &dependencies,
         &["--crate-type=lib", "--emit=metadata"],
     );

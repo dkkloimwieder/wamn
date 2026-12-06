@@ -41,6 +41,9 @@ wamn-digest.workspace = true
 [dev-dependencies]
 # The accessor compilation test links this library through rustc.
 wamn-guest = { workspace = true }
+# The native query test compiles the host's SQL value bindings.
+serde_json = { workspace = true, features = ["alloc", "raw_value"] }
+sqlx = { workspace = true, features = ["bigdecimal"] }
 uuid = { workspace = true, features = ["v4"] }
 boon.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

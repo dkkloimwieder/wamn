@@ -132,6 +132,12 @@ pub fn database_admin_url(postgres: &Postgres, database: &str) -> Result<Url> {
 
 /// Open a login that can read stored rows across policies on a private test server.
 pub async fn observer(postgres: &Postgres, database: &str) -> Result<PgConnection> {
+    let url = observer_url(postgres, database).await?;
+    wamn_postgres::connect(url.as_str()).await
+}
+
+/// Create a read-only test login and return its connection URL.
+pub async fn observer_url(postgres: &Postgres, database: &str) -> Result<Url> {
     let password = random_password()?;
     let verifier = postgres_protocol::password::scram_sha_256(password.as_bytes());
     let mut admin =
@@ -152,8 +158,7 @@ pub async fn observer(postgres: &Postgres, database: &str) -> Result<PgConnectio
         .execute(&mut admin)
         .await
         .context("create the read-only test login")?;
-    let url = postgres.database_url(database, &login, &password)?;
-    wamn_postgres::connect(url.as_str()).await
+    postgres.database_url(database, &login, &password)
 }
 
 /// Render chart templates with `helm template` and return the documents.

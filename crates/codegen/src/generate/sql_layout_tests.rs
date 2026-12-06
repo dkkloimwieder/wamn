@@ -3,20 +3,25 @@
 use super::{
     AuthoredSql, GenerationInput, StatementTransactionality, generate_described, sql_corpus,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use wamn_component_policy::PackageManifest;
 
-/// The guest library and the directories of every library Cargo built with it.
+/// The requested libraries and every dependency directory Cargo reports.
 ///
 /// Cargo places each library in a directory of its own, so the test asks
 /// Cargo for the artifacts of the build of this unit test target. That build
 /// is fresh while the test runs, so Cargo only reports the paths.
-pub(super) fn guest_library() -> (PathBuf, BTreeSet<PathBuf>) {
+/// A requested feature distinguishes native dependencies from host build dependencies.
+pub(super) fn guest_artifacts(
+    externs: &[(&str, Option<&str>)],
+) -> (BTreeMap<String, PathBuf>, BTreeSet<PathBuf>) {
     let output =
         std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .args([
                 "test",
+                "--locked",
+                "--offline",
                 "--no-run",
                 "--quiet",
                 "--message-format=json",
@@ -35,7 +40,7 @@ pub(super) fn guest_library() -> (PathBuf, BTreeSet<PathBuf>) {
         "Cargo did not report the test build: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut library = None;
+    let mut libraries = BTreeMap::new();
     let mut directories = BTreeSet::new();
     for line in output.stdout.split(|byte| *byte == b'\n') {
         let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
@@ -44,46 +49,65 @@ pub(super) fn guest_library() -> (PathBuf, BTreeSet<PathBuf>) {
         if message["reason"] != "compiler-artifact" {
             continue;
         }
+        let name = message["target"]["name"].as_str().unwrap();
+        let requested = externs.iter().any(|(dependency, feature)| {
+            *dependency == name
+                && feature.is_none_or(|feature| {
+                    message["features"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|value| value == feature)
+                })
+        });
         for file in message["filenames"].as_array().into_iter().flatten() {
             let path = PathBuf::from(file.as_str().unwrap());
             let extension = path.extension().and_then(|extension| extension.to_str());
             if !matches!(extension, Some("rlib" | "rmeta" | "so")) {
                 continue;
             }
-            if extension == Some("rlib") && message["target"]["name"] == "wamn_guest" {
-                library = Some(path.clone());
-            }
             directories.insert(path.parent().unwrap().to_owned());
+            if extension == Some("rlib") && requested {
+                let previous = libraries.insert(name.to_owned(), path.clone());
+                assert!(
+                    previous.is_none_or(|previous| previous == path),
+                    "Cargo reported two libraries named {name}"
+                );
+            }
         }
     }
-    (
-        library.expect("Cargo built the guest library dependency"),
-        directories,
-    )
+    for (name, _) in externs {
+        assert!(libraries.contains_key(*name), "Cargo did not build {name}");
+    }
+    (libraries, directories)
 }
 
 pub(super) fn compile_guest_source(
     source: &Path,
-    library: &Path,
+    libraries: &BTreeMap<String, PathBuf>,
     dependencies: &BTreeSet<PathBuf>,
-    mode: &[&str],
+    arguments: &[&str],
 ) {
-    let output = std::process::Command::new("rustc")
-        .arg("--edition=2024")
-        .args(mode)
-        .arg("--extern")
-        .arg(format!("wamn_guest={}", library.display()))
-        .args(dependencies.iter().flat_map(|directory| {
-            [
-                "-L".to_owned(),
-                format!("dependency={}", directory.display()),
-            ]
-        }))
-        .arg("--out-dir")
-        .arg(source.parent().unwrap())
-        .arg(source)
-        .output()
-        .unwrap();
+    let root = source.parent().unwrap();
+    let output =
+        std::process::Command::new("rustc")
+            .env("CARGO_MANIFEST_DIR", root)
+            .arg("--edition=2024")
+            .args(arguments)
+            .args(libraries.iter().flat_map(|(name, path)| {
+                ["--extern".to_owned(), format!("{name}={}", path.display())]
+            }))
+            .args(dependencies.iter().flat_map(|directory| {
+                [
+                    "-L".to_owned(),
+                    format!("dependency={}", directory.display()),
+                ]
+            }))
+            .arg("--out-dir")
+            .arg(root)
+            .arg(source)
+            .output()
+            .unwrap();
     assert!(
         output.status.success(),
         "generated guest source did not compile: {}",
@@ -136,7 +160,7 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
     )];
     let transactionality = StatementTransactionality::default();
     let root = std::env::temp_dir().join(format!("wamn-sql-layout-{}", uuid::Uuid::new_v4()));
-    let (library, dependencies) = guest_library();
+    let (libraries, dependencies) = guest_artifacts(&[("wamn_guest", None)]);
     let build = root.join("build");
     let unpacked = root.join("unpacked");
     for (generated_root, authored_root) in [
@@ -169,7 +193,7 @@ fn authored_sql_accessors_compile_in_both_output_layouts() {
         "#).unwrap();
         compile_guest_source(
             &consumer,
-            &library,
+            &libraries,
             &dependencies,
             &["--crate-type=lib", "--emit=metadata"],
         );

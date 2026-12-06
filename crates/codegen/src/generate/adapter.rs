@@ -640,7 +640,7 @@ mod tests {
     use std::{fs, path::PathBuf, process::Command};
 
     use super::super::publication::COMPONENTS;
-    use super::super::sql_layout_tests::{compile_guest_source, guest_library};
+    use super::super::sql_layout_tests::{compile_guest_source, guest_artifacts};
     use super::super::{
         GenerationInput, StatementTransactionality, generate_described, sql_corpus,
     };
@@ -847,8 +847,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let (library, dependencies) = guest_library();
-        compile_guest_source(&source, &library, &dependencies, &["--test"]);
+        let (libraries, dependencies) = guest_artifacts(&[("wamn_guest", None)]);
+        compile_guest_source(&source, &libraries, &dependencies, &["--test"]);
         let output = Command::new(root.path().join("authored_optional_input"))
             .output()
             .unwrap();
