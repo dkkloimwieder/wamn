@@ -175,6 +175,7 @@ On kind, create a registry file with `{"auths":{"localhost:5001":{},"wamn-regist
 If you set `podRegistry`, use that address for the second entry.
 Save the file as `/private/registry-auth.json`.
 On kind, prepare the org namespace and image pull Secret before you create the org.
+For GKE, start at [Google Cloud platform](#google-cloud-platform).
 Set `org` to the org slug.
 If the namespace is new, give Helm ownership when you create it.
 
@@ -212,6 +213,7 @@ Each of the three NATS members has its own 20 GiB JetStream volume and its own 1
 The chart value `global.natsFileStoreBytes` sets a 16 GiB file store limit per member for NATS and identity. [Platform chart](../../deploy/charts/platform/README.md)
 
 On kind, prepare the environment namespace and its Secrets before you create the environment.
+For GKE, start at [Google Cloud platform](#google-cloud-platform).
 Set `org` and `env` to the slugs in `env.yaml`.
 If the namespace is new, give Helm ownership when you create it.
 
@@ -394,15 +396,61 @@ A new platform starts with zero applications. Redeploy each required application
 
 ## Google Cloud platform
 
+This procedure uses project `wamn-dev`, registry `us-central1-docker.pkg.dev/wamn-dev/wamn`, domain `wamn.dev`, and telemetry bucket `gs://wamn-dev-otel`.
+For another installation, use its values in the configuration, commands, and linked tests.
+
 Set up the edge address and certificate. [Edge setup commands](gcp.md#set-up-the-edge-address-and-certificate)
 Provision the GKE cluster and select its administrator context. [Cluster commands](gcp.md#create-the-gke-cluster)
-Copy the GCP values file to `platform-gcp.yaml`. Set the registry, project, zone, domain, and buckets for your installation. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
-Set `registryEgress` to the address ranges and TCP ports your org pods use to reach Artifact Registry.
-Use the chart bundle published to your registry.
+Before the tests, have the owner follow the private DNS setup. [Owner zone commands](gcp.md#private-dns-zones)
+Run the [private DNS and HTTPS tests](gcp.md#test-private-dns-from-the-cluster).
+For the first org and environment, start at step 1. Return here at step 3. [GKE org and environment procedure](gcp.md#fresh-install-procedure)
+
+<a id="gke-platform-values"></a>
+
+On the first install, copy the GCP values file to `platform-gcp.yaml`. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
+On upgrades, keep `platform-gcp.yaml`. Update the mail fields in that file.
+Set `registryEgress` to the restricted address range and port for Artifact Registry on GKE.
+
+```yaml
+registryEgress: [{cidr: 199.36.153.4/30, port: 443}]
+```
+
+Before the first registry pull, select the agent's `CLOUDSDK_CONFIG`. [Agent configuration](gcp.md#who-runs-these-commands)
+Save the Docker configuration to a file. Use the hostname from your published chart reference as the `credHelpers` key.
+The example shows the recorded hostname, `us-central1-docker.pkg.dev`.
+Helm uses the helper to pull the pinned chart with the agent's credentials.
+
+```json
+{"credHelpers":{"us-central1-docker.pkg.dev":"gcloud"}}
+```
+
+Export `HELM_REGISTRY_CONFIG` with the absolute path to that file. Leave `WAMN_REGISTRY_AUTH_FILE` unset.
+Use a published bundle built from a revision that includes commit `86e763fa0`.
+Export `WAMN_RELEASE_CHART` with the published OCI digest reference before either deploy command.
 
 ```bash
-wamn platform deploy platform-gcp.yaml
+export HELM_REGISTRY_CONFIG='/absolute/path/to/docker/config.json'
+export WAMN_RELEASE_CHART='<published OCI digest reference>'
 ```
+
+Install infrastructure first so that it creates the `platform` namespace.
+
+```bash
+wamn platform deploy platform-gcp.yaml --only infrastructure
+```
+
+Run the Resend setup on every deployment. [Resend setup](gcp.md#resend)
+To change an existing key, follow [Rotate the Resend key](gcp.md#rotate-the-resend-key).
+Deploy the platform with those values.
+
+```bash
+wamn platform deploy platform-gcp.yaml --only platform
+```
+
+After platform deployment, run the [identity, image pull, and trace tests](gcp.md#gke-platform-tests).
+On a first install, resume at step 4 only after steps 1 through 3 finish and the tests pass. [GKE org and environment procedure](gcp.md#fresh-install-procedure)
+On an upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
+For the invitation failure and retry, see the [2026-12-06 GKE account](gcp.md#create-an-org-and-environment-on-gke).
 
 The GCP collector uses a persistent queue and exports traces and logs to the telemetry bucket through its direct grants. See [owner input 5](gcp.md#1-owner-inputs).
 The collector applies the same rules on GCP. [Collector URL rules](#collector-url-queries)
@@ -413,7 +461,7 @@ Log objects appear only after a workload sends logs over the OpenTelemetry Proto
 
 On 2026-12-06, the third install of commit `45cecb18d` on cluster `wamn` used only the platform and infrastructure charts.
 The cluster ran GKE `1.36.4-gke.2377003` on three `e2-standard-2` nodes.
-Each node offered 1930m CPU, 6,025 MiB memory, 17.5 GiB ephemeral storage, and space for 110 pods.
+Each node offered 1930m CPU, 6,026 MiB memory, 17.5 GiB ephemeral storage, and space for 110 pods.
 Each row shows the requests from all pods on one node.
 
 | CPU request | Memory request |
@@ -432,6 +480,18 @@ Each node had a 45 GiB boot file system and used 11.1 to 11.4 GiB. Container ima
 The `wamn-pg-1` volume used 10 GiB on `standard-rwo`. Three NATS resolver volumes used 1 GiB each on `standard-rwo`.
 Three NATS JetStream volumes used 20 GiB each on `standard` (`pd-standard`). The collector queue used 1 GiB on `standard`.
 With the boot disks, `pd-balanced` disks used 163 GB of the 200 GB SSD quota. See [owner input 2](gcp.md#1-owner-inputs).
+
+After org and environment creation on 2026-12-06, GKE cluster `wamn` ran on three `e2-standard-2` nodes.
+Each node offered 1930m CPU and 6,026 MiB memory for pods.
+
+| Node | CPU request | Memory request |
+| --- | --- | --- |
+| `gke-wamn-default-pool-f52f7006-9w0k` | 1539m (79 percent) | 2,996 MiB (49 percent) |
+| `gke-wamn-default-pool-f52f7006-kg7x` | 1311m (67 percent) | 2,307 MiB (38 percent) |
+| `gke-wamn-default-pool-f52f7006-tsx1` | 1449m (75 percent) | 2,919 MiB (48 percent) |
+
+The org added one control pod that requested 100m CPU and 256 MiB memory.
+The environment had no projects and ran no pods.
 
 ## Application and schema operations
 
@@ -1008,21 +1068,18 @@ It makes sure of the identity certificate, as it does in kind.
 `wamn-identity serve --settings <path> --password-port <port>` reads one JSON file. The chart renders the issuer, public database connection, envelope provider, and mail mode into that file.
 The chart gives the web proxy access to the password port. Configure it with `identity.passwordPort`, which defaults to 8444.
 Identity accepts a forwarded client IP on that port. The general listener on 8443 uses the socket IP and returns 404 for password requests.
-The pod mounts the database credentials, TLS keys, local wrapping key, and Resend token as files.
-When `identity.authNats.tlsSecret` is set, the chart adds `global.nats.schedulerUrl`, the CA path, and the NATS limits to identity settings.
+The pod mounts the database credentials and TLS keys as files.
+For local encryption, the pod mounts the local wrapping key. If you set `identity.resendSecret`, the pod mounts the Resend key.
+When you set `identity.authNats.tlsSecret`, the chart adds `global.nats.schedulerUrl`, the CA path, and the NATS limits to the identity configuration.
 Identity mounts `ca.crt` from that Secret.
 Identity creates the first session signing key at startup. CloudNativePG manages the issuer login. Identity uses the client certificate and key from `wamn-identity-db-tls`.
 
-Create a Secret in `platform` with an `api-key` entry.
-Set `identity.resendSecret` to that Secret and `identity.resendFrom` to the verified sender in the platform chart.
-Set `identity.inviteUrl` to the org origin, for example `https://acme.wamn.dev`.
-The invitation mail links to `<inviteUrl>/invite#<code>`.
-The reset mail links to `<inviteUrl>/reset#<secret>`.
-If `inviteUrl` is empty, each mail shows the code.
+For Google Cloud mail, use [Resend setup](gcp.md#resend).
 For kind, use the local mail file described in [local access](#local-access-and-owner-invitation).
 
 Use `user.create` to add an org member without sending mail. Use `user.invite` to send an invitation.
-Restart the Deployment after changing the mounted Resend token or sender.
+After you change the Resend sender, deploy the updated platform values.
+The chart puts the sender in the identity ConfigMap. The ConfigMap checksum changes in the pod template, so Kubernetes replaces the identity pods.
 
 Control reads its projected service account token from `/var/run/secrets/wamn-identity/token`.
 The org chart projects the token with audience `wamn-identity`. Identity uses Kubernetes TokenReview through the `wamn-token-reviewer` ClusterRole.

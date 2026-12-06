@@ -31,7 +31,8 @@ If Google Cloud refuses a command, the agent stops and reports the command and t
 The agent never retries with another account.
 Every GCP change requires an owner block that names it.
 
-The owner handles billing, API setup, quotas, IAM grants, secrets, and teardown approval. See [1. Owner inputs](#1-owner-inputs).
+The owner handles billing, API setup, quotas, IAM grants, secrets, and teardown approval.
+An owner block can assign a named change to the agent. See [1. Owner inputs](#1-owner-inputs).
 
 The owner granted the agent these project roles. The agent read their permission lists on 2026-12-06.
 
@@ -55,7 +56,10 @@ Resource policies showed these results for the agent on 2026-12-06.
 - The `wamn-dev-web` bucket grants both roles listed in owner input 9.
 - The `wamn-dev-otel` bucket grants `roles/storage.objectViewer`.
 - The `wamn-dev-tofu-state` bucket grants `roles/storage.objectAdmin`, `roles/storage.objectViewer`, and `roles/storage.legacyBucketReader`.
-- The `wamn-dev-backups` bucket, the `wamn` KMS key ring, and its `etcd` and `oauth-token` keys show no direct grants.
+- Before the 2026-12-06 grants, the `wamn-dev-backups` bucket, the `wamn` KMS key ring, and its `etcd` and `oauth-token` keys showed no direct grants for the agent.
+
+After those grants, the recorded `oauth-token` policy listed direct principals for identity (`platform/identity`) and control (`dkk/wamn-control-dkk`).
+It also listed the older `hosts` namespace grant `principalSet://iam.googleapis.com/projects/540250462877/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/namespace/hosts`.
 
 The agent cannot confirm the grant in owner input 3 because it cannot read the secret's IAM policy.
 
@@ -86,16 +90,69 @@ The owner supplies these external cloud inputs.
 
    The last flag allows a decrease of more than 10 percent in the effective quota.
 
-3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. A teardown keeps the secret and the Secret Manager API because they belong to the project. The owner enables the API, creates the secret, and grants the agent read access to it. Write the key to a file with mode `0600`. The third command removes whitespace because identity refuses a key that contains it (`Resend configuration refused`).
+3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. A teardown keeps the secret and the Secret Manager API because they belong to the project. The owner enables the API, creates the secret, and grants the agent read access to it.
+
+   <a id="prepare-resend-key"></a>
+
+   Define `prepare_resend_key` in each owner or agent shell that handles the key. The function uses Python 3.
+   It trims trailing whitespace and rejects empty keys, remaining whitespace, and keys over 1,024 bytes.
 
    ```bash
-   gcloud services enable secretmanager.googleapis.com --project wamn-dev
-   gcloud secrets create identity-resend --project wamn-dev --replication-policy automatic
-   tr -d '[:space:]' < <file> | gcloud secrets versions add identity-resend --project wamn-dev --data-file=-
-   gcloud secrets add-iam-policy-binding identity-resend --project wamn-dev \
-     --member serviceAccount:wamn-agent@wamn-dev.iam.gserviceaccount.com \
-     --role roles/secretmanager.secretAccessor
+   prepare_resend_key() {
+     python3 -c '
+   import base64
+   import sys
+
+   # Use the same Unicode whitespace as Rust.
+   whitespace = (
+       " \t\n\v\f\r\u0085\u00a0\u1680"
+       "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+       "\u2028\u2029\u202f\u205f\u3000"
+   )
+   try:
+       key = sys.stdin.buffer.read().decode("utf-8").rstrip(whitespace)
+   except UnicodeDecodeError:
+       sys.exit("Resend configuration refused")
+   encoded = key.encode("utf-8")
+   if not encoded or len(encoded) > 1024 or any(char in whitespace for char in key):
+       sys.exit("Resend configuration refused")
+   sys.stdout.buffer.write(base64.b64encode(encoded))
+   '
+   }
    ```
+
+   <a id="upload-resend-key-version"></a>
+
+   Write the key to a private file with mode `0600`. Set `KEY_FILE` to the path to that file.
+   Use `prepare_resend_key` from the preceding step.
+   Define `upload_resend_version` in the owner shell. It uploads a nonempty key and prints the new version number.
+
+   ```bash
+   upload_resend_version() (
+     set +x
+     set -e -o pipefail
+     encoded_key=$(prepare_resend_key < "$KEY_FILE")
+     printf '%s' "$encoded_key" | base64 -d | gcloud secrets versions add identity-resend --project wamn-dev \
+       --data-file=- --format='value(name.basename())'
+   )
+   ```
+
+   Run this block only for initial setup.
+
+   ```bash
+   (
+     set -e
+     gcloud services enable secretmanager.googleapis.com --project wamn-dev
+     gcloud secrets create identity-resend --project wamn-dev --replication-policy automatic
+     upload_resend_version
+     gcloud secrets add-iam-policy-binding identity-resend --project wamn-dev \
+       --member serviceAccount:wamn-agent@wamn-dev.iam.gserviceaccount.com \
+       --role roles/secretmanager.secretAccessor
+   )
+   ```
+
+   If the upload fails after Secret creation, fix the error. Run `upload_resend_version` again.
+   After the upload succeeds, run the IAM grant command. If only the grant fails, retry that command.
 
 4. Workload Identity grants for service accounts and namespaces.
    Workload Identity authenticates Kubernetes workloads to Google Cloud without service-account keys.
@@ -137,32 +194,43 @@ The owner supplies these external cloud inputs.
      --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
    ```
 
-   When you know the org and environment names, apply the grants before any workload uses the key or registry.
-   Set the org and environment names.
-   Grant control and the host access to encrypt and decrypt.
+   Set the org and environment names in each shell that runs these grant commands.
 
    ```bash
-   ORG=<org>
-   ENV=<env>
+   ORG='<org>'
+   ENV='<env>'
    ENV_NAMESPACE="$ORG--$ENV"
-   for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE"
-   do
-     gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
-       --location "$KMS_REGION" --keyring wamn \
-       --member "$POOL/${ACCOUNT%/*}/sa/${ACCOUNT#*/}" \
-       --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
-   done
+   ```
+
+   Under owner block D, the agent ran this command to grant Cloud KMS access to control.
+   If you apply the grant as the owner, omit the agent account flag (`--account`).
+   In the agent shell, set `NUMBER`, `POOL`, `KMS_PROJECT`, and `KMS_REGION` to the values above before you apply the grant.
+
+   ```bash
+   gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+     --location "$KMS_REGION" --keyring wamn --member "$POOL/$ORG/sa/wamn-control-$ORG" \
+     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
    ```
 
    [Cloud KMS key creation](https://docs.cloud.google.com/kms/docs/create-key) and [key permissions](https://docs.cloud.google.com/kms/docs/iam) describe these commands.
 
-   Grant registry read access to the entire org namespace and the entire environment namespace (D, 2026-11-21).
+   The owner grants registry read access to the entire org namespace and the entire environment namespace (D, 2026-11-21).
+   If either grant fails, stop before deployment.
 
    ```bash
    gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
-     --member "$PRINCIPAL_SET/$ORG" --role roles/artifactregistry.reader
+     --member "$PRINCIPAL_SET/$ORG" --role roles/artifactregistry.reader &&
    gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
      --member "$PRINCIPAL_SET/$ENV_NAMESPACE" --role roles/artifactregistry.reader
+   ```
+
+   Before the host first uses the key, grant it Cloud KMS access.
+
+   ```bash
+   gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
+     --location "$KMS_REGION" --keyring wamn --member "$POOL/$ENV_NAMESPACE/sa/wamn-host-$ENV_NAMESPACE" \
+     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
    ```
 
    For another target, use its configured repositories and buckets.
@@ -298,12 +366,14 @@ Enable the GKE metadata server on each node pool for Workload Identity.
 
 For GCP envelope encryption, provision the key in [owner input 4](#1-owner-inputs).
 Enable Private Google Access on the node subnet.
-Pods and nodes must reach Cloud KMS and Artifact Registry through the restricted Google API addresses in `199.36.153.4/30`.
-For these calls, the chart rules allow only that range on TCP port 443.
+The host's Cloud KMS egress rule allows TCP port 443 only in the restricted Google API range `199.36.153.4/30`.
+The host and environment worker registry egress rules allow the same range and port.
+Control also permits public HTTPS. Pod network policies do not govern node image pulls.
 The org installer sets `gcpEncryption` for Cloud KMS, and the platform value `registryEgress` sets the registry range.
 [Org chart inputs](../../crates/platform-install/src/org.rs) and [platform chart values](../../deploy/charts/platform/README.md) describe these rules.
-The policies also allow HTTP to the GKE metadata server.
-[Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe these settings.
+The policies allow control and the host to reach the GKE metadata server over HTTP.
+GKE runs NodeLocal DNSCache, and with provider `gcp`, the org and environment `allow-dns` policies allow traffic to `kube-system` pods with `k8s-app=node-local-dns` on port 53.
+[Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe this configuration.
 
 ```bash
 gcloud compute networks create wamn --project wamn-dev --subnet-mode=custom
@@ -319,21 +389,28 @@ do
 done
 ```
 
-Create two private DNS zones on network `wamn`.
+<a id="private-dns-zones"></a>
+
+The `wamn` network uses two private DNS zones.
 The zone `wamn-kms` serves `cloudkms.googleapis.com`.
 The zone `wamn-registry` serves `pkg.dev` and `*.pkg.dev`.
-The agent reconstructed these commands from the DNS answers below, and the owner made sure that they matched the changes.
+The agent reconstructed these commands from the DNS answers below. The owner must make sure that they match the zones.
+
+As the owner, inspect both zones and their records. Keep matching resources. Run only the commands for missing resources.
 
 ```bash
-gcloud dns managed-zones create wamn-kms --project wamn-dev --visibility=private --networks=wamn \
-  --dns-name=cloudkms.googleapis.com. --description="Cloud KMS through restricted.googleapis.com"
-gcloud dns record-sets create cloudkms.googleapis.com. --project wamn-dev --zone=wamn-kms --type=A --ttl=300 \
-  --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
-gcloud dns managed-zones create wamn-registry --project wamn-dev --visibility=private --networks=wamn \
-  --dns-name=pkg.dev. --description="Artifact Registry through restricted.googleapis.com"
-gcloud dns record-sets create pkg.dev. --project wamn-dev --zone=wamn-registry --type=A --ttl=300 \
-  --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
-gcloud dns record-sets create '*.pkg.dev.' --project wamn-dev --zone=wamn-registry --type=CNAME --ttl=300 --rrdatas=pkg.dev.
+(
+  set -e
+  gcloud dns managed-zones create wamn-kms --project wamn-dev --visibility=private --networks=wamn \
+    --dns-name=cloudkms.googleapis.com. --description="Cloud KMS through restricted.googleapis.com"
+  gcloud dns record-sets create cloudkms.googleapis.com. --project wamn-dev --zone=wamn-kms --type=A --ttl=300 \
+    --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
+  gcloud dns managed-zones create wamn-registry --project wamn-dev --visibility=private --networks=wamn \
+    --dns-name=pkg.dev. --description="Artifact Registry through restricted.googleapis.com"
+  gcloud dns record-sets create pkg.dev. --project wamn-dev --zone=wamn-registry --type=A --ttl=300 \
+    --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
+  gcloud dns record-sets create '*.pkg.dev.' --project wamn-dev --zone=wamn-registry --type=CNAME --ttl=300 --rrdatas=pkg.dev.
+)
 ```
 
 Create the registry. Grant read access to the node service account. Create the buckets.
@@ -422,20 +499,31 @@ gcloud compute networks subnets list --project wamn-dev --network wamn
 ### Test private DNS from the cluster
 
 The agent ran this test on 2026-12-06 in cluster `wamn`.
-Before you apply any change that depends on these zones, run the test with the platform running.
+After you create the cluster, run the DNS and HTTPS tests before you deploy the platform.
 Use the agent credentials above.
 Set and export `KUBECONFIG` for cluster `wamn`.
 Use one temporary pod for the DNS lookups and HTTPS requests.
+Stop if a command fails.
 
 ```bash
 kubectl -n default run restricted-api-test --image=curlimages/curl --restart=Never --rm -i \
   --command -- sh -ec '
-    nslookup cloudkms.googleapis.com.
-    nslookup us-central1-docker.pkg.dev.
-    for url in https://cloudkms.googleapis.com/ https://us-central1-docker.pkg.dev/v2/
+    kms=$(nslookup cloudkms.googleapis.com.)
+    registry=$(nslookup us-central1-docker.pkg.dev.)
+    printf "%s\n" "$kms" "$registry"
+    printf "%s\n" "$registry" | grep -Eq "^us-central1-docker[.]pkg[.]dev[.]?[[:space:]]+canonical name = pkg[.]dev[.]?[[:space:]]*$"
+    expected=$(printf "199.36.153.%s\n" 4 5 6 7)
+    for answer in "$kms" "$registry"
     do
-      curl -sS --max-time 15 -o /dev/null -w "HTTP %{http_code} ssl_verify %{ssl_verify_result} remote %{remote_ip}\n" "$url"
+      addresses=$(printf "%s\n" "$answer" | awk "/^Name:/ {found=1} found && /^Address:/ {print \$2}" | sort -u)
+      test "$addresses" = "$expected"
     done
+    format="HTTP %{http_code} ssl_verify %{ssl_verify_result} remote %{remote_ip}"
+    kms_http=$(curl -sS --max-time 15 -o /dev/null -w "$format" https://cloudkms.googleapis.com/)
+    registry_http=$(curl -sS --max-time 15 -o /dev/null -w "$format" https://us-central1-docker.pkg.dev/v2/)
+    printf "%s\n" "$kms_http" "$registry_http"
+    printf "%s\n" "$kms_http" | grep -Eq "^HTTP 404 ssl_verify 0 remote 199[.]36[.]153[.][4-7]$"
+    printf "%s\n" "$registry_http" | grep -Eq "^HTTP 401 ssl_verify 0 remote 199[.]36[.]153[.][4-7]$"
   '
 ```
 
@@ -445,8 +533,11 @@ The lookup returned `pkg.dev` as the CNAME, or DNS alias, for `us-central1-docke
 The name `pkg.dev` returned the same four addresses.
 The Cloud KMS request returned HTTP 404 from `199.36.153.4`.
 The Artifact Registry request returned HTTP 401 from `199.36.153.7`.
-Both TLS connections reported `ssl_verify 0`, which means that the certificate passed validation.
+Both TLS connections reported `ssl_verify 0`, which means that curl accepted the certificates.
 
+<a id="gke-platform-tests"></a>
+
+After you deploy the platform, run the identity, image pull, and trace tests below.
 Delete one identity pod after you make sure that its Deployment will replace it.
 Leave NATS and the database running.
 If the replacement lands on a node that already holds the image, the kubelet uses the local copy.
@@ -457,46 +548,80 @@ read -r -p 'Identity pod to replace: ' IDENTITY_POD
 kubectl -n platform delete pod "$IDENTITY_POD"
 ```
 
-For a fresh pull, choose a node that holds no image from the repository `wamn`.
-Use the identity image in a temporary pod that runs `--help` on that node.
-The test pod reported `Pulling image` and `Successfully pulled image`.
+Read the identity image reference. List the image references on each node.
 
 ```bash
-kubectl get nodes -o custom-columns='NAME:.metadata.name,IMAGES:.status.images[*].names[*]'
-read -r -p 'Node with no images from repository wamn: ' NODE
 IMAGE=$(kubectl -n platform get deployment identity -o jsonpath='{.spec.template.spec.containers[0].image}')
-kubectl -n default run registry-pull-test --image="$IMAGE" --image-pull-policy=IfNotPresent \
-  --restart=Never --overrides="{\"spec\":{\"nodeName\":\"$NODE\"}}" -- --help
-kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/registry-pull-test --timeout=120s
-kubectl -n default describe pod registry-pull-test
-kubectl -n default delete pod registry-pull-test
+printf '%s\n' "$IMAGE"
+kubectl get nodes -o custom-columns='NAME:.metadata.name,IMAGES:.status.images[*].names[*]'
 ```
 
-Make sure that the replacement identity pod logs `identity listening`.
+If all nodes have that digest, choose an uncached digest from the same Artifact Registry repository as the identity image.
+Use an image that accepts `--help`. Set `IMAGE` to its full digest reference.
+Choose a node that lacks the exact digest in `IMAGE`.
+The test pod reported `Pulling image` and `Successfully pulled image`.
+Require the `Successfully pulled image` event before you delete the test pod.
+
+```bash
+read -r -p 'Node without the test image digest: ' NODE
+kubectl -n default run registry-pull-test --image="$IMAGE" --image-pull-policy=IfNotPresent \
+  --restart=Never --overrides="{\"spec\":{\"nodeName\":\"$NODE\"}}" -- --help &&
+  kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/registry-pull-test --timeout=120s &&
+  kubectl -n default describe pod registry-pull-test | grep -F 'Successfully pulled image' &&
+  kubectl -n default delete pod registry-pull-test
+```
+
+If a failed pull or cache hit leaves the test pod in place, record its events.
+Use `kubectl -n default describe pod registry-pull-test`.
+Delete the test pod with `kubectl -n default delete pod registry-pull-test`. Rerun the test.
+
+Wait for the replacement identity pod to become ready. Make sure that it logs `identity listening`.
 At startup, `IdentityService::connect` calls `nats::start`, which uses Cloud KMS to open the stored NATS keys before identity logs that line.
 [Identity startup](../../services/identity-service/src/lib.rs) and [NATS startup](../../services/identity-service/src/nats.rs) show this sequence.
 
 ```bash
 kubectl -n platform get pods -l app.kubernetes.io/name=wamn-identity -o wide
 read -r -p 'Replacement identity pod: ' REPLACEMENT_POD
-kubectl -n platform wait --for=condition=Ready "pod/$REPLACEMENT_POD" --timeout=120s
-kubectl -n platform logs "$REPLACEMENT_POD"
-kubectl -n platform port-forward service/identity 8443:443
+(
+  set -e -o pipefail
+  kubectl -n platform wait --for=condition=Ready "pod/$REPLACEMENT_POD" --timeout=120s
+  kubectl -n platform logs "$REPLACEMENT_POD" | grep -F 'identity listening'
+  kubectl -n platform port-forward "pod/$REPLACEMENT_POD" 8443:8443
+)
 ```
 
-In a second terminal, send requests to identity through the port forward.
-Allow one minute for the collector to write its batch, a group of traces.
-Make sure that the bucket list shows an object under `traces/` newer than the printed UTC time.
+In a second terminal, export `CLOUDSDK_CONFIG` for the agent. Send requests to identity through the port forward.
+The test requires 100 HTTP 200 responses before it looks for a new trace object.
+After the last response, the test polls for an object newer than the test start for up to three minutes.
+If Google Cloud refuses the listing, stop and report the missing permission.
 
 ```bash
-date -u
-for request in {1..100}
+export CLOUDSDK_CONFIG=$HOME/.config/gcloud-wamn-agent
+(
+  set -e
+  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  printf '%s\n' "$started"
+  for request in {1..100}
+  do
+    status=$(curl -ksS --max-time 15 -o /dev/null -w '%{http_code}' https://localhost:8443/.well-known/jwks.json)
+    test "$status" = 200
+  done
+  timeout 180s bash -s -- "$started" <<'BASH'
+set -e
+started=$1
+while :
 do
-  curl -kfsS -o /dev/null https://localhost:8443/.well-known/jwks.json || break
+  objects=$(gcloud storage ls --long --recursive gs://wamn-dev-otel --project wamn-dev \
+    --account=wamn-agent@wamn-dev.iam.gserviceaccount.com)
+  if printf '%s\n' "$objects" | awk -v started="$started" \
+    '$2 > started && $3 ~ /^gs:\/\/[^/]+\/traces\// {print; found=1} END {exit !found}'
+  then
+    break
+  fi
+  sleep 10
 done
-sleep 60
-gcloud storage ls --long 'gs://wamn-dev-otel/traces/**' --project wamn-dev \
-  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+BASH
+)
 ```
 
 Stop the port forward in the first terminal with Ctrl+C.
@@ -692,11 +817,148 @@ Loopback registries use HTTP.
 [Building](building.md#platform-artifacts) describes artifact production.
 
 [Deployment](deployment.md#local-platform) describes prepared chart deployment, status, access, and cleanup on kind.
-Public ingress, web uploads, telemetry, and production policies still need cloud verification.
+The 2026-12-06 run reached control through the public Gateway. The collector wrote a trace object.
+Web uploads still need cloud testing. Production policies outside this run still need cloud testing.
 Use the prepared chart bundle and the cloud credentials described above.
 
 Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
 The infrastructure chart installs cert-manager.
+
+### Create an org and environment on GKE
+
+Under owner block D, the agent granted Cloud KMS access to control and added the org DNS record.
+
+On 2026-12-06, the agent prepared both namespaces before deploying the local chart bundle.
+The first org attempt ran from an older checkout and installed an older org chart.
+The invitation Job hit a DNS timeout because the network policies dropped traffic to NodeLocal DNSCache. The charts now allow that traffic.
+
+On the second attempt, identity had no mail configuration and returned HTTP 404.
+`wamn org create` returned `Error: Job /apis/batch/v1/namespaces/dkk/jobs/wamn-org-invitation-4s4kq failed`.
+Control logged `identity did not accept the invitation for delivery: 404 Not Found`.
+
+The third attempt succeeded after the platform deploy with mail.
+
+The first `wamn env create --env` run returned `environment has no projects`.
+After the CLI fix, the agent used the same file to create `dkk/prod` with `prod: true`.
+
+#### Fresh install procedure
+
+The owner runs step 1. The agent runs steps 2 through 7.
+
+1. Grant registry read access to `<org>` and `<org>--<env>`. [Owner input 4](#1-owner-inputs)
+2. Set `ORG` to the org name. Grant Cloud KMS access to `<org>/wamn-control-<org>`. [Owner input 4](#1-owner-inputs)
+   Set `EDGE_ADDRESS` to the reserved `wamn-edge` address. [Edge setup commands](#set-up-the-edge-address-and-certificate)
+   Read the A record for `<org>.wamn.dev` with the agent configuration.
+   If the address matches, keep the record. If the record is missing, create it.
+   If the address differs, report the mismatch and stop.
+
+   ```bash
+   (
+     set -e
+     DNS_NAME="$ORG.wamn.dev."
+     current_address=$(gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
+       --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+       --name="$DNS_NAME" --type=A --format='value(rrdatas)')
+     if [ -z "$current_address" ]; then
+       gcloud dns record-sets create "$DNS_NAME" --project wamn-dev --zone=wamn-dev \
+         --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+         --type=A --ttl=300 --rrdatas="$EDGE_ADDRESS"
+     elif [ "$current_address" != "$EDGE_ADDRESS" ]; then
+       printf '%s points to %s. Expected %s.\n' "$DNS_NAME" "$current_address" "$EDGE_ADDRESS" >&2
+       exit 1
+     fi
+   )
+   ```
+
+3. Follow the platform deployment procedure before you create the first org. [Google Cloud platform values](deployment.md#gke-platform-values)
+   Keep the exported `HELM_REGISTRY_CONFIG` for org and environment creation.
+4. Set `ENV` to the environment name. Create both namespaces and give Helm ownership.
+   If a namespace already exists, require both matching Helm release annotations and `app.kubernetes.io/managed-by=Helm`.
+   If a command fails, stop.
+   Omit the `wamn-registry-pull` Secret and the local OAuth key. GCP uses Cloud KMS for OAuth encryption.
+
+   ```bash
+   ENV_NAMESPACE="$ORG--$ENV"
+   (
+     set -e
+     prepare_namespace() {
+       local namespace="$1" release="$2" release_namespace="wamn-helm-$ORG"
+       local existing ownership
+       existing=$(kubectl get namespace "$namespace" --ignore-not-found -o name)
+       if [ -n "$existing" ]; then
+         ownership=$(kubectl get namespace "$namespace" \
+           -o jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}{" "}{.metadata.annotations.meta\.helm\.sh/release-namespace}{" "}{.metadata.labels.app\.kubernetes\.io/managed-by}')
+         if [ "$ownership" != "$release $release_namespace Helm" ]; then
+           printf 'Namespace %s has unexpected Helm ownership. Expected %s/%s with app.kubernetes.io/managed-by=Helm.\n' \
+             "$namespace" "$release_namespace" "$release" >&2
+           return 1
+         fi
+         return 0
+       fi
+       kubectl create -f - <<EOF
+   apiVersion: v1
+   kind: Namespace
+   metadata:
+     name: "$namespace"
+     labels:
+       app.kubernetes.io/managed-by: Helm
+     annotations:
+       meta.helm.sh/release-name: $release
+       meta.helm.sh/release-namespace: $release_namespace
+   EOF
+     }
+     prepare_namespace "$ORG" wamn-org
+     prepare_namespace "$ENV_NAMESPACE" "env-boundary-$ENV"
+   )
+   ```
+
+5. Make sure that `PATH` selects a `wamn` build with the `env create` file fix from commit `254f3d2f3`.
+   Use a release checkout that includes commit `86e763fa0`.
+   Run `wamn` from the repository root of the release checkout.
+   `wamn org create` installs the org chart from `./deploy/charts/org`. [Chart lookup](../../crates/platform-install/src/org_install.rs#L203)
+   Set `ORG` to the prepared org namespace. Set `OWNER_EMAIL` to the owner's email address.
+
+   ```bash
+   wamn org create "$ORG" --owner "$OWNER_EMAIL"
+   ```
+
+   The invitation Job must finish with `Complete`.
+6. Save an environment file such as `env.yaml`.
+   Set `org` and `env` to the names you used to prepare the namespaces. The example uses `dkk` and `prod`.
+   Run `wamn env create --env env.yaml`.
+   `wamn env create` decodes the whole file, then uses `org`, `env`, and `prod`.
+   Keep all other required fields in the file. The command accepts `projects: []`.
+   `wamn env apply` needs at least one project.
+
+   ```yaml
+   org: dkk
+   env: prod
+   prod: true
+   target: cloud
+   revocation_seconds: 60
+   database:
+     instances: 1
+     storage: 2Gi
+     cpu: 200m
+     memory: 256Mi
+   projects: []
+   ```
+
+7. Make sure that the control Deployment in `<org>` shows its pod as ready.
+   In `wamn-helm-<org>`, make sure that Helm lists `wamn-org` and `env-boundary-<env>` as deployed.
+   Use a read-only query for this org and environment. Make sure that `registry.env.prod` matches `prod` in the environment file.
+   In `<org>--<env>`, make sure that the namespace has `wamn.dev/org-name=<org>` and `wamn.dev/env=true`.
+   If `prod` is `true`, make sure that `<org>--<env>` has the `wamn.dev/prod=true` label.
+   Make sure that the ResourceQuota and LimitRange each have the name `wamn-env` in `<org>--<env>`.
+   Make sure that both namespaces have the `default-deny` network policy.
+   Send these requests through the Gateway. Make sure that curl accepts the certificate.
+   Control answers `/api/session` with a JSON `route-not-found` error.
+   The `/` path returns HTTP 404 with an empty body until you upload the UI and the org chart selects its digest. [Platform UI files](deployment.md#platform-ui-files)
+
+   ```bash
+   curl -i "https://$ORG.wamn.dev/api/session"
+   curl -i "https://$ORG.wamn.dev/"
+   ```
 
 ### Inspect the edge Gateway
 
@@ -784,24 +1046,90 @@ Scale the node pools to zero in GKE. The PostgreSQL volume keeps its data.
 ### Application operations
 
 Control sends invitations through `user.invite`. If identity uses local mail, it writes the invitation to its local file.
-For Resend delivery, set `identity.resendSecret` and `identity.resendFrom` in the platform values.
-The named Kubernetes Secret in `platform` must contain the Resend key under `api-key`.
 [Deployment](deployment.md) describes separate application and invitation commands.
 
 See [Recover a lost CDC slot](backup-and-recovery.md#recover-a-lost-cdc-slot).
 
-### Rotate the Resend key
+#### Resend
 
-Write the new Resend key to a private file with mode `0600`.
-Add it as a Secret Manager version:
+On 2026-12-06, the agent streamed `latest` from Secret Manager into `platform/identity-resend` under `api-key`.
+
+Define `prepare_resend_key` in the agent shell. [Key preparation function](#prepare-resend-key)
+After infrastructure creates the `platform` namespace, run this command with the agent configuration.
+If identity already uses Resend, the command reads the Secret name from the identity Deployment.
+The command applies the same key rules to an existing `api-key` and a new key from Secret Manager.
+This command keeps the key out of local files, logs, and shell history.
 
 ```bash
-tr -d '[:space:]' < <file> | gcloud secrets versions add identity-resend --project wamn-dev --data-file=-
+(
+  set +x
+  set -e -o pipefail
+  resend_secret=$(kubectl -n platform get deployment identity --ignore-not-found \
+    -o jsonpath='{.spec.template.spec.volumes[?(@.name=="resend")].secret.secretName}')
+  if [ -z "$resend_secret" ]; then
+    read -r -p 'Kubernetes Secret name for the first Resend setup: ' resend_secret
+  fi
+  test -n "$resend_secret"
+  secret=$(kubectl -n platform get secret "$resend_secret" --ignore-not-found -o name)
+  if [ -z "$secret" ]; then
+    encoded_key=$(gcloud secrets versions access latest --secret=identity-resend \
+      --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --project=wamn-dev \
+      --format='get[private](payload.data)' | tr '_-' '/+' | base64 -d | prepare_resend_key)
+    printf '%s' "$encoded_key" | base64 -d | \
+      kubectl -n platform create secret generic "$resend_secret" --from-file=api-key=/dev/stdin
+  fi
+  encoded_key=$(kubectl -n platform get secret "$resend_secret" -o jsonpath='{.data.api-key}')
+  printf '%s' "$encoded_key" | base64 -d | prepare_resend_key > /dev/null
+  printf 'Use %s for identity.resendSecret.\n' "$resend_secret"
+)
 ```
 
-Update the Kubernetes Secret that `identity.resendSecret` names.
-Restart the identity pods so that each pod reads the new key at startup.
-Keep the old key active until the replacement serves a successful recovery request.
+If the command fails, stop. Before you deploy the platform, set the mail fields under the existing `identity` key in `platform-gcp.yaml`.
+Keep the Secret name that the command prints. The example shows the recorded `resendSecret` value for the first install.
+Keep `oauthEncryption` under `identity` so that identity uses Cloud KMS.
+Set `resendFrom` to your verified Resend sender. The example shows the recorded sender, `noreply@wamn.dev`.
+Set `inviteUrl` to the HTTPS origin of your intended first org. The example shows the recorded value for `dkk`.
+
+```yaml
+  resendSecret: identity-resend
+  resendFrom: noreply@wamn.dev
+  inviteUrl: https://dkk.wamn.dev
+```
+
+Identity uses `inviteUrl` as the base address for invitations and password resets across all orgs (`wamn-der5n.22`).
+After platform deploy, make sure that the `identity-settings` ConfigMap in `platform` shows `resend` as the mail mode.
+
+### Rotate the Resend key
+
+As the owner, create a new Resend key. Set `KEY_FILE` to the private file that contains the new key.
+Define `prepare_resend_key` in the owner shell. [Key preparation function](#prepare-resend-key)
+Define `upload_resend_version` in the owner shell. [Version upload step](#upload-resend-key-version)
+Run `upload_resend_version`. Give the agent the version number it prints.
+
+Define `prepare_resend_key` in the agent shell. [Key preparation function](#prepare-resend-key)
+Use that version to update `data.api-key` in the Secret that the deployed `identity.resendSecret` names.
+
+```bash
+(
+  set +x
+  set -e -o pipefail
+  resend_secret=$(kubectl -n platform get deployment identity \
+    -o jsonpath='{.spec.template.spec.volumes[?(@.name=="resend")].secret.secretName}')
+  test -n "$resend_secret"
+  read -r -p 'New Resend key version number: ' resend_version
+  [[ "$resend_version" =~ ^[1-9][0-9]*$ ]]
+  encoded_key=$(gcloud secrets versions access "$resend_version" --secret=identity-resend \
+    --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --project=wamn-dev \
+    --format='get[private](payload.data)' | tr '_-' '/+' | base64 -d | prepare_resend_key)
+  printf '{"data":{"api-key":"%s"}}\n' "$encoded_key" | \
+    kubectl -n platform patch secret "$resend_secret" --type=merge --patch-file=/dev/stdin
+)
+```
+
+After the Secret update succeeds, restart the identity pods so that each pod reads the new key at startup.
+Wait for the identity rollout to finish. Request password recovery for a known recipient.
+Identity can return HTTP 202 even if mail delivery fails.
+Keep the old key active until the recipient receives the recovery email.
 
 ### Deactivate a project deployment
 
