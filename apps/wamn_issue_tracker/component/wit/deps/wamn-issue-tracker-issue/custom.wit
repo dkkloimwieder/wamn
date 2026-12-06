@@ -1,0 +1,277 @@
+interface open {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record open-request {
+    idempotency-key: string,
+    title: string,
+    type-id: s32,
+    description: option<string>,
+    acceptance-criteria: option<string>,
+    priority-id: option<s32>,
+    assignee-id: option<uuid>,
+    parent-id: option<uuid>,
+    app: option<string>,
+    scheduled-start-at: option<timestamp>,
+    scheduled-end-at: option<timestamp>,
+    actual-start-at: option<timestamp>,
+    actual-end-at: option<timestamp>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record invalid-reference-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant open-error {
+    hierarchy-too-deep,
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    invalid-reference(invalid-reference-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record open-item {
+    request-id: string,
+    input: result<open-request, invalid-input-detail>,
+  }
+
+  record open-result {
+    id: uuid,
+    number: string,
+    row-version: revision,
+  }
+
+  record open-outcome {
+    request-id: string,
+    outcome: result<open-result, open-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<open-item>) -> result<list<open-outcome>, node-error>;
+}
+
+interface edit {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type timestamp = string;
+  type revision = s32;
+
+  record edit-request {
+    idempotency-key: string,
+    id: uuid,
+    expected-row-version: revision,
+    title: option<string>,
+    type-id: option<s32>,
+    priority-id: option<s32>,
+    description: option<string>,
+    acceptance-criteria: option<string>,
+    assignee-id: option<option<uuid>>,
+    parent-id: option<option<uuid>>,
+    app: option<option<string>>,
+    scheduled-start-at: option<option<timestamp>>,
+    scheduled-end-at: option<option<timestamp>>,
+    actual-start-at: option<option<timestamp>>,
+    actual-end-at: option<option<timestamp>>,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record invalid-reference-detail {
+    field: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  variant edit-error {
+    content-required,
+    hierarchy-cycle,
+    hierarchy-too-deep,
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    invalid-reference(invalid-reference-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+  }
+
+  record edit-item {
+    request-id: string,
+    input: result<edit-request, invalid-input-detail>,
+  }
+
+  record edit-result {
+    id: uuid,
+    row-version: revision,
+  }
+
+  record edit-outcome {
+    request-id: string,
+    outcome: result<edit-result, edit-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<edit-item>) -> result<list<edit-outcome>, node-error>;
+}
+
+interface status-change {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+  type revision = s32;
+
+  record status-change-request {
+    idempotency-key: string,
+    id: uuid,
+    expected-row-version: revision,
+    status-id: s32,
+  }
+
+  record idempotency-conflict-detail {
+    field: string,
+  }
+
+  record invalid-input-detail {
+    field: string,
+    minimum: option<string>,
+    maximum: option<string>,
+    observed: option<string>,
+  }
+
+  record invalid-reference-detail {
+    field: string,
+  }
+
+  record not-found-detail {
+    field: string,
+    id: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  record stale-revision-detail {
+    expected-row-version: s32,
+    observed-row-version: s32,
+  }
+
+  variant status-change-error {
+    content-required,
+    idempotency-conflict(idempotency-conflict-detail),
+    internal-error,
+    invalid-input(invalid-input-detail),
+    invalid-reference(invalid-reference-detail),
+    not-found(not-found-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    stale-revision(stale-revision-detail),
+    timeout,
+  }
+
+  record status-change-item {
+    request-id: string,
+    input: result<status-change-request, invalid-input-detail>,
+  }
+
+  record status-change-result {
+    id: uuid,
+    row-version: revision,
+  }
+
+  record status-change-outcome {
+    request-id: string,
+    outcome: result<status-change-result, status-change-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<status-change-item>) -> result<list<status-change-outcome>, node-error>;
+}
+
+interface ancestors {
+  use wamn:node/types@0.2.0.{node-context, node-error};
+
+  type uuid = string;
+
+  record ancestors-request {
+    id: uuid,
+  }
+
+  record invalid-input-detail {
+    field: string,
+  }
+
+  record permission-denied-detail {
+    operation: string,
+  }
+
+  variant ancestors-error {
+    internal-error,
+    invalid-input(invalid-input-detail),
+    permission-denied(permission-denied-detail),
+    retry,
+    timeout,
+  }
+
+  record ancestors-item {
+    input: result<ancestors-request, invalid-input-detail>,
+  }
+
+  record ancestors-row {
+    id: uuid,
+    number: string,
+    title: string,
+  }
+
+  record ancestors-result {
+    rows: list<ancestors-row>,
+  }
+
+  record ancestors-outcome {
+    outcome: result<ancestors-result, ancestors-error>,
+  }
+
+  run: async func(ctx: node-context, input: list<ancestors-item>) -> result<list<ancestors-outcome>, node-error>;
+}
