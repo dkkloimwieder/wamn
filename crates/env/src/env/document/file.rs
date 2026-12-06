@@ -41,7 +41,6 @@ pub struct EnvFile {
     pub database: Database,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub connections: BTreeMap<String, Integration>,
-    #[schemars(length(min = 1))]
     pub projects: Vec<Project>,
 }
 
