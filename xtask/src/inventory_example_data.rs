@@ -4,11 +4,11 @@ use anyhow::{Context as _, bail, ensure};
 use clap::Args as ClapArgs;
 use hyper::Method;
 use serde_json::{Value, json};
-use url::{Host, Url};
-use wamn_digest::canonical_json_sha256;
-use wamn_http_client::HttpClient;
 use wamn_routes::{read_query::encode_read_query, route_path};
 
+use crate::example_data::{App, app_url, example_request_id};
+
+const REQUEST_NAMESPACE: &str = "wamn-inventory-example-data";
 const FACILITY_NUMBER: &str = "WH01";
 const FIRST_ITEM_NUMBER: &str = "ITEM001";
 const SECOND_ITEM_NUMBER: &str = "ITEM002";
@@ -21,22 +21,12 @@ pub(crate) struct Args {
     app_url: String,
 }
 
-struct App<'a> {
-    http: HttpClient,
-    url: &'a str,
-    token: &'a str,
-}
-
 pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
     let url = app_url(&args.app_url)?;
     let token = std::env::var("WAMN_TOKEN")
         .map_err(|_| anyhow::anyhow!("set WAMN_TOKEN to an access token for the inventory app"))?;
     ensure!(!token.trim().is_empty(), "WAMN_TOKEN is empty");
-    let app = App {
-        http: HttpClient::shared()?,
-        url: url.as_str().trim_end_matches('/'),
-        token: &token,
-    };
+    let app = App::new(&url, &token)?;
 
     let facility_status = app.lookup_id("facility_status", "active").await?;
     let location_status = app.lookup_id("location_status", "active").await?;
@@ -84,7 +74,12 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
         "item_id": item_id, "item_revision_id": item_revision_id, "location_id": location_id,
         "type_id": inventory_type, "status_id": inventory_status, "quantity": quantity,
     });
-    let request_id = example_request_id(app.url, OPEN, &[FACILITY_NUMBER, "opening_balance"]);
+    let request_id = example_request_id(
+        REQUEST_NAMESPACE,
+        app.url(),
+        OPEN,
+        &[FACILITY_NUMBER, "opening_balance"],
+    );
     let opening = json!({
         "request_id": request_id,
         "value": {
@@ -102,40 +97,6 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     println!("Posted transaction {transaction} for inventory {}", numbers.join(", "));
     Ok(())
-}
-
-fn example_request_id(url: &str, path: &str, record: &[&str]) -> String {
-    let identity = json!(["wamn-inventory-example-data", url, path, record]);
-    let hash = canonical_json_sha256(&identity);
-    let bytes = *hash.as_bytes().first_chunk::<16>().expect("SHA-256 has 32 bytes");
-    uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
-}
-
-fn app_url(input: &str) -> anyhow::Result<Url> {
-    let url = Url::parse(input).context("parse --app-url")?;
-    ensure!(
-        url.path().trim_end_matches('/').ends_with("/api")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "--app-url must name an application API base"
-    );
-    // The local kind ingress serves CLI calls on HTTP under wamn.localhost.
-    let local = match url.host() {
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        Some(Host::Domain(domain)) => {
-            let domain = domain.strip_suffix('.').unwrap_or(domain);
-            domain == "localhost" || domain.ends_with(".localhost")
-        }
-        None => false,
-    };
-    ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && local),
-        "--app-url requires HTTPS outside loopback and localhost"
-    );
-    Ok(url)
 }
 
 impl App<'_> {
@@ -165,9 +126,14 @@ impl App<'_> {
         }
     }
 
-    async fn create(&self, model: &str, record: &[&str], mut fields: Value) -> anyhow::Result<Value> {
+    async fn create(
+        &self,
+        model: &str,
+        record: &[&str],
+        mut fields: Value,
+    ) -> anyhow::Result<Value> {
         let route = route_path("", model, "create");
-        let id = example_request_id(self.url, &route, record);
+        let id = example_request_id(REQUEST_NAMESPACE, self.url(), &route, record);
         fields["request_id"] = json!(id);
         fields["idempotency_key"] = json!(id);
         fields["id"] = json!(id);
@@ -175,48 +141,29 @@ impl App<'_> {
         ensure!(row["id"].is_string(), "{route} did not return an ID");
         Ok(row["id"].take())
     }
-
-    async fn call(&self, method: Method, path: &str, input: Option<Value>) -> anyhow::Result<Value> {
-        let route = path.split('?').next().unwrap_or(path);
-        let request = self.http.request(method, format!("{}{path}", self.url)).bearer_auth(self.token);
-        let request = match input {
-            Some(input) => request.json(&[input]),
-            None => request,
-        };
-        let mut response = request.send().await.with_context(|| format!("call {route}"))?;
-        let status = response.status();
-        ensure!(status.is_success(), "{route} returned HTTP {status}");
-
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.with_context(|| format!("read {route} response"))? {
-            ensure!(body.len() + chunk.len() <= 1024 * 1024, "{route} response exceeds 1 MiB");
-            body.extend_from_slice(&chunk);
-        }
-        let [mut answer]: [Value; 1] = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("{route} did not return one response element"))?;
-        if answer["error"]["code"] == "unique_violation" {
-            bail!("{route} refused a duplicate value");
-        }
-        answer.as_object_mut().and_then(|answer| answer.remove("value"))
-            .with_context(|| format!("{route} refused the request or returned no value"))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{app_url, example_request_id};
+    use super::{REQUEST_NAMESPACE, app_url, example_request_id};
 
     #[test]
     fn example_request_ids_are_stable_and_scoped_to_target_route_and_record() {
         let url = "https://stock.example/project/stock/api";
         let path = "/location/create";
         let record = ["WH01", "A01"];
-        let first = example_request_id(url, path, &record);
-        assert_eq!(first, example_request_id(url, path, &record));
+        let key = |url: &str, path: &str, record: &[&str]| {
+            example_request_id(REQUEST_NAMESPACE, url, path, record)
+        };
+        let first = key(url, path, &record);
+        assert_eq!(first, key(url, path, &record));
         assert!(uuid::Uuid::parse_str(&first).is_ok());
-        assert_ne!(first, example_request_id("https://other.example/project/stock/api", path, &record));
-        assert_ne!(first, example_request_id(url, "/other/create", &record));
-        assert_ne!(first, example_request_id(url, path, &["WH01", "A02"]));
+        assert_ne!(
+            first,
+            key("https://other.example/project/stock/api", path, &record)
+        );
+        assert_ne!(first, key(url, "/other/create", &record));
+        assert_ne!(first, key(url, path, &["WH01", "A02"]));
     }
 
     #[test]

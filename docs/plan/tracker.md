@@ -502,7 +502,7 @@ The tracker is the first application with a web client, so two steps are new for
 | T7 | A milestone issue lists its blockers and counts them; closing a milestone or a parent leaves open work in the work views; a date entered in one time zone shows the same instant, with its zone named, in another. |
 | T8 | A `tracker-editor` finds another user by name, assigns, and uses Assign to me; assignment grants nothing; an inactive assignee shows by name. |
 | T9 | Concurrent edits, relationship changes, reorders and same-key retries keep their contracts; a refused command changes nothing; a comment edit never conflicts with an issue edit; a reorder never makes an edit stale. |
-| T10 | The §11 example runs end to end as a journey through the routes. The deployed UI is checked by hand against the same example. |
+| T10 | The §11 example runs end to end as a journey through the routes. The deployed UI is checked by hand against the same example. On kind, step 4 of §11 is left out: kind has no file store (bead wamn-rj158). The manual UI check includes step 4. |
 | T11 | Content and request bounds and permissions hold on generated and authored paths. |
 | T12 | A `tracker-reader` sees no command actions; a direct command call by that user is refused; granting the command and reloading `permission.mine` shows it. |
 
@@ -540,7 +540,7 @@ flowchart TD
 1. The planner refines the feature, links the specification, writes task acceptance criteria and orders the work. The implementation task is ready but blocked until the schema task is done.
 2. The schema task completes; implementation enters Ready to start. The implementer assigns it, starts it and moves it to review with code and test links in comments.
 3. Review finds the depletion defect. The reviewer opens a bug and makes it a blocker of the verification task, which keeps its status with the blocker visible.
-4. The reviewer attaches a screenshot of the defect to the bug; another user downloads it.
+4. The reviewer attaches a screenshot of the defect to the bug; another user downloads it (not on kind; see T10).
 5. Fix and verification are accepted. The feature shows its completed children and is accepted explicitly. The Inventory MVP milestone shows which blockers remain open; when both features are done it enters Ready to start and is closed.
 
 ## 12. Implementation slices

@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, timeout, timeout_at};
 use wamn_build_output::COMPILED_MANIFEST_NAME;
-use wamn_http_client::{HttpClient, HttpResponse, Protocols, Schemes};
+use wamn_http_client::{HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::wire::{
     PASSWORD_ENROLL_PATH, PASSWORD_RENEW_PATH, PASSWORD_SESSION_PATH, SessionResponse,
@@ -417,18 +417,15 @@ impl App {
     pub async fn prepare(source: &Path, app: &str) -> anyhow::Result<Self> {
         let env = Org::create().await?.apply(app).await?;
         env.deploy(source, app).await?;
-        let org = &env.org;
-        let outputs = &org.cluster.outputs;
-        let host = env.public_host()?;
-        let mount = name::app_mount(&env.triple.project, &app.parse()?);
-        let (caller, bearer) =
-            prepare_caller(org, &env.triple, &env.file, source, &env.app_api_url(app)?).await?;
-        let routes = Routes {
-            endpoint: format!("http://{}{mount}api", outputs.web_address),
-            host,
-            bearer,
-            client: HttpClient::builder(Duration::from_secs(60)).build()?,
-        };
+        let (caller, bearer) = prepare_caller(
+            &env.org,
+            &env.triple,
+            &env.file,
+            source,
+            &env.app_api_url(app)?,
+        )
+        .await?;
+        let routes = Routes::for_app(&env, app, bearer)?;
         Ok(Self {
             routes,
             caller,

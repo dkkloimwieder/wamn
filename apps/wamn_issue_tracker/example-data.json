@@ -1,0 +1,98 @@
+{
+  "app": "inventory",
+  "issues": [
+    {
+      "key": "milestone",
+      "type": "milestone",
+      "title": "Inventory MVP",
+      "description": "Deliver the first inventory operations.",
+      "acceptance_criteria": "Accept the open and adjustment features.",
+      "ready": true
+    },
+    {
+      "key": "epic",
+      "type": "epic",
+      "title": "Inventory operations",
+      "description": "Track opening balances and quantity changes.",
+      "acceptance_criteria": "Users can open and adjust inventory and read the resulting history."
+    },
+    {
+      "key": "opening",
+      "type": "feature",
+      "parent": "epic",
+      "title": "Open inventory",
+      "description": "Create stock at a location with an opening quantity.",
+      "acceptance_criteria": "Opening stock records its quantity, location, and reason."
+    },
+    {
+      "key": "adjustment",
+      "type": "feature",
+      "parent": "epic",
+      "title": "Adjust inventory",
+      "description": "Set a new stock quantity and handle depletion.",
+      "acceptance_criteria": "Adjustments record the quantity change. Zero stock gets the depleted status."
+    },
+    {
+      "key": "schema",
+      "type": "task",
+      "parent": "epic",
+      "title": "Establish schema and seeds",
+      "description": "Add the schema and reference data that both features use.",
+      "acceptance_criteria": "A fresh install creates the stock tables and seeds valid statuses and reasons.",
+      "ready": true
+    },
+    {
+      "key": "implementation",
+      "type": "task",
+      "parent": "adjustment",
+      "title": "Implement adjustment",
+      "description": "Implement the adjustment command after the schema is ready.",
+      "acceptance_criteria": "The command records the change and applies the depletion rule in one transaction.",
+      "ready": true
+    },
+    {
+      "key": "verification",
+      "type": "task",
+      "parent": "adjustment",
+      "title": "Verify adjustment journey",
+      "description": "Exercise adjustment through the application routes.",
+      "acceptance_criteria": "Read back the new quantity, depleted status, and history after an adjustment to zero.",
+      "ready": true
+    },
+    {
+      "key": "bug",
+      "type": "bug",
+      "parent": "adjustment",
+      "title": "Depleted inventory keeps the wrong status",
+      "description": "Review found that adjusting stock to zero leaves it active.",
+      "acceptance_criteria": "An adjustment to zero records the correct depleted status."
+    }
+  ],
+  "documents": [
+    {
+      "id": "01a23933-6800-7f57-ac2f-30fe6bb4b48f",
+      "title": "Identity and master data",
+      "body": "Define stock identity, items, locations, and reference values.",
+      "issues": ["opening", "schema"]
+    },
+    {
+      "id": "01a23933-6800-7424-bb65-ff317c9f591b",
+      "title": "Inventory command contracts",
+      "body": "Specify the inputs, outcomes, and refusals for stock commands.",
+      "issues": ["adjustment", "implementation"]
+    },
+    {
+      "id": "01a23933-6800-7a3d-9ee9-49b1c5bc7212",
+      "title": "History and verification",
+      "body": "Read the change history after each stock command.",
+      "issues": ["verification"]
+    }
+  ],
+  "blocks": {
+    "schema": ["implementation"],
+    "implementation": ["verification"],
+    "bug": ["verification"],
+    "opening": ["milestone"],
+    "adjustment": ["milestone"]
+  }
+}
