@@ -272,7 +272,7 @@ The system database stores each environment's NATS limits in `registry.env`.
 The defaults are 64 connections, 2,000 consumers per stream, 10,000 subscriptions per connection, and 1 MiB per message.
 Each project adds room for two streams and reserves 512 MiB on each member.
 It also increases the account's JetStream storage limit by 512 MiB times the number of members.
-Identity refuses storage increases that would exceed the platform limit.
+Identity refuses requests that raise the account's storage limit above the platform limit.
 
 Use the system database's administrative connection to update the `nats_*` columns.
 Bind the provisioning actor in the same transaction so that PostgreSQL can record the edit.
@@ -394,7 +394,8 @@ A new platform starts with zero applications. Redeploy each required application
 
 ## Google Cloud platform
 
-Provision the GKE cluster and select its administrator context. [Google Cloud prerequisites](gcp.md#cloud-credentials-and-prerequisites)
+Set up the edge address and certificate. [Edge setup commands](gcp.md#set-up-the-edge-address-and-certificate)
+Provision the GKE cluster and select its administrator context. [Cluster commands](gcp.md#create-the-gke-cluster)
 Copy the GCP values file to `platform-gcp.yaml`. Set the registry, project, zone, domain, and buckets for your installation. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
 Set `registryEgress` to the address ranges and TCP ports your org pods use to reach Artifact Registry.
 Use the chart bundle published to your registry.
@@ -403,8 +404,30 @@ Use the chart bundle published to your registry.
 wamn platform deploy platform-gcp.yaml
 ```
 
-The GCP collector uses its workload identity to export traces and logs to the telemetry bucket. It uses a persistent queue.
+The GCP collector uses a persistent queue and needs telemetry bucket access to export traces and logs. See the observed startup failure in [owner input 5](gcp.md#1-owner-inputs).
 The collector applies the same rules on GCP. [Collector URL rules](#collector-url-queries)
+
+On 2026-12-06, the third install of commit `45cecb18d` on cluster `wamn` used only the platform and infrastructure charts.
+The cluster ran GKE `1.36.4-gke.2377003` on three `e2-standard-2` nodes.
+Each node offered 1930m CPU, 6,025 MiB memory, 17.5 GiB ephemeral storage, and space for 110 pods.
+Each row shows the requests from all pods on one node.
+
+| CPU request | Memory request |
+| --- | --- |
+| 1539m (79 percent) | 2,996 MiB (49 percent) |
+| 1261m (65 percent) | 2,275 MiB (37 percent) |
+| 1399m (72 percent) | 2,695 MiB (44 percent) |
+
+The 41 GKE system pods in `kube-system`, `gke-managed-*`, and `gmp-system` requested 2,001m CPU and 3,877 MiB memory in total.
+The largest per-node system requests included `anetd` (200m, 200 MiB), `fluentbit` (105m, 230 MiB), and `gke-metadata-server` (100m, 100 MiB).
+`kube-dns` requested 110m CPU and 115 MiB memory on each of two nodes.
+WAMN platform and infrastructure pods requested 2,180m CPU and 3,984 MiB memory in total.
+The three nodes had about 1,590m CPU and 10,100 MiB memory available for more requests.
+
+Each node had a 45 GiB boot file system and used 11.1 to 11.4 GiB. Container images accounted for 4.6 to 4.8 GiB per node.
+The `wamn-pg-1` volume used 10 GiB on `standard-rwo`. Three NATS resolver volumes used 1 GiB each on `standard-rwo`.
+Three NATS JetStream volumes used 20 GiB each on `standard` (`pd-standard`). The collector queue used 1 GiB on `standard`.
+With the boot disks, `pd-balanced` disks used 163 GB of the 200 GB SSD quota. See [owner input 2](gcp.md#1-owner-inputs).
 
 ## Application and schema operations
 
@@ -969,13 +992,10 @@ Every other page reaches that prefix's `index.html`, including `/`, `/invite`, `
 
 ## Google Cloud edge
 
-On Google Cloud, the HTTPS ingress sends traffic through a network endpoint group to the Rust HTTP Service on port 80.
-TLS stays at ingress. A cluster ingress uses the serving certificate that cert-manager owns.
-The infrastructure chart installs a default TLS ingress controller on non-GCP clusters.
+The Google Cloud edge uses a GKE Gateway. [Gateway commands](gcp.md#inspect-the-edge-gateway)
+On non-GCP clusters, the infrastructure chart installs the default ingress controller. The ingress terminates TLS with the serving certificate from cert-manager.
 The Rust front owns response headers and proxies password requests to identity over HTTPS.
-The CDN caches only what the origin marks as cacheable.
-Set `neg: true` in the edge values. The edge Service then carries the annotation that makes GKE create the network endpoint group.
-The chart renders Kubernetes resources. Edge egress stays open on GCP so that the proxy can reach its web bucket. [Google Cloud prerequisites](gcp.md#cloud-credentials-and-prerequisites)
+Edge egress stays open on GCP so that the proxy can reach its web bucket.
 The edge keeps `/api` for native file requests and removes it for other API requests.
 It makes sure of the identity certificate, as it does in kind.
 

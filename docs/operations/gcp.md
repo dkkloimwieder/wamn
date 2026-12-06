@@ -3,36 +3,56 @@
 This page describes cloud prerequisites and operations for project `wamn-dev`.
 See [the deployment boundary](#4-platform-deployment-boundary) before deployment.
 
-Set these variables before each command on this page.
+Set these variables before you run commands as the agent.
 
 ```bash
 export CLOUDSDK_CONFIG=$HOME/.config/gcloud-wamn-agent
+export GOOGLE_APPLICATION_CREDENTIALS="$CLOUDSDK_CONFIG/application_default_credentials.json"
 export KUBECONFIG=$HOME/.kube/wamn-dev
 ```
 
 ## Cloud credentials and prerequisites
-
-The operator maintains the gcloud login in `CLOUDSDK_CONFIG`.
-Keep these variables set for `gcloud` and `kubectl` reads and writes.
-Keep the operator's default gcloud and Kubernetes files separate from the agent files above.
 
 Use the project, zone, and cluster name in the GCP values file when you get cluster credentials. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
 Install `gke-gcloud-auth-plugin` on the deployment host so kubectl can use the gcloud login.
 
 ## Who runs these commands
 
-The agent uses the account in [owner input 1](#1-owner-inputs) and follows the [cloud credential setup](#cloud-credentials-and-prerequisites).
-The agent can run read-only `gcloud` and `kubectl` commands with its own scoped permissions.
+The agent uses only the `CLOUDSDK_CONFIG` directory and `KUBECONFIG` file shown above. It never uses the owner's gcloud configuration or kubeconfig.
+The agent passes `--account=wamn-agent@wamn-dev.iam.gserviceaccount.com` and `--project=wamn-dev` on every `gcloud` command.
+The agent prints the output of this command first. If the list shows any other account, the agent stops.
+
+```bash
+gcloud auth list --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --project=wamn-dev
+```
+
+The agent never acts as another service account. It never uses `--impersonate-service-account` or key files.
+If Google Cloud refuses a command, the agent stops and reports the command and the missing permission.
+The agent never retries with another account.
 Every GCP change requires an owner block that names it.
 
 The owner handles billing, API setup, quotas, IAM grants, secrets, and teardown approval. See [1. Owner inputs](#1-owner-inputs).
 
-The owner reads project-level roles. The agent cannot read the project IAM policy. The Cloud Resource Manager API is disabled in `wamn-dev`.
+The owner granted the agent these project roles. The agent read their permission lists on 2026-12-06.
+
+- `roles/artifactregistry.writer`
+- `roles/certificatemanager.editor`
+- `roles/cloudbuild.builds.editor`
+- `roles/cloudkms.admin`
+- `roles/compute.instanceAdmin.v1`
+- `roles/compute.loadBalancerAdmin`
+- `roles/container.admin`
+- `roles/container.viewer`
+- `roles/iam.serviceAccountUser`
+- `roles/logging.viewer`
+
+The owner also granted `wamnAgentIam`, `wamnAgentSaCreate`, and `wamnAgentTofuRead`.
+The agent cannot read the permission lists for these custom roles or the project IAM policy.
 
 Resource policies showed these results for the agent on 2026-12-06.
 
 - The Cloud DNS zone `wamn-dev` grants `roles/dns.admin`.
-- The `wamn-dev-web` bucket grants both roles listed in owner input 10.
+- The `wamn-dev-web` bucket grants both roles listed in owner input 9.
 - The `wamn-dev-otel` bucket grants `roles/storage.objectViewer`.
 - The `wamn-dev-tofu-state` bucket grants `roles/storage.objectAdmin`, `roles/storage.objectViewer`, and `roles/storage.legacyBucketReader`.
 - The `wamn-dev-backups` bucket, the `wamn` KMS key ring, and its `etcd` and `oauth-token` keys show no direct grants.
@@ -49,14 +69,22 @@ The agent cannot list buckets, quota preferences, Pub/Sub topics, secrets, or cu
 
 The owner supplies these external cloud inputs.
 
-1. The agent identity. `CLOUDSDK_CONFIG` holds the login of `wamn-agent@wamn-dev.iam.gserviceaccount.com` and application default credentials, which `wamn web upload` reads. `KUBECONFIG` names a file of the agent's own. Cluster access must use that dedicated file.
-2. The SSD quota. The quota preference `wamn-ssd-us-central1` sets `SSD_TOTAL_GB` in `us-central1` to 200, not 0. The PostgreSQL volume is `premium-rwo` (pd-balanced), which counts against it. A teardown keeps the preference, because it is a project quota. If the preference is missing, the owner sets it again:
+1. The agent identity. `CLOUDSDK_CONFIG` holds the login of `wamn-agent@wamn-dev.iam.gserviceaccount.com`.
+   `wamn web upload` reads the credentials file that `GOOGLE_APPLICATION_CREDENTIALS` names.
+   `KUBECONFIG` names the agent's dedicated file for cluster access.
+2. The SSD quota. The quota preference `wamn-ssd-us-central1` sets `SSD_TOTAL_GB` in `us-central1` to 200.
+   The platform chart sets `standard` for the NATS JetStream data volumes and the GCP collector queue.
+   Other volumes use the cluster default, `standard-rwo` (`pd-balanced`). The `wamn-pg-1` volume uses that default.
+   A teardown keeps the project quota preference.
+   If the preference is missing, the owner sets it again.
 
    ```bash
-   gcloud beta quotas preferences create wamn-ssd-us-central1 --project wamn-dev \
+   gcloud beta quotas preferences create --preference-id=wamn-ssd-us-central1 --project wamn-dev \
      --service compute.googleapis.com --quota-id SSD-TOTAL-GB-per-project-region \
-     --dimensions region=us-central1 --preferred-value 200
+     --dimensions region=us-central1 --preferred-value 200 --allow-high-percentage-quota-decrease
    ```
+
+   The last flag allows a decrease of more than 10 percent in the effective quota.
 
 3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. A teardown keeps the secret and the Secret Manager API because they belong to the project. The owner enables the API, creates the secret, and grants the agent read access to it. Write the key to a file with mode `0600`. The third command removes whitespace because identity refuses a key that contains it (`Resend configuration refused`).
 
@@ -75,17 +103,16 @@ The owner supplies these external cloud inputs.
    The org chart creates `<org>/wamn-control-<org>`.
    The environment chart creates `<org>--<env>/wamn-host-<org>--<env>` for the shared host group.
    The environment and project Jobs use `<org>--<env>/wamn-env` and `<org>--<env>/<coordinate>-operation`, respectively.
-   These grants require the environment accounts to exist. The current `wamn env create` command supports kind.
+   Once the namespace and service account names are known, the owner can apply the org and environment grants before the workloads start. The current `wamn env create` command supports kind.
    Use the project operation ServiceAccount name in the environment namespace, with the `-operation` suffix removed, as the coordinate.
 
-   Set these values for one configured target before you grant access:
+   Use project number `540250462877` for `wamn-dev`.
+   The `gcloud projects describe wamn-dev --project wamn-dev --format 'value(projectNumber)'` command needs the Cloud Resource Manager API.
+   The API is disabled in `wamn-dev`. To use the lookup, enable the API first.
+   Set the project number and the Workload Identity pool prefix before you grant access.
 
    ```bash
-   NUMBER=$(gcloud projects describe wamn-dev --format 'value(projectNumber)')
-   ORG=<org>
-   ENV=<env>
-   ENV_NAMESPACE="$ORG--$ENV"
-   COORDINATE=<project-coordinate>
+   NUMBER=540250462877
    POOL="principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns"
    ```
 
@@ -102,13 +129,25 @@ The owner supplies these external cloud inputs.
      --keyring wamn --purpose encryption
    ```
 
-   Grant encrypt and decrypt access on this key to control, the host, and identity.
-   Apply the identity grant before you deploy the platform.
-   Apply the control and host grants before they use the key.
+   Grant identity access to encrypt and decrypt before you deploy the platform.
    Control saves and reads credentials and OAuth state. The host reads credentials and refreshes tokens. Identity saves and reads signing keys.
 
    ```bash
-   for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE" platform/identity
+   gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
+     --location "$KMS_REGION" --keyring wamn --member "$POOL/platform/sa/identity" \
+     --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
+   ```
+
+   When the org and environment targets are known, apply their grants before the workloads first use the key or registry.
+   Set the target values.
+   Grant control and the host access to encrypt and decrypt.
+
+   ```bash
+   ORG=<org>
+   ENV=<env>
+   ENV_NAMESPACE="$ORG--$ENV"
+   COORDINATE=<project-coordinate>
+   for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE"
    do
      gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
        --location "$KMS_REGION" --keyring wamn \
@@ -133,10 +172,11 @@ The owner supplies these external cloud inputs.
    For another target, use its configured repositories and buckets.
    These direct grants need no Google service account or `iam.gke.io` annotation.
    A teardown keeps the grants because IAM owns them.
-   The project number of `wamn-dev` is 540250462877.
    [GKE workload authentication](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity) describes the direct principal format.
 
-5. The telemetry bucket and its writer. The bucket `wamn-dev-otel` deletes an object 30 days after it lands. The Google service account `wamn-otel` writes to it and reads its metadata, because the collector exporter reads the bucket at start (`storage.buckets.get`). The Kubernetes service account `platform/otel-collector` acts as `wamn-otel`. A teardown keeps all three, because they are a bucket and IAM:
+5. The telemetry bucket and its writer. The bucket `wamn-dev-otel` deletes an object 30 days after upload.
+   The Google service account `wamn-otel` needs permission to write objects and read bucket metadata (`storage.buckets.get`).
+   A teardown keeps the bucket, Google service account, and IAM grants.
 
    ```bash
    echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}' > /tmp/otel-lifecycle.json
@@ -152,6 +192,16 @@ The owner supplies these external cloud inputs.
      --role roles/iam.workloadIdentityUser --member "serviceAccount:wamn-dev.svc.id.goog[platform/otel-collector]"
    ```
 
+   The platform chart leaves `iam.gke.io/gcp-service-account` unset on `platform/otel-collector`.
+   The collector runs without the `wamn-otel` identity.
+   On 2026-12-06, the collector failed at startup with this error for `wamn-dev-otel`.
+
+   ```text
+   Error 403: Caller does not have storage.buckets.get access to the Google Cloud Storage bucket
+   ```
+
+   The collector Deployment caused the platform release to fail. Bead `wamn-der5n.13` tracks the fix.
+
 6. The approval of the teardown of section 3. The teardown deletes every database.
 
 7. The cost guard state bucket `gs://wamn-dev-tofu-state` in `us-central1`.
@@ -166,11 +216,11 @@ The owner supplies these external cloud inputs.
 8. Read access to `gcp.buckets.web` for the Rust edge.
    The edge chart renders the Kubernetes service account `hosts/wamn-edge`.
    Grant that account `roles/storage.objectViewer` on the web bucket through Workload Identity.
-   If the grant is missing, the owner runs these commands.
+   Set `NUMBER` as in owner input 4. If you use the project number lookup, enable the Cloud Resource Manager API first.
+   If the grant is missing, the owner runs this command.
 
    ```bash
-   NUMBER=$(gcloud projects describe wamn-dev --format 'value(projectNumber)')
-   gcloud storage buckets add-iam-policy-binding gs://wamn-dev-web \
+   gcloud storage buckets add-iam-policy-binding gs://wamn-dev-web --project wamn-dev \
      --member "principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns/hosts/sa/wamn-edge" \
      --role roles/storage.objectViewer
    ```
@@ -178,44 +228,46 @@ The owner supplies these external cloud inputs.
    For another project, use its project number, `gcp.projectId`, and `gcp.buckets.web`.
    The direct grant uses the Kubernetes service account identity. [GKE workload authentication](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity)
 
-9. The firewall rule for edge health probes. It allows TCP port 8080 from `35.191.0.0/16` and `130.211.0.0/22` to the cluster nodes.
+9. Read and create access to `gcp.buckets.web` for web uploads.
+   The uploader reads the completion index and existing objects before it writes.
+   The agent runs `wamn web upload`. Control operation Jobs do not upload web artifacts.
+   Grant the agent both roles.
 
-10. Read and create access to `gcp.buckets.web` for web uploads.
-    The uploader reads the completion index and existing objects before it writes.
-    The agent runs `wamn web upload`. Control operation Jobs do not upload web artifacts.
-    Grant the agent both roles:
-
-    ```bash
-    for ROLE in roles/storage.objectViewer roles/storage.objectCreator
-    do
-      gcloud storage buckets add-iam-policy-binding gs://wamn-dev-web \
-        --member serviceAccount:wamn-agent@wamn-dev.iam.gserviceaccount.com --role "$ROLE"
-    done
-    ```
+   ```bash
+   for ROLE in roles/storage.objectViewer roles/storage.objectCreator
+   do
+     gcloud storage buckets add-iam-policy-binding gs://wamn-dev-web --project wamn-dev \
+       --member serviceAccount:wamn-agent@wamn-dev.iam.gserviceaccount.com --role "$ROLE"
+   done
+   ```
 
 Cloud artifact production uses these owner inputs and never creates their grants or budget. If an input is missing, the cloud operation fails.
 
 ## 2. Project resources
 
-The teardown keeps these project resources. The owner sets them up once.
+The teardown keeps these project resources. Set them up once.
 
 - The APIs, quotas, and daily guard that sets every pool to zero nodes at 03:00 New York time.
 - The direct `roles/storage.objectViewer` grant on `gs://wamn-dev-web` for `hosts/wamn-edge` (owner input 8).
+- The Google service accounts `wamn-edge` and `wamn-blob`. The display name of `wamn-blob` is `wamn host blob store`.
+  The charts and deployment docs show no consumer for either Google service account.
+- The `wamn` KMS key ring and its keys `oauth-token` and `etcd`. See owner input 4 for `oauth-token` use. The charts name no consumer for `etcd`.
 - The cost guard `wamn-guard` acts once when a budget message crosses a threshold. At 50 percent it only logs, at 90 percent it sets every pool to 0 nodes, and at 100 percent it unlinks billing. It keeps the last threshold of the month in `gs://wamn-dev-tofu-state/guard/state.json`. The first message of a new month resets it.
 - The Artifact Registry repository configured by the target holds platform images and product artifacts.
   The layout is `<registry>/wamn/{packages,components,releases}`.
   In `wamn-dev`, the registry is `us-central1-docker.pkg.dev/wamn-dev/wamn`.
-  The separate `wamn-kind` repository expires tags after seven days for local test artifacts.
-  The repositories were set up with immutable tags. Replacing a package tag requires a registry that permits tag updates.
+  The `wamn` repository permits tag updates. The `wamn-kind` repository uses immutable tags.
+  Its `delete-older-than-7-days` cleanup policy sets action `DELETE`, age older than 7 days, and tag state `ANY`.
+  Cloud Functions created `gcf-artifacts` for the guard function image.
 - The buckets `wamn-dev-web` and `wamn-dev-backups`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
 - The Cloud DNS zone `wamn-dev` and its records.
-- The registry grants for worker accounts and the web bucket grants for the agent (owner inputs 4 and 10).
-- The firewall rule that permits ingress traffic to the Rust web front on TCP port 8080.
+- The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
+- The registry grants for worker accounts and the web bucket grants for the agent (owner inputs 4 and 9).
 
-Run every command as the project owner, with `--project wamn-dev`. The default project of the gcloud configuration can be another project, so a command without `--project` acts on the wrong one.
+Run the following project setup commands as the owner. Pass `--project wamn-dev` to select the project.
 
-Enable the APIs:
+Enable the APIs. Project IAM bindings need the Cloud Resource Manager API.
 
 ```bash
 gcloud services enable --project wamn-dev \
@@ -223,7 +275,8 @@ gcloud services enable --project wamn-dev \
   artifactregistry.googleapis.com iam.googleapis.com cloudquotas.googleapis.com \
   billingbudgets.googleapis.com cloudbilling.googleapis.com pubsub.googleapis.com \
   cloudfunctions.googleapis.com run.googleapis.com cloudbuild.googleapis.com \
-  eventarc.googleapis.com cloudscheduler.googleapis.com logging.googleapis.com
+  eventarc.googleapis.com cloudscheduler.googleapis.com logging.googleapis.com \
+  dns.googleapis.com certificatemanager.googleapis.com cloudresourcemanager.googleapis.com
 ```
 
 Set the quota caps. Google refuses a decrease of more than 10 percent without `--allow-high-percentage-quota-decrease`. Owner input 2 sets the SSD quota:
@@ -248,10 +301,13 @@ Make the network and the node service account.
 GKE uses `wamn-nodes` to [pull container images](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), including Job images.
 Enable the GKE metadata server on each node pool for Workload Identity.
 
-For GCP envelope encryption, provision the key and grants in [Owner inputs](#1-owner-inputs).
+For GCP envelope encryption, provision the key in [owner input 4](#1-owner-inputs).
 Enable Private Google Access on the node subnet.
 Configure private DNS so that `cloudkms.googleapis.com` resolves to the restricted Google API addresses in `199.36.153.4/30`.
-The control and host network policies allow HTTPS to those addresses and HTTP to the GKE metadata server.
+On 2026-12-06, lookups inside cluster `wamn` in project `wamn-dev` returned public addresses for `cloudkms.googleapis.com` and `us-central1-docker.pkg.dev`.
+Private DNS was inactive for those names.
+The KMS egress rule allows HTTPS only to `199.36.153.4/30`. The public KMS address falls outside that rule.
+Separate registry rules allow traffic to configured Artifact Registry destinations. The policies also allow HTTP to the GKE metadata server.
 [Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe these settings.
 
 ```bash
@@ -266,22 +322,15 @@ for role in roles/logging.logWriter roles/monitoring.metricWriter
 do
   gcloud projects add-iam-policy-binding wamn-dev --member=serviceAccount:$NSA --role=$role --condition=None
 done
-gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
-  --member serviceAccount:$NSA --role roles/artifactregistry.reader
 ```
 
-Create the firewall rule for edge health probes (owner input 9).
-
-```bash
-gcloud compute firewall-rules create wamn-edge-health-probe --project wamn-dev --network wamn --direction INGRESS \
-  --allow tcp:8080 --source-ranges 35.191.0.0/16,130.211.0.0/22
-```
-
-Create the registry and the buckets.
+Create the registry. Grant read access to the node service account. Create the buckets.
 
 ```bash
 gcloud artifacts repositories create wamn --project wamn-dev --location us-central1 \
   --repository-format=docker --description="wamn images and OCI artifacts"
+gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
+  --member serviceAccount:$NSA --role roles/artifactregistry.reader
 gcloud storage buckets create gs://wamn-dev-web --project wamn-dev \
   --location us-central1 --uniform-bucket-level-access
 gcloud storage buckets create gs://wamn-dev-backups --project wamn-dev \
@@ -290,7 +339,7 @@ gcloud storage buckets create gs://wamn-dev-backups --project wamn-dev \
 
 If the owner applies the file bucket policy, it aborts incomplete multipart uploads after one day. [File bucket policy](../../deploy/gcp/file-bucket-lifecycle.json)
 
-Apply the registry and web bucket grants in owner inputs 4, 8, and 10.
+Apply the agent's web upload grant in owner input 9.
 
 Make the cost guard. The source is in `deploy/gcp/guard`, and its `config.json` names the project, the zone, the cluster and the state bucket. Run its test first:
 
@@ -358,56 +407,181 @@ gcloud storage buckets list --project wamn-dev --format="value(name)"
 gcloud compute networks subnets list --project wamn-dev --network wamn
 ```
 
+### Set up the edge address and certificate
+
+The agent runs the commands in this subsection and the next. [Who runs these commands](#who-runs-these-commands)
+
+Run each create command only if its resource is missing.
+If DNS authorization `wamn-dev` is missing, create it.
+
+```bash
+gcloud certificate-manager dns-authorizations create wamn-dev --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --domain=wamn.dev
+```
+
+Read the DNS authorization before you change DNS records.
+
+```bash
+DNS_RECORD=$(gcloud certificate-manager dns-authorizations describe wamn-dev --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --format='value(dnsResourceRecord.name,dnsResourceRecord.type,dnsResourceRecord.data)')
+read -r RECORD_NAME RECORD_TYPE RECORD_DATA <<< "$DNS_RECORD"
+```
+
+Keep the `_acme-challenge.wamn.dev.` CNAME that matches the authorization. Certificate Manager uses it to renew the certificate. [DNS authorization](https://docs.cloud.google.com/certificate-manager/docs/domain-authorization)
+If the returned DNS record is missing, publish it.
+
+```bash
+gcloud dns record-sets create "$RECORD_NAME" --project wamn-dev --zone=wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --type="$RECORD_TYPE" --ttl=300 --rrdatas="$RECORD_DATA"
+```
+
+On 2026-12-06, the agent did a one-time cleanup of old A records for `control.wamn.dev.`, `receiving.wamn.dev.`, and `wms.wamn.dev.`.
+The agent also removed the old `_acme-challenge_<suffix>` CNAME in that cleanup.
+
+Reserve the global IPv4 address and save it for the control DNS record.
+
+```bash
+gcloud compute addresses create wamn-edge --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --global --ip-version=IPV4
+EDGE_ADDRESS=$(gcloud compute addresses describe wamn-edge --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --global --format='value(address)')
+```
+
+Create the certificate and map. Add one map entry for `wamn.dev` and one for `*.wamn.dev`.
+
+```bash
+gcloud certificate-manager certificates create wamn-edge --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --domains='wamn.dev,*.wamn.dev' --dns-authorizations=wamn-dev
+gcloud certificate-manager maps create wamn-edge --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud certificate-manager maps entries create apex --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --map=wamn-edge --hostname=wamn.dev --certificates=wamn-edge
+gcloud certificate-manager maps entries create wildcard --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --map=wamn-edge --hostname='*.wamn.dev' --certificates=wamn-edge
+```
+
+Compare the address in the current `control.wamn.dev.` A record with `$EDGE_ADDRESS`.
+
+```bash
+gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --name=control.wamn.dev. --type=A --format='value(rrdatas)'
+```
+
+If the A record is missing, create it.
+
+```bash
+gcloud dns record-sets create control.wamn.dev. --project wamn-dev --zone=wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --type=A --ttl=300 --rrdatas="$EDGE_ADDRESS"
+```
+
+If the A record differs from `$EDGE_ADDRESS`, update it. [Cloud DNS update](https://docs.cloud.google.com/sdk/gcloud/reference/dns/record-sets/update)
+
+```bash
+gcloud dns record-sets update control.wamn.dev. --project wamn-dev --zone=wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --type=A --rrdatas="$EDGE_ADDRESS"
+```
+
+Run this command until `managed.state` shows `ACTIVE`.
+On 2026-12-06, the certificate became active in about 25 minutes.
+
+```bash
+gcloud certificate-manager certificates describe wamn-edge --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --format='yaml(managed.state,sanDnsnames)'
+```
+
+### Create the GKE cluster
+
+Create the cluster and load its credentials into the selected kubeconfig.
+
+```bash
+gcloud container clusters create wamn --project wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --release-channel=regular --network=wamn --subnetwork=wamn-us-central1 \
+  --enable-ip-alias --cluster-secondary-range-name=pods --services-secondary-range-name=services \
+  --workload-pool=wamn-dev.svc.id.goog --workload-metadata=GKE_METADATA \
+  --service-account=wamn-nodes@wamn-dev.iam.gserviceaccount.com \
+  --num-nodes=3 --machine-type=e2-standard-2 --disk-type=pd-balanced --disk-size=50 \
+  --gateway-api=standard --enable-dataplane-v2 --no-enable-autoscaling
+gcloud container clusters get-credentials wamn --project wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+```
+
+After GKE creates the cluster, the owner grants access to identity, the collector, and the edge before platform deployment. [Owner inputs 4, 5, and 8](#1-owner-inputs)
+
+On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measurements](deployment.md#google-cloud-platform)
+
+### Owner cleanup
+
+These cleanup items are pending. The agent left the resources in place.
+
+- Firewall rule `wamn-edge-health-check`.
+- VM `wamn-bench-client` (`TERMINATED`) and its 30 GB `pd-standard` disk.
+- Network `default` and its SSH and RDP firewall rules.
+
 ## 3. Teardown
 
 Get the owner's approval before teardown because it deletes `wamn` and all of its databases.
 Keep the project resources from sections 1 and 2.
 
-List the disks. Write down the names of the `pvc-*` disks of the cluster.
+Before teardown, record the exact backing disk for each target claim in the `wamn` context. [GKE disk identifiers](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/persistent-volumes/preexisting-pd)
+For a bound claim with `DISK_ID`, record the disk project, zone, and name from that identifier.
+For an older zonal volume with `DISK_NAME`, read the zone from the persistent volume's node affinity.
 
 ```bash
-gcloud compute disks list --project wamn-dev --format="table(name,sizeGb,users.basename(),description)"
-gcloud container clusters delete wamn --project wamn-dev --zone us-central1-a --quiet
-gcloud container clusters list --project wamn-dev
-gcloud compute disks list --project wamn-dev --format="table(name,sizeGb,users.basename(),description)"
+kubectl --context=gke_wamn-dev_us-central1-a_wamn get pv \
+  -o custom-columns='NAMESPACE:.spec.claimRef.namespace,CLAIM:.spec.claimRef.name,VOLUME:.metadata.name,PHASE:.status.phase,DISK_ID:.spec.csi.volumeHandle,DISK_NAME:.spec.gcePersistentDisk.pdName'
+```
+
+Record the load balancer resource names from the Gateway.
+Record the edge network endpoint group from the backend health output. [Inspect the edge Gateway](#inspect-the-edge-gateway)
+Delete the Gateway while the cluster still runs. Then delete the HTTPRoute and Service.
+GKE keeps the network endpoint group while the Service exists. [Prevent leaked network endpoint groups](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/standalone-neg#preventing_leaked_negs)
+
+```bash
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts delete gateway wamn-edge
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts delete httproute wamn-edge
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts delete service wamn-edge
+```
+
+Wait until the forwarding rule and edge network endpoint group for `wamn-edge` disappear from the lists below.
+Make sure that the other load balancer resources for the Gateway also disappear.
+If this teardown removes the last Gateway that uses the health-check firewall rule, wait for that rule to disappear. [GKE firewall rules](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/firewall-rules)
+
+```bash
+gcloud compute forwarding-rules list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud compute network-endpoint-groups list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud compute target-https-proxies list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud compute url-maps list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud compute backend-services list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud compute health-checks list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+gcloud compute firewall-rules list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+```
+
+After the Gateway resources disappear, delete the cluster. List the remaining clusters.
+
+```bash
+gcloud container clusters delete wamn --project wamn-dev --zone us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --quiet
+gcloud container clusters list --project wamn-dev --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
 ```
 
 The disks for `wamn-pg-1`, the data and resolver volumes of each `wamn-nats` member, and `otel-collector-queue` stay after the delete.
-The collector's [volume claim](../../deploy/charts/platform/values-gcp.yaml) requests `1Gi`.
-Delete each one by name, one command for each disk:
+See the recorded volume sizes in [Google Cloud platform](deployment.md#google-cloud-platform).
+Delete only the recorded disks in `wamn-dev`.
+Before each command, set `DISK_NAME` and `DISK_ZONE` to that disk's recorded name and zone.
 
 ```bash
-gcloud compute disks delete <pvc disk name> --project wamn-dev --zone us-central1-a --quiet
-```
-
-If the network endpoint group `wamn-edge` remains after cluster deletion, delete it by name.
-
-```bash
-gcloud compute network-endpoint-groups delete wamn-edge --zone us-central1-a --project wamn-dev --quiet
-```
-
-Last, make sure that no load balancer resource remains.
-Any load balancer resource left in the project can continue to incur charges.
-Each line must show an empty list.
-The check lists Certificate Manager resources only if its API is enabled.
-
-```bash
-(
-  certificate_manager_api=$(gcloud services list --enabled --project wamn-dev \
-    --filter='config.name=certificatemanager.googleapis.com' --format='value(config.name)') || exit $?
-  resources=("compute forwarding-rules" "compute target-https-proxies" "compute url-maps"
-    "compute backend-services" "compute health-checks" "compute addresses"
-    "compute network-endpoint-groups")
-  if [[ -n "$certificate_manager_api" ]]; then
-    resources+=("certificate-manager certificates" "certificate-manager maps"
-      "certificate-manager dns-authorizations")
-  fi
-  for entry in "${resources[@]}"; do
-    read -r group resource <<< "$entry"
-    names=$(gcloud "$group" "$resource" list --project wamn-dev --format='value(name)') || exit $?
-    printf '%s: %s\n' "$entry" "$names"
-  done
-)
+gcloud compute disks delete "$DISK_NAME" --project wamn-dev --zone "$DISK_ZONE" \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --quiet
 ```
 
 ## 4. Platform deployment boundary
@@ -426,8 +600,77 @@ Public ingress, web uploads, telemetry, and production policies still need cloud
 Use the prepared chart bundle and the cloud credentials described above.
 
 Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
-The infrastructure chart installs cert-manager. The platform chart creates the edge Service with an annotation.
-GKE uses the annotation to create the `wamn-edge` network endpoint group, which lists the endpoints that serve edge traffic.
+The infrastructure chart installs cert-manager.
+
+### Inspect the edge Gateway
+
+The platform chart creates the Gateway, HTTPRoute, and HealthCheckPolicy. Each uses the name `wamn-edge` in `hosts`.
+The Gateway uses class `gke-l7-global-external-managed`. It selects `wamn-edge` with address type `NamedAddress`.
+Its `networking.gke.io/certmap` annotation selects the `wamn-edge` Certificate Manager map.
+Its only listener uses HTTPS on port 443.
+The HTTPRoute sends requests to Service `wamn-edge` on port 80.
+The HealthCheckPolicy probes `/healthz` over HTTP on port 8080.
+
+The GKE Gateway controller creates the load balancer resources and the health-check firewall rule.
+It generates prefixes and suffixes for resource names. Read the current names from these Gateway annotations.
+
+- `networking.gke.io/forwarding-rules`
+- `networking.gke.io/target-https-proxies`
+- `networking.gke.io/url-maps`
+- `networking.gke.io/backend-services`
+- `networking.gke.io/health-checks`
+- `networking.gke.io/firewalls`
+
+The controller created these example resources after the third install of commit `45cecb18d` on cluster `wamn` on 2026-12-06.
+
+- Forwarding rule `gkegw1-90tb-hosts-wamn-edge-wnhh9iixbw9o` serves `8.232.7.22` on port 443 only.
+- The target HTTPS proxy and URL map both use `gkegw1-90tb-hosts-wamn-edge-k3qxvj3xjl1i`.
+- The edge backend service and health check both use `gkegw1-90tb-hosts-wamn-edge-80-sq7nlb9m630y`.
+- GKE uses `gkegw1-90tb-hosts-gw-serve404-80-fold5q4pdppk` and `gkegw1-90tb-hosts-gw-serve500-80-e6usnhduo0xb` for its default responses. Each name identifies a backend service and its health check.
+- Network endpoint group `k8s1-3584efc0-hosts-wamn-edge-80-5043646c` is in `us-central1-a`.
+- Health-check firewall rule `gkegw1-90tb-l7-wamn-global` allows TCP on all ports in network `wamn` from `130.211.0.0/22` and `35.191.0.0/16`.
+
+```bash
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get gateway wamn-edge -o wide
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts describe gateway wamn-edge
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get httproute wamn-edge -o yaml
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get healthcheckpolicy wamn-edge -o yaml
+```
+
+Make sure that the Gateway shows `PROGRAMMED` as `True` and that `ADDRESS` matches the reserved `wamn-edge` address.
+Make sure that the route shows `Accepted` and `ResolvedRefs` as `True` in `status.parents[].conditions`.
+Make sure that the HealthCheckPolicy targets the edge Service and uses the probe above.
+Read the edge backend name from this Gateway's `networking.gke.io/backend-services` annotation. The health output identifies the network endpoint group.
+
+```bash
+BACKEND_SERVICE=$(kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get gateway wamn-edge \
+  -o jsonpath='{.metadata.annotations.networking\.gke\.io/backend-services}' |
+  grep -oE '[a-z0-9-]+-hosts-wamn-edge-80-[a-z0-9-]+')
+gcloud compute backend-services get-health "$BACKEND_SERVICE" --global --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+EDGE_ADDRESS=$(kubectl --context=gke_wamn-dev_us-central1-a_wamn -n hosts get gateway wamn-edge \
+  -o jsonpath='{.status.addresses[0].value}')
+gcloud compute forwarding-rules list --global --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --filter="IPAddress=$EDGE_ADDRESS" --format='table(name,portRange,ports)'
+curl -sv https://control.wamn.dev/ -o /dev/null
+```
+
+Expect `healthState` to show `HEALTHY`. On 2026-12-06, the edge backend had one endpoint on port 8080.
+Expect curl to verify the certificate for `control.wamn.dev`. The certificate covers `wamn.dev` and `*.wamn.dev`.
+Before you upload the platform UI, expect `https://control.wamn.dev/` to return HTTP/2 404 with edge response headers.
+Make sure that the forwarding rule from the Gateway annotation lists port 443 only. [Google Front End ports](https://docs.cloud.google.com/load-balancing/docs/https/request-distribution#open_ports)
+On 2026-12-06, the port 80 TCP connection reached the Google front end. Curl exited with code 52 and printed `Empty reply from server`.
+
+### CloudNativePG webhook on GKE
+
+The first install on 2026-12-06 failed with `failed calling webhook "mcluster.cnpg.io": ... dial tcp <pod>:9443: i/o timeout`.
+GKE sends control plane calls to webhooks through `konnectivity-agent` pods in `kube-system`. The webhook sees the pod as the source. The pod label is `k8s-app=konnectivity-agent`. [GKE troubleshooting](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/kubectl)
+
+At the time, `allow-api-server-to-cnpg-webhook` admitted only API server addresses. In `platform`, `default-deny-ingress` blocked the CloudNativePG webhook call.
+The infrastructure chart renders `allow-api-server-to-cnpg-webhook` only if `apiServer` is non-empty.
+If `apiServer` is non-empty and the provider is `gcp`, the policy also admits `konnectivity-agent` pods on TCP port 9443.
+The cert-manager and trust-manager webhooks run in `cert-manager`. That namespace has no default-deny ingress policy, so those webhooks need no exception.
 
 ## 5. Operations
 
