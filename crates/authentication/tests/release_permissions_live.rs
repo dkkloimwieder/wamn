@@ -251,6 +251,7 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
         env: "dev".parse().unwrap(),
         app: "shop".parse().unwrap(),
         grant_cache_seconds: 60,
+        connections: Vec::new(),
         components: Vec::new(),
     };
     let mut provider = StaticCredentialProvider::default();

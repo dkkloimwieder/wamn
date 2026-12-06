@@ -28,7 +28,7 @@ use wasmtime_wasi_http::WasiBody;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wamn_app::app_config::AppConfig;
+use wamn_app::app_config::{AppConfig, AppConnection};
 use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, RoutePolicy};
 use wamn_app::native_routes::FILE_UNAVAILABLE;
 use wamn_blobstore::client::ObjectStorage;
@@ -37,8 +37,8 @@ use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionSource};
 use wamn_engine::ingress::IngressRouting;
 use wamn_http::native_routes::{error_response, json_response};
 use wamn_identity_protocol::PrincipalId;
-use wamn_package::ComponentConnectionType;
 use wamn_package::canonical_name::CanonicalName;
+use wamn_package::{ComponentConnectionType, ConnectionMode, PackageName};
 use wamn_postgres::WamnPostgres;
 
 use crate::file_catalog::{self, FileExposure, FileInsert, FileLock, FileRecord};
@@ -205,21 +205,20 @@ impl FileRoutes {
             Some(name) => {
                 let mut encoded = Uuid::encode_buffer();
                 let pinned_text = pinned.map(|id| id.hyphenated().encode_lower(&mut encoded));
-                let (binding, package) = release
-                    .components
-                    .iter()
-                    .find_map(|component| {
-                        wamn_app::app_config::binding(release, &component.name, name.as_str())
-                            .filter(|binding| {
-                                binding.interface
-                                    == ComponentConnectionType::Blobstore.import_package()
-                                    && pinned_text
-                                        .as_deref()
-                                        .is_none_or(|id| id == binding.connection_id)
-                            })
-                            .map(|binding| (binding, &component.package))
+                let (binding, package) = store_bindings(release, name)
+                    .find(|(binding, _)| {
+                        pinned_text
+                            .as_deref()
+                            .is_none_or(|id| id == binding.connection_id)
                     })
                     .ok_or_else(|| refused(FileRefusal::BindingRefused, "binding"))?;
+                let read_only = match (&binding.mode, package) {
+                    (ConnectionMode::Read, _) => Some(true),
+                    (ConnectionMode::Write, _) => Some(false),
+                    (mode, Some(package)) => mode.read_only(package, &binding.name),
+                    (ConnectionMode::ByBinding(_), None) => None,
+                }
+                .ok_or_else(|| refused(FileRefusal::BindingRefused, "connection mode"))?;
                 (
                     match pinned {
                         Some(id) => id,
@@ -228,10 +227,7 @@ impl FileRoutes {
                             .parse()
                             .map_err(|error| failed("binding", error))?,
                     },
-                    binding
-                        .mode
-                        .read_only(package, &binding.name)
-                        .ok_or_else(|| refused(FileRefusal::BindingRefused, "connection mode"))?,
+                    read_only,
                 )
             }
         };
@@ -789,12 +785,28 @@ fn principal(
 }
 
 fn declares_store(app: &AppConfig, alias: &wamn_package::canonical_name::CanonicalName) -> bool {
-    app.components.iter().any(|component| {
-        wamn_app::app_config::binding(app, &component.name, alias.as_str()).is_some_and(|binding| {
+    store_bindings(app, alias).any(|(binding, _)| binding.selector.name() == Some(alias))
+}
+
+fn store_bindings<'a>(
+    app: &'a AppConfig,
+    alias: &'a CanonicalName,
+) -> impl Iterator<Item = (&'a AppConnection, Option<&'a PackageName>)> {
+    let package = app
+        .connections
+        .iter()
+        .find(|binding| &binding.name == alias);
+    let components = app.components.iter().filter_map(|component| {
+        wamn_app::app_config::binding(app, &component.name, alias.as_str())
+            .map(|binding| (binding, Some(&component.package)))
+    });
+    package
+        .into_iter()
+        .map(|binding| (binding, None))
+        .chain(components)
+        .filter(|(binding, _)| {
             binding.interface == ComponentConnectionType::Blobstore.import_package()
-                && binding.selector.name() == Some(alias)
         })
-    })
 }
 
 fn require_binding(connection: &FileConnection, write: bool) -> Result<(), FileError> {
@@ -932,6 +944,35 @@ pub(crate) mod tests {
             None,
         )
     }
+
+    #[test]
+    fn native_file_routes_recognize_only_blobstore_package_connections() -> anyhow::Result<()> {
+        let alias: CanonicalName = "files".parse()?;
+        let mut app = AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "orders".parse()?,
+            grant_cache_seconds: 0,
+            connections: vec![AppConnection {
+                name: alias.clone(),
+                selector: alias.clone().into(),
+                connection_id: Uuid::new_v4().to_string(),
+                mode: ConnectionMode::Write,
+                interface: ComponentConnectionType::Blobstore.import_package().into(),
+                integration_type: "gcs".parse()?,
+                runtime_type: wamn_connection_type::RuntimeType::Host,
+                target_type: "cloud".into(),
+            }],
+            components: Vec::new(),
+        };
+        assert!(declares_store(&app, &alias));
+
+        app.connections[0].interface = "wamn:connection/http@0.1.0".into();
+        assert!(!declares_store(&app, &alias));
+        Ok(())
+    }
+
     #[test]
     fn every_file_operation_requires_a_grant() {
         for (_, attachment) in HostRouteSet::App.attachments() {
@@ -990,6 +1031,7 @@ pub(crate) mod tests {
             env: "dev".parse()?,
             app: "orders".parse()?,
             grant_cache_seconds: 0,
+            connections: Vec::new(),
             components: Vec::new(),
         });
         let id = Uuid::new_v4();

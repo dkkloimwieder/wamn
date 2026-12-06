@@ -149,6 +149,15 @@ pub enum ConnectionMode {
     Write,
 }
 
+impl From<ConnectionMode> for crate::ConnectionMode {
+    fn from(mode: ConnectionMode) -> Self {
+        match mode {
+            ConnectionMode::Read => Self::Read,
+            ConnectionMode::Write => Self::Write,
+        }
+    }
+}
+
 /// One strict package-local operation backed only by declared static SQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -864,10 +873,7 @@ impl<D> PackageManifest<D> {
                 Some(Ok(crate::ComponentConnection {
                     store_alias: name.clone().into(),
                     requirement_type,
-                    mode: match declaration.mode {
-                        ConnectionMode::Read => crate::ConnectionMode::Read,
-                        ConnectionMode::Write => crate::ConnectionMode::Write,
-                    },
+                    mode: declaration.mode.into(),
                 }))
             })
             .collect()

@@ -525,6 +525,7 @@ mod tests {
             env: "dev".parse()?,
             app: "receiving".parse()?,
             grant_cache_seconds: 0,
+            connections: Vec::new(),
             components: Vec::new(),
         };
         let pools = Arc::new(WamnPostgres::with_provider(Arc::new(
@@ -667,6 +668,7 @@ mod tests {
             env: "dev".parse()?,
             app: "receiving".parse()?,
             grant_cache_seconds: 0,
+            connections: Vec::new(),
             components: Vec::new(),
         };
         let mut seed = provisioning_transaction(&mut admin).await?;
