@@ -18,11 +18,20 @@ If the field is missing, upgrade infrastructure with `--only infrastructure` fro
 Run the infrastructure install when you change the kind value `envDefaultCpuMillicores`. The infrastructure release writes this value for new environments.
 
 NATS runs three members, including on kind. Each member runs JetStream.
-Project event streams use three replicas. The JetStream file store size and volume size apply to each member.
+Project event streams use three replicas. Consumers inherit the three replicas from their stream.
+The JetStream file store size and volume size apply to each member.
 Kubernetes prefers to place NATS members on different nodes and can place them together on one node.
+
+The environment worker looks up the project stream through the NATS Service.
+To refresh an existing stream, the worker uses that connection to check the stream.
+If NATS reports that the stream is missing or that JetStream is not enabled for the account, the worker connects to each member.
+It uses its stream administrator credentials for these connections.
+
+If a member is down or refuses the connection, stream provisioning stops and names that member in the error.
+Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 If a NATS member is down, `wamn env create` fails when it publishes an account, and account limit decreases fail.
-An otherwise valid operation succeeds on retry after the member returns.
+These account operations can succeed on retry after the member returns.
 
 After a platform upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.

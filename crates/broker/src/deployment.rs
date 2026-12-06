@@ -1,33 +1,105 @@
 //! Deploy-time NATS stream and capture reads.
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::stream::RawMessageErrorKind;
+use async_nats::{ConnectOptions, ServerAddr};
 use chrono::{DateTime, Utc};
-use std::{num::NonZeroU32, path::Path};
 use std::time::Duration;
-use tokio::time::timeout;
+use std::{num::NonZeroU32, path::Path};
+use tokio::time::{Instant, timeout, timeout_at};
 use wamn_event::{SourceEvent, verified_source_event_id};
 use wamn_registry::Triple;
 
-use crate::nats::{CA_FILE, InitialConnect};
+use crate::{
+    events::source_stream_config,
+    nats::{CA_FILE, InitialConnect},
+    streams,
+};
+
+#[cfg(test)]
+mod nats_member_chart;
 
 /// Bound connection setup and stream requests under the environment lock.
 const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Provision the project's source stream.
+/// Validate an existing source stream or connect to every NATS member before creating it.
 pub async fn provision(
     url: &str,
     credentials: &str,
     triple: &Triple,
     nats_members: NonZeroU32,
 ) -> anyhow::Result<()> {
-    timeout(DEPLOYMENT_TIMEOUT, async {
+    let deadline = Instant::now() + DEPLOYMENT_TIMEOUT;
+    let config = source_stream_config(triple, nats_members);
+    let existing = timeout_at(deadline, async {
         let broker = admin(url, credentials).await?;
-        crate::streams::provision(&broker, triple, nats_members).await
+        streams::lookup(&broker, &config.name).await
     })
     .await
-    .with_context(|| format!("NATS deadline elapsed provisioning the source stream for {triple}"))?
+    .with_context(|| {
+        format!("NATS deadline elapsed looking up source stream {}", config.name)
+    })??;
+    if let Some(source) = existing {
+        return streams::validate(&config, &source.cached_info().config);
+    }
+
+    let service = url.parse().context("parse the platform NATS URL")?;
+    let options = admin_options(credentials)?
+        .ignore_discovered_servers()
+        .max_reconnects(1);
+    let mut clients = Vec::new();
+    for (name, address) in member_addresses(&service, nats_members)? {
+        let client = timeout_at(
+            deadline,
+            crate::nats::connect(options.clone(), &address, InitialConnect::Once),
+        )
+        .await
+        .with_context(|| format!("NATS deadline elapsed connecting to member {name}"))?
+        .with_context(|| format!("connect to NATS member {name} at {address}"))?;
+        let actual = client.server_info().server_name;
+        ensure!(
+            actual == name,
+            "NATS member {name} at {address} answered as {actual:?}"
+        );
+        clients.push(client);
+    }
+    let client = clients.pop().expect("the NATS member count is nonzero");
+    let broker = async_nats::jetstream::new(client);
+    // Keep each connection open until the request returns so the member keeps the
+    // account in memory with JetStream enabled.
+    let source = timeout_at(deadline, broker.get_or_create_stream(&config))
+        .await
+        .with_context(|| format!("NATS deadline elapsed provisioning source stream {}", config.name))?
+        .with_context(|| format!("provision source stream {}", config.name))?;
+    drop(clients);
+    streams::validate(&config, &source.cached_info().config)
+}
+
+/// Derive each NATS member's name and URL from the chart's client Service URL.
+///
+/// # Errors
+///
+/// Returns an error if the URL does not use a Kubernetes Service DNS name.
+fn member_addresses(
+    service: &ServerAddr,
+    count: NonZeroU32,
+) -> anyhow::Result<impl Iterator<Item = (String, String)> + '_> {
+    // The NATS subchart gives the Service and StatefulSet the same base name.
+    let (base, domain) = service
+        .host()
+        .split_once('.')
+        .filter(|(base, domain)| !base.is_empty() && domain.contains(".svc."))
+        .context("expected a Kubernetes Service DNS name in the platform NATS URL")?;
+    Ok((0..count.get()).map(move |ordinal| {
+        let name = format!("{base}-{ordinal}");
+        let address = format!(
+            "{}://{name}.{base}-headless.{domain}:{}",
+            service.scheme(),
+            service.port()
+        );
+        (name, address)
+    }))
 }
 
 /// Delete the stream and report whether it existed.
@@ -54,10 +126,13 @@ pub async fn last_capture_event(
 }
 
 async fn admin(url: &str, credentials: &str) -> anyhow::Result<async_nats::jetstream::Context> {
-    let options = crate::nats::user_options(async_nats::ConnectOptions::new(), credentials)?;
-    let options = crate::nats::tls_options(options, Some(Path::new(CA_FILE)));
-    let client = crate::nats::connect(options, url, InitialConnect::Once).await?;
+    let client = crate::nats::connect(admin_options(credentials)?, url, InitialConnect::Once).await?;
     Ok(async_nats::jetstream::new(client))
+}
+
+fn admin_options(credentials: &str) -> anyhow::Result<ConnectOptions> {
+    let options = crate::nats::user_options(ConnectOptions::new(), credentials)?;
+    Ok(crate::nats::tls_options(options, Some(Path::new(CA_FILE))))
 }
 
 /// The LSN and `commit_ts` of the newest CDC event on the source stream. `None`

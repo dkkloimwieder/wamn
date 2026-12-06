@@ -6288,11 +6288,13 @@ dependencies = [
  "bytes",
  "chrono",
  "serde",
+ "serde-saphyr",
  "serde_json",
  "tokio",
  "tracing",
  "wamn-event",
  "wamn-registry",
+ "wamn-test-infrastructure",
  "zeroize",
 ]
 

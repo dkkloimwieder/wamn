@@ -315,8 +315,20 @@ Each project has its own source stream. Length-prefixed stream names distinguish
 The stream keeps messages for up to seven days and holds up to 256 MiB. It discards the oldest messages first.
 
 The platform runs three NATS members in operator mode. Each member runs JetStream, and each source stream uses three replicas.
+Consumers inherit the three replicas from their source stream.
 TLS protects client connections and traffic between members. NATS user JWTs authenticate clients.
-Clients reconnect through the NATS Service.
+Ordinary clients reconnect through the NATS Service.
+
+The environment worker looks up the project stream through the NATS Service.
+If it finds the stream, it validates the stream without connecting to every member.
+If NATS reports that the stream is missing or that JetStream is not enabled for the account, the worker connects directly to each member.
+It uses its stream administrator credentials for these connections.
+Each connection loads the environment account and enables JetStream on that member.
+The worker keeps those connections open until it gets the stream request result.
+
+If a member is down or refuses the connection, provisioning stops and names that member in the error.
+A rerun can finish after the member accepts connections.
+
 Identity uses the operator root key to sign the operator JWT and every account JWT.
 Each account key signs its own user JWTs. NATS stores account JWTs in its full resolver.
 The `purpose` field of a `POST /nats/users` request selects the NATS permissions for the user.

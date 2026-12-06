@@ -54,6 +54,9 @@ metadata:
 spec:
   ca:
     secretName: wasmcloud-ca
+{{- $cluster := .Values.nats.config.cluster }}
+{{- $headlessService := .Values.nats.headlessService.name | default (printf "%s-headless" (include "nats.fullname" .Subcharts.nats)) }}
+{{- $headlessHost := printf "%s.%s.svc.%s" $headlessService (include "nats.namespace" .Subcharts.nats) $cluster.routeURLs.k8sClusterDomain }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -68,6 +71,7 @@ spec:
     - wamn-nats.platform.svc
     - wamn-nats.platform
     - wamn-nats
+    - {{ printf "*.%s" $headlessHost | quote }}
   ipAddresses:
     - 127.0.0.1
   usages:
@@ -78,12 +82,8 @@ spec:
     kind: Issuer
     name: wasmcloud-ca
     group: cert-manager.io
-{{- $cluster := .Values.nats.config.cluster }}
 {{- if and $cluster.enabled $cluster.tls.enabled }}
-{{- $routeHost := .Values.nats.headlessService.name | default (printf "%s-headless" (include "nats.fullname" .Subcharts.nats)) }}
-{{- if $cluster.routeURLs.useFQDN }}
-{{- $routeHost = printf "%s.%s.svc.%s" $routeHost (include "nats.namespace" .Subcharts.nats) $cluster.routeURLs.k8sClusterDomain }}
-{{- end }}
+{{- $routeHost := ternary $headlessHost $headlessService $cluster.routeURLs.useFQDN }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate

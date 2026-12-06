@@ -19,7 +19,9 @@ wamn-event = { workspace = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+serde-saphyr.workspace = true
 tokio = { workspace = true, features = ["macros", "process"] }
+wamn-test-infrastructure.workspace = true
 
 [lints]
 workspace = true

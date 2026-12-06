@@ -1,25 +1,32 @@
 //! Provision and delete event streams.
 
-use std::num::NonZeroU32;
-
-use crate::events::{source_stream_config, stream_config_matches};
+use crate::events::stream_config_matches;
 use anyhow::{Context as _, ensure};
-use async_nats::jetstream::Context;
-use wamn_registry::Triple;
+use async_nats::jetstream::{
+    Context, ErrorCode,
+    context::{GetStreamError, GetStreamErrorKind},
+    stream::{Config, Stream},
+};
 
-/// Create the event stream with the caller's provisioning credential.
-/// An existing stream must match its declaration.
-pub async fn provision(
-    context: &Context,
-    target: &Triple,
-    nats_members: NonZeroU32,
-) -> anyhow::Result<()> {
-    let source_config = source_stream_config(target, nats_members);
-    let source = context
-        .get_or_create_stream(source_config.clone())
-        .await
-        .context("provision the environment source stream")?;
-    let actual = &source.cached_info().config;
+pub(crate) async fn lookup(context: &Context, name: &str) -> anyhow::Result<Option<Stream>> {
+    match context.get_stream(name).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if lookup_requires_members(&error) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("look up source stream {name}")),
+    }
+}
+
+fn lookup_requires_members(error: &GetStreamError) -> bool {
+    matches!(
+        error.kind(),
+        GetStreamErrorKind::JetStream(error) if matches!(
+            error.error_code(),
+            ErrorCode::STREAM_NOT_FOUND | ErrorCode::JETSTREAM_NOT_ENABLED_FOR_ACCOUNT
+        )
+    )
+}
+
+pub(crate) fn validate(source_config: &Config, actual: &Config) -> anyhow::Result<()> {
     ensure!(
         source_config.num_replicas == actual.num_replicas,
         "source stream {} has {} replicas, expected {}",
@@ -28,7 +35,7 @@ pub async fn provision(
         source_config.num_replicas
     );
     ensure!(
-        stream_config_matches(&source_config, actual),
+        stream_config_matches(source_config, actual),
         "source stream {} differs from its complete declaration",
         source_config.name
     );
@@ -37,12 +44,36 @@ pub async fn provision(
 
 /// Delete one stream. An absent stream already satisfies deletion.
 pub async fn delete(context: &Context, name: &str) -> anyhow::Result<bool> {
-    use async_nats::jetstream::{ErrorCode, context::GetStreamErrorKind};
     match context.delete_stream(name).await {
         Ok(_) => Ok(true),
         Err(error) if matches!(error.kind(), GetStreamErrorKind::JetStream(error) if error.error_code() == ErrorCode::STREAM_NOT_FOUND) => {
             Ok(false)
         }
         Err(error) => Err(error).with_context(|| format!("delete stream {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_nats::jetstream::Error;
+    use serde_json::json;
+
+    use super::{ErrorCode, GetStreamError, GetStreamErrorKind, lookup_requires_members};
+
+    #[test]
+    fn only_missing_stream_or_inactive_account_requires_member_connections() -> anyhow::Result<()> {
+        for (status, code, expected) in [
+            (404, ErrorCode::STREAM_NOT_FOUND, true),
+            (503, ErrorCode::JETSTREAM_NOT_ENABLED_FOR_ACCOUNT, true),
+            (404, ErrorCode::STREAM_NAME_EXIST, false),
+        ] {
+            let response: Error = serde_json::from_value(json!({"code": status, "err_code": code}))?;
+            let error = GetStreamError::new(GetStreamErrorKind::JetStream(response));
+            assert_eq!(lookup_requires_members(&error), expected, "{error}");
+        }
+        assert!(!lookup_requires_members(&GetStreamError::new(
+            GetStreamErrorKind::Request
+        )));
+        Ok(())
     }
 }
