@@ -97,23 +97,22 @@ The owner supplies these external cloud inputs.
      --role roles/secretmanager.secretAccessor
    ```
 
-4. Workload Identity grants for the rendered worker accounts.
+4. Workload Identity grants for service accounts and namespaces.
    Workload Identity authenticates Kubernetes workloads to Google Cloud without service-account keys.
-   Grant access to each account below. Do not grant access to an entire namespace. Remove former namespace grants from existing deployments.
+   Grant Cloud KMS access to each service account that uses the key.
    The org chart creates `<org>/wamn-control-<org>`.
    The environment chart creates `<org>--<env>/wamn-host-<org>--<env>` for the shared host group.
    The environment and project Jobs use `<org>--<env>/wamn-env` and `<org>--<env>/<coordinate>-operation`, respectively.
-   Once the namespace and service account names are known, the owner can apply the org and environment grants before the workloads start. The current `wamn env create` command supports kind.
-   Use the project operation ServiceAccount name in the environment namespace, with the `-operation` suffix removed, as the coordinate.
 
    Use project number `540250462877` for `wamn-dev`.
    The `gcloud projects describe wamn-dev --project wamn-dev --format 'value(projectNumber)'` command needs the Cloud Resource Manager API.
    The API is disabled in `wamn-dev`. To use the lookup, enable the API first.
-   Set the project number and the Workload Identity pool prefix before you grant access.
+   Set the project number and the prefixes for the Workload Identity grants.
 
    ```bash
    NUMBER=540250462877
    POOL="principal://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns"
+   PRINCIPAL_SET="principalSet://iam.googleapis.com/projects/$NUMBER/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/namespace"
    ```
 
    Set the Cloud KMS project and region to the values in `identity.oauthEncryption`.
@@ -138,15 +137,14 @@ The owner supplies these external cloud inputs.
      --role roles/cloudkms.cryptoKeyEncrypterDecrypter --condition=None
    ```
 
-   When the org and environment targets are known, apply their grants before the workloads first use the key or registry.
-   Set the target values.
+   When you know the org and environment names, apply the grants before any workload uses the key or registry.
+   Set the org and environment names.
    Grant control and the host access to encrypt and decrypt.
 
    ```bash
    ORG=<org>
    ENV=<env>
    ENV_NAMESPACE="$ORG--$ENV"
-   COORDINATE=<project-coordinate>
    for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE"
    do
      gcloud kms keys add-iam-policy-binding oauth-token --project "$KMS_PROJECT" \
@@ -158,15 +156,13 @@ The owner supplies these external cloud inputs.
 
    [Cloud KMS key creation](https://docs.cloud.google.com/kms/docs/create-key) and [key permissions](https://docs.cloud.google.com/kms/docs/iam) describe these commands.
 
-   Grant registry reads to the accounts that read OCI artifacts:
+   Grant registry read access to the entire org namespace and the entire environment namespace (D, 2026-11-21).
 
    ```bash
-   for ACCOUNT in "$ORG/wamn-control-$ORG" "$ENV_NAMESPACE/wamn-host-$ENV_NAMESPACE" \
-     "$ENV_NAMESPACE/wamn-env" "$ENV_NAMESPACE/$COORDINATE-operation"
-   do
-     gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
-       --member "$POOL/${ACCOUNT%/*}/sa/${ACCOUNT#*/}" --role roles/artifactregistry.reader
-   done
+   gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
+     --member "$PRINCIPAL_SET/$ORG" --role roles/artifactregistry.reader
+   gcloud artifacts repositories add-iam-policy-binding wamn --project wamn-dev --location us-central1 \
+     --member "$PRINCIPAL_SET/$ENV_NAMESPACE" --role roles/artifactregistry.reader
    ```
 
    For another target, use its configured repositories and buckets.
@@ -260,8 +256,9 @@ The teardown keeps these project resources. Set them up once.
 - The buckets `wamn-dev-web` and `wamn-dev-backups`.
 - The VPC `wamn`, its subnet `wamn-us-central1` and the node service account `wamn-nodes`.
 - The Cloud DNS zone `wamn-dev` and its records.
+- The private Cloud DNS zones `wamn-kms` and `wamn-registry` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
-- The registry grants for worker accounts and the web bucket grants for the agent (owner inputs 4 and 9).
+- The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
 
 Run the following project setup commands as the owner. Pass `--project wamn-dev` to select the project.
 
@@ -301,11 +298,11 @@ Enable the GKE metadata server on each node pool for Workload Identity.
 
 For GCP envelope encryption, provision the key in [owner input 4](#1-owner-inputs).
 Enable Private Google Access on the node subnet.
-Configure private DNS so that `cloudkms.googleapis.com` resolves to the restricted Google API addresses in `199.36.153.4/30`.
-On 2026-12-06, lookups inside cluster `wamn` in project `wamn-dev` returned public addresses for `cloudkms.googleapis.com` and `us-central1-docker.pkg.dev`.
-Private DNS was inactive for those names.
-The KMS egress rule allows HTTPS only to `199.36.153.4/30`. The public KMS address falls outside that rule.
-Separate registry rules allow traffic to configured Artifact Registry destinations. The policies also allow HTTP to the GKE metadata server.
+Pods and nodes must reach Cloud KMS and Artifact Registry through the restricted Google API addresses in `199.36.153.4/30`.
+For these calls, the chart rules allow only that range on TCP port 443.
+The org installer sets `gcpEncryption` for Cloud KMS, and the platform value `registryEgress` sets the registry range.
+[Org chart inputs](../../crates/platform-install/src/org.rs) and [platform chart values](../../deploy/charts/platform/README.md) describe these rules.
+The policies also allow HTTP to the GKE metadata server.
 [Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe these settings.
 
 ```bash
@@ -320,6 +317,23 @@ for role in roles/logging.logWriter roles/monitoring.metricWriter
 do
   gcloud projects add-iam-policy-binding wamn-dev --member=serviceAccount:$NSA --role=$role --condition=None
 done
+```
+
+Create two private DNS zones on network `wamn`.
+The zone `wamn-kms` serves `cloudkms.googleapis.com`.
+The zone `wamn-registry` serves `pkg.dev` and `*.pkg.dev`.
+The agent reconstructed these commands from the DNS answers below, and the owner made sure that they matched the changes.
+
+```bash
+gcloud dns managed-zones create wamn-kms --project wamn-dev --visibility=private --networks=wamn \
+  --dns-name=cloudkms.googleapis.com. --description="Cloud KMS through restricted.googleapis.com"
+gcloud dns record-sets create cloudkms.googleapis.com. --project wamn-dev --zone=wamn-kms --type=A --ttl=300 \
+  --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
+gcloud dns managed-zones create wamn-registry --project wamn-dev --visibility=private --networks=wamn \
+  --dns-name=pkg.dev. --description="Artifact Registry through restricted.googleapis.com"
+gcloud dns record-sets create pkg.dev. --project wamn-dev --zone=wamn-registry --type=A --ttl=300 \
+  --rrdatas=199.36.153.4,199.36.153.5,199.36.153.6,199.36.153.7
+gcloud dns record-sets create '*.pkg.dev.' --project wamn-dev --zone=wamn-registry --type=CNAME --ttl=300 --rrdatas=pkg.dev.
 ```
 
 Create the registry. Grant read access to the node service account. Create the buckets.
@@ -404,6 +418,88 @@ gcloud artifacts repositories list --project wamn-dev --location us-central1
 gcloud storage buckets list --project wamn-dev --format="value(name)"
 gcloud compute networks subnets list --project wamn-dev --network wamn
 ```
+
+### Test private DNS from the cluster
+
+The agent ran this test on 2026-12-06 in cluster `wamn`.
+Before you apply any change that depends on these zones, run the test with the platform running.
+Use the agent credentials above.
+Set and export `KUBECONFIG` for cluster `wamn`.
+Use one temporary pod for the DNS lookups and HTTPS requests.
+
+```bash
+kubectl -n default run restricted-api-test --image=curlimages/curl --restart=Never --rm -i \
+  --command -- sh -ec '
+    nslookup cloudkms.googleapis.com.
+    nslookup us-central1-docker.pkg.dev.
+    for url in https://cloudkms.googleapis.com/ https://us-central1-docker.pkg.dev/v2/
+    do
+      curl -sS --max-time 15 -o /dev/null -w "HTTP %{http_code} ssl_verify %{ssl_verify_result} remote %{remote_ip}\n" "$url"
+    done
+  '
+```
+
+The pod ran on a node with a public address.
+The DNS lookup returned `199.36.153.4`, `199.36.153.5`, `199.36.153.6`, and `199.36.153.7` for `cloudkms.googleapis.com`.
+The lookup returned `pkg.dev` as the CNAME, or DNS alias, for `us-central1-docker.pkg.dev`.
+The name `pkg.dev` returned the same four addresses.
+The Cloud KMS request returned HTTP 404 from `199.36.153.4`.
+The Artifact Registry request returned HTTP 401 from `199.36.153.7`.
+Both TLS connections reported `ssl_verify 0`, which means that the certificate passed validation.
+
+Delete one identity pod after you make sure that its Deployment will replace it.
+Leave NATS and the database running.
+If the replacement lands on a node that already holds the image, the kubelet uses the local copy.
+
+```bash
+kubectl -n platform get pods -l app.kubernetes.io/name=wamn-identity -o wide
+read -r -p 'Identity pod to replace: ' IDENTITY_POD
+kubectl -n platform delete pod "$IDENTITY_POD"
+```
+
+For a fresh pull, choose a node that holds no image from the repository `wamn`.
+Use the identity image in a temporary pod that runs `--help` on that node.
+The test pod reported `Pulling image` and `Successfully pulled image`.
+
+```bash
+kubectl get nodes -o custom-columns='NAME:.metadata.name,IMAGES:.status.images[*].names[*]'
+read -r -p 'Node with no images from repository wamn: ' NODE
+IMAGE=$(kubectl -n platform get deployment identity -o jsonpath='{.spec.template.spec.containers[0].image}')
+kubectl -n default run registry-pull-test --image="$IMAGE" --image-pull-policy=IfNotPresent \
+  --restart=Never --overrides="{\"spec\":{\"nodeName\":\"$NODE\"}}" -- --help
+kubectl -n default wait --for=jsonpath='{.status.phase}'=Succeeded pod/registry-pull-test --timeout=120s
+kubectl -n default describe pod registry-pull-test
+kubectl -n default delete pod registry-pull-test
+```
+
+Make sure that the replacement identity pod logs `identity listening`.
+At startup, `IdentityService::connect` calls `nats::start`, which uses Cloud KMS to open the stored NATS keys before identity logs that line.
+[Identity startup](../../services/identity-service/src/lib.rs) and [NATS startup](../../services/identity-service/src/nats.rs) show this sequence.
+
+```bash
+kubectl -n platform get pods -l app.kubernetes.io/name=wamn-identity -o wide
+read -r -p 'Replacement identity pod: ' REPLACEMENT_POD
+kubectl -n platform wait --for=condition=Ready "pod/$REPLACEMENT_POD" --timeout=120s
+kubectl -n platform logs "$REPLACEMENT_POD"
+kubectl -n platform port-forward service/identity 8443:443
+```
+
+In a second terminal, send requests to identity through the port forward.
+Allow one minute for the collector to write its batch, a group of traces.
+Make sure that the bucket list shows an object under `traces/` newer than the printed UTC time.
+
+```bash
+date -u
+for request in {1..100}
+do
+  curl -kfsS -o /dev/null https://localhost:8443/.well-known/jwks.json || break
+done
+sleep 60
+gcloud storage ls --long 'gs://wamn-dev-otel/traces/**' --project wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+```
+
+Stop the port forward in the first terminal with Ctrl+C.
 
 ### Set up the edge address and certificate
 
