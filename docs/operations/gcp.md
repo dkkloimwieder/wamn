@@ -15,10 +15,35 @@ export KUBECONFIG=$HOME/.kube/wamn-dev
 The operator maintains the gcloud login in `CLOUDSDK_CONFIG`.
 Keep these variables set for `gcloud` and `kubectl` reads and writes.
 Keep the operator's default gcloud and Kubernetes files separate from the agent files above.
-The owner runs billing commands and enables APIs.
 
 Use the project, zone, and cluster name in the GCP values file when you get cluster credentials. [GCP values](../../deploy/charts/platform/values-gcp.yaml)
 Install `gke-gcloud-auth-plugin` on the deployment host so kubectl can use the gcloud login.
+
+## Who runs these commands
+
+The agent uses the account in [owner input 1](#1-owner-inputs) and follows the [cloud credential setup](#cloud-credentials-and-prerequisites).
+The agent can run read-only `gcloud` and `kubectl` commands with its own scoped permissions.
+Every GCP change requires an owner block that names it.
+
+The owner handles billing, API setup, quotas, IAM grants, secrets, and teardown approval. See [1. Owner inputs](#1-owner-inputs).
+
+The owner reads project-level roles. The agent cannot read the project IAM policy. The Cloud Resource Manager API is disabled in `wamn-dev`.
+
+Resource policies showed these results for the agent on 2026-12-06.
+
+- The Cloud DNS zone `wamn-dev` grants `roles/dns.admin`.
+- The `wamn-dev-web` bucket grants both roles listed in owner input 10.
+- The `wamn-dev-otel` bucket grants `roles/storage.objectViewer`.
+- The `wamn-dev-tofu-state` bucket grants `roles/storage.objectAdmin`, `roles/storage.objectViewer`, and `roles/storage.legacyBucketReader`.
+- The `wamn-dev-backups` bucket, the `wamn` KMS key ring, and its `etcd` and `oauth-token` keys show no direct grants.
+
+The agent cannot confirm the grant in owner input 3 because it cannot read the secret's IAM policy.
+
+The agent can read compute quotas, instances, disks, networks, subnets, firewall rules, and addresses. It can read forwarding rules, proxies, URL maps, backend services, health checks, and network endpoint groups.
+It can read GKE clusters and server configuration, Artifact Registry repositories, KMS key rings, keys and key IAM policies, service accounts, and Certificate Manager resources.
+It can list enabled services and read `wamn-dev` DNS records and the [guard state object](#2-project-resources).
+
+The agent cannot list buckets, quota preferences, Pub/Sub topics, secrets, or custom roles. It cannot read the billing budget, guard function, or scheduler job. It cannot read IAM policies for service accounts, repositories, or the Cloud Run service.
 
 ## 1. Owner inputs
 
