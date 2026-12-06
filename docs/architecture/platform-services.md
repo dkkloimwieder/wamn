@@ -318,6 +318,7 @@ The platform runs three NATS members in operator mode. Each member runs JetStrea
 Consumers inherit the three replicas from their source stream.
 TLS protects client connections and traffic between members. NATS user JWTs authenticate clients.
 Ordinary clients reconnect through the NATS Service.
+[NATS cluster timings and known failure](../operations/deployment.md#nats-cluster-timings-and-known-failure)
 
 The environment worker looks up the project stream through the NATS Service.
 If it finds the stream, it validates the stream without connecting to every member.

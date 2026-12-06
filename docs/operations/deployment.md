@@ -31,8 +31,6 @@ It uses its stream administrator credentials for these connections.
 If a member is down or refuses the connection, stream provisioning stops and names that member in the error.
 Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
-If a NATS member is down, `wamn env create` fails when it publishes an account, and account limit decreases fail.
-These account operations can succeed on retry after the member returns.
 
 After a platform upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
@@ -50,6 +48,34 @@ Each page starts after the last org and environment pair from the previous page.
 
 Set `registryEgress` to the registry's CIDR blocks and TCP ports. If the list is empty, the command uses the IP address and port from `registryEndpoint`.
 The platform install requires one of these inputs and records the resolved list in `wamn-org-inputs`.
+
+## NATS cluster timings and known failure
+
+- The usage check uses `crates/identity/src/nats/monitor.rs::USAGE_CHECK_TIMEOUT` for a 3 s deadline that starts with the first read. After a conflict, `crates/identity/src/nats/monitor.rs::check_shrink` waits 500 ms before the next read. If the conflict remains at the deadline, identity refuses the decrease.
+- The environment worker's HTTP request to identity has a 5 s limit set by `crates/identity-client/src/lib.rs::REQUEST_TIMEOUT`.
+- Claim confirmation uses `services/identity-service/src/nats.rs::REQUEST_TIMEOUT` to wait up to 2 s for all members to acknowledge the account claim. The same limit applies to each claim lookup and usage request.
+- The workflow pull consumer in `services/host/src/host/workflow/broker.rs::Consumer::create` sets a 30 s acknowledgment wait. The host passes this value to `crates/broker/src/events.rs::event_consumer_config`. NATS can deliver a message again if the host does not acknowledge it in time. No measurement backs this wait yet. The 409 experiment measured frame order.
+
+The measurements below are from 2026-12-06 UTC on nats-server 2.12.15 with three NATS members in a one-node kind cluster.
+The machine had an 11th Gen Intel Core i7-1185G7 (4 cores, 8 threads, 3.00 GHz).
+It had 60 GiB of memory and a Samsung SSD 980 PRO 1 TB NVMe disk.
+
+- Stream creation started immediately after all members acknowledged a new account, through a member other than the JetStream metadata leader. NATS returned error 10039 on 5 of 50 first creates. Repeats succeeded 288 to 343 ms after the error in four cases and after 9027 ms in one case.
+- After deleting a three-replica stream, all members reported zero usage within 1597 ms in the slowest run that waited for zero.
+- With all members up, all members received the revocation claim within a 6 ms span. With one member down, identity answered 503 after two of three acknowledgments, 2138 ms after the request (01:54:09.678 to 01:54:11.816 UTC). With identity stopped after publication, the restarted member took about 2 minutes to sync the claim.
+
+With slow NATS or a member down, a 2 s lookup, 3 s usage check, and 2 s confirmation can exceed the 5 s client limit.
+If the environment worker reports an identity request timeout, run the operation again.
+If a NATS member is down, `wamn env create` fails when it publishes an account, and account limit decreases fail.
+Run these operations again after the member returns.
+
+These timings depend on the target hardware.
+Measure these timings and the pull acknowledgment wait on every new target, including different hardware and GKE, before production use.
+Record the results in this section.
+
+On nats-server 2.12.15, the host's workflow fetch of a data-change event fails with status 409 `Batch Completed`.
+For a fetch with a byte limit, the replicated consumer sends the status before the message. The status ends the fetch early. [nats-server issue #8916](https://github.com/nats-io/nats-server/issues/8916)
+The fix is in the nats-server 2.14.11 prerelease. WAMN tracks the failure in `wamn-6n6uf`. [nats-server prerelease](https://github.com/nats-io/nats-server/releases/tag/v2.14.11-RC.2)
 
 ## Upgrade the runtime operator to 2.13.1
 
@@ -261,7 +287,8 @@ COMMIT;
 ```
 
 Identity scans active environments every 30 seconds and retries account revisions until NATS acknowledges them.
-Identity refuses to publish a decrease that conflicts with live use. The previous revision continues to apply until the new limits fit.
+Identity refuses to publish a decrease that conflicts with live use.
+The previous revision continues to apply [until the new limits fit](#nats-cluster-timings-and-known-failure).
 A decrease in the payload limit requires no active connections or stored messages.
 
 The local collector uses debug export.

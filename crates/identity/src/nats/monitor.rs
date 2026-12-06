@@ -1,8 +1,9 @@
 //! Read platform NATS usage before publishing a lower account limit.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use serde::Deserialize;
+use tokio::time::{sleep, timeout};
 
 use super::{Error, JSZ_SUBJECT, Limits, Replies, STATZ_SUBJECT};
 
@@ -10,6 +11,8 @@ use super::{Error, JSZ_SUBJECT, Limits, Replies, STATZ_SUBJECT};
 const JETSTREAM_NOT_ENABLED_FOR_ACCOUNT: u16 = 10039;
 // NATS JetStream error JSNoAccountErr.
 const ACCOUNT_NOT_FOUND: u16 = 10035;
+// Deleted streams can still contribute to the usage reported by NATS.
+const USAGE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 struct Reply<T> {
@@ -75,6 +78,33 @@ struct StreamState {
 }
 
 pub(crate) async fn check_shrink<B, E, F>(
+    subject: &str,
+    current: Limits,
+    desired: Limits,
+    request: &(impl Fn(String, &'static [u8], Replies) -> F + Sync),
+) -> Result<(), Error>
+where
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<Vec<B>, E>> + Send,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let mut refusal = None;
+    timeout(USAGE_CHECK_TIMEOUT, async {
+        loop {
+            match check_usage(subject, current, desired, request).await {
+                Err(error) if error.is_limit_refused() => refusal = Some(error),
+                result => return result,
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .map_err(|elapsed| {
+        refusal.unwrap_or_else(|| Error::new("read NATS environment usage", elapsed))
+    })?
+}
+
+async fn check_usage<B, E, F>(
     subject: &str,
     current: Limits,
     desired: Limits,
@@ -215,7 +245,7 @@ mod tests {
     use super::{check_shrink, Replies};
     use crate::nats::claims::PLATFORM_LIMITS;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn connection_limit_decrease_counts_clients_on_each_member() {
         let desired = super::Limits {
             conn: 3,
@@ -246,7 +276,7 @@ mod tests {
         .expect("an account omitted by every member has zero usage");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn disk_limit_counts_the_reservation_of_a_replicated_stream_once() {
         let reply = br#"{"data":{"id":"account","storage":3,"stream_detail":[{"name":"events","config":{"max_bytes":100,"num_replicas":3},"state":{"consumer_count":0}}]}}"#;
         let request = |subject, _, replies| async move {

@@ -18,7 +18,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, features = ["macros", "postgres", "runtime-tokio", "chrono", "uuid", "json"] }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 wamn-authentication.workspace = true
 wamn-digest.workspace = true
@@ -34,7 +34,7 @@ zeroize.workspace = true
 futures-util.workspace = true
 async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 wamn-key.workspace = true
 wamn-test-infrastructure.workspace = true
 

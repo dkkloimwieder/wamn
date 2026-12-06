@@ -250,13 +250,18 @@ pub async fn env_user(
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{
+        convert::Infallible,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use tokio::time::{Instant, sleep};
 
-    use super::{ClaimLimits, Limits, nats, observe_account};
+    use super::{ClaimLimits, Error, Limits, nats, observe_account};
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stale_observed_claim_does_not_skip_the_usage_check() {
         let desired = Limits {
             conn: 80,
@@ -301,7 +306,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refused_storage_decrease_allows_pending_revocations() {
         let committed = Limits {
             disk_storage: 512,
@@ -342,5 +347,92 @@ mod tests {
             .await
             .expect("the existing stream must not block revocation publication");
         assert_eq!(limits, committed);
+    }
+
+    const STALE_USAGE: &[u8] = br#"{"data":{"id":"account","storage":256}}"#;
+    const CLEARED_USAGE: &[u8] = br#"{"data":{"id":"account","storage":0}}"#;
+    const DECREASED_STORAGE: i64 = 128;
+
+    #[tokio::test(start_paused = true)]
+    async fn storage_decrease_accepts_usage_that_clears() {
+        let reads = AtomicUsize::new(0);
+        let start = Instant::now();
+        let limits = observe_storage_decrease(|| async {
+            if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                STALE_USAGE
+            } else {
+                CLEARED_USAGE
+            }
+        })
+        .await
+        .expect("cleared usage permits the decrease");
+        assert_eq!(limits.disk_storage, DECREASED_STORAGE);
+        assert!(start.elapsed() > Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn storage_decrease_refuses_persistent_conflict_after_three_seconds() {
+        let start = Instant::now();
+        let error = observe_storage_decrease(|| async {
+            sleep(Duration::from_millis(400)).await;
+            STALE_USAGE
+        })
+        .await
+        .expect_err("usage still exceeds the requested limit");
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        assert!(error.is_limit_refused());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn storage_decrease_without_conflict_reads_once_and_returns_immediately() {
+        let reads = AtomicUsize::new(0);
+        let start = Instant::now();
+        let limits = observe_storage_decrease(|| async {
+            reads.fetch_add(1, Ordering::Relaxed);
+            CLEARED_USAGE
+        })
+        .await
+        .expect("usage already fits the lower limit");
+        assert_eq!(limits.disk_storage, DECREASED_STORAGE);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    async fn observe_storage_decrease<F>(usage: impl Fn() -> F + Sync) -> Result<Limits, Error>
+    where
+        F: Future<Output = &'static [u8]> + Send,
+    {
+        let committed = Limits {
+            disk_storage: 512,
+            ..Limits::default()
+        };
+        let stored = ClaimLimits {
+            committed,
+            pending: None,
+        };
+        let desired = Limits {
+            disk_storage: DECREASED_STORAGE,
+            ..committed
+        };
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "iat": 1,
+            "nats": { "limits": committed }
+        }))
+        .unwrap();
+        let jwt = format!("header.{}.signature", URL_SAFE_NO_PAD.encode(payload));
+        let request = |_, _, replies| {
+            let jwt = &jwt;
+            let usage = &usage;
+            async move {
+                let body = match replies {
+                    nats::Replies::One => jwt.as_bytes(),
+                    nats::Replies::All => usage().await,
+                };
+                Ok::<_, Infallible>(vec![body])
+            }
+        };
+        observe_account("account", desired, &stored, false, &request)
+            .await
+            .map(|(limits, _)| limits)
     }
 }
