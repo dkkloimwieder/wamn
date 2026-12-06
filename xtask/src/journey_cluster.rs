@@ -31,12 +31,14 @@ use wamn_platform_install::{
     env_install::boundary_release,
     org::{Provider, field},
     org_install::ORG_RELEASE,
+    platform_install::PLATFORM_RELEASE,
     provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET},
 };
 use wamn_registry::{EnvName, OrgId, name};
 
+const HOSTS: &str = "hosts";
 /// The namespaces that the infrastructure and platform charts fill.
-const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, "hosts", "cert-manager"];
+const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, HOSTS, "cert-manager"];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
 const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
@@ -160,6 +162,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         process::execute(&mut deploy("infrastructure")).await?;
         ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
     }
+    ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
     reconcile_object_store_secret(&client, object_store.access_key, object_store.secret_key)
         .await?;
     if platform_installed {
@@ -442,7 +445,7 @@ async fn reconcile_object_store_secret(
     secret_key: String,
 ) -> anyhow::Result<()> {
     let name = kind::OBJECT_STORE_NAME;
-    let secrets = Api::<Secret>::namespaced(client.clone(), PLATFORM);
+    let secrets = Api::<Secret>::namespaced(client.clone(), HOSTS);
     let access_key = k8s_openapi::ByteString(access_key.into_bytes());
     let secret_key = k8s_openapi::ByteString(secret_key.into_bytes());
     let data = Some(
@@ -463,7 +466,7 @@ async fn reconcile_object_store_secret(
             let secret = Secret {
                 metadata: ObjectMeta {
                     name: Some(name.to_owned()),
-                    namespace: Some(PLATFORM.to_owned()),
+                    namespace: Some(HOSTS.to_owned()),
                     ..ObjectMeta::default()
                 },
                 data,
@@ -476,9 +479,9 @@ async fn reconcile_object_store_secret(
     match result {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(status)) => {
-            anyhow::bail!("reconcile Secret {PLATFORM}/{name} (HTTP {})", status.code)
+            anyhow::bail!("reconcile Secret {HOSTS}/{name} (HTTP {})", status.code)
         }
-        Err(_) => anyhow::bail!("send the request to reconcile Secret {PLATFORM}/{name}"),
+        Err(_) => anyhow::bail!("send the request to reconcile Secret {HOSTS}/{name}"),
     }
 }
 

@@ -14,7 +14,8 @@ const INFRASTRUCTURE_RELEASE: &str = "wamn-infrastructure";
 const CERT_MANAGER_WEBHOOK: &str = "wamn-infrastructure-cert-manager-webhook";
 const CNPG_WEBHOOK: &str = "cnpg-validating-webhook-configuration";
 const TRUST_MANAGER_WEBHOOK: &str = "trust-manager";
-const PLATFORM_RELEASE: &str = "wamn";
+/// The Helm release that owns the shared platform resources.
+pub const PLATFORM_RELEASE: &str = "wamn";
 const ROLLOUT_TIMEOUT: Duration = Duration::from_mins(16);
 const EXCLUDED_IPV4_RANGES: &[&str] = &[
     "0.0.0.0/8",

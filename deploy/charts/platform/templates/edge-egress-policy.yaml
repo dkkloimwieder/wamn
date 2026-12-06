@@ -35,4 +35,10 @@ spec:
     - to: [{ipBlock: {cidr: {{ .cidr | quote }}}}]
       ports: [{port: {{ .port }}, protocol: TCP}]
     {{- end }}
+    {{- with .Values.objectStore }}
+    {{- range .egress }}
+    - to: [{ipBlock: {cidr: {{ .cidr | quote }}}}]
+      ports: [{port: {{ .port }}, protocol: TCP}]
+    {{- end }}
+    {{- end }}
 {{- end }}

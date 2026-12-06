@@ -22,14 +22,14 @@
   - S3 on container port 9000, published on a fixed local port for the development machine. The console stays off.
 - **Credentials.** On first creation the command generates an access key and a secret key and gives them to the container (`RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`). On reuse it reads them back from the container. No key is stored in the repository.
 - **Buckets.** The command creates two buckets if they are missing: `wamn-files` for app file stores and `wamn-web` for web clients. It uses the S3 API through a pinned client image or the RustFS command line, and adds no Rust dependency.
-- **Output.** The command prints an `objectStore` block next to the `registryEndpoint` block: address type, address, port, egress list (CIDR and port). `xtask/src/journey_cluster.rs` passes the same block to journey clusters. `cargo xtask journey-cluster` writes the keys to the Secret platform/wamn-object-store after the infrastructure chart, as it writes platform/wamn-oauth. A manual kind install creates the Secret with kubectl.
+- **Output.** The command prints an `objectStore` block next to the `registryEndpoint` block: address type, address, port, egress list (CIDR and port). `xtask/src/journey_cluster.rs` passes the same block to journey clusters. journey-cluster creates namespace hosts with Helm ownership after the infrastructure chart, writes the Secret hosts/wamn-object-store, and then installs the platform chart, which adopts the namespace. A manual kind install creates the Secret with kubectl.
 
 ### 2.2 Platform values
 
 - `objectStore` is a new platform chart value. It is null by default and in `values-gcp.yaml`.
 - When it is set, the platform chart renders, in namespace `platform`:
   - Service `wamn-object-store` on port 9000, with an EndpointSlice to the container address, as `deploy/charts/platform/templates/registry.yaml` does.
-  - No Secret. The chart, the hosts and the edge pod refer to platform/wamn-object-store by name.
+  - No Secret. The edge pod refers to hosts/wamn-object-store by name. Hosts use the keys of the s3 connection.
 - The store origin is `http://wamn-object-store.platform.svc.cluster.local:9000`.
 
 ### 2.3 App file stores
@@ -37,13 +37,14 @@
 - **Address rule.** The file store client admits a private address only when the connection's endpoint origin equals the store origin from `objectStore`. Every other origin keeps `permits_cloud_address`. Without `objectStore`, no store connection reaches a private address.
 - **Carrying the value.** The origin travels from the platform values to the hosts through `wamn-org-inputs` and `crates/platform-install/src/env_install.rs`, as `registryEgress` does.
 - **Egress.** When `objectStore` is set, the env chart renders `<host>-allow-host-to-object-store` with the `objectStore` egress list.
-- **Connections.** On kind, a user binds an ordinary `s3` connection with the store origin, bucket `wamn-files` and the keys from the Secret platform/wamn-object-store. There is no new connection type and no new binding field.
+- **Connections.** On kind, a user binds an ordinary `s3` connection with the store origin, bucket `wamn-files` and the keys from the Secret hosts/wamn-object-store. There is no new connection type and no new binding field.
 
 ### 2.4 Web clients
 
 - The web `bucket` setting accepts `s3://<bucket>` beside `gs://<bucket>`.
 - With `s3://`, web opens the bucket with the `AWS_*` variables, as `crates/storage/src/publication.rs::s3` does: `AWS_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ALLOW_HTTP`.
 - On kind the platform chart sets `bucket` to `s3://wamn-web`. The edge pod takes the variables from the `objectStore` Secret and the store origin.
+- The edge reads hosts/wamn-object-store by name. The wamn-web bucket is private.
 - The kind edge egress policy adds the `objectStore` egress list.
 - `wamn web upload --bucket s3://wamn-web` runs on the development machine with `AWS_ENDPOINT` set to the published local port. The upload code does not change.
 
@@ -61,9 +62,10 @@
 | O2 | The admission covers one origin, the store origin. Any other private origin is refused. |
 | O3 | Host and edge egress to the store is limited to the `objectStore` egress list. |
 | O4 | With `objectStore` null, every rendered object matches main. GCP renders do not change. |
-| O5 | No store key is in the repository, in Helm values or in Helm history. Keys live in the container and in the Secret platform/wamn-object-store. |
+| O5 | No store key is in the repository, in Helm values or in Helm history. Keys live in the container and in the Secret hosts/wamn-object-store. |
 | O6 | Every image this work adds is pinned by digest and passes the preflight image check. |
 | O7 | On kind, web serves a client file from the `s3://` bucket with the same path and headers as from a `gs://` bucket. |
+| O8 | The Secret exists before the platform chart installs. No step writes it while another step waits for the edge. |
 
 ## 4. Tests
 
@@ -73,7 +75,7 @@
 | T2 | Service | The storage client against a RustFS container: put, multipart put, get, delete and a presigned GET. The container comes from the shared test helper with the pinned image. |
 | T3 | Render | The kind render has the Service, EndpointSlice and both egress policies, and no Secret. A render with `objectStore` null matches main. (O3, O4) |
 | T4 | Unit | The web configuration accepts `s3://` and `gs://` buckets and refuses any other scheme. |
-| T5 | Journey | On kind, the tracker uploads, attaches and downloads a file as another user, and web serves the tracker's `index.html`. (O7) |
+| T5 | Journey | On kind, the tracker uploads, attaches and downloads a file as another user, and web serves the tracker's `index.html`. A fresh kind install with no Secret present brings the edge up on the first platform install. (O7, O8) |
 | T6 | Preflight | Preflight resolves the RustFS image. (O6) |
 
 ## 5. Slices
