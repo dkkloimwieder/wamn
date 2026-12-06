@@ -49,6 +49,7 @@ common::journey! {
         let url_key = "url.full";
         for (input, output) in [
             ("https://user:pass@h.example/p?key=s", "https://h.example/p"),
+            ("https://user:p@ss@h.example/p", "https://h.example/p"),
             (at_in_path, at_in_path),
         ] {
             let (id, mut span) = new_span("journey span URL")?;

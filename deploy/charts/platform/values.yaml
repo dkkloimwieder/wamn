@@ -232,7 +232,7 @@ opentelemetry-collector:
           statements:
           - 'replace_pattern(span.attributes["http.uri"], "\\?.*$", "")'
           - 'replace_pattern(span.attributes["url.full"], "\\?.*$", "")'
-          - 'replace_pattern(span.attributes["url.full"], "://[^/@]*@", "://")'
+          - 'replace_pattern(span.attributes["url.full"], "://[^/?#]*@", "://")'
         - context: spanevent
           statements:
           - 'replace_pattern(spanevent.attributes["uri"], "\\?.*$", "")'
