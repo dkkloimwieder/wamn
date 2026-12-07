@@ -225,6 +225,10 @@ The owner supplies these external cloud inputs.
      --member "$PRINCIPAL_SET/$ENV_NAMESPACE" --role roles/artifactregistry.reader
    ```
 
+   On 2026-12-06, temporary pods in `dkk--prod` (`wamn-env`, `app.kubernetes.io/component=wamn-worker`) and `dkk` (`wamn-control-dkk`, `app.kubernetes.io/name=c-dkk`) used metadata server tokens to read `https://us-central1-docker.pkg.dev/v2/wamn-dev/wamn/wamn/packages/manifests/<digest>` and received HTTP 200.
+   Both used `curlimages/curl` by digest at the `restricted` Pod Security level, and the `dkk` readiness probe always failed to keep Service traffic away.
+   Repeat with the same pod configuration under existing RBAC and policies, then delete both pods as in the original test.
+
    Before the host first uses the key, grant it Cloud KMS access.
 
    ```bash
@@ -740,9 +744,19 @@ gcloud container clusters create wamn --project wamn-dev --zone=us-central1-a \
   --workload-pool=wamn-dev.svc.id.goog --workload-metadata=GKE_METADATA \
   --service-account=wamn-nodes@wamn-dev.iam.gserviceaccount.com \
   --num-nodes=3 --machine-type=e2-standard-2 --disk-type=pd-balanced --disk-size=50 \
+  --logging=SYSTEM --monitoring=SYSTEM --no-enable-managed-prometheus \
   --gateway-api=standard --enable-dataplane-v2 --no-enable-autoscaling
 gcloud container clusters get-credentials wamn --project wamn-dev --zone=us-central1-a \
   --account=wamn-agent@wamn-dev.iam.gserviceaccount.com
+```
+
+All workload telemetry must pass through the WAMN OpenTelemetry collector because it removes URL queries.
+For an existing cluster, the owner runs three updates, one per flag.
+
+```bash
+gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --logging=SYSTEM
+gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --monitoring=SYSTEM
+gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --disable-managed-prometheus
 ```
 
 After GKE creates the cluster, the owner grants access to identity, the collector, and the edge before platform deployment. [Owner inputs 4, 5, and 8](#1-owner-inputs)
