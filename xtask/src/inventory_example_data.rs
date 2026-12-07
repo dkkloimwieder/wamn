@@ -1,10 +1,11 @@
 //! Post-install example data for the inventory app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, bail, ensure};
 use clap::Args as ClapArgs;
 use hyper::Method;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use wamn_routes::{read_query::encode_read_query, route_path};
 
@@ -31,7 +32,7 @@ pub(crate) struct Args {
     /// Application API base URL, including /<project>/<app>/api.
     #[arg(long)]
     app_url: String,
-    /// Total inventory rows to open, including the two default rows.
+    /// Target number of inventory rows, including the two default rows.
     #[arg(long)]
     rows: Option<usize>,
 }
@@ -45,12 +46,17 @@ struct Posting {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Line {
-    item: String,
+    place: Place,
     revision: Option<&'static str>,
-    facility: &'static str,
-    location: String,
     status: &'static str,
     quantity: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash, Deserialize)]
+struct Place {
+    item_number: String,
+    facility_number: String,
+    location_number: String,
 }
 
 fn location_number(index: usize) -> String {
@@ -66,18 +72,20 @@ fn item_revision(number: usize) -> Option<&'static str> {
     (number % 10 == 1).then_some(REVISION_A)
 }
 
-fn plan(rows: usize) -> Vec<Posting> {
+fn plan(rows: usize, held: &HashSet<Place>) -> Vec<Posting> {
     // Even at MAX_ROWS, the last posting falls in December.
     let occurred_at = |days: usize| format!("2026-12-{:02}T00:00:00Z", 3 + days);
     let line = |(number, location_index), status, quantity: usize| Line {
-        item: item_number(number),
-        revision: item_revision(number),
-        facility: if location_index < LOCATIONS_PER_FACILITY {
-            FACILITY_NUMBER
-        } else {
-            SECOND_FACILITY_NUMBER
+        place: Place {
+            item_number: item_number(number),
+            facility_number: if location_index < LOCATIONS_PER_FACILITY {
+                FACILITY_NUMBER.into()
+            } else {
+                SECOND_FACILITY_NUMBER.into()
+            },
+            location_number: location_number(location_index),
         },
-        location: location_number(location_index),
+        revision: item_revision(number),
         status,
         quantity: quantity.to_string(),
     };
@@ -90,34 +98,37 @@ fn plan(rows: usize) -> Vec<Posting> {
             line(opening_pairs[1], ACTIVE, 5),
         ],
     }];
-    let mut generated = (0..MAX_ROWS)
+    let mut missing = (0..MAX_ROWS)
         .filter_map(|j| {
             let item_index = j % ITEM_COUNT;
             let location_index = (11 * (j / ITEM_COUNT) + item_index) % LOCATION_COUNT;
             let pair = (item_index + 1, location_index);
             (!opening_pairs.contains(&pair)).then_some(pair)
         })
-        .enumerate();
-    let extra_rows = rows - 2;
-    for first in (0..extra_rows).step_by(POSTING_LINE_MAXIMUM) {
-        let end = (first + POSTING_LINE_MAXIMUM).min(extra_rows);
-        let lines = generated
-            .by_ref()
-            .take(end - first)
-            .map(|(index, pair)| {
-                let status = if index % 10 == 9 { DEFECTIVE } else { ACTIVE };
-                line(pair, status, (index * 37) % 500 + 1)
-            })
-            .collect();
+        .take(rows - opening_pairs.len())
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            let status = if index % 10 == 9 { DEFECTIVE } else { ACTIVE };
+            let line = line(pair, status, (index * 37) % 500 + 1);
+            (!held.contains(&line.place)).then_some((index, line))
+        });
+    while let Some((first, first_line)) = missing.next() {
+        let mut lines = vec![first_line];
+        let mut last = first;
+        for (index, line) in missing.by_ref().take(POSTING_LINE_MAXIMUM - 1) {
+            last = index;
+            lines.push(line);
+        }
         postings.push(Posting {
             record: vec![
                 FACILITY_NUMBER.into(),
                 OPENING_BALANCE.into(),
                 "rows".into(),
                 first.to_string(),
-                end.to_string(),
+                last.to_string(),
+                lines.len().to_string(),
             ],
-            occurred_at: occurred_at(first / POSTING_LINE_MAXIMUM + 1),
+            occurred_at: occurred_at(postings.len()),
             lines,
         });
     }
@@ -136,7 +147,6 @@ struct StockIds {
 pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
     let rows = args.rows.unwrap_or(2);
     ensure!((2..=MAX_ROWS).contains(&rows), "--rows must be between 2 and {MAX_ROWS}");
-    let postings = plan(rows);
     let url = app_url(&args.app_url)?;
     let app = App::new(&url)?;
 
@@ -202,13 +212,13 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
         reason,
     };
 
-    let first_posting = &postings[0];
+    let first_posting = &plan(2, &HashSet::new())[0];
     let bulk = args.rows.is_some();
     let opened = post(&app, first_posting, &stock, bulk).await;
     if !bulk {
         return opened.map(|_| ());
     }
-    let mut total = opened.with_context(|| format!("post {:?}", first_posting.record))?;
+    opened.with_context(|| format!("post {:?}", first_posting.record))?;
 
     let second_facility = app
         .create("facility", &[SECOND_FACILITY_NUMBER], json!({
@@ -248,12 +258,25 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
         stock.items.insert(item, id);
     }
 
-    if postings.len() > 1 {
+    let held = app.held_places().await?;
+    let postings = plan(rows, &held);
+    let generated = &postings[1..];
+    let missing = generated
+        .iter()
+        .map(|posting| posting.lines.len())
+        .sum::<usize>();
+    let held_default = first_posting
+        .lines
+        .iter()
+        .filter(|line| held.contains(&line.place))
+        .count();
+    let mut total = held_default + (rows - first_posting.lines.len() - missing);
+    if !generated.is_empty() {
         stock
             .statuses
             .insert(DEFECTIVE, app.lookup_id("inventory_status", DEFECTIVE).await?);
     }
-    for posting in &postings[1..] {
+    for posting in generated {
         total += post(&app, posting, &stock, bulk)
             .await
             .with_context(|| format!("post {:?}", posting.record))?;
@@ -277,10 +300,11 @@ async fn post(
         .lines
         .iter()
         .map(|line| {
-            let revision = line.revision.map(|code| &stock.revisions[code][&line.item]);
+            let place = &line.place;
+            let revision = line.revision.map(|code| &stock.revisions[code][&place.item_number]);
             json!({
-                "item_id": stock.items[&line.item], "item_revision_id": revision,
-                "location_id": stock.locations[line.facility][&line.location],
+                "item_id": stock.items[&place.item_number], "item_revision_id": revision,
+                "location_id": stock.locations[place.facility_number.as_str()][&place.location_number],
                 "type_id": stock.inventory_type, "status_id": stock.statuses[line.status],
                 "quantity": line.quantity,
             })
@@ -316,6 +340,33 @@ async fn post(
 }
 
 impl App<'_> {
+    async fn held_places(&self) -> anyhow::Result<HashSet<Place>> {
+        let route = "/inventory/current";
+        let mut path = route.to_owned();
+        let mut held = HashSet::new();
+        loop {
+            let mut page = self.call(Method::GET, &path, None).await?;
+            let rows = page["rows"]
+                .as_array_mut()
+                .context("read current inventory rows")?;
+            let Some(last) = rows.last() else {
+                return Ok(held);
+            };
+            let cursor = last["cursor"]
+                .as_str()
+                .context("read current inventory cursor")?;
+            let query = encode_read_query(&serde_json::Map::from_iter([(
+                "after_cursor".into(),
+                json!(cursor),
+            )]));
+            path = format!("{route}?{query}");
+            for row in rows {
+                let place = serde_json::from_value(row.take()).context("read current inventory place")?;
+                held.insert(place);
+            }
+        }
+    }
+
     async fn lookup_id(&self, model: &str, code: &str) -> anyhow::Result<Value> {
         let mut row = self.lookup(model, code).await?;
         let id = row["id"].take();
@@ -368,9 +419,10 @@ mod tests {
     #[test]
     fn bulk_plan_has_distinct_requests_and_rows() {
         let url = "https://stock.example/project/stock/api";
+        let empty = HashSet::new();
         for rows in [2, 101, 102, 500, 2000] {
-            let postings = plan(rows);
-            assert_eq!(postings, plan(rows));
+            let postings = plan(rows, &empty);
+            assert_eq!(postings, plan(rows, &empty));
             assert_eq!(
                 postings.iter().map(|posting| posting.lines.len()).sum::<usize>(),
                 rows
@@ -381,11 +433,34 @@ mod tests {
                 assert!(requests.insert(posting_request_id(url, posting)));
             }
         }
-        let postings = plan(2000);
+        let postings = plan(2000, &empty);
         let mut pairs = HashSet::new();
         for line in postings.iter().flat_map(|posting| &posting.lines) {
-            assert!(pairs.insert((&line.item, line.facility, &line.location)));
+            let place = &line.place;
+            assert!(pairs.insert((
+                &place.item_number,
+                &place.facility_number,
+                &place.location_number,
+            )));
         }
+
+        let postings = plan(101, &empty);
+        let requests: HashSet<_> = postings[1..]
+            .iter()
+            .map(|posting| posting_request_id(url, posting))
+            .collect();
+        let held = postings
+            .into_iter()
+            .flat_map(|posting| posting.lines)
+            .map(|line| line.place)
+            .collect();
+        let postings = plan(102, &held);
+        assert_eq!(postings.len(), 2);
+        assert_eq!(postings[1].lines.len(), 1);
+        assert!(!held.contains(&postings[1].lines[0].place));
+        assert!(postings
+            .iter()
+            .all(|posting| !requests.contains(&posting_request_id(url, posting))));
     }
 
     #[test]

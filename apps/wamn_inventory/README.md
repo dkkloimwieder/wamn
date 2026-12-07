@@ -28,6 +28,7 @@ Use a new installation and an org user with the following permissions. Add `wamn
 | Read lookups | `facility-status/query`, `location-status/query`, `location-type/query`, `item-status/query`, `item-type/query`, `item-revision-status/query`, `unit-of-measure/query`, `inventory-type/query`, `inventory-status/query`, `inv-trx-reason/query` |
 | Create master data | `facility/create`, `location/create`, `item/create`, `item-revision/create` |
 | Open stock | `inventory/open` |
+| Read current stock with `--rows` | `inventory/current` |
 
 For kind, follow the [local TLS instructions](../../docs/operations/deployment.md#local-access-and-owner-invitation) to trust the local CA. Sign in once at the org URL.
 
@@ -71,5 +72,7 @@ The first posting uses December 3, 2026 at 00:00 UTC. Each later posting uses th
 The command prints `Posted transaction {transaction_number} with {line count} lines` for each posting.
 It ends with `Opened {total} inventory rows`.
 
-If you retry, use the same `--rows` value. The request ID for each posting names its row range.
-If your last posting had fewer than 100 lines and you change its range, the app opens that range again.
+The command reads the rows that the app holds. It opens stock only at planned places that have no row yet.
+A retry or a larger `--rows` value adds only the missing rows. A smaller value adds nothing.
+A planned place counts as held if the app holds a row for that item at that facility and location.
+The quantity and status do not affect this count.
