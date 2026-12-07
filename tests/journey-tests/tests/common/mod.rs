@@ -43,6 +43,7 @@ use kube::api::{
     LogParams, Patch, PatchParams, PostParams,
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -226,6 +227,12 @@ pub struct Org {
 impl Org {
     /// Run `wamn org create` with a unique org and owner email, and open the owner session.
     pub async fn create() -> anyhow::Result<Self> {
+        let (org, _, _) = Self::create_with_password().await?;
+        Ok(org)
+    }
+
+    /// Create an org and retain its owner's credentials for CLI sign-in.
+    pub async fn create_with_password() -> anyhow::Result<(Self, String, SecretString)> {
         let capacity = failure::hold_capacity(Capacity::acquire());
         let cluster = load_cluster().await?;
         let name: OrgId =
@@ -235,19 +242,21 @@ impl Org {
         let (command, email) = cluster.org_create_command(&name);
         run(command).await?;
         let (owner, invitation) = invitation(&cluster.client, &email).await?;
-        let credentials = session(&cluster.client, &name, &email, &owner, &invitation).await?;
+        let (credentials, password) =
+            session_with_password(&cluster.client, &name, &email, &owner, &invitation).await?;
         let session = Arc::new(OwnerSession {
             client: cluster.client.clone(),
             audience: name::org_audience(&name),
             credentials: tokio::sync::Mutex::new(credentials),
         });
-        Ok(Self {
+        let org = Self {
             cluster,
             name,
             owner,
             session,
             _capacity: capacity,
-        })
+        };
+        Ok((org, email, password))
     }
 
     /// The org's control address through web.
@@ -1131,27 +1140,34 @@ pub(super) async fn session(
     principal: &PrincipalId,
     invitation: &str,
 ) -> anyhow::Result<SessionResponse> {
+    let (credentials, _) = session_with_password(client, org, email, principal, invitation).await?;
+    Ok(credentials)
+}
+
+async fn session_with_password(
+    client: &kube::Client,
+    org: &OrgId,
+    email: &str,
+    principal: &PrincipalId,
+    invitation: &str,
+) -> anyhow::Result<(SessionResponse, SecretString)> {
     let (identity, base, _forward) = host::identity_client(client, "password").await?;
-    let password = uuid::Uuid::new_v4().simple().to_string();
+    let password = SecretString::from(uuid::Uuid::new_v4().simple().to_string());
     let enrolled = identity
         .send(json_request(
             Request::post(format!("{base}{PASSWORD_ENROLL_PATH}")),
-            &json!({"principal_id": principal, "invitation": invitation, "password": password}),
+            &json!({"principal_id": principal, "invitation": invitation, "password": password.expose_secret()}),
         )?)
         .await?;
     let status = enrolled.status;
-    ensure!(
-        status == StatusCode::NO_CONTENT,
-        "enroll answered {status}: {}",
-        String::from_utf8_lossy(&enrolled.body().await?)
-    );
+    ensure!(status == StatusCode::NO_CONTENT, "enroll answered {status}");
     let session = identity
         .send(json_request(
             Request::post(format!("{base}{PASSWORD_SESSION_PATH}")),
-            &json!({"email": email, "password": password, "aud": name::org_audience(org)}),
+            &json!({"email": email, "password": password.expose_secret(), "aud": name::org_audience(org)}),
         )?)
         .await?;
-    read_session(session).await
+    Ok((read_session(session).await?, password))
 }
 
 async fn read_session(response: HttpsResponse) -> anyhow::Result<SessionResponse> {

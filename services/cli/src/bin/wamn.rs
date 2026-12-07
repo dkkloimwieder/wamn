@@ -15,6 +15,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Sign in to an org through web.
+    Login(wamn_cli::session::LoginArgs),
+    /// Revoke the saved sign-in for an org.
+    Logout(wamn_cli::session::LogoutArgs),
     #[command(subcommand)]
     Env(wamn_cli::env_requests::Command),
     RevokePat(wamn_cli::env_requests::RevokePat),
@@ -103,6 +107,8 @@ async fn main() -> anyhow::Result<()> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     match command {
+        Command::Login(args) => wamn_cli::session::login(args).await,
+        Command::Logout(args) => wamn_cli::session::logout(args).await,
         Command::Env(command) => {
             wamn_cli::env_requests::run(command, registry_auth_file.as_deref()).await
         }

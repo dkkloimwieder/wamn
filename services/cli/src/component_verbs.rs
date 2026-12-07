@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use crate::operation_verbs::ControlHost;
-use crate::route_request::request as route_request;
 use anyhow::{Context as _, ensure};
 use clap::{Args, Subcommand};
 use serde_json::Value;
@@ -112,19 +111,16 @@ pub async fn configuration(args: ConfigurationArgs, operation: &str) -> anyhow::
     Ok(())
 }
 
-/// Call one route and retain its result for adapters that follow an operation.
-pub(crate) async fn invoke(
-    host_url: &str,
-    token: &str,
+/// Read one control response.
+pub(crate) fn answer(
     operation: &str,
-    value: &Value,
+    response: hyper::Response<bytes::Bytes>,
 ) -> anyhow::Result<Value> {
-    let attachment = route(operation)?;
-    let request = route_request(host_url, token, attachment, value)?;
-    let response = crate::route_request::send(request)
-        .await
-        .context("call control route")?;
     let status = response.status();
+    ensure!(
+        status != hyper::StatusCode::UNAUTHORIZED,
+        "{operation} answered HTTP {status}"
+    );
     let body = response.into_body();
     ensure!(
         status.is_success(),
@@ -174,6 +170,7 @@ pub async fn integration_type(args: IntegrationTypeArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route_request::request as route_request;
     use serde_json::json;
 
     #[test]

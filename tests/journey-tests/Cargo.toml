@@ -44,6 +44,7 @@ rustls.workspace = true
 async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
 nkeys.workspace = true
 zeroize.workspace = true
+secrecy.workspace = true
 wamn-identity-client.workspace = true
 # The host journeys find control and application route paths in the route table.
 wamn-routes.workspace = true

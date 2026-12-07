@@ -5,8 +5,9 @@ mod common;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufRead as _, BufReader},
+    io::{BufRead as _, BufReader, Write as _},
     path::Path,
+    process::Stdio,
     time::Duration,
 };
 
@@ -29,9 +30,10 @@ use kube::{
     discovery::{Discovery, Scope},
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+use secrecy::ExposeSecret as _;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
-use tokio::time::timeout;
+use tokio::{io::AsyncWriteExt as _, time::timeout};
 use wamn_env::app_chart::plan::workload_name;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_registry::name;
@@ -68,7 +70,8 @@ common::journey! {
         expected.insert(id, ("/events/0/attributes", event_key, "/a/b"));
         check_saved_traces(move |file| check_trace_queries(file, request_path, expected))?;
         let source = host::fixture();
-        let env = Org::create().await?.apply(FIXTURE).await?;
+        let (org, email, password) = Org::create_with_password().await?;
+        let env = org.apply(FIXTURE).await?;
         // Kind serves the route metadata without an object store.
         host::reapply(&env, |file| {
             file["projects"][0]["apps"][FIXTURE]["client"] = json!({
@@ -83,7 +86,32 @@ common::journey! {
         let outputs = &org.cluster.outputs;
         let preview_app = "fixture-preview";
         let preview = OtherEnv::apply(org, "preview", preview_app).await?;
-        let mut deploy = org.command().await?;
+        let org_host = name::org_host(&org.name, &outputs.base_domain.parse()?);
+        let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
+        let mut ca_file = tempfile::NamedTempFile::new()?;
+        ca_file.write_all(&ca)?;
+        let config = tempfile::tempdir()?;
+        let control_url = format!("https://{org_host}");
+        let signed_in_command = || {
+            let mut command = org.cluster.command();
+            command.env("SSL_CERT_FILE", ca_file.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("WAMN_CONTROL_URL", &control_url);
+            command
+        };
+        let mut login = tokio::process::Command::from(signed_in_command());
+        let mut child = login.args(["login", "--url", &control_url, "--email", &email, "--password-stdin"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn()?;
+        let status = timeout(common::cluster::COMMAND_DEADLINE, async {
+            let mut input = child.stdin.take().context("open the login input pipe")?;
+            input.write_all(password.expose_secret().as_bytes()).await?;
+            drop(input);
+            Ok::<_, anyhow::Error>(child.wait().await?)
+        }).await.context("wait for CLI sign-in through web")??;
+        drop(password);
+        ensure!(status.success(), "CLI sign-in through web failed with {status}");
+        let mut deploy = signed_in_command();
         deploy.arg("deploy").arg(&source).args(["--app", preview_app, "--env"]).arg(&preview.file);
         run(deploy).await?;
 
@@ -102,7 +130,6 @@ common::journey! {
         let widget_list = format!("{request_path}?selector=%7B%7D");
         let prod_path = format!("{prod_mount}api{widget_list}");
         let preview_path = format!("{preview_mount}api{widget_list}");
-        let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
         let mut tls_address = outputs.web_address;
         tls_address.set_port(443);
         let client = common::https_client(&ca, tls_address)?;
@@ -206,7 +233,10 @@ fn check_trace_queries(
                     .find(|attribute| attribute["key"].as_str() == Some(key))
                     .and_then(|attribute| attribute.pointer("/value/stringValue"))
                     .and_then(Value::as_str);
-                ensure!(value == Some(output), "trace {id} must save {key} as {output}");
+                ensure!(
+                    value == Some(output),
+                    "trace {id} must save {key} as {output}"
+                );
             }
             for attribute in span["attributes"].as_array().into_iter().flatten() {
                 let Some(key @ ("http.uri" | "url.full")) = attribute["key"].as_str() else {
@@ -216,7 +246,10 @@ fn check_trace_queries(
                     .pointer("/value/stringValue")
                     .and_then(Value::as_str)
                     .with_context(|| format!("expected a string for span attribute {key}"))?;
-                ensure!(!value.contains('?'), "span attribute {key} contains a query");
+                ensure!(
+                    !value.contains('?'),
+                    "span attribute {key} contains a query"
+                );
                 found_request |= key == "http.uri" && value == request_path;
             }
         }

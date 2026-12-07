@@ -11,13 +11,14 @@ use hyper::header::{
 };
 use hyper::http::uri::Authority;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use serde::{Deserialize, Serialize};
-use wamn_identity_protocol::{PrincipalId, wire};
+use serde::Serialize;
+use wamn_identity_protocol::wire::{
+    self, BrowserRenewal, BrowserSessionResponse, RENEWAL_COOKIE as RENEWAL,
+    SESSION_COOKIE as SESSION,
+};
 
 use crate::{PROXY_TIMEOUT, ProxyBody, boxed, empty, remove_hop_headers};
 
-const SESSION: &str = "__Host-wamn-session";
-const RENEWAL: &str = "__Host-wamn-renewal";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
 const MAX_PASSWORD_BODY_BYTES: usize = 8192;
 
@@ -121,12 +122,6 @@ fn allows_session_write(headers: &HeaderMap) -> bool {
     sites.next().is_none() && matches!(site.as_bytes(), b"same-origin" | b"none")
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BrowserRenewal<'a> {
-    aud: &'a str,
-}
-
 #[derive(Serialize)]
 struct IdentityRenewal<'a> {
     aud: &'a str,
@@ -202,13 +197,6 @@ pub(super) async fn forward(
     Ok(Request::from_parts(parts, body))
 }
 
-#[derive(Serialize)]
-struct SessionTimes {
-    sub: PrincipalId,
-    expires_at: u64,
-    login_expires_at: u64,
-}
-
 fn set_cookies(
     headers: &mut HeaderMap,
     session: &str,
@@ -263,7 +251,7 @@ pub(super) async fn respond(
                     && !issued.renewal_token.is_empty(),
                 "identity returned an unusable session"
             );
-            let body = serde_json::to_vec(&SessionTimes {
+            let body = serde_json::to_vec(&BrowserSessionResponse {
                 sub: issued.sub,
                 expires_at,
                 login_expires_at,

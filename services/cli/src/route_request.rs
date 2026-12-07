@@ -29,10 +29,13 @@ pub(crate) fn request(
             .to_string();
         serde_json::to_vec(&json!([{"request_id":request_id,"value":value}]))?
     };
+    let mut authorization = hyper::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .context("encode bearer authorization")?;
+    authorization.set_sensitive(true);
     hyper::Request::builder()
         .method(attachment.method())
         .uri(url)
-        .header(hyper::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(hyper::header::AUTHORIZATION, authorization)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(bytes::Bytes::from(body)))
         .context("build control request")

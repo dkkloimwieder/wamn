@@ -1,0 +1,273 @@
+//! The CLI session file and credential exchange through a local HTTP listener.
+
+use std::{os::unix::fs::PermissionsExt as _, time::Duration};
+
+use anyhow::Context as _;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use cookie::Cookie;
+use http_body_util::{BodyExt as _, Full};
+use hyper::{
+    Method, Response, StatusCode,
+    header::{AUTHORIZATION, CONNECTION, COOKIE, ORIGIN, SET_COOKIE},
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde_json::json;
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use url::Url;
+use wamn_identity_protocol::{
+    records::WEB_CLIENT_ID,
+    wire::{self, BrowserRenewal, BrowserSessionResponse, RENEWAL_COOKIE, SESSION_COOKIE},
+};
+
+use super::super::Session;
+use super::{ControlHost, Credentials, SessionFile, component_verbs, org_audience, session_url};
+
+struct Call {
+    request: hyper::http::request::Parts,
+    body: Bytes,
+}
+
+async fn listen(
+    responses: Vec<Response<Full<Bytes>>>,
+) -> anyhow::Result<(Url, JoinHandle<anyhow::Result<Vec<Call>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+    let server = tokio::spawn(async move {
+        timeout(Duration::from_secs(10), async {
+            let mut calls = Vec::new();
+            for mut response in responses {
+                let (stream, _) = listener.accept().await?;
+                response.headers_mut().insert(CONNECTION, "close".parse()?);
+                let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+                let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                    let sender = sender.clone();
+                    let response = response.clone();
+                    async move {
+                        let (request, body) = request.into_parts();
+                        let body = body.collect().await?.to_bytes();
+                        assert!(sender.send(Call { request, body }).is_ok());
+                        Ok::<_, hyper::Error>(response)
+                    }
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await?;
+                calls.push(received.recv().await.context("observe the test request")?);
+            }
+            Ok::<_, anyhow::Error>(calls)
+        })
+        .await?
+    });
+    Ok((url, server))
+}
+
+fn fixture_session(id: &str, expires_in: u64) -> Session {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires_at = now + expires_in;
+    let claims = json!({
+        "iss": "https://identity.example.test",
+        "sub": "00112233-4455-6677-8899-aabbccddeeff",
+        "aud": org_audience(&"acme".parse().unwrap()),
+        "exp": expires_at,
+        "iat": now,
+        "jti": id,
+        "client_id": WEB_CLIENT_ID,
+    });
+    Session {
+        access_token: format!(
+            "fixture.{}.signature",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        ),
+        renewal_token: format!("renewal-{id}"),
+        expires_at,
+        login_expires_at: now + 3600,
+    }
+}
+
+fn renewed(session: &Session) -> anyhow::Result<Response<Full<Bytes>>> {
+    let times = BrowserSessionResponse {
+        sub: "00112233-4455-6677-8899-aabbccddeeff".parse()?,
+        expires_at: session.expires_at,
+        login_expires_at: session.login_expires_at,
+    };
+    Ok(Response::builder()
+        .header(
+            SET_COOKIE,
+            Cookie::build((SESSION_COOKIE, session.access_token.as_str()))
+                .secure(true)
+                .path("/")
+                .to_string(),
+        )
+        .header(
+            SET_COOKIE,
+            Cookie::build((RENEWAL_COOKIE, session.renewal_token.as_str()))
+                .secure(true)
+                .path("/")
+                .to_string(),
+        )
+        .body(Full::new(Bytes::from(serde_json::to_vec(&times)?)))?)
+}
+
+fn assert_session_call(
+    call: &Call,
+    url: &Url,
+    path: &str,
+    session: &Session,
+) -> anyhow::Result<()> {
+    assert_eq!(call.request.method, Method::POST);
+    assert_eq!(call.request.uri.path(), path);
+    assert_eq!(
+        call.request.headers[ORIGIN],
+        url.origin().ascii_serialization()
+    );
+    assert!(!call.request.headers.contains_key(AUTHORIZATION));
+    let cookies = call.request.headers[COOKIE].to_str()?;
+    let cookies = Cookie::split_parse(cookies)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow::anyhow!("read fixture request cookies"))?;
+    assert!(cookies.iter().any(|cookie| cookie.name() == SESSION_COOKIE && cookie.value() == session.access_token));
+    assert!(
+        cookies.iter().any(
+            |cookie| cookie.name() == RENEWAL_COOKIE && cookie.value() == session.renewal_token
+        )
+    );
+    let request: BrowserRenewal<'_> = serde_json::from_slice(&call.body)?;
+    assert_eq!(request.aud, org_audience(&"acme".parse().unwrap()));
+    Ok(())
+}
+
+fn assert_control_call(call: &Call, operation: &str, session: &Session) -> anyhow::Result<()> {
+    assert_eq!(
+        call.request.uri.path(),
+        component_verbs::route(operation)?
+            .path()
+            .context("control route path")?
+    );
+    assert!(call.request.headers[AUTHORIZATION] == format!("Bearer {}", session.access_token));
+    Ok(())
+}
+
+fn empty(status: StatusCode) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .body(Full::default())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn session_files_are_private_and_scoped_to_the_normalized_url() -> anyhow::Result<()> {
+    let config = tempfile::tempdir()?;
+    let file = SessionFile::in_directory(session_url("https://ACME.example:443")?, config.path());
+    let same = SessionFile::in_directory(session_url("https://acme.example/")?, config.path());
+    let other = SessionFile::in_directory(session_url("https://other.example/")?, config.path());
+    let first = fixture_session("first", 900);
+    let second = fixture_session("second", 900);
+    let _lock = file.create_and_lock().await?;
+    file.save(&first)?;
+    other.save(&second)?;
+    assert_eq!(file.path, same.path);
+    assert_ne!(file.path, other.path);
+    assert_eq!(
+        file.directory().metadata()?.permissions().mode() & 0o777,
+        0o700
+    );
+    for (file, expected) in [(&same, first), (&other, second)] {
+        assert_eq!(file.path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let saved = file.required()?;
+        assert!(saved.access_token == expected.access_token);
+        assert!(saved.renewal_token == expected.renewal_token);
+        assert_eq!(saved.expires_at, expected.expires_at);
+        assert_eq!(saved.login_expires_at, expected.login_expires_at);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_control_call_renews_before_expiry() -> anyhow::Result<()> {
+    let first = fixture_session("first", 15);
+    let second = fixture_session("second", 900);
+    let value = json!({"projects": []});
+    let (url, server) = listen(vec![
+        renewed(&second)?,
+        Response::new(Full::new(Bytes::from(serde_json::to_vec(
+            &json!([{"value":value}]),
+        )?))),
+    ])
+    .await?;
+    let config = tempfile::tempdir()?;
+    let file = SessionFile::in_directory(url.clone(), config.path());
+    drop(file.create_and_lock().await?);
+    file.save(&first)?;
+    let client = ControlHost {
+        url: url.to_string(),
+        credentials: Credentials::Saved(file),
+        audience: None,
+    };
+    assert_eq!(
+        client.call("control.mine", &json!({})).await?["projects"],
+        value["projects"]
+    );
+    let calls = server.await??;
+    assert_session_call(&calls[0], &url, wire::PASSWORD_RENEW_PATH, &first)?;
+    assert_control_call(&calls[1], "control.mine", &second)?;
+    let saved = SessionFile::in_directory(url, config.path()).required()?;
+    assert!(saved.renewal_token == second.renewal_token);
+    assert_eq!(saved.expires_at, second.expires_at);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_status_poll_renews_once_after_401_and_returns_the_second_error() -> anyhow::Result<()> {
+    let first = fixture_session("first", 900);
+    let second = fixture_session("second", 900);
+    let (url, server) = listen(vec![
+        Response::new(Full::new(Bytes::from_static(
+            br#"[{"value":{"job":"test-job"}}]"#,
+        ))),
+        empty(StatusCode::UNAUTHORIZED),
+        renewed(&second)?,
+        empty(StatusCode::UNAUTHORIZED),
+    ])
+    .await?;
+    let config = tempfile::tempdir()?;
+    let file = SessionFile::in_directory(url.clone(), config.path());
+    drop(file.create_and_lock().await?);
+    file.save(&first)?;
+    let client = ControlHost {
+        url: url.to_string(),
+        credentials: Credentials::Saved(file),
+        audience: None,
+    };
+    let error = client
+        .project("app.deploy", &"apps".parse()?, &"dev".parse()?, json!({}))
+        .await
+        .expect_err("the retried poll must return the server refusal");
+    assert!(error.to_string().contains("401"));
+    let calls = server.await??;
+    assert_control_call(&calls[0], "app.deploy", &first)?;
+    assert_control_call(&calls[1], "operation.status", &first)?;
+    assert_session_call(&calls[2], &url, wire::PASSWORD_RENEW_PATH, &first)?;
+    assert_control_call(&calls[3], "operation.status", &second)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_revokes_the_login_and_removes_its_file() -> anyhow::Result<()> {
+    let (url, server) = listen(vec![empty(StatusCode::NO_CONTENT)]).await?;
+    let config = tempfile::tempdir()?;
+    let file = SessionFile::in_directory(url.clone(), config.path());
+    let session = fixture_session("owner", 900);
+    drop(file.create_and_lock().await?);
+    file.save(&session)?;
+    assert!(file.revoke().await?);
+    let calls = server.await??;
+    assert_session_call(&calls[0], &url, wire::PASSWORD_LOGOUT_PATH, &session)?;
+    assert!(!file.path.try_exists()?);
+    assert!(!file.revoke().await?);
+    Ok(())
+}
