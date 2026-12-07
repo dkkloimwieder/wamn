@@ -67,7 +67,8 @@ Even item numbers use the assembly type. Every fifth inventory item has revision
 
 The command spreads the extra rows across items and locations in a fixed order. Quantities range from 1 to 500 EA.
 One in ten extra rows has defective status. Each posting has at most 100 lines.
-The first posting uses December 3, 2026 at 00:00 UTC. Each later posting uses the next day at the same time.
+The first posting uses December 3, 2026 at 00:00 UTC. Each later posting takes its date from its first place in the fixed order.
+The first 100 extra places give December 4, 2026 at 00:00 UTC. Each subsequent group of 100 gives the next day at the same time.
 
 The command prints `Posted transaction {transaction_number} with {line count} lines` for each posting.
 It ends with `Opened {total} inventory rows`.

@@ -26,6 +26,7 @@ const LOCATIONS_PER_FACILITY: usize = 20;
 const LOCATION_COUNT: usize = 2 * LOCATIONS_PER_FACILITY;
 const MAX_ROWS: usize = ITEM_COUNT * LOCATION_COUNT;
 const POSTING_LINE_MAXIMUM: usize = 100;
+const OPENING_PAIRS: [(usize, usize); 2] = [(1, 0), (2, 10)];
 
 #[derive(Debug, ClapArgs)]
 pub(crate) struct Args {
@@ -72,63 +73,67 @@ fn item_revision(number: usize) -> Option<&'static str> {
     (number % 10 == 1).then_some(REVISION_A)
 }
 
+fn place((number, location_index): (usize, usize)) -> Place {
+    Place {
+        item_number: item_number(number),
+        facility_number: if location_index < LOCATIONS_PER_FACILITY {
+            FACILITY_NUMBER.into()
+        } else {
+            SECOND_FACILITY_NUMBER.into()
+        },
+        location_number: location_number(location_index),
+    }
+}
+
+fn generated_pairs() -> impl Iterator<Item = (usize, usize)> {
+    (0..MAX_ROWS).filter_map(|index| {
+        let item_index = index % ITEM_COUNT;
+        let location_index = (11 * (index / ITEM_COUNT) + item_index) % LOCATION_COUNT;
+        let pair = (item_index + 1, location_index);
+        (!OPENING_PAIRS.contains(&pair)).then_some(pair)
+    })
+}
+
 fn plan(rows: usize, held: &HashSet<Place>) -> Vec<Posting> {
     // Even at MAX_ROWS, the last posting falls in December.
     let occurred_at = |days: usize| format!("2026-12-{:02}T00:00:00Z", 3 + days);
-    let line = |(number, location_index), status, quantity: usize| Line {
-        place: Place {
-            item_number: item_number(number),
-            facility_number: if location_index < LOCATIONS_PER_FACILITY {
-                FACILITY_NUMBER.into()
-            } else {
-                SECOND_FACILITY_NUMBER.into()
-            },
-            location_number: location_number(location_index),
-        },
-        revision: item_revision(number),
+    let line = |pair: (usize, usize), status, quantity: usize| Line {
+        place: place(pair),
+        revision: item_revision(pair.0),
         status,
         quantity: quantity.to_string(),
     };
-    let opening_pairs = [(1, 0), (2, 10)];
     let mut postings = vec![Posting {
         record: vec![FACILITY_NUMBER.into(), OPENING_BALANCE.into()],
         occurred_at: occurred_at(0),
         lines: vec![
-            line(opening_pairs[0], ACTIVE, 10),
-            line(opening_pairs[1], ACTIVE, 5),
+            line(OPENING_PAIRS[0], ACTIVE, 10),
+            line(OPENING_PAIRS[1], ACTIVE, 5),
         ],
     }];
-    let mut missing = (0..MAX_ROWS)
-        .filter_map(|j| {
-            let item_index = j % ITEM_COUNT;
-            let location_index = (11 * (j / ITEM_COUNT) + item_index) % LOCATION_COUNT;
-            let pair = (item_index + 1, location_index);
-            (!opening_pairs.contains(&pair)).then_some(pair)
-        })
-        .take(rows - opening_pairs.len())
+    let mut missing = generated_pairs()
+        .take(rows - OPENING_PAIRS.len())
         .enumerate()
         .filter_map(|(index, pair)| {
             let status = if index % 10 == 9 { DEFECTIVE } else { ACTIVE };
             let line = line(pair, status, (index * 37) % 500 + 1);
             (!held.contains(&line.place)).then_some((index, line))
         });
-    while let Some((first, first_line)) = missing.next() {
+    while let Some((first_index, first_line)) = missing.next() {
+        let mut record = vec![
+            FACILITY_NUMBER.into(),
+            OPENING_BALANCE.into(),
+            "rows".into(),
+            first_index.to_string(),
+        ];
         let mut lines = vec![first_line];
-        let mut last = first;
         for (index, line) in missing.by_ref().take(POSTING_LINE_MAXIMUM - 1) {
-            last = index;
+            record.push(index.to_string());
             lines.push(line);
         }
         postings.push(Posting {
-            record: vec![
-                FACILITY_NUMBER.into(),
-                OPENING_BALANCE.into(),
-                "rows".into(),
-                first.to_string(),
-                last.to_string(),
-                lines.len().to_string(),
-            ],
-            occurred_at: occurred_at(postings.len()),
+            record,
+            occurred_at: occurred_at(1 + first_index / POSTING_LINE_MAXIMUM),
             lines,
         });
     }
@@ -261,16 +266,15 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
     let held = app.held_places().await?;
     let postings = plan(rows, &held);
     let generated = &postings[1..];
-    let missing = generated
-        .iter()
-        .map(|posting| posting.lines.len())
-        .sum::<usize>();
     let held_default = first_posting
         .lines
         .iter()
         .filter(|line| held.contains(&line.place))
         .count();
-    let mut total = held_default + (rows - first_posting.lines.len() - missing);
+    let held_generated = generated_pairs()
+        .filter(|&pair| held.contains(&place(pair)))
+        .count();
+    let mut total = held_default + held_generated;
     if !generated.is_empty() {
         stock
             .statuses
@@ -461,6 +465,14 @@ mod tests {
         assert!(postings
             .iter()
             .all(|posting| !requests.contains(&posting_request_id(url, posting))));
+
+        let mut lines = plan(6, &empty).remove(1).lines;
+        let held_third = HashSet::from([lines.remove(2).place]);
+        let held_second = HashSet::from([lines.remove(1).place]);
+        assert_ne!(
+            posting_request_id(url, &plan(6, &held_third)[1]),
+            posting_request_id(url, &plan(6, &held_second)[1]),
+        );
     }
 
     #[test]
