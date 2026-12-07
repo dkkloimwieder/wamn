@@ -127,9 +127,22 @@ It records the start after it takes the environment lock.
 Only a standalone `env.refresh` Job sets the bundle digest, in the same transaction as its success event.
 `wamn env create` and `project_env.deactivate` clear the digest at the start. `env.configure` clears it when it reserves the selected projects.
 The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
-An org administrator calls `GET env.document` with `{env}` to read the current registry settings in the `env.configure` document format.
-The route lists active projects with applied settings because a user can add a recorded-only project and finish its apply by applying again.
-An environment without an assigned target uses the only active target. The route refuses the read if there are zero or multiple active targets.
+
+`env.document` serves `GET /wamn_control/env/document` and requires org administrator authority.
+Pass `env` as a JSON string in the query. Control reads the environment in the org that it serves.
+The response contains an array with one outcome.
+The successful outcome's `value` contains the same environment object that `env.configure` accepts in `document`.
+It contains `org`, `env`, `target`, `prod`, `disposable`, `readiness_budget_seconds`, `drain_bound_seconds`, `revocation_seconds`, and `projects`.
+It also contains `connections` if the environment has connection pins.
+Each project contains `name`, `database`, `schema`, and `apps`. The `apps` map lists active applications.
+
+The route uses the same project selection as `configuration::active_applied`.
+It includes only active project deployments with applied configuration, in project name order.
+If an apply stopped before it saved a project's configuration, add that project to the document and apply again to finish it.
+If the environment has no active project deployments with applied configuration, the route returns `projects: []`.
+If `target_id` is `NULL`, the route uses the only active target. If zero or multiple targets are active, it returns `not_found` for `target`.
+If the environment does not exist, the route returns `env_not_found` for `env`.
+
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
 On every environment apply, the worker runs the record history SQL, applies pending project migrations, and reapplies project grants.

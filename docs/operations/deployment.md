@@ -401,7 +401,6 @@ The local TLS ingress listens on host port 443.
 Port 80 reaches the same ingress controller.
 For the same control call through web on port 80, use `http://local.wamn.localhost/wamn_control/control/mine`.
 On port 443, the org certificate covers `local.wamn.localhost` and `*.local.wamn.localhost`.
-Use port 80 for local CLI calls to the org or environment host.
 To use HTTPS, export the public CA from the kind cluster and pass it to curl.
 If you use HTTPS with `wamn` or a browser, add the CA to the client's trust store.
 
@@ -413,6 +412,7 @@ curl -i --cacert /tmp/wamn-local-access/edge-ca.crt \
 ```
 
 Kind selects no hosted UI artifact.
+After you trust the local CA, [sign in with the CLI](#sign-in-with-the-cli) at `https://local.wamn.localhost`.
 
 Call an application route through web at `/<project>/<app>/api/<route path>` on the environment host.
 Web removes the app mount and the `/api` prefix before it forwards a route declared by the app.
@@ -426,12 +426,7 @@ After you deploy the platform fixture, call its widget list route without a toke
 curl -i 'http://dev.local.wamn.localhost/fixture/platform-fixture/api/widget/list?selector=%7B%7D'
 ```
 
-Set `WAMN_TOKEN` to a project API token with the widget list permission.
-Send it as a bearer token to get HTTP 200.
-
-```bash
-curl -i -H "Authorization: Bearer $WAMN_TOKEN" 'http://dev.local.wamn.localhost/fixture/platform-fixture/api/widget/list?selector=%7B%7D'
-```
+The [smoke journey](../../tests/journey-tests/tests/smoke.rs) makes sure that an authorized widget list request returns HTTP 200.
 
 `GET /<project>/<app>/` serves the pinned web client for that application.
 If the app has no pinned web client, `GET` and `HEAD` at its mount return HTTP 404 with an empty body.
@@ -555,6 +550,41 @@ Each node offered 1930m CPU and 6,026 MiB memory for pods.
 The org added one control pod that requested 100m CPU and 256 MiB memory.
 The environment had no projects and ran no pods.
 
+## Sign in with the CLI
+
+Set `WAMN_CONTROL_URL` to `https://<org host>` for control commands.
+Run `wamn login --url 'https://<org host>'` with the same URL.
+Enter your email at the prompt or pass `--email '<email>'`.
+At the `Password:` prompt, type your password. The terminal hides what you type.
+If you pipe the password through standard input, pass both `--password-stdin` and `--email`.
+
+The CLI saves one JSON session file per HTTPS control URL, keyed by host and port.
+It uses mode `0600` and writes to `$XDG_CONFIG_HOME/wamn/sessions/<url hash>.json`.
+If `XDG_CONFIG_HOME` is unset or relative, the CLI uses `~/.config/wamn/sessions/<url hash>.json`.
+The file contains `access_token`, `renewal_token`, `expires_at`, and `login_expires_at`.
+
+The CLI renews a saved session before a request if its access token is expired or within 30 seconds of expiry.
+If a request with a saved session returns HTTP 401, the CLI renews the session and retries the request once.
+For scripts, CI, and journeys, supply `WAMN_TOKEN`. When set, it takes precedence over the saved session.
+
+If a command takes `--app-url`, use HTTPS on the org host or one of its environment hosts.
+Use the same port as `WAMN_CONTROL_URL`.
+
+Run `wamn logout` to revoke the saved session for `WAMN_CONTROL_URL` and remove its file.
+To select another org, run `wamn logout --url 'https://<org host>'`.
+
+## Apply projects to an environment
+
+Before you start, provision the environment and create its projects in the org.
+Sign in as an org administrator to apply the environment.
+
+| Web | CLI |
+| --- | --- |
+| 1. Sign in at `https://<org host>`. In *Projects*, select a project. Under *Environments*, enter the *Environment name*. Select *Open environment*. | 1. Run `wamn login --url 'https://<org host>'`. Set `WAMN_CONTROL_URL` to the same URL. |
+| 2. In *Projects in this environment*, select *Add project*. Select the project. Enter its database size and applications. Select *Save project*. | 2. Add the project, its database size, and its applications to `projects` in [the environment file](#application-and-schema-operations). |
+| 3. To change a project, select *Edit*. Update its fields. Select *Save project*. Select *Apply* to apply the projects. | 3. To change a project, edit its entry in `env.yaml`. Run `wamn env apply --env env.yaml` to apply the projects. |
+| 4. To deactivate a project deployment, select *Remove from environment* for that project. | 4. To deactivate a project deployment, run `wamn env deactivate-project ORG/ENV/PROJECT`. If you apply the file again, omit that project. |
+
 ## Application and schema operations
 
 The native control service starts application operations as Kubernetes Jobs.
@@ -602,8 +632,7 @@ The project operation Job makes project and host chart changes under its own env
 Configure creates the CDC reader's ServiceAccount from `operations.capture`. The Deployment mounts the replication login and the project's database CA certificate. Delete removes the account with the reader.
 
 
-Set `WAMN_CONTROL_URL` to the deployed control host and `WAMN_TOKEN` to your password session token.
-`wamn deploy` and `wamn rollback` require these control credentials.
+[Sign in with the CLI](#sign-in-with-the-cli) before you run `wamn deploy` or `wamn rollback`.
 The published `wamn schema diff`, deployed `schema apply`, and `schema reset` commands also use those routes.
 The CLI starts the Job and polls `operation.status`.
 It prints one line when the state changes and prints the log tail once when the Job ends.
@@ -626,7 +655,6 @@ The worker uses the org origin for packages and application components. It uses 
 On kind, both origins use the local registry. The worker uses HTTP for its local registry reads.
 `wamn publish` uses the existing build output and starts no Job.
 
-Application, schema and administration commands require `WAMN_CONTROL_URL` and `WAMN_TOKEN`.
 Control selects the installed database, chart, registry and broker configuration.
 The CLI sends database operations to the control service.
 See [Native control](../architecture/control.md) for the service and worker configuration.
@@ -641,7 +669,9 @@ Use 1 to 40 lowercase ASCII letters, digits, and single hyphens for application 
 Put hyphens between letters or digits.
 See [Naming](../architecture/naming.md#environment-names) for the reserved project names.
 The [environment schema](../../crates/env/env.schema.json) describes the YAML fields.
-Set `database` under each project.
+Give each project its own `projects[].database` entry in the environment file.
+Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
+To enable backups for a project, set `backup.cadence` and `backup.retention` in its `database` entry.
 Each app uses the path `/<project>/<app>/`.
 If the environment file sets `prod: true`, web serves that app on `<org>.<domain>`.
 Otherwise, web uses `<env>.<org>.<domain>`.
@@ -867,8 +897,7 @@ Use an explicitly selected cluster, namespace, and environment for the commands 
 
 ### Project integrations and environment connections
 
-Set `WAMN_CONTROL_URL` to the control host URL for the organization.
-Set `WAMN_TOKEN` to a session token with project administrator authority.
+[Sign in with the CLI](#sign-in-with-the-cli) as a project administrator for the org.
 
 To list the platform integration types, save `{"project":"fixture"}` in `/private/project.json`.
 Run `wamn integration-type list --file /private/project.json`.
@@ -1169,8 +1198,8 @@ The route bodies and limits are in [password enrollment](../architecture/executi
 Every other role is authored in the project and grants its stable operation references `<package>:<interface>/<operation>` while active.
 
 Give a role with `wamn grant-role`, and take it away with `wamn revoke-role`.
-Set `WAMN_APP_URL` to the application API base URL, including `/<project>/<app>/api`.
-Export the caller's session token as `WAMN_TOKEN`.
+[Sign in with the CLI](#sign-in-with-the-cli) for the org that owns the application.
+Set `WAMN_APP_URL` to the HTTPS application API base URL, including `/<project>/<app>/api`.
 The target user is named by principal UUID:
 
 ```bash
@@ -1189,8 +1218,7 @@ Create an API service and its PAT through control with `wamn create-api-service`
 
 ### Project environment membership
 
-Set `WAMN_CONTROL_URL` to the control URL for the org in the environment file.
-Set `WAMN_TOKEN` to a session token for the same org with project administrator authority.
+[Sign in with the CLI](#sign-in-with-the-cli) as a project administrator for the org in the environment file.
 Set `PRINCIPAL_ID` to the UUID of an active member of the organization.
 Replace `fixture` and `env.yaml` with the target project and environment file.
 To grant membership, run this command.

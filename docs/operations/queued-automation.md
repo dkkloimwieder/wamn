@@ -1,7 +1,8 @@
 # Workflow operations
 
 Workflow commands connect to the application host and require its `admin` role.
-Set `WAMN_TOKEN` to the administrator's session token. Pass the application API base URL, including `/<project>/<app>/api`, in `--app-url`.
+[Sign in with the CLI](deployment.md#sign-in-with-the-cli) for the org that owns the application.
+Pass the HTTPS application API base URL, including `/<project>/<app>/api`, in `--app-url`.
 
 ## Author and enable a workflow
 

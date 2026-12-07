@@ -661,7 +661,7 @@ Already admitted work retains its caller. Revocation does not cancel that work o
 
 Create an API identity with `wamn create-api-service`.
 Supply the project, environment file, name, display name, one or more `--role` values, and `--lifetime-seconds`.
-The verb uses `WAMN_CONTROL_URL` and `WAMN_TOKEN`.
+[Sign in with the CLI](../operations/deployment.md#sign-in-with-the-cli) before you run the command.
 The session must belong to the org in the environment file.
 Control builds the project login from `registry.project_env` when it connects.
 `--emit-secret` names a private JSON output file. The verb prints only the principal id.

@@ -954,7 +954,7 @@ The owner runs step 1. The agent runs steps 2 through 7.
    Run `wamn env create --env env.yaml`.
    `wamn env create` decodes the whole file, then uses `org`, `env`, and `prod`.
    Keep all other required fields in the file. The command accepts `projects: []`.
-   `wamn env apply` needs at least one project. Each project needs its own `database` settings.
+   `wamn env apply` needs at least one project. Each project needs its own `database` entry.
 
    ```yaml
    org: dkk
@@ -980,6 +980,8 @@ The owner runs step 1. The agent runs steps 2 through 7.
    curl -i "https://$ORG.wamn.dev/api/session"
    curl -i "https://$ORG.wamn.dev/"
    ```
+
+After you provision the environment, [add and apply projects](deployment.md#apply-projects-to-an-environment).
 
 ### Platform UI on GKE
 

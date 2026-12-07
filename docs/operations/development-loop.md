@@ -11,11 +11,11 @@ Use the [deployment procedure](deployment.md) to install a disposable developmen
 Prepare the environment namespace and its Secrets. [Deployment](deployment.md#local-platform)
 Provision the environment from its file with `wamn env create --env env.yaml` using the admin kubeconfig.
 Create each project with the [`project.create` control route](../architecture/control.md).
-Apply its authored `env.yaml` through `wamn env apply`.
 Make the registry and control endpoint reachable from the development machine.
 Use the platform's own credential and identity services for connections and sign-in.
 
-Set `WAMN_CONTROL_URL` to the control service URL and `WAMN_TOKEN` to the caller's token.
+[Sign in with the CLI](deployment.md#sign-in-with-the-cli) as an org administrator.
+Run `wamn env apply --env env.yaml`.
 If SQL or the verification schema changes, refresh the [committed describe evidence](building.md#wamn-build).
 Pass `--refresh-describe` to a dev invocation to refresh with the dev base pins.
 Set `DATABASE_URL` for that invocation.

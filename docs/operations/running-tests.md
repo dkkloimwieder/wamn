@@ -387,7 +387,8 @@ If a command runs zero cases, the smoke run is incomplete.
 
 ### Platform and environment apply on kind
 
-[Deployment](deployment.md#local-platform) gives the `wamn platform deploy` and `wamn env apply` procedure for a local cluster.
+[Local platform](deployment.md#local-platform) gives the `wamn platform deploy` procedure.
+For manual environment apply, follow the [CLI procedure](deployment.md#apply-projects-to-an-environment).
 `cargo xtask kind-cluster-create` creates or reuses the `wamn-local` cluster and its registry on port 5001.
 
 The workflow journey replaces one NATS member and waits for all members to become ready.
