@@ -516,22 +516,27 @@ With only the platform and infrastructure charts installed, identity is the only
 Identity samples 10 percent of new traces by default and sets `OTEL_LOGS_EXPORTER=none`.
 Log objects appear only after a workload sends logs over the OpenTelemetry Protocol (OTLP).
 
-On 2026-12-06, the third install of commit `45cecb18d` on cluster `wamn` used only the platform and infrastructure charts.
-The cluster ran GKE `1.36.4-gke.2377003` on three `e2-standard-2` nodes.
+On 2026-12-07, cluster `wamn` ran GKE `1.36.4-gke.2377003` on three `e2-standard-2` nodes.
+The 19 other pods in `platform`, `cert-manager`, `hosts`, and `dkk` ran. The `dkk/prod` environment had no pods.
+GKE now logs and monitors system components only, with managed Prometheus disabled.
 Each node offered 1930m CPU, 6,026 MiB memory, 17.5 GiB ephemeral storage, and space for 110 pods.
 Each row shows the requests from all pods on one node.
 
 | CPU request | Memory request |
 | --- | --- |
-| 1539m (79 percent) | 2,996 MiB (49 percent) |
-| 1261m (65 percent) | 2,275 MiB (37 percent) |
-| 1399m (72 percent) | 2,695 MiB (44 percent) |
+| 1534m (79 percent) | 2,962 MiB (49 percent) |
+| 1200m (62 percent) | 2,128 MiB (35 percent) |
+| 1444m (74 percent) | 2,885 MiB (47 percent) |
 
-The 41 GKE system pods in `kube-system`, `gke-managed-*`, and `gmp-system` requested 2,001m CPU and 3,877 MiB memory in total.
+The 36 GKE system pods all ran in `kube-system` and requested 1,898m CPU and 3,734 MiB memory in total.
+The `gke-managed-*` and `gmp-system` namespaces had no pods.
+`fluentbit-gke` collects system component logs only, and `gke-metrics-agent` collects GKE system metrics, which include CPU and memory use of workload containers.
 The largest per-node system requests included `anetd` (200m, 200 MiB), `fluentbit` (105m, 230 MiB), and `gke-metadata-server` (100m, 100 MiB).
 `kube-dns` requested 110m CPU and 115 MiB memory on each of two nodes.
-WAMN platform and infrastructure pods requested 2,180m CPU and 3,984 MiB memory in total.
-The three nodes had about 1,590m CPU and 10,100 MiB memory available for more requests.
+The 19 other pods in `platform`, `cert-manager`, `hosts`, and `dkk` requested 2,280m CPU and 4,240 MiB memory in total.
+The three nodes had about 1,612m CPU and 10,100 MiB memory available for more requests.
+
+With GKE defaults on 2026-12-06, the third install of commit `45cecb18d` used only the platform and infrastructure charts. Per-node totals were 1539m CPU and 2,996 MiB, 1261m CPU and 2,275 MiB, and 1399m CPU and 2,695 MiB. The 41 system pods in `kube-system`, `gke-managed-*`, and `gmp-system` requested 2,001m CPU and 3,877 MiB memory in total.
 
 Each node had a 45 GiB boot file system and used 11.1 to 11.4 GiB. Container images accounted for 4.6 to 4.8 GiB per node.
 The `wamn-pg-1` volume used 10 GiB on `standard-rwo`. Three NATS resolver volumes used 1 GiB each on `standard-rwo`.

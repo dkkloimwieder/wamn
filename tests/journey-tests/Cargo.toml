@@ -12,6 +12,7 @@ wamn-broker.workspace = true
 wamn-event.workspace = true
 wamn-number-pattern.workspace = true
 wamn-package.workspace = true
+wamn-release.workspace = true
 url.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
