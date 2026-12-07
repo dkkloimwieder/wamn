@@ -284,7 +284,7 @@ manifest.Package {
             "issue.blocker_summary" = {id = "issue-blocker-summary-http", path = "/issue/blocker-summary"}
             "issue.documents" = {id = "issue-documents-http", path = "/issue/documents"}
             "document.issues" = {id = "document-issues-http", path = "/document/issues"}
-            "issue.files" = {id = "issue-files-http", path = "/issue/files"}
+            "issue.files" = {id = "issue-files-http", path = "/issue/file-list"}
         }
     }
 }

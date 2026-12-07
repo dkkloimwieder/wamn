@@ -400,8 +400,29 @@ pub fn app_dependency_permissions(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use wamn_test_infrastructure::publish::source_manifest;
+
+    #[test]
+    fn built_tracker_routes_pass_attachment_planning() -> anyhow::Result<()> {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_issue_tracker");
+        let path = wamn_build_output::package_manifest_path(&source);
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read the built tracker manifest {}", path.display()))?;
+        let manifest = wamn_component_policy::PackageManifest::from_slice(&bytes)?;
+        let packages = BTreeMap::from([(manifest.package.id.clone(), manifest)]);
+        let contracts = route_contracts(&packages);
+        let deploy = packages
+            .into_values()
+            .next()
+            .and_then(|package| package.deploy)
+            .context("tracker has no compiled deployment")?;
+        assert!(!deploy.routes.is_empty(), "tracker has no compiled routes");
+        resolve_owned_route_methods(deploy.routes, &contracts)?;
+        Ok(())
+    }
 
     fn refresh_definition_hash(attachment: &mut ServingAttachment) {
         attachment.definition_hash = wamn_digest::canonical_json_sha256(&attachment.definition);

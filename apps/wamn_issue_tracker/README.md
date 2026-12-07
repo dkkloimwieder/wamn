@@ -93,6 +93,7 @@ wamn grant-project-env-membership --project "$PROJECT" --env env.yaml --principa
 
 The admin assigns the role to users with `user_role.grant`. [User roles](../../docs/operations/deployment.md#user-roles)
 Grant each permission by its stable reference. For example, `issue.add_dependency` requires `wamn-issue-tracker:issue/add-dependency`.
+The `issue.files` operation lists attached files at `GET /issue/file-list`.
 Assigning an issue to a user grants no permission.
 
 | Role | Access | Permission references |
