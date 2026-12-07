@@ -494,6 +494,8 @@ wamn platform deploy platform-gcp.yaml --only infrastructure
 
 Run the Resend setup on every deployment. [Resend setup](gcp.md#resend)
 To change an existing key, follow [Rotate the Resend key](gcp.md#rotate-the-resend-key).
+You can deploy with a published bundle that pins the platform UI digest.
+If you build the bundle, pass the GCP values file with `--cluster` to `cargo xtask build-platform` to include the UI. [Platform UI on GKE](gcp.md#platform-ui-on-gke)
 Deploy the platform with those values.
 
 ```bash

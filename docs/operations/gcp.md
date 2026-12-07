@@ -807,7 +807,8 @@ gcloud compute disks delete "$DISK_NAME" --project wamn-dev --zone "$DISK_ZONE" 
 
 ## 4. Platform deployment boundary
 
-GCP and kind use the same platform artifact set and prepared chart contract.
+GCP and kind share the platform images and the prepared chart contract.
+The GCP build also publishes the platform UI. The kind build omits it.
 `cargo xtask build-platform` builds and pins the shared images and the role components.
 The GCP values file names the web bucket. BuildKit runs on the calling machine.
 The prepared chart supplies the pinned control image for the system SQL Job in namespace `platform`.
@@ -818,7 +819,7 @@ Loopback registries use HTTP.
 
 [Deployment](deployment.md#local-platform) describes prepared chart deployment, status, access, and cleanup on kind.
 The 2026-12-06 run reached control through the public Gateway. The collector wrote a trace object.
-Web uploads still need cloud testing. Production policies outside this run still need cloud testing.
+Production policies outside this run still need cloud testing.
 Use the prepared chart bundle and the cloud credentials described above.
 
 Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
@@ -959,6 +960,49 @@ The owner runs step 1. The agent runs steps 2 through 7.
    curl -i "https://$ORG.wamn.dev/api/session"
    curl -i "https://$ORG.wamn.dev/"
    ```
+
+### Platform UI on GKE
+
+On 2026-12-06, the running bundle had no UI. Service `c-dkk-http` had `"platformUi":null` in its `wamn.dev/web-release` annotation.
+A build without `--cluster` pins no UI.
+
+The agent ran these commands from the release checkout root.
+The Docker configuration under `DOCKER_CONFIG` listed only the gcloud credential helper.
+The platform values file sets `gcp.buckets.web` to `wamn-dev-web`.
+
+```bash
+pnpm install --offline
+cargo xtask build-platform --registry us-central1-docker.pkg.dev/wamn-dev/wamn --out '<bundle folder>' --cluster '<platform values file>'
+wamn platform deploy '<platform values file>' --chart '<bundle folder>'
+wamn platform rollout
+```
+
+The prepared org chart's `values.yaml` carries the UI digest in `control.platformUi`.
+After rollout, make sure that the `wamn.dev/web-release` annotation on `c-dkk-http` shows that digest.
+
+For the upload, `wamn` reads registry credentials only from `WAMN_REGISTRY_AUTH_FILE`. It needs an `auths` entry with a username and password and uses no credential helpers.
+The agent used a Bash pipe to pass a short-lived token without saving it to a file. The upload reads the pipe once.
+The bucket client uses Application Default Credentials. Set `GOOGLE_APPLICATION_CREDENTIALS` to the uploading account's credential file.
+Without that variable, the client reads the default gcloud folder, which belongs to another account on the agent's machine.
+
+```bash
+GOOGLE_APPLICATION_CREDENTIALS="$CLOUDSDK_CONFIG/legacy_credentials/wamn-agent@wamn-dev.iam.gserviceaccount.com/adc.json" \
+WAMN_REGISTRY=us-central1-docker.pkg.dev/wamn-dev/wamn \
+WAMN_REGISTRY_AUTH_FILE=<(printf '{"auths":{"us-central1-docker.pkg.dev":{"username":"oauth2accesstoken","password":"%s"}}}' \
+  "$(gcloud auth print-access-token --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --project=wamn-dev)") \
+wamn web upload --platform-ui '<digest>' --bucket gs://wamn-dev-web
+```
+
+The upload reported `platform-ui gs://wamn-dev-web/platform-ui/sha256-<hex>/ written`.
+
+Through the Gateway, `/`, `/invite`, `/recover`, and `/reset` returned HTTP 200 with the same index page.
+`/config.json` returned `{"org":"dkk"}`. Both asset files that the index names returned HTTP 200.
+Control returned HTTP 404 `route-not-found` for `/api/session`.
+The identity password listener returned HTTP 404 `not found` for `GET /password/session`. It accepts only POST.
+Edge logs showed no bucket error.
+
+If you repeat `wamn org create` to resend the invitation, it installs the checkout's org chart with `control.platformUi` set to `null`.
+The UI stops serving. Run `wamn platform rollout` to restore the digest. Bead `wamn-der5n.24` tracks this behavior.
 
 ### Inspect the edge Gateway
 
