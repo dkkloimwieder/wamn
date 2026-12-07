@@ -223,7 +223,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
     if !bulk {
         return opened.map(|_| ());
     }
-    opened.with_context(|| format!("post {:?}", first_posting.record))?;
+    let opened = opened.with_context(|| format!("post {:?}", first_posting.record))?;
 
     let second_facility = app
         .create("facility", &[SECOND_FACILITY_NUMBER], json!({
@@ -263,28 +263,22 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
         stock.items.insert(item, id);
     }
 
-    let held = app.held_places().await?;
+    let (held, mut inventory_ids) = app.held_places().await?;
+    inventory_ids.extend(opened);
     let postings = plan(rows, &held);
     let generated = &postings[1..];
-    let held_default = first_posting
-        .lines
-        .iter()
-        .filter(|line| held.contains(&line.place))
-        .count();
-    let held_generated = generated_pairs()
-        .filter(|&pair| held.contains(&place(pair)))
-        .count();
-    let mut total = held_default + held_generated;
     if !generated.is_empty() {
         stock
             .statuses
             .insert(DEFECTIVE, app.lookup_id("inventory_status", DEFECTIVE).await?);
     }
     for posting in generated {
-        total += post(&app, posting, &stock, bulk)
+        let opened = post(&app, posting, &stock, bulk)
             .await
             .with_context(|| format!("post {:?}", posting.record))?;
+        inventory_ids.extend(opened);
     }
+    let total = inventory_ids.len();
     println!("Opened {total} inventory rows");
     Ok(())
 }
@@ -299,7 +293,7 @@ async fn post(
     posting: &Posting,
     stock: &StockIds,
     bulk: bool,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Vec<String>> {
     let lines = posting
         .lines
         .iter()
@@ -322,9 +316,12 @@ async fn post(
             "occurred_at": posting.occurred_at, "line": lines,
         },
     });
-    let opened = app.call(Method::POST, OPEN, Some(opening)).await?;
+    let mut opened = app.call(Method::POST, OPEN, Some(opening)).await?;
+    let inventory = opened.get_mut("inventory").map(Value::take);
     let transaction = opened["transaction_number"].as_str().context("opening transaction number")?;
-    let inventory = opened["inventory"].as_array().context("opening stock result")?;
+    let Some(Value::Array(inventory)) = inventory else {
+        bail!("opening stock result");
+    };
     let count = inventory.len();
     if bulk {
         ensure!(
@@ -332,29 +329,40 @@ async fn post(
             "expected {} lines, got {count}",
             posting.lines.len()
         );
-        println!("Posted transaction {transaction} with {count} lines");
-        return Ok(count);
     }
     let numbers = inventory
-        .iter()
-        .map(|row| row["id"].as_str().context("inventory number"))
+        .into_iter()
+        .map(|mut row| match row.get_mut("id").map(Value::take) {
+            Some(Value::String(id)) => Ok(id),
+            _ => bail!("inventory number"),
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    println!("Posted transaction {transaction} for inventory {}", numbers.join(", "));
-    Ok(count)
+    if bulk {
+        println!("Posted transaction {transaction} with {count} lines");
+    } else {
+        println!("Posted transaction {transaction} for inventory {}", numbers.join(", "));
+    }
+    Ok(numbers)
 }
 
 impl App<'_> {
-    async fn held_places(&self) -> anyhow::Result<HashSet<Place>> {
+    async fn held_places(&self) -> anyhow::Result<(HashSet<Place>, HashSet<String>)> {
         let route = "/inventory/current";
         let mut path = route.to_owned();
+        let planned: HashSet<_> = OPENING_PAIRS
+            .into_iter()
+            .chain(generated_pairs())
+            .map(place)
+            .collect();
         let mut held = HashSet::new();
+        let mut inventory_ids = HashSet::new();
         loop {
             let mut page = self.call(Method::GET, &path, None).await?;
             let rows = page["rows"]
                 .as_array_mut()
                 .context("read current inventory rows")?;
             let Some(last) = rows.last() else {
-                return Ok(held);
+                return Ok((held, inventory_ids));
             };
             let cursor = last["cursor"]
                 .as_str()
@@ -365,7 +373,12 @@ impl App<'_> {
             )]));
             path = format!("{route}?{query}");
             for row in rows {
+                let id = row.get_mut("id").map_or(Value::Null, Value::take);
                 let place = serde_json::from_value(row.take()).context("read current inventory place")?;
+                if planned.contains(&place) {
+                    let id = serde_json::from_value(id).context("read current inventory ID")?;
+                    inventory_ids.insert(id);
+                }
                 held.insert(place);
             }
         }
