@@ -51,6 +51,7 @@ pub(crate) struct Outputs {
     pub registry_auth_file: PathBuf,
     pub registry: String,
     pub web_address: SocketAddr,
+    pub object_store_address: SocketAddr,
     pub base_domain: String,
     pub observer_role: String,
     pub observer_password_file: PathBuf,

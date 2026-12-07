@@ -297,6 +297,7 @@ cargo test -p wamn-journey-tests --test rollout -- --ignored
 
 After `rollout` passes, run each remaining journey target separately.
 Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
+Before you run `tracker`, prepare its inputs. [Tracker prerequisites](#tracker-prerequisites)
 
 ```bash
 cargo test -p wamn-journey-tests --test <name> -- --ignored
@@ -348,6 +349,24 @@ The org and env pods keep their resource requests after deactivation, so each jo
 ```bash
 kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
+```
+
+### Tracker prerequisites
+
+If `prepare-tests` did not build the tracker package for this run, build it before either `tracker` test.
+Set `WAMN_KCL` to the KCL executable or put `kcl` on `PATH`. [KCL installation](building.md#package-manifests)
+
+```bash
+cargo run --locked -p wamn-cli --bin wamn -- build apps/wamn_issue_tracker
+```
+
+Before `tracker_inventory_mvp_reaches_done`, build the tracker web artifact from the repository root.
+Use the pinned Node and pnpm versions. [Building](building.md)
+Run `pnpm install` once per checkout from the repository root.
+
+```bash
+cargo xtask platform-ui-openapi
+cargo run --locked -p wamn-cli --bin wamn -- web build --package apps/wamn_issue_tracker
 ```
 
 ### Kind smoke run

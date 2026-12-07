@@ -5,7 +5,7 @@ use anyhow::{Context as _, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::io::Read as _;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use tokio::process::Command;
 
@@ -17,8 +17,10 @@ pub(crate) const OBJECT_STORE_NAME: &str = "wamn-object-store";
 pub(crate) const OBJECT_STORE_IMAGE: &str =
     include_str!("../../deploy/kind/object-store-image").trim_ascii();
 const OBJECT_STORE_PORT: u16 = 9000;
-/// The loopback port that local tools use for S3.
 const OBJECT_STORE_LOCAL_PORT: u16 = 9100;
+/// The loopback address that local tools use for S3.
+pub(crate) const OBJECT_STORE_LOCAL_ADDRESS: SocketAddrV4 =
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, OBJECT_STORE_LOCAL_PORT);
 
 /// The kubeconfig context that kind writes for the local cluster.
 pub(crate) fn context() -> String {
@@ -229,7 +231,7 @@ async fn ensure_object_store(root: &Path) -> anyhow::Result<ObjectStore> {
                     "--network",
                     "kind",
                     "--publish",
-                    &format!("127.0.0.1:{OBJECT_STORE_LOCAL_PORT}:{OBJECT_STORE_PORT}"),
+                    &format!("{OBJECT_STORE_LOCAL_ADDRESS}:{OBJECT_STORE_PORT}"),
                     "--volume",
                     &format!("{OBJECT_STORE_NAME}:/data"),
                     "--env",
