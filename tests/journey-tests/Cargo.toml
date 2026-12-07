@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dev-dependencies]
+wamn-app.workspace = true
 wamn-build-output.workspace = true
 wamn-broker.workspace = true
 wamn-event.workspace = true

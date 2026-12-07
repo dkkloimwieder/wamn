@@ -1,6 +1,11 @@
+use std::time::Duration;
+
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use wamn_http_client::HttpClient;
+use wamn_registry::name::app_mount;
+
+use super::Env;
 
 pub struct Routes {
     pub endpoint: String,
@@ -10,6 +15,16 @@ pub struct Routes {
 }
 
 impl Routes {
+    pub fn for_app(env: &Env, app: &str, bearer: String) -> anyhow::Result<Self> {
+        let mount = app_mount(&env.triple.project, &app.parse()?);
+        Ok(Self {
+            endpoint: format!("http://{}{mount}api", env.org.cluster.outputs.web_address),
+            host: env.public_host()?,
+            bearer,
+            client: HttpClient::builder(Duration::from_secs(60)).build()?,
+        })
+    }
+
     /// Post one `widget.create` request element, and return its answer request element.
     pub async fn create(
         &self,

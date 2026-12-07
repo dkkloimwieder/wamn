@@ -1,5 +1,6 @@
 //! Repository tasks and platform publication.
 
+mod example_data;
 mod inventory_example_data;
 mod journey_cluster;
 #[path = "../../tests/journey-tests/support/cluster.rs"]
@@ -13,6 +14,7 @@ mod prepare_tests;
 mod process;
 mod tasks;
 mod test_changes;
+mod tracker_example_data;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -37,6 +39,8 @@ enum Task {
     NetsuiteLive(netsuite::Args),
     /// Load example data into a deployed inventory app.
     InventoryExampleData(inventory_example_data::Args),
+    /// Load example data into a deployed issue tracker.
+    TrackerExampleData(tracker_example_data::Args),
     /// Build application fixtures and print the paths that tests need.
     PrepareTests,
     /// Build the staged inventory source with the child's Cargo target directory.
@@ -85,6 +89,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
         Task::InventoryExampleData(args) => inventory_example_data::run(&args).await,
+        Task::TrackerExampleData(args) => tracker_example_data::run(&args).await,
         Task::PrepareTests => prepare_tests::run(&root).await,
         Task::BuildPreviousInventory { package, timestamp } => {
             prepare_tests::build_previous_inventory(&package, timestamp).await

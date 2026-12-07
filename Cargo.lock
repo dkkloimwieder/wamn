@@ -7043,6 +7043,7 @@ dependencies = [
  "tower-service",
  "url",
  "uuid",
+ "wamn-app",
  "wamn-authentication",
  "wamn-broker",
  "wamn-build-output",

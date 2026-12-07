@@ -161,7 +161,7 @@ async fn reparent(
     Ok(refusal)
 }
 
-async fn wait_for_graph_lock(
+async fn wait_for_blocked_write(
     reader: &mut PgConnection,
     holder_pid: i32,
     waiter_pid: i32,
@@ -181,7 +181,7 @@ async fn wait_for_graph_lock(
         }
     })
     .await
-    .context("the second graph write waits for the first transaction")??;
+    .context("the second write waits for the first transaction")??;
     Ok(())
 }
 
@@ -295,7 +295,7 @@ async fn tracker_concurrent_reparents_refuse_a_cycle() -> anyhow::Result<()> {
         None
     );
     let release_first = async {
-        wait_for_graph_lock(&mut reader, first_pid, second_pid).await?;
+        wait_for_blocked_write(&mut reader, first_pid, second_pid).await?;
         pending.commit().await?;
         Ok::<(), anyhow::Error>(())
     };
@@ -635,7 +635,7 @@ async fn tracker_dependencies_refuse_self_duplicate_and_concurrent_cycle() -> an
     let (added, _, _) = insert_dependency(&mut pending, middle, end).await?;
     assert!(added.is_some());
     let release_first = async {
-        wait_for_graph_lock(&mut reader, first_pid, second_pid).await?;
+        wait_for_blocked_write(&mut reader, first_pid, second_pid).await?;
         pending.commit().await?;
         Ok::<(), anyhow::Error>(())
     };
@@ -805,6 +805,122 @@ async fn add_blocker(
 
 #[tokio::test]
 #[ignore = "requires: docker"]
+async fn tracker_concurrent_edits_commit_only_one_revision() -> anyhow::Result<()> {
+    let package = tracker_output();
+    read_output(&package, wamn_build_output::COMPILED_MANIFEST_NAME)?;
+    let server = start_postgres().await?;
+    let (database, mut first, mut reader) = install(&server, "tracker_edit_race", &package).await?;
+    let mut second = wamn_postgres::connect(database.as_str()).await?;
+    let issue = open_described(&mut first, 1, task_type(&mut reader).await?, None).await?;
+    let revision: i32 = sqlx::query_scalar("SELECT row_version FROM issue WHERE id = $1")
+        .bind(issue)
+        .fetch_one(&mut reader)
+        .await?;
+    let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut first)
+        .await?;
+    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut second)
+        .await?;
+
+    let mut pending = first.begin().await?;
+    assert_eq!(
+        edit(&mut pending, issue, revision, Some("First edit"), None).await?,
+        None
+    );
+    let release_first = async {
+        wait_for_blocked_write(&mut reader, first_pid, second_pid).await?;
+        pending.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let attempt_second = async {
+        Ok::<_, anyhow::Error>(edit(&mut second, issue, revision, Some("Second edit"), None).await?)
+    };
+    let (refusal, ()) = tokio::try_join!(attempt_second, release_first)?;
+    assert_eq!(refusal.as_deref(), Some("stale_revision"));
+
+    let (stored_revision, criteria): (i32, String) =
+        sqlx::query_as("SELECT row_version, acceptance_criteria FROM issue WHERE id = $1")
+            .bind(issue)
+            .fetch_one(&mut reader)
+            .await?;
+    assert_eq!(stored_revision, revision + 1);
+    assert_eq!(criteria, "First edit");
+    let updates: Vec<i32> = sqlx::query_scalar(
+        "SELECT (after->>'row_version')::integer FROM issue_history
+         WHERE row_key = jsonb_build_object('id', $1::uuid) AND type = 'update'",
+    )
+    .bind(issue)
+    .fetch_all(&mut reader)
+    .await?;
+    assert_eq!(updates, [stored_revision]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn tracker_comment_edit_commits_during_an_issue_edit() -> anyhow::Result<()> {
+    let package = tracker_output();
+    let create = read_output(&package, "sql/issue_comment/create.sql")?;
+    let update = read_output(&package, "sql/issue_comment/update.sql")?;
+    let server = start_postgres().await?;
+    let (database, mut writer, mut reader) =
+        install(&server, "tracker_comment_edit", &package).await?;
+    let mut comment_writer = wamn_postgres::connect(database.as_str()).await?;
+    let issue = open_described(&mut writer, 1, task_type(&mut reader).await?, None).await?;
+    let comment = Uuid::new_v4();
+    sqlx::query(AssertSqlSafe(create))
+        .bind(comment)
+        .bind(issue)
+        .bind("Original comment")
+        .execute(&mut comment_writer)
+        .await?;
+    let record = || {
+        sqlx::query_as::<_, (i32, i32, String)>(
+            "SELECT issue.row_version, comment.row_version, comment.body
+             FROM issue JOIN issue_comment AS comment ON comment.issue_id = issue.id
+             WHERE comment.id = $1",
+        )
+        .bind(comment)
+    };
+    let (issue_revision, comment_revision, _) = record().fetch_one(&mut reader).await?;
+
+    let mut pending = writer.begin().await?;
+    assert_eq!(
+        edit(
+            &mut pending,
+            issue,
+            issue_revision,
+            Some("Revised criteria"),
+            None
+        )
+        .await?,
+        None
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query(AssertSqlSafe(update))
+            .bind(comment)
+            .bind(comment_revision)
+            .bind(true)
+            .bind("Revised comment")
+            .execute(&mut comment_writer),
+    )
+    .await
+    .context("the comment commits while the issue edit is open")??;
+    let (observed_issue_revision, observed_comment_revision, body) =
+        record().fetch_one(&mut reader).await?;
+    assert_eq!(observed_issue_revision, issue_revision);
+    assert_eq!(observed_comment_revision, comment_revision + 1);
+    assert_eq!(body, "Revised comment");
+    pending.commit().await?;
+    let (observed_issue_revision, _, _) = record().fetch_one(&mut reader).await?;
+    assert_eq!(observed_issue_revision, issue_revision + 1);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
 async fn tracker_backlog_order_stays_dense_and_pages_in_both_orders() -> anyhow::Result<()> {
     let package = tracker_output();
     read_output(&package, wamn_build_output::COMPILED_MANIFEST_NAME)?;
@@ -822,13 +938,9 @@ async fn tracker_backlog_order_stays_dense_and_pages_in_both_orders() -> anyhow:
     let second = second.context("opened a high-priority issue")?;
     let third = open_described(&mut writer, 3, task, None).await?;
     assert_ranks(&mut reader, &[first, second, third]).await?;
-    let issue_state = || {
-        sqlx::query_as::<_, (i32, DateTime<Utc>, Uuid)>(
-            "SELECT row_version, updated_at, updated_by FROM issue WHERE id = $1",
-        )
-        .bind(first)
-    };
-    let initial = issue_state().fetch_one(&mut reader).await?;
+    let issue_versions =
+        || sqlx::query_as::<_, (Uuid, String)>("SELECT id, xmin::text FROM issue ORDER BY id");
+    let initial = issue_versions().fetch_all(&mut reader).await?;
 
     assert_eq!(
         move_issue(&mut writer, third, first, false).await?,
@@ -850,7 +962,7 @@ async fn tracker_backlog_order_stays_dense_and_pages_in_both_orders() -> anyhow:
         (Some("after_id".into()), missing)
     );
     assert_ranks(&mut reader, &[third, second, first]).await?;
-    assert_eq!(issue_state().fetch_one(&mut reader).await?, initial);
+    assert_eq!(issue_versions().fetch_all(&mut reader).await?, initial);
 
     let (_, fourth) =
         open_with_priority(&mut writer, 4, task, None, None, None, Some(high)).await?;
