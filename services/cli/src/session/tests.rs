@@ -1,6 +1,6 @@
 //! The CLI session file and credential exchange through a local HTTP listener.
 
-use std::{os::unix::fs::PermissionsExt as _, time::Duration};
+use std::{env::VarError, os::unix::fs::PermissionsExt as _, time::Duration};
 
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -161,6 +161,51 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
         .status(status)
         .body(Full::default())
         .unwrap()
+}
+
+#[tokio::test]
+async fn app_credentials_prefer_the_token_then_the_saved_origin() -> anyhow::Result<()> {
+    let config = tempfile::tempdir()?;
+    let app_url = "https://stock.example:8443/shop/stock/api";
+    let origin = "https://stock.example:8443";
+    let session_file = |url| Ok(SessionFile::in_directory(url, config.path()));
+
+    let supplied = ControlHost::select(
+        app_url.into(),
+        Ok("fixture".into()),
+        Err(VarError::NotPresent),
+        |_| panic!("a supplied token bypasses the session file"),
+    )?;
+    assert!(matches!(supplied.credentials, Credentials::Supplied(_)));
+
+    let saved = ControlHost::select(
+        app_url.into(),
+        Err(VarError::NotPresent),
+        Err(VarError::NotPresent),
+        session_file,
+    )?;
+    let Credentials::Saved(file) = &saved.credentials else {
+        panic!("use the saved session when the token is unset");
+    };
+    let expected = SessionFile::in_directory(session_url(origin)?, config.path());
+    assert_eq!(file.path, expected.path);
+
+    let result = saved
+        .send::<()>(async |_| panic!("a request requires credentials"))
+        .await;
+    assert!(result.is_err());
+
+    let environment = ControlHost::select(
+        "https://dev.stock.example:8443/shop/stock/api".into(),
+        Err(VarError::NotPresent),
+        Ok(origin.into()),
+        session_file,
+    )?;
+    let Credentials::Saved(file) = &environment.credentials else {
+        panic!("use the org session for the environment host");
+    };
+    assert_eq!(file.path, expected.path);
+    Ok(())
 }
 
 #[tokio::test]

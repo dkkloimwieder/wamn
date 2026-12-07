@@ -20,3 +20,6 @@ pub mod web;
 pub mod workflow_verbs;
 
 pub mod env_requests;
+
+#[doc(inline)]
+pub use session::app::AppClient;

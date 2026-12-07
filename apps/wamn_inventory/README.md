@@ -29,28 +29,22 @@ Use a new installation and an org user with the following permissions. Add `wamn
 | Create master data | `facility/create`, `location/create`, `item/create`, `item-revision/create` |
 | Open stock | `inventory/open` |
 
-Set `WAMN_ORG` and `WAMN_EMAIL` to the org name and the user's email.
-Set `WAMN_ORIGIN` to the org's HTTPS origin, for example `https://local.wamn.localhost`.
-Set `WAMN_APP_URL` to the environment URL ending in `/<project>/wamn-inventory/api`.
-Use HTTPS for remote apps. The command accepts HTTP on loopback and `localhost` hosts, including the kind ingress under `wamn.localhost`.
-For kind, follow the [local TLS instructions](../../docs/operations/deployment.md#local-access-and-owner-invitation) to trust the local CA.
-In Bash, enter the user's password at the silent prompt. The login passes the access token in memory.
+For kind, follow the [local TLS instructions](../../docs/operations/deployment.md#local-access-and-owner-invitation) to trust the local CA. Sign in once at the org URL.
 
 ```bash
-set +x
-IFS= read -rs -p 'Org password: ' WAMN_PASSWORD
-WAMN_TOKEN=$(
-  printf '%s\n' "$WAMN_PASSWORD" |
-    jq -R --arg email "$WAMN_EMAIL" --arg aud "urn:wamn:org:$WAMN_ORG" \
-      '{email: $email, password: ., aud: $aud}' |
-    curl -fsS --proto '=https' -H "Origin: $WAMN_ORIGIN" -H 'Content-Type: application/json' \
-      -D - -o /dev/null --data-binary @- "$WAMN_ORIGIN/password/session" |
-    sed -nE 's/^[Ss]et-[Cc]ookie: __Host-wamn-session=([^;]+);.*/\1/p'
-)
-unset WAMN_PASSWORD
-WAMN_TOKEN="$WAMN_TOKEN" cargo xtask inventory-example-data --app-url "$WAMN_APP_URL"
-unset WAMN_TOKEN
+wamn login --url 'https://<org host>'
 ```
+
+Enter your password at the prompt. To read it from standard input, pass `--password-stdin` and `--email`.
+Unset `WAMN_TOKEN` before you use the saved login.
+Set `WAMN_CONTROL_URL` to the same org URL when the app uses an environment host.
+Set `WAMN_APP_URL` to the HTTPS app URL ending in `/<project>/wamn-inventory/api`.
+
+```bash
+cargo xtask inventory-example-data --app-url "$WAMN_APP_URL"
+```
+
+`WAMN_TOKEN` still works for automation.
 
 The command creates WH01, three locations, two items, and revision A for ITEM001.
 It opens 10 EA of ITEM001 in A01 and 5 EA of ITEM002 in B01. A02 starts empty.

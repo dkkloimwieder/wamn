@@ -1,5 +1,6 @@
 //! Password sign-in through web and the private session file used by control commands.
 
+pub(crate) mod app;
 mod control;
 mod prompt;
 
@@ -206,10 +207,21 @@ impl SessionFile {
         Ok(())
     }
 
-    pub(crate) async fn current(&self) -> anyhow::Result<Session> {
-        let session = self.required()?;
+    pub(crate) async fn current(&self, request_url: &str) -> anyhow::Result<Session> {
+        let Some(session) = self.read()? else {
+            let target = Url::parse(request_url)?.origin().ascii_serialization();
+            let origin = self.origin.origin().ascii_serialization();
+            if target != origin {
+                anyhow::bail!(
+                    "no saved session. Run `wamn login --url {origin}`, or unset WAMN_CONTROL_URL and run `wamn login --url {target}`. For automation, set WAMN_TOKEN"
+                );
+            }
+            anyhow::bail!(
+                "no saved session. Run `wamn login --url {target}` or set WAMN_TOKEN for automation"
+            );
+        };
         if session.renew_soon()? {
-            self.renew(None).await
+            self.renew(Some(&session.access_token)).await
         } else {
             Ok(session)
         }

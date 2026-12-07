@@ -25,7 +25,7 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
     let token = std::env::var("WAMN_TOKEN")
         .map_err(|_| anyhow::anyhow!("set WAMN_TOKEN to an access token for the issue tracker"))?;
     ensure!(!token.trim().is_empty(), "WAMN_TOKEN is empty");
-    let app = App::new(&url, &token)?;
+    let app = App::new(&url)?;
     let types = app.lookups("issue_type").await?;
     let statuses = app.lookups("issue_status").await?;
     let ready = statuses.get("ready").context("missing ready status")?;

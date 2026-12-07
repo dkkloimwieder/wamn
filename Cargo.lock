@@ -8944,6 +8944,7 @@ dependencies = [
  "uuid",
  "wamn-build",
  "wamn-build-output",
+ "wamn-cli",
  "wamn-component-admission",
  "wamn-component-policy",
  "wamn-digest",

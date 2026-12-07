@@ -1,11 +1,11 @@
 //! HTTP client for loading examples through application routes.
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use hyper::Method;
 use serde_json::{Value, json};
 use url::{Host, Url};
+use wamn_cli::AppClient;
 use wamn_digest::canonical_json_sha256;
-use wamn_http_client::HttpClient;
 
 pub(super) fn example_request_id(
     namespace: &str,
@@ -24,9 +24,8 @@ pub(super) fn example_request_id(
 }
 
 pub(super) struct App<'a> {
-    http: HttpClient,
+    client: AppClient,
     url: &'a str,
-    token: &'a str,
 }
 
 pub(super) fn app_url(input: &str) -> anyhow::Result<Url> {
@@ -57,11 +56,10 @@ pub(super) fn app_url(input: &str) -> anyhow::Result<Url> {
 }
 
 impl<'a> App<'a> {
-    pub(super) fn new(url: &'a Url, token: &'a str) -> anyhow::Result<Self> {
+    pub(super) fn new(url: &'a Url) -> anyhow::Result<Self> {
         Ok(Self {
-            http: HttpClient::shared()?,
+            client: AppClient::from_env(url)?,
             url: url.as_str().trim_end_matches('/'),
-            token,
         })
     }
 
@@ -75,45 +73,6 @@ impl<'a> App<'a> {
         path: &str,
         input: Option<Value>,
     ) -> anyhow::Result<Value> {
-        let route = path.split('?').next().unwrap_or(path);
-        let request = self
-            .http
-            .request(method, format!("{}{path}", self.url))
-            .bearer_auth(self.token);
-        let request = match input {
-            Some(input) => request.json(&[input]),
-            None => request,
-        };
-        let mut response = request
-            .send()
-            .await
-            .with_context(|| format!("call {route}"))?;
-        let status = response.status();
-        ensure!(status.is_success(), "{route} returned HTTP {status}");
-
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .with_context(|| format!("read {route} response"))?
-        {
-            ensure!(
-                body.len() + chunk.len() <= 1024 * 1024,
-                "{route} response exceeds 1 MiB"
-            );
-            body.extend_from_slice(&chunk);
-        }
-        let [mut answer]: [Value; 1] = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("{route} did not return one response element"))?;
-        if let Some(code) = answer["error"]["code"].as_str() {
-            if code == "unique_violation" {
-                bail!("{route} refused a duplicate value ({code})");
-            }
-            bail!("{route} refused the request ({code})");
-        }
-        answer
-            .as_object_mut()
-            .and_then(|answer| answer.remove("value"))
-            .with_context(|| format!("{route} refused the request or returned no value"))
+        self.client.call(method, path, input).await
     }
 }

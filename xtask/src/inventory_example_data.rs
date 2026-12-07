@@ -23,10 +23,7 @@ pub(crate) struct Args {
 
 pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
     let url = app_url(&args.app_url)?;
-    let token = std::env::var("WAMN_TOKEN")
-        .map_err(|_| anyhow::anyhow!("set WAMN_TOKEN to an access token for the inventory app"))?;
-    ensure!(!token.trim().is_empty(), "WAMN_TOKEN is empty");
-    let app = App::new(&url, &token)?;
+    let app = App::new(&url)?;
 
     let facility_status = app.lookup_id("facility_status", "active").await?;
     let location_status = app.lookup_id("location_status", "active").await?;
