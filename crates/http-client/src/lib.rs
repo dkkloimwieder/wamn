@@ -390,11 +390,18 @@ impl HttpRequest {
 }
 
 /// A response whose body reads retain the request deadline.
-#[derive(Debug)]
 pub struct HttpResponse {
     parts: hyper::http::response::Parts,
     body: Incoming,
     deadline: Instant,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.parts.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpResponse {
@@ -429,6 +436,13 @@ impl HttpResponse {
             }
         }
     }
+
+    /// Read the response body within the request deadline and byte limit.
+    pub async fn bytes(self, limit: usize) -> Result<Bytes, HttpError> {
+        let (_, body) = self.collect(limit).await?;
+        Ok(body)
+    }
+
     async fn collect(
         self,
         limit: usize,

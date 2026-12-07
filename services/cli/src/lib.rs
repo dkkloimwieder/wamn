@@ -14,6 +14,7 @@ pub mod provisioning_verbs;
 pub mod role_verbs;
 mod route_request;
 pub mod schema_verbs;
+pub mod session;
 #[cfg(target_os = "linux")]
 pub mod web;
 pub mod workflow_verbs;
