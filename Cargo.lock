@@ -7050,6 +7050,7 @@ dependencies = [
  "kube",
  "nkeys",
  "postgres-protocol",
+ "rustix 1.1.6",
  "rustls",
  "secrecy",
  "serde",

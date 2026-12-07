@@ -50,6 +50,7 @@ wash-runtime = { workspace = true, features = ["oci"] }
 base64.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+rustix = { workspace = true, features = ["event", "pty"] }
 
 [lints]
 workspace = true

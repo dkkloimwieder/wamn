@@ -40,6 +40,7 @@ tower-service.workspace = true
 kube = { workspace = true, features = ["ws"] }
 k8s-openapi = { workspace = true }
 rustls.workspace = true
+rustix.workspace = true
 # The host user and CDC checks connect to NATS with signed users.
 async-nats = { workspace = true, features = ["aws-lc-rs", "nkeys"] }
 nkeys.workspace = true

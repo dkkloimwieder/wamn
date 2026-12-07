@@ -243,6 +243,7 @@ describe("Projects in this environment", () => {
   function setup(initial = projectDocument, path = "projects/widgets/dev", failure?: string) {
     const base = fixture();
     let document = initial;
+    let failNextDocument = false;
     const calls: { action: string; request: Record<string, unknown> }[] = [];
     const found = (value: unknown) => new Response(JSON.stringify([{ value }]));
     renderControl(path, controlSections, async (url, init) => {
@@ -250,6 +251,10 @@ describe("Projects in this environment", () => {
       const action = address.pathname;
       if (action.endsWith("/env/document")) {
         calls.push({ action, request: { env: JSON.parse(address.searchParams.get("env")!) } });
+        if (failNextDocument) {
+          failNextDocument = false;
+          return new Response(null, { status: 503 });
+        }
         return found(document);
       }
       if (action.endsWith("/project/list")) {
@@ -276,7 +281,10 @@ describe("Projects in this environment", () => {
       }
       return base.fetch(url, init);
     });
-    return { request: (action: string) => calls.find((entry) => entry.action.endsWith(`/${action}`))?.request };
+    return {
+      request: (action: string) => calls.find((entry) => entry.action.endsWith(`/${action}`))?.request,
+      failDocumentReload: () => { failNextDocument = true; },
+    };
   }
 
   it("loads the environment document and lists its project settings", async () => {
@@ -370,6 +378,27 @@ describe("Projects in this environment", () => {
       project: projectDocument.projects[0]!.name, env: projectDocument.env, data: false,
     }));
     await waitFor(() => expect(scope.queryByRole("button", { name: "Remove from environment" })).toBeNull());
+  });
+
+  it("disables Apply after removal until the environment document reloads", async () => {
+    const removed = projectDocument.projects[0]!;
+    const retained = { ...removed, name: "widgets" };
+    const data = setup({ ...projectDocument, projects: [removed, retained] });
+    const scope = await panel();
+    const row = within(await scope.findByRole("row", { name: new RegExp(removed.name) }));
+    const apply = scope.getByRole<HTMLButtonElement>("button", { name: "Apply" });
+    expect(apply.disabled).toBe(false);
+    data.failDocumentReload();
+    fireEvent.click(row.getByRole("button", { name: "Remove from environment" }));
+    await scope.findByRole("alert");
+    expect(apply.disabled).toBe(true);
+
+    fireEvent.click(scope.getByRole("button", { name: "Refresh results" }));
+    await waitFor(() => expect(apply.disabled).toBe(false));
+    fireEvent.click(apply);
+    await waitFor(() => expect(data.request("env/configure")).toMatchObject({
+      document: { projects: [retained] },
+    }));
   });
 
   it("requires the typed project name to remove the project and delete its data", async () => {

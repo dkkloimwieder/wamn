@@ -544,7 +544,7 @@ impl ControlRoutes<'_> {
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvDocument => {
-                let request = parse_route(&routes::ENV_DOCUMENT, &payload)?;
+                let request = decode_route(&routes::ENV_DOCUMENT, &payload)?;
                 let document = self
                     .read(caller, async |connection| {
                         read_document(connection, self.org, &request.env)

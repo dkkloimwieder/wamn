@@ -6,8 +6,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufRead as _, BufReader, Write as _},
+    os::{fd::AsRawFd as _, unix::process::CommandExt as _},
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -28,6 +30,10 @@ use kube::{
     Api, Client,
     api::{ApiResource, DynamicObject, GroupVersionKind, ListParams, PostParams},
     discovery::{Discovery, Scope},
+};
+use rustix::{
+    fs::{MemfdFlags, memfd_create},
+    io::{FdFlags, fcntl_setfd},
 };
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use secrecy::ExposeSecret as _;
@@ -88,15 +94,22 @@ common::journey! {
         let preview = OtherEnv::apply(org, "preview", preview_app).await?;
         let org_host = name::org_host(&org.name, &outputs.base_domain.parse()?);
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
-        let mut ca_file = tempfile::NamedTempFile::new()?;
+        let mut ca_file = File::from(memfd_create("wamn-edge-ca", MemfdFlags::CLOEXEC)?);
         ca_file.write_all(&ca)?;
+        let ca_file = Arc::new(ca_file);
         let config = tempfile::tempdir()?;
         let control_url = format!("https://{org_host}");
         let signed_in_command = || {
             let mut command = org.cluster.command();
-            command.env("SSL_CERT_FILE", ca_file.path())
+            command.env("SSL_CERT_FILE", format!("/dev/fd/{}", ca_file.as_raw_fd()))
                 .env("XDG_CONFIG_HOME", config.path())
                 .env("WAMN_CONTROL_URL", &control_url);
+            let certificate = Arc::clone(&ca_file);
+            #[expect(unsafe_code, reason = "only this child inherits the certificate descriptor")]
+            // SAFETY: The captured file stays open, and the callback only calls fcntl.
+            unsafe {
+                command.pre_exec(move || Ok(fcntl_setfd(&certificate, FdFlags::empty())?));
+            }
             command
         };
         let mut login = tokio::process::Command::from(signed_in_command());

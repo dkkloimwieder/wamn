@@ -64,6 +64,10 @@ async fn listen(
 }
 
 fn fixture_session(id: &str, expires_in: u64) -> Session {
+    fixture_session_for(id, expires_in, "00112233-4455-6677-8899-aabbccddeeff", "acme")
+}
+
+fn fixture_session_for(id: &str, expires_in: u64, subject: &str, org: &str) -> Session {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -71,8 +75,8 @@ fn fixture_session(id: &str, expires_in: u64) -> Session {
     let expires_at = now + expires_in;
     let claims = json!({
         "iss": "https://identity.example.test",
-        "sub": "00112233-4455-6677-8899-aabbccddeeff",
-        "aud": org_audience(&"acme".parse().unwrap()),
+        "sub": subject,
+        "aud": org_audience(&org.parse().unwrap()),
         "exp": expires_at,
         "iat": now,
         "jti": id,
@@ -253,6 +257,58 @@ async fn a_status_poll_renews_once_after_401_and_returns_the_second_error() -> a
     assert_control_call(&calls[1], "operation.status", &first)?;
     assert_session_call(&calls[2], &url, wire::PASSWORD_RENEW_PATH, &first)?;
     assert_control_call(&calls[3], "operation.status", &second)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewal_refuses_a_saved_session_for_another_user_or_org() -> anyhow::Result<()> {
+    let config = tempfile::tempdir()?;
+    let file = SessionFile::in_directory(session_url("https://acme.example")?, config.path());
+    drop(file.create_and_lock().await?);
+    let rejected = fixture_session("rejected", 900);
+    for saved in [
+        fixture_session_for(
+            "other-user",
+            900,
+            "10112233-4455-6677-8899-aabbccddeeff",
+            "acme",
+        ),
+        fixture_session_for(
+            "other-org",
+            900,
+            "00112233-4455-6677-8899-aabbccddeeff",
+            "other",
+        ),
+    ] {
+        file.save(&saved)?;
+        let result = file.renew(Some(&rejected.access_token)).await;
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("session user or org changed"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_control_call_refuses_a_renewal_for_another_org() -> anyhow::Result<()> {
+    let first = fixture_session("first", 900);
+    let second = fixture_session_for("second", 900, "00112233-4455-6677-8899-aabbccddeeff", "other");
+    let (url, server) = listen(vec![empty(StatusCode::UNAUTHORIZED), renewed(&second)?]).await?;
+    let config = tempfile::tempdir()?;
+    let file = SessionFile::in_directory(url.clone(), config.path());
+    drop(file.create_and_lock().await?);
+    file.save(&first)?;
+    let client = ControlHost {
+        url: url.to_string(),
+        credentials: Credentials::Saved(file),
+        audience: None,
+    };
+    let error = client
+        .call("control.mine", &json!({}))
+        .await
+        .expect_err("renewal changed org");
+    assert!(error.to_string().contains("session user or org changed"));
+    server.await??;
     Ok(())
 }
 

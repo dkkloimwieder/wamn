@@ -102,9 +102,28 @@ fn configuration_directory() -> anyhow::Result<PathBuf> {
 
 pub(crate) fn session_audience(token: &str) -> anyhow::Result<String> {
     // Read the audience for local routing. The server verifies the token.
-    jsonwebtoken::dangerous::insecure_decode_claims::<AccessTokenClaims>(token)
+    session_claims(token)
         .map(|claims| claims.aud)
-        .map_err(|_| anyhow::anyhow!("read the org audience in the selected session token"))
+        .context("read the org audience in the selected session token")
+}
+
+fn session_claims(token: &str) -> anyhow::Result<AccessTokenClaims> {
+    jsonwebtoken::dangerous::insecure_decode_claims::<AccessTokenClaims>(token)
+        .map_err(|_| anyhow::anyhow!("read the selected session token claims"))
+}
+
+fn require_same_session_user(
+    rejected: Option<&AccessTokenClaims>,
+    session: &Session,
+) -> anyhow::Result<()> {
+    if let Some(rejected) = rejected {
+        let claims = session_claims(&session.access_token)?;
+        ensure!(
+            claims.sub == rejected.sub && claims.aud == rejected.aud,
+            "the session user or org changed after the request was rejected. Run wamn login"
+        );
+    }
+    Ok(())
 }
 
 impl Session {
@@ -204,6 +223,8 @@ impl SessionFile {
     pub(crate) async fn renew(&self, rejected: Option<&str>) -> anyhow::Result<Session> {
         let _lock = session_lock(self.directory()).await?;
         let current = self.required()?;
+        let rejected_claims = rejected.map(session_claims).transpose()?;
+        require_same_session_user(rejected_claims.as_ref(), &current)?;
         // Another command can rotate the renewal value while this command waits.
         if !current.renew_soon()? && rejected != Some(current.access_token.as_str()) {
             return Ok(current);
@@ -214,6 +235,7 @@ impl SessionFile {
         let renewed = read_session(response)
             .await
             .context("renew the saved sign-in")?;
+        require_same_session_user(rejected_claims.as_ref(), &renewed)?;
         self.save(&renewed)?;
         Ok(renewed)
     }

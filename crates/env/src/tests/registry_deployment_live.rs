@@ -41,8 +41,9 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     use crate::registry::configuration;
     use serde_json::json;
     use sqlx::Connection as _;
+    use wamn_test_infrastructure::database;
 
-    let system = wamn_test_infrastructure::database::system().await?;
+    let system = database::system().await?;
     let declared: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "dev", "target": "cloud", "disposable": true,
         "readiness_budget_seconds": 321, "drain_bound_seconds": 432, "revocation_seconds": 30,
@@ -63,10 +64,8 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     super::create_projects(&system, &declared.org, [&applied_project.name, &recorded]).await?;
     let triple = declared.triple(&applied_project.name);
     let mut worker = connect_env_worker(&system, &triple).await?;
-    let login = &system.control_login;
-    let url = system.login_url(login.login.as_str(), &login.password)?;
-    let mut control = wamn_postgres::connect(url.as_str()).await?;
-    let mut reader = control.begin_with("BEGIN READ ONLY").await?;
+    let mut observer = database::observer(&system.postgres, &system.database).await?;
+    let mut reader = observer.begin_with("BEGIN READ ONLY").await?;
     let empty = configuration::read_document(&mut reader, &triple.org, &triple.env)
         .await?
         .expect("the environment was provisioned");
@@ -97,7 +96,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     assert!(configuration::write(&mut provision, &project.configuration()).await?);
     provision.commit().await?;
 
-    let mut reader = control.begin_with("BEGIN READ ONLY").await?;
+    let mut reader = observer.begin_with("BEGIN READ ONLY").await?;
     let document = configuration::read_document(&mut reader, &triple.org, &triple.env)
         .await?
         .expect("the environment was provisioned");

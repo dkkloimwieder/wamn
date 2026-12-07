@@ -119,6 +119,7 @@ export function EnvironmentProjects(props: {
   const [changes, setChanges] = createSignal<ReadonlyMap<string, EnvProject>>(new Map());
   const [editor, setEditor] = createSignal<{ entry?: EnvProject; choices: readonly string[] }>();
   const [busy, setBusy] = createSignal(false);
+  const [needsReload, setNeedsReload] = createSignal(false);
   const [confirmation, setConfirmation] = createSignal<string>();
   const [typedName, setTypedName] = createSignal("");
   const [job, setJob] = createSignal<{ id: string; project: string; afterSuccess: () => Promise<void> }>();
@@ -139,6 +140,7 @@ export function EnvironmentProjects(props: {
     if (!active() || request !== read) return;
     props.onMissing(result.status === "refused" && result.code === "env_not_found");
     setDocument(value(result));
+    setNeedsReload(false);
     setTrouble(undefined);
   };
   run(refresh);
@@ -183,7 +185,7 @@ export function EnvironmentProjects(props: {
     const saved = document();
     const draft = projects();
     const first = draft[0];
-    if (!saved || !first) return;
+    if (needsReload() || !saved || !first) return;
     void start(first.name, async () => value(await envRoutes.configure(props.transport, [{
       project: first.name, env: props.env, app: null, document: { ...saved, projects: draft },
     }], options)), async () => {
@@ -195,6 +197,7 @@ export function EnvironmentProjects(props: {
     void start(name, async () => value(await projectEnv.deactivate(props.transport, [{
       project: name, env: props.env, data,
     }], options)), async () => {
+      setNeedsReload(true);
       discard(name);
       await refresh();
     });
@@ -251,7 +254,7 @@ export function EnvironmentProjects(props: {
         />
         <div class="ui-form-actions">
           <Button disabled={busy() || !!editor()} onClick={() => void add()}>Add project</Button>
-          <Button disabled={busy() || !!editor() || projects().length === 0} onClick={apply}>Apply</Button>
+          <Button disabled={busy() || !!editor() || needsReload() || projects().length === 0} onClick={apply}>Apply</Button>
         </div>
         <Show when={projects().length === 0}>
           <p>Add a project before applying. An environment document requires at least one project to apply.</p>
