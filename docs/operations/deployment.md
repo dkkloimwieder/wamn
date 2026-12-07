@@ -552,7 +552,7 @@ Each node offered 1930m CPU and 6,026 MiB memory for pods.
 The org added one control pod that requested 100m CPU and 256 MiB memory.
 The environment had no projects and ran no pods.
 
-On 2026-12-07, the owner applied project `inventory` to `dkk/prod` and deployed `wamn-inventory`. The cluster ran on the same three `e2-standard-2` nodes.
+On 2026-12-07, the owner applied project `inventory` to `dkk/prod` and deployed `wamn-inventory`. The cluster ran on three `e2-standard-2` nodes.
 The project apply Job ran for 91 s, and the release deploy Job ran for 29 s.
 
 | Node | CPU request | Memory request |
