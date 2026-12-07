@@ -152,3 +152,16 @@ opentelemetry-collector:
       resources:
         requests:
           storage: 1Gi
+# GCP members never share a node, so a node failure leaves a quorum.
+nats:
+  podTemplate:
+    merge:
+      spec:
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution: null
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    $tplYaml: '{{ include "nats.selectorLabels" . }}'
