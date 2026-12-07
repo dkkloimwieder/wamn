@@ -10,7 +10,8 @@ use wamn_registry::{org_artifact_bases, registry_is_loopback};
 use wamn_release::package_artifact::{ComponentPublisher, ComponentPush};
 use wamn_release::release_package::RegistryPackagePublisher;
 
-pub(crate) fn registry_ca_paths() -> Vec<PathBuf> {
+/// Read the CA bundle paths for registry connections from the environment.
+pub fn registry_ca_paths() -> Vec<PathBuf> {
     parse_registry_ca_paths(std::env::var_os(REGISTRY_CA_PATHS_ENV).as_deref())
 }
 

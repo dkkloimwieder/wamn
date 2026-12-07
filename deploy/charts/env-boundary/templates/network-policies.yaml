@@ -78,6 +78,9 @@ spec:
 {{- with .Values.networkPolicy.gcpEncryption }}
 {{- $policies = append $policies (dict "name" "allow-host-to-gcp-encryption" "selector" $host "destinations" .) }}
 {{- end }}
+{{- with .Values.networkPolicy.gcpMetadata }}
+{{- $policies = append $policies (dict "name" "allow-worker-to-gcp-metadata" "selector" $worker "destinations" .) }}
+{{- end }}
 {{- range $policy := $policies }}
 ---
 apiVersion: networking.k8s.io/v1

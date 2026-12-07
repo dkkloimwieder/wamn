@@ -33,15 +33,6 @@ pub struct OrgInstaller {
 }
 
 impl OrgInstaller {
-    /// Locate the org chart and connect to the selected cluster.
-    pub async fn developer() -> anyhow::Result<Self> {
-        let chart = org_chart()?;
-        let target = Target::developer(PLATFORM).await?;
-        Ok(Self { chart, target })
-    }
-}
-
-impl OrgInstaller {
     /// Run the activity command through the platform SQL Job in the selected cluster.
     ///
     /// # Errors
@@ -62,14 +53,6 @@ impl OrgInstaller {
         let manifest = sql_job(org, image, &database, verb);
         job::run_exclusive(&target, &manifest, DEADLINE + Duration::from_secs(30)).await?;
         Ok(())
-    }
-
-    /// Read the platform inputs used to install an org.
-    ///
-    /// # Errors
-    /// Returns an error if the cluster inputs are unavailable or invalid.
-    pub async fn inputs(&self) -> anyhow::Result<OrgInputs> {
-        provisioning_inputs(&self.target).await
     }
 
     pub(crate) fn from_bundle(
@@ -198,15 +181,6 @@ pub(crate) async fn wait_for_trust(target: &Target, namespace: &str) -> anyhow::
         org_resources::wait_for_public_root(target, namespace, SYSTEM_DATABASE_CA, DEADLINE),
     )?;
     Ok(())
-}
-
-fn org_chart() -> anyhow::Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
-    cwd.ancestors()
-        .map(|dir| dir.join("deploy/charts/org"))
-        .chain([PathBuf::from("/usr/local/share/wamn/deploy/charts/org")])
-        .find(|dir| dir.join("Chart.yaml").is_file())
-        .context("locate deploy/charts/org in the repository or installed chart directory")
 }
 
 /// Build NetworkPolicy destinations from the Kubernetes API addresses.

@@ -3,14 +3,17 @@
 use std::{
     net::IpAddr,
     num::{NonZeroU16, NonZeroU32},
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wamn_kubernetes::Target;
 use wamn_registry::{OrgId, name};
 
-use crate::org_install::OrgInstaller;
+use crate::env_install::select_bundle;
+use crate::org_install::{OrgInstaller, PLATFORM, provisioning_inputs};
 use crate::provision_org::{CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT, SQL_ACCOUNT};
 use crate::release_chart::{PodRegistry, oci_chart_digest, pod_registry_reference};
 use wamn_postgres::database::ConnectionConfig;
@@ -57,6 +60,10 @@ impl Provider {
         Self::deserialize(&inputs["provider"]).context("read provider from wamn-org-inputs")
     }
 
+    pub(crate) fn registry_token_metadata(self) -> bool {
+        self == Self::Gcp
+    }
+
     /// Read the registry address for pods on kind if the chart supplies one.
     pub fn pod_registry(self, inputs: &Value) -> anyhow::Result<Option<PodRegistry>> {
         match self {
@@ -82,11 +89,22 @@ pub struct OrgInputs {
     pub api_server: Vec<Value>,
 }
 
-/// Install the org release, provision its logins, wait for kind TLS, then invite its owner.
-pub async fn create(org: &OrgId, owner: &str, installation: &OrgInstaller) -> anyhow::Result<()> {
+/// Install the org from the pinned platform bundle and invite its owner.
+///
+/// # Errors
+/// Returns an error if the email is invalid or any install or invitation step fails.
+pub async fn create(
+    org: &OrgId,
+    owner: &str,
+    registry_auth_file: Option<&Path>,
+    registry_ca_paths: &[PathBuf],
+) -> anyhow::Result<()> {
     wamn_principal::require_email(owner)?;
-    let inputs = installation.inputs().await?;
-    install(org, installation, &inputs).await?;
+    let target = Target::developer(PLATFORM).await?;
+    let inputs = provisioning_inputs(&target).await?;
+    let bundle = select_bundle(&inputs, registry_auth_file, registry_ca_paths).await?;
+    let installation = OrgInstaller::from_bundle(target, &bundle);
+    install(org, &installation, &inputs).await?;
     installation
         .invite_owner(org, control_image(&inputs.values["data"])?, owner)
         .await
@@ -152,12 +170,12 @@ pub fn org_values(
         .context("decode natsMembers from wamn-org-inputs")?;
     let mut network_policy = json!({"apiServer": api_server, "registry": registry_egress});
     if oauth_encryption["provider"] == "gcp" {
-        network_policy["gcpEncryption"] = json!([
-            // GKE Workload Identity endpoints for standard and Dataplane V2 clusters.
-            {"cidr": "169.254.169.252/32", "port": 988},
-            {"cidr": "169.254.169.254/32", "port": 80},
+        let [standard, dataplane_v2] = gcp_metadata_destinations();
+        network_policy["gcpEncryption"] = Value::Array(vec![
+            standard,
+            dataplane_v2,
             // The restricted Google API addresses that serve Cloud KMS.
-            {"cidr": "199.36.153.4/30", "port": 443}
+            json!({"cidr": "199.36.153.4/30", "port": 443}),
         ]);
     }
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
@@ -193,12 +211,20 @@ pub fn org_values(
                 "worker_image": image,
                 "chart": app_chart,
                 "pod_registry": pod_registry,
-                "registry_token_metadata": provider == Provider::Gcp,
+                "registry_token_metadata": provider.registry_token_metadata(),
                 "workload_network": workload_network,
                 "oauth_encryption": oauth_encryption,
             },
         },
     }))
+}
+
+pub(crate) fn gcp_metadata_destinations() -> [Value; 2] {
+    // GKE Workload Identity endpoints for standard and Dataplane V2 clusters.
+    [
+        json!({"cidr": "169.254.169.252/32", "port": 988}),
+        json!({"cidr": "169.254.169.254/32", "port": 80}),
+    ]
 }
 
 pub(crate) fn registry_destinations(inputs: &Value) -> anyhow::Result<Vec<Value>> {
