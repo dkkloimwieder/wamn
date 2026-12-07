@@ -1103,9 +1103,25 @@ The cert-manager and trust-manager webhooks run in `cert-manager`. That namespac
 ### Restore node pools after the daily guard
 
 The guard scales each pool to zero at 03:00 New York time.
-Restore the approved node pool sizes in GKE.
+Restore the approved node pool sizes in GKE. `default-pool` has 3 nodes.
 After the pools resume, wait for `wamn-pg-1` and `wamn-nats` to be ready.
 After pod replacement, reopen port-forwards.
+
+The pods come back without action. On 2026-12-07, the resize took 104 s, and every pod was ready 96 s later.
+They became ready in this order:
+
+1. CloudNativePG, cert-manager, edge, and the SQL poolers, within 32 s of the nodes.
+2. The collector and the three NATS members after 64 s. The NATS metadata leader was elected 15 s before the members were ready.
+3. Identity, `wamn-pg-1`, and control `c-dkk` after 80 s. Identity opens its signing key through KMS before it logs `identity listening`.
+4. The runtime operator after 96 s.
+
+The runtime operator restarts until NATS answers. Its log shows `unable to create runtime operator: transport error: dial tcp ...:4222: i/o timeout`. It recovers by itself.
+
+Each NATS member waits for its own node after a restore.
+The GCP values require one member per node, so that one node failure leaves a quorum.
+The base values only prefer separate nodes. On 2026-12-07, that preference let all three members start on the first ready node.
+With the rule, a member stays Pending until a node without a member is ready. Its volume is zonal, so it can start on any node in the zone.
+The platform deploy that added the rule moved one member at a time, in 42 s, 51 s, and 27 s. The metadata group always had a leader.
 
 ### Pause
 

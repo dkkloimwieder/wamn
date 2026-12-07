@@ -56,6 +56,8 @@ The platform install requires one of these inputs and records the resolved list 
 - Claim confirmation uses `services/identity-service/src/nats.rs::REQUEST_TIMEOUT` to wait up to 2 s for all members to acknowledge the account claim. The same limit applies to each claim lookup and usage request.
 - The workflow pull consumer in `services/host/src/host/workflow/broker.rs::Consumer::create` sets a 30 s acknowledgment wait. The host passes this value to `crates/broker/src/events.rs::event_consumer_config`. NATS can deliver a message again if the host does not acknowledge it in time. No measurement backs this wait yet. The 409 experiment measured frame order.
 
+GCP requires each NATS member on its own node. Kind has one node, so its members only prefer separate nodes.
+
 The measurements below are from 2026-12-06 UTC on nats-server 2.12.15 with three NATS members in a one-node kind cluster.
 The machine had an 11th Gen Intel Core i7-1185G7 (4 cores, 8 threads, 3.00 GHz).
 It had 60 GiB of memory and a Samsung SSD 980 PRO 1 TB NVMe disk.
