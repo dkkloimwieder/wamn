@@ -1,5 +1,7 @@
 //! Post-install example data for the inventory app.
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, bail, ensure};
 use clap::Args as ClapArgs;
 use hyper::Method;
@@ -10,32 +12,166 @@ use crate::example_data::{App, app_url, example_request_id};
 
 const REQUEST_NAMESPACE: &str = "wamn-inventory-example-data";
 const FACILITY_NUMBER: &str = "WH01";
+const SECOND_FACILITY_NUMBER: &str = "WH02";
 const FIRST_ITEM_NUMBER: &str = "ITEM001";
 const SECOND_ITEM_NUMBER: &str = "ITEM002";
+const REVISION_A: &str = "A";
+const ACTIVE: &str = "active";
+const DEFECTIVE: &str = "defective";
+const OPENING_BALANCE: &str = "opening_balance";
 const OPEN: &str = "/inventory/open";
+const ITEM_COUNT: usize = 50;
+const LOCATIONS_PER_FACILITY: usize = 20;
+const LOCATION_COUNT: usize = 2 * LOCATIONS_PER_FACILITY;
+const MAX_ROWS: usize = ITEM_COUNT * LOCATION_COUNT;
+const POSTING_LINE_MAXIMUM: usize = 100;
 
 #[derive(Debug, ClapArgs)]
 pub(crate) struct Args {
     /// Application API base URL, including /<project>/<app>/api.
     #[arg(long)]
     app_url: String,
+    /// Total inventory rows to open, including the two default rows.
+    #[arg(long)]
+    rows: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Posting {
+    record: Vec<String>,
+    occurred_at: String,
+    lines: Vec<Line>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Line {
+    item: String,
+    revision: Option<&'static str>,
+    facility: &'static str,
+    location: String,
+    status: &'static str,
+    quantity: String,
+}
+
+fn location_number(index: usize) -> String {
+    let section = if index % LOCATIONS_PER_FACILITY < 10 { 'A' } else { 'B' };
+    format!("{section}{:02}", index % 10 + 1)
+}
+
+fn item_number(number: usize) -> String {
+    format!("ITEM{number:03}")
+}
+
+fn item_revision(number: usize) -> Option<&'static str> {
+    (number % 10 == 1).then_some(REVISION_A)
+}
+
+fn plan(rows: usize) -> Vec<Posting> {
+    // Even at MAX_ROWS, the last posting falls in December.
+    let occurred_at = |days: usize| format!("2026-12-{:02}T00:00:00Z", 3 + days);
+    let line = |(number, location_index), status, quantity: usize| Line {
+        item: item_number(number),
+        revision: item_revision(number),
+        facility: if location_index < LOCATIONS_PER_FACILITY {
+            FACILITY_NUMBER
+        } else {
+            SECOND_FACILITY_NUMBER
+        },
+        location: location_number(location_index),
+        status,
+        quantity: quantity.to_string(),
+    };
+    let opening_pairs = [(1, 0), (2, 10)];
+    let mut postings = vec![Posting {
+        record: vec![FACILITY_NUMBER.into(), OPENING_BALANCE.into()],
+        occurred_at: occurred_at(0),
+        lines: vec![
+            line(opening_pairs[0], ACTIVE, 10),
+            line(opening_pairs[1], ACTIVE, 5),
+        ],
+    }];
+    let mut generated = (0..MAX_ROWS)
+        .filter_map(|j| {
+            let item_index = j % ITEM_COUNT;
+            let location_index = (11 * (j / ITEM_COUNT) + item_index) % LOCATION_COUNT;
+            let pair = (item_index + 1, location_index);
+            (!opening_pairs.contains(&pair)).then_some(pair)
+        })
+        .enumerate();
+    let extra_rows = rows - 2;
+    for first in (0..extra_rows).step_by(POSTING_LINE_MAXIMUM) {
+        let end = (first + POSTING_LINE_MAXIMUM).min(extra_rows);
+        let lines = generated
+            .by_ref()
+            .take(end - first)
+            .map(|(index, pair)| {
+                let status = if index % 10 == 9 { DEFECTIVE } else { ACTIVE };
+                line(pair, status, (index * 37) % 500 + 1)
+            })
+            .collect();
+        postings.push(Posting {
+            record: vec![
+                FACILITY_NUMBER.into(),
+                OPENING_BALANCE.into(),
+                "rows".into(),
+                first.to_string(),
+                end.to_string(),
+            ],
+            occurred_at: occurred_at(first / POSTING_LINE_MAXIMUM + 1),
+            lines,
+        });
+    }
+    postings
+}
+
+struct StockIds {
+    items: HashMap<String, Value>,
+    revisions: HashMap<&'static str, HashMap<String, Value>>,
+    locations: HashMap<&'static str, HashMap<String, Value>>,
+    statuses: HashMap<&'static str, Value>,
+    inventory_type: Value,
+    reason: Value,
 }
 
 pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
+    let rows = args.rows.unwrap_or(2);
+    ensure!((2..=MAX_ROWS).contains(&rows), "--rows must be between 2 and {MAX_ROWS}");
+    let postings = plan(rows);
     let url = app_url(&args.app_url)?;
     let app = App::new(&url)?;
 
-    let facility_status = app.lookup_id("facility_status", "active").await?;
-    let location_status = app.lookup_id("location_status", "active").await?;
+    let facility_status = app.lookup_id("facility_status", ACTIVE).await?;
+    let location_status = app.lookup_id("location_status", ACTIVE).await?;
     let location_type = app.lookup_id("location_type", "storage").await?;
-    let item_status = app.lookup_id("item_status", "active").await?;
+    let item_status = app.lookup_id("item_status", ACTIVE).await?;
     let inventory_item = app.lookup_id("item_type", "inventory").await?;
     let assembly_item = app.lookup_id("item_type", "assembly").await?;
-    let revision_status = app.lookup_id("item_revision_status", "active").await?;
+    let revision_status = app.lookup_id("item_revision_status", ACTIVE).await?;
     let unit = app.lookup("unit_of_measure", "EA").await?;
     let inventory_type = app.lookup_id("inventory_type", "stock").await?;
-    let inventory_status = app.lookup_id("inventory_status", "active").await?;
-    let reason = app.lookup_id("inv_trx_reason", "opening_balance").await?;
+    let inventory_status = app.lookup_id("inventory_status", ACTIVE).await?;
+    let reason = app.lookup_id("inv_trx_reason", OPENING_BALANCE).await?;
+
+    let create_location = async |facility_number: &str, facility_id: &Value, number: &str| {
+        app.create("location", &[facility_number, number], json!({
+            "facility_id": facility_id, "number": number,
+            "status_id": location_status, "type_id": location_type,
+        }))
+        .await
+    };
+    let create_item = async |number: &str, name: &str, item_type: &Value| {
+        app.create("item", &[number], json!({
+            "number": number, "name": name, "type_id": item_type, "status_id": item_status,
+            "stock_uom_id": unit["id"], "uom_type_id": unit["uom_type_id"],
+        }))
+        .await
+    };
+    let create_revision = async |number: &str, item_id: &Value, revision: &str| {
+        app.create("item_revision", &[number, revision], json!({
+            "item_id": item_id, "revision": revision, "status_id": revision_status,
+        }))
+        .await
+    };
 
     let facility = app
         .create("facility", &[FACILITY_NUMBER], json!({
@@ -43,57 +179,140 @@ pub(crate) async fn run(args: &Args) -> anyhow::Result<()> {
         }))
         .await
         .context("load example facility WH01")?;
-    let location = |number| json!({
-        "facility_id": facility, "number": number,
-        "status_id": location_status, "type_id": location_type,
-    });
-    let a01 = app.create("location", &[FACILITY_NUMBER, "A01"], location("A01")).await?;
-    app.create("location", &[FACILITY_NUMBER, "A02"], location("A02")).await?;
-    let b01 = app.create("location", &[FACILITY_NUMBER, "B01"], location("B01")).await?;
+    let mut locations = HashMap::new();
+    for number in ["A01", "A02", "B01"] {
+        let id = create_location(FACILITY_NUMBER, &facility, number).await?;
+        locations.insert(number.into(), id);
+    }
+    let first = create_item(FIRST_ITEM_NUMBER, "Inventory item", &inventory_item).await?;
+    let second = create_item(SECOND_ITEM_NUMBER, "Assembly item", &assembly_item).await?;
+    let revision = create_revision(FIRST_ITEM_NUMBER, &first, REVISION_A).await?;
+    let mut stock = StockIds {
+        items: HashMap::from([
+            (FIRST_ITEM_NUMBER.into(), first),
+            (SECOND_ITEM_NUMBER.into(), second),
+        ]),
+        revisions: HashMap::from([(
+            REVISION_A,
+            HashMap::from([(FIRST_ITEM_NUMBER.into(), revision)]),
+        )]),
+        locations: HashMap::from([(FACILITY_NUMBER, locations)]),
+        statuses: HashMap::from([(ACTIVE, inventory_status)]),
+        inventory_type,
+        reason,
+    };
 
-    let item = |number, name, item_type| json!({
-        "number": number, "name": name, "type_id": item_type, "status_id": item_status,
-        "stock_uom_id": unit["id"], "uom_type_id": unit["uom_type_id"],
-    });
-    let first = app
-        .create("item", &[FIRST_ITEM_NUMBER], item(FIRST_ITEM_NUMBER, "Inventory item", inventory_item))
-        .await?;
-    let second = app
-        .create("item", &[SECOND_ITEM_NUMBER], item(SECOND_ITEM_NUMBER, "Assembly item", assembly_item))
-        .await?;
-    let revision = app
-        .create("item_revision", &[FIRST_ITEM_NUMBER, "A"], json!({
-            "item_id": first, "revision": "A", "status_id": revision_status,
+    let first_posting = &postings[0];
+    let bulk = args.rows.is_some();
+    let opened = post(&app, first_posting, &stock, bulk).await;
+    if !bulk {
+        return opened.map(|_| ());
+    }
+    let mut total = opened.with_context(|| format!("post {:?}", first_posting.record))?;
+
+    let second_facility = app
+        .create("facility", &[SECOND_FACILITY_NUMBER], json!({
+            "number": SECOND_FACILITY_NUMBER, "name": "Second Warehouse", "status_id": facility_status,
         }))
-        .await?;
+        .await
+        .context("load example facility WH02")?;
+    for (facility_number, facility_id) in [
+        (FACILITY_NUMBER, facility),
+        (SECOND_FACILITY_NUMBER, second_facility),
+    ] {
+        let locations = stock.locations.entry(facility_number).or_default();
+        for index in 0..LOCATIONS_PER_FACILITY {
+            let number = location_number(index);
+            if !locations.contains_key(&number) {
+                let id = create_location(facility_number, &facility_id, &number).await?;
+                locations.insert(number, id);
+            }
+        }
+    }
+    for number in 3..=ITEM_COUNT {
+        let item = item_number(number);
+        let (name, item_type) = if number % 2 == 1 {
+            ("Inventory item", &inventory_item)
+        } else {
+            ("Assembly item", &assembly_item)
+        };
+        let id = create_item(&item, &format!("{name} {number:03}"), item_type).await?;
+        if let Some(revision) = item_revision(number) {
+            let revision_id = create_revision(&item, &id, revision).await?;
+            stock
+                .revisions
+                .entry(revision)
+                .or_default()
+                .insert(item_number(number), revision_id);
+        }
+        stock.items.insert(item, id);
+    }
 
-    let line = |item_id, item_revision_id, location_id, quantity| json!({
-        "item_id": item_id, "item_revision_id": item_revision_id, "location_id": location_id,
-        "type_id": inventory_type, "status_id": inventory_status, "quantity": quantity,
-    });
-    let request_id = example_request_id(
-        REQUEST_NAMESPACE,
-        app.url(),
-        OPEN,
-        &[FACILITY_NUMBER, "opening_balance"],
-    );
+    if postings.len() > 1 {
+        stock
+            .statuses
+            .insert(DEFECTIVE, app.lookup_id("inventory_status", DEFECTIVE).await?);
+    }
+    for posting in &postings[1..] {
+        total += post(&app, posting, &stock, bulk)
+            .await
+            .with_context(|| format!("post {:?}", posting.record))?;
+    }
+    println!("Opened {total} inventory rows");
+    Ok(())
+}
+
+fn posting_request_id(url: &str, posting: &Posting) -> String {
+    let record = posting.record.iter().map(String::as_str).collect::<Vec<_>>();
+    example_request_id(REQUEST_NAMESPACE, url, OPEN, &record)
+}
+
+async fn post(
+    app: &App<'_>,
+    posting: &Posting,
+    stock: &StockIds,
+    bulk: bool,
+) -> anyhow::Result<usize> {
+    let lines = posting
+        .lines
+        .iter()
+        .map(|line| {
+            let revision = line.revision.map(|code| &stock.revisions[code][&line.item]);
+            json!({
+                "item_id": stock.items[&line.item], "item_revision_id": revision,
+                "location_id": stock.locations[line.facility][&line.location],
+                "type_id": stock.inventory_type, "status_id": stock.statuses[line.status],
+                "quantity": line.quantity,
+            })
+        })
+        .collect::<Vec<_>>();
+    let request_id = posting_request_id(app.url(), posting);
     let opening = json!({
         "request_id": request_id,
         "value": {
-            "idempotency_key": request_id, "reason_id": reason, "memo": null,
-            "occurred_at": "2026-12-03T00:00:00Z",
-            "line": [line(first, revision, a01, "10"), line(second, Value::Null, b01, "5")],
+            "idempotency_key": request_id, "reason_id": stock.reason, "memo": null,
+            "occurred_at": posting.occurred_at, "line": lines,
         },
     });
     let opened = app.call(Method::POST, OPEN, Some(opening)).await?;
     let transaction = opened["transaction_number"].as_str().context("opening transaction number")?;
     let inventory = opened["inventory"].as_array().context("opening stock result")?;
+    let count = inventory.len();
+    if bulk {
+        ensure!(
+            count == posting.lines.len(),
+            "expected {} lines, got {count}",
+            posting.lines.len()
+        );
+        println!("Posted transaction {transaction} with {count} lines");
+        return Ok(count);
+    }
     let numbers = inventory
         .iter()
         .map(|row| row["id"].as_str().context("inventory number"))
         .collect::<anyhow::Result<Vec<_>>>()?;
     println!("Posted transaction {transaction} for inventory {}", numbers.join(", "));
-    Ok(())
+    Ok(count)
 }
 
 impl App<'_> {
@@ -142,7 +361,32 @@ impl App<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{REQUEST_NAMESPACE, app_url, example_request_id};
+    use std::collections::HashSet;
+
+    use super::{REQUEST_NAMESPACE, app_url, example_request_id, plan, posting_request_id};
+
+    #[test]
+    fn bulk_plan_has_distinct_requests_and_rows() {
+        let url = "https://stock.example/project/stock/api";
+        for rows in [2, 101, 102, 500, 2000] {
+            let postings = plan(rows);
+            assert_eq!(postings, plan(rows));
+            assert_eq!(
+                postings.iter().map(|posting| posting.lines.len()).sum::<usize>(),
+                rows
+            );
+            let mut requests = HashSet::new();
+            for posting in &postings {
+                assert!(posting.lines.len() <= 100);
+                assert!(requests.insert(posting_request_id(url, posting)));
+            }
+        }
+        let postings = plan(2000);
+        let mut pairs = HashSet::new();
+        for line in postings.iter().flat_map(|posting| &posting.lines) {
+            assert!(pairs.insert((&line.item, line.facility, &line.location)));
+        }
+    }
 
     #[test]
     fn example_request_ids_are_stable_and_scoped_to_target_route_and_record() {

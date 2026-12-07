@@ -53,3 +53,23 @@ The opening posting uses December 3, 2026 at 00:00 UTC as its business time.
 If a run stops, use the same app URL to retry within the [write log retention period](../../docs/architecture/data-access.md#the-write-log).
 The app returns any results it still has and runs the remaining requests.
 After the platform deletes a result, an existing record such as WH01 can cause a duplicate error.
+
+Use `--rows <N>` to open 2 to 2000 rows in total. For example, open 500 rows with this command.
+
+```bash
+cargo xtask inventory-example-data --app-url "$WAMN_APP_URL" --rows 500
+```
+
+The command first runs the default load. It then creates WH02 and adds locations so each facility has 20.
+The full set runs from ITEM001 to ITEM050. Odd item numbers use the inventory type.
+Even item numbers use the assembly type. Every fifth inventory item has revision A, starting with ITEM001.
+
+The command spreads the extra rows across items and locations in a fixed order. Quantities range from 1 to 500 EA.
+One in ten extra rows has defective status. Each posting has at most 100 lines.
+The first posting uses December 3, 2026 at 00:00 UTC. Each later posting uses the next day at the same time.
+
+The command prints `Posted transaction {transaction_number} with {line count} lines` for each posting.
+It ends with `Opened {total} inventory rows`.
+
+If you retry, use the same `--rows` value. The request ID for each posting names its row range.
+If your last posting had fewer than 100 lines and you change its range, the app opens that range again.
