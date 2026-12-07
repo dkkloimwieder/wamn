@@ -552,6 +552,19 @@ Each node offered 1930m CPU and 6,026 MiB memory for pods.
 The org added one control pod that requested 100m CPU and 256 MiB memory.
 The environment had no projects and ran no pods.
 
+On 2026-12-07, the owner applied project `inventory` to `dkk/prod` and deployed `wamn-inventory`. The cluster ran on the same three `e2-standard-2` nodes.
+The project apply Job ran for 91 s, and the release deploy Job ran for 29 s.
+
+| Node | CPU request | Memory request |
+| --- | --- | --- |
+| `gke-wamn-default-pool-f52f7006-36zz` | 1534m (79 percent) | 2,610 MiB (43 percent) |
+| `gke-wamn-default-pool-f52f7006-cmrk` | 1760m (91 percent) | 3,427 MiB (56 percent) |
+| `gke-wamn-default-pool-f52f7006-xdsm` | 1334m (69 percent) | 2,514 MiB (41 percent) |
+
+The project added three pods that requested 450m CPU and 576 MiB memory in total.
+The host requested 250m CPU and 64 MiB. The CDC reader and the database instance each requested 100m CPU and 256 MiB.
+The three nodes had about 1,162m CPU and 9,526 MiB memory available for more requests.
+
 ## Sign in with the CLI
 
 Set `WAMN_CONTROL_URL` to `https://<org host>` for control commands.
