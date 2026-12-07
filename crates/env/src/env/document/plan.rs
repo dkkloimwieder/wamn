@@ -1,9 +1,9 @@
-use super::{BTreeMap, Deserialize, EnvApps, Serialize, Triple, ensure};
+use super::{BTreeMap, Database, Deserialize, EnvApps, Serialize, Triple, ensure};
 use crate::registry::configuration::EnvSettings;
 use anyhow::Context as _;
 use wamn_app::app_config::MAX_GRANT_CACHE_SECONDS;
 
-/// One environment document.
+/// Environment settings for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvDocument {
@@ -18,6 +18,9 @@ pub struct EnvDocument {
     /// Lifetime of cached environment status, subjects, and PATs in seconds.
     /// Zero disables caching for these facts.
     pub revocation_seconds: u32,
+    /// Sizing from the project declaration or its applied chart settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<Database>,
     /// Application name to its selection and membership.
     #[serde(deserialize_with = "read_apps")]
     pub apps: BTreeMap<wamn_registry::AppName, AppSelection>,
@@ -97,6 +100,9 @@ impl EnvDocument {
             self.revocation_seconds,
             &self.settings.integrations,
         )?;
+        if let Some(database) = &self.database {
+            database.require_valid(&self.settings.project)?;
+        }
         require_apps(&self.apps, &self.settings.integrations)
     }
 

@@ -954,7 +954,7 @@ The owner runs step 1. The agent runs steps 2 through 7.
    Run `wamn env create --env env.yaml`.
    `wamn env create` decodes the whole file, then uses `org`, `env`, and `prod`.
    Keep all other required fields in the file. The command accepts `projects: []`.
-   `wamn env apply` needs at least one project.
+   `wamn env apply` needs at least one project. Each project needs its own `database` settings.
 
    ```yaml
    org: dkk
@@ -962,11 +962,6 @@ The owner runs step 1. The agent runs steps 2 through 7.
    prod: true
    target: cloud
    revocation_seconds: 60
-   database:
-     instances: 1
-     storage: 2Gi
-     cpu: 200m
-     memory: 256Mi
    projects: []
    ```
 

@@ -363,10 +363,10 @@ async fn env_apply_deactivates_and_reactivates_an_app() -> anyhow::Result<()> {
 env: dev
 target: cloud
 revocation_seconds: 45
-database: {instances: 1, storage: 1Gi, cpu: '1', memory: 256Mi}
 connections: {erp: {version: 1}}
 projects:
   - name: inventory
+    database: {instances: 1, storage: 1Gi, cpu: '1', memory: 256Mi}
     apps:
       stock: {connections: {backend: erp}}
 ";

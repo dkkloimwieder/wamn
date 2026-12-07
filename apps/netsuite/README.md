@@ -172,6 +172,7 @@ connections:
     version: 1
 projects:
   - name: example
+    database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 256Mi}
     apps:
       netsuite:
         connections:

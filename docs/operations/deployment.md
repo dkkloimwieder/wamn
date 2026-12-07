@@ -641,6 +641,7 @@ Use 1 to 40 lowercase ASCII letters, digits, and single hyphens for application 
 Put hyphens between letters or digits.
 See [Naming](../architecture/naming.md#environment-names) for the reserved project names.
 The [environment schema](../../crates/env/env.schema.json) describes the YAML fields.
+Set `database` under each project.
 Each app uses the path `/<project>/<app>/`.
 If the environment file sets `prod: true`, web serves that app on `<org>.<domain>`.
 Otherwise, web uses `<env>.<org>.<domain>`.
@@ -663,13 +664,13 @@ org: local
 env: dev
 target: cloud
 revocation_seconds: 60
-database:
-  instances: 1
-  storage: 2Gi
-  cpu: 200m
-  memory: 256Mi
 projects:
   - name: fixture
+    database:
+      instances: 1
+      storage: 2Gi
+      cpu: 200m
+      memory: 256Mi
     apps:
       platform-fixture: {}
 ```
@@ -701,7 +702,7 @@ An omitted project schema mode follows the environment's disposable setting.
 To allow schema reset, set `disposable: true` in the environment file.
 Each apply writes this setting from the file.
 The project chart declares one PostgreSQL Cluster and four managed logins per project.
-The environment YAML sets the database size for all projects. The installation values pin the PostgreSQL image.
+The installation values pin the PostgreSQL image.
 Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.

@@ -1,7 +1,7 @@
 //! Authenticated environment configuration through installer-owned resources.
 use super::{
     Platform,
-    document::{Database, EnvDocument, EnvFile},
+    document::{EnvDocument, EnvFile},
     refresh::{self, ProjectApply},
 };
 use crate::env_sql_effects;
@@ -20,7 +20,6 @@ pub(super) async fn configure(
     app: Option<&AppName>,
 ) -> anyhow::Result<()> {
     super::runtime::resolve_platform(platform).await?;
-    let database = document.database.clone();
     let readiness_budget_seconds = document.readiness_budget_seconds;
     let drain_bound_seconds = document.drain_bound_seconds;
     let revocation_seconds = document.revocation_seconds;
@@ -37,11 +36,16 @@ pub(super) async fn configure(
     let (org, env) = (&first.settings.org, &first.settings.env);
     let reserved = env_sql_effects::reserve(lock, &projects, prod, disposable).await?;
     refresh::configure_broker(platform, lock, org, env).await?;
-    if database.backup.is_some() {
+    if projects.iter().any(|project| {
+        project
+            .database
+            .as_ref()
+            .is_some_and(|database| database.backup.is_some())
+    }) {
         crate::platform_env::backup_fields(&settings)?;
     }
     for (project, instance) in projects.iter().zip(reserved) {
-        configure_project(platform, project, app, &instance, &database, &settings, lock)
+        configure_project(platform, project, app, &instance, &settings, lock)
             .await
             .with_context(|| {
                 format!(
@@ -86,7 +90,6 @@ async fn configure_project(
     document: &EnvDocument,
     app: Option<&AppName>,
     instance: &InstanceSuffix,
-    database: &Database,
     settings: &PostgresSettings,
     lock: &LifecycleLock,
 ) -> anyhow::Result<()> {
@@ -107,8 +110,7 @@ async fn configure_project(
             super::drain::describe(&unfinished)
         );
     }
-    let (project, apps) =
-        read_project(lock, document, triple, instance, database, settings, configured).await?;
+    let (project, apps) = read_project(lock, document, triple, instance, settings, configured).await?;
     refresh::apply_project(
         platform,
         lock,
@@ -126,7 +128,6 @@ pub(super) async fn read_project<'a>(
     document: &'a EnvDocument,
     triple: &Triple,
     instance: &InstanceSuffix,
-    database: &Database,
     settings: &'a PostgresSettings,
     configured: bool,
 ) -> anyhow::Result<(ProjectApply<'a>, impl Iterator<Item = &'a AppName> + use<'a>)> {
@@ -136,7 +137,10 @@ pub(super) async fn read_project<'a>(
         .map_or_default(|(_, applied)| applied.schemas);
     Ok((
         ProjectApply {
-            database: database.clone(),
+            database: document
+                .database
+                .clone()
+                .context("project database sizing is absent")?,
             postgres: settings,
             schemas,
             credentials_ready: configured,

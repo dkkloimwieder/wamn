@@ -67,6 +67,7 @@ connections:
     version: 1
 projects:
   - name: fixture
+    database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 256Mi}
     apps:
       wamn-issue-tracker:
         connections:

@@ -107,11 +107,12 @@ org: acme
 env: dev
 target: local
 revocation_seconds: 60
-database: {{instances: 1, storage: 1Gi, cpu: 1m, memory: 1Gi}}
 projects:
   - name: first
+    database: {{instances: 1, storage: 1Gi, cpu: 1m, memory: 1Gi}}
     apps: {first}
   - name: second
+    database: {{instances: 1, storage: 1Gi, cpu: 1m, memory: 1Gi}}
     apps: {second}
 "
                 ),

@@ -318,8 +318,16 @@ fn env_document(org: &OrgId, env: &str, app: &str, prod: bool) -> Value {
         "prod": prod,
         "target": "cloud",
         "revocation_seconds": 60,
+        "projects": [project_input(PROJECT, json!({app: {}}))],
+    })
+}
+
+/// An authored project with the standard journey database size.
+pub(crate) fn project_input(name: &str, apps: Value) -> Value {
+    json!({
+        "name": name,
         "database": {"instances": 1, "storage": "1Gi", "cpu": "100m", "memory": "256Mi"},
-        "projects": [{"name": PROJECT, "apps": {app: {}}}],
+        "apps": apps,
     })
 }
 

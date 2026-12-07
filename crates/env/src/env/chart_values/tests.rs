@@ -24,14 +24,17 @@ use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Result<()> {
+    let database = json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"});
     let file: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "preview", "target": "cloud", "drain_bound_seconds": 83,
         "revocation_seconds": 30,
-        "database": {"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"},
-        "projects": [{"name": "billing", "apps": {"reports": {}, "billing": {}}},
-                     {"name": "shipping", "apps": {"dispatch": {}}}]
+        "projects": [
+            {"name": "billing", "apps": {"reports": {}, "billing": {}},
+             "database": database},
+            {"name": "shipping", "apps": {"dispatch": {}},
+             "database": database}
+        ]
     }))?;
-    let database = file.database.clone();
     let documents: Vec<_> = file.into_projects().collect();
     let first = &documents[0].settings;
     let (org, env) = (&first.org, &first.env);
@@ -68,7 +71,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let applied = AppliedProjectSettings {
-            database: database.clone(),
+            database: document.database.clone().unwrap(),
             postgres: old_settings.clone(),
             nats_public_key: reader_key.into(),
             schemas: vec![triple.project.as_str().parse()?],
@@ -92,7 +95,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let (project, apps) =
-            lifecycle::read_project(&lock, document, &triple, &instance, &database, &settings, true)
+            lifecycle::read_project(&lock, document, &triple, &instance, &settings, true)
                 .await?;
         let applied = project.with_reader_key(reader_key.into());
         let values = render(&triple, &instance, &namespace, &applied, apps)?;
@@ -106,7 +109,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
             .collect();
         assert_eq!(values["operations"]["workloads"], json!(workloads));
         assert_eq!(values["cluster"]["image"], settings.image);
-        assert_eq!(values["cluster"]["storage"], database.storage);
+        assert_eq!(values["cluster"]["storage"], database["storage"]);
         assert_eq!(
             values["publication"]["schemas"],
             json!([triple.project.as_str()])
@@ -155,16 +158,16 @@ fn render<'a>(
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Result<()> {
+    let database = json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"});
     let file: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "preview", "target": "cloud", "drain_bound_seconds": 83,
         "revocation_seconds": 30,
-        "database": {"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"},
-        "projects": [{"name": "billing", "apps": {"billing": {}}},
-                     {"name": "reports", "apps": {"reports": {}}},
-                     {"name": "support", "apps": {"support": {}}}]
+        "projects": [{"name": "billing", "database": database, "apps": {"billing": {}}},
+                     {"name": "reports", "database": database, "apps": {"reports": {}}},
+                     {"name": "support", "database": database, "apps": {"support": {}}}]
     }))?;
     let applied = AppliedProjectSettings {
-        database: file.database.clone(),
+        database: serde_json::from_value(database)?,
         postgres: PostgresSettings {
             image: "registry.example/postgres:current".into(),
             backup: None,

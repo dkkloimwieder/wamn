@@ -38,13 +38,12 @@ pub struct EnvFile {
     pub drain_bound_seconds: i32,
     #[schemars(range(max = "wamn_app::app_config::MAX_GRANT_CACHE_SECONDS"))]
     pub revocation_seconds: u32,
-    pub database: Database,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub connections: BTreeMap<String, Integration>,
     pub projects: Vec<Project>,
 }
 
-/// Database sizing for every project in this environment.
+/// Database sizing for one project in this environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
@@ -75,6 +74,7 @@ pub struct Backup {
 pub struct Project {
     #[schemars(with = "String")]
     pub name: ProjectId,
+    pub database: Database,
     #[serde(default)]
     pub schema: Schema,
     #[schemars(with = "BTreeMap<String, AppSelection>")]
@@ -109,32 +109,6 @@ impl EnvFile {
             self.revocation_seconds,
             &self.connections,
         )?;
-        let db = &self.database;
-        ensure!(
-            db.instances > 0
-                && [&db.storage, &db.cpu, &db.memory]
-                    .into_iter()
-                    .all(|quantity| !quantity.trim().is_empty()),
-            "database requires instances, storage, cpu, and memory"
-        );
-        if let Some(backup) = &db.backup {
-            let valid_retention =
-                backup
-                    .retention
-                    .as_bytes()
-                    .split_last()
-                    .is_some_and(|(unit, number)| {
-                        matches!(unit, b'd' | b'w' | b'm')
-                            && number
-                                .first()
-                                .is_some_and(|first| matches!(first, b'1'..=b'9'))
-                            && number.iter().all(u8::is_ascii_digit)
-                    });
-            ensure!(
-                !backup.cadence.trim().is_empty() && valid_retention,
-                "database backup requires a cadence and a positive retention in days, weeks, or months"
-            );
-        }
         let mut projects = BTreeSet::new();
         let mut apps = BTreeSet::new();
         for project in &self.projects {
@@ -144,6 +118,7 @@ impl EnvFile {
                 project.name
             );
             wamn_registry::name::validate_project_env(&self.org, &project.name, &self.env)?;
+            project.database.require_valid(&project.name)?;
             super::plan::require_apps(&project.apps, &self.connections)?;
             for name in project.apps.keys() {
                 ensure!(apps.insert(name), "duplicate application {name}");
@@ -211,6 +186,7 @@ impl EnvFile {
                 readiness_budget_seconds: self.readiness_budget_seconds,
                 drain_bound_seconds: self.drain_bound_seconds,
                 revocation_seconds: self.revocation_seconds,
+                database: Some(project.database),
                 apps: project.apps,
             })
     }
@@ -228,8 +204,40 @@ impl EnvFile {
             readiness_budget_seconds: self.readiness_budget_seconds,
             drain_bound_seconds: self.drain_bound_seconds,
             revocation_seconds: self.revocation_seconds,
+            database: Some(project.database),
             apps: project.apps,
         }
+    }
+}
+
+impl Database {
+    pub(super) fn require_valid(&self, project: &ProjectId) -> anyhow::Result<()> {
+        ensure!(
+            self.instances > 0
+                && [&self.storage, &self.cpu, &self.memory]
+                    .into_iter()
+                    .all(|quantity| !quantity.trim().is_empty()),
+            "project {project}: database requires instances, storage, cpu, and memory"
+        );
+        if let Some(backup) = &self.backup {
+            let valid_retention =
+                backup
+                    .retention
+                    .as_bytes()
+                    .split_last()
+                    .is_some_and(|(unit, number)| {
+                        matches!(unit, b'd' | b'w' | b'm')
+                            && number
+                                .first()
+                                .is_some_and(|first| matches!(first, b'1'..=b'9'))
+                            && number.iter().all(u8::is_ascii_digit)
+                    });
+            ensure!(
+                !backup.cadence.trim().is_empty() && valid_retention,
+                "project {project}: database backup requires a cadence and a positive retention in days, weeks, or months"
+            );
+        }
+        Ok(())
     }
 }
 

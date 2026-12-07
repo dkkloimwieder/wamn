@@ -68,6 +68,7 @@ impl EnvDocument {
             readiness_budget_seconds: configuration.readiness_budget_seconds,
             drain_bound_seconds: configuration.drain_bound_seconds,
             revocation_seconds: configuration.revocation_seconds,
+            database: configuration.applied.map(|applied| applied.database),
             apps: configuration
                 .apps
                 .into_iter()
@@ -170,11 +171,6 @@ env: prod
 prod: true
 target: cloud
 revocation_seconds: 60
-database:
-  instances: 1
-  storage: 10Gi
-  cpu: 100m
-  memory: 256Mi
 projects: []
 ",
         )?;
@@ -185,6 +181,55 @@ projects: []
         assert!(file.prod);
         assert!(file.projects.is_empty());
         assert!(EnvFile::compile(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_requires_database_for_each_project() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("env.yaml");
+        std::fs::write(
+            &path,
+            "\
+org: acme
+env: dev
+target: cloud
+revocation_seconds: 60
+projects:
+  - name: billing
+    apps: {}
+",
+        )?;
+
+        assert!(EnvFile::decode(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn project_documents_keep_their_own_database_sizing() -> anyhow::Result<()> {
+        let billing = json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"});
+        let shipping = json!({
+            "instances": 3, "storage": "20Gi", "cpu": "500m", "memory": "1Gi",
+            "backup": {"cadence": "0 0 0 * * *", "retention": "1w"}
+        });
+        let file: EnvFile = serde_json::from_value(json!({
+            "org": "acme", "env": "dev", "target": "cloud", "revocation_seconds": 60,
+            "projects": [
+                {"name": "billing", "database": billing, "apps": {}},
+                {"name": "shipping", "database": shipping, "apps": {}}
+            ]
+        }))?;
+        let sizing = file
+            .into_projects()
+            .map(|project| (project.settings.project, project.database))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sizing,
+            vec![
+                ("billing".parse()?, Some(serde_json::from_value(billing)?)),
+                ("shipping".parse()?, Some(serde_json::from_value(shipping)?)),
+            ]
+        );
         Ok(())
     }
 }

@@ -73,13 +73,13 @@ const ENV: &str = "org: local
 env: dev
 target: cloud
 revocation_seconds: 60
-database:
-  instances: 1
-  storage: 2Gi
-  cpu: 200m
-  memory: 256Mi
 projects:
   - name: fixture
+    database:
+      instances: 1
+      storage: 2Gi
+      cpu: 200m
+      memory: 256Mi
     apps:
       platform-fixture: {}
 ";
@@ -336,11 +336,16 @@ async fn render(
     let env_file = directory.join("env.yaml");
     std::fs::write(&env_file, ENV)?;
     let file = EnvFile::compile(&env_file)?;
-    let sizing = serde_json::to_value(&file.database)?;
     let mut document = file
         .into_projects()
         .next()
         .context("the environment has one project")?;
+    let sizing = serde_json::to_value(
+        document
+            .database
+            .as_ref()
+            .context("project database sizing is absent")?,
+    )?;
     let triple = document.triple();
     let env_namespace = name::env_key(&triple.org, &triple.env);
     // Stand-in database settings. Provisioning reads the committed prod choice and quota.

@@ -103,9 +103,9 @@ fn command(root: &Path, url: &str, arguments: &[&str]) -> anyhow::Result<Command
 env: dev
 target: cloud
 revocation_seconds: 60
-database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 256Mi}
 projects:
   - name: apps
+    database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 256Mi}
     apps: {a: {}}
 ",
     )?;

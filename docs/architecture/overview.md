@@ -121,6 +121,7 @@ Only overlays compose with their pinned bases.
 ## Environment lifecycle
 
 One YAML file declares the projects, applications, and connection pins of an environment.
+Each project sets its database size and can enable backups.
 The registry stores the applied settings and one version per connection name in the environment.
 Helm stores the org release in `wamn-helm-<org>`.
 Helm stores host, project, and application releases in `wamn-helm-<org>--<env>`. The environment and project workers can read and write the records in their environment. Projects in the same environment share that access.

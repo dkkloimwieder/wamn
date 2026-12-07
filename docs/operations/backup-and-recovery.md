@@ -6,10 +6,10 @@ WAL records changes between base backups.
 
 ## Configure backups
 
-Set `database.backup.cadence` in the environment YAML to a six-field CNPG schedule.
-Set `database.backup.retention` to the recovery window, such as `14d`.
+In the project's `database` settings, set `backup.cadence` to a six-field CNPG schedule.
+Set `backup.retention` in those settings to the recovery window, such as `14d`.
 Each project's ScheduledBackup uses that cadence. Each ObjectStore uses that retention window.
-Omit `database.backup` to leave backups disabled for the environment.
+Omit `database.backup` to leave backups disabled for the project.
 
 Set `postgres.backup.endpoint`, `postgres.backup.bucket`, and `postgres.backup.secret` in the installation values before enabling backups.
 These values have no defaults.

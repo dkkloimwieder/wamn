@@ -6,6 +6,7 @@ use anyhow::Context as _;
 use common::{
     AdditionalProject, Observed, Org, admit_observer,
     host::{FIXTURE, control, control_response, reapply},
+    project_input,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -40,10 +41,10 @@ common::journey! {
         let sibling = &sibling_cleanup.triple;
         control(org, "project.create", json!({"project": sibling.project})).await?;
         reapply(&env, |file| {
-            file["projects"].as_array_mut().expect("projects").push(json!({
-                "name": sibling.project,
-                "apps": {}
-            }));
+            file["projects"]
+                .as_array_mut()
+                .expect("projects")
+                .push(project_input(sibling.project.as_str(), json!({})));
         }).await?;
         let mut mirrors = [env.observe().await?, admit_observer(&org.cluster, sibling).await?];
 
