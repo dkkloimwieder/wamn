@@ -246,6 +246,7 @@ If removing a pending org install deletes the namespace, prepare the namespace a
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
+The command reads the org chart from the pinned platform bundle and runs from any folder without a checkout.
 
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.
 Deactivation refuses new commands and logins for the org. Its workloads keep running.
@@ -258,6 +259,7 @@ The Job records its start and result as `org_create` in the system journal, incl
 
 If the Job fails to update the Secret, the control login stays unusable until the Job succeeds.
 To run the Job again, repeat `wamn org create <org> --owner <email>` with the same owner email.
+For an active owner who already enrolled, control returns HTTP 204 without sending mail or changing the user or owner records.
 
 If the owner email belongs to another org, control refuses the invitation with HTTP 409.
 The command exits with `Error: Job <org>/wamn-org-invitation-<suffix> failed`. The invitation Job's log shows the HTTP 409.
