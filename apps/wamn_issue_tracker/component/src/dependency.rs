@@ -88,12 +88,14 @@ async fn remove(
         let error = Error::from_statement(&error, &Constraints::NONE, "issue.remove_dependency");
         operation_remove::map_error(error.literal(), |key| error.detail(key))
     })?;
-    let id = row.id.ok_or_else(|| {
-        contract_remove::RemoveDependencyError::NotFound(contract_remove::NotFoundDetail {
-            field: row.target_field,
-            id: row.target_id.0,
-        })
-    })?;
+    let id = row
+        .id
+        .ok_or(contract_remove::RemoveDependencyError::NotFound(
+            contract_remove::NotFoundDetail {
+                field: row.target_field,
+                id: row.target_id.0,
+            },
+        ))?;
     Ok(contract_remove::RemoveDependencyResult { id: id.0 })
 }
 
