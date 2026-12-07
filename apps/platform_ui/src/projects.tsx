@@ -262,6 +262,18 @@ function ProjectPage(props: ScreenProps): JSX.Element {
 }
 
 function EnvTable(props: ScreenProps): JSX.Element {
+  const defaults = { env: "" };
+  const [environment, setEnvironment] = createSignal(defaults);
+  const open = createForm({
+    values: environment,
+    defaults: () => defaults,
+    onValuesChange: setEnvironment,
+    validate: ({ env }) => env.trim() ? {} : { env: "Enter an environment name." },
+    onSubmit: async ({ env }) => {
+      props.open(projectPath(props.params.project!, env.trim()));
+      return { ok: true };
+    },
+  });
   const envPage = createServerPage<EnvListResultEnvs>(async (input) => {
     const result = value(await envRoutes.list(props.transport, [{ project: props.params.project!, ...input }]));
     return { ...result, rows: result.envs };
@@ -280,6 +292,16 @@ function EnvTable(props: ScreenProps): JSX.Element {
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={state() !== "inactive"}>
         <div class="platform-table-screen">
+          <Show when={props.holds(envRoutes.document.route.operation)}>
+            <FormView
+              description={{
+                id: "open-environment",
+                fields: [{ field: "env", label: "Environment name", control: "text" }],
+                submit: { id: "open", label: "Open environment" },
+              }}
+              bindings={{ form: open }}
+            />
+          </Show>
           <Records
             refresh={refresh}
             paging={envPage}

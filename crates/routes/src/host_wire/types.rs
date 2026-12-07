@@ -610,10 +610,22 @@ pub struct AppMineResult {
 pub struct EnvConfigureRequest {
     pub project: String,
     pub env: String,
+    #[schemars(schema_with = "super::env_file_schema")]
     pub document: Value,
     #[schemars(schema_with = "nullable::<String>")]
     pub app: Option<String>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EnvDocumentRequest {
+    #[schemars(with = "String")]
+    pub env: wamn_registry::EnvName,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct EnvDocumentResult(#[schemars(schema_with = "super::env_file_schema")] pub Value);
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

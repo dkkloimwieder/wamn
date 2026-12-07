@@ -39,10 +39,10 @@ use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{
-    DeclaredRefusal, EnvListResult, EnvListResultEnv, EnvListResultEnvState, MemberGrantResult,
-    MemberListResult, MemberListResultMember, OrgAdminGrantResult, ProjectAdminGrantResult,
-    ProjectCreated, ProjectListResult, ProjectListResultProject, ProjectStatus, UserAccessRequest,
-    UserActivateResult, UserListResult,
+    DeclaredRefusal, EnvDocumentResult, EnvListResult, EnvListResultEnv, EnvListResultEnvState,
+    MemberGrantResult, MemberListResult, MemberListResultMember, OrgAdminGrantResult,
+    ProjectAdminGrantResult, ProjectCreated, ProjectListResult, ProjectListResultProject,
+    ProjectStatus, UserAccessRequest, UserActivateResult, UserListResult,
 };
 use wamn_routes::{HostAttachment, HostRouteContract};
 mod connection_test;
@@ -63,6 +63,7 @@ use wamn_authentication::administration::{
 };
 use wamn_authentication::identity_error::{IdentityError, IdentityRefusal};
 use wamn_env::env_org::{create_project, org_project_envs, set_env_status, status_envs};
+use wamn_env::registry::configuration::{ActiveTargetError, read_document};
 use wamn_env::status;
 use wamn_identity::control_admission;
 use wamn_identity::identity::app::write_project_authority;
@@ -540,6 +541,30 @@ impl ControlRoutes<'_> {
                         principal_id: principal.to_string(),
                         org_admin: false,
                     })
+                    .map_err(anyhow::Error::from)?)
+            }
+            HostOperation::EnvDocument => {
+                let request = parse_route(&routes::ENV_DOCUMENT, &payload)?;
+                let document = self
+                    .read(caller, async |connection| {
+                        read_document(connection, self.org, &request.env)
+                            .await
+                            .map_err(|error| {
+                                if error.is::<ActiveTargetError>() {
+                                    DeclaredRefusal::NotFound {
+                                        field: json!("target"),
+                                    }
+                                    .into()
+                                } else {
+                                    Refusal::from(error)
+                                }
+                            })?
+                            .ok_or_else(|| DeclaredRefusal::EnvNotFound { field: json!("env") }.into())
+                    })
+                    .await?;
+                let document = serde_json::to_value(document).map_err(anyhow::Error::from)?;
+                Ok(routes::ENV_DOCUMENT
+                    .answer(EnvDocumentResult(document))
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvList => {

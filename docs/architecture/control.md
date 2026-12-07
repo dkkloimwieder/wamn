@@ -127,6 +127,9 @@ It records the start after it takes the environment lock.
 Only a standalone `env.refresh` Job sets the bundle digest, in the same transaction as its success event.
 `wamn env create` and `project_env.deactivate` clear the digest at the start. `env.configure` clears it when it reserves the selected projects.
 The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
+An org administrator calls `GET env.document` with `{env}` to read the current registry settings in the `env.configure` document format.
+The route lists active projects with applied settings because a user can add a recorded-only project and finish its apply by applying again.
+An environment without an assigned target uses the only active target. The route refuses the read if there are zero or multiple active targets.
 To deactivate a project in an environment, Control sends `project_env.deactivate` to the env worker.
 Their Jobs call installer-owned role and database interfaces and then the environment lifecycle owner.
 On every environment apply, the worker runs the record history SQL, applies pending project migrations, and reapplies project grants.

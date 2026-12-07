@@ -16,7 +16,8 @@ use crate::host_wire::{
     ConnectionCopyRequest, ConnectionGetResult, ConnectionListResult,
     ConnectionSetCredentialRequest, ConnectionStatusResult, ConnectionSummary, ConnectionTest,
     ConnectionTestRequest, ConnectionWriteRequest, ControlMineRequest, ControlMineResult,
-    DeclaredRefusal, Empty, EnvConfigureRequest, EnvListRequest, EnvListResult,
+    DeclaredRefusal, Empty, EnvConfigureRequest, EnvDocumentRequest, EnvDocumentResult,
+    EnvListRequest, EnvListResult,
     EnvOperationStatusRequest, EnvOperationStatusResult, EnvRequest, EnvStatus, EnvStatusResult,
     ExternalSystemDeleteResult, ExternalSystemListResult, FileDeleteRequest, FileDeleteResult,
     FileExposeRequest, FileExposeResult, FileGetRequest, FilePutRequest, FilePutResult,
@@ -32,8 +33,8 @@ use crate::host_wire::{
     ServicePrincipalDisableResult, UserAccessRequest, UserAccessResult, UserActivateResult,
     UserCreateRequest, UserCreateResult, UserInviteRequest, UserInviteResult, UserListResult,
     UserRoleGrantRequest, UserRoleGrantResult, UserRoleRevokeResult, WorkflowAuthorRequest,
-    WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult, schema,
-    schemas,
+    WorkflowAuthorResult, WorkflowDisableRequest, WorkflowRunRequest, WorkflowRunResult,
+    env_file_components, schema, schemas,
 };
 use crate::host_wire::{
     AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
@@ -324,6 +325,14 @@ host_routes! {
     EnvConfigure(ENV_CONFIGURE, EnvConfigureRequest, AppDeployResult):
         Control, "env.configure", Command, "POST", OrgAdmin,
         JOB_REFUSALS;
+    EnvDocument(ENV_DOCUMENT, EnvDocumentRequest, EnvDocumentResult):
+        Control, "env.document", Get, "GET", OrgAdmin,
+        &[
+            TransactionInvariant("env_not_found", Some(ENV_NOT_FOUND_TEXT)),
+            TransactionInvariant("not_found", Some("An environment without an assigned target requires exactly one active target.")),
+            MalformedInput("invalid_input", None),
+            PermissionDenied,
+        ];
     ProjectEnvDeactivate(PROJECT_ENV_DEACTIVATE, ProjectEnvDeactivateRequest, AppDeployResult):
         Control, "project_env.deactivate", Command, "POST", ProjectAdmin,
         JOB_REFUSALS;
@@ -939,7 +948,11 @@ impl HostRouteSet {
             }
             Some((path, json!({(method): operation})))
         }).collect::<BTreeMap<_, _>>();
-        json!({"openapi": "3.1.0", "info": {"title": PACKAGE, "version": VERSION}, "paths": paths})
+        let mut document = json!({"openapi": "3.1.0", "info": {"title": PACKAGE, "version": VERSION}, "paths": paths});
+        if self == Self::Control {
+            document["components"] = json!({"schemas": env_file_components()});
+        }
+        document
     }
 
     /// Every route of this set, by attachment id.
@@ -1070,5 +1083,32 @@ mod tests {
                     .is_some_and(|paths| !paths.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn environment_document_uses_one_resolvable_schema() {
+        let document = HostRouteSet::Control.openapi();
+        let request = &document["paths"]["/wamn_control/env/configure"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["items"]["properties"]["value"]
+            ["properties"]["document"];
+        let result = &document["paths"]["/wamn_control/env/document"]["get"]["responses"]["200"]
+            ["content"]["application/json"]["schema"]["items"]["oneOf"][0]["properties"]["value"];
+        assert_eq!(request, result);
+        assert!(result["$ref"].is_string());
+
+        fn resolve_references(root: &Value, value: &Value) {
+            match value {
+                Value::Object(object) => {
+                    if let Some(reference) = object.get("$ref") {
+                        let pointer = reference.as_str().unwrap().strip_prefix('#').unwrap();
+                        assert!(root.pointer(pointer).is_some(), "unresolved reference {reference}");
+                    }
+                    object.values().for_each(|child| resolve_references(root, child));
+                }
+                Value::Array(items) => items.iter().for_each(|child| resolve_references(root, child)),
+                _ => {}
+            }
+        }
+        resolve_references(&document, &document);
     }
 }

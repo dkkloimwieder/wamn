@@ -71,6 +71,47 @@ pub(super) fn schemas<I: JsonSchema, O: JsonSchema>() -> (Value, Value) {
     (schema::<I>(), schema::<O>())
 }
 
+const ENV_FILE_REF: &str = "#/components/schemas/EnvFile";
+
+pub(super) fn env_file_schema(_: &mut SchemaGenerator) -> Schema {
+    Schema::new_ref(ENV_FILE_REF.into())
+}
+
+pub(super) fn env_file_components() -> serde_json::Map<String, Value> {
+    let mut document: Value = serde_json::from_str(include_str!("../../env/env.schema.json"))
+        .expect("generated environment JSON Schema parses");
+    let root = document
+        .as_object_mut()
+        .expect("environment schema is an object");
+    root.remove("$schema");
+    let Value::Object(mut schemas) = root
+        .remove("definitions")
+        .expect("environment schema definitions")
+    else {
+        panic!("environment schema definitions are an object");
+    };
+    schemas.insert("EnvFile".into(), document);
+    for schema in schemas.values_mut() {
+        rewrite_env_file_refs(schema);
+    }
+    schemas
+}
+
+fn rewrite_env_file_refs(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if let Some(Value::String(reference)) = object.get_mut("$ref")
+                && let Some(name) = reference.strip_prefix("#/definitions/")
+            {
+                *reference = format!("#/components/schemas/{name}");
+            }
+            object.values_mut().for_each(rewrite_env_file_refs);
+        }
+        Value::Array(items) => items.iter_mut().for_each(rewrite_env_file_refs),
+        _ => {}
+    }
+}
+
 pub(super) fn schema<T: JsonSchema>() -> Value {
     let mut settings = SchemaSettings::draft07();
     settings.inline_subschemas = true;
@@ -98,11 +139,11 @@ fn openapi_schema(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else {
         return;
     };
-    if object.get("type").is_some_and(|kind| {
-        kind == "integer"
-            || kind
+    if object.get("type").is_some_and(|schema_type| {
+        schema_type == "integer"
+            || schema_type
                 .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "integer"))
+                .is_some_and(|types| types.iter().any(|item| item == "integer"))
     }) {
         object.remove("format");
     }

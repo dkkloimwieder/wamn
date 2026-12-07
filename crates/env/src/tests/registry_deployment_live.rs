@@ -36,6 +36,80 @@ async fn connect_env_worker(
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()> {
+    use crate::env::document::EnvFile;
+    use crate::registry::configuration;
+    use serde_json::json;
+    use sqlx::Connection as _;
+
+    let system = wamn_test_infrastructure::database::system().await?;
+    let declared: EnvFile = serde_json::from_value(json!({
+        "org": "acme", "env": "dev", "target": "cloud", "disposable": true,
+        "readiness_budget_seconds": 321, "drain_bound_seconds": 432, "revocation_seconds": 30,
+        "connections": {"orders": {"version": 3}},
+        "projects": [{
+            "name": "billing",
+            "database": {"instances": 2, "storage": "20Gi", "cpu": "1", "memory": "2Gi",
+                         "backup": {"cadence": "0 0 0 * * *", "retention": "1w"}},
+            "schema": {"mode": "reset"},
+            "apps": {"orders": {
+                "client": {"package": "billing", "web": format!("sha256:{}", "a".repeat(64))},
+                "connections": {"orders-api": "orders"}
+            }}
+        }]
+    }))?;
+    let applied_project = &declared.projects[0];
+    let recorded = "recorded".parse()?;
+    super::create_projects(&system, &declared.org, [&applied_project.name, &recorded]).await?;
+    let triple = declared.triple(&applied_project.name);
+    let mut worker = connect_env_worker(&system, &triple).await?;
+    let login = &system.control_login;
+    let url = system.login_url(login.login.as_str(), &login.password)?;
+    let mut control = wamn_postgres::connect(url.as_str()).await?;
+    let mut reader = control.begin_with("BEGIN READ ONLY").await?;
+    let empty = configuration::read_document(&mut reader, &triple.org, &triple.env)
+        .await?
+        .expect("the environment was provisioned");
+    reader.commit().await?;
+    assert!(empty.projects.is_empty());
+    assert_eq!(empty.target, declared.target);
+
+    let mut provision = provisioning_transaction(&mut worker).await?;
+    for (project, instance) in [(&applied_project.name, "abcd1234"), (&recorded, "wxyz5678")] {
+        crate::env_registry::record_project_env(
+            &mut provision, &declared.triple(project), &declared.target,
+            &instance.parse()?, declared.prod, declared.disposable,
+        ).await?;
+    }
+    let applied = configuration::AppliedProjectSettings {
+        database: applied_project.database.clone(),
+        postgres: serde_json::from_value(json!({"image": "example.invalid/postgres:test"}))?,
+        nats_public_key: "fixture-public-key".into(),
+        schemas: vec![],
+    };
+    configuration::write_applied(&mut provision, &triple, Some(&applied)).await?;
+    configuration::write_env(
+        &mut provision, &triple.org, &triple.env, declared.readiness_budget_seconds,
+        declared.drain_bound_seconds, declared.revocation_seconds,
+    ).await?;
+    let expected = serde_json::to_value(&declared)?;
+    let project = declared.into_project(&triple.project)?;
+    assert!(configuration::write(&mut provision, &project.configuration()).await?);
+    provision.commit().await?;
+
+    let mut reader = control.begin_with("BEGIN READ ONLY").await?;
+    let document = configuration::read_document(&mut reader, &triple.org, &triple.env)
+        .await?
+        .expect("the environment was provisioned");
+    reader.commit().await?;
+    let json = serde_json::to_value(document)?;
+    assert_eq!(json, expected);
+    serde_json::from_value::<EnvFile>(json)?.require_valid()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn system_schema_enforces_project_roots_and_app_slugs() -> anyhow::Result<()> {
     let system = wamn_test_infrastructure::database::system().await?;
     let mut client = system.admin().await?;

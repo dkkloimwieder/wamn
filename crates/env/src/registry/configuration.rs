@@ -13,6 +13,11 @@ use wamn_registry::{
 
 use crate::env::document::Database;
 
+mod document;
+
+pub(crate) use document::active_applied;
+pub use document::{ActiveTargetError, read_document};
+
 /// Settings shared by applied configuration and deploy input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvSettings {
@@ -284,32 +289,6 @@ pub(crate) async fn read_applied(
     settings
         .map(|(instance, settings)| Ok((wamn_postgres::decode_text(instance, 0)?, settings.0)))
         .transpose()
-}
-
-/// Read the chart settings of active projects, including partially configured projects.
-pub(crate) async fn active_applied(
-    connection: &mut sqlx::PgConnection,
-    org: &wamn_registry::OrgId,
-    env: &wamn_registry::EnvName,
-) -> Result<Vec<(wamn_registry::ProjectId, InstanceSuffix, AppliedProjectSettings)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String, sqlx::types::Json<AppliedProjectSettings>)>(
-        "SELECT project, instance_suffix, applied
-           FROM registry.project_env WHERE org=$1 AND env=$2 AND active AND applied IS NOT NULL
-          ORDER BY project",
-    )
-    .bind(org.as_str())
-    .bind(env.as_str())
-    .fetch_all(connection)
-    .await?
-    .into_iter()
-    .map(|(project, instance, settings)| {
-        Ok((
-            wamn_postgres::decode_text(project, 0)?,
-            wamn_postgres::decode_text(instance, 1)?,
-            settings.0,
-        ))
-    })
-    .collect()
 }
 
 /// Set the chart settings for the active database instance.

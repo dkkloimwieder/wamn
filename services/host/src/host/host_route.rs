@@ -199,6 +199,7 @@ impl HostRouteDelivery {
             | HostOperation::OrgAdminGrant
             | HostOperation::OrgAdminRevoke
             | HostOperation::EnvList
+            | HostOperation::EnvDocument
             | HostOperation::EnvStatus
             | HostOperation::MemberList
             | HostOperation::MemberGrant

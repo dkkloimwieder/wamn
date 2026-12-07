@@ -173,6 +173,7 @@ impl HostRouteDelivery {
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvConfigure
+            | HostOperation::EnvDocument
             | HostOperation::ProjectEnvDeactivate
             | HostOperation::EnvOperationStatus
             | HostOperation::ServicePrincipalCreate

@@ -8,12 +8,12 @@ import {
   appRoutes,
   controlFields,
   envRoutes,
-  operation,
   schema,
   type EnvListResultEnvs,
   type EnvStatusResult,
-  type OperationStatusResult,
 } from "./control-client";
+import { EnvironmentProjects } from "./env-projects";
+import { JobStatus } from "./job-status";
 import { MissingPage, Page } from "./page";
 import { DashboardPanel } from "@wfe/components/layout";
 import { EnvironmentTiles } from "./status-tiles";
@@ -22,9 +22,6 @@ import { errorMessage, value } from "./outcome";
 import type { ScreenProps } from "./shell";
 
 const workloadFields = controlFields.status.workloads.items.properties;
-// Match the operation Job deadline in crates/kubernetes/src/job.rs.
-const JOB_POLL_LIMIT_MINUTES = 15;
-
 type OperationTarget = { project: string; env: string };
 const operationDefaults = { app: "", release: "", revision: "" };
 type OperationInput = typeof operationDefaults;
@@ -102,57 +99,6 @@ function operationActions(props: ScreenProps, target: OperationTarget, signal: A
         schema.reset(props.transport, [target], options, requestId),
     },
   };
-}
-
-function JobStatus(props: {
-  transport: ScreenProps["transport"];
-  target: OperationTarget;
-  job: string;
-  onDone: (error?: string) => void;
-}) {
-  const job = untrack(() => props.job);
-  const [observed, setObserved] = createSignal<OperationStatusResult>({ job, state: "pending", log: "" });
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const stop = () => {
-    controller.abort();
-    clearTimeout(timer);
-    clearTimeout(deadline);
-  };
-  const finish = (error?: string) => {
-    stop();
-    props.onDone(error);
-  };
-  const deadline = setTimeout(() => {
-    finish(`The Job did not report a final status within ${JOB_POLL_LIMIT_MINUTES} minutes.`);
-  }, JOB_POLL_LIMIT_MINUTES * 60_000);
-  onCleanup(stop);
-  const poll = async () => {
-    try {
-      const next = value(
-        await operation.status(props.transport, [{ ...props.target, job }], { signal: controller.signal }),
-      );
-      if (controller.signal.aborted) return;
-      setObserved(next);
-      if (next.state === "pending" || next.state === "running") {
-        timer = setTimeout(() => void poll(), 1000);
-      } else {
-        finish();
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) finish(errorMessage(error));
-    }
-  };
-  void untrack(poll);
-  return (
-    <div role="region" aria-label="Operation status">
-      <p>Job: {observed().job}</p>
-      <p role="status">
-        {controlFields.operation.state.title}: {observed().state}
-      </p>
-      <pre aria-label={controlFields.operation.log.title}>{observed().log}</pre>
-    </div>
-  );
 }
 
 function OperationControls(props: ScreenProps) {
@@ -318,20 +264,27 @@ export function Environment(
   const [status, setStatus] = createSignal<EnvStatusResult>();
   const { active, trouble, setTrouble, run } = createLoad();
   const [missing, setMissing] = createSignal(false);
+  const [documentMissing, setDocumentMissing] = createSignal(false);
   const [pending, setPending] = createSignal(false);
+  const manageProjects = () => !props.table && props.holds(envRoutes.document.route.operation);
   const refresh = async () => {
     const [listed, observed] = await Promise.all([
       envRoutes.list(props.transport, [{ project: config.project }]),
       envRoutes.status(props.transport, [config]),
     ]);
     if (observed.status === "refused" && observed.code === "env_not_found") {
-      if (active()) setMissing(true);
+      if (active()) {
+        setMissing(true);
+        setState(undefined);
+      }
       return;
     }
     const entry = value(listed).envs.find((entry) => entry.name === config.env);
-    if (active()) setMissing(!entry);
+    if (active()) {
+      setMissing(!entry);
+      setState(entry?.state);
+    }
     if (!entry) return;
-    if (active()) setState(entry.state);
     const next = value(observed);
     if (!active()) return;
     setStatus(next);
@@ -351,7 +304,7 @@ export function Environment(
     }
   };
   return (
-    <Show when={!missing()} fallback={<MissingPage />}>
+    <Show when={!missing() || (manageProjects() && !documentMissing())} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={!props.table}>
         <Page
@@ -376,8 +329,20 @@ export function Environment(
               {controlFields.env.state.title}: {state()}
             </p>
           </Show>
-          <EnvironmentTiles status={status()} />
-          <OperationControls {...props} />
+          <Show when={!missing()}>
+            <EnvironmentTiles status={status()} />
+          </Show>
+          <Show when={manageProjects()}>
+            <EnvironmentProjects
+              transport={props.transport}
+              env={config.env}
+              onMissing={setDocumentMissing}
+              onChanged={() => run(refresh)}
+            />
+          </Show>
+          <Show when={!missing()}>
+            <OperationControls {...props} />
+          </Show>
         </Page>
       </Show>
       <Show when={props.table === "workloads" && status()}>

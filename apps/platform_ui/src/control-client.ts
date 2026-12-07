@@ -40,12 +40,24 @@ export type ControlMineResult = OperationResult<typeof control.mine>;
 
 export const envRoutes = {
   activate: bind<Api.WamnControlEnvActivate0100Data, Api.WamnControlEnvActivate0100Response>("env.activate"),
+  configure: bind<Api.WamnControlEnvConfigure0100Data, Api.WamnControlEnvConfigure0100Response>("env.configure"),
   deactivate: bind<Api.WamnControlEnvDeactivate0100Data, Api.WamnControlEnvDeactivate0100Response>("env.deactivate"),
+  document: bind<Api.WamnControlEnvDocument0100Data, Api.WamnControlEnvDocument0100Response>("env.document"),
   list: bind<Api.WamnControlEnvList0100Data, Api.WamnControlEnvList0100Response>("env.list"),
+  operationStatus: bind<Api.WamnControlEnvOperationStatus0100Data, Api.WamnControlEnvOperationStatus0100Response>(
+    "env.operation_status",
+  ),
   status: bind<Api.WamnControlEnvStatus0100Data, Api.WamnControlEnvStatus0100Response>("env.status"),
 };
+export type EnvironmentDocument = OperationResult<typeof envRoutes.document>;
 export type EnvListResultEnvs = OperationResult<typeof envRoutes.list>["envs"][number];
 export type EnvStatusResult = OperationResult<typeof envRoutes.status>;
+
+export const projectEnv = {
+  deactivate: bind<Api.WamnControlProjectEnvDeactivate0100Data, Api.WamnControlProjectEnvDeactivate0100Response>(
+    "project_env.deactivate",
+  ),
+};
 
 export const member = {
   grant: bind<Api.WamnControlMemberGrant0100Data, Api.WamnControlMemberGrant0100Response>("member.grant"),

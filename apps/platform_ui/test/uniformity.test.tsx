@@ -21,6 +21,9 @@ function mount(path: string, missing = false) {
   const fetch: typeof globalThis.fetch = async (url, init) => {
     const route = new URL(String(url), "http://localhost").pathname;
     calls.push(route);
+    if (missing && route.endsWith("/env/document")) {
+      return new Response(JSON.stringify([{ error: { code: "env_not_found", detail: { field: "env" } } }]));
+    }
     if (route.endsWith(user.access.route.template)) {
       const value = {
         user: missing ? null : { ...member, status: "active", principal_status: "active" },
