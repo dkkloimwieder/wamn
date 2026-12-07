@@ -7058,6 +7058,7 @@ dependencies = [
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-registry",
+ "wamn-release",
  "wamn-routes",
  "zeroize",
 ]

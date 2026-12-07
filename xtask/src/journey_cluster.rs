@@ -188,6 +188,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         registry_auth_file,
         registry: REGISTRY_ADDRESS.to_owned(),
         web_address: (Ipv4Addr::LOCALHOST, WEB_PORT).into(),
+        object_store_address: kind::OBJECT_STORE_LOCAL_ADDRESS.into(),
         base_domain,
         observer_role: OBSERVER.to_owned(),
         observer_password_file,

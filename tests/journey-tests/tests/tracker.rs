@@ -10,26 +10,84 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use common::host::{control, member, reapply};
 use common::request::{self, read, wamn};
-use common::{Env, Org, Routes, fixture_operation_tokens};
+use common::{Cluster, Env, Org, PLATFORM, Routes, fixture_operation_tokens, response_body, run};
+use hyper::{Method, StatusCode, header};
+use k8s_openapi::api::core::v1::ConfigMap;
+use kube::Api;
 use serde_json::{Value, json};
 use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 use wamn_app::MAX_HOST_CALL_DURATION;
 use wamn_package::sealed_operation_reference;
-use wamn_routes::route_path;
+use wamn_registry::name;
+use wamn_release::web_artifact::{artifact_output, content_type as artifact_content_type};
+use wamn_routes::{HostOperation, HostRouteSet, route_path};
 
 const PACKAGE: &str = "wamn_issue_tracker";
 const APP: &str = "wamn-issue-tracker";
 const STORE: &str = "tracker-files";
+const STORE_SECRET: &str = "wamn-object-store";
 const EXAMPLE: &str = include_str!("../../../apps/wamn_issue_tracker/example-data.json");
 const GRAPH_LOCK: &str =
     include_str!("../../../apps/wamn_issue_tracker/command/issue/open/lock_graph.sql");
+/// How long web can take to see the deployed app.
+const INDEX_DEADLINE: Duration = Duration::from_secs(60);
 
 common::journey! {
     async fn tracker_inventory_mvp_reaches_done() -> anyhow::Result<()> {
         let source = request::fixture(PACKAGE);
-        let env = deploy_tracker(&source).await?;
+        let env = deploy_tracker(&source, true).await?;
         let routes = Routes::for_app(&env, APP, env.org.token().await?)?;
+        let mount = name::app_mount(&env.triple.project, &APP.parse()?);
+        let index_url = format!("http://{}{mount}index.html", env.org.cluster.outputs.web_address);
+        let built_path = artifact_output(&source).join("dist/index.html");
+        let built = std::fs::read_to_string(&built_path)
+            .with_context(|| format!("read {} from wamn web build", built_path.display()))?;
+        let mut parts = built.split("<!--wamn-app-base-->");
+        let (Some(before), Some(after), None) = (parts.next(), parts.next(), parts.next()) else {
+            anyhow::bail!("{} must contain exactly one app base marker", built_path.display());
+        };
+        let matches_index = |body: &[u8]| {
+            body.len() >= before.len() + after.len()
+                && body.starts_with(before.as_bytes())
+                && body.ends_with(after.as_bytes())
+        };
+        let mut last_answer = None;
+        let (index_status, content_type, served) = request::until(
+            INDEX_DEADLINE,
+            "web serves the built tracker index",
+            async || {
+                let index = routes.client.request(Method::GET, &index_url)
+                    .header(header::HOST, &routes.host)
+                    .send().await?;
+                let index_status = index.status();
+                let content_type = index.headers().get(header::CONTENT_TYPE).cloned();
+                let served = response_body(index).await?;
+                if index_status == StatusCode::OK && matches_index(&served) {
+                    return Ok(Some((index_status, content_type, served)));
+                }
+                last_answer = Some(format!(
+                    "{index_status}, Content-Type {content_type:?}, {} body bytes starting with {:?}",
+                    served.len(),
+                    String::from_utf8_lossy(&served[..served.len().min(256)]),
+                ));
+                Ok(None)
+            },
+        ).await.with_context(|| format!(
+            "GET {index_url}, last answer: {}",
+            last_answer.as_deref().unwrap_or("no complete response"),
+        ))?;
+        assert_eq!(index_status, StatusCode::OK, "tracker index.html");
+        assert_eq!(
+            content_type.as_ref(),
+            Some(&header::HeaderValue::from_static(artifact_content_type("index.html")?)),
+            "tracker index.html Content-Type",
+        );
+        assert!(
+            matches_index(&served),
+            "served tracker index.html differs from the built artifact outside the base marker",
+        );
+
         let types = lookup_ids(&routes, "issue_type").await?;
         let statuses = lookup_ids(&routes, "issue_status").await?;
         let ready = &statuses["ready"];
@@ -170,7 +228,45 @@ common::journey! {
         expected_blockers.sort_unstable_by_key(|id| id.as_str());
         assert_eq!(blocker_ids, expected_blockers);
 
-        // 4. Screenshot transfer on kind is tracked by wamn-rj158.
+        // 4. Attach a screenshot during review and download it as the implementer.
+        let filename = "depletion.png";
+        // A one-pixel PNG fixture for the screenshot transfer.
+        let screenshot: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\
+            \x00\x00\x00\x01\x08\x00\x00\x00\x00\x3a\x7e\x9b\x55\x00\x00\x00\x0aIDAT\
+            \x78\x9c\x63\x68\x00\x00\x00\x82\x00\x81\x77\xcd\x72\xb6\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+        let upload_url = format!("{}/files?binding=files&name={filename}", routes.endpoint);
+        let response = routes.client.post(upload_url)
+            .header(header::HOST, &routes.host)
+            .bearer_auth(&routes.bearer)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(screenshot)
+            .send().await?;
+        let upload_status = response.status();
+        let body = response_body(response).await?;
+        ensure!(
+            upload_status == StatusCode::CREATED,
+            "upload screenshot answered {upload_status}: {}",
+            String::from_utf8_lossy(&body),
+        );
+        let uploaded: Value = serde_json::from_slice(&body)?;
+        let file_id: Uuid = uploaded["file_id"].as_str().context("uploaded screenshot ID")?.parse()?;
+        let issue_id = &issues["bug"]["id"];
+        command(&routes, "attach-file", json!({"issue_id": issue_id, "file_id": file_id})).await?;
+        let links = read_value(&implementer_routes, "/issue/file-list", &json!({"issue_id": issue_id})).await?;
+        let attached = rows(&links, "rows")?.iter().map(|row| &row["file_id"]).collect::<Vec<_>>();
+        assert_eq!(attached, [&json!(file_id)], "files attached to the bug");
+        let lookup_path = file_route(HostOperation::FileLookup)?.path().context("file lookup path")?;
+        let metadata = read_value(&implementer_routes, lookup_path, &json!({"ids": attached})).await?;
+        let file = rows(&metadata, "files")?.iter().find(|file| file["id"] == json!(file_id))
+            .context("screenshot metadata for the bug")?;
+        assert_eq!(file["name"], filename);
+        let download_url = format!("{}/files/{file_id}", implementer_routes.endpoint);
+        let download = implementer_routes.client.request(Method::GET, download_url)
+            .header(header::HOST, &implementer_routes.host)
+            .bearer_auth(&implementer_routes.bearer)
+            .send().await?;
+        assert_eq!(download.status(), StatusCode::OK, "download screenshot {file_id}");
+        assert_eq!(response_body(download).await?, screenshot, "downloaded screenshot bytes");
 
         // 5. Accept the fix, verification, each feature, and the milestone.
         status(&routes, issues.get_mut("implementation").context("opened implementation task")?, done).await?;
@@ -232,7 +328,7 @@ common::journey! {
 common::journey! {
     async fn tracker_open_replays_and_reorders_serialize() -> anyhow::Result<()> {
         let source = request::fixture(PACKAGE);
-        let env = deploy_tracker(&source).await?;
+        let env = deploy_tracker(&source, false).await?;
         let routes = Routes::for_app(&env, APP, env.org.token().await?)?;
         let mut database = env.observe().await?;
         let reader = &mut database.connection;
@@ -417,37 +513,120 @@ async fn wait_for_retry(reader: &mut PgConnection, opening_pid: i32) -> anyhow::
     .await
 }
 
-async fn deploy_tracker(source: &Path) -> anyhow::Result<Env> {
+async fn deploy_tracker(source: &Path, with_web: bool) -> anyhow::Result<Env> {
     let env = Org::create().await?.apply(APP).await?;
-    bind_files(&env).await?;
+    let cluster = &env.org.cluster;
+    let (access_key, secret_key) = tokio::try_join!(
+        common::secret_key(&cluster.client, "hosts", STORE_SECRET, "access-key"),
+        common::secret_key(&cluster.client, "hosts", STORE_SECRET, "secret-key"),
+    )?;
+    let access_key = std::str::from_utf8(&access_key)?;
+    let secret_key = std::str::from_utf8(&secret_key)?;
+    bind_files(&env, access_key, secret_key).await?;
+    let web = if with_web {
+        Some(upload_web(cluster, source, access_key, secret_key).await?)
+    } else {
+        None
+    };
+    reapply(&env, |file| {
+        file["connections"] = json!({(STORE): {"version": 1}});
+        let app = &mut file["projects"][0]["apps"][APP];
+        app["connections"] = json!({"files": STORE});
+        if let Some(web) = web {
+            app["client"] = json!({"package": PACKAGE, "web": web});
+        }
+    })
+    .await?;
     env.deploy(source, APP).await?;
     Ok(env)
 }
 
-async fn bind_files(env: &Env) -> anyhow::Result<()> {
-    control(
-        &env.org,
-        "connection.write",
-        json!({
+async fn bind_files(env: &Env, access_key: &str, secret_key: &str) -> anyhow::Result<()> {
+    let inputs = Api::<ConfigMap>::namespaced(env.org.cluster.client.clone(), PLATFORM)
+        .get("wamn-org-inputs")
+        .await
+        .context("read wamn-org-inputs")?;
+    let data = inputs.data.context("wamn-org-inputs has no data")?;
+    let store: Value = serde_json::from_str(
+        data.get("objectStore")
+            .context("wamn-org-inputs has no objectStore")?,
+    )
+    .context("decode objectStore from wamn-org-inputs")?;
+    let endpoint = store["origin"]
+        .as_str()
+        .context("objectStore in wamn-org-inputs has no origin")?;
+    let request = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(
+        request.as_file(),
+        &json!({
             "project": env.triple.project,
             "env": env.triple.env,
             "name": STORE,
-            "integration_type": "gcs",
-            "auth_type": "custom",
-            "credential": "{}",
+            "integration_type": "s3",
+            "auth_type": "s3",
             "parameters": {
-                "provider": "gcs",
-                "container": format!("{}-tracker", env.org.name),
-                "prefix": "files"
+                "endpoint": endpoint,
+                "container": "wamn-files",
+                "prefix": format!("{}/tracker/files", env.org.name),
             },
         }),
-    )
-    .await?;
-    reapply(env, |file| {
-        file["connections"] = json!({(STORE): {"version": 1}});
-        file["projects"][0]["apps"][APP]["connections"] = json!({"files": STORE});
-    })
-    .await
+    )?;
+    let credential = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(
+        credential.as_file(),
+        &json!({"ACCESS_KEY_ID": access_key, "ACCESS_SECRET_KEY": secret_key}),
+    )?;
+    let mut write = env.org.command().await?;
+    write
+        .args(["connection", "write", "--file"])
+        .arg(request.path())
+        .arg("--credential-file")
+        .arg(credential.path());
+    run(write).await.map(drop)
+}
+
+async fn upload_web(
+    cluster: &Cluster,
+    source: &Path,
+    access_key: &str,
+    secret_key: &str,
+) -> anyhow::Result<String> {
+    let mut push = cluster.command();
+    push.args(["web", "push", "--package"]).arg(source);
+    let pushed = run(push)
+        .await
+        .context("push the tracker web artifact prepared by wamn web build")?;
+    let digest = pushed
+        .split_whitespace()
+        .nth(1)
+        .context("web push digest")?;
+    let mut upload = cluster.command();
+    upload
+        .args([
+            "web",
+            "upload",
+            "--bucket",
+            "s3://wamn-web",
+            "--web",
+            digest,
+        ])
+        .env(
+            "AWS_ENDPOINT",
+            format!("http://{}", cluster.outputs.object_store_address),
+        )
+        .env("AWS_ALLOW_HTTP", "true")
+        .env("AWS_ACCESS_KEY_ID", access_key)
+        .env("AWS_SECRET_ACCESS_KEY", secret_key);
+    run(upload).await?;
+    Ok(digest.to_owned())
+}
+
+fn file_route(operation: HostOperation) -> anyhow::Result<&'static wamn_routes::HostAttachment> {
+    HostRouteSet::App
+        .attachments()
+        .find(|(_, attachment)| attachment.route.operation == operation)
+        .map(|(_, attachment)| attachment)
+        .with_context(|| format!("no application route {}", operation.name()))
 }
 
 async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow::Result<()> {
@@ -466,9 +645,7 @@ async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow:
         &["create-role", "--app-url", &app_url, "--role", role],
     )
     .await?;
-    let tokens = fixture_operation_tokens(source)?;
-    for operation in ["issue.edit", "issue.status_change", "issue_comment.create"] {
-        let token = tokens(operation)?;
+    let grant = async |operation: &str| {
         wamn(
             &env.org,
             &[
@@ -478,10 +655,23 @@ async fn grant_implementer(env: &Env, source: &Path, principal: &str) -> anyhow:
                 "--role",
                 role,
                 "--operation",
-                sealed_operation_reference(token.as_str()),
+                operation,
             ],
         )
-        .await?;
+        .await
+    };
+    let tokens = fixture_operation_tokens(source)?;
+    for operation in [
+        "issue.edit",
+        "issue.status_change",
+        "issue_comment.create",
+        "issue.files",
+    ] {
+        let token = tokens(operation)?;
+        grant(sealed_operation_reference(token.as_str())).await?;
+    }
+    for operation in [HostOperation::FileGet, HostOperation::FileLookup] {
+        grant(&file_route(operation)?.reference).await?;
     }
     wamn(
         &env.org,
