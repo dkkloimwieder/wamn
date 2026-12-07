@@ -11,7 +11,7 @@ use wamn_kubernetes::job::{
 };
 use wamn_registry::{EnvName, OrgId, name};
 
-use crate::org::TraceSettings;
+use crate::org::{Provider, TraceSettings};
 
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const SAMPLER: &str = "OTEL_TRACES_SAMPLER";
@@ -98,27 +98,14 @@ pub(crate) async fn refresh_env(
     image: &str,
     org: &OrgId,
     env: &EnvName,
+    provider: Provider,
     tracing: &TraceSettings,
 ) -> anyhow::Result<()> {
     let mut api = target.client.clone();
     api.namespace = name::env_key(org, env);
     let command_id = uuid::Uuid::new_v4();
     let job_name = format!("op-{command_id}");
-    let worker = Worker {
-        image: image.to_owned(),
-        configuration: name::control_settings(org),
-        service_account: name::ENV_WORKER_ACCOUNT.to_owned(),
-    };
-    let mut manifest = worker_job(
-        &job_name,
-        &worker,
-        &api.namespace,
-        &api.namespace,
-        ENV_OPERATION,
-        &worker.service_account,
-        false,
-        tracing,
-    );
+    let mut manifest = refresh_manifest(&job_name, image, org, &api.namespace, provider, tracing);
     let request = json!({"type":"env.refresh","env":env,"command_id":command_id}).to_string();
     job::submit(&api, &mut manifest, &request).await?;
     if let Err(error) = job::wait_submitted(&api, &job_name, Duration::from_mins(16)).await {
@@ -131,4 +118,82 @@ pub(crate) async fn refresh_env(
         return Err(error);
     }
     Ok(())
+}
+
+fn refresh_manifest(
+    job_name: &str,
+    image: &str,
+    org: &OrgId,
+    namespace: &str,
+    provider: Provider,
+    tracing: &TraceSettings,
+) -> Value {
+    let worker = Worker {
+        image: image.to_owned(),
+        configuration: name::control_settings(org),
+        service_account: name::ENV_WORKER_ACCOUNT.to_owned(),
+    };
+    worker_job(
+        job_name,
+        &worker,
+        namespace,
+        namespace,
+        ENV_OPERATION,
+        &worker.service_account,
+        provider.registry_token_metadata(),
+        tracing,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_mounts_the_registry_credentials_for_the_provider() -> anyhow::Result<()> {
+        let org = "acme".parse()?;
+        let namespace = name::env_key(&org, &"dev".parse()?);
+        let tracing = TraceSettings {
+            endpoint: "http://collector.example:4317".into(),
+            sampler: "always_on".into(),
+            sampling_ratio: "1".into(),
+        };
+        for (provider, config_map, secret) in [
+            (Provider::Gcp, Some("wamn-registry-helper"), None),
+            (Provider::Kind, None, Some(name::REGISTRY_PULL)),
+        ] {
+            let manifest = refresh_manifest(
+                "op-test",
+                "registry.example/control",
+                &org,
+                &namespace,
+                provider,
+                &tracing,
+            );
+            let pod = &manifest["spec"]["template"]["spec"];
+            let mount = pod["containers"][0]["volumeMounts"]
+                .as_array()
+                .expect("worker mounts")
+                .iter()
+                .find(|mount| mount["mountPath"] == "/credentials/registry")
+                .expect("registry mount");
+            let volume = pod["volumes"]
+                .as_array()
+                .expect("worker volumes")
+                .iter()
+                .find(|volume| volume["name"] == mount["name"])
+                .expect("registry volume");
+            assert_eq!(
+                volume["configMap"]["name"].as_str(),
+                config_map,
+                "{provider:?}"
+            );
+            assert_eq!(
+                volume["secret"]["secretName"].as_str(),
+                secret,
+                "{provider:?}"
+            );
+        }
+        Ok(())
+    }
 }

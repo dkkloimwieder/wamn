@@ -310,7 +310,13 @@ Cloud artifact production uses these owner inputs and never creates their grants
 The teardown keeps these project resources. Set them up once.
 
 - The APIs, quotas, and daily guard that sets every pool to zero nodes at 03:00 New York time.
-- The direct `roles/storage.objectViewer` grant on `gs://wamn-dev-web` for `hosts/wamn-edge` (owner input 8).
+- The `gs://wamn-dev-web` bucket has these grants and the project legacy bucket roles.
+  - `roles/storage.objectViewer` grants access to `principal://iam.googleapis.com/projects/540250462877/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/subject/ns/hosts/sa/wamn-edge` and the Google service accounts `wamn-agent` and `wamn-edge`.
+  - `roles/storage.objectCreator` grants access to `principalSet://iam.googleapis.com/projects/540250462877/locations/global/workloadIdentityPools/wamn-dev.svc.id.goog/namespace/hosts` and the Google service accounts `wamn-agent` and `wamn-blob`.
+
+  The agent removed `allUsers` from `roles/storage.objectViewer` on 2026-12-07 UTC.
+  An unsigned request to an object URL now returns HTTP 403.
+  The edge still returns HTTP 200 for `https://dkk.wamn.dev/` and both asset files.
 - The Google service accounts `wamn-edge` and `wamn-blob`. The display name of `wamn-blob` is `wamn host blob store`.
   The charts and deployment docs show no consumer for either Google service account.
 - The `wamn` KMS key ring and its keys `oauth-token` and `etcd`. See owner input 4 for `oauth-token` use. The charts name no consumer for `etcd`.
@@ -372,6 +378,11 @@ Control also permits public HTTPS. Pod network policies do not govern node image
 The org installer sets `gcpEncryption` for Cloud KMS, and the platform value `registryEgress` sets the registry range.
 [Org chart inputs](../../crates/platform-install/src/org.rs) and [platform chart values](../../deploy/charts/platform/README.md) describe these rules.
 The policies allow control and the host to reach the GKE metadata server over HTTP.
+When GKE supplies registry credentials through metadata, `networkPolicy.gcpMetadata` enables `allow-worker-to-gcp-metadata` in the `env-boundary` chart.
+For pods labeled `app.kubernetes.io/component=wamn-worker`, this policy allows outbound traffic only to `169.254.169.252/32` on TCP port 988 and `169.254.169.254/32` on TCP port 80.
+The `wamn-registry-helper` ConfigMap uses the same `credHelpers` entry for the registry host as the org chart.
+The environment refresh Job mounts this ConfigMap on GKE and still mounts the `wamn-registry-pull` Secret on kind.
+The policy and ConfigMap both exist in `dkk--prod`.
 GKE runs NodeLocal DNSCache, and with provider `gcp`, the org and environment `allow-dns` policies allow traffic to `kube-system` pods with `k8s-app=node-local-dns` on port 53.
 [Private Google Access](https://docs.cloud.google.com/vpc/docs/configure-private-google-access) and [GKE network policies](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/network-policy) describe this configuration.
 
@@ -914,9 +925,9 @@ The owner runs step 1. The agent runs steps 2 through 7.
    ```
 
 5. Make sure that `PATH` selects a `wamn` build with the `env create` file fix from commit `254f3d2f3`.
-   Use a release checkout that includes commit `86e763fa0`.
-   Run `wamn` from the repository root of the release checkout.
-   `wamn org create` installs the org chart from `./deploy/charts/org`. [Chart lookup](../../crates/platform-install/src/org_install.rs#L203)
+   That build must also include the `org create` fix from commit `b200044b0`.
+   Like `wamn platform rollout`, `wamn org create` reads the org chart from the pinned platform bundle.
+   It runs from any folder without a checkout. The fix removes the `/usr/local/share/wamn` fallback. [Org creation](../../crates/platform-install/src/org.rs)
    Set `ORG` to the prepared org namespace. Set `OWNER_EMAIL` to the owner's email address.
 
    ```bash
@@ -966,7 +977,7 @@ The owner runs step 1. The agent runs steps 2 through 7.
 On 2026-12-06, the running bundle had no UI. Service `c-dkk-http` had `"platformUi":null` in its `wamn.dev/web-release` annotation.
 A build without `--cluster` pins no UI.
 
-The agent ran these commands from the release checkout root.
+The build commands need the release checkout root, and `wamn platform deploy`, `wamn platform rollout`, `wamn org create`, and `wamn web upload` need no checkout.
 The Docker configuration under `DOCKER_CONFIG` listed only the gcloud credential helper.
 The platform values file sets `gcp.buckets.web` to `wamn-dev-web`.
 
@@ -1001,8 +1012,10 @@ Control returned HTTP 404 `route-not-found` for `/api/session`.
 The identity password listener returned HTTP 404 `not found` for `GET /password/session`. It accepts only POST.
 Edge logs showed no bucket error.
 
-If you repeat `wamn org create` to resend the invitation, it installs the checkout's org chart with `control.platformUi` set to `null`.
-The UI stops serving. Run `wamn platform rollout` to restore the digest. Bead `wamn-der5n.24` tracks this behavior.
+A repeat of `wamn org create` keeps `control.platformUi`, so it needs no rollout. The fix resolves `wamn-der5n.24`.
+On GKE, `wamn org create dkk --owner "$OWNER_EMAIL"` exited with status 0 from `/var/tmp/wamn-b2/outside`, a folder without a checkout.
+The invitation Job completed, and the `wamn.dev/web-release` annotation on `c-dkk-http` kept the UI digest.
+For an active owner who already enrolled, control reuses the user and owner records, sends no mail, and returns HTTP 204 without changing those records.
 
 ### Inspect the edge Gateway
 

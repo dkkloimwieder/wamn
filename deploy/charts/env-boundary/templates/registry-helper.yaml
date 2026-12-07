@@ -1,0 +1,11 @@
+{{- with .Values.workerSettings }}
+{{- if .registry_token_metadata }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wamn-registry-helper
+  namespace: {{ $.Values.namespace | quote }}
+data:
+  config.json: {{ dict "credHelpers" (dict (.registry | splitList "/" | first) "wamn") | toJson | quote }}
+{{- end }}
+{{- end }}

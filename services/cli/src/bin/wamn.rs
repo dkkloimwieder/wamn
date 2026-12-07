@@ -139,8 +139,13 @@ async fn main() -> anyhow::Result<()> {
             OrgInstaller::set_activity(&org, OrgActivity::Active).await
         }
         Command::Org(OrgCommand::Create { org, owner }) => {
-            let installer = wamn_platform_install::org_install::OrgInstaller::developer().await?;
-            wamn_platform_install::org::create(&org, &owner, &installer).await
+            wamn_platform_install::org::create(
+                &org,
+                &owner,
+                registry_auth_file.as_deref(),
+                &wamn_cli::package_verbs::registry_ca_paths(),
+            )
+            .await
         }
         Command::Eject(args) => wamn_cli::build_verbs::eject(args),
         Command::Build(args) => wamn_cli::build_verbs::run(args).await,
