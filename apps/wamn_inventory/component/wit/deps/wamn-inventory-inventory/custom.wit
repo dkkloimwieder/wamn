@@ -719,6 +719,7 @@ interface history {
     inventory-id: string,
     after-cursor: option<string>,
     before-cursor: option<string>,
+    newest-first: option<bool>,
   }
 
   record history-row {
