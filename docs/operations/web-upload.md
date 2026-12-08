@@ -127,7 +127,8 @@ No environment coordinate or release digest selects the upload root.
 Two environments with the same web digest use the same root.
 
 The web front generates `/<project>/<app>/config.json` from the live release.
-Its fields are `org`, `project`, `release` and `web`.
+Its fields are `org`, `org_host`, `project`, `release`, and `web`.
+The `org_host` field gives the hostname of the org landing page.
 The mount also serves the index, assets, and any `sw.js` file from the selected bundle.
 The uploaded files contain no deployment coordinates.
 

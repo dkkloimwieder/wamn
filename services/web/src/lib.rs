@@ -26,7 +26,10 @@ use tower_service::Service;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
 use wamn_kubernetes_client::client::KubernetesApi;
-use wamn_registry::{name::valid_resource_segment, platform_domain::PlatformDomain};
+use wamn_registry::{
+    name::{org_host, valid_resource_segment},
+    platform_domain::PlatformDomain,
+};
 
 const LISTEN_PORT: u16 = 8080;
 const MAX_CONNECTIONS: usize = 256;
@@ -85,6 +88,7 @@ impl Web {
         row: &LiveRelease,
         path: &str,
         method: &Method,
+        platform_domain: &PlatformDomain,
     ) -> anyhow::Result<Response<Full<Bytes>>> {
         if method != Method::GET && method != Method::HEAD {
             return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
@@ -121,8 +125,13 @@ impl Web {
                 let Some(client) = &row.release.client else {
                     return Ok(empty(StatusCode::NOT_FOUND));
                 };
-                serde_json::json!({"org":row.org,"project":project,
-                    "release":row.release.digest,"web":client.web})
+                serde_json::json!({
+                    "org": row.org,
+                    "org_host": org_host(&row.org, platform_domain),
+                    "project": project,
+                    "release": row.release.digest,
+                    "web": client.web,
+                })
             } else {
                 serde_json::json!({"org":row.org})
             };
@@ -410,7 +419,10 @@ async fn respond(
         )
         .await;
     }
-    Ok(boxed(web.answer(&route, path, request.method()).await?))
+    Ok(boxed(
+        web.answer(&route, path, request.method(), releases.platform_domain())
+            .await?,
+    ))
 }
 
 fn client_address(
@@ -762,6 +774,7 @@ mod tests {
         let web = Web {
             store: Some(Arc::<InMemory>::clone(&store)),
         };
+        let domain = "example.test".parse().unwrap();
         let row = row('a');
         let root = web_root(&row).unwrap();
         put(
@@ -774,7 +787,7 @@ mod tests {
         put(&store, &root, "assets/entry.js", "export {}").await;
         put(&store, &root, "sw.js", "self.skipWaiting()").await;
         for path in ["/", "/orders/a%2Fb/edit"] {
-            let response = web.answer(&row, path, &Method::GET).await.unwrap();
+            let response = web.answer(&row, path, &Method::GET, &domain).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let bytes = body(response).await;
             let html = std::str::from_utf8(&bytes).unwrap();
@@ -784,12 +797,12 @@ mod tests {
             ("/assets/entry.js", "export {}"),
             ("/sw.js", "self.skipWaiting()"),
         ] {
-            let asset = web.answer(&row, path, &Method::GET).await.unwrap();
+            let asset = web.answer(&row, path, &Method::GET, &domain).await.unwrap();
             assert_eq!(asset.status(), StatusCode::OK);
             assert_eq!(body(asset).await, expected);
         }
         assert_eq!(
-            web.answer(&row, "/assets/%2e%2e/entry.js", &Method::GET)
+            web.answer(&row, "/assets/%2e%2e/entry.js", &Method::GET, &domain)
                 .await
                 .unwrap()
                 .status(),
@@ -803,14 +816,19 @@ mod tests {
         let web = Web {
             store: Some(Arc::<InMemory>::clone(&store)),
         };
+        let domain = "example.test".parse().unwrap();
         let first = row('a');
         let second = row('b');
         assert_ne!(web_root(&first).unwrap(), web_root(&second).unwrap());
         for row in [&first, &second] {
-            let response = web.answer(row, "/config.json", &Method::GET).await.unwrap();
+            let response = web
+                .answer(row, "/config.json", &Method::GET, &domain)
+                .await
+                .unwrap();
             assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
             let config: serde_json::Value = serde_json::from_slice(&body(response).await).unwrap();
             assert_eq!(config["org"], serde_json::json!(row.org));
+            assert_eq!(config["org_host"], org_host(&row.org, &domain));
             assert_eq!(config["project"], serde_json::json!(row.release.project));
             assert_eq!(config["release"], serde_json::json!(first.release.digest));
             assert_eq!(
@@ -895,6 +913,7 @@ mod tests {
         let web = Web {
             store: Some(Arc::<InMemory>::clone(&store)),
         };
+        let domain = "example.test".parse().unwrap();
         let control = |pin: &[u8]| LiveRelease {
             upstream_host: "c-acme-http.acme.svc.cluster.local".into(),
             org: "acme".parse().unwrap(),
@@ -911,7 +930,7 @@ mod tests {
         let root = web_root(&row).unwrap();
         put(&store, &root, "index.html", "platform").await;
         let config = web
-            .answer(&row, "/config.json", &Method::GET)
+            .answer(&row, "/config.json", &Method::GET, &domain)
             .await
             .unwrap();
         let config: serde_json::Value = serde_json::from_slice(&body(config).await).unwrap();
@@ -922,7 +941,7 @@ mod tests {
         assert_ne!(root, new_root);
         put(&store, &new_root, "index.html", "new platform").await;
         assert_eq!(
-            body(web.answer(&new, "/", &Method::GET).await.unwrap()).await,
+            body(web.answer(&new, "/", &Method::GET, &domain).await.unwrap()).await,
             "new platform"
         );
         for (path, status) in [
@@ -931,12 +950,12 @@ mod tests {
             ("/clients/other/file", StatusCode::NOT_FOUND),
         ] {
             assert_eq!(
-                web.answer(&row, path, &Method::GET).await.unwrap().status(),
+                web.answer(&row, path, &Method::GET, &domain).await.unwrap().status(),
                 status
             );
         }
         assert_eq!(
-            web.answer(&row, "/", &Method::POST).await.unwrap().status(),
+            web.answer(&row, "/", &Method::POST, &domain).await.unwrap().status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
     }

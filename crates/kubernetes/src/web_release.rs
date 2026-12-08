@@ -403,6 +403,11 @@ impl Releases {
         }
     }
 
+    /// Return the base domain for the public hosts.
+    pub fn platform_domain(&self) -> &PlatformDomain {
+        &self.platform_domain
+    }
+
     /// Resolve a host and path from memory without waiting for Kubernetes.
     pub async fn route(&self, host: &str, path: &str) -> RouteLookup {
         let discovery = self.discovery.read().await;

@@ -1145,8 +1145,8 @@ The Rust edge reads the live release and serves its bucket files.
 For an application, it selects `clients/<package>/<web digest hex>/` from the Service's pinned package and web digest.
 The digest uses `sha256:` and 64 lowercase hex digits. A missing or invalid web digest refuses.
 
-The Rust web front generates `config.json` with `org`, `project`, `release` and `web` from the live release.
-Both fields contain full `sha256:` digests. The edge serves this file with `no-cache`.
+The Rust web front generates [the application configuration](web-upload.md#package-clients) from the live release.
+The `release` and `web` fields contain full `sha256:` digests. The edge serves this file with `no-cache`.
 A web-only apply changes the bundle and `web`, while `release` stays the same.
 
 - An application never learns a deployment fact at build time. The same static files serve every environment.
