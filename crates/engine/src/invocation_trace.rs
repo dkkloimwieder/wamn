@@ -22,11 +22,16 @@ pub fn request_trace(headers: &[Header]) -> InvocationTrace {
             self.0.iter().map(|header| header.name.as_str()).collect()
         }
     }
-    let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
-        propagator.extract(&Headers(headers))
-    });
+    // The runtime's HTTP span already carries the remote parent. Only use
+    // the headers directly if the callback did not inherit a tracing span.
+    let has_local_parent = !tracing::Span::current().is_disabled();
     let span = tracing::info_span!("wamn.operation.http");
-    let _ = span.set_parent(parent);
+    if !has_local_parent && !span.is_disabled() {
+        let parent = opentelemetry::global::get_text_map_propagator(|propagator| {
+            propagator.extract(&Headers(headers))
+        });
+        let _ = span.set_parent(parent);
+    }
     span.in_scope(InvocationTrace::capture)
 }
 

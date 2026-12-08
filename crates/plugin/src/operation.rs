@@ -13,6 +13,7 @@ use wamn_app::native_routes::{DeliveryClass, EXECUTION_FAILED, OperationRefusal}
 use wamn_app::result_signing::{ResultSigning, ResultSigningError};
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_engine::entry_operation::operation::{self as wit, Refusal};
+use wamn_engine::invocation_trace::invocation_trace;
 use wamn_engine::operation::logged::{
     self, Answer, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
 };
@@ -295,22 +296,23 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
                 .ok_or_else(|| wash_runtime::wasmtime::Error::msg("operation authority differs"))?;
             Arc::clone(&open.authority)
         };
-        let (invoker, postgres) = accessor.with(|mut access| {
-            let ctx = access.get();
+        let (invoker, postgres, trace) = accessor.with(|mut access| {
+            let mut ctx = access.get();
             Ok::<_, wash_runtime::wasmtime::Error>((
                 ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?,
                 ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?,
+                invocation_trace(&mut ctx),
             ))
         })?;
-        invoker
-            .invoke(
+        trace
+            .run(invoker.invoke(
                 &store.workload,
                 &postgres.scopes,
                 Arc::from(authority.id()),
                 operation,
                 context,
                 input,
-            )
+            ))
             .await
             .map_err(wash_runtime::wasmtime::Error::from_anyhow)
     }
@@ -330,29 +332,30 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let Some(signing) = current.signed_result.as_ref() else {
             return Ok(Ok(payload));
         };
-        Ok(current
-            .postgres
-            .sign_result(ResultSigning {
-                workload: &signing.workload.workload,
-                operation: &current.operation,
-                caller: current.authority.caller.as_ref(),
-                reads: signing
-                    .workload
-                    .app
-                    .components
-                    .iter()
-                    .find_map(|component| component.operations.get(&current.operation))
-                    .and_then(|operation| operation.signed_result.as_ref())
-                    .expect("admitted signed operation retains its result facts"),
-                payload,
-                response_bytes: usize::MAX,
-                deadline: current
-                    .postgres
-                    .scopes
-                    .execution(current.scope())
-                    .map_or(signing.deadline, |execution| execution.deadline())
-                    .into_std(),
-            })
+        let request = ResultSigning {
+            workload: &signing.workload.workload,
+            operation: &current.operation,
+            caller: current.authority.caller.as_ref(),
+            reads: signing
+                .workload
+                .app
+                .components
+                .iter()
+                .find_map(|component| component.operations.get(&current.operation))
+                .and_then(|operation| operation.signed_result.as_ref())
+                .expect("admitted signed operation retains its result facts"),
+            payload,
+            response_bytes: usize::MAX,
+            deadline: current
+                .postgres
+                .scopes
+                .execution(current.scope())
+                .map_or(signing.deadline, |execution| execution.deadline())
+                .into_std(),
+        };
+        let trace = accessor.with(|mut access| invocation_trace(&mut access.get()));
+        Ok(trace
+            .run(current.postgres.sign_result(request))
             .await
             .map_err(Into::into))
     }
@@ -368,9 +371,10 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             return Ok(Err(Refusal::NotBegun));
         }
         let mut open = current.take().expect("authorized read exists");
+        let trace = accessor.with(|mut access| invocation_trace(&mut access.get()));
         if let Some(transaction) = open.transaction()
-            && let Err(failure) = transaction
-                .commit(open.postgres.scopes.execution(open.scope()))
+            && let Err(failure) = trace
+                .run(transaction.commit(open.postgres.scopes.execution(open.scope())))
                 .await
         {
             return Ok(Err(match failure {
@@ -401,7 +405,11 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let Some(transaction) = open.transaction() else {
             return Ok(Err(Refusal::NotBegun));
         };
-        Ok(transaction.wal_position().await.map_err(Refusal::Postgres))
+        let trace = accessor.with(|mut access| invocation_trace(&mut access.get()));
+        Ok(trace
+            .run(transaction.wal_position())
+            .await
+            .map_err(Refusal::Postgres))
     }
 
     async fn authorize(
@@ -424,7 +432,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let trace = accessor.with(|mut access| {
             let mut ctx = access.get();
             ctx.component_id = Arc::clone(&store.workload);
-            wamn_engine::invocation_trace::invocation_trace(&mut ctx)
+            invocation_trace(&mut ctx)
         });
         let result = trace
             .run(async {
@@ -515,7 +523,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             ctx.component_id = Arc::clone(&store.workload);
             Ok::<_, wash_runtime::wasmtime::Error>((
                 ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?,
-                wamn_engine::invocation_trace::invocation_trace(&mut ctx),
+                invocation_trace(&mut ctx),
             ))
         })?;
         let outcome = trace

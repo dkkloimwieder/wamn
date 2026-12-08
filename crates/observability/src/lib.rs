@@ -1,4 +1,4 @@
-//! The process tracing subscriber for host, control, and identity.
+//! The process tracing subscriber for the edge, host, control, and identity.
 //!
 //! It installs the layers of `wash_runtime::observability::initialize_observability`
 //! through the embedder path that function documents, and wraps them in

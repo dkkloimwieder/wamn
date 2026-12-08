@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, ensure};
+use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{
@@ -222,7 +223,9 @@ fn set_cookies(
 
 pub(super) async fn respond(
     route: Option<PasswordRoute>,
-    mut response: Response<Incoming>,
+    mut response: Response<
+        impl hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + 'static,
+    >,
 ) -> anyhow::Result<Response<ProxyBody>> {
     response.headers_mut().remove(SET_COOKIE);
     match (route, response.status()) {

@@ -82,6 +82,7 @@ impl WamnPostgres {
                     sqlx::query("SELECT set_config('statement_timeout', $1, false)")
                         .bind(timeout)
                         .execute(connection)
+                        .instrument(tracing::info_span!("wamn.postgres.configure_connection"))
                         .await?;
                     Ok(())
                 })
