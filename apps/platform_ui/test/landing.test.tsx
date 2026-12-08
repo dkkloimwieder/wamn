@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-lib
 import { createTransport } from "@wamn/web-runtime";
 import { expect, it, vi } from "vitest";
 import { Landing } from "../src/landing";
+import { Shell } from "../src/shell";
 import { CONTROL, identity, open, signIn } from "./fixtures";
 
 const apex = "acme.wamn.example";
@@ -122,4 +123,42 @@ it("opens the landing page at the host root after sign-in and uses control.mine 
   const link = await screen.findByRole("link", { name: "Org console" });
   expect(link.getAttribute("href")).toBe(`/${CONTROL}`);
   expect(window.location.pathname).toBe("/");
+});
+
+it.each([
+  ["/stock/receiving/inventory/INV1?tab=trace#effects", true],
+  ["https://other.example/stock/receiving/", false],
+  ["//other.example/stock/receiving/", false],
+  ["/\\other.example/stock/receiving/", false],
+])("handles the return path %s after sign-in", async (path, allowed) => {
+  const openApp = vi.fn();
+  const session = identity(false);
+  const fetcher: typeof fetch = async (input, init) => {
+    if (String(input) === "/api/wamn_control/app/mine") {
+      return Response.json([{ value: { default: null, apps: [] } }]);
+    }
+    return session.fetch(input, init);
+  };
+  window.history.pushState({}, "", `/?${new URLSearchParams({ return_to: path })}`);
+  vi.stubGlobal("fetch", fetcher);
+  render(() => <Shell title="WAMN" org="acme" openApp={openApp} />);
+  await signIn();
+  if (allowed) {
+    await waitFor(() => expect(openApp).toHaveBeenCalledWith(path));
+  } else {
+    await screen.findByRole("button", { name: "Sign out" });
+    expect(openApp).not.toHaveBeenCalled();
+  }
+});
+
+it("follows the return path on renewal before opening the landing page", async () => {
+  const path = "/stock/receiving/inventory/INV1";
+  const openApp = vi.fn();
+  const session = identity(true);
+  window.history.pushState({}, "", `/?${new URLSearchParams({ return_to: path })}`);
+  vi.stubGlobal("fetch", session.fetch);
+  render(() => <Shell title="WAMN" org="acme" openApp={openApp} />);
+  await waitFor(() => expect(openApp).toHaveBeenCalledWith(path));
+  expect(session.state.calls).not.toContain("/api/wamn_control/app/mine");
+  expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
 });

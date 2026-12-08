@@ -42,6 +42,7 @@ export interface ShellSection {
 export interface ShellProps extends Config {
   readonly title: string;
   readonly controlSections?: readonly ShellSection[];
+  readonly openApp?: (url: string) => void;
 }
 type Holds = (operation: string, project?: string) => boolean;
 interface View {
@@ -101,6 +102,16 @@ export function Shell(props: ShellProps): JSX.Element {
   );
 }
 
+function signInReturn(url: URL): string | undefined {
+  const path = url.searchParams.get("return_to");
+  if (!path?.startsWith("/") || path.startsWith("//") || path.startsWith("/\\")) return;
+  try {
+    if (new URL(path, url.origin).origin === url.origin) return path;
+  } catch {
+    return;
+  }
+}
+
 function Session(props: ShellProps & { aud: string; address: Address }): JSX.Element {
   const [state, setState] = createSignal<SessionState | null>(null);
   const [view, setView] = createSignal<View>();
@@ -113,9 +124,11 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   };
   const sections = props.controlSections ?? [];
   const transport = createTransport({ baseUrl: API_BASE });
+  const openApp = props.openApp ?? ((url: string) => window.location.replace(url));
   let active = true;
   let generation = 0;
   let signedIn = false;
+  let returning = false;
   function show(shown: View): void {
     setView(shown);
     const first = shown.sections[0]?.screens[0];
@@ -135,6 +148,15 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
   const keeper = keepSession({
     aud: props.aud,
     onState: (next) => {
+      if (returning) return;
+      if (next.status === "signedIn" && !signedIn) {
+        const path = signInReturn(props.address.url());
+        if (path) {
+          returning = true;
+          openApp(path);
+          return;
+        }
+      }
       setState(next);
       if (next.status === "unreachable") return;
       if (next.status !== "signedIn") {
@@ -203,7 +225,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
             controlError={trouble()}
             signOut={signOut}
             signOutError={signOutError()}
-            openApp={(url) => window.location.replace(url)}
+            openApp={openApp}
           />
         }
       >
