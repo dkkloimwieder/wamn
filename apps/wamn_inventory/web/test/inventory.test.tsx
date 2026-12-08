@@ -732,9 +732,12 @@ it("requires a reason before submitting Adjust", async () => {
     if (operation === "inventory.adjust") return post();
   }, `inventory/${row.id}`);
   const dialog = await quantityDialog("Adjust");
+  const reason = dialog.getByLabelText("Reason");
+  const field = reason.closest("[data-generator-field]");
+  expect(field?.hasAttribute("data-invalid")).toBe(false);
   enterQuantity(dialog, "Target quantity", "10.00");
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
-  expect(await dialog.findByText("Select a reason.")).toBeDefined();
+  await waitFor(() => expect(field?.hasAttribute("data-invalid")).toBe(true));
   expect(post).not.toHaveBeenCalled();
 });
 
@@ -748,10 +751,27 @@ it("shows each Adjust line's inventory number and current quantity with unit as 
   const dialog = await quantityDialog("Adjust");
   for (const [index, row] of rows.entries()) {
     const line = within(dialog.getByRole("group", { name: `Lines ${index + 1}` }));
-    expect(line.getByText(row.id)).toBeDefined();
-    expect(line.getByText(`${row.quantity} ${row.uom_code}`)).toBeDefined();
-    expect(line.queryByRole("textbox", { name: "Inventory number" })).toBeNull();
-    expect(line.queryByRole("textbox", { name: "Quantity now" })).toBeNull();
+    const fields = [["Inventory number", row.id], ["Quantity now", `${row.quantity} ${row.uom_code}`]] as const;
+    for (const [name, value] of fields) {
+      const input = line.queryByRole<HTMLInputElement>("textbox", { name });
+      if (input) {
+        expect(input.value).toBe(value);
+        input.focus();
+        const edit = new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: "X",
+        });
+        if (fireEvent(input, edit) && !input.readOnly) {
+          fireEvent.input(input, { target: { value: `${value}X` } });
+        }
+        flush();
+        expect(input.value).toBe(value);
+      } else {
+        expect(line.getByText(value)).toBeDefined();
+      }
+    }
   }
 });
 
@@ -1174,9 +1194,8 @@ it("previews the Merge record count and shows the refreshed destination quantity
   expect(within(targetRow).getByRole("cell", { name: refreshed.quantity })).toBeDefined();
 });
 
-it("opens history at the newest effects and pages to older effects", async () => {
-  const record = stock(1);
-  const history = Array.from({ length: 102 }, (_, index) => ({
+function historyEffects(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
     cursor: `effect-${index}`,
     effect: {
       occurred_at: "2026-12-03T12:00:00Z",
@@ -1188,50 +1207,88 @@ it("opens history at the newest effects and pages to older effects", async () =>
       transaction_number: transaction.transaction_number,
     },
   }));
-  let reads = 0;
+}
+
+it("pages through history from newest to oldest until an empty read and reuses pages on Previous", async () => {
+  const record = stock(1);
+  const history = historyEffects(4);
+  const older = history.slice(0, 2);
+  const newest = history.slice(2);
+  const newestCursor = JSON.stringify(newest[0]!.cursor);
+  const olderCursor = JSON.stringify(older[0]!.cursor);
+  const reads: URLSearchParams[] = [];
   start(({ operation, query }) => {
     if (operation === "permission.mine") return grants("inventory.current", "inventory.history");
     if (operation === "inventory.current") return success({ rows: [record] });
     if (operation === "inventory.history") {
-      reads++;
+      reads.push(query);
       const before = query.get("before_cursor");
-      const after = query.get("after_cursor");
-      if (before) {
-        const cursor = JSON.parse(before) as string;
-        const end = history.findIndex((row) => row.cursor === cursor);
-        return success({ rows: history.slice(Math.max(0, end - 100), end) });
-      }
-      const begin = after ? history.findIndex(({ cursor }) => cursor === JSON.parse(after)) + 1 : 0;
-      return success({ rows: history.slice(begin, begin + 100) });
+      if (before === null) return success({ rows: newest });
+      if (before === newestCursor) return success({ rows: older });
+      if (before === olderCursor) return success({ rows: [] });
     }
   }, `inventory/${record.id}`);
   const panel = within(await screen.findByRole("tabpanel", { name: "History" }));
-  const newest = history.at(-1)!;
-  await panel.findByText(newest.effect.action_name);
-  const actionNames = () =>
+  const expectedOrder = (rows: typeof history) => rows.map(({ effect }) => effect.action_name).reverse();
+  const displayedOrder = () =>
     panel
       .getAllByRole("row")
       .slice(1)
       .map((row) => within(row).getByText(/^Update /).textContent);
-  expect(actionNames()).toEqual(
-    history
-      .slice(-100)
-      .reverse()
-      .map(({ effect }) => effect.action_name),
-  );
-  const readsOnLoad = reads;
-  fireEvent.click(panel.getByRole("button", { name: "Next page" }));
-  await panel.findByText(history[0]!.effect.action_name);
-  expect(actionNames()).toEqual(
-    history
-      .slice(0, -100)
-      .reverse()
-      .map(({ effect }) => effect.action_name),
-  );
+  const next = () => panel.getByRole<HTMLButtonElement>("button", { name: "Next page" });
+  const previous = () => panel.getByRole<HTMLButtonElement>("button", { name: "Previous page" });
+
+  await panel.findByText(newest.at(-1)!.effect.action_name);
+  expect(reads[0]?.get("newest_first")).toBe("true");
+  expect(displayedOrder()).toEqual(expectedOrder(newest));
+
+  expect(next().disabled).toBe(false);
+  fireEvent.click(next());
+  await panel.findByText(older.at(-1)!.effect.action_name);
+  expect(displayedOrder()).toEqual(expectedOrder(older));
+  await waitFor(() => expect(next().disabled).toBe(false));
+  fireEvent.click(next());
+  await waitFor(() => {
+    expect(previous().disabled).toBe(false);
+    expect(next().disabled).toBe(true);
+  });
+  expect(reads.map((query) => query.get("before_cursor"))).toEqual([null, newestCursor, olderCursor]);
+  for (const query of reads) {
+    expect(query.get("inventory_id")).toBe(JSON.stringify(record.id));
+    expect(query.has("after_cursor")).toBe(false);
+  }
+  expect(displayedOrder()).toEqual(expectedOrder(older));
+
+  const readsBeforePrevious = reads.length;
+  fireEvent.click(previous());
+  await panel.findByText(newest.at(-1)!.effect.action_name);
+  expect(displayedOrder()).toEqual(expectedOrder(newest));
+  expect(reads).toHaveLength(readsBeforePrevious);
+});
+
+it("clears a failed older history read when Previous shows a page already read", async () => {
+  const record = stock(1);
+  const [older, newest] = historyEffects(2);
+  start(({ operation, query }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.history");
+    if (operation === "inventory.current") return success({ rows: [record] });
+    if (operation === "inventory.history") {
+      const before = query.get("before_cursor");
+      if (before === null) return success({ rows: [newest] });
+      if (before === JSON.stringify(newest!.cursor)) return success({ rows: [older] });
+      return new Response(null, { status: 502 });
+    }
+  }, `inventory/${record.id}`);
+  const panel = within(await screen.findByRole("tabpanel", { name: "History" }));
+  await panel.findByText(newest!.effect.action_name);
+  const next = panel.getByRole<HTMLButtonElement>("button", { name: "Next page" });
+  fireEvent.click(next);
+  await panel.findByText(older!.effect.action_name);
+  fireEvent.click(next);
+  await panel.findByRole("alert");
   fireEvent.click(panel.getByRole("button", { name: "Previous page" }));
-  await panel.findByText(newest.effect.action_name);
-  expect(actionNames()[0]).toBe(newest.effect.action_name);
-  expect(reads).toBe(readsOnLoad);
+  await panel.findByText(newest!.effect.action_name);
+  expect(panel.queryByRole("alert")).toBeNull();
 });
 
 it("traces between the same records after choosing the selected direction again", async () => {

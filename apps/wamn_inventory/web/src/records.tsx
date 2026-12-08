@@ -7,11 +7,9 @@ import { createTable, ReadOnlyTable, TablePagination } from "@wfe/components/tab
 import type { Query, Result } from "./client";
 import { stockCommands } from "./commands";
 import {
-  allRows,
   errorText,
   inventoryPath,
   loadOnce,
-  pageSize,
   readStockRows,
   stockStatuses,
   transactionPath,
@@ -120,26 +118,51 @@ export function RecordPage(props: { id: string; screen: Screen }) {
 }
 
 function History(props: { screen: Screen; id: string; unit: string }) {
+  type HistoryRow = Result<"inventory.history">["rows"][number];
+  const [pages, setPages] = createSignal<HistoryRow[][]>([]);
   const [page, setPage] = createSignal(0);
-  // The read starts at the oldest effect. Keep the scan so paging needs no more reads.
-  const history = loadOnce(async (signal) => {
-    const effects = await allRows(async (after_cursor) => {
+  const [canReadOlder, setCanReadOlder] = createSignal(false);
+  const [pending, setPending] = createSignal(false);
+  const [error, setError] = createSignal<string>();
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  const current = () => pages()[page()];
+
+  async function readPage(before_cursor?: string) {
+    if (controller.signal.aborted || pending()) return;
+    setPending(true);
+    setError(undefined);
+    try {
       const { rows } = await props.screen.client.value(
         "inventory.history",
-        { inventory_id: props.id, ...(after_cursor ? { after_cursor } : {}) },
-        signal,
+        { inventory_id: props.id, ...(before_cursor === undefined ? { newest_first: true } : { before_cursor }) },
+        controller.signal,
       );
-      return {
-        item: rows.map((row) => row.effect),
-        next_cursor: rows.length === pageSize ? rows.at(-1)!.cursor : null,
-      };
-    });
-    return effects.reverse();
-  });
-  const visible = () => history.value()?.slice(page() * pageSize, (page() + 1) * pageSize) ?? [];
+      if (controller.signal.aborted) return;
+      setCanReadOlder(rows.length > 0);
+      const previous = pages().slice(0, before_cursor === undefined ? 0 : page() + 1);
+      if (before_cursor === undefined || rows.length > 0) {
+        setPages([...previous, [...rows].reverse()]);
+        setPage(previous.length);
+      } else {
+        setPages(previous);
+      }
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(errorText(failure));
+    } finally {
+      if (!controller.signal.aborted) setPending(false);
+    }
+  }
+
+  function nextPage() {
+    const oldest = current()?.at(-1);
+    if (oldest) void readPage(oldest.cursor);
+  }
+
+  queueMicrotask(() => void readPage());
   return (
     <>
-      <Show when={history.error()}>
+      <Show when={error()}>
         {(error) => (
           <InlineAlert tone="error" announce="assertive">
             {error()}
@@ -147,22 +170,30 @@ function History(props: { screen: Screen; id: string; unit: string }) {
         )}
       </Show>
       <Show
-        when={history.value()}
+        when={current()}
         fallback={
-          <Show when={!history.error()}>
+          <Show when={!error()}>
             <p role="status">Loading history…</p>
           </Show>
         }
       >
-        <Effects screen={props.screen} rows={visible()} view="history" unit={props.unit} />
-        <TablePagination
-          label="History pages"
-          status={`Page ${page() + 1}`}
-          hasPrevious={page() > 0}
-          hasNext={(page() + 1) * pageSize < (history.value()?.length ?? 0)}
-          onPrevious={() => setPage((value) => value - 1)}
-          onNext={() => setPage((value) => value + 1)}
-        />
+        {(rows) => (
+          <>
+            <Effects screen={props.screen} rows={rows().map((row) => row.effect)} view="history" unit={props.unit} />
+            <TablePagination
+              label="History pages"
+              status={`Page ${page() + 1}`}
+              hasPrevious={page() > 0}
+              hasNext={page() + 1 < pages().length || canReadOlder()}
+              pending={pending()}
+              onPrevious={() => {
+                setError(undefined);
+                setPage((value) => value - 1);
+              }}
+              onNext={nextPage}
+            />
+          </>
+        )}
       </Show>
     </>
   );
