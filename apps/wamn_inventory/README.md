@@ -19,6 +19,14 @@ For example, `inventory.open` requires `wamn-inventory:inventory/open`.
 | Master data | `get`, `query`, `create`, and `update` for `facility`, `location`, `item`, and `item-revision`. For example, `location/update`. |
 | Reference data | `get` and `query` for each lookup and unit model. For example, `unit-of-measure/query`. [Lookup models and units](../../docs/plan/inv-app.md#22-lookups-and-initial-data) |
 
+## Read inventory history
+
+`inventory.history` requires `inventory_id` and returns up to 100 effects for that inventory record. The default starts with the oldest page. To read newer effects, set `after_cursor` to the newest row’s cursor on the current page.
+
+For the newest page, send `newest_first: true` without a cursor. To read older effects, set `before_cursor` to the oldest row’s cursor on the current page. The read rejects `newest_first: true` with `after_cursor`. It also rejects requests that send both cursors.
+
+The read returns the rows on each page in ascending business time. An empty page means that there are no more effects in the requested direction.
+
 ## Load example data
 
 Use a new installation and an org user with the following permissions. Add `wamn-inventory:` before each suffix.
@@ -77,6 +85,13 @@ The command reads the rows that the app holds. It opens stock only at planned pl
 A retry or a larger `--rows` value adds only the missing rows. A smaller value adds nothing.
 A planned place counts as held if the app holds a row for that item at that facility and location.
 The quantity and status do not affect this count.
+
+## Web client
+
+- Stock shows current inventory. Find a record by its exact inventory number, or filter by facility, location, item, and status. The commands are Open, Move, Status, Merge, Adjust, and Split.
+- An inventory record shows its current state and offers Move, Status, Adjust, and Split. History starts with the newest page and shows each page newest first. Next reads older effects. An empty read leaves the last page visible and disables Next. Previous shows a page that the client already read. Trace shows effects in a table for a backward, forward, or between-records search.
+- A transaction page shows the transaction and its inventory effects.
+- Any other path shows a link back to Stock.
 
 ## Build and test the web client
 

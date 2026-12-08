@@ -4,13 +4,13 @@
 **Basis:** *WAMN Operational Base Schema Catalog* v0.95, inventory subset and amendments in §2 and §9.2; selective seed alignment with *Operational Base Seed Data Catalog* proposed v0.5. No full schema rebase.  
 **Platform baseline:** wamn `main` at `47c4d5bf6`, read 2026-12-01  
 **Schedule:** next, after the audit (merged)\
-**Intent:** The smallest usable inventory application that proves multiline inventory posting, identity creation and redistribution, reconcilable transaction history, bidirectional inventory tracing, and permission-scoped reads. It becomes the repository's example application. Follow-ups extend it with an overlay, a declared connection, and a separately built UI.
+**Intent:** This example app supports multiline inventory posting, stock redistribution, transaction history, inventory tracing in both directions, and reads that require permission. The web client builds separately. An overlay and a declared connection remain follow-ups.
 
 ## 1. Scope
 
 One WAMN application package, six transactional commands and four authored reads over two authored PostgreSQL views. It operates directly on individual inventory without originating business documents.
 
-**Cut 1:** Schema, package, reference seed data, commands, read operations, generated create and update on the master models, and tests. No UI.
+**Cut 1:** Schema, package, reference seed data, commands, read operations, generated create and update on the master models, and tests. The app also has a separately built web client.
 
 **In:** Opening, multiline movement, absolute quantity adjustment, status change, split, merge, closing on depletion, transaction reasons, transaction history and bounded forward/backward/between trace reads. Item, item revision, location, facility, unit and classification lookups. Create and update of facility, location, item and item revision through generated operations (routes only).
 
@@ -264,7 +264,7 @@ Use ordinary read-only PostgreSQL views in the application migration; do not cre
 | Authored read | Purpose |
 |---|---|
 | `inventory.current` | Current joined inventory list or exact inventory-number lookup; filter by item/facility/location/status, page deterministically |
-| `inventory.history` | One identity's paginated ledger, default business-time order |
+| `inventory.history` | One inventory record's effects. [History input and paging](../../apps/wamn_inventory/README.md#read-inventory-history) |
 | `inventory.transaction` | All effects for one transaction ID, ordered by `line_number`, with header metadata |
 | `inventory.trace` | Bounded forward, backward or between-identity traversal over the ledger |
 
@@ -284,16 +284,9 @@ Current and history reads include closed and defective records when requested.
 
 A bounded authored handler may use SQL or bounded single-step queries over `inventory_ledger`. Do not add a graph database, persistent lineage table or general-purpose traversal framework. Return results in table-renderable form, sorted by business time, with both timestamps. Bound depth, work and result size; set the default and maximum bounds in A6. Deduplicate identities for traversal and effects by effect ID. Return `truncated`: false when the requested traversal completed, true when a bound prevented completion. An empty between-query result with `truncated = false` establishes no connecting path; with `truncated = true` it does not.
 
-## 5. UI (deferred)
+## 5. Web client
 
-Cut 1 has no UI. When built, use the independently built web artifact path (`crates/release/src/web_artifact.rs`, `apps/<app>/web`), generated typed clients, and existing table/form components. A single workbench provides a searchable/scannable inventory table, item/facility/location/status filters, quantities, UOM, status and multi-selection. Actions: **Open · Adjust · Move · Status · Split · Merge**.
-
-- Open: select item, optional revision, location, type, initial status and quantity per line; select reason and post once.
-- Multiline actions: common destination location/status with per-line override, absolute target quantities, reason selection as required, before/after preview and expected revisions. Show when a zero balance closes the stock record.
-- Split: one identity, split quantity, resulting identities. Merge: compatible selected identities, explicit destination inventory, preview closed sources.
-- Detail: authoritative current state, history, transaction details and Trace tab. Closed records remain searchable. The trace first renders a chronological table; a later graph uses the same result.
-
-Use permission-aware action visibility, but revalidate all rules in the backend. Keyboard-wedge scanning into the inventory-number search is sufficient.
+The app README describes the [web client](../../apps/wamn_inventory/README.md#web-client) and gives the [build and test commands](../../apps/wamn_inventory/README.md#build-and-test-the-web-client).
 
 ## 6. Permissions and seed data
 
@@ -409,7 +402,7 @@ Each slice from A3 through A6 adds its part to the journey. Run that one target 
 - Final inventory storage UOM choice, conversion workflows, optional indexing beyond named access paths, bulk imports and master-data administration UI.
 - Strong database immutability, reopening closed inventory, generalized correction, status-transition and reason-to-operation policies, revision effective-date enforcement and deactivation cascades.
 - Exact mutation/commit ordering, historical state reconstruction and allocation of individual units across mixed ancestry.
-- UI and the interactive trace graph.
+- The interactive trace graph.
 
 ## 9. Implementation plan
 
@@ -483,7 +476,6 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 |---|---|
 | Overlay | The containment overlay. It is a separate application with its own spec: [inv-app-containment](inv-app-containment.md). |
 | Connection | Declare one typed connection requirement and bind it in the environment, e.g. a label print after a successful posting or a scale read before posting. No network call inside the database transaction. |
-| UI | Independently built application UI consuming generated contracts; graph visualization only when suitable components exist. |
 | Deployment | Install this application through the current deployment commands. |
 | Additional domains | Add the omitted catalog models and columns only as an actual application needs them. |
 
