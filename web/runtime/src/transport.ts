@@ -147,7 +147,18 @@ function confirmed(contract: ResponseContract, error: { code?: string | undefine
 }
 
 /** The declared origins that a client accepts as a confirmed refusal. */
-const KNOWN_SOURCES: readonly string[] = ["malformed_input", "permission_denied", "transaction_invariant"];
+const KNOWN_SOURCES: readonly string[] = [
+  "malformed_input",
+  "envelope_count",
+  "line_count",
+  "permission_denied",
+  "transaction_invariant",
+  "changed_request",
+  "unique_violation",
+  "foreign_key_violation",
+  "check_violation",
+  "exclusion_violation",
+];
 
 /** Create the transport that the platform UI uses with its session cookie. */
 export function createTransport({ baseUrl, fetch: call = globalThis.fetch }: TransportOptions) {

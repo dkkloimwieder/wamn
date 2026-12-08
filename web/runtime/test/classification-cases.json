@@ -9,6 +9,7 @@
   "contract": {
     "errors": [
       { "literal": "invalid_input", "required": ["field"], "sources": ["malformed_input"], "text": null },
+      { "literal": "idempotency_conflict", "required": ["field"], "sources": ["changed_request"], "text": null },
       {
         "literal": "concurrency_conflict",
         "required": ["expected_row_version", "observed_row_version"],
@@ -56,6 +57,17 @@
         "outcome": "refused",
         "code": "invalid_input",
         "detail": { "detail": { "field": "role" } }
+      }
+    },
+    {
+      "name": "a changed request confirms an idempotency conflict",
+      "request_id": "r1",
+      "status": 200,
+      "body": "[{\"request_id\":\"r1\",\"error\":{\"code\":\"idempotency_conflict\",\"detail\":{\"field\":\"value.idempotency_key\"}}}]",
+      "expect": {
+        "outcome": "refused",
+        "code": "idempotency_conflict",
+        "detail": { "detail": { "field": "value.idempotency_key" } }
       }
     },
     {
