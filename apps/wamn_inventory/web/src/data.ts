@@ -71,6 +71,17 @@ export function stockLocations(client: Client) {
   return loadOnce((signal) => allRows((cursor) => client.value("location.query", cursor ? { cursor } : {}, signal)));
 }
 
+export function readStockLookups(client: Client) {
+  return {
+    facilities: loadOnce((signal) => allRows((cursor) => client.value("facility.query", cursor ? { cursor } : {}, signal))),
+    items: loadOnce((signal) => allRows((cursor) => client.value("item.query", cursor ? { cursor } : {}, signal))),
+    locations: stockLocations(client),
+    statuses: stockStatuses(client),
+  };
+}
+
+export type StockLookups = ReturnType<typeof readStockLookups>;
+
 export async function readStockRows(client: Client, ids: readonly string[], signal?: AbortSignal) {
   const records = await Promise.all(ids.map((id) => client.value("inventory.current", { id }, signal)));
   return records.flatMap(({ rows }) => rows);

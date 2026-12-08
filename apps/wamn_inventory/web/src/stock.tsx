@@ -5,17 +5,16 @@ import { SelectField } from "@wfe/components/select";
 import { createTable, ReadOnlyTable } from "@wfe/components/table";
 import type { Query } from "./client";
 import { stockCommands } from "./commands";
+import { OpenDialog } from "./open-dialog";
+import { PostingButton } from "./posting-dialog";
 import {
-  allRows,
   cursorPages,
   errorText,
   inventoryPath,
-  loadOnce,
   pageSize,
   readStockRows,
-  stockLocations,
-  stockStatuses,
   type Screen,
+  type StockLookups,
   type StockRow,
 } from "./data";
 
@@ -36,14 +35,10 @@ const columns = [
 
 const all = { value: "all", label: "All" };
 
-export function Stock(props: { screen: Screen }) {
+export function Stock(props: { screen: Screen; lookups: StockLookups }) {
   const { client } = props.screen;
-  const facilities = loadOnce((signal) =>
-    allRows((cursor) => client.value("facility.query", cursor ? { cursor } : {}, signal)),
-  );
-  const locations = stockLocations(client);
-  const items = loadOnce((signal) => allRows((cursor) => client.value("item.query", cursor ? { cursor } : {}, signal)));
-  const statuses = stockStatuses(client);
+  const lookups = props.lookups;
+  const { facilities, items, locations, statuses } = lookups;
   const [filters, setFilters] = createSignal<Filter>({});
   const [selected, setSelected] = createSignal<Record<string, boolean>>({});
   const [number, setNumber] = createSignal("");
@@ -51,6 +46,10 @@ export function Stock(props: { screen: Screen }) {
   const [searchError, setSearchError] = createSignal<string>();
   const searchController = new AbortController();
   onCleanup(() => searchController.abort());
+  let mounted = true;
+  onCleanup(() => {
+    mounted = false;
+  });
 
   let needsRefill = false;
   const pages = cursorPages(
@@ -85,6 +84,13 @@ export function Stock(props: { screen: Screen }) {
     needsRefill = false;
     const present = new Set(pages.rows().map((row) => row.id));
     setSelected((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => present.has(id))));
+  }
+
+  async function refreshOpened(ids: readonly string[], signal: AbortSignal) {
+    await readStockRows(client, ids, signal);
+    if (signal.aborted) return;
+    if (mounted) await reload(signal);
+    else await props.screen.refreshPage([], signal);
   }
 
   const commandButtons = stockCommands({
@@ -270,7 +276,25 @@ export function Stock(props: { screen: Screen }) {
           onChange: setSelected,
           selectAll: "page",
         }}
-        toolbarActions={<Show when={selectedRows().length === 0}>{commandButtons()}</Show>}
+        toolbarActions={
+          <>
+            <PostingButton
+              label="Open"
+              reason={client.holds("inventory.open") ? undefined : "You do not have permission for this command."}
+              onOpen={(trigger) =>
+                props.screen.showDialog(() => (
+                  <OpenDialog
+                    screen={props.screen}
+                    trigger={trigger}
+                    refresh={refreshOpened}
+                    lookups={() => lookups}
+                  />
+                ))
+              }
+            />
+            <Show when={selectedRows().length === 0}>{commandButtons()}</Show>
+          </>
+        }
         bulkActions={commandButtons()}
         renderCell={(cell) =>
           cell.column.id === "id" ? (

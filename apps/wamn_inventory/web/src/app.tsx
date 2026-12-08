@@ -8,7 +8,7 @@ import { createClient } from "./client";
 import { ResumePost } from "./commands";
 import { RecordPage, TransactionPage } from "./records";
 import { Stock } from "./stock";
-import { errorText, readStockRows, type PendingPost, type Screen } from "./data";
+import { errorText, readStockLookups, readStockRows, type PendingPost, type Screen } from "./data";
 import { savedPost } from "./saved-post";
 
 const pendingPostKey = "wamn-inventory:pending-post";
@@ -166,7 +166,8 @@ export function Inventory(props: {
           if (saved) {
             pendingPost = saved;
             postStored = true;
-            showDialog(() => <ResumePost saved={saved} screen={screen} refresh={refreshPage} />);
+            const lookups = path() === href("") ? stockLookups : undefined;
+            showDialog(() => <ResumePost saved={saved} screen={screen} refresh={refreshPage} lookups={lookups} />);
           }
           void client.loadPermissions();
         }
@@ -186,6 +187,8 @@ export function Inventory(props: {
     const page = route();
     return client.holds(page.type === "transaction" ? "inventory.transaction" : "inventory.current");
   };
+  const stockUser = createMemo(() => (route().type === "stock" && canRead() ? user() : undefined));
+  const stockLookups = createMemo(() => (stockUser() ? readStockLookups(client) : undefined));
 
   return (
     <Theme mode={mode()}>
@@ -239,7 +242,7 @@ export function Inventory(props: {
                                 {(page) => {
                                   switch (page.type) {
                                     case "stock":
-                                      return <Stock screen={screen} />;
+                                      return <Stock screen={screen} lookups={stockLookups()!} />;
                                     case "record":
                                       return <RecordPage screen={screen} id={page.id} />;
                                     case "transaction":

@@ -12,9 +12,17 @@ export type ReadName = {
 export type Query<Name extends ReadName> = [NonNullable<Data<Name>["query"]>] extends [never]
   ? Record<string, never>
   : NonNullable<Data<Name>["query"]>;
-export type Command = "inventory.move" | "inventory.status_change" | "inventory.merge";
+export type Command =
+  | "inventory.open"
+  | "inventory.adjust"
+  | "inventory.move"
+  | "inventory.status_change"
+  | "inventory.split"
+  | "inventory.merge";
 export type Posting<Name extends Command> = Omit<Data<Name>["body"][number]["value"], "idempotency_key">;
-export type PreparedPost = { operation: Command; item: Data<Command>["body"][number] };
+export type PreparedPost<Name extends Command = Command> = {
+  [Key in Name]: { operation: Key; item: Data<Key>["body"][number] };
+}[Name];
 
 export function message(outcome: Exclude<Outcome<unknown>, { status: "completed" }>): string {
   if (outcome.status === "uncertain") return outcome.reason;
@@ -106,9 +114,8 @@ export function createClient(transport: Transport, signedOut: () => void) {
     holds: (name: Operation) =>
       mine()?.admin === true || mine()?.permissions.includes(operations[name].reference) === true,
     value,
-    preparePost<Name extends Command>(name: Name, input: Posting<Name>, requestId: string): PreparedPost {
-      const item = requestItem(name, input, requestId) as PreparedPost["item"];
-      return { operation: name, item };
+    preparePost<Name extends Command>(name: Name, input: Posting<Name>, requestId: string): PreparedPost<Name> {
+      return { operation: name, item: requestItem(name, input, requestId) } as PreparedPost<Name>;
     },
     sendPost: (posting: PreparedPost, signal?: AbortSignal) => call(posting.operation, posting.item, signal),
   };

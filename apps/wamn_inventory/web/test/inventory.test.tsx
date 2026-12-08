@@ -4,12 +4,14 @@ import { Theme } from "@wfe/components";
 import { createSignal, flush } from "solid-js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Inventory } from "../src/app";
-import { createClient, type Operation } from "../src/client";
+import { createClient, type Operation, type Posting } from "../src/client";
 import { stockCommands } from "../src/commands";
 import { type StockRow, type StockStatus } from "../src/data";
 import { operations, type OperationTypes } from "../src/generated/operations";
+import { savedPost } from "../src/saved-post";
 
 type MoveResponse = OperationTypes["inventory.move"]["response"];
+type OpenResponse = OperationTypes["inventory.open"]["response"];
 
 const mount = "/project/wamn-inventory/";
 const signInPath = `/?${new URLSearchParams({ return_to: mount })}`;
@@ -21,6 +23,8 @@ const location = "00000000-0000-4000-8000-000000000004";
 const destination = "00000000-0000-4000-8000-000000000005";
 const item = "00000000-0000-4000-8000-000000000006";
 const user = "00000000-0000-4000-8000-000000000007";
+const revision = "00000000-0000-4000-8000-000000000008";
+const otherItem = "00000000-0000-4000-8000-000000000009";
 const moved = { location_id: destination, location_number: "A02", row_version: 5 };
 const status: StockStatus = {
   id: 1,
@@ -115,9 +119,17 @@ function start(
 
     switch (operation) {
       case "facility.query":
-        return success(page([{ id: facility, number: "WH01", name: "Main" }]));
+        return success(page([{ id: facility, number: "WH01", name: "Main", status_id: 1 }]));
+      case "facility_status.query":
+        return success(page([{ id: 1, code: "active" }, { id: 2, code: "inactive" }]));
       case "item.query":
         return success(page([{ id: item, number: "ITEM01", name: "Rivet" }]));
+      case "item_revision.query":
+        return success(page([{ id: revision, item_id: item, status_id: 1, revision: "R1" }]));
+      case "item_revision_status.query":
+        return success(page([{ id: 1, code: "active" }]));
+      case "inventory_type.query":
+        return success(page([{ id: 1, name: "Stock", composite: false }]));
       case "location.query":
         return success(
           page([
@@ -338,6 +350,260 @@ async function choose(element: HTMLElement, name: string) {
   fireEvent.click(await choices.findByRole("option", { name }));
   flush();
 }
+
+async function openInventory() {
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  return within(await screen.findByRole("dialog", { name: "Open" }));
+}
+
+const openLine = {
+  item_id: item,
+  item_revision_id: null,
+  location_id: location,
+  type_id: 1,
+  status_id: status.id,
+  quantity: "24.0100",
+} satisfies Posting<"inventory.open">["line"][number];
+
+async function fillOpenLine(line: ReturnType<typeof within>) {
+  await choose(line.getByLabelText("Item"), "ITEM01 · Rivet");
+  await choose(line.getByLabelText("Location"), "WH01 · A01");
+  await choose(line.getByLabelText("Type"), "Stock");
+  await choose(line.getByLabelText("Status"), status.name);
+  fireEvent.input(line.getByRole("textbox", { name: "Quantity" }), { target: { value: openLine.quantity } });
+  flush();
+}
+
+async function fillOpen(dialog: ReturnType<typeof within>) {
+  await choose(dialog.getByLabelText("Reason"), "Count review");
+  await fillOpenLine(dialog);
+}
+
+it("explains why Open is unavailable without permission", async () => {
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current");
+    if (operation === "inventory.current") return success({ rows: [] });
+  });
+  await expectDisabled(await screen.findByRole<HTMLButtonElement>("button", { name: "Open" }), /permission/i);
+});
+
+it("posts Open with decimal text and refreshes Stock with links to the new records", async () => {
+  const opened = stock(1, { quantity: openLine.quantity });
+  let posted: Call | undefined;
+  let refreshedById = false;
+  const itemCursors: (string | null)[] = [];
+  start((call) => {
+    const { operation, query } = call;
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.open");
+    if (operation === "item.query") {
+      const cursor = query.get("cursor");
+      itemCursors.push(cursor);
+      if (cursor) return success(page([{ id: item, number: "ITEM01", name: "Rivet" }]));
+      const items = Array.from({ length: 33 }, (_, index) => ({
+        id: `item-${index}`, number: `EXTRA${index}`, name: null,
+      }));
+      return success(page(items, "more-items"));
+    }
+    if (operation === "inventory.current") {
+      if (query.has("id")) refreshedById = query.get("id") === JSON.stringify(opened.id);
+      return success({ rows: posted ? [opened] : [] });
+    }
+    if (operation === "inventory.open") {
+      posted = call;
+      return success({ ...transaction, inventory: [opened] }, call.requestId);
+    }
+  });
+  const dialog = await openInventory();
+  await fillOpen(dialog);
+  const preview = within(dialog.getByRole("table", { name: "Posting preview" }));
+  expect(preview.getByRole("cell", { name: openLine.quantity })).toBeDefined();
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  const newRecord = await within(await dialog.findByRole("list", { name: "New inventory" })).findByRole("link", {
+    name: opened.id,
+  });
+  expect(newRecord.getAttribute("href")).toBe(`${mount}inventory/${opened.id}`);
+  expect(posted?.value).toMatchObject({ reason_id: 3, memo: null, line: [openLine], idempotency_key: posted?.requestId });
+  expect(posted?.value?.occurred_at).toEqual(expect.any(String));
+  expect(itemCursors).toEqual([null, JSON.stringify("more-items")]);
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  expect(refreshedById).toBe(true);
+  fireEvent.click(close);
+  const table = within(await screen.findByRole("table", { name: "Current stock" }));
+  expect(await table.findByRole("link", { name: opened.id })).toBeDefined();
+});
+
+it("clears the Open revision when its item changes", async () => {
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.open");
+    if (operation === "inventory.current") return success({ rows: [] });
+    if (operation === "item.query") return success(page([
+      { id: item, number: "ITEM01", name: "Rivet" },
+      { id: otherItem, number: "ITEM02", name: "Bolt" },
+    ]));
+  });
+  const dialog = await openInventory();
+  fireEvent.click(dialog.getByRole("button", { name: "Add line" }));
+  fireEvent.click(await dialog.findByRole("button", { name: "Remove line 2" }));
+  flush();
+  const itemField = dialog.getByLabelText("Item");
+  const revisionField = dialog.getByLabelText<HTMLButtonElement>("Revision");
+  await choose(itemField, "ITEM01 · Rivet");
+  await choose(revisionField, "R1");
+  await choose(itemField, "ITEM02 · Bolt");
+  expect(revisionField.disabled).toBe(true);
+  await choose(itemField, "ITEM01 · Rivet");
+  expect(revisionField.textContent).toBe("None");
+  expect(dialog.queryByRole("button", { name: "Remove line 1" })).toBeNull();
+});
+
+it("offers Open locations only in known active facilities", async () => {
+  let deliverFacilities!: (reply: Response) => void;
+  const facilityReply = new Promise<Response>((resolve) => { deliverFacilities = resolve; });
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.open");
+    if (operation === "inventory.current") return success({ rows: [] });
+    if (operation === "facility.query") return facilityReply;
+  });
+  const dialog = await openInventory();
+  const choices = await openChoices(dialog.getByLabelText("Location"));
+  expect(choices.queryByRole("option", { name: /A01|B01/ })).toBeNull();
+  deliverFacilities(success(page([
+    { id: facility, number: "WH01", name: "Main", status_id: 1 },
+    { id: otherFacility, number: "WH02", name: "Closed", status_id: 2 },
+  ])));
+  await choices.findByRole("option", { name: "WH01 · A01" });
+  expect(choices.queryByRole("option", { name: /B01/ })).toBeNull();
+});
+
+it.each([
+  { code: "check_violation", detail: { constraint: "inventory_id_check" }, notice: /inventory_id_check/ },
+  { code: "permission_denied", detail: { operation: operations["inventory.open"].reference }, notice: /may not do this/i },
+  { code: "uncertain", detail: {}, notice: /result is not known/i },
+] as const)("reports the Open $code outcome", async ({ code, detail, notice }) => {
+  const permissions = vi.fn(() => grants("inventory.current"))
+    .mockImplementationOnce(() => grants("inventory.current", "inventory.open"));
+  start(({ operation, requestId }) => {
+    if (operation === "permission.mine") return permissions();
+    if (operation === "inventory.current") return success({ rows: [] });
+    if (operation === "inventory.open") {
+      if (code === "uncertain") return new Response(null, { status: 502 });
+      const error = { code, detail } as Extract<OpenResponse[number], { error: unknown }>["error"];
+      return Response.json([{ request_id: requestId!, error }] satisfies OpenResponse);
+    }
+  });
+  const dialog = await openInventory();
+  await fillOpen(dialog);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  expect((await dialog.findByRole("alert")).textContent).toMatch(notice);
+  if (code === "uncertain") expect(dialog.getByRole("button", { name: "Send again" })).toBeDefined();
+  if (code === "permission_denied") {
+    const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+    await waitFor(() => expect(close.disabled).toBe(false));
+    fireEvent.click(close);
+    const open = await screen.findByRole("button", { name: "Open" });
+    await waitFor(() => expect(open.getAttribute("aria-disabled")).toBe("true"));
+  }
+});
+
+it.each([
+  { case: "a single line", field: "value.line[].quantity", addLine: false, row: "Lines 1" },
+  { case: "an indexed line", field: "value.line[1].quantity", addLine: true, row: "Lines 2" },
+  { case: "an unindexed line in a batch", field: "value.line[].quantity", addLine: true, row: undefined },
+] as const)("places the Open refusal for $case", async ({ field, addLine, row }) => {
+  start(({ operation, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.open");
+    if (operation === "inventory.current") return success({ rows: [] });
+    if (operation === "inventory.open") {
+      return Response.json([
+        { request_id: requestId!, error: { code: "invalid_input", detail: { field } } },
+      ] satisfies OpenResponse);
+    }
+  });
+  const dialog = await openInventory();
+  await fillOpen(dialog);
+  if (addLine) {
+    fireEvent.click(dialog.getByRole("button", { name: "Add line" }));
+    await fillOpenLine(within(await dialog.findByRole("group", { name: "Lines 2" })));
+  }
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  if (row) {
+    const line = dialog.getByRole("group", { name: row });
+    await within(line).findByText((text) => text.includes(field));
+    expect(dialog.queryByRole("alert")).toBeNull();
+  } else {
+    expect((await dialog.findByRole("alert")).textContent).toContain(field);
+    for (const line of dialog.getAllByRole("group", { name: /^Lines \d+$/ })) {
+      expect(within(line).queryByText((text) => text.includes(field))).toBeNull();
+    }
+  }
+});
+
+it("restores the same Open posting after sign-in", async () => {
+  const replaceLocation = vi.fn();
+  const writes: Call[] = [];
+  function reply(call: Call) {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.open");
+    if (call.operation === "inventory.current") return success({ rows: [] });
+    if (call.operation === "inventory.open") {
+      writes.push(call);
+      if (writes.length === 2) return new Response(null, { status: 401 });
+      return new Response(null, { status: 502 });
+    }
+  }
+  const visit = start(reply, "", { replaceLocation });
+  const dialog = await openInventory();
+  await fillOpen(dialog);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  fireEvent.click(await dialog.findByRole("button", { name: "Send again" }));
+  await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith(signInPath));
+  visit.unmount();
+
+  start(reply);
+  const restored = within(await screen.findByRole("dialog", { name: "Open" }));
+  const preview = within(restored.getByRole("table", { name: "Posting preview" }));
+  expect(preview.getByRole("cell", { name: openLine.quantity })).toBeDefined();
+  const retry = await restored.findByRole<HTMLButtonElement>("button", { name: "Send again" });
+  await waitFor(() => expect(retry.disabled).toBe(false));
+  fireEvent.click(retry);
+  await waitFor(() => expect(writes[2]?.body).toBe(writes[0]?.body));
+});
+
+const savedRow = stock(1);
+const savedHeader = { reason_id: 3, occurred_at: "2026-12-07T12:00:00.000Z", memo: null };
+const savedSelection = { inventory_id: savedRow.id, expected_row_version: savedRow.row_version };
+const savedCommands = [
+  {
+    operation: "inventory.open",
+    rows: [],
+    value: { ...savedHeader, line: [openLine] },
+    malformed: { ...savedHeader, line: [{ ...openLine, quantity: 24 }] },
+  },
+  {
+    operation: "inventory.adjust",
+    rows: [savedRow],
+    value: { ...savedHeader, line: [{ ...savedSelection, target_quantity: "0.00" }] },
+    malformed: { ...savedHeader, line: [{ ...savedSelection, expected_row_version: "4", target_quantity: "0.00" }] },
+  },
+  {
+    operation: "inventory.split",
+    rows: [savedRow],
+    value: { ...savedHeader, ...savedSelection, split_quantity: "1.00" },
+    malformed: { ...savedHeader, ...savedSelection, inventory_id: "INV2", split_quantity: "1.00" },
+  },
+] as const;
+
+it.each(savedCommands)("accepts complete saved $operation requests and drops malformed ones", ({ operation, rows, value, malformed }) => {
+  const entry = (body: object) => ({
+    userId: user,
+    mount,
+    rows,
+    posting: { operation, item: { request_id: user, value: { ...body, idempotency_key: user } } },
+  });
+  const saved = entry(value);
+  expect(savedPost(saved, user, mount)?.posting).toEqual(saved.posting);
+  expect(savedPost(entry(malformed), user, mount)).toBeUndefined();
+});
 
 async function openMove(row: StockRow) {
   await select(row);
