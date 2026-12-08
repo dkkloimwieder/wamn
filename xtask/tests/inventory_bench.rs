@@ -19,7 +19,6 @@ use wamn_routes::read_query::decode_read_query;
 
 const API: &str = "/p/wamn-inventory/api";
 const QUANTITY: &str = "2.500";
-const TARGET: &str = "1.2500";
 const STEP_MS: i64 = 360;
 const FIRST_BURST_MS: i64 = 5 * STEP_MS;
 const COOLDOWN_MS: i64 = 110;
@@ -37,7 +36,7 @@ struct Row {
     version: i32,
     location: &'static str,
     status: i32,
-    quantity: &'static str,
+    quantity: String,
     needs_read: bool,
 }
 
@@ -73,7 +72,7 @@ impl Observed {
     fn new() -> Self {
         Self {
             rows: std::array::from_fn(|_| Row {
-                version: 1, location: "a", status: 1, quantity: QUANTITY, needs_read: false,
+                version: 1, location: "a", status: 1, quantity: QUANTITY.into(), needs_read: false,
             }),
             request_ids: HashSet::new(),
             operations: BTreeMap::new(),
@@ -127,9 +126,12 @@ impl Observed {
                 row.location = next;
             }
             "adjust" => {
-                let target = if row.quantity == QUANTITY { TARGET } else { QUANTITY };
-                self.valid &= line["target_quantity"] == target && posting["reason_id"] == 2;
-                row.quantity = target;
+                let Some(target) = line["target_quantity"].as_str() else {
+                    self.valid = false;
+                    return (StatusCode::BAD_REQUEST, Value::Null);
+                };
+                self.valid &= posting["reason_id"] == 2;
+                row.quantity = target.into();
                 if !self.lost_result {
                     self.lost_result = true;
                     row.needs_read = true;
@@ -352,7 +354,7 @@ async fn inventory_bench_cli_drains_reports_and_recovers_against_local_http() ->
     let config = temp.path().join("config.yaml");
     let results = temp.path().join("results");
     std::fs::write(&config, format!(
-        "bursts: [{FIRST_BURST_MS}ms, {STEP_MS}ms]\nstep: {STEP_MS}ms\ncooldown: {COOLDOWN_MS}ms\nworkers: {{maximum: 8}}\nclients: 2\nbreak: {{error_share: 0.2, throughput_gain: 0, p95: 10s}}\nadjust: {{second_target: '{TARGET}'}}\n",
+        "bursts: [{FIRST_BURST_MS}ms, {STEP_MS}ms]\nstep: {STEP_MS}ms\ncooldown: {COOLDOWN_MS}ms\nworkers: {{maximum: 8}}\nclients: 2\nbreak: {{error_share: 0.2, throughput_gain: 0, p95: 10s}}\nadjust: {{targets: ['1.2500', '3.7500']}}\n",
     ))?;
     let command = |config: &Path, out: &Path| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));

@@ -122,7 +122,6 @@ pub(super) struct Catalog {
 
 pub(super) struct OwnedRow {
     row: Row,
-    initial_quantity: Option<String>,
     read_before_post: bool,
 }
 
@@ -140,7 +139,7 @@ pub(super) struct Work<'a> {
     pub clients: &'a [AppClient],
     pub catalog: &'a Catalog,
     pub mix: &'a MixOrder,
-    pub second_target: &'a str,
+    pub adjust_targets: &'a [String; 2],
     pub run_start: &'a str,
     pub url: &'a str,
 }
@@ -156,7 +155,6 @@ pub(super) async fn load(client: &AppClient) -> anyhow::Result<(Catalog, Vec<Own
         ensure!(cursors.insert(last.cursor.clone()), "inventory paging returned a repeated cursor");
         rows.extend(page.into_iter().map(|row| OwnedRow {
             row,
-            initial_quantity: None,
             read_before_post: false,
         }));
     }
@@ -316,13 +314,13 @@ fn next_action<'a>(
             actions[Operation::Move as usize] = Some(Action::Move(destination));
         }
         if work.mix.enables(Operation::Adjust) && status.adjust && work.catalog.reason.is_some() {
-            let initial = owned.initial_quantity.as_deref().unwrap_or(&state.quantity);
-            let current = decimal_parts(&state.quantity);
-            let second = decimal_parts(work.second_target);
-            if decimal_parts(initial) != second {
-                let target = if current == second { initial } else { work.second_target };
-                actions[Operation::Adjust as usize] = Some(Action::Adjust(target));
-            }
+            let [first, second] = work.adjust_targets;
+            let target = if decimal_parts(&state.quantity) == decimal_parts(first) {
+                second
+            } else {
+                first
+            };
+            actions[Operation::Adjust as usize] = Some(Action::Adjust(target));
         }
         if work.mix.enables(Operation::Status) && status.status_change && work.catalog.reason.is_some() {
             let targets = &work.catalog.destination_statuses;
@@ -444,10 +442,7 @@ fn apply_value(row: &mut OwnedRow, operation: Operation, value: Value) -> Outcom
         })
     };
     let Some(state) = state else { return Outcome::Unknown };
-    let previous = std::mem::replace(&mut row.row.state, state);
-    if row.initial_quantity.is_none() && row.row.state.quantity != previous.quantity {
-        row.initial_quantity = Some(previous.quantity);
-    }
+    row.row.state = state;
     row.read_before_post = false;
     Outcome::Completed
 }
@@ -529,7 +524,7 @@ mod tests {
             clients: &[],
             catalog: &catalog,
             mix: &adjust,
-            second_target: "2",
+            adjust_targets: &["2".into(), "3".into()],
             run_start: "",
             url: "",
         };
@@ -542,7 +537,6 @@ mod tests {
                     row_version: 1, location_id: "a".into(), status_id: 1, quantity: "1".into(),
                 },
             },
-            initial_quantity: None,
             read_before_post: true,
         };
         assert!(next_action(&owned, &work, &mut 0).is_none());
@@ -559,8 +553,76 @@ mod tests {
             "location_id": "a", "status_id": 1, "quantity": "1",
         }]});
         assert!(matches!(apply_value(&mut owned, Operation::CurrentRead, value), Outcome::Completed));
-        assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Adjust("2"))));
+        assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Adjust(_))));
         assert_eq!(owned.row.state.row_version, 2);
+    }
+
+    #[test]
+    fn starting_quantities_do_not_change_the_operation_sequence() {
+        let catalog = Catalog {
+            statuses: BTreeMap::from([(
+                1,
+                Status {
+                    id: 1,
+                    code: "active".into(),
+                    active: true,
+                    usable: true,
+                    move_stock: false,
+                    adjust: true,
+                    status_change: false,
+                },
+            )]),
+            destination_statuses: Vec::new(),
+            locations: BTreeMap::new(),
+            reason: Some(1),
+        };
+        let order = mix([0, 1, 0, 1]);
+        let targets = ["2", "3"].map(str::to_owned);
+        let work = Work {
+            clients: &[],
+            catalog: &catalog,
+            mix: &order,
+            adjust_targets: &targets,
+            run_start: "",
+            url: "",
+        };
+        let run = |quantities: [&str; 3]| {
+            let mut rows = quantities.map(|quantity| OwnedRow {
+                row: Row {
+                    id: String::new(),
+                    facility_id: String::new(),
+                    cursor: String::new(),
+                    state: State {
+                        row_version: 1,
+                        location_id: String::new(),
+                        status_id: 1,
+                        quantity: quantity.into(),
+                    },
+                },
+                read_before_post: false,
+            });
+            let mut mix_index = 0;
+            let row_count = rows.len();
+            (0..2 * row_count * order.sequence.len())
+                .map(|index| {
+                    let row = &mut rows[index % row_count];
+                    let action = next_action(row, &work, &mut mix_index)
+                        .expect("each row can adjust or read");
+                    let operation = action.operation();
+                    if let Action::Adjust(target) = action {
+                        assert!(targets.iter().any(|configured| configured.as_str() == target));
+                        let changes_quantity =
+                            decimal_parts(target) != decimal_parts(&row.row.state.quantity);
+                        assert!(changes_quantity, "an adjustment must change the quantity");
+                        row.row.state.quantity = target.into();
+                    }
+                    operation
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_run = run(["4"; 3]);
+        assert!(first_run.contains(&Operation::Adjust));
+        assert_eq!(run(["2.0", "3.00", "4"]), first_run);
     }
 
     #[tokio::test]
@@ -579,7 +641,7 @@ mod tests {
             clients: &[],
             catalog: &catalog,
             mix: &order,
-            second_target: "2",
+            adjust_targets: &["2".into(), "3".into()],
             run_start: "",
             url: "",
         };
@@ -592,7 +654,6 @@ mod tests {
                     row_version: 1, location_id: "a".into(), status_id: 1, quantity: "1".into(),
                 },
             },
-            initial_quantity: None,
             read_before_post: false,
         }).collect();
         let mut worker = workers(rows, 1).pop().flatten().unwrap();

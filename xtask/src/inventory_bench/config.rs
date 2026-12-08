@@ -135,8 +135,8 @@ impl Serialize for Gain {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Adjust {
-    #[serde(deserialize_with = "field::second_target")]
-    pub second_target: String,
+    #[serde(deserialize_with = "field::targets")]
+    pub targets: [String; 2],
 }
 
 impl Default for Config {
@@ -180,7 +180,7 @@ impl Default for Break {
 
 impl Default for Adjust {
     fn default() -> Self {
-        Self { second_target: "1000".into() }
+        Self { targets: ["1000", "1001"].map(str::to_owned) }
     }
 }
 
@@ -209,18 +209,22 @@ pub(super) fn parse(input: &str) -> anyhow::Result<(Config, Timings)> {
     ensure!(config.stop.consecutive_steps > 0, "break.consecutive_steps must be positive");
     ensure!(config.stop.minimum_replies > 0, "break.minimum_replies must be positive");
 
-    let delta = canonical_numeric(&config.adjust.second_target);
-    ensure!(
-        delta.as_deref().is_some_and(|quantity| {
-            let (whole, fraction) = decimal_parts(quantity);
-            !whole.starts_with('-')
-                && (!whole.is_empty() || !fraction.is_empty())
-                && quantity.split_once('.').map_or(quantity.len() <= 131_072, |(whole, fraction)| {
-                    whole.len() <= 131_072 && fraction.len() <= 16_383
-                })
-        }),
-        "adjust.second_target must be positive decimal text that fits PostgreSQL numeric"
-    );
+    for (index, target) in config.adjust.targets.iter().enumerate() {
+        let quantity = canonical_numeric(target);
+        ensure!(
+            quantity.as_deref().is_some_and(|quantity| {
+                let (whole, fraction) = decimal_parts(quantity);
+                !whole.starts_with('-')
+                    && (!whole.is_empty() || !fraction.is_empty())
+                    && quantity.split_once('.').map_or(quantity.len() <= 131_072, |(whole, fraction)| {
+                        whole.len() <= 131_072 && fraction.len() <= 16_383
+                    })
+            }),
+            "adjust.targets[{index}] must be positive decimal text that fits PostgreSQL numeric"
+        );
+    }
+    let [first, second] = &config.adjust.targets;
+    ensure!(decimal_parts(first) != decimal_parts(second), "adjust.targets must differ");
 
     ensure!(!config.bursts.is_empty(), "bursts must contain at least one duration");
     let timings = Timings {
@@ -289,7 +293,7 @@ mod field {
     named!(p95, "break.p95", String);
     named!(consecutive_steps, "break.consecutive_steps", usize);
     named!(minimum_replies, "break.minimum_replies", usize);
-    named!(second_target, "adjust.second_target", String);
+    named!(targets, "adjust.targets", [String; 2]);
 
     macro_rules! mapping {
         ($function:ident, $field:literal, $type:ty) => {

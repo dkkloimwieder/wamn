@@ -117,7 +117,7 @@ The [long configuration](bench/long.yaml) adds a fourth burst of 600 s to the de
 | `break.p95` | `2s` | A step can trigger a hold above this 95th-percentile latency. |
 | `break.consecutive_steps` | `2` | Number of consecutive steps that must trigger a hold. |
 | `break.minimum_replies` | `20` | Steps with fewer HTTP replies reset the consecutive count. Every HTTP status counts. Transport errors still count toward the error share. |
-| `adjust.second_target` | `"1000"` | Positive decimal text. Adjustments alternate between this quantity and the row's starting quantity. |
+| `adjust.targets` | `["1000", "1001"]` | Two distinct positive decimals as text. An adjustment uses the second target if the row holds the first. Otherwise, it uses the first. |
 
 The mix weights must sum to 1,000 or less. Each worker owns its rows and waits for a reply before it sends another request. The worker runs the mix in a fixed order and skips commands the row cannot accept. After a stale or unknown result, the worker waits for the mix to reach a current read. A successful read lets the worker post to that row again.
 

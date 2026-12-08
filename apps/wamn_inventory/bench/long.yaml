@@ -18,4 +18,4 @@ break:
   consecutive_steps: 2
   minimum_replies: 20
 adjust:
-  second_target: "1000"
+  targets: ["1000", "1001"]

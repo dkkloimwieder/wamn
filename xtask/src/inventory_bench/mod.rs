@@ -129,7 +129,7 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
         clients: &clients,
         catalog: &catalog,
         mix: &mix,
-        second_target: &config.adjust.second_target,
+        adjust_targets: &config.adjust.targets,
         run_start: &run_start,
         url: url.as_str().trim_end_matches('/'),
     };
