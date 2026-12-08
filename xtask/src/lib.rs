@@ -1,6 +1,7 @@
 //! Repository tasks and platform publication.
 
 mod example_data;
+mod inventory_bench;
 mod inventory_example_data;
 mod journey_cluster;
 #[path = "../../tests/journey-tests/support/cluster.rs"]
@@ -39,6 +40,8 @@ enum Task {
     NetsuiteLive(netsuite::Args),
     /// Load example data into a deployed inventory app.
     InventoryExampleData(inventory_example_data::Args),
+    /// Measure inventory reads and single-row postings.
+    InventoryBench(inventory_bench::Args),
     /// Load example data into a deployed issue tracker.
     TrackerExampleData(tracker_example_data::Args),
     /// Build application fixtures and print the paths that tests need.
@@ -89,6 +92,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         Task::Supervise { command } => std::process::exit(process::supervise(&command).await?),
         Task::NetsuiteLive(args) => netsuite::run(&args).await,
         Task::InventoryExampleData(args) => inventory_example_data::run(&args).await,
+        Task::InventoryBench(args) => inventory_bench::run(&args).await,
         Task::TrackerExampleData(args) => tracker_example_data::run(&args).await,
         Task::PrepareTests => prepare_tests::run(&root).await,
         Task::BuildPreviousInventory { package, timestamp } => {
