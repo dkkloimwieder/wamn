@@ -39,7 +39,7 @@ export function RecordPage(props: { id: string; screen: Screen }) {
     single: true,
     async refresh(ids, signal) {
       const refreshed = await readStockRows(client, ids, signal);
-      if (!signal.aborted) setUpdated(refreshed);
+      if (!signal.aborted) setUpdated(refreshed.filter((row) => row.id === props.id));
     },
   });
   const [tab, setTab] = createSignal("history");

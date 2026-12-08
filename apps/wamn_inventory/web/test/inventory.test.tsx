@@ -467,7 +467,7 @@ it("offers Open locations only in known active facilities", async () => {
   });
   const dialog = await openInventory();
   const choices = await openChoices(dialog.getByLabelText("Location"));
-  expect(choices.queryByRole("option", { name: /A01|B01/ })).toBeNull();
+  expect(choices.getAllByRole("option")).toEqual([choices.getByRole("option", { name: "Select a location" })]);
   deliverFacilities(success(page([
     { id: facility, number: "WH01", name: "Main", status_id: 1 },
     { id: otherFacility, number: "WH02", name: "Closed", status_id: 2 },
@@ -530,7 +530,9 @@ it.each([
   if (row) {
     const line = dialog.getByRole("group", { name: row });
     await within(line).findByText((text) => text.includes(field));
-    expect(dialog.queryByRole("alert")).toBeNull();
+    for (const copy of dialog.getAllByText((text) => text.includes(field))) {
+      expect(line.contains(copy)).toBe(true);
+    }
   } else {
     expect((await dialog.findByRole("alert")).textContent).toContain(field);
     for (const line of dialog.getAllByRole("group", { name: /^Lines \d+$/ })) {
@@ -603,6 +605,355 @@ it.each(savedCommands)("accepts complete saved $operation requests and drops mal
   const saved = entry(value);
   expect(savedPost(saved, user, mount)?.posting).toEqual(saved.posting);
   expect(savedPost(entry(malformed), user, mount)).toBeUndefined();
+});
+
+const quantityCommands = [
+  { label: "Adjust", name: "inventory.adjust", quantityLabel: "Target quantity" },
+  { label: "Split", name: "inventory.split", quantityLabel: "Split quantity" },
+] as const;
+
+type QuantityCommand = (typeof quantityCommands)[number];
+type QuantityResponse = OperationTypes[QuantityCommand["name"]]["response"];
+
+async function quantityDialog(label: QuantityCommand["label"]) {
+  const button = await screen.findByRole("button", { name: label });
+  await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
+  fireEvent.click(button);
+  return within(await screen.findByRole("dialog", { name: label }));
+}
+
+function enterQuantity(dialog: ReturnType<typeof within>, label: string, value: string) {
+  fireEvent.input(dialog.getByRole("textbox", { name: label }), { target: { value } });
+  flush();
+}
+
+async function fillQuantityDialog(dialog: ReturnType<typeof within>, command: QuantityCommand, value: string) {
+  if (command.name === "inventory.adjust") await choose(dialog.getByLabelText("Reason"), "Count review");
+  enterQuantity(dialog, command.quantityLabel, value);
+}
+
+it.each([
+  { permits: false, statusAllows: true, reason: /permission/i },
+  { permits: true, statusAllows: false, reason: /status.*does not allow/i },
+])("explains why Split is unavailable with permission $permits and status flag $statusAllows", async ({
+  permits, statusAllows, reason,
+}) => {
+  await buttons([stock(1)], [{ ...status, split: statusAllows }], permits);
+  await expectDisabled(screen.getByRole<HTMLButtonElement>("button", { name: "Split" }), reason);
+});
+
+it("offers Split on Stock only while one record is selected", async () => {
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.split");
+    if (operation === "inventory.current") return success({ rows: same });
+  });
+  await screen.findByRole("link", { name: same[0]!.id });
+  expect(screen.queryByRole("button", { name: "Split" })).toBeNull();
+  await select(same[0]!);
+  expect(screen.getByRole("button", { name: "Split" }).getAttribute("aria-disabled")).toBeNull();
+  await select(same[1]!);
+  expect(screen.queryByRole("button", { name: "Split" })).toBeNull();
+});
+
+it("posts each Adjust target with its loaded record and version and previews zero as entered", async () => {
+  const lines = [
+    { loaded: stock(1, { row_version: 7 }), target: "0.00", refreshed: "0.0000" },
+    { loaded: stock(2, { quantity: "15.1400", row_version: 3 }), target: "21.0300", refreshed: "21.030000" },
+  ];
+  const updated = lines.map(({ loaded, refreshed }) => ({
+    ...loaded,
+    quantity: refreshed,
+    row_version: loaded.row_version + 1,
+  }));
+  let post: Call | undefined;
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.adjust");
+    if (call.operation === "inventory.current") {
+      const id = call.query.get("id");
+      return success({ rows: id ? updated.filter((row) => JSON.stringify(row.id) === id) : lines.map(({ loaded }) => loaded) });
+    }
+    if (call.operation === "inventory.adjust") {
+      post = call;
+      const inventory = updated.map((row, index) => ({ ...row, quantity: lines[index]!.target }));
+      return success({ ...transaction, inventory }, call.requestId);
+    }
+  });
+  for (const { loaded } of lines) await select(loaded);
+  const dialog = await quantityDialog("Adjust");
+  await choose(dialog.getByLabelText("Reason"), "Count review");
+  for (const [index, { target }] of lines.entries()) {
+    const line = within(dialog.getByRole("group", { name: `Lines ${index + 1}` }));
+    enterQuantity(line, "Target quantity", target);
+  }
+  const preview = within(dialog.getByRole("table", { name: "Posting preview" }));
+  expect(preview.getByRole("cell", { name: "0.00" })).toBeDefined();
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  const transactionLink = await dialog.findByRole("link", { name: transaction.transaction_number });
+  expect(transactionLink.getAttribute("href")).toBe(`${mount}transaction/${transaction.transaction_id}`);
+  expect(post?.value).toMatchObject({
+    reason_id: 3,
+    idempotency_key: post?.requestId,
+  });
+  expect(post?.value?.line).toEqual(lines.map(({ loaded, target }) => ({
+    inventory_id: loaded.id,
+    expected_row_version: loaded.row_version,
+    target_quantity: target,
+  })));
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  const table = within(await screen.findByRole("table", { name: "Current stock" }));
+  for (const { loaded, refreshed } of lines) {
+    const row = (await table.findByRole("link", { name: loaded.id })).closest("tr")!;
+    expect(within(row).getByRole("cell", { name: refreshed })).toBeDefined();
+  }
+});
+
+it("allows removing an Adjust line only while more than one remains", async () => {
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.adjust");
+    if (operation === "inventory.current") return success({ rows: same });
+  });
+  for (const row of same) await select(row);
+  const dialog = await quantityDialog("Adjust");
+  expect(dialog.queryByRole("button", { name: "Add line" })).toBeNull();
+  fireEvent.click(dialog.getByRole("button", { name: "Remove line 2" }));
+  flush();
+  expect(dialog.queryByRole("group", { name: "Lines 2" })).toBeNull();
+  expect(dialog.queryByRole("button", { name: /Remove line/ })).toBeNull();
+});
+
+it("requires a reason before submitting Adjust", async () => {
+  const row = stock(1);
+  const post = vi.fn(() => new Response(null, { status: 502 }));
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.adjust");
+    if (operation === "inventory.current") return success({ rows: [row] });
+    if (operation === "inventory.adjust") return post();
+  }, `inventory/${row.id}`);
+  const dialog = await quantityDialog("Adjust");
+  enterQuantity(dialog, "Target quantity", "10.00");
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  expect(await dialog.findByText("Select a reason.")).toBeDefined();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("shows each Adjust line's inventory number and current quantity with unit as read-only", async () => {
+  const rows = [stock(1), stock(2, { quantity: "10.2300", uom_code: "KG" })];
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.adjust");
+    if (operation === "inventory.current") return success({ rows });
+  });
+  for (const row of rows) await select(row);
+  const dialog = await quantityDialog("Adjust");
+  for (const [index, row] of rows.entries()) {
+    const line = within(dialog.getByRole("group", { name: `Lines ${index + 1}` }));
+    expect(line.getByText(row.id)).toBeDefined();
+    expect(line.getByText(`${row.quantity} ${row.uom_code}`)).toBeDefined();
+    expect(line.queryByRole("textbox", { name: "Inventory number" })).toBeNull();
+    expect(line.queryByRole("textbox", { name: "Quantity now" })).toBeNull();
+  }
+});
+
+it("posts Split with decimal text, links the new record, and refreshes the source record", async () => {
+  const loaded = stock(2, { row_version: 6 });
+  const changed = { ...loaded, quantity: "40.6000", row_version: 7 };
+  const opened = stock(1, { quantity: "2.0300" });
+  let post: Call | undefined;
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.split");
+    if (call.operation === "inventory.current") {
+      const id = call.query.get("id");
+      if (id === JSON.stringify(loaded.id)) return success({ rows: [post ? changed : loaded] });
+      return success({ rows: id === JSON.stringify(opened.id) && post ? [opened] : [] });
+    }
+    if (call.operation === "inventory.split") {
+      post = call;
+      return success({ ...transaction, inventory: [opened, { ...changed, quantity: "40.6" }] }, call.requestId);
+    }
+  }, `inventory/${loaded.id}`);
+  const dialog = await quantityDialog("Split");
+  enterQuantity(dialog, "Split quantity", opened.quantity);
+  const preview = within(dialog.getByRole("table", { name: "Posting preview" }));
+  expect(preview.getByRole("cell", { name: `a new record receives ${opened.quantity} ${opened.uom_code}` })).toBeDefined();
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  const transactionLink = await dialog.findByRole("link", { name: transaction.transaction_number });
+  expect(transactionLink.getAttribute("href")).toBe(`${mount}transaction/${transaction.transaction_id}`);
+  const newRecords = within(await dialog.findByRole("list", { name: "New inventory" }));
+  expect(newRecords.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+    `${mount}inventory/${opened.id}`,
+  ]);
+  expect(post?.value).toMatchObject({
+    inventory_id: loaded.id,
+    expected_row_version: loaded.row_version,
+    split_quantity: opened.quantity,
+    reason_id: null,
+    idempotency_key: post?.requestId,
+  });
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  expect(await screen.findByText(`${changed.quantity} ${changed.uom_code}`)).toBeDefined();
+});
+
+it("reloads Stock after Split creates a record", async () => {
+  const loaded = stock(1);
+  const changed = { ...loaded, quantity: "40.6300", row_version: 5 };
+  const opened = stock(2, { quantity: "2.0000" });
+  let posted = false;
+  start(({ operation, query, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.split");
+    if (operation === "inventory.current") {
+      const id = query.get("id");
+      const rows = posted ? [changed, opened] : [loaded];
+      return success({ rows: id ? rows.filter((row) => JSON.stringify(row.id) === id) : rows });
+    }
+    if (operation === "inventory.split") {
+      posted = true;
+      return success({ ...transaction, inventory: [changed, opened] }, requestId);
+    }
+  });
+  await select(loaded);
+  const dialog = await quantityDialog("Split");
+  enterQuantity(dialog, "Split quantity", opened.quantity);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await dialog.findByRole("list", { name: "New inventory" });
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  const table = within(await screen.findByRole("table", { name: "Current stock" }));
+  expect(await table.findByRole("link", { name: opened.id })).toBeDefined();
+  expect(table.getByRole("link", { name: loaded.id })).toBeDefined();
+});
+
+it("shows the Split quantity refusal on the field and posts the corrected quantity", async () => {
+  const row = stock(1);
+  const opened = stock(2, { quantity: "2.0000" });
+  const changed = { ...row, quantity: "40.6300", row_version: 5 };
+  const writes: Call[] = [];
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.split");
+    if (call.operation === "inventory.current") {
+      const id = call.query.get("id");
+      const rows = writes.length > 1 ? [changed, opened] : [row];
+      return success({ rows: rows.filter((record) => JSON.stringify(record.id) === id) });
+    }
+    if (call.operation === "inventory.split") {
+      writes.push(call);
+      if (call.value?.split_quantity === row.quantity) {
+        return Response.json([{
+          request_id: call.requestId!,
+          error: { code: "invalid_input", detail: { field: "value.split_quantity" } },
+        }] satisfies QuantityResponse);
+      }
+      return success({ ...transaction, inventory: [changed, opened] }, call.requestId);
+    }
+  }, `inventory/${row.id}`);
+  const dialog = await quantityDialog("Split");
+  enterQuantity(dialog, "Split quantity", row.quantity);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await dialog.findByRole("textbox", { name: "Split quantity", description: /value\.split_quantity/ });
+  enterQuantity(dialog, "Split quantity", opened.quantity);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await dialog.findByRole("list", { name: "New inventory" });
+  expect(writes.map(({ value }) => value?.split_quantity)).toEqual([row.quantity, opened.quantity]);
+});
+
+const quantityOutcomes = [
+  { code: "stale_revision", notice: /changed since you loaded it/i },
+  { code: "check_violation", notice: /inv_trx_number_check/ },
+  { code: "permission_denied", notice: /may not do this/i },
+  { code: "uncertain", notice: /result is not known/i },
+] as const;
+
+it.each(quantityCommands.flatMap((command) =>
+  quantityOutcomes.map((outcome) => ({ command, ...outcome })),
+))("reports the $command.label $code outcome", async ({ command, code, notice }) => {
+  const row = stock(1);
+  const refreshed = { ...row, quantity: "43.2700", row_version: 5 };
+  let current = row;
+  start(({ operation, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", command.name);
+    if (operation === "inventory.current") return success({ rows: [current] });
+    if (operation !== command.name) return;
+    if (code === "uncertain") return new Response(null, { status: 502 });
+    if (code === "stale_revision") current = refreshed;
+    const error = code === "stale_revision"
+      ? { code, detail: { id: row.id, expected_row_version: row.row_version, observed_row_version: refreshed.row_version } }
+      : code === "check_violation"
+        ? { code, detail: { constraint: "inv_trx_number_check" } }
+        : { code, detail: { operation: operations[command.name].reference } };
+    return Response.json([{ request_id: requestId!, error }] satisfies QuantityResponse);
+  }, `inventory/${row.id}`);
+  const dialog = await quantityDialog(command.label);
+  await fillQuantityDialog(dialog, command, "2.00");
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  if (code === "stale_revision" && command.name === "inventory.adjust") {
+    const line = within(dialog.getByRole("group", { name: "Lines 1" }));
+    expect(await line.findByText(notice)).toBeDefined();
+  } else {
+    expect((await dialog.findByRole("alert")).textContent).toMatch(notice);
+  }
+  if (code === "stale_revision") {
+    fireEvent.click(await dialog.findByRole("button", { name: "Reload" }));
+    expect(await screen.findByText(`${refreshed.quantity} ${refreshed.uom_code}`)).toBeDefined();
+  }
+  if (code === "uncertain") expect(dialog.getByRole("button", { name: "Send again" })).toBeDefined();
+});
+
+it("puts an Adjust line refusal on the submitted row", async () => {
+  const field = "value.line[].inventory_id";
+  start(({ operation, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.adjust");
+    if (operation === "inventory.current") return success({ rows: same });
+    if (operation === "inventory.adjust") {
+      return Response.json([
+        { request_id: requestId!, error: { code: "invalid_input", detail: { field } } },
+      ] satisfies QuantityResponse);
+    }
+  });
+  for (const row of same) await select(row);
+  const dialog = await quantityDialog("Adjust");
+  fireEvent.click(dialog.getByRole("button", { name: "Remove line 1" }));
+  flush();
+  await choose(dialog.getByLabelText("Reason"), "Count review");
+  enterQuantity(dialog, "Target quantity", "24.0100");
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  const line = dialog.getByRole("group", { name: "Lines 1" });
+  const matches = (text: string) => text.includes(field);
+  await within(line).findByText(matches);
+  expect(within(line).getByText(same[1]!.id)).toBeDefined();
+  for (const copy of dialog.getAllByText(matches)) expect(line.contains(copy)).toBe(true);
+});
+
+it.each(quantityCommands)("restores the same $label posting after sign-in", async (command) => {
+  const row = stock(1);
+  const path = `inventory/${row.id}`;
+  const replaceLocation = vi.fn();
+  const writes: Call[] = [];
+  function reply(call: Call) {
+    if (call.operation === "permission.mine") return grants("inventory.current", command.name);
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation !== command.name) return;
+    writes.push(call);
+    return new Response(null, { status: writes.length === 2 ? 401 : 502 });
+  }
+  const visit = start(reply, path, { replaceLocation });
+  const dialog = await quantityDialog(command.label);
+  await fillQuantityDialog(dialog, command, "2.00");
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  fireEvent.click(await dialog.findByRole("button", { name: "Send again" }));
+  const returnTo = `/?${new URLSearchParams({ return_to: mount + path })}`;
+  await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith(returnTo));
+  visit.unmount();
+
+  start(reply, path);
+  const restored = within(await screen.findByRole("dialog", { name: command.label }));
+  expect(restored.getByRole<HTMLInputElement>("textbox", { name: command.quantityLabel }).value).toBe("2.00");
+  const retry = await restored.findByRole<HTMLButtonElement>("button", { name: "Send again" });
+  await waitFor(() => expect(retry.disabled).toBe(false));
+  fireEvent.click(retry);
+  await waitFor(() => expect(writes[2]?.body).toBe(writes[0]?.body));
 });
 
 async function openMove(row: StockRow) {

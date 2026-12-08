@@ -40,6 +40,36 @@ export function PostingButton(props: {
 type HeaderDraft = { reason: string; time: string; memo: string };
 type PostResult = Result<Command>;
 export type PostingRefusal = Extract<Outcome<PostResult>, { status: "refused" }>;
+const staleRevisionMessage = "changed since you loaded it";
+
+function refusalDetail(refusal: PostingRefusal) {
+  const envelope = refusal.detail;
+  const detail = envelope && typeof envelope === "object" && "detail" in envelope ? envelope.detail : envelope;
+  return detail && typeof detail === "object" ? detail : undefined;
+}
+
+export function refusedField(refusal: PostingRefusal) {
+  if (refusal.code !== "invalid_input") return;
+  const detail = refusalDetail(refusal);
+  if (detail && "field" in detail && typeof detail.field === "string") return detail.field;
+}
+
+export function refusedLine(refusal: PostingRefusal, lines: readonly { key: string; inventory_id?: string }[]) {
+  if (refusal.code === "stale_revision") {
+    const detail = refusalDetail(refusal);
+    if (detail && "id" in detail && typeof detail.id === "string") {
+      return lines.find((line) => line.inventory_id === detail.id)?.key;
+    }
+  }
+  const field = refusedField(refusal);
+  if (!field) return;
+  const indexed = lines.find((_line, index) => {
+    const path = `value.line[${index}]`;
+    return field === path || field.startsWith(`${path}.`);
+  });
+  if (indexed) return indexed.key;
+  if (lines.length === 1 && field.startsWith("value.line[].")) return lines[0]!.key;
+}
 
 export function postingHeader(screen: Screen, needsReason: boolean, saved?: PreparedPost) {
   const { client } = screen;
@@ -112,6 +142,7 @@ export function createPosting(props: {
     props.saved ? { status: "uncertain", reason: "The result is not known" } : undefined,
   );
   const [retryRefusal, setRetryRefusal] = createSignal<string>();
+  const [refusedOnRow, setRefusedOnRow] = createSignal(false);
   const [refreshError, setRefreshError] = createSignal<string>();
   const [pending, setPending] = createSignal(false);
   const controller = new AbortController();
@@ -142,12 +173,15 @@ export function createPosting(props: {
     } else {
       if (result.status === "refused") {
         const key = refusedRow?.(result);
-        if (key !== undefined) rowError = { key, message: message(result) };
+        if (key !== undefined) {
+          rowError = { key, message: result.code === "stale_revision" ? staleRevisionMessage : message(result) };
+        }
         props.screen.rememberPost(undefined, result.code === "unauthenticated");
         submitted = undefined;
         requestId = crypto.randomUUID();
       }
-      setOutcome(rowError ? undefined : result);
+      setRefusedOnRow(!!rowError);
+      setOutcome(result);
     }
     if (result.status === "completed") {
       props.screen.rememberPost();
@@ -178,6 +212,7 @@ export function createPosting(props: {
     submitted = posting;
     rows = postedRows;
     props.screen.rememberPost({ posting, rows });
+    setRefusedOnRow(false);
     setOutcome(undefined);
     return run(() => send(refusedRow));
   }
@@ -203,6 +238,7 @@ export function createPosting(props: {
     locked,
     needsResolution,
     retryRefusal,
+    refusedOnRow,
     refreshError,
     reload,
     retry: () => void run(send),
@@ -216,10 +252,21 @@ export function PostingDialog(props: {
   trigger?: HTMLButtonElement;
   posting: ReturnType<typeof createPosting>;
   showRecords?: boolean;
+  sourceRecord?: string;
   children: JSX.Element;
 }) {
   const { client } = props.screen;
-  const { pending, outcome, retry, retryRefusal, refreshError, reload } = props.posting;
+  const { pending, outcome, retry, retryRefusal, refusedOnRow, refreshError, reload } = props.posting;
+  const staleOnRow = () => {
+    const result = outcome();
+    return refusedOnRow() && result?.status === "refused" && result.code === "stale_revision";
+  };
+  const newRecords = () => {
+    const result = outcome();
+    return props.showRecords && result?.status === "completed"
+      ? result.value.inventory.filter((row) => row.id !== props.sourceRecord)
+      : [];
+  };
   return (
     <Dialog
       open
@@ -238,7 +285,7 @@ export function PostingDialog(props: {
         >
           <Dialog.Title>{props.label}</Dialog.Title>
           {props.children}
-          <Show when={outcome()} keyed>
+          <Show when={!refusedOnRow() && outcome()} keyed>
             {(result) => (
               <InlineAlert
                 tone={result.status === "completed" ? "success" : "error"}
@@ -250,9 +297,9 @@ export function PostingDialog(props: {
                     <a href={props.screen.href(transactionPath(result.value.transaction_id))}>
                       {result.value.transaction_number}
                     </a>
-                    <Show when={props.showRecords && result.value.inventory.length}>
+                    <Show when={newRecords().length}>
                       <ul aria-label="New inventory">
-                        <For each={result.value.inventory}>
+                        <For each={newRecords()}>
                           {(row) => (
                             <li>
                               <a href={props.screen.href(inventoryPath(row.id))}>{row.id}</a>
@@ -272,7 +319,7 @@ export function PostingDialog(props: {
                   </>
                 ) : result.code === "stale_revision" ? (
                   <>
-                    changed since you loaded it{" "}
+                    {staleRevisionMessage}{" "}
                     <Button disabled={pending()} onClick={reload}>
                       Reload
                     </Button>
@@ -282,6 +329,11 @@ export function PostingDialog(props: {
                 )}
               </InlineAlert>
             )}
+          </Show>
+          <Show when={staleOnRow()}>
+            <Button disabled={pending()} onClick={reload}>
+              Reload
+            </Button>
           </Show>
           <Show when={props.screen.postSaveError()}>
             {(error) => (

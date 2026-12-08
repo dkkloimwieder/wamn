@@ -86,7 +86,7 @@ export function Stock(props: { screen: Screen; lookups: StockLookups }) {
     setSelected((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => present.has(id))));
   }
 
-  async function refreshOpened(ids: readonly string[], signal: AbortSignal) {
+  async function refreshCreated(ids: readonly string[], signal: AbortSignal) {
     await readStockRows(client, ids, signal);
     if (signal.aborted) return;
     if (mounted) await reload(signal);
@@ -98,6 +98,7 @@ export function Stock(props: { screen: Screen; lookups: StockLookups }) {
     rows: selectedRows,
     statuses: statuses.value,
     locations,
+    refreshCreated,
     async refresh(ids, signal) {
       const updated = new Map((await readStockRows(client, ids, signal)).map((row) => [row.id, row]));
       if (signal.aborted) return;
@@ -286,7 +287,7 @@ export function Stock(props: { screen: Screen; lookups: StockLookups }) {
                   <OpenDialog
                     screen={props.screen}
                     trigger={trigger}
-                    refresh={refreshOpened}
+                    refresh={refreshCreated}
                     lookups={() => lookups}
                   />
                 ))

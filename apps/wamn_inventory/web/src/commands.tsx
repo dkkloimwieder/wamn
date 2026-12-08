@@ -4,6 +4,7 @@ import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
 import type { Client, PreparedPost } from "./client";
 import { OpenDialog } from "./open-dialog";
+import { AdjustDialog, SplitDialog } from "./quantity-dialogs";
 import { createPosting, noChoice, postingHeader, PostingButton, PostingDialog, type RefreshStock } from "./posting-dialog";
 import {
   allRows,
@@ -25,9 +26,13 @@ const actions = [
   { name: "inventory.merge", label: "Merge", flag: "merge" },
 ] as const;
 type Action = (typeof actions)[number];
+const adjust = { name: "inventory.adjust", label: "Adjust", flag: "adjust" } as const;
+const split = { name: "inventory.split", label: "Split", flag: "split" } as const;
+const stockActions = [actions[0], actions[1], adjust, split, actions[2]];
+type StockAction = (typeof stockActions)[number];
 
 function commandReason(
-  action: Action,
+  action: StockAction,
   rows: readonly StockRow[],
   statuses: readonly StockStatus[] | undefined,
   holds: Client["holds"],
@@ -68,6 +73,7 @@ export function stockCommands(props: {
   statuses: () => readonly StockStatus[] | undefined;
   locations?: LocationRows;
   refresh: RefreshStock;
+  refreshCreated?: RefreshStock;
   single?: boolean;
 }) {
   let mounted = true;
@@ -77,7 +83,9 @@ export function stockCommands(props: {
   const refresh: RefreshStock = (ids, signal) => (mounted ? props.refresh : props.screen.refreshPage)(ids, signal);
   return () => (
     <div class="inventory-controls">
-      <For each={props.single ? actions.slice(0, 2) : actions}>
+      <For each={stockActions.filter((action) =>
+        action.name === "inventory.merge" ? !props.single : action.name !== "inventory.split" || props.rows().length === 1,
+      )}>
         {(action) => {
           const reason = createMemo(() =>
             commandReason(action, props.rows(), props.statuses(), props.screen.client.holds),
@@ -89,17 +97,37 @@ export function stockCommands(props: {
               onOpen={(trigger) => {
                 const rows = props.rows();
                 const statuses = props.statuses() ?? [];
-                props.screen.showDialog(() => (
-                  <CommandDialog
-                    action={action}
-                    rows={rows}
-                    trigger={trigger}
-                    screen={props.screen}
-                    statuses={statuses}
-                    locations={props.locations}
-                    refresh={refresh}
-                  />
-                ));
+                props.screen.showDialog(() => {
+                  if (action.name === "inventory.adjust") {
+                    return <AdjustDialog screen={props.screen} rows={rows} trigger={trigger} refresh={refresh} />;
+                  }
+                  if (action.name === "inventory.split") {
+                    const row = rows[0]!;
+                    return (
+                      <SplitDialog
+                        screen={props.screen}
+                        row={row}
+                        trigger={trigger}
+                        refresh={(ids, signal) =>
+                          props.refreshCreated && ids.some((id) => id !== row.id)
+                            ? props.refreshCreated(ids, signal)
+                            : refresh(ids, signal)
+                        }
+                      />
+                    );
+                  }
+                  return (
+                    <CommandDialog
+                      action={action}
+                      rows={rows}
+                      trigger={trigger}
+                      screen={props.screen}
+                      statuses={statuses}
+                      locations={props.locations}
+                      refresh={refresh}
+                    />
+                  );
+                });
               }}
             />
           );
@@ -122,7 +150,12 @@ export function ResumePost(props: {
   if (saved.operation === "inventory.open") {
     return <OpenDialog screen={props.screen} refresh={props.refresh} saved={saved} lookups={props.lookups} />;
   }
-  if (saved.operation === "inventory.adjust" || saved.operation === "inventory.split") return;
+  if (saved.operation === "inventory.adjust") {
+    return <AdjustDialog screen={props.screen} rows={props.saved.rows} refresh={props.refresh} saved={saved} />;
+  }
+  if (saved.operation === "inventory.split") {
+    return <SplitDialog screen={props.screen} row={props.saved.rows[0]!} refresh={props.refresh} saved={saved} />;
+  }
   const action = actions.find(({ name }) => name === saved.operation);
   if (!action) return;
   const statuses = action.flag === "status_change" ? stockStatuses(props.screen.client) : undefined;

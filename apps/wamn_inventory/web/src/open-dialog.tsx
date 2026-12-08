@@ -15,7 +15,7 @@ import {
   noChoice,
   postingHeader,
   PostingDialog,
-  type PostingRefusal,
+  refusedLine,
   type RefreshStock,
 } from "./posting-dialog";
 
@@ -46,21 +46,6 @@ function idChoice({ id, name }: { id: number; name: string }) {
 
 function labelFor(choices: readonly Choice[], value: string) {
   return choices.find((choice) => choice.value === value)?.label ?? (value === noChoice ? "—" : value);
-}
-
-function refusedLine(refusal: PostingRefusal, lines: readonly LineDraft[]) {
-  if (refusal.code !== "invalid_input") return;
-  const envelope = refusal.detail;
-  const detail = envelope && typeof envelope === "object" && "detail" in envelope ? envelope.detail : envelope;
-  if (!detail || typeof detail !== "object") return;
-  const field = "field" in detail ? detail.field : undefined;
-  if (typeof field !== "string") return;
-  const indexed = lines.find((_line, index) => {
-    const path = `value.line[${index}]`;
-    return field === path || field.startsWith(`${path}.`);
-  });
-  if (indexed) return indexed.key;
-  if (lines.length === 1 && field.startsWith("value.line[].")) return lines[0]!.key;
 }
 
 export function OpenDialog(props: {
