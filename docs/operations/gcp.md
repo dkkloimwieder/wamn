@@ -1124,6 +1124,111 @@ With the rule, a member stays Pending until a node without a member is ready. It
 The platform deploy that added the rule replaced one member at a time. Two members moved to the free nodes, and the third stayed on its node.
 From the first Pending sample to the first Ready sample, the three steps took 42 s, 51 s, and 27 s. Every 5 s sample showed a metadata leader.
 
+On 2026-12-08, the agent ran `gcloud container clusters resize wamn --node-pool default-pool --num-nodes 3 --zone us-central1-a`.
+The command took 73.5 s. When it ended, the three nodes were Ready.
+The number of pods that were not Ready went from 45 to 1 in 114 s.
+The inventory database showed `Waiting for the instances to become active` for 33 s and then became healthy.
+The remaining pod was `wamn-nats-0`. It stayed Pending, and the scheduler event was:
+
+```text
+0/3 nodes are available: 1 Insufficient cpu, 2 node(s) didn't match pod anti-affinity rules.
+```
+
+Node `3zc7` had 1824m of its 1930m CPU requested, and the member needs 210m.
+Each of the other two nodes already held a member, and the GCP rule allows one member per node.
+Before the member started, other pods filled `3zc7`. Bead `wamn-jmxbl` tracks this.
+While a member is down, every environment apply fails. The section below shows the error.
+
+### Inventory client on GKE, 2026-12-08
+
+The agent served the inventory client 0.2.0 in `dkk/prod`, project `inventory`, app `wamn-inventory`.
+The run used several owner blocks, because it stopped at each failure.
+The evidence is in `/var/tmp/wamn-b2/gke-client/` on the agent's machine.
+
+#### Database volume growth
+
+Before the change, the region quota `SSD_TOTAL_GB` had a limit of 200 GB and a use of 163 GB.
+The inventory database volume was 1Gi, and 599M of 974M was in use (63%).
+The agent read the environment document from `env.document` with `curl` and the session's bearer header. The CLI has no command for this route.
+The agent changed only `projects[inventory].database.storage` from `1Gi` to `10Gi` and ran `wamn env apply`.
+
+| Time from the apply | Event |
+|---|---|
+| 20.5 s | `wamn env apply` ended with `{"configured":true}` |
+| 14 s | The claim showed `Resizing` |
+| 20 s | The claim showed `FileSystemResizePending` |
+| 77 s | The claim capacity was `10Gi` |
+
+The resize was online. The events showed `ExternalExpanding`, `Resizing`, `FileSystemResizeRequired`, and `FileSystemResizeSuccessful`.
+The PostgreSQL pod did not restart, and the Cluster was healthy in every 5 s sample.
+After the resize, the file system was 9.9G with 599M in use (6%). The GCE disk was 10 GB.
+
+#### Package, client, and deploy
+
+| Step | Duration | Result |
+|---|---|---|
+| `wamn build apps/wamn_inventory` | 21.9 s | package `wamn_inventory` 0.2.0 |
+| `wamn publish` | 12.4 s | `sha256:b7b41140f460c089910d9764029821fb459c3ee6b0c5f825c94f3e9639a60747` |
+| `cargo xtask platform-ui-openapi` | 18.0 s | `app.openapi.json` and `control.openapi.json` |
+| `wamn web build --package apps/wamn_inventory` | 2.3 s | web version 0.1.0 |
+| `wamn web push` | 2.5 s | `sha256:a600d723943fa3ac115e11ca282887f7070f81a21b845716f16e2e237ec391ca` |
+| `wamn deploy --release` | 24.4 s | the Job succeeded |
+| `wamn web upload --web` | 2.9 s | `clients/wamn_inventory/<hex>/` |
+
+The first web build stopped with `Missing build output file` for `apps/target/wamn/platform_ui/app.openapi.json`.
+`cargo xtask platform-ui-openapi` writes that file. [Web upload](web-upload.md#build-and-push) now names the step.
+The deploy takes the published package digest as the release digest. The deploy output showed the same digest.
+After the deploy, `inventory.current` returned 100 rows.
+`inventory.history` with `newest_first` returned one row for `INV000001`, because each example row has one record.
+With `newest_first` and `after_cursor` together, the route refused with `invalid_input` on field `newest_first`.
+
+#### Client pin
+
+The pin takes the package name `wamn_inventory`, not the client name `wamn-inventory`.
+With `wamn-inventory`, `wamn env apply` refused the file and sent no request: `expected a snake_case package name`.
+The upload path also uses the package name: `clients/wamn_inventory/<web digest hex>/`.
+
+The first apply with the correct name failed after 8.6 s. The CLI showed `identity NATS request failed: 503 Service Unavailable`.
+The identity log showed `NATS account update received 2 of 3 member acknowledgments`, because `wamn-nats-0` was Pending.
+To make room, the agent deleted one `kube-dns` pod on `3zc7`. Its Deployment had a second Ready replica.
+The replacement started on `gsz4` and was Ready after 7.6 s. `wamn-nats-0` started on `3zc7` and was Ready after 39.1 s.
+
+The next apply succeeded in 17.7 s, and `env.document` showed the pin.
+The app Service annotation `wamn.dev/web-release` still had `"client":null`, and the mount answered 404 for 2 minutes.
+Only the deploy operation writes the app chart values. Bead `wamn-vux3x` tracks this.
+A second `wamn deploy --release` with the same digest took 16.4 s. After it, the annotation held the pin, and the mount answered 200.
+
+#### Platform upgrade for the client
+
+The client reads `org_host` from its `config.json`. Edge-web 0.1.145 wrote no `org_host`, so the platform needed an upgrade.
+The first `cargo xtask build-platform` at platform version 0.1.145 ran 1392 s and then stopped:
+
+```text
+web artifact us-central1-docker.pkg.dev/wamn-dev/wamn/wamn/platform-ui:0.1.145 holds sha256:6408c28f..., but the web build packs to sha256:64a013ea.... Tags are immutable and nothing was pushed
+```
+
+Before it stopped, the build pushed four images and moved their 0.1.145 tags. Bead `wamn-8aaue` tracks this.
+Commit `b68b194b3` set version 0.1.146 in five charts: app, env-boundary, env, platform, and project.
+
+| Step | Duration | Result |
+|---|---|---|
+| `cargo xtask build-platform` at `b68b194b3` | 95.7 s | chart `sha256:74b9c0ee52c6161f608e18a6c9fae2c82a584c3b368acfd0500ccbdb4d0443b2` |
+| `wamn platform deploy` | 58.1 s | |
+| `wamn platform rollout` | 72.0 s | |
+| `wamn web upload --platform-ui` | 2.7 s | UI `sha256:667801366bc081d00b0f1f4a30d32959c01cd9e16b74cebde480e809ca7f0f57` |
+
+The build used `/var/tmp/wamn-b2/install/platform-gcp.yaml` without a change. The agent did not run the Resend setup.
+The upgrade changed the images of control `c-dkk`, the host group, the CDC reader, `wamn-edge`, and identity.
+Those pods were replaced. The NATS members and both PostgreSQL pods did not restart.
+No pod stayed Pending, and the three NATS members stayed Ready.
+For about one minute after the rollout, the app health check answered 502. In that time, the host group pod was replaced.
+After the rollout ended, the old host pod stayed `Terminating` for 5 minutes.
+After the upgrade, the free CPU was 256m on `3zc7`, 455m on `b270`, and 201m on `gsz4`.
+
+The final checks passed. `config.json` held `org`, `org_host` (`dkk.wamn.dev`), and `project`.
+The index page and its script and style files answered 200. Without a session, `api/inventory/current` answered 401.
+A browser test of the page and of the sign-in return is still needed.
+
 ### Pause
 
 Scale the node pools to zero in GKE. The PostgreSQL volume keeps its data.

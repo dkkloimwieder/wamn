@@ -11,7 +11,9 @@ It does not build files or change edge routing.
 
 `wamn web build` builds one package's browser files with Vite through `pnpm run build`.
 First, run `wamn build` for that package to generate its contract and client bindings.
-Run `pnpm install` at the repository root before the web build.
+Before the web build, run `pnpm install` at the repository root.
+Before the web build, run `cargo xtask platform-ui-openapi`. It writes `apps/target/wamn/platform_ui/app.openapi.json` and `control.openapi.json`, and the web build reads them.
+Without these files, the web build stops with `Missing build output file`.
 Set `PACKAGE_DIR` to the application source directory.
 Set `WAMN_REGISTRY` to the org registry origin.
 Set `WAMN_REGISTRY_AUTH_FILE` to the credential file path.
@@ -19,6 +21,7 @@ If the registry uses private CAs, set `WAMN_OCI_CA_PATHS` to the colon-separated
 Run these commands from the repository root.
 
 ```bash
+cargo xtask platform-ui-openapi
 wamn web build --package "$PACKAGE_DIR"
 wamn web push --package "$PACKAGE_DIR"
 ```
