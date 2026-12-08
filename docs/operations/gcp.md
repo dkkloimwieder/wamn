@@ -1245,7 +1245,7 @@ cargo xtask inventory-bench --app-url https://dkk.wamn.dev/inventory/wamn-invent
 
 During the run, record `kubectl top pods` for `platform`, `hosts`, `dkk` and `dkk--prod` every 10 s, with a UTC time.
 
-#### Run of 2026-12-08
+#### Run 1 of 2026-12-08, database at 100m and 256Mi
 
 The run used the default configuration and commit 462097c56. It ran from 2026-12-08T16:11:04Z to 16:21:38Z. The traces of this window are in `gs://wamn-dev-otel`.
 The edge accepted HTTP/2, and it sent `MAX_CONCURRENT_STREAMS: 100`. The app held 501 rows, so the bench lowered the worker maximum from 512 to 501.
@@ -1278,3 +1278,198 @@ At one worker, the p50 latency of a single-line command was 105 ms for move, 106
 At the 32-worker steps, the app database pod `wamn-pg-8980fc3ca70ae258448ee563b29465f1-1` in `dkk--prod` used the most CPU: 678m and 730m against a request of 100m. The host group pod used 326m and 377m.
 The memory of the same pod grew from 229Mi to 255Mi during the run. Its memory request and limit are 256Mi. At 16:20:03Z, Kubernetes ended its `postgres` container with `OOMKilled`, exit code 137. The probes failed with `unexpected EOF`, and a new container was Ready at 16:20:04Z.
 From 16:19:57Z to 16:20:17Z, the bench recorded 5 `retry` refusals and 26 unknown results. No other pod restarted. After the run, the three nodes were Ready and the health request answered 204.
+
+#### Traces of run 1
+
+The hosts sample 10 percent of new traces. The objects of hour 16 hold 2219 inventory requests of run 1, which is 10.0 percent of the 22221 replies.
+Load the hour as [Query one hour](observability.md#query-one-hour) shows, and keep the span `attributes` and the resource attributes as extra columns.
+If DuckDB stops with an out-of-memory error, add `SET threads=1;` and use `maximum_object_size=67108864`. The hour holds 29 MB of JSON.
+
+Every request reached the host `r-prod-f81fcd3160c4e467a7d1-http` in `dkk--prod`. The host's request span is its root `POST` or `GET` span. Its children nest as follows.
+
+```text
+POST or GET                       the host's request span
+  invoke_component_handler        the component call
+    wamn.operation.http           the operation
+      wamn.auth.permissions       the permission check
+        wamn.postgres.acquire     a connection of the platform class
+        wamn.auth.perm.query      the permission query
+      wamn.postgres.acquire       a connection of the guest-sql class
+      wamn.postgres.bind_identity
+      wamn.postgres               one span for each application SQL statement
+```
+
+Span names in the run window, with times in milliseconds:
+
+| Span | Count | p50 | p95 |
+|---|---|---|---|
+| `wamn.postgres` | 6849 | 12.75 | 84.04 |
+| `wamn.postgres.acquire` | 4439 | 1.24 | 7.97 |
+| `wamn.auth.permissions` | 2219 | 2.88 | 9.98 |
+| `invoke_component_handler` | 2219 | 82.30 | 434.84 |
+| `wamn.operation.http` | 2219 | 70.78 | 418.64 |
+| `wamn.auth.perm.query` | 2217 | 1.21 | 5.75 |
+| `wamn.postgres.bind_identity` | 2217 | 1.63 | 7.12 |
+| `POST` | 1545 | 93.87 | 534.26 |
+| `GET` | 674 | 55.63 | 248.81 |
+
+The request span by step set. A request belongs to the step in which its span starts. The step windows come from `report.json`.
+
+| Steps | Requests | p50 | p95 |
+|---|---|---|---|
+| 1 worker | 28 | 21.2 | 63.2 |
+| 32 workers | 123 | 487.4 | 1333.4 |
+
+The mean time of each stage of a request, in milliseconds, for the requests with status 200. A step that follows a drop in workers is left out, because it still completes requests of the larger step.
+
+| Workers | Requests | Request | Permissions | Guest connection wait | Bind identity | SQL statements | Component and operation, other |
+|---|---|---|---|---|---|---|---|
+| 1 | 28 | 28.0 | 1.5 | 0.8 | 1.2 | 13.9 | 11.8 |
+| 2 | 51 | 32.3 | 2.0 | 1.0 | 1.1 | 16.9 | 12.4 |
+| 4 | 116 | 38.3 | 2.2 | 1.1 | 1.5 | 22.9 | 11.9 |
+| 8 | 1696 | 95.5 | 4.0 | 1.9 | 2.5 | 71.6 | 16.8 |
+| 16 | 125 | 318.9 | 7.4 | 4.6 | 3.6 | 284.2 | 20.5 |
+| 32 | 123 | 637.5 | 4.8 | 261.2 | 2.9 | 351.9 | 18.0 |
+
+The handler span ends about 1 ms after the request span, so the stages add up to about 1 ms more than the request.
+For a current read, the SQL span ends after the operation span. The last column therefore joins the time of the component outside the operation and the time of the operation outside its children.
+
+The share of the request time, in the same step sets:
+
+| Span | 1 worker | 32 workers |
+|---|---|---|
+| `wamn.operation.http` | 0.683 | 0.976 |
+| `wamn.postgres` | 0.496 | 0.552 |
+| `wamn.postgres.acquire` | 0.053 | 0.414 |
+| `wamn.auth.permissions` | 0.052 | 0.008 |
+| `wamn.postgres.bind_identity` | 0.041 | 0.005 |
+| `wamn.auth.perm.query` | 0.025 | 0.003 |
+
+A move, an adjustment and a status change each run 4 SQL statements. A current read runs 1. Each request also takes 2 connections, one of each class, and runs 1 identity bind and 1 permission query.
+The two requests without a statement replied 503 at 16:20:02Z and 16:20:03Z, during the database restart. Each ended after 2 s in its wait for a platform connection.
+
+The statements of a write, in order, with the p50 of a move in milliseconds:
+
+| Position | Statement | 1 worker | 8 workers | 32 workers | 32 workers, p95 |
+|---|---|---|---|---|---|
+| 1 | the operation's `plan.sql` | 3.7 | 14.9 | 14.4 | 41.9 |
+| 2 | the number sequence lookup | 1.5 | 4.5 | 3.8 | 20.0 |
+| 3 | `platform.bump_counter` | 1.9 | 34.1 | 231.5 | 837.1 |
+| 4 | the operation's `post.sql` | 4.5 | 13.2 | 18.7 | 32.8 |
+
+At 32 workers, the p50 of statement 3 was 365.9 ms for an adjustment and 402.4 ms for a status change. The current read took 10.3 ms at 1 worker and 35.4 ms at 32 workers.
+Statement 3 takes the next transaction number of the pattern `IT{seq:n,width=6}`. It updates one row of `platform.number_counter` for every write, and the row lock lasts until the commit. So the writes of all workers wait in turn for that row.
+
+The wait for a connection, in milliseconds:
+
+| Class | 1 worker p50 | 1 worker p95 | 32 workers p50 | 32 workers p95 |
+|---|---|---|---|---|
+| guest-sql | 0.55 | 1.90 | 245.5 | 395.0 |
+| platform | 0.59 | 1.12 | 1.6 | 8.2 |
+
+The host keeps at most 16 guest-sql connections for each project (`HOST_GUEST_POOL_MAX_SIZE` in `crates/postgres/src/pool.rs`). At 32 workers, the requests that hold a connection wait for the counter row, and the other requests wait for a connection.
+
+The time outside the host is the bench p50 at 1 worker minus the p50 of the request span in the same steps:
+
+| Burst | Bench p50 | Request span p50 | Outside the host |
+|---|---|---|---|
+| 1 | 105.6 | 23.8 | 81.8 |
+| 2 | 105.6 | 21.0 | 84.6 |
+| 3 | 104.2 | 20.6 | 83.7 |
+
+These stages have no span:
+
+- the bench client, the network and the Google load balancer
+- the edge pod `hosts/wamn-edge`, which sends no spans
+- the host's write-log claim, its result record and the transaction commit, which run outside `wamn.postgres`
+- the component code between statements, which took a p50 of 0.15 ms to 0.18 ms for each gap
+- the response body after the request span ends
+
+The traces of run 2 are in hours 17 and 18. They were not read.
+
+#### Database resize of 2026-12-08
+
+Before the resize, the three nodes and the three NATS members were Ready, and health answered 204. Each node has 1930m CPU and 6170232Ki memory allocatable.
+The database pod requested 100m and 256Mi on node `gsz4`. All three nodes are in `us-central1-a`.
+
+| Node | Free CPU | Free memory |
+|---|---|---|
+| `3zc7` | 506m | 3281Mi |
+| `b270` | 455m | 2884Mi |
+| `gsz4`, with the database request freed | 301m | 3616Mi |
+
+The target of 500m and 1Gi fit only on `3zc7`. The environment file came from `env.document`, and only `projects[inventory].database.cpu` and `.memory` changed.
+
+`wamn env apply --env` ran from 17:36:47Z to 17:37:01Z, 13.5 s, and exited with status 1:
+
+```text
+Error: Configure project inventory failed. Run env apply again to continue.
+    0: error returned from database: the database system is shutting down at line 346
+```
+
+The Cluster change started the database restart while the configure Job still ran SQL. The steps of the Job after that error did not run. Nobody ran the apply again.
+
+| Time (UTC) | Event |
+|---|---|
+| 17:36:57 | The old database pod is Terminating. |
+| 17:37:03 | The first read answers 503. |
+| 17:39:59 | The old pod is Completed. |
+| 17:40:04 | The new pod starts on `3zc7`. |
+| 17:40:51 | The new pod is Ready. |
+| 17:40:52 | A read answers 200 with 100 rows. |
+| 17:41:01 | The change capture reader exits with `connection closed by server` and restarts. |
+
+Health answered 204 in every request of a 1 s poll during the resize. Reads failed for at most 235 s, from 17:36:57Z to 17:40:52Z.
+After the resize, the pod requested 500m and 1Gi with a memory limit of 1Gi. The Cluster reported `Cluster in healthy state`, and `env.document` returned 500m and 1Gi.
+
+#### Run 2 of 2026-12-08, database at 500m and 1Gi
+
+The run used `apps/wamn_inventory/bench/long.yaml` and commit 9f93cc7c2. It ran from 2026-12-08T17:41:39Z to 18:02:42Z.
+The edge accepted HTTP/2, and it sent `MAX_CONCURRENT_STREAMS: 100`.
+
+| Burst | Window (UTC) | Break | Rule | Workers held |
+|---|---|---|---|---|
+| 60 s | 17:41:41 to 17:42:41 | none | none | none, the burst ended at 32 workers |
+| 180 s | 17:43:11 to 17:46:11 | step 7, 64 workers | throughput gain | 16 |
+| 300 s | 17:46:41 to 17:51:41 | step 7, 64 workers | throughput gain | 16 |
+| 600 s | 17:52:11 to 18:02:12 | step 7, 64 workers | throughput gain | 16 |
+
+In the 60 s burst, the 32-worker step gained 4.2 percent and broke the gain rule. The burst ended before a second step.
+
+Steps of the 600 s burst, with latency in milliseconds. The other bursts gave similar values.
+
+| Workers | Replies per second | p50 | p95 | p99 |
+|---|---|---|---|---|
+| 1 | 8.6 | 115 | 142 | 257 |
+| 2 | 17.3 | 113 | 157 | 179 |
+| 4 | 35.6 | 108 | 154 | 194 |
+| 8 | 65.6 | 115 | 168 | 219 |
+| 16 | 70.6 | 182 | 509 | 681 |
+| 32 | 70.9 | 328 | 1036 | 1540 |
+| 64 | 73.5 | 775 | 1434 | 1740 |
+| 16, held, 52 steps | 63.7 to 78.6 | 163 to 207 | 413 to 597 | 566 to 996 |
+
+The highest rate was 79.1 replies per second at 16 workers, in step 8 of the 180 s burst. That step had p50 183 ms, p95 722 ms and p99 1080 ms.
+No step was client capped. The highest count of requests in flight was 64, under the stream limit of 100. So no run with more clients followed.
+The run had no refusal, no unknown result, no transport error and no HTTP 401.
+
+In the first burst at one worker, the p50 latency was 113 ms for move, 116 ms for status change and 99 ms for a current read. The 1-worker steps ran no adjustment.
+The bench adjusts a row only when its starting quantity differs from the second target of 1000. Run 1 left many rows at 1000, so adjustments were 12 percent of run 2 replies against 30 percent in run 1.
+
+At the 64-worker steps, the database pod used the most CPU: 1172m, 1169m and 1149m. The host group pod used 621m, 652m and 627m.
+The database memory grew from 70Mi to 544Mi, under its limit of 1Gi. No pod restarted during the run. After the run, the three nodes were Ready and health answered 204.
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Database CPU and memory | 100m, 256Mi | 500m, 1Gi |
+| Bursts | 60, 180 and 300 s | 60, 180, 300 and 600 s |
+| Break | step 6, 32 workers | step 7, 64 workers |
+| Workers held | 8 | 16 |
+| Highest replies per second | 49.2 at 8 workers | 79.1 at 16 workers |
+| p50, p95 and p99 of that step | 154, 250 and 302 ms | 183, 722 and 1080 ms |
+| 8-worker step of the longest burst | 47.4 per second, p50 153 ms | 65.6 per second, p50 115 ms |
+| Writes in the replies | 70 percent | 62 percent |
+| Highest requests in flight | 32 | 64 |
+| Refusals and unknown results | 5 and 26, at the database OOM kill | 0 and 0 |
+| Database CPU at the break | 678m and 730m | 1149m to 1172m |
+| Database memory, highest | 255Mi, OOM kill | 544Mi |
