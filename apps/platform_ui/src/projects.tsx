@@ -268,7 +268,7 @@ function EnvTable(props: ScreenProps): JSX.Element {
     values: environment,
     defaults: () => defaults,
     onValuesChange: setEnvironment,
-    validate: ({ env }) => env.trim() ? {} : { env: "Enter an environment name." },
+    validate: ({ env }) => (env.trim() ? {} : { fields: { env: "Enter an environment name." } }),
     onSubmit: async ({ env }) => {
       props.open(projectPath(props.params.project!, env.trim()));
       return { ok: true };
