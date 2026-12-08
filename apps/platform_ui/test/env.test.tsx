@@ -9,6 +9,7 @@ import "../src/layout";
 import { controlSections } from "../src/projects";
 import { CONTROL, identity, input, renderControl } from "./fixtures";
 
+const releaseDigest = `sha256:${"a".repeat(64)}`;
 const projectDocument: EnvironmentDocument = {
   org: "acme",
   env: "dev",
@@ -359,6 +360,70 @@ describe("Projects in this environment", () => {
     expect(data.request("env/operation_status")).toEqual({ env: initial.env, project: entry.name, job: "op-env-project" });
   });
 
+  it("saves a trimmed client pin for a new application", async () => {
+    const data = setup();
+    const scope = await panel();
+    const entry = projectDocument.projects[0]!;
+    fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
+    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
+    fireEvent.click(form.getByRole("button", { name: "Add application" }));
+    const row = within(await form.findByRole("group", { name: `Applications ${Object.keys(entry.apps).length + 1}` }));
+    const client = { package: "reporting", web: releaseDigest };
+    input(row.getByLabelText("Application name"), "reports");
+    input(await row.findByLabelText("Client package"), ` ${client.package} `);
+    input(await row.findByLabelText("Client release digest"), ` ${client.web} `);
+    fireEvent.click(form.getByRole("button", { name: "Save project" }));
+    await scope.findByRole("row", { name: /reports/ });
+    fireEvent.click(scope.getByRole("button", { name: "Apply" }));
+    await waitFor(() => {
+      const sent = data.request("env/configure")?.document as EnvironmentDocument | undefined;
+      expect(sent?.projects[0]?.apps.reports?.client).toEqual(client);
+    });
+  });
+
+  it("shows and removes an existing client pin while preserving settings on rename", async () => {
+    const data = setup();
+    const scope = await panel();
+    const entry = projectDocument.projects[0]!;
+    const { client, ...settings } = entry.apps.orders!;
+    fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
+    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
+    const packageField = form.getByLabelText<HTMLInputElement>("Client package");
+    const digestField = form.getByLabelText<HTMLInputElement>("Client release digest");
+    expect(packageField.value).toBe(client!.package);
+    expect(digestField.value).toBe(client!.web);
+    input(form.getByLabelText("Application name"), "sales");
+    input(packageField, " ");
+    input(await form.findByLabelText("Client release digest"), " ");
+    fireEvent.click(form.getByRole("button", { name: "Save project" }));
+    const apply = scope.getByRole<HTMLButtonElement>("button", { name: "Apply" });
+    await waitFor(() => expect(apply.disabled).toBe(false));
+    fireEvent.click(apply);
+    await waitFor(() => {
+      const sent = data.request("env/configure")?.document as EnvironmentDocument | undefined;
+      expect(sent?.projects[0]?.apps).toEqual({ sales: settings });
+    });
+  });
+
+  it.each([
+    { problem: "blank package", clientPackage: " ", web: releaseDigest, field: "Client package" },
+    { problem: "blank digest", clientPackage: "orders", web: " ", field: "Client release digest" },
+    { problem: "uppercase digest", clientPackage: "orders", web: `sha256:${"A".repeat(64)}`, field: "Client release digest" },
+  ])("refuses a client pin with a $problem", async ({ clientPackage, web, field }) => {
+    const data = setup();
+    const scope = await panel();
+    const entry = projectDocument.projects[0]!;
+    fireEvent.click(await scope.findByRole("button", { name: "Edit" }));
+    const form = within(await scope.findByRole("form", { name: `Edit ${entry.name}` }));
+    input(form.getByLabelText("Client package"), clientPackage);
+    input(await form.findByLabelText("Client release digest"), web);
+    fireEvent.click(form.getByRole("button", { name: "Save project" }));
+    await form.findByRole("textbox", { name: field, description: /./ });
+    const apply = scope.getByRole<HTMLButtonElement>("button", { name: "Apply" });
+    expect(apply.disabled).toBe(true);
+    expect(data.request("env/configure")).toBeUndefined();
+  });
+
   it("shows the worker refusal for an application name shared by two projects", async () => {
     const entry = projectDocument.projects[0]!;
     const initial = { ...projectDocument, projects: [entry, { ...entry, name: "widgets" }] };
@@ -425,7 +490,6 @@ const statusParameters = paths["/wamn_control/operation/status"].get.parameters
   .filter((parameter) => parameter.in === "query")
   .map((parameter) => parameter.name)
   .sort();
-const releaseDigest = `sha256:${"a".repeat(64)}`;
 
 function operationsFixture(options: { refuse?: boolean; states?: string[] } = {}) {
   const base = fixture();

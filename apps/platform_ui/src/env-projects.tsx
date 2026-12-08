@@ -2,7 +2,7 @@ import { createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import { AlertDialog } from "@wfe/components";
 import { Button, FieldError, Input } from "@wfe/components/fields";
 import { DashboardPanel } from "@wfe/components/layout";
-import { createForm } from "@wfe/form";
+import { createForm, type FormRowErrors } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
 import { envRoutes, project, projectEnv, type EnvironmentDocument } from "./control-client";
 import { JobStatus } from "./job-status";
@@ -11,6 +11,7 @@ import { createLoad, Records } from "./records";
 import type { ScreenProps } from "./shell";
 
 type EnvProject = EnvironmentDocument["projects"][number];
+type Client = NonNullable<EnvProject["apps"][string]["client"]>;
 
 function ProjectForm(props: {
   entry?: EnvProject;
@@ -27,7 +28,12 @@ function ProjectForm(props: {
     memory: entry?.database.memory ?? "",
     cadence: entry?.database.backup?.cadence ?? "",
     retention: entry?.database.backup?.retention ?? "",
-    apps: Object.keys(entry?.apps ?? {}).map((name) => ({ id: name, name })),
+    apps: Object.entries(entry?.apps ?? {}).map(([name, { client }]) => ({
+      id: name,
+      name,
+      package: client?.package ?? "",
+      web: client?.web ?? "",
+    })),
   };
   const [values, setValues] = createSignal(defaults);
   const form = createForm({
@@ -35,9 +41,9 @@ function ProjectForm(props: {
     defaults: () => defaults,
     onValuesChange: setValues,
     validate: (input) => {
-      if (!input.name) return { name: "Select a project." };
+      if (!input.name) return { fields: { name: "Select a project." } };
       if (input.instances === undefined || !Number.isInteger(input.instances) || input.instances < 1) {
-        return { instances: "Enter a positive whole number." };
+        return { fields: { instances: "Enter a positive whole number." } };
       }
       if (![input.storage, input.cpu, input.memory].every((quantity) => quantity.trim())) {
         return { form: "Enter storage, CPU, and memory." };
@@ -46,16 +52,33 @@ function ProjectForm(props: {
         return { form: "Enter both backup cadence and backup retention, or leave both blank." };
       }
       const apps = input.apps.map(({ name }) => name.trim());
-      return apps.every(Boolean) && apps.length === new Set(apps).size
-        ? {}
-        : { form: "Enter a different name for each application." };
+      if (!apps.every(Boolean) || apps.length !== new Set(apps).size) {
+        return { form: "Enter a different name for each application." };
+      }
+      const rows: Record<string, FormRowErrors<Client>> = Object.create(null);
+      for (const app of input.apps) {
+        const clientPackage = app.package.trim();
+        const web = app.web.trim();
+        const fields: Partial<Record<keyof Client, string>> = {};
+        if (web && !clientPackage) fields.package = "Enter a client package.";
+        if (clientPackage && !web) fields.web = "Enter a client release digest.";
+        if (web && !/^sha256:[0-9a-f]{64}$/.test(web)) {
+          fields.web = "Enter sha256: followed by 64 lowercase hexadecimal characters.";
+        }
+        if (fields.package || fields.web) rows[app.id] = { fields };
+      }
+      return { rows: { apps: rows } };
     },
     onSubmit: async (input) => {
       const cadence = input.cadence.trim();
-      const apps = Object.fromEntries(input.apps.map(({ name }) => {
-        const app = name.trim();
-        const existing = entry && Object.hasOwn(entry.apps, app) ? entry.apps[app] : undefined;
-        return [app, existing ?? {}];
+      const apps = Object.fromEntries(input.apps.map((app) => {
+        const name = app.name.trim();
+        const clientPackage = app.package.trim();
+        const web = app.web.trim();
+        const selection = entry && Object.hasOwn(entry.apps, app.id) ? { ...entry.apps[app.id] } : {};
+        if (clientPackage && web) selection.client = { package: clientPackage, web };
+        else delete selection.client;
+        return [name, selection];
       }));
       props.onSave({
         ...entry,
@@ -87,7 +110,11 @@ function ProjectForm(props: {
           { field: "retention", label: "Backup retention", control: "text" },
           {
             field: "apps", label: "Applications", control: "repeat",
-            fields: [{ field: "name", label: "Application name", control: "text" }],
+            fields: [
+              { field: "name", label: "Application name", control: "text" },
+              { field: "package", label: "Client package", control: "text" },
+              { field: "web", label: "Client release digest", control: "text" },
+            ],
           },
         ],
         submit: { id: "save", label: "Save project" },
@@ -98,7 +125,10 @@ function ProjectForm(props: {
         form,
         choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
         disabled: (field) => field === "name" && !!entry,
-        repeated: { apps: { rowKey: (row) => row.id, createRow: () => ({ id: crypto.randomUUID(), name: "" }) } },
+        repeated: { apps: {
+          rowKey: (row) => row.id,
+          createRow: () => ({ id: crypto.randomUUID(), name: "", package: "", web: "" }),
+        } },
         actions: { cancel: { run: props.onCancel } },
       }}
     />
