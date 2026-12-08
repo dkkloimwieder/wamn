@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(set_counter("initial-counter", "site-a", 1).await?[0]["value"]["value"], 1);
         let mut held = admin.begin().await?;
         let blocker: i32 = sqlx::query_scalar(
-            "SELECT pg_backend_pid() FROM platform.number_counter
+            "SELECT pg_backend_pid() FROM platform.number_counter_state
              WHERE sequence_id = $1 AND counter = 'po' AND key_value = 'site-a' FOR UPDATE",
         )
         .bind(sequence)
@@ -846,6 +846,43 @@ mod tests {
         assert_eq!(conflict[0]["error"]["code"], "idempotency_conflict");
         assert_eq!(conflict[0]["error"]["detail"]["field"], "request_id");
 
+        let login = database.login_url(WorkloadRoleFamily::App.login_name())?;
+        let mut guest = wamn_postgres::connect(login.as_str()).await?;
+        let issue = async |guest: &mut sqlx::PgConnection| -> anyhow::Result<i64> {
+            let mut transaction = guest.begin().await?;
+            wamn_postgres::bind_transaction_identity(
+                &mut transaction, &actor, "", config.app.as_str(), None, None,
+            )
+            .await?;
+            let issued = sqlx::query_scalar("SELECT platform.bump_counter($1, 'order', '')")
+                .bind(sequence)
+                .fetch_one(&mut *transaction)
+                .await?;
+            transaction.commit().await?;
+            Ok(issued)
+        };
+        let restart = async || {
+            call(counter_id, counter_attachment, "restart", json!({
+                "app": config.app.as_str(), "sequence": "purchase_order",
+                "counter": "order", "key": "", "value": 41,
+            }))
+            .await
+        };
+        assert_eq!(issue(&mut guest).await?, 1);
+        let restarted = restart().await?;
+        assert_eq!(restarted[0]["value"]["value"], 41);
+        let last_issued: i64 = sqlx::query_scalar(
+            "SELECT last_issued FROM platform.number_counter
+             WHERE sequence_id = $1 AND counter = 'order' AND key_value = ''",
+        )
+        .bind(sequence)
+        .fetch_one(&mut observer)
+        .await?;
+        assert_eq!(last_issued, 1);
+        assert_eq!(issue(&mut guest).await?, 41);
+        assert_eq!(restart().await?, restarted);
+        assert_eq!(issue(&mut guest).await?, 42);
+
         let (stored, created_at, created_by, updated_at, updated_by):
             (String, DateTime<Utc>, Uuid, DateTime<Utc>, Uuid) = sqlx::query_as(
             "SELECT pattern, created_at, created_by, updated_at, updated_by
@@ -880,6 +917,37 @@ mod tests {
             assert_eq!((before.as_str(), after.as_str()), expected);
         }
         assert_eq!(updated_at, second_change.2);
+
+        let gapless_pattern = "PO-{seq:retired,gapless}";
+        let introduced = set("add-gapless", "purchase_order", gapless_pattern).await?;
+        assert_eq!(introduced[0]["value"]["pattern"], gapless_pattern);
+        let mut previous_reader = guest.begin().await?;
+        wamn_postgres::bind_transaction_identity(
+            &mut previous_reader, &actor, "", config.app.as_str(), None, None,
+        )
+        .await?;
+        let read_pattern: String =
+            sqlx::query_scalar("SELECT pattern FROM platform.number_sequence WHERE id = $1")
+                .bind(sequence)
+                .fetch_one(&mut *previous_reader)
+                .await?;
+        assert_eq!(read_pattern, gapless_pattern);
+        let retired = set("retire-gapless", "purchase_order", second_pattern).await?;
+        assert_eq!(retired[0]["value"]["pattern"], second_pattern);
+        let issued: i64 = sqlx::query_scalar("SELECT platform.bump_counter($1, 'retired', '')")
+            .bind(sequence)
+            .fetch_one(&mut *previous_reader)
+            .await?;
+        assert_eq!(issued, 1);
+        let changed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            set("return-with-default", "purchase_order", "PO-{seq:retired}"),
+        )
+        .await??;
+        assert_eq!(changed[0]["error"]["code"], "pattern_counter_changed");
+        previous_reader.commit().await?;
+        let restored = set("restore-gapless", "purchase_order", gapless_pattern).await?;
+        assert_eq!(restored[0]["value"]["pattern"], gapless_pattern);
         Ok(())
     }
 

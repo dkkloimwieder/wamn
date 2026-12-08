@@ -8,6 +8,7 @@ manifest.Package {
     package = {id = "platform_fixture", version = "2.2.0"}
     sequences = {
         label = {pattern = "L-{seq:n}"}
+        gapless_label = {pattern = "G-{seq:n,gapless}"}
         record_label = {pattern = "{field:stock_id}-G{seq:n,reset=stock_id,width=4}"}
         pick_label = {pattern = "B{seq:batch,per=batch_id,width=4}-{seq:line,reset=batch,width=3}"}
     }

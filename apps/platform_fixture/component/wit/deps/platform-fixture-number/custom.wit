@@ -39,6 +39,8 @@ interface issue {
     records: s64,
     bare: string,
     bare-peek: string,
+    gapless: string,
+    gapless-peek: string,
     keyed: string,
     keyed-peek: string,
   }

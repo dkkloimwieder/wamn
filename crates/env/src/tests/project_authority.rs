@@ -54,7 +54,7 @@ COMMIT;"#
 /// through `wamn_app` and writable by nobody through it: author SQL that could
 /// insert its own `user_role` row could change the input to its own
 /// generated policies, and author SQL that could
-/// write `number_counter` would break gapless numbering.
+/// write counter state could reissue numbers.
 ///
 /// One insert reuses the provisioning principal ID that the schema seeds.
 /// The test checks that PostgreSQL refuses all of these writes with `42501`.
@@ -123,9 +123,9 @@ BEGIN
     'INSERT INTO platform.permission (role_name, permission) VALUES (''auditor'', ''platform-fixture:widget/list'')',
     'UPDATE platform.permission SET permission = ''platform-fixture:widget/list''',
     'DELETE FROM platform.permission',
-    'INSERT INTO platform.number_counter (sequence_id, counter, key_value, value) VALUES (''{SEQUENCE}'', ''po'', '''', 100)',
-    'UPDATE platform.number_counter SET value = 1',
-    'DELETE FROM platform.number_counter',
+    'INSERT INTO platform.number_counter_state (sequence_id, counter, key_value, value) VALUES (''{SEQUENCE}'', ''po'', '''', 100)',
+    'UPDATE platform.number_counter_state SET value = 1',
+    'DELETE FROM platform.number_counter_state',
     'INSERT INTO platform.number_sequence (app, name, pattern) VALUES (''receiving'', ''forged'', ''F-{{seq:f}}'')',
     'UPDATE platform.number_sequence SET pattern = ''F-{{seq:f}}''',
     'INSERT INTO platform.external_system (id,name) VALUES (uuidv7(),''forged'')',

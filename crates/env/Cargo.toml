@@ -21,6 +21,7 @@ wamn-connection-type.workspace = true
 wamn-oci-reference.workspace = true
 wamn-package.workspace = true
 wamn-component-policy.workspace = true
+wamn-number-pattern.workspace = true
 wamn-role.workspace = true
 wamn-connection = { workspace = true }
 wamn-http.workspace = true
@@ -51,6 +52,7 @@ wamn-identity-protocol.workspace = true
 wamn-release = { workspace = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 hyper.workspace = true
 wamn-build-output.workspace = true
 wamn-scalar.workspace = true
@@ -60,6 +62,7 @@ wamn-http-client.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
 wamn-test-infrastructure = { workspace = true }
 wamn-identity-protocol = { workspace = true }
+wamn-plugin.workspace = true
 
 [lints]
 workspace = true

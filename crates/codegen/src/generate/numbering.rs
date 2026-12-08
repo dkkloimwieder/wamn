@@ -164,7 +164,7 @@ fn validate_numbered_field(
     }
     if ty != SqlValueType::Text && !pattern.is_bare_counter() {
         return Err(invalid(format!(
-            "{model_name}.{field} is {}, not text, so sequence {sequence} takes a bare {{seq:<counter>}} pattern only",
+            "{model_name}.{field} is {}, so sequence {sequence} requires a single unkeyed decimal counter without padding",
             ty.as_str()
         )));
     }

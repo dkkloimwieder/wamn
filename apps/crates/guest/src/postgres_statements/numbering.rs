@@ -10,6 +10,9 @@ const SEQUENCE_SQL: &str = "SELECT id::text, pattern FROM platform.number_sequen
     WHERE app = (SELECT wamn_authority.current_app()) AND name = $1";
 const COUNTER_SQL: &str = "SELECT value FROM platform.number_counter \
     WHERE sequence_id = $1::text::uuid AND counter = $2 AND key_value = $3";
+const ISSUED_SQL: &str = "SELECT last_issued FROM platform.number_counter \
+    WHERE sequence_id = $1::text::uuid AND counter = $2 AND key_value = $3 \
+    AND last_issued IS NOT NULL";
 
 fn refusal(code: &str, context: impl Into<String>) -> StatementError {
     StatementError::from_postgres(wire::PgError::QueryError((code.to_owned(), context.into())))
@@ -24,7 +27,7 @@ fn column<T: FromSqlValue>(
         .ok_or_else(|| StatementError::invalid_result("number sequence", "invalid SQL result"))
 }
 
-/// Take a number in this transaction. Rollback returns its counters.
+/// Take a number in this transaction. Unkeyed counters need `gapless` to return a value on rollback.
 pub async fn next_number(
     transaction: &mut Transaction,
     name: &str,
@@ -33,7 +36,7 @@ pub async fn next_number(
     render(transaction, name, keys, true).await
 }
 
-/// Read the last issued number without advancing or locking its counters.
+/// Read the last issued number without advancing its counters.
 pub async fn peek_number(
     transaction: &mut Transaction,
     name: &str,
@@ -160,6 +163,8 @@ async fn counter_value(
     let per = matches!(counter.policy(), Policy::Per(_));
     let sql = if advance && !per {
         "SELECT platform.bump_counter($1::text::uuid, $2, $3)"
+    } else if !advance && counter.uses_postgres_sequence() {
+        ISSUED_SQL
     } else {
         COUNTER_SQL
     };
@@ -183,7 +188,9 @@ async fn counter_value(
             })?;
             Ok(Some(column(&mut row.into_iter())?))
         }
-        (false, value) if !per => Ok(value.filter(|next| *next > 1).map(|next| next - 1)),
+        (false, value) if !per && !counter.uses_postgres_sequence() => {
+            Ok(value.filter(|next| *next > 1).map(|next| next - 1))
+        }
         (_, value) => Ok(value),
     }
 }

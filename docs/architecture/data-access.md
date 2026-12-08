@@ -502,8 +502,9 @@ The [write log](#the-write-log) section defines unfinished claim responses, late
 ## Numbering
 
 A document number is a rendered text, such as `P-00000017`.
-The guest renders each number with SQL in the operation transaction of the application.
-A rolled-back number is not consumed, so a failure leaves no gap.
+The guest renders each number with SQL in the application's operation transaction.
+An unkeyed counter uses a PostgreSQL sequence by default. Concurrent transactions can take numbers without waiting for each other to commit.
+A rollback leaves a gap. Add `gapless` to an unkeyed counter to hold its row lock until the transaction ends and return the number on rollback.
 
 ### Declaration
 
@@ -519,7 +520,7 @@ Generation refuses these declarations:
 
 - A pattern that does not parse, and a sequence name that is not an identifier.
 - A field that names an undeclared sequence, a field that has both `number` and `role`, and a model with two numbered fields.
-- A numbered field that is not `text`, `int32` or `int64`. An integer numbered field takes a bare `{seq:<counter>}` pattern only.
+- A numbered field that is not `text`, `int32` or `int64`. An integer field takes a single unkeyed decimal counter without padding. It can use `gapless`.
 - An actor field that is not a `uuid` field named `created_by` or `updated_by`.
 - A pattern key that is not a field of the numbered model. The field cannot be `bytes` or `json`, and the `create` operation must write it.
 - A numbered key field, whether the client or the database supplies the id.
@@ -534,7 +535,8 @@ A pattern is literal text and tokens:
 
 | Token | Meaning |
 | --- | --- |
-| `{seq:<counter>}` | One counter that never resets. |
+| `{seq:<counter>}` | One counter that never resets and can leave gaps. |
+| `{seq:<counter>,gapless}` | One unkeyed counter that returns its value on rollback. |
 | `{seq:<counter>,reset=<key>}` | The counter starts at 1 for each distinct key. |
 | `{seq:<counter>,per=<key>}` | One value for each distinct key. The first call assigns it and later calls reuse it. |
 | `width=N` or `0N` | The counter is padded to the width. A longer value is not cut. |
@@ -544,6 +546,7 @@ A pattern is literal text and tokens:
 | `{date:FMT}` | The transaction time as `YYYY`, `YY`, `MM`, `DD`, `WW` (ISO week), or `Q`. |
 
 A `<key>` is a field of the record, another counter of the same pattern, or `date:FMT`.
+The parser refuses `gapless` with `reset=` or `per=`.
 Date parts use the transaction time in UTC.
 When a pattern holds `WW`, its `YYYY` and `YY` parts, and its `reset=date:YYYY` and `reset=date:YY` keys, use the ISO year: the year that holds the ISO week.
 For example, 2027-01-01 is in ISO week 53 of 2026, so it renders `2026` and `53`.
@@ -563,7 +566,8 @@ The guest checks every required key before it advances a counter.
 It takes counters in name order, after any counter that supplies their key.
 An unkeyed or `reset=` counter calls `platform.bump_counter`.
 A `per=` counter reads its key first and calls `platform.assign_counter` when the key is absent.
-A peek reads the last issued values without a lock or a write.
+A peek reads the last issued values without advancing a counter.
+For an unkeyed counter that uses a PostgreSQL sequence, this includes numbers taken by transactions that roll back.
 
 The library returns these SQLSTATE values for refused inputs:
 
@@ -579,12 +583,24 @@ They take a key struct with the fields that the default pattern names.
 ### Counters
 
 `platform.number_sequence` holds one row for each application and sequence name, with its pattern.
-`platform.number_counter` holds one row for each sequence, counter, and key value.
-Its `value` is the next value to render, and the key value `''` is the allocator row of a `per=` counter.
-The application role has no write on `number_counter`.
-Only the three counter functions of the platform schema write it.
-They are `SECURITY DEFINER`, and each takes a sequence id.
-The guest resolves that id with SQL using the host-bound application identity.
+`platform.number_counter_state` holds one row for each sequence, counter, and key value.
+For a row-backed counter, `value` holds the next value or the value assigned to a `per=` key.
+The key `''` holds the next value for a `per=` counter.
+
+For an unkeyed counter without `gapless`, the row names a PostgreSQL sequence in `platform`.
+The project database owner creates the object when environment apply or the pattern route writes the pattern.
+The application role has no privilege on the backing row or sequence object.
+`platform.bump_counter` checks the bound application and calls `nextval` as the database owner.
+The `platform.number_counter` view provides the last issued value and the next position.
+
+During the first apply with this schema, an exclusive lock waits for writes from the old counter functions to end.
+The database owner creates each sequence object at the stored next value and replaces the old write path in the same transaction.
+Later applies leave those positions alone.
+An application reset keeps number patterns and restarts counters at 1.
+Counter-set claims survive reset within the write log's retention period.
+A retry of a retained claim returns the stored result and leaves the counter at its current position.
+Older guests use the same SQL function signature for allocation.
+Their peek reads the view's `value` as one past the last issued value, within the range the old counter could issue.
 
 Env apply creates the `platform.number_sequence` row of each sequence that a package declares.
 The row belongs to the application that the `apps` map of `env.yaml` names for the package.
@@ -604,15 +620,18 @@ A holder of `admin` can call it, and so can a role that holds the operation as a
 The request names the application, the sequence, the counter, the key, and the value, and it carries a request id.
 The application must be a name in the `apps` map, and the route answers `invalid_input` for another name.
 The value is 1 or more.
-The route runs in one operation transaction under the caller, claims the request id in the write log, and writes through `platform.set_counter` under the row lock.
+The route runs under the caller and claims the request id in the write log.
+`platform.set_counter` uses a row lock for row-backed counters.
+For a PostgreSQL sequence, it uses a transactional restart, which waits for active allocations and peeks on that counter.
+The restart changes the next value and preserves the last issued value for peek.
+A companion sequence stores the last issued value across the restart.
+Peek reads both sequences under the allocation sequence's lock, even in a `REPEATABLE READ` transaction.
 A retry of a committed set returns the stored `value`.
 
 The route refuses a `per=` counter, whose values never change.
 The route declares `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`.
 The host uses HTTP 403 `permission-denied` when it refuses the route grant. [Host-run routes](execution.md#host-run-routes)
 
-On Postgres the three platform functions, `bump_counter`, `assign_counter` and `set_counter`, are the only writers of `number_counter`.
-The application role keeps no `UPDATE` on `number_counter`.
 Guest numbering SQL resolves the sequence through the protected transaction identity.
 The counter-set host route validates the requested application against the release and resolves its sequence id.
 `platform.set_counter` requires a transaction bound to the sequence's application and the registered name for `number_counter.set`.
@@ -637,12 +656,13 @@ The route changes the stored pattern and returns it as `pattern`.
 
 The route answers `invalid_input` on `pattern` for empty text, a NUL character, or invalid pattern syntax.
 If the new pattern reuses a counter name, it must keep that counter's option and key.
-The route answers `pattern_counter_changed` if the new pattern adds, removes, or changes `reset=` or `per=` for that counter.
+The route answers `pattern_counter_changed` if the new pattern adds, removes, or changes `gapless`, `reset=`, or `per=` for that counter.
+A retired counter keeps its allocation policy from its most recent pattern.
 The route checks the counter options first.
 It then answers `pattern_fields_added` if the new pattern names a field outside the stored pattern.
 Generated commands pass only the fields that the default pattern names.
 The pattern can use a new counter name. It can also change the width, pad character, hexadecimal format, or literal text.
-If the stored pattern is a single counter without options or other text, the new pattern must keep that form.
+If the stored pattern is a single unkeyed decimal counter without padding or other text, the new pattern must keep that form.
 The route answers `pattern_requires_bare_counter` if the new pattern changes that form.
 The other declared refusals are `sequence_not_found`, `idempotency_conflict`, and `permission_denied`.
 
@@ -662,8 +682,8 @@ A retry of a committed request returns its stored result.
 The stamp and history triggers record each change to the stored pattern.
 In a write operation, each number uses the pattern that is committed when the renderer reads it.
 A pattern change can take effect between two numbers in the same posting.
-Read operations use `REPEATABLE READ` and render from their transaction snapshot.
-A peek can use the old pattern after an edit commits.
+Read operations use `REPEATABLE READ` and can keep the old pattern after an edit commits.
+PostgreSQL sequence progress is visible outside the read snapshot.
 The destination model checks the resulting number when an operation uses it.
 
 ## Record history
@@ -962,7 +982,7 @@ Environment apply inserts missing number sequence rows in a transaction under `w
 
 The stamped relations in the [first project migration](../../deploy/sql/project/0001_initial.sql) carry four `NOT NULL` stamp columns and a `wamn_record_history_stamp` trigger.
 The account relations are `user`, `role`, `user_role`, `permission`, `pat`, and `env`.
-The configuration relations are `file`, `number_sequence`, and `number_counter`.
+The configuration relations are `file`, `number_sequence`, and the backing table `platform.number_counter_state`.
 `env` holds at most one row. The host reads its boolean `active` flag. No row means active.
 A connection selects a published integration type and an authentication scheme for one project environment.
 An external system identifies the external account that records come from.
@@ -984,12 +1004,16 @@ The event subject keeps its separate organization, project, and short environmen
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
 `wamn_app` can use the `platform` schema and read `user`, `role`, `user_role`, `permission`, `env`, and the platform configuration tables.
 It can run the counter functions and `platform.set_pattern` and use the write log. The role has no grant on `platform.pat`.
-`platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`. It inserts the counter row at 1 when the row is absent, returns the value, and increments it, under the row lock. It tests no project and reads no claim. It refuses an id that is not a sequence with `undefined_object`. Guest numbering SQL resolves the sequence by `wamn_authority.current_app()` and the sequence name.
+`platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`.
+It refuses a sequence outside the bound application with `undefined_object`.
+It advances a PostgreSQL sequence or updates a row-backed counter. [Counters](#counters)
 The guest calls the counter functions in the host operation transaction.
-`platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and makes sure of the sequence id in the same way. It gives a `per=` counter one value for each key: under a transaction advisory lock on the key, it returns the value of the key row, or takes the next value of the `''` allocator row and inserts the key row with it. It refuses the `''` key with `invalid_parameter_value`.
+`platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and requires a sequence from the bound application.
+It gives a `per=` counter one value for each key under a transaction advisory lock.
+It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and checks the application and operation in the bound transaction identity.
-It inserts or updates the counter row under the row lock. It refuses a value below 1 with `invalid_parameter_value`.
-`platform.set_pattern(sequence, pattern)` is `SECURITY DEFINER` and updates the sequence with that ID.
+It refuses a value below 1 with `invalid_parameter_value`.
+`platform.set_pattern` is `SECURITY DEFINER` and accepts the counter names from the host's parsed pattern.
 It checks the application and operation in the same order.
 Both functions refuse a missing sequence with SQLSTATE `42501`.
 Both functions compare the operation name without its version suffix.
@@ -1098,7 +1122,7 @@ Each installer holds a session advisory lock across these steps. A session advis
 1. For the system database, `postgres` makes sure that the required roles exist. Setup then switches to `wamn_system` to install the history helpers, apply the migrations, and apply the system grants. It restores `postgres` to revoke `CONNECT` from `PUBLIC` on other databases. For a project database, setup uses `wamn_migration` for all four steps.
 2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
 3. Apply the pending numbered files for the database.
-4. If you set up a project database, run `project-grants.sql` as the migration owner. [Project grants](../../deploy/sql/project-grants.sql)
+4. For a project, the installer updates counter storage and applies `project-grants.sql` in one transaction. [Project grants](../../deploy/sql/project-grants.sql)
    For both databases, run `definer-privileges.sql` and apply the grants and revokes for that database as the migration owner.
    The system installer then restores the administrator role and revokes `CONNECT` from `PUBLIC` on other databases.
 

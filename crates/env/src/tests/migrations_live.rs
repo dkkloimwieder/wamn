@@ -205,10 +205,16 @@ async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> a
     use crate::env::database::DatabaseConnection;
     use crate::project_setup::{install_project, install_project_with};
     use crate::registry::lifecycle_lock::LifecycleLock;
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, sync::Arc};
+    use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
+    use wamn_authentication::authorization::Authorization;
     use wamn_platform_install::provision_org::create_env_worker_login;
-    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_plugin::number_counter::{NumberSet, set_number};
+    use wamn_postgres::{
+        ResolvedCredential, WamnPostgres, provisioning_transaction::provisioning_transaction,
+    };
     use wamn_registry::Triple;
+    use wamn_routes::{HostOperation, HostRouteSet, host_wire::NumberCounterSetRequest};
     use wamn_test_infrastructure::database;
 
     let system = database::system().await?;
@@ -231,8 +237,100 @@ async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> a
     let database_name = "project";
     let url = database::bootstrap_project(&system.postgres, database_name).await?;
     let mut client = wamn_postgres::connect(url.as_str()).await?;
+    sqlx::query("CREATE SCHEMA wamn_numbering")
+        .execute(&mut client)
+        .await?;
     install_project(&mut client, database_name).await?;
     install_project(&mut client, database_name).await?;
+    LifecycleLock::hold(
+        DatabaseConnection::Direct(url.as_str()),
+        &triple,
+        async |lock| {
+            crate::env_sql_effects::create_number_sequences(
+                lock,
+                &[crate::configuration::SequenceDefault {
+                    app: "receiving".parse()?,
+                    name: "orders".into(),
+                    pattern: "PO-{seq:n}-{seq:g,gapless}".into(),
+                }],
+            )
+            .await
+        },
+    )
+    .await?;
+    let principal = wamn_test_infrastructure::identity::platform_principal_id(
+        &mut client,
+        "wamn:provisioning",
+    )
+    .await?;
+    let guest_url = system.postgres.database_url(
+        database_name,
+        wamn_identity_protocol::workload_role::WorkloadRoleFamily::App.login_name(),
+        database::PASSWORD,
+    )?;
+    let mut guest = wamn_postgres::connect(guest_url.as_str()).await?;
+    let issue = async |guest: &mut sqlx::PgConnection, counter: &str| -> anyhow::Result<i64> {
+        use sqlx::Connection as _;
+        let mut tx = guest.begin().await?;
+        wamn_postgres::bind_transaction_identity(&mut tx, &principal, "", "receiving", None, None)
+            .await?;
+        let number = sqlx::query_scalar(
+            "SELECT platform.bump_counter(id, $1, '') FROM platform.number_sequence
+             WHERE app = 'receiving' AND name = 'orders'",
+        )
+        .bind(counter)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(number)
+    };
+    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(ResetGuestCredential(
+        ResolvedCredential {
+            database_url: guest_url.to_string(),
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 1,
+            wait_timeout_ms: 2000,
+            statement_timeout_ms: 5000,
+        },
+    ))));
+    let authorization = Arc::new(Authorization::new(Arc::clone(&pools)));
+    let operation_host = wamn_plugin::OperationHost::new(pools, authorization, 0, Arc::default());
+    let (attachment_id, attachment) = HostRouteSet::App
+        .attachments()
+        .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberCounterSet)
+        .expect("the counter set route is registered");
+    let project_env_key =
+        wamn_registry::name::project_env_key(&triple.org, &triple.project, &triple.env);
+    let request = NumberCounterSetRequest {
+        app: "receiving".parse()?,
+        sequence: "orders".into(),
+        counter: "n".into(),
+        key: String::new(),
+        value: 1,
+    };
+    let set = async || {
+        let caller = AuthenticatedCaller::new(
+            attachment_id.clone(),
+            principal,
+            CredentialType::Session,
+            false,
+            [attachment.reference.clone()].into(),
+            None,
+        );
+        set_number(
+            &operation_host,
+            &triple.project,
+            &project_env_key,
+            caller,
+            &attachment.operation,
+            "reset-counter",
+            NumberSet::Counter(&request),
+        )
+        .await
+    };
+    assert_eq!(issue(&mut guest, "n").await?, 1);
+    assert_eq!(issue(&mut guest, "g").await?, 1);
+    let response = set().await?;
     let owner = database::database_admin_url(&system.postgres, database_name)?;
     LifecycleLock::hold(
         DatabaseConnection::Direct(system_url.as_str()),
@@ -268,5 +366,31 @@ async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> a
             .fetch_one(&mut observer)
             .await?;
     assert!(installed, "the new project migration did not create the table");
+    let last_issued: Option<i64> = sqlx::query_scalar(
+        "SELECT c.last_issued FROM platform.number_counter AS c
+         JOIN platform.number_sequence AS s ON s.id = c.sequence_id
+         WHERE s.app = 'receiving' AND s.name = 'orders' AND c.counter = 'n' AND c.key_value = ''",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(last_issued, None);
+    assert_eq!(issue(&mut guest, "n").await?, 1);
+    assert_eq!(issue(&mut guest, "g").await?, 1);
+    assert_eq!(set().await?, response);
+    assert_eq!(issue(&mut guest, "n").await?, 2);
     Ok(())
+}
+
+struct ResetGuestCredential(wamn_postgres::ResolvedCredential);
+
+#[async_trait::async_trait]
+impl wamn_postgres::CredentialProvider for ResetGuestCredential {
+    async fn resolve(
+        &self,
+        _project: &wamn_registry::ProjectId,
+        class: wamn_identity_protocol::AuthorityClass,
+        _project_env_key: Option<&wamn_registry::ProjectEnvKey>,
+    ) -> anyhow::Result<Option<wamn_postgres::ResolvedCredential>> {
+        Ok((class == wamn_identity_protocol::AuthorityClass::GuestSql).then(|| self.0.clone()))
+    }
 }

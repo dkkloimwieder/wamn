@@ -3,7 +3,7 @@
 //!
 //! A pattern is literal text plus tokens:
 //!
-//! - `{seq:<counter>[,reset=<key>][,per=<key>][,width=N|0N][,pad=C][,hex]}`: one
+//! - `{seq:<counter>[,reset=<key>|,per=<key>|,gapless][,width=N|0N][,pad=C][,hex]}`: one
 //!   counter. Options are comma-separated and their order is free.
 //! - `{field:<name>}`: a field of the record, as text.
 //! - `{date:FMT}`: the transaction date, with `FMT` one of `YYYY`, `YY`, `MM`,
@@ -44,6 +44,7 @@ pub enum Part {
 pub struct Counter {
     name: Box<str>,
     policy: Policy,
+    gapless: bool,
     width: Option<u16>,
     pad: char,
     hex: bool,
@@ -58,6 +59,16 @@ impl Counter {
     /// When the counter starts again, or whether a key reuses its value.
     pub const fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// Whether an unkeyed counter returns its value on rollback.
+    pub const fn gapless(&self) -> bool {
+        self.gapless
+    }
+
+    /// Whether the counter takes its numbers from a PostgreSQL sequence.
+    pub const fn uses_postgres_sequence(&self) -> bool {
+        matches!(self.policy, Policy::Always) && !self.gapless
     }
 
     /// The width the value is padded to, if the token states one.
@@ -75,7 +86,7 @@ impl Counter {
         self.hex
     }
 
-    /// Whether the token is bare: `{seq:<counter>}` with no option.
+    /// Whether the token renders an unkeyed decimal counter without padding.
     pub const fn is_bare(&self) -> bool {
         matches!(self.policy, Policy::Always)
             && self.width.is_none()
@@ -171,6 +182,13 @@ impl Pattern {
         })
     }
 
+    /// The counter names that use PostgreSQL sequences.
+    pub fn sequence_counters(&self) -> impl Iterator<Item = &str> {
+        self.counters()
+            .filter(|counter| counter.uses_postgres_sequence())
+            .map(Counter::name)
+    }
+
     /// The record fields the pattern names, sorted and once each: every
     /// `{field:...}` token and every field key. A caller passes exactly these.
     pub fn fields(&self) -> Vec<&str> {
@@ -191,8 +209,7 @@ impl Pattern {
         fields
     }
 
-    /// Whether the pattern is one bare counter, `{seq:<counter>}`, and nothing
-    /// else: the only pattern a numbered field that is not text takes.
+    /// Whether the pattern renders a bare counter, the form integer fields use.
     pub fn is_bare_counter(&self) -> bool {
         matches!(&*self.parts, [Part::Counter(counter)] if counter.is_bare())
     }
@@ -341,6 +358,7 @@ fn counter(body: &str) -> Result<(Part, Option<Box<str>>), PatternError> {
     let mut width = None;
     let mut pad = None;
     let mut hex = false;
+    let mut gapless = false;
     for option in options {
         let invalid = |detail: &str| {
             PatternError::new(
@@ -391,14 +409,26 @@ fn counter(body: &str) -> Result<(Part, Option<Box<str>>), PatternError> {
                 return Err(invalid("states hex twice"));
             }
             hex = true;
+        } else if option == "gapless" {
+            if gapless {
+                return Err(invalid("states gapless twice"));
+            }
+            gapless = true;
         } else {
-            return Err(invalid("is not reset=, per=, width=, 0N, pad= or hex"));
+            return Err(invalid("is not reset=, per=, gapless, width=, 0N, pad= or hex"));
         }
+    }
+    if gapless && policy != Policy::Always {
+        return Err(PatternError::new(
+            PatternErrorType::InvalidOption,
+            format!("counter {name} cannot use gapless with reset= or per="),
+        ));
     }
     Ok((
         Part::Counter(Counter {
             name: name.into(),
             policy,
+            gapless,
             width,
             pad: pad.unwrap_or('0'),
             hex,
@@ -579,6 +609,14 @@ mod tests {
     }
 
     #[test]
+    fn gapless_uses_the_transactional_counter() {
+        let pattern = parse("{seq:g,gapless}{seq:n}{seq:r,reset=date:YY}").unwrap();
+        assert!(pattern.counters().next().unwrap().gapless());
+        assert_eq!(pattern.sequence_counters().collect::<Vec<_>>(), ["n"]);
+        assert!(parse("{seq:g,gapless}").unwrap().is_bare_counter());
+    }
+
+    #[test]
     fn refusals_carry_their_type() {
         for (pattern, type_) in [
             ("{date:YYYYMM}", PatternErrorType::UnknownDateFormat),
@@ -591,6 +629,9 @@ mod tests {
             ("{seq:n,width=0}", PatternErrorType::InvalidOption),
             ("{seq:n,width=4,05}", PatternErrorType::InvalidOption),
             ("{seq:n,reset=a,per=b}", PatternErrorType::InvalidOption),
+            ("{seq:n,gapless,reset=a}", PatternErrorType::InvalidOption),
+            ("{seq:n,per=a,gapless}", PatternErrorType::InvalidOption),
+            ("{seq:n,gapless,gapless}", PatternErrorType::InvalidOption),
             ("{seq:n,pad=ab}", PatternErrorType::InvalidOption),
             ("{seq:n}{seq:n}", PatternErrorType::InvalidCounter),
             ("{seq:n,reset=n}", PatternErrorType::InvalidCounter),

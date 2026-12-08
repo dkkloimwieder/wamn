@@ -59,43 +59,6 @@ async fn project_functions_deny_public_execute_before_grants() {
     );
 }
 
-#[test]
-fn numbering_set_sql_matches_registered_operation_names_without_versions() {
-    use crate::project_setup::PROJECT_MIGRATIONS;
-    use wamn_routes::{HostOperation, HostRouteSet};
-
-    let migrations = PROJECT_MIGRATIONS;
-    for (function, route) in [
-        ("set_counter", HostOperation::NumberCounterSet),
-        ("set_pattern", HostOperation::NumberSequenceSet),
-    ] {
-        let declaration = format!("CREATE OR REPLACE FUNCTION platform.{function}(");
-        let body = migrations
-            .iter()
-            .find_map(|migration| {
-                migration
-                    .sql
-                    .as_str()
-                    .split_once(declaration.as_str())
-                    .and_then(|(_, definition)| definition.split_once("\n$$;"))
-            })
-            .unwrap_or_else(|| panic!("platform.{function} must be in the installed schema"))
-            .0;
-        let literal = body
-            .split_once("split_part(caller.operation, '@', 1) IS DISTINCT FROM '")
-            .and_then(|(_, comparison)| comparison.split_once('\''))
-            .unwrap_or_else(|| panic!("platform.{function} must compare an operation name"))
-            .0;
-        let (_, attachment) = HostRouteSet::App
-            .attachments()
-            .find(|(_, attachment)| attachment.route.operation == route)
-            .unwrap_or_else(|| panic!("the route for platform.{function} must be registered"));
-        let registered = attachment.operation.as_str();
-        let name = registered.split_once('@').map_or(registered, |(name, _)| name);
-        assert_eq!(literal, name, "platform.{function}");
-    }
-}
-
 /// Install the project database and exercise its access rules.
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
@@ -275,7 +238,7 @@ BEGIN
   LOOP
     relation := to_regclass(format('%I.%I', source.schemaname, source.tablename));
     logs_rows := source.schemaname = 'catalog' OR (source.tablename NOT IN (
-      'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter', 'write_log',
+      'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter_state', 'write_log',
       'tx_identity', 'login_principal', 'connection_event', 'user_authority_version'
     ) AND NOT EXISTS (
       SELECT FROM pg_constraint c

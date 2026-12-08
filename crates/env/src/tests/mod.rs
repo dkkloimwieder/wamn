@@ -5,6 +5,7 @@ mod apply_package_live;
 mod fixture_digest;
 mod history_retention_live;
 mod migrations_live;
+mod numbering;
 mod operation_grants;
 mod project_authority;
 mod project_schema;

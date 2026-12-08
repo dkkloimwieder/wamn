@@ -159,12 +159,25 @@ pub(crate) async fn apply_project_migrations(
     Ok(())
 }
 
-async fn apply_project_grants(
+pub(crate) async fn apply_project_grants(
     client: &mut PgConnection,
     database: &str,
     login: &wamn_role::LoginName,
 ) -> anyhow::Result<()> {
-    let mut tx = client.begin().await?;
+    // The move must see writes that commit while it waits for the old tables.
+    let mut tx = client
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let move_counters: bool =
+        sqlx::query_scalar("SELECT to_regclass('platform.number_counter_state') IS NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if move_counters {
+        sqlx::raw_sql(include_str!("../../../deploy/sql/project-numbering.sql"))
+            .execute(&mut *tx)
+            .await?;
+        crate::env_sql_effects::move_number_counters(&mut tx).await?;
+    }
     sqlx::raw_sql(include_str!("../../../deploy/sql/project-grants.sql"))
         .execute(&mut *tx)
         .await?;

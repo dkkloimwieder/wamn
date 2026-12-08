@@ -736,7 +736,7 @@ async fn assert_sequence_numbers(
         "SELECT sequence.name, sequence.pattern, counter.counter
          FROM platform.number_sequence AS sequence
          JOIN platform.number_counter AS counter ON counter.sequence_id = sequence.id
-         WHERE sequence.app = $1 AND counter.key_value = ''",
+         WHERE sequence.app = $1 AND counter.key_value = '' AND counter.last_issued IS NOT NULL",
     )
     .bind(APP)
     .fetch_all(&mut database.connection)
@@ -777,7 +777,7 @@ fn counter_value<'a>(pattern: &'a Pattern, number: &str) -> anyhow::Result<(&'a 
 
 async fn next_counter(database: &mut Observed, sequence: &str, counter: &Counter) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT counter.value
+        "SELECT counter.next_value
          FROM platform.number_sequence AS sequence
          JOIN platform.number_counter AS counter ON counter.sequence_id = sequence.id
          WHERE sequence.app = $1 AND sequence.name = $2 AND counter.counter = $3

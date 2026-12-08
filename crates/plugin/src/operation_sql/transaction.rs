@@ -165,14 +165,38 @@ impl Transaction {
         .await
     }
 
-    pub(crate) async fn set_pattern(&self, sequence: &str, pattern: &str) -> Result<(), SqlError> {
+    pub(crate) async fn previous_counter_patterns(
+        &self,
+        sequence: &str,
+    ) -> Result<Vec<String>, SqlError> {
         with_txn_conn(&self.state, |mut connection| async move {
-            let result = sqlx::query("SELECT platform.set_pattern($1::text::uuid, $2)")
+            let result = sqlx::query_scalar(
+                "SELECT pattern FROM platform.number_counter_patterns($1::text::uuid)
+                 ORDER BY history_position DESC",
+            )
+            .bind(sequence)
+            .fetch_all(connection.connection())
+            .await;
+            (connection, result)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_pattern(
+        &self,
+        sequence: &str,
+        pattern: &str,
+        sequence_counters: &[&str],
+        row_counters: &[&str],
+    ) -> Result<bool, SqlError> {
+        with_txn_conn(&self.state, |mut connection| async move {
+            let result = sqlx::query_scalar("SELECT platform.set_pattern($1::text::uuid, $2, $3, $4)")
                 .bind(sequence)
                 .bind(pattern)
-                .execute(connection.connection())
-                .await
-                .map(drop);
+                .bind(sequence_counters)
+                .bind(row_counters)
+                .fetch_one(connection.connection())
+                .await;
             (connection, result)
         })
         .await
@@ -384,7 +408,7 @@ mod tests {
         let change = transaction
             .query(
                 execution,
-                "SELECT platform.set_pattern($1::text::uuid, $2)".into(),
+                "SELECT platform.set_pattern($1::text::uuid, $2, ARRAY['n'], ARRAY[]::text[])".into(),
                 vec![
                     SqlValue::Text(sequence.to_string()),
                     SqlValue::Text("ORDER-{seq:n}".into()),

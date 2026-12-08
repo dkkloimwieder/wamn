@@ -257,11 +257,14 @@ common::journey! {
             )
             .await?;
             let bare = format!("L-{index}");
+            let gapless = format!("G-{index}");
             let observed = &answer[0]["value"];
             anyhow::ensure!(
                 observed["records"] == "0"
                     && observed["bare"] == bare
                     && observed["bare_peek"] == bare
+                    && observed["gapless"] == gapless
+                    && observed["gapless_peek"] == gapless
                     && observed["keyed"] == keyed
                     && observed["keyed_peek"] == keyed,
                 "number {index} answers {bare} and {keyed}: {answer}"

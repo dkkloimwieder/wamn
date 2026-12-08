@@ -57,7 +57,7 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     let mut seed = provisioning_transaction(&mut admin).await?;
     let sequence: Uuid = sqlx::query_scalar(
         "INSERT INTO platform.number_sequence (app, name, pattern)
-         VALUES ('receiving', 'orders', 'PO-{seq:n}') RETURNING id",
+         VALUES ('receiving', 'orders', 'PO-{seq:n}-{seq:batch,per=customer}') RETURNING id",
     )
     .fetch_one(&mut *seed)
     .await?;
@@ -76,9 +76,47 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     let pattern = operation(HostOperation::NumberSequenceSet);
     let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
     let mut guest = common::log_in(&login).await?;
+    for statement in [
+        "SELECT platform.bump_counter($1, 'n', '')",
+        "SELECT platform.assign_counter($1, 'batch', 'customer')",
+    ] {
+        let mut transaction = guest.begin().await?;
+        wamn_postgres::bind_transaction_identity(
+            &mut transaction, &principal, "", "shipping", None, None,
+        )
+        .await?;
+        let error = sqlx::query(statement)
+            .bind(sequence)
+            .execute(&mut *transaction)
+            .await
+            .expect_err("the numbering functions must refuse another application's sequence");
+        assert_eq!(common::sqlstate(&error).as_deref(), Some("42704"));
+        transaction.rollback().await?;
+    }
+    for (key, sqlstate) in [(None, "22004"), (Some(""), "22023")] {
+        let mut transaction = guest.begin().await?;
+        wamn_postgres::bind_transaction_identity(
+            &mut transaction, &principal, "", "receiving", None, None,
+        )
+        .await?;
+        let error = sqlx::query("SELECT platform.assign_counter($1, 'batch', $2)")
+            .bind(sequence)
+            .bind(key)
+            .execute(&mut *transaction)
+            .await
+            .expect_err("a per-key counter requires a nonempty key");
+        assert_eq!(common::sqlstate(&error).as_deref(), Some(sqlstate));
+        transaction.rollback().await?;
+    }
     for (statement, required, other) in [
+        (
+            "SELECT platform.set_pattern(
+                $1, 'ORDER-{seq:n}-{seq:batch,per=customer}', ARRAY['n'], ARRAY['batch']
+             )",
+            pattern,
+            counter,
+        ),
         ("SELECT platform.set_counter($1, 'n', '', 7)", counter, pattern),
-        ("SELECT platform.set_pattern($1, 'ORDER-{seq:n}')", pattern, counter),
     ] {
         for (app, bound) in [
             ("receiving", Some(other)),
@@ -111,9 +149,20 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
         transaction.commit().await?;
     }
 
+    let mut transaction = guest.begin().await?;
+    wamn_postgres::bind_transaction_identity(
+        &mut transaction, &principal, "", "receiving", Some(counter), None,
+    )
+    .await?;
+    sqlx::query("SELECT platform.set_counter($1, 'n', '', 13)")
+        .bind(sequence)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.rollback().await?;
+
     let mut observer = database::observer(&project.postgres, &project.database).await?;
-    let (pattern, value): (String, i64) = sqlx::query_as(
-        "SELECT s.pattern, c.value
+    let (pattern, value, last_issued): (String, i64, Option<i64>) = sqlx::query_as(
+        "SELECT s.pattern, c.next_value, c.last_issued
          FROM platform.number_sequence AS s
          JOIN platform.number_counter AS c ON c.sequence_id = s.id
          WHERE s.id = $1 AND c.counter = 'n' AND c.key_value = ''",
@@ -121,8 +170,62 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     .bind(sequence)
     .fetch_one(&mut observer)
     .await?;
-    assert_eq!(pattern, "ORDER-{seq:n}");
+    assert_eq!(pattern, "ORDER-{seq:n}-{seq:batch,per=customer}");
     assert_eq!(value, 7);
+    assert_eq!(last_issued, None);
+
+    let has_sequence_rights: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM pg_sequences AS s
+             WHERE s.schemaname = 'platform' AND starts_with(s.sequencename::text, 'number_counter_')
+               AND has_sequence_privilege($1::name, format('%I.%I', s.schemaname, s.sequencename),
+                                          'USAGE, SELECT, UPDATE')
+         )",
+    )
+    .bind(WorkloadRoleFamily::App.login_name())
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(!has_sequence_rights);
+
+    let mut transaction = guest.begin().await?;
+    wamn_postgres::bind_transaction_identity(
+        &mut transaction, &principal, "", "receiving", None, None,
+    )
+    .await?;
+    let issued: i64 = sqlx::query_scalar("SELECT platform.bump_counter($1, 'n', '')")
+        .bind(sequence)
+        .fetch_one(&mut *transaction)
+        .await?;
+    assert_eq!(issued, 7);
+    transaction.commit().await?;
+
+    let mut snapshot = observer
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    sqlx::query("SELECT pg_current_snapshot()")
+        .execute(&mut *snapshot)
+        .await?;
+    let mut transaction = guest.begin().await?;
+    wamn_postgres::bind_transaction_identity(
+        &mut transaction, &principal, "", "receiving", Some(counter), None,
+    )
+    .await?;
+    sqlx::query("SELECT platform.set_counter($1, 'n', '', 20)")
+        .bind(sequence)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    let (legacy, last_issued, next): (i64, Option<i64>, i64) = sqlx::query_as(
+        "SELECT value, last_issued, next_value FROM platform.number_counter
+         WHERE sequence_id = $1 AND counter = 'n' AND key_value = ''",
+    )
+    .bind(sequence)
+    .fetch_one(&mut *snapshot)
+    .await?;
+    assert_eq!(legacy - 1, issued);
+    assert_eq!(last_issued, Some(issued));
+    assert_eq!(next, 20);
+    snapshot.commit().await?;
     Ok(())
 }
 

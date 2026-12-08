@@ -1,9 +1,11 @@
 //! Change counters and patterns in the caller's operation transaction.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::Value;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_number_pattern::{Pattern, Policy};
+use wamn_number_pattern::{Counter, Pattern, Policy};
 use wamn_package::registered_operation::RegisteredOperation;
 use wamn_postgres::{SessionIdentity, SqlError};
 use wamn_registry::{AppName, ProjectEnvKey, ProjectId};
@@ -66,8 +68,6 @@ pub struct NumberSetError {
     type_: NumberSetErrorType,
     source: Option<anyhow::Error>,
     context: String,
-    set: String,
-    request_id: String,
 }
 
 #[derive(Debug)]
@@ -92,7 +92,7 @@ impl std::fmt::Display for NumberSetError {
         if let Some(source) = &self.source {
             write!(formatter, ": {source:?}")?;
         }
-        write!(formatter, " (request {:?}, set {})", self.request_id, self.set)
+        Ok(())
     }
 }
 
@@ -102,28 +102,19 @@ impl std::error::Error for NumberSetError {
     }
 }
 
-fn refused(set: &NumberSet<'_>, request_id: &str, refusal: NumberSetRefusal) -> NumberSetError {
+fn refused(refusal: NumberSetRefusal) -> NumberSetError {
     NumberSetError {
         context: format!("the number set was refused: {refusal:?}"),
         type_: NumberSetErrorType::Refused(refusal),
         source: None,
-        set: format!("{set:?}"),
-        request_id: request_id.to_owned(),
     }
 }
 
-fn failed(
-    set: &NumberSet<'_>,
-    request_id: &str,
-    context: impl Into<String>,
-    source: Option<anyhow::Error>,
-) -> NumberSetError {
+fn failed(context: impl Into<String>, source: Option<anyhow::Error>) -> NumberSetError {
     NumberSetError {
         type_: NumberSetErrorType::Failed,
         source,
         context: context.into(),
-        set: format!("{set:?}"),
-        request_id: request_id.to_owned(),
     }
 }
 
@@ -143,15 +134,14 @@ pub async fn set_number(
     request_id: &str,
     set: NumberSet<'_>,
 ) -> Result<Value, NumberSetError> {
-    let refusal = |refusal| refused(&set, request_id, refusal);
     if matches!(&set, NumberSet::Counter(counter) if counter.value < 1) {
-        return Err(refusal(NumberSetRefusal::InvalidInput { field: "value" }));
+        return Err(refused(NumberSetRefusal::InvalidInput { field: "value" }));
     }
     if request_id.is_empty() {
-        return Err(refusal(NumberSetRefusal::InvalidInput { field: "request_id" }));
+        return Err(refused(NumberSetRefusal::InvalidInput { field: "request_id" }));
     }
     if request_id.contains('\0') {
-        return Err(refusal(NumberSetRefusal::RequestIdContainsNul));
+        return Err(refused(NumberSetRefusal::RequestIdContainsNul));
     }
 
     let scope = format!("wamn:number-set:{}", uuid::Uuid::new_v4());
@@ -176,14 +166,7 @@ pub async fn set_number(
             read: false,
         },
     )
-    .map_err(|error| {
-        failed(
-            &set,
-            request_id,
-            "bind the set's authenticated caller",
-            Some(error),
-        )
-    })?;
+    .map_err(|error| failed("bind the set's authenticated caller", Some(error)))?;
     set_in_transaction(postgres, invocation.id(), operation, request_id, &set).await
 }
 
@@ -194,7 +177,7 @@ async fn set_in_transaction(
     request_id: &str,
     set: &NumberSet<'_>,
 ) -> Result<Value, NumberSetError> {
-    let with_source = |context, error| failed(set, request_id, context, Some(error));
+    let with_source = |context, error| failed(context, Some(error));
     let answer = set
         .answer()
         .map_err(|error| with_source("encode the number set result", error.into()))?;
@@ -237,19 +220,14 @@ async fn set_in_transaction(
         }
         Claim::Conflict => {
             let _ = transaction.rollback().await;
-            return Err(refused(set, request_id, NumberSetRefusal::IdempotencyConflict));
+            return Err(refused(NumberSetRefusal::IdempotencyConflict));
         }
         Claim::InProgress | Claim::OutcomeUnknown => {
             let _ = transaction.rollback().await;
-            return Err(failed(
-                set,
-                request_id,
-                "the write log holds an unfinished claim",
-                None,
-            ));
+            return Err(failed("the write log holds an unfinished claim", None));
         }
     }
-    if let Err(error) = write_number(&transaction, operation, set, request_id).await {
+    if let Err(error) = write_number(&transaction, operation, set).await {
         let _ = transaction.rollback().await;
         return Err(error);
     }
@@ -264,13 +242,9 @@ async fn write_number(
     transaction: &OperationTransaction,
     operation: &RegisteredOperation,
     set: &NumberSet<'_>,
-    request_id: &str,
 ) -> Result<(), NumberSetError> {
-    let refusal = |refusal| refused(set, request_id, refusal);
     let database_error = |error: SqlError| {
         failed(
-            set,
-            request_id,
             "write the number sequence or counter",
             Some(crate::types::into_guest_error(error).into()),
         )
@@ -292,28 +266,22 @@ async fn write_number(
         .await
         .map_err(database_error)?
     else {
-        return Err(refusal(NumberSetRefusal::SequenceNotFound));
+        return Err(refused(NumberSetRefusal::SequenceNotFound));
     };
 
-    let stored = wamn_number_pattern::parse(&stored).map_err(|source| match set {
-        NumberSet::Counter(_) => {
-            let mut error = refusal(NumberSetRefusal::CounterNotFound);
-            error.source = Some(source.into());
-            error
-        }
-        NumberSet::Pattern(_) => {
-            failed(set, request_id, "parse the stored pattern", Some(source.into()))
-        }
+    let stored = wamn_number_pattern::parse(&stored).map_err(|_| match set {
+        NumberSet::Counter(_) => refused(NumberSetRefusal::CounterNotFound),
+        NumberSet::Pattern(_) => failed("parse the stored pattern", None),
     })?;
     let write_error = |error| match error {
-        SqlError::PermissionDenied => refusal(NumberSetRefusal::PermissionDenied {
+        SqlError::PermissionDenied => refused(NumberSetRefusal::PermissionDenied {
             operation: wamn_package::sealed_operation_reference(operation.as_str()).to_owned(),
         }),
         error => database_error(error),
     };
     match set {
         NumberSet::Counter(counter) => {
-            validate_counter(&stored, counter).map_err(refusal)?;
+            validate_counter(&stored, counter).map_err(refused)?;
             transaction
                 .session
                 .set_counter(&sequence, &counter.counter, &counter.key, counter.value)
@@ -321,12 +289,49 @@ async fn write_number(
                 .map_err(write_error)
         }
         NumberSet::Pattern(pattern) => {
-            validate_pattern(&stored, pattern, request_id)?;
-            transaction
+            let proposed = parse_pattern(pattern)?;
+            let mut new_names: BTreeMap<_, _> = proposed
+                .counters()
+                .filter(|counter| !stored.counters().any(|old| old.name() == counter.name()))
+                .map(|counter| (counter.name(), counter))
+                .collect();
+            if !new_names.is_empty() {
+                let history = transaction
+                    .session
+                    .previous_counter_patterns(&sequence)
+                    .await
+                    .map_err(write_error)?;
+                for source in &history {
+                    let previous = wamn_number_pattern::parse(source)
+                        .map_err(|_| failed("parse the previous number pattern", None))?;
+                    for counter in previous.counters() {
+                        if let Some(proposed) = new_names.remove(counter.name())
+                            && counter_policy_changed(counter, proposed)
+                        {
+                            return Err(refused(NumberSetRefusal::PatternCounterChanged));
+                        }
+                    }
+                    if new_names.is_empty() {
+                        break;
+                    }
+                }
+            }
+            validate_pattern(&stored, &proposed)?;
+            let sequence_counters: Vec<_> = proposed.sequence_counters().collect();
+            let row_counters: Vec<_> = proposed
+                .counters()
+                .filter(|counter| !counter.uses_postgres_sequence())
+                .map(wamn_number_pattern::Counter::name)
+                .collect();
+            let changed = transaction
                 .session
-                .set_pattern(&sequence, &pattern.pattern)
+                .set_pattern(&sequence, &pattern.pattern, &sequence_counters, &row_counters)
                 .await
-                .map_err(write_error)
+                .map_err(write_error)?;
+            if !changed {
+                return Err(refused(NumberSetRefusal::PatternCounterChanged));
+            }
+            Ok(())
         }
     }
 }
@@ -343,38 +348,35 @@ fn validate_counter(stored: &Pattern, set: &NumberCounterSetRequest) -> Result<(
     }
 }
 
-fn validate_pattern(
-    stored: &Pattern,
-    set: &NumberSequenceSetRequest,
-    request_id: &str,
-) -> Result<(), NumberSetError> {
-    let request = NumberSet::Pattern(set);
-    let refusal = |refusal| refused(&request, request_id, refusal);
-    let invalid = || refusal(NumberSetRefusal::InvalidInput { field: "pattern" });
+fn parse_pattern(set: &NumberSequenceSetRequest) -> Result<Pattern, NumberSetError> {
+    let invalid = || refused(NumberSetRefusal::InvalidInput { field: "pattern" });
     if set.pattern.is_empty() || set.pattern.contains('\0') {
         return Err(invalid());
     }
-    let proposed = wamn_number_pattern::parse(&set.pattern).map_err(|source| {
-        let mut error = invalid();
-        error.source = Some(source.into());
-        error
-    })?;
+    wamn_number_pattern::parse(&set.pattern).map_err(|_| invalid())
+}
+
+fn validate_pattern(stored: &Pattern, proposed: &Pattern) -> Result<(), NumberSetError> {
     if proposed.counters().any(|counter| {
         stored
             .counters()
             .find(|previous| previous.name() == counter.name())
-            .is_some_and(|previous| previous.policy() != counter.policy())
+            .is_some_and(|previous| counter_policy_changed(previous, counter))
     }) {
-        return Err(refusal(NumberSetRefusal::PatternCounterChanged));
+        return Err(refused(NumberSetRefusal::PatternCounterChanged));
     }
     let fields = stored.fields();
     if proposed.fields().iter().any(|field| !fields.contains(field)) {
-        return Err(refusal(NumberSetRefusal::PatternFieldsAdded));
+        return Err(refused(NumberSetRefusal::PatternFieldsAdded));
     }
     if stored.is_bare_counter() && !proposed.is_bare_counter() {
-        return Err(refusal(NumberSetRefusal::PatternRequiresBareCounter));
+        return Err(refused(NumberSetRefusal::PatternRequiresBareCounter));
     }
     Ok(())
+}
+
+fn counter_policy_changed(previous: &Counter, proposed: &Counter) -> bool {
+    previous.policy() != proposed.policy() || previous.gapless() != proposed.gapless()
 }
 
 #[cfg(test)]
@@ -390,7 +392,7 @@ mod tests {
 
     use super::{
         AuthenticatedCaller, NumberCounterSetRequest, NumberSequenceSetRequest, NumberSet,
-        NumberSetRefusal, OperationHost, set_number, validate_pattern,
+        NumberSetRefusal, OperationHost, parse_pattern, set_number, validate_pattern,
     };
 
     #[test]
@@ -402,6 +404,7 @@ mod tests {
         let formatted = wamn_number_pattern::parse("{field:site}-{seq:n,reset=year}")?;
         let assigned = wamn_number_pattern::parse("{field:site}-{seq:n,per=year}")?;
         let bare = wamn_number_pattern::parse("{seq:n}")?;
+        let gapless = wamn_number_pattern::parse("PO-{seq:n,gapless}")?;
         for (stored, pattern, expected) in [
             (&formatted, "PO-2/{seq:n,reset=year,width=4,pad=X,hex}", None),
             (&formatted, "PO-{seq:n", Some(InvalidInput { field: "pattern" })),
@@ -417,6 +420,9 @@ mod tests {
             (&assigned, "PO-{seq:n,reset=year}", Some(PatternCounterChanged)),
             (&formatted, "PO-{seq:other,per=site}", None),
             (&bare, "{seq:n,reset=date:YYYY}", Some(PatternCounterChanged)),
+            (&bare, "{seq:n,gapless}", Some(PatternCounterChanged)),
+            (&gapless, "PO-{seq:n}", Some(PatternCounterChanged)),
+            (&gapless, "PO-{seq:n,width=4,gapless}", None),
             (&bare, "{seq:other}", None),
             (&bare, "{seq:n,width=2}", Some(PatternRequiresBareCounter)),
             (&bare, "PO-{seq:n}", Some(PatternRequiresBareCounter)),
@@ -427,7 +433,8 @@ mod tests {
                 pattern: pattern.into(),
             };
             assert_eq!(
-                validate_pattern(stored, &request, "edit-pattern")
+                parse_pattern(&request)
+                    .and_then(|proposed| validate_pattern(stored, &proposed))
                     .as_ref()
                     .err()
                     .and_then(super::NumberSetError::refusal),

@@ -6682,6 +6682,7 @@ name = "wamn-env"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "hex",
  "hyper",
@@ -6717,9 +6718,11 @@ dependencies = [
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
+ "wamn-number-pattern",
  "wamn-oci-reference",
  "wamn-package",
  "wamn-platform-install",
+ "wamn-plugin",
  "wamn-postgres",
  "wamn-principal",
  "wamn-registry",

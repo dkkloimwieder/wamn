@@ -883,6 +883,8 @@ The lifecycle lock excludes application deployment during reset.
 Reset stops application hosts and event users.
 It drops the objects owned by the migration login and restores that login's grants.
 It clears application catalog state and its history, runs, queued events, and authored workflows.
+It clears application request claims.
+It starts all number counters again at 1 and keeps counter-set claims within the write log's retention period.
 It clears package migration history and keeps platform migration history.
 It then applies every selected package's migrations in dependency order.
 
@@ -1348,7 +1350,7 @@ Both installers use this order.
 1. For the system database, `postgres` makes sure that the required roles exist. Setup then switches to `wamn_system` to install the history helpers, apply the migrations, and apply the system grants. It restores `postgres` to revoke `CONNECT` from `PUBLIC` on other databases. For a project database, setup uses `wamn_migration` for all four steps.
 2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
 3. Apply pending numbered SQL files through SQLx. The system uses `deploy/sql/system/` and each project uses `deploy/sql/project/`.
-4. If you set up a project database, run `project-grants.sql` as the migration owner.
+4. For a project, the installer updates counter storage and applies `project-grants.sql` in one transaction as the migration owner.
    For both databases, run `definer-privileges.sql` and apply the grants and revokes for that database as the migration owner.
    The system installer then restores the administrator role and revokes `CONNECT` from `PUBLIC` on other databases.
 

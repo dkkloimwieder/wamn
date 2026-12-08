@@ -1,4 +1,4 @@
-use crate::data::generated::sequences::{label, pick_label};
+use crate::data::generated::sequences::{gapless_label, label, pick_label};
 use wamn_guest::postgres_statements::Transaction;
 
 use crate::exports::platform_fixture::number::issue as contract;
@@ -24,6 +24,8 @@ async fn handle(
             records,
             bare: label::next().await?,
             bare_peek: label::peek().await?,
+            gapless: gapless_label::next().await?,
+            gapless_peek: gapless_label::peek().await?,
             keyed: pick_label::next(key.clone()).await?,
             keyed_peek: pick_label::peek(key).await?,
         })

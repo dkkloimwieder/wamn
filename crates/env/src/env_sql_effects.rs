@@ -30,6 +30,7 @@ use wamn_registry::{
     AppName, EnvName, OrgId, ProjectEnvKey, ProjectId, Triple, instance_suffix::InstanceSuffix,
     platform_domain::PlatformDomain,
 };
+use wamn_routes::HostOperation;
 use wamn_workflow_graph::WorkflowGraph;
 
 use crate::{
@@ -364,18 +365,106 @@ pub(crate) async fn create_number_sequences(
     )
     .await?;
     for sequence in sequences {
-        sqlx::query(
+        let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
             "INSERT INTO platform.number_sequence (app, name, pattern) \
-             VALUES ($1, $2, $3) ON CONFLICT (app, name) DO NOTHING",
+             VALUES ($1, $2, $3) ON CONFLICT (app, name) DO NOTHING RETURNING id",
         )
         .bind(sequence.app.as_str())
         .bind(&sequence.name)
         .bind(&sequence.pattern)
-        .execute(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await
-        .with_context(|| format!("create number sequence {}", sequence.name))?;
+        .context("create number sequence")?;
+        if let Some(id) = inserted {
+            let pattern = parse_number_pattern(&sequence.pattern)?;
+            let counters: Vec<_> = pattern.sequence_counters().collect();
+            create_counter_objects(&mut transaction, id, &counters, false).await?;
+        }
     }
     transaction.commit().await?;
+    Ok(())
+}
+
+/// Move counters while project setup holds the old table's exclusive lock.
+pub(crate) async fn move_number_counters(
+    project: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> anyhow::Result<()> {
+    let patterns: Vec<(uuid::Uuid, String, Vec<String>)> = sqlx::query_as(
+        "SELECT s.id, s.pattern, ARRAY(
+             SELECT c.counter FROM platform.number_counter_state AS c
+             WHERE c.sequence_id = s.id AND c.key_value = ''
+         )
+         FROM platform.number_sequence AS s",
+    )
+    .fetch_all(&mut **project)
+    .await?;
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    wamn_postgres::bind_platform_principal(
+        project,
+        wamn_principal::PlatformComponent::Provisioning,
+    )
+    .await?;
+    for (id, source, existing) in patterns {
+        let pattern = parse_number_pattern(&source)?;
+        let mut retired: BTreeSet<_> = existing.into_iter().collect();
+        for counter in pattern.counters() {
+            retired.remove(counter.name());
+        }
+        if !retired.is_empty() {
+            // A retired name can be a former unkeyed counter or a per= allocator.
+            // Use its latest pattern to distinguish them.
+            let prior_patterns: Vec<String> = sqlx::query_scalar(
+                "SELECT after->>'pattern' FROM platform.number_sequence_history
+                 WHERE row_key = jsonb_build_object('id', $1::uuid) AND after ? 'pattern'
+                 ORDER BY position DESC",
+            )
+            .bind(id)
+            .fetch_all(&mut **project)
+            .await?;
+            let mut counters = Vec::new();
+            for source in &prior_patterns {
+                for counter in parse_number_pattern(source)?.counters() {
+                    if let Some(name) = retired.take(counter.name())
+                        && counter.uses_postgres_sequence()
+                    {
+                        counters.push(name);
+                    }
+                }
+                if retired.is_empty() {
+                    break;
+                }
+            }
+            let counters: Vec<_> = counters.iter().map(String::as_str).collect();
+            create_counter_objects(project, id, &counters, true).await?;
+        }
+        let counters: Vec<_> = pattern.sequence_counters().collect();
+        create_counter_objects(project, id, &counters, true).await?;
+    }
+    Ok(())
+}
+
+fn parse_number_pattern(source: &str) -> anyhow::Result<wamn_number_pattern::Pattern> {
+    wamn_number_pattern::parse(source)
+        .map_err(|_| anyhow::anyhow!("stored number pattern is invalid"))
+}
+
+async fn create_counter_objects(
+    project: &mut sqlx::PgConnection,
+    id: uuid::Uuid,
+    counters: &[&str],
+    move_existing: bool,
+) -> anyhow::Result<()> {
+    if !counters.is_empty() {
+        sqlx::query("SELECT platform.ensure_number_counter_sequences($1, $2, $3)")
+            .bind(id)
+            .bind(counters)
+            .bind(move_existing)
+            .execute(project)
+            .await
+            .context("create PostgreSQL counter sequences")?;
+    }
     Ok(())
 }
 
@@ -426,7 +515,9 @@ pub(crate) async fn reset_database(
         );
         login
     };
-    let mut tx = client.begin().await?;
+    let mut tx = client
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     let timeout_ms = i32::try_from(crate::apply_package::SCHEMA_LOCK_TIMEOUT.as_millis())?;
     sqlx::query(
         "SELECT set_config('lock_timeout', LEAST(NULLIF(setting::integer, 0), $1)::text, true) \
@@ -501,9 +592,34 @@ pub(crate) async fn reset_database(
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::raw_sql("TRUNCATE platform.write_log")
+    let counter_set = HostOperation::NumberCounterSet;
+    let counter_set_reference = counter_set
+        .set()
+        .attachments()
+        .find(|(_, attachment)| attachment.route.operation == counter_set)
+        .map(|(_, attachment)| attachment.reference.as_str())
+        .context("find the counter set operation")?;
+    // Stop new claims before clearing application claims and restarting counters.
+    sqlx::raw_sql("LOCK TABLE platform.write_log IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM platform.write_log WHERE operation <> $1")
+        .bind(counter_set_reference)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(
+        "DO $reset_numbering$
+         BEGIN
+             IF to_regclass('platform.number_counter_state') IS NULL THEN
+                 TRUNCATE platform.number_counter;
+             ELSE
+                 PERFORM platform.reset_number_counters();
+             END IF;
+         END;
+         $reset_numbering$;",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "{} {}",
         crate::project_setup::grant_workload_login_sql(
