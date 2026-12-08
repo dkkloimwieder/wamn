@@ -1,9 +1,9 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { Dialog, Tooltip } from "@wfe/components";
 import { InlineAlert } from "@wfe/components/display";
-import { Button, Input } from "@wfe/components/fields";
+import { Button } from "@wfe/components/fields";
 import { createForm } from "@wfe/form";
-import { FormView, type CustomFieldProps, type FormDescription } from "@wfe/generator";
+import { FormView, type FormDescription } from "@wfe/generator";
 import type { Outcome } from "@wamn/web-runtime";
 import { message, type Client, type Command, type PreparedPost, type Result } from "./client";
 import {
@@ -126,8 +126,9 @@ export function stockCommands(props: {
 }
 
 type Draft = { destination: string; reason: string; time: string; memo: string };
-type Choice = { value: string; label: string };
+type Choice = { value: string; label: string; id?: number };
 type PostResult = Result<Command>;
+const noChoice = "none";
 
 export function ResumePost(props: { saved: PendingPost; screen: Screen; refresh: RefreshStock }) {
   const action = actions.find(({ name }) => name === props.saved.posting.operation);
@@ -142,29 +143,6 @@ export function ResumePost(props: { saved: PendingPost; screen: Screen; refresh:
       refresh={props.refresh}
       saved={props.saved.posting}
     />
-  );
-}
-
-function ChoiceField(
-  props: CustomFieldProps<Draft, "destination" | "reason"> & { choices: readonly Choice[]; empty: string },
-) {
-  return (
-    <select
-      id={props.id}
-      disabled={props.disabled}
-      onChange={(event) => props.onValueChange(event.currentTarget.value)}
-    >
-      <option value="" selected={props.value === ""}>
-        {props.empty}
-      </option>
-      <For each={props.choices}>
-        {(choice) => (
-          <option value={choice.value} selected={choice.value === props.value}>
-            {choice.label}
-          </option>
-        )}
-      </For>
-    </select>
   );
 }
 
@@ -185,18 +163,19 @@ function CommandDialog(props: {
   let requestId = props.saved?.item.request_id ?? crypto.randomUUID();
   const previous = props.saved?.item.value;
   const line = previous?.line[0];
-  const now = previous ? new Date(previous.occurred_at) : new Date();
+  const savedStatusId = line && "dst_status_id" in line ? line.dst_status_id : undefined;
+  const savedReasonId = previous?.reason_id;
   const defaults = {
     destination:
       previous && "dst_inventory_id" in previous
         ? previous.dst_inventory_id
         : line && "dst_location_id" in line
           ? line.dst_location_id
-          : line && "dst_status_id" in line
-            ? String(line.dst_status_id)
-            : "",
-    reason: previous?.reason_id == null ? "" : String(previous.reason_id),
-    time: new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 19),
+          : savedStatusId !== undefined
+            ? String(savedStatusId)
+            : noChoice,
+    reason: savedReasonId == null ? noChoice : String(savedReasonId),
+    time: previous?.occurred_at ?? new Date().toISOString(),
     memo: previous?.memo ?? "",
   };
   const [draft, setDraft] = createSignal(defaults);
@@ -213,11 +192,13 @@ function CommandDialog(props: {
   );
   const reasonChoices = () => {
     const rows = reasons.value() ?? [];
-    const choices = rows.filter((row) => row.active).map((row) => ({ value: String(row.id), label: row.name }));
-    const value = defaults.reason;
-    if (props.saved && value && !choices.some((choice) => choice.value === value)) {
-      const label = rows.find((row) => String(row.id) === value)?.name ?? value;
-      choices.push({ value, label });
+    const choices = [
+      { value: noChoice, label: needsReason ? "Select a reason" : "None", id: null },
+      ...rows.filter((row) => row.active).map(({ id, name }) => ({ value: String(id), label: name, id })),
+    ];
+    if (savedReasonId != null && !choices.some((choice) => choice.id === savedReasonId)) {
+      const label = rows.find((row) => row.id === savedReasonId)?.name ?? defaults.reason;
+      choices.push({ value: defaults.reason, label, id: savedReasonId });
     }
     return choices;
   };
@@ -238,7 +219,7 @@ function CommandDialog(props: {
     if (action === "inventory.status_change") {
       return props.statuses
         .filter((status) => status.active)
-        .map(({ id, name }) => ({ value: String(id), label: name }));
+        .map(({ id, name }) => ({ value: String(id), label: name, id }));
     }
     return props.rows.map(({ id }) => ({ value: id, label: id }));
   };
@@ -249,8 +230,8 @@ function CommandDialog(props: {
     const label =
       action === "inventory.move"
         ? locations?.value()?.find((row) => row.id === value)?.number
-        : props.statuses.find((status) => String(status.id) === value)?.name;
-    return [...choices, { value, label: label ?? value }];
+        : props.statuses.find((status) => status.id === savedStatusId)?.name;
+    return [...choices, { value, label: label ?? value, id: savedStatusId }];
   };
   const destination = createMemo(() => destinations().find((choice) => choice.value === draft().destination));
   const description = {
@@ -264,11 +245,18 @@ function CommandDialog(props: {
             : needsReason
               ? "Destination status"
               : "Destination inventory",
-        control: "custom",
+        control: "select",
         required: true,
       },
-      { field: "reason", label: "Reason", control: "custom", required: needsReason },
-      { field: "time", label: "Business time", control: "custom", required: true },
+      { field: "reason", label: "Reason", control: "select", required: needsReason },
+      {
+        field: "time",
+        label: "Business time",
+        control: "datetime",
+        timeFormat: "HH:mm:ss",
+        disambiguation: "earlier",
+        required: true,
+      },
       { field: "memo", label: "Memo", control: "textarea" },
     ],
     submit: { id: "post", label: "Post" },
@@ -287,11 +275,17 @@ function CommandDialog(props: {
 
   function preparePost(snapshot: Draft) {
     const lines = props.rows.map((row) => ({ inventory_id: row.id, expected_row_version: row.row_version }));
-    const time = snapshot.time === defaults.time ? now : new Date(snapshot.time);
+    let occurred_at = snapshot.time;
+    if (occurred_at !== defaults.time) {
+      const editedTime = new Date(occurred_at);
+      editedTime.setUTCMilliseconds(0);
+      occurred_at = editedTime.toISOString();
+    }
+    const reasonId = reasonChoices().find((choice) => choice.value === snapshot.reason)?.id ?? null;
     const header = {
-      occurred_at: time.toISOString(),
+      occurred_at,
       memo: snapshot.memo || null,
-      reason_id: snapshot.reason ? Number(snapshot.reason) : null,
+      reason_id: reasonId,
     };
     switch (action) {
       case "inventory.move":
@@ -303,16 +297,19 @@ function CommandDialog(props: {
           },
           requestId,
         );
-      case "inventory.status_change":
+      case "inventory.status_change": {
+        const statusId = destinations().find((choice) => choice.value === snapshot.destination)?.id;
+        if (statusId === undefined || reasonId === null) return;
         return client.preparePost(
           action,
           {
             ...header,
-            reason_id: Number(snapshot.reason),
-            line: lines.map((line) => ({ ...line, dst_status_id: Number(snapshot.destination) })),
+            reason_id: reasonId,
+            line: lines.map((line) => ({ ...line, dst_status_id: statusId })),
           },
           requestId,
         );
+      }
       case "inventory.merge":
         return client.preparePost(
           action,
@@ -365,16 +362,18 @@ function CommandDialog(props: {
     validate: (values) => ({
       fields: {
         destination: destination() ? undefined : "Select a destination.",
-        reason: needsReason && !values.reason ? "Select a reason." : undefined,
-        time: Number.isNaN(new Date(values.time).getTime()) ? "Enter a business time." : undefined,
+        reason: needsReason && values.reason === noChoice ? "Select a reason." : undefined,
+        time: !values.time ? "Enter a business time." : undefined,
       },
     }),
     onSubmit: async (snapshot) => {
       if (!submitted && client.holds(action)) {
         submitted = preparePost(snapshot);
-        props.screen.rememberPost({ posting: submitted, rows: props.rows });
-        setOutcome(undefined);
-        await run(send);
+        if (submitted) {
+          props.screen.rememberPost({ posting: submitted, rows: props.rows });
+          setOutcome(undefined);
+          await run(send);
+        }
       }
       return { ok: true };
     },
@@ -416,19 +415,14 @@ function CommandDialog(props: {
             description={description}
             bindings={{
               form,
-              fields: {
-                destination: (field) => (
-                  <ChoiceField {...field} choices={destinations()} empty="Select a destination" />
-                ),
-                reason: (field) => (
-                  <ChoiceField {...field} choices={reasonChoices()} empty={needsReason ? "Select a reason" : "None"} />
-                ),
-                time: (field) => <Input {...field} type="datetime-local" step="1" />,
+              choices: {
+                destination: () => [{ value: noChoice, label: "Select a destination" }, ...destinations()],
+                reason: reasonChoices,
               },
               disabled: locked,
               submitHidden: needsResolution,
               submitDisabled: () =>
-                locked() || !destination() || !client.holds(action) || (needsReason && !draft().reason),
+                locked() || !destination() || !client.holds(action) || (needsReason && draft().reason === noChoice),
             }}
           />
           <Show when={locations?.error() || locationStates?.error() || reasons.error()}>

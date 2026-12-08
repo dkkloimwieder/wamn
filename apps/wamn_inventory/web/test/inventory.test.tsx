@@ -7,8 +7,9 @@ import { Inventory } from "../src/app";
 import { createClient, type Operation } from "../src/client";
 import { stockCommands } from "../src/commands";
 import { type StockRow, type StockStatus } from "../src/data";
-import type { WamnInventoryInventoryMove010Response } from "../src/generated/inventory/types.gen";
-import { operations } from "../src/generated/operations";
+import { operations, type OperationTypes } from "../src/generated/operations";
+
+type MoveResponse = OperationTypes["inventory.move"]["response"];
 
 const mount = "/project/wamn-inventory/";
 const signInPath = `/?${new URLSearchParams({ return_to: mount })}`;
@@ -168,6 +169,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   sessionStorage.clear();
@@ -321,8 +323,19 @@ async function select(row: StockRow) {
   flush();
 }
 
-function choose(element: HTMLElement, value: string) {
-  fireEvent.change(element, { target: { value } });
+async function openChoices(element: HTMLElement) {
+  fireEvent.keyDown(element, { key: "ArrowDown" });
+  return waitFor(() => {
+    const id = element.getAttribute("aria-controls");
+    const list = screen.getAllByRole("listbox").find((choiceList) => choiceList.id === id);
+    if (!list) throw new Error("The select did not open its list of choices");
+    return within(list);
+  });
+}
+
+async function choose(element: HTMLElement, name: string) {
+  const choices = await openChoices(element);
+  fireEvent.click(await choices.findByRole("option", { name }));
   flush();
 }
 
@@ -336,8 +349,7 @@ async function openMove(row: StockRow) {
 
 async function move(row: StockRow) {
   const dialog = await openMove(row);
-  await dialog.findByRole("option", { name: "A02" });
-  choose(dialog.getByLabelText("Destination location"), destination);
+  await choose(dialog.getByLabelText("Destination location"), "A02");
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   return dialog;
 }
@@ -354,10 +366,12 @@ it("offers active Move destinations in the facility and sends the selected locat
     }
   });
   const dialog = await openMove(row);
-  await dialog.findByRole("option", { name: "A02" });
-  expect(dialog.queryByRole("option", { name: "A03" })).toBeNull();
-  expect(dialog.queryByRole("option", { name: "B01" })).toBeNull();
-  choose(dialog.getByLabelText("Destination location"), destination);
+  const choices = await openChoices(dialog.getByLabelText("Destination location"));
+  const active = await choices.findByRole("option", { name: "A02" });
+  expect(choices.queryByRole("option", { name: "A03" })).toBeNull();
+  expect(choices.queryByRole("option", { name: "B01" })).toBeNull();
+  fireEvent.click(active);
+  flush();
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   await dialog.findByRole("link", { name: transaction.transaction_number });
   expect(posted?.value?.line).toEqual([
@@ -365,6 +379,41 @@ it("offers active Move destinations in the facility and sends the selected locat
   ]);
   expect(posted?.requestId).toBeTruthy();
   expect(posted?.value?.idempotency_key).toBe(posted?.requestId);
+});
+
+it("keeps the default business time and posts edits in whole seconds", async () => {
+  const opened = new Date(2026, 11, 4, 13, 15, 16, 456);
+  const edited = new Date(2026, 11, 4, 13, 15, 17);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(opened);
+  const row = stock(1);
+  const times: unknown[] = [];
+  start(({ operation, value, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (operation === "inventory.current") return success({ rows: [row] });
+    if (operation === "inventory.move") {
+      times.push(value?.occurred_at);
+      if (times.length === 1) {
+        return Response.json([
+          {
+            request_id: requestId!,
+            error: { code: "check_violation", detail: { constraint: "inv_trx_number_check" } },
+          },
+        ] satisfies MoveResponse);
+      }
+      return success({ ...transaction, inventory: [row] }, requestId);
+    }
+  });
+  const dialog = await move(row);
+  await dialog.findByRole("alert");
+  const post = await dialog.findByRole<HTMLButtonElement>("button", { name: "Post" });
+  await waitFor(() => expect(post.disabled).toBe(false));
+  fireEvent.input(dialog.getByRole("textbox", { name: "Business time" }), {
+    target: { value: "2026-12-04 13:15:17" },
+  });
+  flush();
+  fireEvent.click(post);
+  await waitFor(() => expect(times).toEqual([opened.toISOString(), edited.toISOString()]));
 });
 
 const tests = [
@@ -416,7 +465,7 @@ it.each(tests)("shows the %s posting outcome in the dialog", async (outcome, not
               },
             },
           },
-        ] satisfies WamnInventoryInventoryMove010Response;
+        ] satisfies MoveResponse;
         return Response.json(reply);
       }
       const reply = [
@@ -427,7 +476,7 @@ it.each(tests)("shows the %s posting outcome in the dialog", async (outcome, not
               ? { code: outcome, detail: { field: notice } }
               : { code: outcome, detail: { constraint: notice } },
         },
-      ] satisfies WamnInventoryInventoryMove010Response;
+      ] satisfies MoveResponse;
       return Response.json(reply);
     }
   });
@@ -481,7 +530,7 @@ it("previews exact Merge quantities and sends every selected version", async () 
   await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
   fireEvent.click(button);
   const dialog = within(await screen.findByRole("dialog", { name: "Merge" }));
-  choose(dialog.getByLabelText("Destination inventory"), rows[1]!.id);
+  await choose(dialog.getByLabelText("Destination inventory"), rows[1]!.id);
   const closingRow = dialog.getByText("closes").closest("tr")!;
   expect(within(closingRow).getByRole("link", { name: rows[0]!.id }).getAttribute("href")).toBe(
     `${mount}inventory/${rows[0]!.id}`,
@@ -553,6 +602,35 @@ it("opens history at the newest effects and pages to older effects", async () =>
   await panel.findByText(newest.effect.action_name);
   expect(actionNames()[0]).toBe(newest.effect.action_name);
   expect(reads).toBe(readsOnLoad);
+});
+
+it("traces between the same records after choosing the selected direction again", async () => {
+  const record = stock(1);
+  const other = stock(2);
+  const traces: URLSearchParams[] = [];
+  start(({ operation, query }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.trace");
+    if (operation === "inventory.current") return success({ rows: [record] });
+    if (operation === "inventory.trace") {
+      traces.push(query);
+      return success({ effects: [], truncated: false });
+    }
+  }, `inventory/${record.id}`);
+  fireEvent.click(await screen.findByRole("tab", { name: "Trace" }));
+  const panel = within(await screen.findByRole("tabpanel", { name: "Trace" }));
+  const trace = panel.getByRole<HTMLButtonElement>("button", { name: "Trace inventory" });
+  await waitFor(() => expect(trace.disabled).toBe(false));
+  const direction = panel.getByLabelText("Direction");
+  await choose(direction, "Between records");
+  fireEvent.input(panel.getByRole("textbox", { name: "Other inventory number" }), { target: { value: other.id } });
+  await choose(direction, "Between records");
+  fireEvent.click(trace);
+  await waitFor(() =>
+    expect([traces.at(-1)?.get("direction"), traces.at(-1)?.get("target_inventory_id")]).toEqual([
+      JSON.stringify("between"),
+      JSON.stringify(other.id),
+    ]),
+  );
 });
 
 it("keeps the result unknown when a retry loses permission", async () => {
@@ -635,6 +713,43 @@ it("drops the previous user’s rows and dialog before loading the new user’s 
   expect(screen.getByRole("button", { name: "Move" }).getAttribute("aria-disabled")).toBe("true");
 });
 
+it("keeps the stock filters when their selected choices are chosen again", async () => {
+  const rows = Array.from({ length: 100 }, (_, index) => stock(index + 1));
+  let firstPage: Record<string, string> = {};
+  let nextPage: Record<string, string> | undefined;
+  start(({ operation, query }) => {
+    if (operation === "permission.mine") return grants("inventory.current");
+    if (operation === "inventory.current") {
+      const { after_cursor, ...filters } = Object.fromEntries(query);
+      if (after_cursor !== undefined) {
+        nextPage = filters;
+        return success({ rows: [] });
+      }
+      firstPage = filters;
+      return success({ rows });
+    }
+  });
+  const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
+  const controls = filters.getAllByRole("button").filter((button) => button.getAttribute("aria-haspopup") === "listbox");
+  for (const control of controls) {
+    const choices = await openChoices(control);
+    const [option] = await choices.findAllByRole("option", { selected: false });
+    fireEvent.click(option!);
+    flush();
+  }
+  const next = screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
+  await waitFor(() => expect(next.disabled).toBe(false));
+  const beforeReselection = firstPage;
+  for (const control of controls) {
+    const choices = await openChoices(control);
+    fireEvent.click(await choices.findByRole("option", { selected: true }));
+    flush();
+  }
+  await waitFor(() => expect(next.disabled).toBe(false));
+  fireEvent.click(next);
+  await waitFor(() => expect(nextPage).toEqual(beforeReselection));
+});
+
 it.each(["location", "status"] as const)("removes a posted row that leaves the %s filter", async (filter) => {
   const row = stock(1);
   const unaffected = stock(2);
@@ -663,8 +778,7 @@ it.each(["location", "status"] as const)("removes a posted row that leaves the %
   });
   const label = statusPosting ? "Status" : "Location";
   const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
-  await filters.findByRole("option", { name: statusPosting ? status.name : "A01" });
-  choose(filters.getByLabelText(label), statusPosting ? String(status.id) : location);
+  await choose(filters.getByLabelText(label), statusPosting ? status.name : "A01");
   await waitFor(() =>
     expect(filteredReads).toContain(statusPosting ? JSON.stringify(status.id) : JSON.stringify(location)),
   );
@@ -676,9 +790,8 @@ it.each(["location", "status"] as const)("removes a posted row that leaves the %
     await select(row);
     fireEvent.click(screen.getByRole("button", { name: "Status" }));
     dialog = within(await screen.findByRole("dialog", { name: "Status" }));
-    choose(dialog.getByLabelText("Destination status"), String(destStatus.id));
-    await dialog.findByRole("option", { name: "Count review" });
-    choose(dialog.getByLabelText("Reason"), "3");
+    await choose(dialog.getByLabelText("Destination status"), destStatus.name);
+    await choose(dialog.getByLabelText("Reason"), "Count review");
     fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   } else {
     dialog = await move(row);
@@ -722,7 +835,7 @@ it("keeps the first result unknown when the retry reports an idempotency conflic
           request_id: call.requestId!,
           error: { code: "idempotency_conflict", detail: { field: "value.idempotency_key" } },
         },
-      ] satisfies WamnInventoryInventoryMove010Response;
+      ] satisfies MoveResponse;
       return Response.json(reply);
     }
   });
@@ -764,7 +877,7 @@ it("blocks preview links during posting and lets a refused draft post with a new
       request_id: writes[0]!.requestId!,
       error: { code: "invalid_input", detail: { field: "value.memo" } },
     },
-  ] satisfies WamnInventoryInventoryMove010Response;
+  ] satisfies MoveResponse;
   respond(Response.json(reply));
   expect((await dialog.findByRole("alert")).textContent).toContain("value.memo");
   expect(await preview.findByRole("link", { name: row.id })).toBeDefined();
@@ -807,8 +920,7 @@ it.each([false, true])("refreshes a full filtered page after a removal, with mor
   });
 
   const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
-  await filters.findByRole("option", { name: "A01" });
-  choose(filters.getByLabelText("Location"), location);
+  await choose(filters.getByLabelText("Location"), "A01");
   const next = () => screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
   await waitFor(() => {
     expect(pageReads).toHaveLength(1);
@@ -856,10 +968,8 @@ it.each([
 
   const beforeSignIn = start(reply, "", { replaceLocation });
   const original = await openMove(row);
-  await original.findByRole("option", { name: "A02" });
-  await original.findByRole("option", { name: "Count review" });
-  choose(original.getByLabelText("Destination location"), destination);
-  choose(original.getByLabelText("Reason"), "3");
+  await choose(original.getByLabelText("Destination location"), "A02");
+  await choose(original.getByLabelText("Reason"), "Count review");
   fireEvent.click(original.getByRole("button", { name: "Post" }));
   fireEvent.click(await original.findByRole("button", { name: "Send again" }));
   await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith(signInPath));
@@ -901,7 +1011,7 @@ it.each([
   const preview = within(restored.getByRole("table", { name: "Posting preview" }));
   expect(preview.getByRole("link", { name: row.id })).toBeDefined();
   expect(preview.getByRole("cell", { name: new RegExp(destination) })).toBeDefined();
-  expect(restored.getByLabelText<HTMLSelectElement>("Reason").selectedOptions[0]?.textContent).toBe("3");
+  expect(restored.getByLabelText("Reason").textContent).toBe("3");
   const retry = restored.getByRole<HTMLButtonElement>("button", { name: "Send again" });
   await waitFor(() => expect(retry.disabled).toBe(false));
   fireEvent.click(retry);
@@ -941,8 +1051,7 @@ it("keeps Reload after a failed refill and a failed Previous read on page two", 
   });
 
   const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
-  await filters.findByRole("option", { name: "A01" });
-  choose(filters.getByLabelText("Location"), location);
+  await choose(filters.getByLabelText("Location"), "A01");
   const next = () => screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
   await waitFor(() => expect(next().disabled).toBe(false));
   fireEvent.click(next());
@@ -1101,8 +1210,7 @@ it("refreshes Stock when a record Move completes after the browser goes back", a
   await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
   fireEvent.click(button);
   const dialog = within(await screen.findByRole("dialog", { name: "Move" }));
-  await dialog.findByRole("option", { name: moved.location_number });
-  choose(dialog.getByLabelText("Destination location"), destination);
+  await choose(dialog.getByLabelText("Destination location"), moved.location_number);
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   await waitFor(() => expect(finishPost).toBeDefined());
 

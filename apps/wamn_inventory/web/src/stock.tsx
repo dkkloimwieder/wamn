@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { InlineAlert } from "@wfe/components/display";
 import { Button, Input } from "@wfe/components/fields";
+import { SelectField } from "@wfe/components/select";
 import { createTable, ReadOnlyTable } from "@wfe/components/table";
 import type { Query } from "./client";
 import { stockCommands } from "./commands";
@@ -33,30 +34,7 @@ const columns = [
   { id: "status", header: "Status", accessorKey: "status_name" },
 ] as const;
 
-function FilterSelect(props: {
-  label: string;
-  value: string;
-  choices: readonly { value: string; label: string }[];
-  change: (value: string) => void;
-}) {
-  return (
-    <label>
-      {props.label}
-      <select onChange={(event) => props.change(event.currentTarget.value)} data-ui="" class="ui-input">
-        <option value="" selected={props.value === ""}>
-          All
-        </option>
-        <For each={props.choices}>
-          {(choice) => (
-            <option value={choice.value} selected={choice.value === props.value}>
-              {choice.label}
-            </option>
-          )}
-        </For>
-      </select>
-    </label>
-  );
-}
+const all = { value: "all", label: "All" };
 
 export function Stock(props: { screen: Screen }) {
   const { client } = props.screen;
@@ -165,6 +143,10 @@ export function Stock(props: { screen: Screen }) {
   }
   const choices = (rows: readonly { id: string; number: string; name: string | null }[] = []) =>
     rows.map((row) => ({ value: row.id, label: row.name ? `${row.number} · ${row.name}` : row.number }));
+  const statusChoices = () => [
+    { ...all, id: undefined },
+    ...(statuses.value()?.map(({ id, name }) => ({ value: String(id), label: name, id })) ?? []),
+  ];
 
   return (
     <>
@@ -186,40 +168,66 @@ export function Stock(props: { screen: Screen }) {
         )}
       </Show>
       <div class="inventory-controls" role="group" aria-label="Stock filters">
-        <FilterSelect
-          label="Facility"
-          value={filters().facility_id ?? ""}
-          choices={choices(facilities.value())}
-          change={(value) =>
-            setFilters(({ facility_id: _facility, location_id: _location, ...rest }) =>
-              value ? { ...rest, facility_id: value } : rest,
-            )
-          }
-        />
-        <FilterSelect
-          label="Location"
-          value={filters().location_id ?? ""}
-          choices={choices(
-            locations.value()?.filter((row) => !filters().facility_id || row.facility_id === filters().facility_id),
-          )}
-          change={(value) =>
-            setFilters(({ location_id: _location, ...rest }) => (value ? { ...rest, location_id: value } : rest))
-          }
-        />
-        <FilterSelect
-          label="Item"
-          value={filters().item_id ?? ""}
-          choices={choices(items.value())}
-          change={(value) => setFilters(({ item_id: _item, ...rest }) => (value ? { ...rest, item_id: value } : rest))}
-        />
-        <FilterSelect
-          label="Status"
-          value={String(filters().status_id ?? "")}
-          choices={statuses.value()?.map(({ id, name }) => ({ value: String(id), label: name })) ?? []}
-          change={(value) =>
-            setFilters(({ status_id: _status, ...rest }) => (value ? { ...rest, status_id: Number(value) } : rest))
-          }
-        />
+        <label>
+          Facility
+          <SelectField
+            label="Facility"
+            value={filters().facility_id ?? all.value}
+            choices={[all, ...choices(facilities.value())]}
+            onValueChange={(value) => {
+              if (!value) return;
+              setFilters(({ facility_id: _facility, location_id: _location, ...rest }) =>
+                value === all.value ? rest : { ...rest, facility_id: value },
+              );
+            }}
+          />
+        </label>
+        <label>
+          Location
+          <SelectField
+            label="Location"
+            value={filters().location_id ?? all.value}
+            choices={[
+              all,
+              ...choices(
+                locations.value()?.filter((row) => !filters().facility_id || row.facility_id === filters().facility_id),
+              ),
+            ]}
+            onValueChange={(value) => {
+              if (!value) return;
+              setFilters(({ location_id: _location, ...rest }) =>
+                value === all.value ? rest : { ...rest, location_id: value },
+              );
+            }}
+          />
+        </label>
+        <label>
+          Item
+          <SelectField
+            label="Item"
+            value={filters().item_id ?? all.value}
+            choices={[all, ...choices(items.value())]}
+            onValueChange={(value) => {
+              if (!value) return;
+              setFilters(({ item_id: _item, ...rest }) => (value === all.value ? rest : { ...rest, item_id: value }));
+            }}
+          />
+        </label>
+        <label>
+          Status
+          <SelectField
+            label="Status"
+            value={String(filters().status_id ?? all.value)}
+            choices={statusChoices()}
+            onValueChange={(value) => {
+              const choice = statusChoices().find((choice) => choice.value === value);
+              if (!choice) return;
+              setFilters(({ status_id: _status, ...rest }) =>
+                choice.id === undefined ? rest : { ...rest, status_id: choice.id },
+              );
+            }}
+          />
+        </label>
       </div>
       <For
         each={[facilities.error(), locations.error(), items.error(), statuses.error(), pages.error()].filter(Boolean)}

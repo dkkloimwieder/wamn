@@ -1,8 +1,9 @@
-import { createSignal, For, onCleanup, Show } from "solid-js";
-import { Tabs } from "@wfe/components";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { NumberInput, Tabs } from "@wfe/components";
 import { InlineAlert } from "@wfe/components/display";
 import { Button, Input } from "@wfe/components/fields";
-import { TablePagination } from "@wfe/components/table";
+import { SelectField } from "@wfe/components/select";
+import { createTable, ReadOnlyTable, TablePagination } from "@wfe/components/table";
 import type { Query, Result } from "./client";
 import { stockCommands } from "./commands";
 import {
@@ -171,7 +172,7 @@ type Direction = Query<"inventory.trace">["direction"];
 
 function Trace(props: { screen: Screen; id: string }) {
   const [direction, setDirection] = createSignal<Direction>("backward");
-  const [depth, setDepth] = createSignal("12");
+  const [depth, setDepth] = createSignal(12);
   const [other, setOther] = createSignal("");
   const [data, setData] = createSignal<Result<"inventory.trace">>();
   const [pending, setPending] = createSignal(false);
@@ -180,7 +181,8 @@ function Trace(props: { screen: Screen; id: string }) {
   onCleanup(() => controller.abort());
 
   async function read() {
-    if (pending()) return;
+    const requestedDepth = depth();
+    if (controller.signal.aborted || pending() || !Number.isInteger(requestedDepth)) return;
     setPending(true);
     setError(undefined);
     setData(undefined);
@@ -190,7 +192,7 @@ function Trace(props: { screen: Screen; id: string }) {
         {
           inventory_id: props.id,
           direction: direction(),
-          depth: Number(depth()),
+          depth: requestedDepth,
           ...(direction() === "between" ? { target_inventory_id: other().trim() } : {}),
         },
         controller.signal,
@@ -203,7 +205,7 @@ function Trace(props: { screen: Screen; id: string }) {
     }
   }
 
-  void read();
+  queueMicrotask(() => void read());
   return (
     <>
       <form
@@ -215,11 +217,18 @@ function Trace(props: { screen: Screen; id: string }) {
       >
         <label>
           Direction
-          <select onChange={(event) => setDirection(event.currentTarget.value as Direction)}>
-            <option value="backward">Backward</option>
-            <option value="forward">Forward</option>
-            <option value="between">Between records</option>
-          </select>
+          <SelectField
+            label="Direction"
+            value={direction()}
+            choices={[
+              { value: "backward", label: "Backward" },
+              { value: "forward", label: "Forward" },
+              { value: "between", label: "Between records" },
+            ]}
+            onValueChange={(value) => {
+              if (value) setDirection(value as Direction);
+            }}
+          />
         </label>
         <Show when={direction() === "between"}>
           <label>
@@ -227,9 +236,24 @@ function Trace(props: { screen: Screen; id: string }) {
           </label>
         </Show>
         <label>
-          Depth <Input type="number" required min="0" max="32" step="1" value={depth()} onValueChange={setDepth} />
+          Depth
+          <NumberInput
+            required
+            min={0}
+            max={32}
+            step={1}
+            allowEmpty={false}
+            value={depth()}
+            invalid={!Number.isInteger(depth())}
+            onValueChange={(value) => {
+              if (value !== undefined) setDepth(value);
+            }}
+          />
         </label>
-        <Button type="submit" disabled={pending() || (direction() === "between" && !other().trim())}>
+        <Button
+          type="submit"
+          disabled={pending() || !Number.isInteger(depth()) || (direction() === "between" && !other().trim())}
+        >
           Trace inventory
         </Button>
       </form>
@@ -315,87 +339,67 @@ function Effects(props: {
   unit?: string;
 }) {
   const hasTimes = props.view !== "transaction";
-  const hasInventory = props.view !== "history";
-  const hasNotes = props.view === "history";
   const quantity = (text: string) => (props.unit ? `${text} ${props.unit}` : text);
+  const columns: [keyof Effect, string][] = [];
+  if (hasTimes) columns.push(["occurred_at", "Business time"], ["created_at", "Recorded time"]);
+  if (props.view === "transaction") columns.push(["line_number", "Line number"]);
+  columns.push(["action_name", "Action"]);
+  if (props.view !== "history") columns.push(["inventory_id", "Inventory number"]);
+  columns.push(
+    ["src_quantity", "Quantity before"],
+    ["dst_quantity", "Quantity after"],
+    ["src_location_number", "Location before"],
+    ["dst_location_number", "Location after"],
+    ["src_status_code", "Status before"],
+    ["dst_status_code", "Status after"],
+  );
+  if (props.view === "history") columns.push(["reason_name", "Reason"], ["effect_memo", "Memo"]);
+  if (hasTimes) columns.push(["transaction_number", "Transaction number"]);
+
+  const rowsByPosition = createMemo(() => new Map(props.rows.map((row, index) => [String(index), row])));
+  const table = createTable<Effect>({
+    columns: columns.map(([id, header]) => ({ id, header, accessorKey: id })),
+    source: { ids: () => [...rowsByPosition().keys()], get: (id) => rowsByPosition().get(id) },
+  });
   return (
     <Show when={props.rows.length} fallback={<p>No effects found.</p>}>
-      <div class="inventory-table">
-        <table aria-label="Inventory effects">
-          <thead>
-            <tr>
-              <Show when={hasTimes}>
-                <th>Business time</th>
-                <th>Recorded time</th>
-              </Show>
-              <Show when={props.view === "transaction"}>
-                <th>Line number</th>
-              </Show>
-              <th>Action</th>
-              <Show when={hasInventory}>
-                <th>Inventory number</th>
-              </Show>
-              <th>Quantity before</th>
-              <th>Quantity after</th>
-              <th>Location before</th>
-              <th>Location after</th>
-              <th>Status before</th>
-              <th>Status after</th>
-              <Show when={hasNotes}>
-                <th>Reason</th>
-                <th>Memo</th>
-              </Show>
-              <Show when={hasTimes}>
-                <th>Transaction number</th>
-              </Show>
-            </tr>
-          </thead>
-          <tbody>
-            <For each={props.rows}>
-              {(row) => (
-                <tr>
-                  <Show when={hasTimes}>
-                    <td>
-                      <Time value={row.occurred_at} />
-                    </td>
-                    <td>
-                      <Time value={row.created_at} />
-                    </td>
-                  </Show>
-                  <Show when={props.view === "transaction"}>
-                    <td>{row.line_number}</td>
-                  </Show>
-                  <td>{row.action_name}</td>
-                  <Show when={hasInventory}>
-                    <td>
-                      <Show when={props.screen.client.holds("inventory.current")} fallback={row.inventory_id}>
-                        <a href={props.screen.href(inventoryPath(row.inventory_id))}>{row.inventory_id}</a>
-                      </Show>
-                    </td>
-                  </Show>
-                  <td>{quantity(row.src_quantity)}</td>
-                  <td>{quantity(row.dst_quantity)}</td>
-                  <td>{row.src_location_number ?? "—"}</td>
-                  <td>{row.dst_location_number ?? "—"}</td>
-                  <td>{row.src_status_code ?? "—"}</td>
-                  <td>{row.dst_status_code ?? "—"}</td>
-                  <Show when={hasNotes}>
-                    <td>{row.reason_name ?? "—"}</td>
-                    <td>{row.effect_memo ?? row.memo ?? "—"}</td>
-                  </Show>
-                  <Show when={hasTimes}>
-                    <td>
-                      <Show when={props.screen.client.holds("inventory.transaction")} fallback={row.transaction_number}>
-                        <a href={props.screen.href(transactionPath(row.transaction_id))}>{row.transaction_number}</a>
-                      </Show>
-                    </td>
-                  </Show>
-                </tr>
-              )}
-            </For>
-          </tbody>
-        </table>
-      </div>
+      <ReadOnlyTable
+        title="Inventory effects"
+        table={table}
+        headerEnabled={false}
+        footerEnabled={false}
+        controls={{ sorting: false, filtering: false, search: false, grouping: false, columnReordering: false }}
+        renderCell={(cell) => {
+          const row = cell.row.original;
+          if (!row) return;
+          switch (cell.column.id) {
+            case "occurred_at":
+              return <Time value={row.occurred_at} />;
+            case "created_at":
+              return <Time value={row.created_at} />;
+            case "inventory_id":
+              return (
+                <Show when={props.screen.client.holds("inventory.current")} fallback={row.inventory_id}>
+                  <a href={props.screen.href(inventoryPath(row.inventory_id))}>{row.inventory_id}</a>
+                </Show>
+              );
+            case "transaction_number":
+              return (
+                <Show when={props.screen.client.holds("inventory.transaction")} fallback={row.transaction_number}>
+                  <a href={props.screen.href(transactionPath(row.transaction_id))}>{row.transaction_number}</a>
+                </Show>
+              );
+            case "src_quantity":
+              return quantity(row.src_quantity);
+            case "dst_quantity":
+              return quantity(row.dst_quantity);
+            case "effect_memo":
+              return row.effect_memo ?? row.memo ?? "—";
+            default:
+              return String(cell.getValue() ?? "—");
+          }
+        }}
+      />
     </Show>
   );
 }
