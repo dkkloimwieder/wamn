@@ -19,6 +19,8 @@ Services use the `parentbased_traceidratio` sampler. By default, they sample 10%
 The collector keeps the traces it receives.
 The host uses the sampling decision to skip child spans on unsampled requests. See [execution observability](../architecture/execution.md).
 
+The `wamn.postgres.ping` span records the time spent on a checkout ping under `wamn.postgres.acquire`.
+
 On kind, `traceSamplingRatio` in `deploy/charts/platform/values-kind.yaml` sets the ratio to 1.
 The platform chart uses the ratio for identity and publishes it in `wamn-org-inputs` for org provisioning.
 The org chart sets the ratio in the control environment. Control passes it to operation Jobs and to the environment host chart.
