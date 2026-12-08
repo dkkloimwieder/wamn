@@ -178,13 +178,24 @@ impl Transaction {
         sequence: &str,
     ) -> Result<Vec<String>, SqlError> {
         with_txn_conn(&self.state, |mut connection| async move {
-            let result = sqlx::query_scalar(
-                "SELECT pattern FROM platform.number_counter_patterns($1::text::uuid)
-                 ORDER BY history_position DESC",
-            )
-            .bind(sequence)
-            .fetch_all(connection.connection())
-            .instrument(tracing::info_span!("wamn.postgres.read_number_patterns"))
+            let result = async {
+                let raw = connection.connection();
+                let statement = sqlx::Executor::prepare(
+                    &mut *raw,
+                    sqlx::SqlSafeStr::into_sql_str(
+                        "SELECT pattern FROM platform.number_counter_patterns($1::text::uuid)
+                         ORDER BY history_position DESC",
+                    ),
+                )
+                .instrument(tracing::info_span!("wamn.postgres.prepare_number_patterns"))
+                .await?;
+                statement
+                    .query_scalar()
+                    .bind(sequence)
+                    .fetch_all(raw)
+                    .instrument(tracing::info_span!("wamn.postgres.read_number_patterns"))
+                    .await
+            }
             .await;
             (connection, result)
         })
@@ -199,14 +210,29 @@ impl Transaction {
         row_counters: &[&str],
     ) -> Result<bool, SqlError> {
         with_txn_conn(&self.state, |mut connection| async move {
-            let result = sqlx::query_scalar("SELECT platform.set_pattern($1::text::uuid, $2, $3, $4)")
-                .bind(sequence)
-                .bind(pattern)
-                .bind(sequence_counters)
-                .bind(row_counters)
-                .fetch_one(connection.connection())
-                .instrument(tracing::info_span!("wamn.postgres.set_number_pattern"))
-                .await;
+            let result = async {
+                let raw = connection.connection();
+                let statement = sqlx::Executor::prepare(
+                    &mut *raw,
+                    sqlx::SqlSafeStr::into_sql_str(
+                        "SELECT platform.set_pattern($1::text::uuid, $2, $3, $4)",
+                    ),
+                )
+                .instrument(tracing::info_span!(
+                    "wamn.postgres.prepare_set_number_pattern"
+                ))
+                .await?;
+                statement
+                    .query_scalar()
+                    .bind(sequence)
+                    .bind(pattern)
+                    .bind(sequence_counters)
+                    .bind(row_counters)
+                    .fetch_one(raw)
+                    .instrument(tracing::info_span!("wamn.postgres.set_number_pattern"))
+                    .await
+            }
+            .await;
             (connection, result)
         })
         .await

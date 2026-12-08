@@ -68,8 +68,8 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | --- | --- | --- | --- |
 | `wamn.route.authenticate` | `wamn.operation.http` | Personal access token authentication | `wamn.attachment_id` |
 | `wamn.auth.identity` | `wamn.route.authenticate` | Personal access token admission | None |
-| `wamn.auth.permissions` | `wamn.operation.http` or `wamn.route.authenticate` | Read and resolve the caller's grants | None |
-| `wamn.auth.perm.query` | `wamn.auth.permissions` | Read the user, roles, and permissions from PostgreSQL | None |
+| `wamn.auth.permissions` | `wamn.operation.http` or `wamn.route.authenticate` | Resolve the caller's grants, including cache hits that skip the database | None |
+| `wamn.auth.perm.query` | `wamn.auth.permissions` | Time the PostgreSQL read that loads the user, roles, and permissions | None |
 | `wamn.auth.env.query` | `wamn.operation.http` | Read the environment admission state | None |
 | `wamn.auth.subject.query` | `wamn.operation.http` | Resolve a session subject to a project principal | None |
 | `wamn.auth.pat.query` | `wamn.auth.identity` | Read the project record for a personal access token | None |
@@ -91,8 +91,10 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres.wal_position` | `wamn.operation.http` | Read the current write-ahead log position | None |
 | `wamn.postgres.prepare_number_sequence` | `wamn.operation.http` | Prepare the number sequence lookup | None |
 | `wamn.postgres.read_number_sequence` | `wamn.operation.http` | Read the number sequence and its pattern | None |
+| `wamn.postgres.prepare_number_patterns` | `wamn.operation.http` | Prepare the lookup of earlier patterns | None |
 | `wamn.postgres.read_number_patterns` | `wamn.operation.http` | Read earlier patterns for a number sequence | None |
 | `wamn.postgres.lock_number_sequence` | `wamn.operation.http` | Take the transaction lock for a number sequence | None |
+| `wamn.postgres.prepare_set_number_pattern` | `wamn.operation.http` | Prepare the number sequence pattern update | None |
 | `wamn.postgres.set_number_pattern` | `wamn.operation.http` | Update a number sequence pattern | None |
 | `wamn.postgres.prepare_set_counter` | `wamn.operation.http` | Prepare the counter update | None |
 | `wamn.postgres.set_counter` | `wamn.operation.http` | Set a counter value | None |

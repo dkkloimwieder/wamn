@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use sqlx::{
-    Connection as _,
+    ConnectOptions as _, Connection as _,
     postgres::{PgConnectOptions, PgSslMode},
 };
 
@@ -25,8 +25,7 @@ async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConne
         .port(config.port)
         .database(&config.database)
         .username(config.username.as_str())
-        .ssl_root_cert(directory.join("ca.crt"))
-        .ssl_mode(PgSslMode::VerifyFull);
+        .ssl_root_cert(directory.join("ca.crt"));
 
     let cert = directory.join("tls.crt");
     let key = directory.join("tls.key");
@@ -157,34 +156,35 @@ impl std::error::Error for CertificateLayoutError {}
 pub async fn connect_options<'a>(
     input: impl Into<ConnectionInput<'a>>,
 ) -> anyhow::Result<PgConnectOptions> {
-    let input = match input.into() {
+    let options = match input.into() {
         ConnectionInput::Options(options) => {
             let username: wamn_role::LoginName = options.get_username().parse()?;
-            return Ok((*options)
-                .username(username.as_str())
-                .ssl_mode(PgSslMode::VerifyFull));
+            (*options).username(username.as_str())
         }
-        ConnectionInput::Mounted(config) => {
-            return credential_options(config).await;
+        ConnectionInput::Mounted(config) => credential_options(config).await?,
+        ConnectionInput::Configuration(input) => {
+            let input = configuration(input).await?;
+            if input.trim_start().starts_with('{') {
+                let config: ConnectionConfig = serde_json::from_str(&input)?;
+                credential_options(&config).await?
+            } else {
+                let explicit = url::Url::parse(&input)?;
+                // SQLx supplies a default login when the URL omits it.
+                anyhow::ensure!(
+                    !explicit.username().is_empty()
+                        && !explicit.path().trim_matches('/').is_empty(),
+                    "explicit database login and database are required"
+                );
+                let options: PgConnectOptions = input.parse()?;
+                let username: wamn_role::LoginName = options.get_username().parse()?;
+                options.username(username.as_str())
+            }
         }
-        ConnectionInput::Configuration(input) => input,
     };
-    let input = configuration(input).await?;
-    let options = if input.trim_start().starts_with('{') {
-        let config: ConnectionConfig = serde_json::from_str(&input)?;
-        credential_options(&config).await?
-    } else {
-        let explicit = url::Url::parse(&input)?;
-        // SQLx supplies a default login when the URL omits it.
-        anyhow::ensure!(
-            !explicit.username().is_empty() && !explicit.path().trim_matches('/').is_empty(),
-            "explicit database login and database are required"
-        );
-        let options: PgConnectOptions = input.parse()?;
-        let username: wamn_role::LoginName = options.get_username().parse()?;
-        options.username(username.as_str())
-    };
-    Ok(options.ssl_mode(PgSslMode::VerifyFull))
+    // A statement can contain data that must stay out of logs and traces.
+    Ok(options
+        .ssl_mode(PgSslMode::VerifyFull)
+        .disable_statement_logging())
 }
 
 /// Open a dedicated session with the same verified options as pooled sessions.
@@ -279,6 +279,24 @@ impl From<PgConnectOptions> for ConnectionInput<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn host_connection_disables_statement_logging() {
+        let input = format!(
+            "postgres://{}@localhost/project?sslrootcert=ca.crt&sslcert=tls.crt&sslkey=tls.key",
+            wamn_role::APP_LOGIN
+        );
+        let options = connect_options(&input).await.unwrap().password("");
+        // SQLx exposes the levels through Debug but has no getters.
+        let debug = format!("{options:#?}");
+        for field in ["statements_level: ", "slow_statements_level: "] {
+            let level = debug
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(field))
+                .map(|value| value.trim_end_matches(','));
+            assert!(level == Some("Off"), "{field}expected Off");
+        }
+    }
 
     #[tokio::test]
     async fn explicit_connections_require_identity_and_verified_tls() {
