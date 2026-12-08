@@ -514,15 +514,21 @@ it.each(tests)("shows the %s posting outcome in the dialog", async (outcome, not
   }
 });
 
-it("previews exact Merge quantities and sends every selected version", async () => {
-  const rows = [stock(1, { quantity: "9007199254740993.001" }), stock(2, { quantity: "0.009", row_version: 7 })];
+it("previews the Merge record count and shows the refreshed destination quantity after posting", async () => {
+  const source = stock(1, { quantity: "9007199254740993.001" });
+  const target = stock(2, { quantity: "0.009", row_version: 7 });
+  const rows = [source, target];
+  const posted = { ...target, quantity: "9007199254740993.01", row_version: 8 };
+  const refreshed = { ...posted, quantity: "9007199254740993.0100" };
   const writes: Call[] = [];
   start((call) => {
     if (call.operation === "permission.mine") return grants("inventory.current", "inventory.merge");
-    if (call.operation === "inventory.current") return success({ rows });
+    if (call.operation === "inventory.current") {
+      return success({ rows: call.query.get("id") === JSON.stringify(target.id) ? [refreshed] : rows });
+    }
     if (call.operation === "inventory.merge") {
       writes.push(call);
-      return success({ ...transaction, inventory: [] }, call.requestId);
+      return success({ ...transaction, inventory: [posted] }, call.requestId);
     }
   });
   for (const row of rows) await select(row);
@@ -530,18 +536,25 @@ it("previews exact Merge quantities and sends every selected version", async () 
   await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
   fireEvent.click(button);
   const dialog = within(await screen.findByRole("dialog", { name: "Merge" }));
-  await choose(dialog.getByLabelText("Destination inventory"), rows[1]!.id);
+  await choose(dialog.getByLabelText("Destination inventory"), target.id);
   const closingRow = dialog.getByText("closes").closest("tr")!;
-  expect(within(closingRow).getByRole("link", { name: rows[0]!.id }).getAttribute("href")).toBe(
-    `${mount}inventory/${rows[0]!.id}`,
+  expect(within(closingRow).getByRole("link", { name: source.id }).getAttribute("href")).toBe(
+    `${mount}inventory/${source.id}`,
   );
-  expect(dialog.getByText(/9007199254740993\.010 EA/).closest("tr")?.textContent).toContain(rows[1]!.id);
+  const receivingRow = dialog.getByRole("cell", { name: "receives 1 records" }).closest("tr")!;
+  expect(within(receivingRow).getByRole("link", { name: target.id })).toBeDefined();
   fireEvent.click(dialog.getByRole("button", { name: "Post" }));
   await dialog.findByRole("link", { name: transaction.transaction_number });
   expect(writes[0]?.value).toMatchObject({
-    dst_inventory_id: rows[1]!.id,
+    dst_inventory_id: target.id,
     line: rows.map((row) => ({ inventory_id: row.id, expected_row_version: row.row_version })),
   });
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  const stockTable = within(await screen.findByRole("table", { name: "Current stock" }));
+  const targetRow = stockTable.getByRole("link", { name: target.id }).closest("tr")!;
+  expect(within(targetRow).getByRole("cell", { name: refreshed.quantity })).toBeDefined();
 });
 
 it("opens history at the newest effects and pages to older effects", async () => {
@@ -731,6 +744,7 @@ it("keeps the stock filters when their selected choices are chosen again", async
   });
   const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
   const controls = filters.getAllByRole("button").filter((button) => button.getAttribute("aria-haspopup") === "listbox");
+  expect(controls.length).toBeGreaterThan(0);
   for (const control of controls) {
     const choices = await openChoices(control);
     const [option] = await choices.findAllByRole("option", { selected: false });
@@ -740,6 +754,7 @@ it("keeps the stock filters when their selected choices are chosen again", async
   const next = screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
   await waitFor(() => expect(next.disabled).toBe(false));
   const beforeReselection = firstPage;
+  expect(Object.keys(beforeReselection).length).toBeGreaterThan(0);
   for (const control of controls) {
     const choices = await openChoices(control);
     fireEvent.click(await choices.findByRole("option", { selected: true }));

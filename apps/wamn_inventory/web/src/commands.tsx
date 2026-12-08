@@ -393,7 +393,6 @@ function CommandDialog(props: {
     return !!result && (result.status !== "refused" || result.code === "stale_revision");
   };
   const locked = () => pending() || needsResolution();
-  const mergeQuantity = action === "inventory.merge" ? sumQuantities(props.rows.map((row) => row.quantity)) : "";
   return (
     <Dialog
       open
@@ -449,11 +448,12 @@ function CommandDialog(props: {
                     const after = () => {
                       const choice = destination();
                       if (!choice) return "Select a destination";
-                      if (action === "inventory.merge" && row.id !== choice.value) return "closes";
-                      const quantity = action === "inventory.merge" ? mergeQuantity : row.quantity;
+                      if (action === "inventory.merge") {
+                        return row.id === choice.value ? `receives ${props.rows.length - 1} records` : "closes";
+                      }
                       const location = action === "inventory.move" ? choice.label : row.location_number;
                       const status = action === "inventory.status_change" ? choice.label : row.status_name;
-                      return `${quantity} ${row.uom_code} · ${location} · ${status}`;
+                      return `${row.quantity} ${row.uom_code} · ${location} · ${status}`;
                     };
                     return (
                       <tr>
@@ -531,16 +531,4 @@ function CommandDialog(props: {
       </Dialog.Portal>
     </Dialog>
   );
-}
-
-function sumQuantities(quantities: readonly string[]): string {
-  const digits = quantities.map((quantity) => {
-    const [whole = "", fraction = ""] = quantity.split(".");
-    return { integer: BigInt(whole + fraction), scale: fraction.length };
-  });
-  const scale = Math.max(0, ...digits.map((value) => value.scale));
-  const total = digits.reduce((sum, value) => sum + value.integer * 10n ** BigInt(scale - value.scale), 0n);
-  if (scale === 0) return total.toString();
-  const text = total.toString().padStart(scale + 1, "0");
-  return `${text.slice(0, -scale)}.${text.slice(-scale)}`;
 }
