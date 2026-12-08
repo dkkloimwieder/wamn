@@ -9,7 +9,9 @@ The tables of record are in [Inventory bench on GKE](gcp.md#inventory-bench-on-g
 - With the database at 500m and 1Gi, the bench held 16 workers at 64 to 79 replies per second with no error. Run 1 held 8 workers at 45 to 49 replies per second (F, `run1/report.json`, `run2/report.json`).
 - The first limit in the traces is one shared row lock. Every write takes the next transaction number with `platform.bump_counter`, which updates one row of `platform.number_counter` and keeps its lock until the commit (F, `deploy/sql/project/0001_initial.sql:913`, `apps/crates/guest/src/postgres_statements/numbering.rs`). At 32 workers, this one statement had a p50 of 232 to 402 ms (F, `otel/q4.out`).
 - The second limit is the host's guest-sql pool of 16 connections for each project (F, `crates/postgres/src/pool.rs:13`). At 32 workers, the wait for a guest-sql connection had a p50 of 246 ms (F, `otel/q3.out`). The requests that hold a connection wait for the counter row, so the other requests wait for a connection (I).
-- At 1 worker, about 83 ms of the 105 ms that the bench measures is outside the host (F, `otel/q3.out`, section f). That time covers the network, the Google load balancer and the edge pod.
+- The larger database made each locked section shorter. At 8 workers, `platform.bump_counter` took 6.3 ms in run 2 against 34.1 ms in run 1 (F, `otel/r2.out`, `otel/q4.out`). The 8-worker requests took 47 ms against 96 ms (F). From 16 workers on, the counter wait is again most of the request time (F).
+- Above 16 workers in run 2, the SQL time stays near 200 ms, and only the guest-sql connection wait grows (F, `otel/r2.out`). That wait is 133 ms at 32 workers and 540 ms at 64 workers (F). So more than 16 workers in one host only add queue time (I).
+- In both runs at 1 worker, 76 to 85 ms of the bench latency is outside the host (F, `otel/q3.out`, `otel/r2.out`). The bench latency was 105 to 115 ms. That time covers the network, the Google load balancer and the edge pod.
 - The resize reached 500m and 1Gi, but its configure Job failed. The steps of the Job after the error did not run (F, `resize/apply.txt`). Which steps those are is NV.
 
 ## Traces of run 1 (section 2)
@@ -161,6 +163,152 @@ Each request also has 2 `wamn.postgres.acquire` spans, 1 `wamn.postgres.bind_ide
 - the component code between statements, and the component work outside the operation span
 - the response body after the request span ends
 
+## Traces of run 2
+
+Source: 46 objects of hour 17 and 42 objects of hour 18, loaded the same way into a separate database (F, `otel/load2.sql`, `otel/r2.sql`, `otel/r2.out`).
+The run window 17:41:39Z to 18:02:43Z holds 7795 inventory requests, 10.0 percent of the 77582 replies. All replied 200, and all reached the same host (F).
+The services in the window are again only `wamn-host` and `wamn-identity` (F).
+
+### a. Every span name
+
+| Span | Count | p50 | p95 |
+|---|---|---|---|
+| `wamn.postgres` | 22421 | 11.58 | 185.80 |
+| `wamn.postgres.acquire` | 15612 | 1.46 | 8.39 |
+| `wamn.auth.perm.query` | 7795 | 1.30 | 4.88 |
+| `wamn.auth.permissions` | 7795 | 3.02 | 9.01 |
+| `wamn.postgres.bind_identity` | 7795 | 1.63 | 5.54 |
+| `wamn.operation.http` | 7795 | 88.31 | 515.38 |
+| `invoke_component_handler` | 7795 | 99.81 | 529.49 |
+| `POST` | 4875 | 152.28 | 609.18 |
+| `GET` | 2920 | 44.26 | 167.83 |
+
+### b. The host's request span
+
+| Workers | Requests | p50 | p95 |
+|---|---|---|---|
+| 1 | 38 | 29.95 | 35.29 |
+| 2 | 85 | 30.28 | 57.23 |
+| 4 | 147 | 31.05 | 53.63 |
+| 8 | 245 | 40.10 | 88.39 |
+| 16 | 6522 | 97.09 | 394.98 |
+| 32 | 314 | 256.85 | 904.69 |
+| 64 | 223 | 704.87 | 1410.78 |
+
+Per operation, p50 and p95 (F, `otel/r2.out`):
+
+| Operation | 1 worker | 16 workers | 32 workers | 64 workers |
+|---|---|---|---|---|
+| move | 31.3, 37.3 | 152.0, 465.7 | 360.3, 965.1 | 775.0, 1496.5 |
+| adjust | none ran | 151.1, 455.7 | 458.5, 1214.4 | 840.9, 1527.5 |
+| status change | 28.9, 31.5 | 150.9, 425.4 | 302.2, 1056.4 | 796.0, 1424.6 |
+| current read | 21.7, 31.2 | 44.1, 98.1 | 166.8, 271.6 | 594.3, 787.5 |
+
+The 1-worker request span p50 was 30 ms in run 2 against 21 ms in run 1 (F). The 1-worker sets are small: 28 and 38 requests. Run 2 had no adjustments there and more moves (F). The cause of the 9 ms difference is NV.
+
+### c. Where the time goes
+
+Mean ms of each stage per request (F, `otel/r2.out`):
+
+| Workers | Requests | Request | Permissions | Guest connection wait | Bind identity | SQL statements | Component and operation, other |
+|---|---|---|---|---|---|---|---|
+| 1 | 38 | 28.4 | 2.0 | 1.1 | 1.2 | 15.8 | 9.4 |
+| 2 | 85 | 34.5 | 2.2 | 1.0 | 1.2 | 18.2 | 12.8 |
+| 4 | 147 | 34.0 | 2.3 | 1.2 | 1.4 | 18.8 | 11.6 |
+| 8 | 245 | 47.3 | 2.8 | 1.6 | 1.7 | 28.9 | 13.9 |
+| 16 | 6522 | 138.7 | 4.0 | 2.2 | 2.3 | 113.3 | 18.8 |
+| 32 | 314 | 357.5 | 3.9 | 133.0 | 2.2 | 201.0 | 19.2 |
+| 64 | 223 | 778.5 | 4.5 | 539.5 | 2.1 | 214.2 | 19.9 |
+
+Per operation at the held count of 16 workers, mean ms (F):
+
+| Operation | Requests | Request | Permissions | Guest connection wait | Bind identity | SQL statements | Component and operation, other |
+|---|---|---|---|---|---|---|---|
+| move | 2445 | 193.5 | 4.1 | 2.3 | 2.4 | 164.9 | 21.7 |
+| adjust | 804 | 193.6 | 4.0 | 2.2 | 2.3 | 166.3 | 20.8 |
+| status change | 827 | 182.2 | 4.1 | 2.3 | 2.4 | 153.7 | 21.6 |
+| current read | 2446 | 51.3 | 3.9 | 2.1 | 2.1 | 30.6 | 14.3 |
+
+Share of the request time (F):
+
+| Span | 1 worker | 16 workers | 32 workers | 64 workers |
+|---|---|---|---|---|
+| `invoke_component_handler` | 1.038 | 1.013 | 1.005 | 1.002 |
+| `wamn.operation.http` | 0.770 | 0.877 | 0.958 | 0.981 |
+| `wamn.postgres` | 0.555 | 0.817 | 0.562 | 0.275 |
+| `wamn.postgres.acquire` | 0.074 | 0.030 | 0.377 | 0.696 |
+| `wamn.auth.permissions` | 0.072 | 0.029 | 0.011 | 0.006 |
+| `wamn.postgres.bind_identity` | 0.043 | 0.016 | 0.006 | 0.003 |
+| `wamn.auth.perm.query` | 0.033 | 0.014 | 0.005 | 0.003 |
+
+The statements of a write, p50 in ms, with p95 at 64 workers (F):
+
+| Position | Statement | Operation | 1 | 8 | 16 | 32 | 64 | 64, p95 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `plan.sql` | move | 5.3 | 7.9 | 11.1 | 8.9 | 9.0 | 19.4 |
+| 2 | number sequence lookup | move | 2.7 | 3.0 | 4.5 | 4.3 | 4.2 | 10.9 |
+| 3 | `platform.bump_counter` | move | 3.0 | 6.3 | 90.9 | 145.1 | 202.5 | 813.6 |
+| 4 | `post.sql` | move | 6.8 | 7.5 | 10.5 | 10.2 | 10.4 | 19.9 |
+| 1 | `plan.sql` | adjust | none | 6.5 | 8.7 | 7.9 | 6.5 | 19.8 |
+| 2 | number sequence lookup | adjust | none | 3.4 | 4.4 | 5.0 | 4.3 | 8.8 |
+| 3 | `platform.bump_counter` | adjust | none | 7.5 | 95.6 | 257.9 | 178.5 | 965.5 |
+| 4 | `post.sql` | adjust | none | 7.5 | 10.6 | 11.4 | 10.4 | 23.7 |
+| 1 | `plan.sql` | status change | 4.4 | 6.6 | 9.2 | 7.5 | 8.1 | 17.0 |
+| 2 | number sequence lookup | status change | 2.4 | 3.0 | 4.6 | 4.7 | 4.1 | 9.3 |
+| 3 | `platform.bump_counter` | status change | 3.0 | 5.6 | 91.2 | 142.9 | 143.2 | 888.1 |
+| 4 | `post.sql` | status change | 5.9 | 7.9 | 10.6 | 11.7 | 8.8 | 17.6 |
+| 1 | current query | current read | 10.4 | 16.1 | 24.5 | 23.1 | 21.7 | 53.5 |
+
+- At the 16-worker hold, `platform.bump_counter` takes about 91 to 96 ms of a write's 154 to 166 ms of SQL time. The other three statements take about 26 ms together (F).
+- At 64 workers, the counter wait is lower than at 32 workers for adjustments and equal for status changes. The pool lets only 16 requests into the database, so the queue moves to the pool (I).
+- The gap between two statements has a p50 of 0.17 to 0.20 ms (F).
+
+Run 1 and run 2 side by side, mean ms per request (F, `otel/q4.out`, `otel/r2.out`):
+
+| Stage | Run 1, 8 workers | Run 2, 8 workers | Run 1, 16 workers | Run 2, 16 workers | Run 1, 32 workers | Run 2, 32 workers |
+|---|---|---|---|---|---|---|
+| Request | 95.5 | 47.3 | 318.9 | 138.7 | 637.5 | 357.5 |
+| SQL statements | 71.6 | 28.9 | 284.2 | 113.3 | 351.9 | 201.0 |
+| Guest connection wait | 1.9 | 1.6 | 4.6 | 2.2 | 261.2 | 133.0 |
+| Permissions | 4.0 | 2.8 | 7.4 | 4.0 | 4.8 | 3.9 |
+| Component and operation, other | 16.8 | 13.9 | 20.5 | 18.8 | 18.0 | 19.2 |
+
+### d. SQL statement spans per request
+
+| Operation | Requests | Mean | Least | Most |
+|---|---|---|---|---|
+| move | 2925 | 4.0 | 4 | 4 |
+| adjust | 961 | 4.0 | 4 | 4 |
+| status change | 989 | 4.0 | 4 | 4 |
+| current read | 2920 | 1.0 | 1 | 2 |
+
+(F, `otel/r2.out`.) The current reads with 2 statements read a second page (I).
+
+### e. Wait for a database connection
+
+| Workers | guest-sql p50 | guest-sql p95 | platform p50 | platform p95 |
+|---|---|---|---|---|
+| 1 | 0.99 | 1.54 | 1.00 | 1.40 |
+| 2 | 0.94 | 1.66 | 0.97 | 1.64 |
+| 4 | 0.97 | 2.67 | 0.92 | 2.54 |
+| 8 | 1.18 | 3.89 | 1.09 | 3.50 |
+| 16 | 1.53 | 5.72 | 1.40 | 5.28 |
+| 32 | 120.98 | 221.52 | 1.34 | 4.65 |
+| 64 | 527.06 | 725.82 | 1.56 | 4.86 |
+
+(F, `otel/r2.out`.) The guest-sql wait starts above 16 workers, which matches the pool size of 16 (F, `crates/postgres/src/pool.rs:13`).
+
+### f. Time outside the host
+
+| Burst | Bench p50 at 1 worker | Request span p50 | Outside the host |
+|---|---|---|---|
+| 1 | 109.6 | 31.8 | 77.8 |
+| 2 | 107.9 | 29.7 | 78.2 |
+| 3 | 105.9 | 29.9 | 75.9 |
+| 4 | 115.1 | 30.8 | 84.3 |
+
+(F, `otel/r2.out`.) The stages with no span are the same as in run 1 (F).
+
 ## Database resize (section 3)
 
 Before (F, `resize/pre.txt`, 17:34:57Z): three nodes Ready, `wamn-nats-0` to `wamn-nats-2` Ready 2/2, health 204.
@@ -281,3 +429,4 @@ The held step ranges include the drain step after the break (F).
 9. The read check after the resize was one `GET /inventory/current` with the agent session.
 10. `long.yaml` is the default configuration with a 600 s fourth burst. The README names it in one line.
 11. This report is a file in the branch, so that the owner can review it in the commit.
+12. The owner asked for detailed trace information in the report after run 2. I took that as the authorization to read the trace objects of hours 17 and 18, which hold run 2.

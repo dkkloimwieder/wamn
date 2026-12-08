@@ -1385,7 +1385,7 @@ These stages have no span:
 - the component code between statements, which took a p50 of 0.15 ms to 0.18 ms for each gap
 - the response body after the request span ends
 
-The traces of run 2 are in hours 17 and 18. They were not read.
+The traces of run 2 are in hours 17 and 18. The section [Traces of run 2](#traces-of-run-2) gives them.
 
 #### Database resize of 2026-12-08
 
@@ -1453,7 +1453,7 @@ The highest rate was 79.1 replies per second at 16 workers, in step 8 of the 180
 No step was client capped. The highest count of requests in flight was 64, under the stream limit of 100. So no run with more clients followed.
 The run had no refusal, no unknown result, no transport error and no HTTP 401.
 
-In the first burst at one worker, the p50 latency was 113 ms for move, 116 ms for status change and 99 ms for a current read. The 1-worker steps ran no adjustment.
+In the first burst at one worker, the p50 latency was 113 ms for move and 116 ms for status change. A current read took 99 ms. The 1-worker steps ran no adjustment.
 The bench adjusts a row only when its starting quantity differs from the second target of 1000. Run 1 left many rows at 1000, so adjustments were 12 percent of run 2 replies against 30 percent in run 1.
 
 At the 64-worker steps, the database pod used the most CPU: 1172m, 1169m and 1149m. The host group pod used 621m, 652m and 627m.
@@ -1473,3 +1473,72 @@ The database memory grew from 70Mi to 544Mi, under its limit of 1Gi. No pod rest
 | Refusals and unknown results | 5 and 26, at the database OOM kill | 0 and 0 |
 | Database CPU at the break | 678m and 730m | 1149m to 1172m |
 | Database memory, highest | 255Mi, OOM kill | 544Mi |
+
+#### Traces of run 2
+
+The objects of hours 17 and 18 hold 7795 inventory requests of run 2, which is 10.0 percent of the 77582 replies. All requests replied 200.
+The queries are the same as for run 1. The step windows come from the `report.json` of run 2.
+
+Span names in the run window, with times in milliseconds:
+
+| Span | Count | p50 | p95 |
+|---|---|---|---|
+| `wamn.postgres` | 22421 | 11.58 | 185.80 |
+| `wamn.postgres.acquire` | 15612 | 1.46 | 8.39 |
+| `wamn.auth.perm.query` | 7795 | 1.30 | 4.88 |
+| `wamn.auth.permissions` | 7795 | 3.02 | 9.01 |
+| `wamn.postgres.bind_identity` | 7795 | 1.63 | 5.54 |
+| `wamn.operation.http` | 7795 | 88.31 | 515.38 |
+| `invoke_component_handler` | 7795 | 99.81 | 529.49 |
+| `POST` | 4875 | 152.28 | 609.18 |
+| `GET` | 2920 | 44.26 | 167.83 |
+
+The mean time of each stage of a request, in milliseconds, in the same form as for run 1:
+
+| Workers | Requests | Request | Permissions | Guest connection wait | Bind identity | SQL statements | Component and operation, other |
+|---|---|---|---|---|---|---|---|
+| 1 | 38 | 28.4 | 2.0 | 1.1 | 1.2 | 15.8 | 9.4 |
+| 2 | 85 | 34.5 | 2.2 | 1.0 | 1.2 | 18.2 | 12.8 |
+| 4 | 147 | 34.0 | 2.3 | 1.2 | 1.4 | 18.8 | 11.6 |
+| 8 | 245 | 47.3 | 2.8 | 1.6 | 1.7 | 28.9 | 13.9 |
+| 16 | 6522 | 138.7 | 4.0 | 2.2 | 2.3 | 113.3 | 18.8 |
+| 32 | 314 | 357.5 | 3.9 | 133.0 | 2.2 | 201.0 | 19.2 |
+| 64 | 223 | 778.5 | 4.5 | 539.5 | 2.1 | 214.2 | 19.9 |
+
+The request span p50 and p95 by worker count:
+
+| Workers | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| p50 | 30.0 | 30.3 | 31.1 | 40.1 | 97.1 | 256.9 | 704.9 |
+| p95 | 35.3 | 57.2 | 53.6 | 88.4 | 395.0 | 904.7 | 1410.8 |
+
+The statements of a write, p50 in milliseconds. The 1-worker steps of run 2 ran no adjustment.
+
+| Statement | Operation | 1 worker | 8 workers | 16 workers | 32 workers | 64 workers | 64 workers, p95 |
+|---|---|---|---|---|---|---|---|
+| `plan.sql` | move | 5.3 | 7.9 | 11.1 | 8.9 | 9.0 | 19.4 |
+| number sequence lookup | move | 2.7 | 3.0 | 4.5 | 4.3 | 4.2 | 10.9 |
+| `platform.bump_counter` | move | 3.0 | 6.3 | 90.9 | 145.1 | 202.5 | 813.6 |
+| `post.sql` | move | 6.8 | 7.5 | 10.5 | 10.2 | 10.4 | 19.9 |
+| `platform.bump_counter` | adjust | none | 7.5 | 95.6 | 257.9 | 178.5 | 965.5 |
+| `platform.bump_counter` | status change | 3.0 | 5.6 | 91.2 | 142.9 | 143.2 | 888.1 |
+| current query | current read | 10.4 | 16.1 | 24.5 | 23.1 | 21.7 | 53.5 |
+
+The wait for a connection, p50 and p95 in milliseconds:
+
+| Class | 1 worker | 16 workers | 32 workers | 64 workers |
+|---|---|---|---|---|
+| guest-sql | 0.99 and 1.54 | 1.53 and 5.72 | 120.98 and 221.52 | 527.06 and 725.82 |
+| platform | 1.00 and 1.40 | 1.40 and 5.28 | 1.34 and 4.65 | 1.56 and 4.86 |
+
+The time outside the host at 1 worker:
+
+| Burst | Bench p50 | Request span p50 | Outside the host |
+|---|---|---|---|
+| 1 | 109.6 | 31.8 | 77.8 |
+| 2 | 107.9 | 29.7 | 78.2 |
+| 3 | 105.9 | 29.9 | 75.9 |
+| 4 | 115.1 | 30.8 | 84.3 |
+
+At 8 workers, a write's `post.sql` took 7.5 ms in run 2 against 13.2 ms in run 1. The counter row is then locked for a shorter time, and `platform.bump_counter` took 6.3 ms against 34.1 ms.
+From 16 workers on, `platform.bump_counter` is again most of the request time. Above 16 workers, the SQL time stays near 200 ms, and only the wait for a guest-sql connection grows.
