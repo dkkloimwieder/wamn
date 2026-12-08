@@ -1220,3 +1220,61 @@ Keep the old key active until the recipient receives the recovery email.
 
 `wamn env deactivate-project ORG/ENV/PROJECT` uninstalls releases and removes credentials, streams, and replication slots. It marks the registry deployment inactive and removes its project env memberships.
 Pass `--data` to also remove the retained database and its roles.
+
+### Inventory bench on GKE
+
+`cargo xtask inventory-bench` sends inventory moves, adjustments, status changes and current reads to the app in timed bursts. The [inventory README](../../apps/wamn_inventory/README.md#benchmark-inventory-requests) gives the configuration and the report fields.
+The bench changes inventory data. Run it only against an app whose data you can change.
+
+The application client does not show the HTTP protocol or the HTTP/2 stream limit. Read both from the health request before the run.
+
+```bash
+curl -sv --trace-config http/2 -o /dev/null -I \
+  https://dkk.wamn.dev/inventory/wamn-inventory/api/health 2>&1 \
+  | grep -E 'ALPN: server|MAX_CONCURRENT_STREAMS'
+```
+
+Sign in with your own user just before the run, so that the session is new.
+
+```bash
+wamn login --url https://dkk.wamn.dev
+cargo xtask inventory-bench --app-url https://dkk.wamn.dev/inventory/wamn-inventory/api \
+  --config apps/wamn_inventory/bench/default.yaml --out /var/tmp/inventory-bench \
+  --protocol h2 --stream-limit 100
+```
+
+During the run, record `kubectl top pods` for `platform`, `hosts`, `dkk` and `dkk--prod` every 10 s, with a UTC time.
+
+#### Run of 2026-12-08
+
+The run used the default configuration and commit 462097c56. It ran from 2026-12-08T16:11:04Z to 16:21:38Z. The traces of this window are in `gs://wamn-dev-otel`.
+The edge accepted HTTP/2, and it sent `MAX_CONCURRENT_STREAMS: 100`. The app held 501 rows, so the bench lowered the worker maximum from 512 to 501.
+
+| Burst | Window (UTC) | Break | Rule | Workers held |
+|---|---|---|---|---|
+| 60 s | 16:11:06 to 16:12:07 | none | none | none, the burst ended at 32 workers |
+| 180 s | 16:12:37 to 16:15:37 | step 6, 32 workers | throughput gain | 8 |
+| 300 s | 16:16:07 to 16:21:07 | step 6, 32 workers | throughput gain | 8 |
+
+In the 60 s burst, the 16-worker step broke the gain rule. The 32-worker step gained 14 percent, so the rule did not see two breaking steps in a row.
+
+Steps of the 300 s burst, with latency in milliseconds. The other bursts gave similar values.
+
+| Workers | Replies per second | p50 | p95 | p99 |
+|---|---|---|---|---|
+| 1 | 9.2 | 104 | 138 | 253 |
+| 2 | 18.9 | 101 | 143 | 174 |
+| 4 | 36.5 | 105 | 155 | 201 |
+| 8 | 47.4 | 153 | 285 | 491 |
+| 16 | 42.8 | 250 | 980 | 1493 |
+| 32 | 42.8 | 534 | 1639 | 2244 |
+| 8, held, 23 steps | 17.3 to 49.2 | 152 to 187 | 245 to 2081 | 299 to 2181 |
+
+The highest rate was 49.2 replies per second at 8 workers, with p50 154 ms, p95 250 ms and p99 302 ms. From 8 workers on, the rate stayed at 40 to 49 replies per second, except during the database restart. Only the latency grew.
+No step was client capped. The highest count of requests in flight was 32, under the stream limit of 100. So the second run with more clients did not run.
+
+At one worker, the p50 latency of a single-line command was 105 ms for move, 106 ms for adjust, 110 ms for status change and 103 ms for a current read.
+
+At the 32-worker steps, the app database pod `wamn-pg-8980fc3ca70ae258448ee563b29465f1-1` in `dkk--prod` used the most CPU: 678m and 730m against a request of 100m. The host group pod used 326m and 377m.
+The memory of the same pod grew from 229Mi to 255Mi during the run. Its memory request and limit are 256Mi. At 16:20:03Z, Kubernetes ended its `postgres` container with `OOMKilled`, exit code 137. The probes failed with `unexpected EOF`, and a new container was Ready at 16:20:04Z.
+From 16:19:57Z to 16:20:17Z, the bench recorded 5 `retry` refusals and 26 unknown results. No other pod restarted. After the run, the three nodes were Ready and the health request answered 204.
