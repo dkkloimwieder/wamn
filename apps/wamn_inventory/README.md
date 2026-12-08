@@ -77,3 +77,14 @@ The command reads the rows that the app holds. It opens stock only at planned pl
 A retry or a larger `--rows` value adds only the missing rows. A smaller value adds nothing.
 A planned place counts as held if the app holds a row for that item at that facility and location.
 The quantity and status do not affect this count.
+
+## Build and test the web client
+
+```bash
+wamn build apps/wamn_inventory
+cargo xtask platform-ui-openapi
+pnpm install
+pnpm --filter wamn-inventory run lint
+pnpm --filter wamn-inventory run test
+pnpm --filter wamn-inventory run build
+```
