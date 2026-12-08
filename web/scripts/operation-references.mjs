@@ -1,16 +1,53 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { createClient } from "@hey-api/openapi-ts";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const output = new URL("../src/generated/", import.meta.url);
-const build = new URL("../../../target/wamn/", import.meta.url);
-const read = (path) => JSON.parse(readFileSync(new URL(path, build), "utf8"));
+const application = process.argv[2];
+if (!application || /[\\/]/.test(application) || application === "." || application === "..") {
+  throw new Error("Pass one application folder name under apps, without path separators or dot segments.");
+}
+const word = application.split(/[^a-z0-9]+/i).filter(Boolean).at(-1) ?? "";
+const derivedNamespace = /^[a-z]/i.test(word) ? word[0].toUpperCase() + word.slice(1) : `App${word}`;
+const namespace = derivedNamespace.toLowerCase() === "host" ? "AppHost" : derivedNamespace;
+
+const apps = fileURLToPath(new URL("../../apps/", import.meta.url));
+const client = join(apps, application, "web");
+// The generator uses the working directory to find configuration and dependencies.
+try {
+  process.chdir(client);
+} catch (error) {
+  if (error.code === "ENOENT" || error.code === "ENOTDIR") {
+    throw new Error(`Missing application web folder: ${client}`, { cause: error });
+  }
+  throw error;
+}
+
+const build = join(apps, "target", "wamn");
+const read = (name) => {
+  const path = join(build, name);
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "EISDIR") {
+      throw new Error(`Missing build output file: ${path}`, { cause: error });
+    }
+    throw error;
+  }
+};
 
 const documents = {
-  Tracker: read("wamn_issue_tracker/openapi.json"),
+  [namespace]: read(`${application}/openapi.json`),
   Host: read("platform_ui/app.openapi.json"),
 };
-const { compiled_operations } = read("wamn_issue_tracker/wamn.json");
+const { compiled_operations } = read(`${application}/wamn.json`);
+
+const require = createRequire(join(client, "package.json"));
+const generator = "@hey-api/openapi-ts/package.json";
+const { createClient } = await import(
+  new URL(require(generator).exports["."].import, pathToFileURL(require.resolve(generator)))
+);
+const output = join(client, "src", "generated");
 
 // The generated CRUD contract gives these standard refusals no explicit source.
 // Input validation rejects malformed input. Record and cursor checks refuse
@@ -29,7 +66,7 @@ for (const [source, document] of Object.entries(documents)) {
   const folder = source.toLowerCase();
   await createClient({
     input: document,
-    output: fileURLToPath(new URL(folder, output)),
+    output: join(output, folder),
     plugins: ["@hey-api/typescript"],
   });
   imports.push(`import type * as ${source} from "./${folder}/types.gen.js";`);
@@ -72,7 +109,7 @@ for (const [source, document] of Object.entries(documents)) {
 }
 
 writeFileSync(
-  new URL("operations.ts", output),
+  join(output, "operations.ts"),
   `// Generated from the application and host build outputs.\n${imports.join("\n")}\n\n` +
     `export const operations = ${JSON.stringify(operations, null, 2)} as const;\n\n` +
     `export interface OperationTypes {\n${types.join("\n")}\n}\n`,

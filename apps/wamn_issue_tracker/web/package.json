@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "openapi": "pnpm --workspace-root exec cargo xtask platform-ui-openapi",
-    "generate:clients": "node scripts/operation-references.mjs",
+    "generate:clients": "node ../../../web/scripts/operation-references.mjs wamn_issue_tracker",
     "lint": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && tsc --noEmit",
     "test": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && vitest run",
     "build": "pnpm run generate:clients && pnpm --workspace-root run wfe:build && vite build"
