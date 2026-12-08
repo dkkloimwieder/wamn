@@ -415,7 +415,9 @@ fn counter(body: &str) -> Result<(Part, Option<Box<str>>), PatternError> {
             }
             gapless = true;
         } else {
-            return Err(invalid("is not reset=, per=, gapless, width=, 0N, pad= or hex"));
+            return Err(invalid(
+                "is not reset=, per=, gapless, width=, 0N, pad= or hex",
+            ));
         }
     }
     if gapless && policy != Policy::Always {
