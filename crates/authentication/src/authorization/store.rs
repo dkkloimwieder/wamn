@@ -1,12 +1,14 @@
 //! Positive admission facts shared by the host's application workloads.
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::collections::{HashMap, hash_map::Entry};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, SystemTime};
 
 use super::{HeldOperationGrants, ProjectPat, held_grants};
 use anyhow::Context as _;
 use moka::sync::Cache;
+use tokio::sync::OnceCell;
+use tokio::time::Instant;
 use wamn_app::app_config::{AppConfig, MAX_GRANT_CACHE_SECONDS};
 use wamn_authority::auth_cache::PrincipalGrants;
 use wamn_connection::connection_credentials::{ConnectionCredentials, CredentialReader};
@@ -18,7 +20,8 @@ use wamn_registry::{ProjectEnvKey, ProjectId};
 use wamn_postgres::WamnPostgres;
 
 use super::project_reads::{
-    read_env_inactive, read_guest_grants, read_platform_grants, read_project_pat, resolve_subject,
+    PlatformGrantReadError, read_env_inactive, read_guest_grants, read_platform_grants,
+    read_project_pat, resolve_subject,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,6 +29,7 @@ enum Fact {
     Env,
     Subject([u8; 32]),
     Pat([u8; 32]),
+    PrincipalGrants(PrincipalId),
     Connection(uuid::Uuid),
 }
 
@@ -41,7 +45,24 @@ enum Answer {
     ActiveEnv,
     Subject(PrincipalId),
     Pat(Arc<ProjectPat>),
+    PrincipalGrants(GrantAnswer),
     Connection(Arc<ConnectionAnswer>),
+}
+
+#[derive(Debug, Clone)]
+struct GrantAnswer {
+    grants: Arc<PrincipalGrants>,
+    expires_at: Instant,
+}
+
+struct GrantRead {
+    expires_at: Instant,
+    result: OnceCell<Result<Arc<PrincipalGrants>, PlatformGrantReadError>>,
+}
+
+struct GrantReaders {
+    read: Arc<GrantRead>,
+    callers: usize,
 }
 
 struct Expiry;
@@ -53,8 +74,18 @@ const MAX_AUTHORIZATION_ENTRIES: u64 = 1024;
 const CONNECTION_CACHE_LIFETIME: Duration = Duration::from_secs(60);
 
 impl moka::Expiry<Key, Answer> for Expiry {
-    fn expire_after_create(&self, key: &Key, _value: &Answer, _now: Instant) -> Option<Duration> {
-        Some(key.lifetime)
+    fn expire_after_create(
+        &self,
+        key: &Key,
+        value: &Answer,
+        now: std::time::Instant,
+    ) -> Option<Duration> {
+        Some(match value {
+            Answer::PrincipalGrants(answer) => {
+                answer.expires_at.into_std().saturating_duration_since(now)
+            }
+            _ => key.lifetime,
+        })
     }
 }
 
@@ -65,6 +96,7 @@ pub struct Authorization {
     apps: RwLock<HashMap<String, Weak<AppConfig>>>,
     lifetimes: RwLock<HashMap<ProjectEnvKey, (ProjectId, Duration)>>,
     answers: Cache<Key, Answer>,
+    grant_reads: Mutex<HashMap<Key, GrantReaders>>,
     credentials: Option<Arc<CredentialReader>>,
 }
 
@@ -89,6 +121,7 @@ impl Authorization {
                 .max_capacity(MAX_AUTHORIZATION_ENTRIES)
                 .expire_after(Expiry)
                 .build(),
+            grant_reads: Mutex::default(),
         }
     }
 
@@ -168,15 +201,81 @@ impl Authorization {
         Ok(inactive)
     }
 
-    /// Read active roles and permissions on each call.
+    /// Read a principal's grants under the project environment's cache lifetime.
     pub async fn principal_grants(
         &self,
         project: &ProjectId,
         project_key: &ProjectEnvKey,
         principal: &PrincipalId,
-    ) -> anyhow::Result<PrincipalGrants> {
-        self.lifetime(project, project_key)?;
-        read_platform_grants(&self.postgres, project, project_key, principal).await
+    ) -> anyhow::Result<Arc<PrincipalGrants>> {
+        self.principal_grants_from(
+            project,
+            project_key,
+            principal,
+            read_platform_grants(&self.postgres, project, principal),
+        )
+        .await
+    }
+
+    async fn principal_grants_from(
+        &self,
+        project: &ProjectId,
+        project_key: &ProjectEnvKey,
+        principal: &PrincipalId,
+        read: impl Future<Output = Result<PrincipalGrants, PlatformGrantReadError>>,
+    ) -> anyhow::Result<Arc<PrincipalGrants>> {
+        let key = self.key(project, project_key, Fact::PrincipalGrants(*principal))?;
+        if key.lifetime.is_zero() {
+            return Ok(Arc::new(read.await?));
+        }
+        if let Some(grants) = self.cached_principal_grants(&key) {
+            return Ok(grants);
+        }
+        let pending = {
+            let mut reads = self
+                .grant_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(grants) = self.cached_principal_grants(&key) {
+                return Ok(grants);
+            }
+            let now = Instant::now();
+            let readers = match reads.entry(key.clone()) {
+                Entry::Occupied(entry) if now < entry.get().read.expires_at => entry.into_mut(),
+                entry => entry
+                    .insert_entry(GrantReaders {
+                        read: Arc::new(GrantRead {
+                            expires_at: now + key.lifetime,
+                            result: OnceCell::new(),
+                        }),
+                        callers: 0,
+                    })
+                    .into_mut(),
+            };
+            readers.callers += 1;
+            PendingGrantRead {
+                authorization: self,
+                key: &key,
+                read: Arc::clone(&readers.read),
+            }
+        };
+        pending
+            .read
+            .result
+            .get_or_init(|| async { read.await.map(Arc::new) })
+            .await
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| error.clone().into())
+    }
+
+    fn cached_principal_grants(&self, key: &Key) -> Option<Arc<PrincipalGrants>> {
+        match self.answers.get(key)? {
+            Answer::PrincipalGrants(answer) if Instant::now() < answer.expires_at => {
+                Some(answer.grants)
+            }
+            _ => None,
+        }
     }
 
     pub async fn guest_principal_grants(
@@ -342,6 +441,47 @@ impl Authorization {
     }
 }
 
+struct PendingGrantRead<'a> {
+    authorization: &'a Authorization,
+    key: &'a Key,
+    read: Arc<GrantRead>,
+}
+
+impl Drop for PendingGrantRead<'_> {
+    fn drop(&mut self) {
+        let mut reads = self
+            .authorization
+            .grant_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(readers) = reads
+            .get_mut(self.key)
+            .filter(|readers| Arc::ptr_eq(&readers.read, &self.read))
+        else {
+            return;
+        };
+        readers.callers -= 1;
+        match self.read.result.get() {
+            Some(Ok(grants))
+                if grants.present && grants.active && Instant::now() < self.read.expires_at =>
+            {
+                self.authorization.answers.insert(
+                    self.key.clone(),
+                    Answer::PrincipalGrants(GrantAnswer {
+                        grants: Arc::clone(grants),
+                        expires_at: self.read.expires_at,
+                    }),
+                );
+            }
+            Some(_) => {}
+            // Leave an unfinished read registered if other callers can finish it.
+            None if readers.callers == 0 => {}
+            None => return,
+        }
+        reads.remove(self.key);
+    }
+}
+
 impl ConnectionCache for Authorization {
     fn get(&self, project: &ProjectEnvKey, id: &uuid::Uuid) -> Option<Arc<ConnectionAnswer>> {
         let (name, _) = self
@@ -383,3 +523,7 @@ impl ConnectionCache for Authorization {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

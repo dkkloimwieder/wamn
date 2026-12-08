@@ -4,7 +4,7 @@ use wamn_identity_protocol::AuthorityClass;
 use wamn_registry::DEFAULT_PROJECT;
 
 use super::Authorization;
-use wamn_postgres::{CredentialProvider, ResolvedCredential, WamnPostgres};
+use wamn_postgres::{CheckoutError, CredentialProvider, ResolvedCredential, WamnPostgres};
 
 /// A provider that RECORDS which authority class each resolution was asked
 /// for, and names no credential for any of them.
@@ -34,33 +34,39 @@ impl CredentialProvider for RecordingProvider {
 }
 
 #[tokio::test]
-async fn user_operation_permissions_reuse_only_the_callable_http_authority() {
+async fn failed_user_operation_permission_reads_retry_with_platform_authority() {
     let provider = Arc::new(RecordingProvider::default());
     let pools = Arc::new(WamnPostgres::with_provider(Arc::clone(&provider) as _));
     let authorization = Authorization::new(pools);
-    let app = wamn_app::app_config::AppConfig {
+    let mut app = wamn_app::app_config::AppConfig {
         org: "org".parse().unwrap(),
         project: (*DEFAULT_PROJECT).clone(),
         env: "a".parse().unwrap(),
         app: "app".parse().unwrap(),
-        grant_cache_seconds: 1,
+        grant_cache_seconds: 0,
         connections: Vec::new(),
         components: Vec::new(),
     };
-    authorization.configure_app(&app).unwrap();
     let project_env_key = wamn_registry::project_env_key(&app.org, &app.project, &app.env);
     let principal_id = "00000000-0000-0000-0000-000000000019"
         .parse()
         .expect("user UUID");
 
-    authorization
-        .user_operation_permissions(&DEFAULT_PROJECT, &project_env_key, &principal_id)
-        .await
-        .expect_err("a provider that names no credential resolves nothing");
+    for lifetime in [0, 1] {
+        app.grant_cache_seconds = lifetime;
+        authorization.configure_app(&app).unwrap();
+        for _ in 0..2 {
+            let error = authorization
+                .user_operation_permissions(&DEFAULT_PROJECT, &project_env_key, &principal_id)
+                .await
+                .expect_err("a provider that names no credential resolves nothing");
+            assert!(error.downcast_ref::<CheckoutError>().is_some());
+        }
+    }
 
     let asked = provider
         .asked
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert_eq!(asked.as_slice(), [AuthorityClass::Platform]);
+    assert_eq!(asked.as_slice(), [AuthorityClass::Platform; 4]);
 }

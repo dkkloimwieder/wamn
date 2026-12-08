@@ -8,6 +8,9 @@ use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tracing_subscriber::prelude::*;
 
 use wamn_authentication::administration::{
     AdministrationError, AdministrationRefusal, GrantAuthority, GrantChange, activate_role,
@@ -35,6 +38,21 @@ async fn rows(client: &mut Client) -> BTreeSet<String> {
 
 fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
+}
+
+struct GrantReads(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for GrantReads {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::Id,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "wamn.auth.perm.query" {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Run one change in its own transaction and return its result.
@@ -234,7 +252,7 @@ async fn permission_grants_and_revokes_store_rows() {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
+async fn project_grant_changes_apply_when_cached_grants_expire() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
@@ -245,12 +263,12 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
         .unwrap();
     let credentials =
         ClassCredentials::default().with_class(AuthorityClass::Platform, platform_url);
-    let app = wamn_app::app_config::AppConfig {
+    let mut app = wamn_app::app_config::AppConfig {
         org: "t1".parse().unwrap(),
         project: wamn_registry::DEFAULT_PROJECT.to_owned(),
         env: "dev".parse().unwrap(),
         app: "shop".parse().unwrap(),
-        grant_cache_seconds: 60,
+        grant_cache_seconds: 0,
         connections: Vec::new(),
         components: Vec::new(),
     };
@@ -267,7 +285,6 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
     );
     let authorization =
         Authorization::new(Arc::new(WamnPostgres::with_provider(Arc::new(provider))));
-    authorization.configure_app(&app).unwrap();
     let key = wamn_registry::project_env_key(&app.org, &app.project, &app.env);
     let user = change!(client, |tx| sqlx::query_scalar::<_, uuid::Uuid>(
         r#"INSERT INTO platform."user" (id, issuer, sub, type, email)
@@ -284,17 +301,6 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
         &mut tx,
         &key,
         GrantAuthority::Provisioning,
-        GrantChange::Permission {
-            role,
-            reference,
-            grant: true
-        },
-    ))
-    .unwrap();
-    change!(client, |tx| mutate_grant(
-        &mut tx,
-        &key,
-        GrantAuthority::Provisioning,
         GrantChange::UserRole {
             user_id: &user,
             role,
@@ -303,17 +309,87 @@ async fn role_deactivation_and_activation_apply_on_the_next_grant_read() {
     ))
     .unwrap();
 
-    let read_grants = || authorization.user_operation_permissions(&app.project, &key, &user);
-    let before = read_grants().await.unwrap();
-    assert!(before.references.contains(reference));
-    assert_eq!(before.active_role().as_deref(), Some(role));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(GrantReads(Arc::clone(&reads)));
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let read_count = || reads.load(Ordering::Relaxed);
+    let set_permission = async |client: &mut Client, grant| {
+        change!(client, |tx| mutate_grant(
+            &mut tx,
+            &key,
+            GrantAuthority::Provisioning,
+            GrantChange::Permission {
+                role,
+                reference,
+                grant
+            },
+        ))
+        .unwrap();
+    };
+    for lifetime in [0, 1] {
+        app.grant_cache_seconds = lifetime;
+        authorization.configure_app(&app).unwrap();
+        let read_grants = || authorization.user_operation_permissions(&app.project, &key, &user);
+        let wait_for_expiry = async || {
+            if lifetime != 0 {
+                // Moka uses real monotonic time, independent of Tokio's paused clock.
+                tokio::time::sleep(Duration::from_secs(lifetime.into())).await;
+            }
+        };
 
-    change!(client, |tx| deactivate_role(&mut tx, role)).unwrap();
-    let inactive = read_grants().await.unwrap();
-    assert!(inactive.user, "the principal remains an active user");
-    assert!(inactive.roles.is_empty());
-    assert!(inactive.references.is_empty());
+        set_permission(&mut client, true).await;
+        let reads_before_call = read_count();
+        let before = read_grants().await.unwrap();
+        assert_eq!(read_count(), reads_before_call + 1);
+        assert!(before.references.contains(reference));
+        assert!(
+            before.active_role().as_deref() == Some(role),
+            "the expected role is active"
+        );
+        assert!(
+            read_grants().await.unwrap() == before,
+            "repeated reads return the same grants"
+        );
+        assert_eq!(
+            read_count(),
+            reads_before_call + 1 + usize::from(lifetime == 0)
+        );
 
-    assert!(change!(client, |tx| activate_role(&mut tx, role)).unwrap());
-    assert_eq!(read_grants().await.unwrap(), before);
+        set_permission(&mut client, false).await;
+        wait_for_expiry().await;
+        let reads_before_call = read_count();
+        assert!(!read_grants().await.unwrap().references.contains(reference));
+        assert_eq!(read_count(), reads_before_call + 1);
+
+        set_permission(&mut client, true).await;
+        change!(client, |tx| deactivate_role(&mut tx, role)).unwrap();
+        wait_for_expiry().await;
+        let inactive = read_grants().await.unwrap();
+        assert!(inactive.user, "the principal remains an active user");
+        assert!(inactive.roles.is_empty());
+        assert!(inactive.references.is_empty());
+
+        assert!(change!(client, |tx| activate_role(&mut tx, role)).unwrap());
+        wait_for_expiry().await;
+        assert!(
+            read_grants().await.unwrap() == before,
+            "reactivation restores the grants"
+        );
+
+        for active in [false, true] {
+            change!(client, |tx| sqlx::query(
+                r#"UPDATE platform."user" SET active = $1 WHERE id = $2"#
+            )
+            .bind(active)
+            .bind(uuid::Uuid::from(user))
+            .execute(&mut *tx))
+            .unwrap();
+            if !active {
+                wait_for_expiry().await;
+                let disabled = read_grants().await.unwrap();
+                assert!(!disabled.user);
+                assert!(disabled.references.is_empty());
+            }
+        }
+    }
 }

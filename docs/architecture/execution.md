@@ -608,8 +608,9 @@ An administrator can run an enabled workflow as themselves or as the `workflow` 
 
 The run stores its workflow version, graph hash, execution principal and role.
 The execution and invoker IDs reference `platform."user"(id)`.
-Before each node call, the host reads the current grants of the selected role.
-Removing an operation grant refuses the next call that needs it.
+The host caches the caller's grants for `revocation_seconds` when it authenticates a workflow request.
+Grant changes take effect for new requests within that time, or on the next request when the value is zero.
+Before each node call, the host reads the selected role's current grants from the database.
 
 A package ships no workflows or triggers. The environment owns their declarations.
 
@@ -644,8 +645,9 @@ Both modes use the same operation permissions. Private event handlers remain pri
 A personal access token, or PAT, is an opaque bearer credential.
 The host uses its project platform login to check the token and the active service row.
 A connection PAT also needs an active connection whose service principal matches the token.
-Authorization reads the principal’s operation permissions in the target project database.
-The host caches PAT identity in its [auth memory](#auth-memory) and reads role activity on every call.
+The host reads the principal's active roles and operation permissions from the target project database.
+The host caches PAT identity and those grants in its [auth memory](#auth-memory) for `revocation_seconds`.
+When the value is zero, the host reads both on every call.
 Service credentials use their authored application grants and cannot create a user session.
 The route authenticator requires neither the platform operator subject nor a system `admin` role.
 
@@ -656,7 +658,8 @@ A caller that holds `admin` holds every operation of the serving release. Any ot
 Missing, revoked, expired, or mismatched authority returns 401.
 An unavailable project identity or grant read refuses admission with 503.
 Logout, reset, account disablement, and membership removal prevent further renewal. Issued access tokens expire within 900 seconds.
-A revoked PAT stops authenticating when its cached PAT identity expires. The host refuses a disabled service on the next call.
+A revoked PAT stops authenticating when its cached PAT identity expires.
+The host refuses new calls from a disabled service within `revocation_seconds`, or on the next call when the value is zero.
 Already admitted work retains its caller. Revocation does not cancel that work or undo its effects.
 
 Create an API identity with `wamn create-api-service`.
@@ -672,11 +675,14 @@ Control creates or reuses the service, grants its roles, and issues its PAT in o
 Host authentication keeps positive project facts in its local Moka cache.
 A key includes its project environment, so one project's results cannot authorize another.
 Deploy reads the applied `revocation_seconds` from the registry and writes it into the workload's `wamn.app` configuration.
-The value sets the cache lifetime for environment status, subjects, and PATs. It ranges from 0 to 60 seconds. Zero disables caching for these facts.
+The value sets the cache lifetime for environment status, subjects, PATs, and principal grants.
+It ranges from 0 to 60 seconds. Zero disables caching for these facts.
 
 The host verifies every session token. A positive subject lookup maps the issuer and subject to the active user UUID.
 A PAT cache key also includes the hash of the whole token. The host checks token expiry on every admission.
-One read of `platform."user"`, `platform.user_role`, `platform.role`, and `platform.permission` supplies the UUID's current permissions on each call.
+One read of `platform."user"`, `platform.user_role`, `platform.role`, and `platform.permission` supplies the UUID's current permissions.
+The host caches grants for each active principal in each project environment.
+Removed grants and deactivated roles take effect within `revocation_seconds`, or on the next call when the value is zero.
 Invocation binds and workflow callers use the guest login. Route authentication uses the host's platform login.
 Connection answers expire after 60 seconds. Token validity remains bounded by the issuer's expiry and signing keys.
 
@@ -931,7 +937,8 @@ A user may hold no application role.
 
 Session roles come from the project database. The access token carries no role selection.
 
-For a PAT caller, current roles are read per request, so grant and revoke both take effect on the next request.
+The host caches a PAT caller's roles for `revocation_seconds`.
+Role grants and revocations take effect within that time, or on the next call when the value is zero.
 
 ## Password enrollment foundation
 

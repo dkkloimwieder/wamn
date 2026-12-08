@@ -15,10 +15,10 @@ pub struct CheckoutError {
     type_: CheckoutErrorType,
     project: ProjectId,
     class: AuthorityClass,
-    source: Option<anyhow::Error>,
+    source: Option<Arc<anyhow::Error>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum CheckoutErrorType {
     MissingCredentials,
     CredentialResolution,
@@ -38,7 +38,18 @@ impl CheckoutError {
             type_,
             project: project.clone(),
             class,
-            source,
+            source: source.map(Arc::new),
+        }
+    }
+}
+
+impl Clone for CheckoutError {
+    fn clone(&self) -> Self {
+        Self {
+            type_: self.type_,
+            project: self.project.clone(),
+            class: self.class,
+            source: self.source.as_ref().map(Arc::clone),
         }
     }
 }
@@ -57,7 +68,7 @@ impl fmt::Display for CheckoutError {
 
 impl std::error::Error for CheckoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(anyhow::Error::as_ref)
+        self.source.as_deref().map(anyhow::Error::as_ref)
     }
 }
 

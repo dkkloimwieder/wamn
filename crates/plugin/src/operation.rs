@@ -247,7 +247,7 @@ fn binding_error(type_: OperationErrorType, scope: &str, source: anyhow::Error) 
         .unwrap_or_else(|source| SessionIdentityError {
             type_: SessionIdentityErrorType::Authorization,
             context: "bind operation authority",
-            source,
+            source: Arc::new(source),
         });
     let error = OperationError {
         type_,

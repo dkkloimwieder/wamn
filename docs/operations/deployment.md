@@ -694,7 +694,10 @@ The `prod` and `disposable` fields both default to `false`.
 The example uses `dev.local.wamn.localhost`. The platform's `platformDomain` value supplies the domain.
 An application connection alias names a connection from the shared `connections` map.
 Set `revocation_seconds` to an integer from 0 to 60 for the environment.
-Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, and PATs. Zero disables caching for these facts. Each call reads role activity from the database.
+Deploy reads this value from the registry and sets the cache lifetime for environment status, subjects, PATs, and principal grants.
+The grants include active roles and their permissions.
+Grant changes take effect within that time, or on the next call when the value is zero.
+Zero disables caching for these facts.
 The optional `readiness_budget_seconds` field caps the readiness wait after Helm returns. The wait also ends when the operation phase ends.
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
@@ -1252,7 +1255,8 @@ wamn revoke-project-env-membership --project fixture --env env.yaml --principal-
 
 Create an authored role with `wamn create-role`.
 Use `wamn deactivate-role` to suspend its grants and `wamn activate-role` to restore them.
-Deactivation takes effect on the next call and keeps the role's assignments and permissions.
+Deactivation keeps the role's assignments and permissions.
+It takes effect for route calls within `revocation_seconds`, or on the next call when the value is zero.
 The verbs use the same application URL and session environment variable as `grant-role`.
 The `--role` argument names the role.
 A role name has lowercase letters, digits, and hyphens after the first character, and at most 64 bytes.

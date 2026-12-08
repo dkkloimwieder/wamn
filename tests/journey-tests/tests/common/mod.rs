@@ -433,6 +433,18 @@ impl App {
     /// Create an org and environment, and deploy `source` as application `app`.
     pub async fn prepare(source: &Path, app: &str) -> anyhow::Result<Self> {
         let env = Org::create().await?.apply(app).await?;
+        Self::deploy(env, source, app).await
+    }
+
+    /// Deploy a fixture with fresh grant reads for tests that change grants between calls.
+    pub async fn prepare_without_grant_cache(source: &Path, app: &str) -> anyhow::Result<Self> {
+        let env = Org::create().await?.prepare_env(app).await?;
+        env.org.create_env(&env.file).await?;
+        host::reapply(&env, |file| file["revocation_seconds"] = json!(0)).await?;
+        Self::deploy(env, source, app).await
+    }
+
+    async fn deploy(env: Env, source: &Path, app: &str) -> anyhow::Result<Self> {
         env.deploy(source, app).await?;
         let (caller, bearer) = prepare_caller(
             &env.org,

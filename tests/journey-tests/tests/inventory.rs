@@ -35,7 +35,7 @@ const FUTURE: &str = "2999-01-02T03:04:05Z";
 common::journey! {
     async fn inventory_open_posts_atomically_and_reads_text_ids() -> anyhow::Result<()> {
         let source = request::fixture(PACKAGE);
-        let mut fresh = App::prepare(&source, APP).await.context("install current inventory in an empty environment")?;
+        let mut fresh = App::prepare_without_grant_cache(&source, APP).await.context("install current inventory in an empty environment")?;
         let actor = fresh.caller().to_string();
         exercise_inventory(&mut fresh, &source, &actor, &InventoryRecords::default()).await?;
 
@@ -47,7 +47,7 @@ common::journey! {
             .map(|(version, checksum)| (*version, checksum)).collect::<BTreeMap<_, _>>();
         ensure!(!expected_new.is_empty(), "the upgrade package must introduce a migration");
 
-        let mut upgraded = App::prepare(&previous, APP).await.context("deploy previous inventory")?;
+        let mut upgraded = App::prepare_without_grant_cache(&previous, APP).await.context("deploy previous inventory")?;
         let (postings, lineage, labels) = post_before_upgrade(&upgraded.routes).await?;
         let mut database = upgraded.env.observe().await?;
         let baseline = inventory_records(&mut database).await?;

@@ -374,8 +374,8 @@ common::journey! {
 }
 
 common::journey! {
-    /// The host refuses access on the first call after control revokes the grant.
-    async fn a_revoked_grant_is_refused_on_the_next_call() -> anyhow::Result<()> {
+    /// The host refuses a revoked project grant after its cached grants expire.
+    async fn a_revoked_grant_is_refused_after_cache_expiry() -> anyhow::Result<()> {
         let env = Org::create().await?.apply(FIXTURE).await?;
         env.deploy(&fixture(), FIXTURE).await?;
         let org = &env.org;
@@ -402,8 +402,14 @@ common::journey! {
             "the first call after the grant answered {status}"
         );
         control(org, "project_admin.revoke", grant()).await?;
-        let status = call().await?;
-        ensure!(refused(status), "the first call after the revoke answered {status}");
+        let lifetime = wamn_env::env::document::EnvFile::compile(&env.file)?.revocation_seconds;
+        let deadline = Duration::from_secs(u64::from(lifetime));
+        until(deadline, "the host refuses the revoked grant", async || {
+            let status = call().await?;
+            ensure!(refused(status) || status == hyper::StatusCode::OK, "the call answered {status}");
+            Ok(refused(status).then_some(()))
+        })
+        .await?;
         Ok(())
     }
 }

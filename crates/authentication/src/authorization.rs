@@ -1,6 +1,6 @@
 //! Project authorization contracts and held grants.
 
-use std::{collections::BTreeSet, time::SystemTime};
+use std::{collections::BTreeSet, sync::Arc, time::SystemTime};
 use wamn_authority::auth_cache::PrincipalGrants;
 use wamn_identity_protocol::PrincipalId;
 
@@ -70,13 +70,23 @@ pub struct ProjectPat {
 pub struct SessionIdentityError {
     pub type_: SessionIdentityErrorType,
     pub context: &'static str,
-    pub source: anyhow::Error,
+    pub source: Arc<anyhow::Error>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum SessionIdentityErrorType {
     Authorization,
     Infrastructure,
+}
+
+impl Clone for SessionIdentityError {
+    fn clone(&self) -> Self {
+        Self {
+            type_: self.type_,
+            context: self.context,
+            source: Arc::clone(&self.source),
+        }
+    }
 }
 
 impl std::fmt::Display for SessionIdentityError {
@@ -87,7 +97,7 @@ impl std::fmt::Display for SessionIdentityError {
 
 impl std::error::Error for SessionIdentityError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
+        Some(self.source.as_ref().as_ref())
     }
 }
 

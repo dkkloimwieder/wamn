@@ -410,7 +410,7 @@ Run as `cargo test -p wamn-journey-tests --test <target> <name> -- --ignored --e
 
 - `app_routes_kind::a_command_numbers_without_a_record_and_with_a_key_map` and `an_overlay_insert_inherits_numbering_and_actor_stamps`: deployment creates the number sequence rows. Fixture setup must not insert them.
 - `write_log::a_claim_commits_with_its_work_or_not_at_all`: the delete response and stored result.
-- `host_contracts::a_revoked_grant_is_refused_on_the_next_call` checks that the host refuses access immediately after revocation.
+- `host_contracts::a_revoked_grant_is_refused_after_cache_expiry` checks that the host refuses access within the configured cache lifetime after revocation.
 - `host_contracts::app_stop_leaves_its_host` and `env_apply_stops_an_unlisted_app_and_keeps_its_data`.
 - `nats_outage::the_host_serves_through_a_nats_outage_and_recovers`: run alone, because it stops the shared NATS. During the outage it calls the host pod through a port-forward and logs the web edge status. After NATS returns it waits for the operator, a newer `lastSeen`, the first application's workloads Ready, a call through the web edge, and a second application Ready. The `lastSeen` sample is still taken before NATS stops (F), so a heartbeat in that gap passes that one check. Take the sample just before NATS restarts, and require a strictly newer value after it returns. The later checks already need a reconnected host (I).
 
