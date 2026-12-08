@@ -1,0 +1,74 @@
+.inventory-app {
+  min-height: 100dvh;
+}
+
+.inventory-page {
+  display: grid;
+  gap: 1rem;
+  align-content: start;
+  padding: 1rem;
+  min-width: 0;
+}
+
+.inventory-page h1,
+.inventory-page h2 {
+  margin: 0;
+}
+
+.inventory-header,
+.inventory-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+}
+
+.inventory-header a {
+  margin-inline-start: auto;
+}
+
+.inventory-controls label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.inventory-page dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0;
+}
+
+.inventory-page dd {
+  margin: 0;
+}
+
+.inventory-table {
+  overflow: auto;
+}
+
+.inventory-table table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.inventory-table th,
+.inventory-table td {
+  border-block-end: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  padding: 0.5rem;
+  text-align: start;
+  vertical-align: top;
+}
+
+.inventory-dialog {
+  width: min(56rem, calc(100vw - 2rem));
+  max-width: none;
+}
+
+.inventory-dialog .inventory-table {
+  max-height: 40vh;
+}
+
+.inventory-command[aria-disabled="true"] {
+  opacity: 0.65;
+}

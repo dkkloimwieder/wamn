@@ -4,6 +4,7 @@ packages:
   - web/runtime
   - apps/platform_ui
   - apps/wamn_issue_tracker/web
+  - apps/wamn_inventory/web
   # These wfe packages come from the pinned web/wfe Git submodule.
   - web/wfe/packages/agent
   - web/wfe/packages/components

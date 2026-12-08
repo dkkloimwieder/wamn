@@ -1,0 +1,1146 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import * as runtime from "@wamn/web-runtime";
+import { Theme } from "@wfe/components";
+import { createSignal, flush } from "solid-js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Inventory } from "../src/app";
+import { createClient, type Operation } from "../src/client";
+import { stockCommands } from "../src/commands";
+import { type StockRow, type StockStatus } from "../src/data";
+import type { WamnInventoryInventoryMove010Response } from "../src/generated/inventory/types.gen";
+import { operations } from "../src/generated/operations";
+
+const mount = "/project/wamn-inventory/";
+const signInPath = `/?${new URLSearchParams({ return_to: mount })}`;
+const orgHost = "acme.example.test";
+const transaction = { transaction_id: "00000000-0000-4000-8000-000000000001", transaction_number: "TRX002" };
+const facility = "00000000-0000-4000-8000-000000000002";
+const otherFacility = "00000000-0000-4000-8000-000000000003";
+const location = "00000000-0000-4000-8000-000000000004";
+const destination = "00000000-0000-4000-8000-000000000005";
+const item = "00000000-0000-4000-8000-000000000006";
+const user = "00000000-0000-4000-8000-000000000007";
+const moved = { location_id: destination, location_number: "A02", row_version: 5 };
+const status: StockStatus = {
+  id: 1,
+  code: "active",
+  name: "Active",
+  active: true,
+  move: true,
+  status_change: true,
+  merge: true,
+  adjust: true,
+  split: true,
+  usable: true,
+};
+
+function stock(index: number, patch: Partial<StockRow> = {}): StockRow {
+  return {
+    id: `INV${index}`,
+    cursor: `stock-${index}`,
+    facility_id: facility,
+    facility_number: "WH01",
+    facility_name: "Main",
+    item_id: item,
+    item_number: "ITEM01",
+    item_name: "Rivet",
+    item_revision: null,
+    item_revision_id: null,
+    location_id: location,
+    location_number: "A01",
+    location_name: "Receiving",
+    quantity: "42.6300",
+    uom_code: "EA",
+    uom_id: "ea",
+    uom_name: "Each",
+    type_id: 1,
+    type_code: "stock",
+    type_name: "Stock",
+    status_id: status.id,
+    status_code: status.code,
+    status_name: status.name,
+    row_version: 4,
+    available: true,
+    ...patch,
+  };
+}
+
+const page = (item: unknown[], next_cursor: string | null = null) => ({ item, next_cursor });
+const success = (value: unknown, request_id?: string) => Response.json([{ value, request_id }]);
+const grants = (...names: Operation[]) =>
+  success({ admin: false, permissions: names.map((name) => operations[name].reference) });
+
+type Call = {
+  operation: Operation;
+  query: URLSearchParams;
+  requestId?: string;
+  value?: Record<string, unknown>;
+  body?: string;
+};
+
+function start(
+  forCall: (call: Call) => Response | Promise<Response> | undefined,
+  path = "",
+  session: { userId?: string; appMount?: string; replaceLocation?: (path: string) => void } = {},
+) {
+  const appMount = session.appMount ?? mount;
+  window.history.replaceState(null, "", appMount + path);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url === "/password/renew") {
+      return Response.json({
+        sub: session.userId ?? user,
+        expires_at: Date.now() / 1000 + 3600,
+        login_expires_at: Date.now() / 1000 + 7200,
+      });
+    }
+    const target = new URL(url, window.location.origin);
+    const match = Object.entries(operations).find(
+      ([, binding]) =>
+        target.pathname === `${appMount}api${binding.route.template}` && init.method === binding.route.method,
+    );
+    if (!match) throw new Error(`Unexpected request ${url}`);
+    const [name, binding] = match;
+    const operation = name as Operation;
+    const body = init.body === undefined ? undefined : String(init.body);
+    const { request_id: requestId, ...fields } = body ? JSON.parse(body)[0] : {};
+    const response = forCall({
+      operation,
+      requestId,
+      query: target.searchParams,
+      body,
+      value: binding.wrapped ? fields.value : fields,
+    });
+    if (response) return response;
+
+    switch (operation) {
+      case "facility.query":
+        return success(page([{ id: facility, number: "WH01", name: "Main" }]));
+      case "item.query":
+        return success(page([{ id: item, number: "ITEM01", name: "Rivet" }]));
+      case "location.query":
+        return success(
+          page([
+            { id: location, number: "A01", facility_id: facility, status_id: 1 },
+            { id: destination, number: "A02", facility_id: facility, status_id: 1 },
+            { id: "inactive", number: "A03", facility_id: facility, status_id: 2 },
+            { id: "remote", number: "B01", facility_id: otherFacility, status_id: 1 },
+          ]),
+        );
+      case "location_status.query":
+        return success(
+          page([
+            { id: 1, code: "active" },
+            { id: 2, code: "inactive" },
+          ]),
+        );
+      case "inventory_status.query":
+        return success(page([status]));
+      case "inv_trx_reason.query":
+        return success(
+          page([
+            { id: 3, name: "Count review", active: true },
+            { id: 2, name: "Retired", active: false },
+          ]),
+        );
+      default:
+        throw new Error(`Unexpected operation ${operation}`);
+    }
+  });
+  return render(() => (
+    <Inventory
+      org="acme"
+      orgHost={orgHost}
+      project="project"
+      mount={appMount}
+      replaceLocation={session.replaceLocation}
+    />
+  ));
+}
+
+beforeEach(() => {
+  HTMLElement.prototype.scrollIntoView = () => {};
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    media,
+    matches: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  sessionStorage.clear();
+});
+
+it("uses the last cursor for Next and restores the earlier cursor for Previous", async () => {
+  const first = Array.from({ length: 100 }, (_, index) => stock(index + 1));
+  const second = Array.from({ length: 100 }, (_, index) => stock(index + 101));
+  const last = stock(201);
+  const cursors: (string | null)[] = [];
+  const read = (cursor: string | null) => {
+    if (cursor === JSON.stringify(first.at(-1)?.cursor)) return second;
+    if (cursor === JSON.stringify(second.at(-1)?.cursor)) return [last];
+    return first;
+  };
+  start(({ operation, query }) => {
+    if (operation === "permission.mine") return grants("inventory.current");
+    if (operation === "inventory.current") {
+      const cursor = query.get("after_cursor");
+      cursors.push(cursor);
+      return success({ rows: read(cursor) });
+    }
+  });
+  const next = () => screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
+  const previous = () => screen.getByRole<HTMLButtonElement>("button", { name: "Previous page" });
+  await screen.findByRole("link", { name: first[0]!.id });
+  expect(previous().disabled).toBe(true);
+  expect(next().disabled).toBe(false);
+  expect(document.activeElement).toBe(screen.getByRole("searchbox", { name: "Inventory number" }));
+  fireEvent.click(next());
+  await screen.findByRole("link", { name: second[0]!.id });
+  fireEvent.click(next());
+  await screen.findByRole("link", { name: last.id });
+  expect(next().disabled).toBe(true);
+  expect(previous().disabled).toBe(false);
+  fireEvent.click(previous());
+  await screen.findByRole("link", { name: second[0]!.id });
+  fireEvent.click(previous());
+  await screen.findByRole("link", { name: first[0]!.id });
+  expect(cursors).toEqual([
+    null,
+    JSON.stringify(first.at(-1)?.cursor),
+    JSON.stringify(second.at(-1)?.cursor),
+    JSON.stringify(first.at(-1)?.cursor),
+    null,
+  ]);
+});
+
+const same = [stock(1), stock(2)];
+
+async function buttons(rows: StockRow[], statuses: StockStatus[] | (() => StockStatus[]) = [status], admin = true) {
+  const fetcher: typeof fetch = async () => success({ admin, permissions: [] });
+  const client = createClient(runtime.createTransport({ baseUrl: "/api", fetch: fetcher }), () => {});
+  await client.loadPermissions();
+  function Controls() {
+    const commands = stockCommands({
+      screen: {
+        client,
+        href: (path) => mount + path,
+        open: () => {},
+        refreshPage: async () => {},
+        showDialog: () => {
+          throw new Error("A disabled command opened a dialog");
+        },
+        rememberPost: () => {},
+        postSaveError: () => undefined,
+        signIn: () => {},
+      },
+      rows: () => rows,
+      statuses: () => (typeof statuses === "function" ? statuses() : statuses),
+      refresh: async () => {},
+    });
+    return (
+      <Theme>
+        <div role="group" aria-label="Stock commands">
+          {commands()}
+        </div>
+      </Theme>
+    );
+  }
+  render(() => <Controls />);
+  return within(screen.getByRole("group", { name: "Stock commands" })).getAllByRole<HTMLButtonElement>("button");
+}
+
+async function expectDisabled(button: HTMLButtonElement, reason: RegExp) {
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  expect(button.disabled).toBe(false);
+  button.focus();
+  expect(document.activeElement).toBe(button);
+  expect((await screen.findByRole("tooltip")).textContent).toMatch(reason);
+  fireEvent.click(button);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  button.blur();
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+}
+
+it("enables the stock commands for matching rows with permission", async () => {
+  for (const button of await buttons(same)) expect(button.getAttribute("aria-disabled")).toBeNull();
+});
+
+it.each([
+  { condition: "nothing is selected", rows: [], reason: /select.*(?:one|1).*row/i },
+  {
+    condition: "more than 100 rows are selected",
+    rows: Array.from({ length: 101 }, (_, index) => stock(index + 1)),
+    reason: /100.*row/i,
+  },
+  { condition: "permission is missing", rows: same, admin: false, reason: /permission/i },
+])("explains why the stock commands are off when $condition", async ({ rows, reason, admin }) => {
+  for (const button of await buttons(rows, undefined, admin)) await expectDisabled(button, reason);
+});
+
+it("explains when a selected status disallows each stock command", async () => {
+  const other = { ...status, id: 2 };
+  const [statuses, setStatuses] = createSignal([status, other]);
+  const controls = await buttons([same[0]!, stock(2, { status_id: other.id })], statuses);
+  for (const button of controls) {
+    const label = button.textContent?.trim().toLowerCase();
+    const field = label === "status" ? "status_change" : label!;
+    setStatuses([status, { ...other, [field]: false }]);
+    flush();
+    await expectDisabled(button, /status.*(?:does not allow|cannot|disallow)/i);
+  }
+});
+
+it("explains why Move needs one facility", async () => {
+  await buttons([same[0]!, stock(2, { facility_id: otherFacility })]);
+  await expectDisabled(screen.getByRole("button", { name: "Move" }), /one facility/i);
+});
+
+it("explains why Merge needs two rows", async () => {
+  await buttons([same[0]!]);
+  await expectDisabled(screen.getByRole("button", { name: "Merge" }), /(?:two|2).*row/i);
+});
+
+it.each([
+  ["item", { item_id: "another-item" }],
+  ["revision", { item_revision_id: "another-revision" }],
+  ["unit", { uom_id: "another-unit" }],
+  ["location", { location_id: "another-location" }],
+  ["status", { status_id: 2 }],
+  ["type", { type_id: 2 }],
+] as const)("explains why Merge is off when the %s differs", async (field, patch) => {
+  await buttons([same[0]!, stock(2, patch)], [status, { ...status, id: 2 }]);
+  await expectDisabled(screen.getByRole("button", { name: "Merge" }), new RegExp(`same.*${field}`, "i"));
+});
+
+async function select(row: StockRow) {
+  const checkbox = await screen.findByRole("checkbox", { name: `Select row ${row.id}` });
+  fireEvent.click(checkbox);
+  flush();
+}
+
+function choose(element: HTMLElement, value: string) {
+  fireEvent.change(element, { target: { value } });
+  flush();
+}
+
+async function openMove(row: StockRow) {
+  await select(row);
+  const button = screen.getByRole("button", { name: "Move" });
+  await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
+  fireEvent.click(button);
+  return within(await screen.findByRole("dialog", { name: "Move" }));
+}
+
+async function move(row: StockRow) {
+  const dialog = await openMove(row);
+  await dialog.findByRole("option", { name: "A02" });
+  choose(dialog.getByLabelText("Destination location"), destination);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  return dialog;
+}
+
+it("offers active Move destinations in the facility and sends the selected location and version", async () => {
+  const row = stock(1);
+  let posted: Call | undefined;
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation === "inventory.move") {
+      posted = call;
+      return success({ ...transaction, inventory: [row] }, call.requestId);
+    }
+  });
+  const dialog = await openMove(row);
+  await dialog.findByRole("option", { name: "A02" });
+  expect(dialog.queryByRole("option", { name: "A03" })).toBeNull();
+  expect(dialog.queryByRole("option", { name: "B01" })).toBeNull();
+  choose(dialog.getByLabelText("Destination location"), destination);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await dialog.findByRole("link", { name: transaction.transaction_number });
+  expect(posted?.value?.line).toEqual([
+    { inventory_id: row.id, expected_row_version: row.row_version, dst_location_id: destination },
+  ]);
+  expect(posted?.requestId).toBeTruthy();
+  expect(posted?.value?.idempotency_key).toBe(posted?.requestId);
+});
+
+const tests = [
+  ["completed", "Transaction"],
+  ["stale_revision", "changed since you loaded it"],
+  ["check_violation", "inv_trx_number_check"],
+  ["invalid_input", "value.line[].dst_location_id"],
+  ["permission_denied", "You may not do this"],
+  ["uncertain", "The result is not known"],
+] as const;
+
+it.each(tests)("shows the %s posting outcome in the dialog", async (outcome, notice) => {
+  const original = stock(1);
+  let current = original;
+  let permissionReads = 0;
+  const writes: Call[] = [];
+  const readsById: string[] = [];
+  function complete(requestId?: string) {
+    current = { ...original, ...moved };
+    return success({ ...transaction, inventory: [current] }, requestId);
+  }
+  start((call) => {
+    const { operation, requestId, query } = call;
+    if (operation === "permission.mine") {
+      permissionReads++;
+      return permissionReads === 1 ? grants("inventory.current", "inventory.move") : grants("inventory.current");
+    }
+    if (operation === "inventory.current") {
+      const id = query.get("id");
+      if (id) readsById.push(JSON.parse(id));
+      return success({ rows: [current] });
+    }
+    if (operation === "inventory.move") {
+      writes.push(call);
+      if (outcome === "completed") return complete(requestId);
+      if (outcome === "uncertain") return new Response(null, { status: 502 });
+      if (outcome === "permission_denied") return Response.json({ error: { code: outcome } }, { status: 403 });
+      if (outcome === "stale_revision") {
+        current = { ...original, ...moved };
+        const reply = [
+          {
+            request_id: requestId!,
+            error: {
+              code: outcome,
+              detail: {
+                id: original.id,
+                expected_row_version: original.row_version,
+                observed_row_version: current.row_version,
+              },
+            },
+          },
+        ] satisfies WamnInventoryInventoryMove010Response;
+        return Response.json(reply);
+      }
+      const reply = [
+        {
+          request_id: requestId!,
+          error:
+            outcome === "invalid_input"
+              ? { code: outcome, detail: { field: notice } }
+              : { code: outcome, detail: { constraint: notice } },
+        },
+      ] satisfies WamnInventoryInventoryMove010Response;
+      return Response.json(reply);
+    }
+  });
+  const dialog = await move(original);
+  const alert = outcome === "completed" ? await dialog.findByRole("status") : await dialog.findByRole("alert");
+  expect(alert.textContent).toContain(notice);
+  if (outcome === "invalid_input" || outcome === "check_violation") {
+    expect(dialog.queryByRole("button", { name: "Send again" })).toBeNull();
+  }
+
+  if (outcome === "uncertain") {
+    fireEvent.click(dialog.getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(writes[1]?.body).toBe(writes[0]?.body));
+    return;
+  }
+  if (outcome === "stale_revision") fireEvent.click(dialog.getByRole("button", { name: "Reload" }));
+  if (outcome === "completed") {
+    const link = await dialog.findByRole("link", { name: transaction.transaction_number });
+    expect(link.getAttribute("href")).toBe(`${mount}transaction/${transaction.transaction_id}`);
+    await waitFor(() => expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Close" }).disabled).toBe(false));
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+  }
+  if (outcome === "completed" || outcome === "stale_revision") {
+    expect(await screen.findByRole("cell", { name: current.location_number })).toBeDefined();
+    expect(readsById).toEqual([original.id]);
+  }
+  if (outcome === "permission_denied") {
+    await waitFor(() => expect(permissionReads).toBe(2));
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Move" }).getAttribute("aria-disabled")).toBe("true"),
+    );
+  } else {
+    expect(permissionReads).toBe(1);
+  }
+});
+
+it("previews exact Merge quantities and sends every selected version", async () => {
+  const rows = [stock(1, { quantity: "9007199254740993.001" }), stock(2, { quantity: "0.009", row_version: 7 })];
+  const writes: Call[] = [];
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.merge");
+    if (call.operation === "inventory.current") return success({ rows });
+    if (call.operation === "inventory.merge") {
+      writes.push(call);
+      return success({ ...transaction, inventory: [] }, call.requestId);
+    }
+  });
+  for (const row of rows) await select(row);
+  const button = screen.getByRole("button", { name: "Merge" });
+  await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
+  fireEvent.click(button);
+  const dialog = within(await screen.findByRole("dialog", { name: "Merge" }));
+  choose(dialog.getByLabelText("Destination inventory"), rows[1]!.id);
+  const closingRow = dialog.getByText("closes").closest("tr")!;
+  expect(within(closingRow).getByRole("link", { name: rows[0]!.id }).getAttribute("href")).toBe(
+    `${mount}inventory/${rows[0]!.id}`,
+  );
+  expect(dialog.getByText(/9007199254740993\.010 EA/).closest("tr")?.textContent).toContain(rows[1]!.id);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await dialog.findByRole("link", { name: transaction.transaction_number });
+  expect(writes[0]?.value).toMatchObject({
+    dst_inventory_id: rows[1]!.id,
+    line: rows.map((row) => ({ inventory_id: row.id, expected_row_version: row.row_version })),
+  });
+});
+
+it("opens history at the newest effects and pages to older effects", async () => {
+  const record = stock(1);
+  const history = Array.from({ length: 102 }, (_, index) => ({
+    cursor: `effect-${index}`,
+    effect: {
+      occurred_at: "2026-12-03T12:00:00Z",
+      created_at: "2026-12-03T13:00:00Z",
+      action_name: `Update ${index}`,
+      src_quantity: "42.6300",
+      dst_quantity: "42.6400",
+      transaction_id: transaction.transaction_id,
+      transaction_number: transaction.transaction_number,
+    },
+  }));
+  let reads = 0;
+  start(({ operation, query }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.history");
+    if (operation === "inventory.current") return success({ rows: [record] });
+    if (operation === "inventory.history") {
+      reads++;
+      const before = query.get("before_cursor");
+      const after = query.get("after_cursor");
+      if (before) {
+        const cursor = JSON.parse(before) as string;
+        const end = history.findIndex((row) => row.cursor === cursor);
+        return success({ rows: history.slice(Math.max(0, end - 100), end) });
+      }
+      const begin = after ? history.findIndex(({ cursor }) => cursor === JSON.parse(after)) + 1 : 0;
+      return success({ rows: history.slice(begin, begin + 100) });
+    }
+  }, `inventory/${record.id}`);
+  const panel = within(await screen.findByRole("tabpanel", { name: "History" }));
+  const newest = history.at(-1)!;
+  await panel.findByText(newest.effect.action_name);
+  const actionNames = () =>
+    panel
+      .getAllByRole("row")
+      .slice(1)
+      .map((row) => within(row).getByText(/^Update /).textContent);
+  expect(actionNames()).toEqual(
+    history
+      .slice(-100)
+      .reverse()
+      .map(({ effect }) => effect.action_name),
+  );
+  const readsOnLoad = reads;
+  fireEvent.click(panel.getByRole("button", { name: "Next page" }));
+  await panel.findByText(history[0]!.effect.action_name);
+  expect(actionNames()).toEqual(
+    history
+      .slice(0, -100)
+      .reverse()
+      .map(({ effect }) => effect.action_name),
+  );
+  fireEvent.click(panel.getByRole("button", { name: "Previous page" }));
+  await panel.findByText(newest.effect.action_name);
+  expect(actionNames()[0]).toBe(newest.effect.action_name);
+  expect(reads).toBe(readsOnLoad);
+});
+
+it("keeps the result unknown when a retry loses permission", async () => {
+  const row = stock(1);
+  let permissionReads = 0;
+  const writes: Call[] = [];
+  start((call) => {
+    if (call.operation === "permission.mine") {
+      return ++permissionReads === 1
+        ? grants("inventory.current", "inventory.move")
+        : new Response(null, { status: 502 });
+    }
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation === "inventory.move") {
+      writes.push(call);
+      return writes.length === 1
+        ? new Response(null, { status: 502 })
+        : Response.json({ error: { code: "permission_denied" } }, { status: 403 });
+    }
+  });
+  const dialog = await move(row);
+  fireEvent.click(await dialog.findByRole("button", { name: "Send again" }));
+  await dialog.findByText(/retry refused.*you may not do this/i);
+  expect(dialog.getByRole("alert").textContent).toMatch(/result is not known/i);
+  expect(writes.at(-1)?.requestId).toBe(writes[0]?.requestId);
+  await waitFor(() => {
+    expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Send again" }).disabled).toBe(true);
+  });
+  expect(permissionReads).toBe(2);
+  fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("link", { name: row.id })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+});
+
+it("drops the previous user’s rows and dialog before loading the new user’s stock", async () => {
+  const previous = stock(1);
+  const current = stock(2);
+  const nextUser = "00000000-0000-4000-8000-000000000008";
+  const renewal = (userId: string) => ({
+    status: "signedIn" as const,
+    userId,
+    expiresAt: Date.now() / 1000 + 3600,
+    loginExpiresAt: Date.now() / 1000 + 7200,
+  });
+  let report: Parameters<typeof runtime.keepSession>[0]["onState"] | undefined;
+  vi.spyOn(runtime, "keepSession").mockImplementation(({ onState }) => {
+    report = onState;
+    queueMicrotask(() => onState(renewal(user)));
+    return { stop() {}, async signIn() {}, async signOut() {} };
+  });
+  let sendPermissions!: (response: Response) => void;
+  const permissions = new Promise<Response>((resolve) => {
+    sendPermissions = resolve;
+  });
+  let permissionReads = 0;
+  let activeRow = previous;
+  start(({ operation }) => {
+    if (operation === "permission.mine") {
+      return ++permissionReads === 1 ? grants("inventory.current", "inventory.move") : permissions;
+    }
+    if (operation === "inventory.current") return success({ rows: [activeRow] });
+  });
+  await select(previous);
+  const moveButton = screen.getByRole("button", { name: "Move" });
+  await waitFor(() => expect(moveButton.hasAttribute("aria-disabled")).toBe(false));
+  fireEvent.click(moveButton);
+  await screen.findByRole("dialog", { name: "Move" });
+
+  activeRow = current;
+  report!(renewal(nextUser));
+  await screen.findByText(/loading permissions/i);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText(previous.id)).toBeNull();
+  expect(screen.queryByText(current.id)).toBeNull();
+  sendPermissions(grants("inventory.current"));
+  await screen.findByRole("link", { name: current.id });
+  expect(screen.getByText(`Signed in as ${nextUser}`)).toBeDefined();
+  await select(current);
+  expect(screen.getByRole("button", { name: "Move" }).getAttribute("aria-disabled")).toBe("true");
+});
+
+it.each(["location", "status"] as const)("removes a posted row that leaves the %s filter", async (filter) => {
+  const row = stock(1);
+  const unaffected = stock(2);
+  const statusPosting = filter === "status";
+  const operation = statusPosting ? "inventory.status_change" : "inventory.move";
+  const destStatus = { ...status, id: 2, code: "held", name: "Held" };
+  const updated = { ...row, ...(statusPosting ? { status_id: destStatus.id, status_name: destStatus.name } : moved) };
+  const filteredReads: string[] = [];
+  const updatedReads: string[] = [];
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", operation);
+    if (call.operation === "inventory_status.query") return success(page([status, destStatus]));
+    if (call.operation === "inventory.current") {
+      const id = call.query.get("id");
+      if (id) {
+        updatedReads.push(JSON.parse(id));
+        return success({ rows: [updated] });
+      }
+      const selection = call.query.get(statusPosting ? "status_id" : "location_id");
+      if (selection) filteredReads.push(selection);
+      return success({ rows: [row, unaffected] });
+    }
+    if (call.operation === operation) {
+      return success({ ...transaction, inventory: [updated] }, call.requestId);
+    }
+  });
+  const label = statusPosting ? "Status" : "Location";
+  const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
+  await filters.findByRole("option", { name: statusPosting ? status.name : "A01" });
+  choose(filters.getByLabelText(label), statusPosting ? String(status.id) : location);
+  await waitFor(() =>
+    expect(filteredReads).toContain(statusPosting ? JSON.stringify(status.id) : JSON.stringify(location)),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("navigation", { name: "Table pages" }).getAttribute("aria-busy")).not.toBe("true"),
+  );
+  let dialog: ReturnType<typeof within>;
+  if (statusPosting) {
+    await select(row);
+    fireEvent.click(screen.getByRole("button", { name: "Status" }));
+    dialog = within(await screen.findByRole("dialog", { name: "Status" }));
+    choose(dialog.getByLabelText("Destination status"), String(destStatus.id));
+    await dialog.findByRole("option", { name: "Count review" });
+    choose(dialog.getByLabelText("Reason"), "3");
+    fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  } else {
+    dialog = await move(row);
+  }
+  await dialog.findByRole("link", { name: transaction.transaction_number });
+  const close = dialog.getByRole("button", { name: "Close" }) as HTMLButtonElement;
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  await screen.findByRole("link", { name: unaffected.id });
+  expect(updatedReads).toEqual([row.id]);
+  expect(screen.queryByRole("link", { name: row.id })).toBeNull();
+  expect(screen.queryByRole("checkbox", { name: `Select row ${row.id}` })).toBeNull();
+  expect(screen.getByRole("button", { name: statusPosting ? "Status" : "Move" }).getAttribute("aria-disabled")).toBe(
+    "true",
+  );
+});
+
+it("uses the configured org hostname and keeps the page scheme and port", async () => {
+  start(({ operation }) => {
+    if (operation === "permission.mine") return grants();
+  });
+  const link = await screen.findByRole<HTMLAnchorElement>("link", { name: "Org landing page" });
+  const address = new URL(link.href);
+  expect(address.protocol).toBe(window.location.protocol);
+  expect(address.port).toBe(window.location.port);
+  expect(address.hostname).toBe(orgHost);
+  expect(address.pathname).toBe("/");
+});
+
+it("keeps the first result unknown when the retry reports an idempotency conflict", async () => {
+  const row = stock(1);
+  const writes: Call[] = [];
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation === "inventory.move") {
+      writes.push(call);
+      if (writes.length === 1) return new Response(null, { status: 502 });
+      const reply = [
+        {
+          request_id: call.requestId!,
+          error: { code: "idempotency_conflict", detail: { field: "value.idempotency_key" } },
+        },
+      ] satisfies WamnInventoryInventoryMove010Response;
+      return Response.json(reply);
+    }
+  });
+
+  const dialog = await move(row);
+  fireEvent.click(await dialog.findByRole("button", { name: "Send again" }));
+  const refusal = await dialog.findByText(/retry refused.*idempotency conflict/i);
+  expect(refusal.textContent).toContain("value.idempotency_key");
+  expect(dialog.getByRole("alert").textContent).toMatch(/result is not known/i);
+  expect(dialog.queryByRole("button", { name: "Post" })).toBeNull();
+  expect(writes.at(-1)?.body).toBe(writes[0]?.body);
+});
+
+it("blocks preview links during posting and lets a refused draft post with a new request ID", async () => {
+  const row = stock(1);
+  const writes: Call[] = [];
+  let respond!: (response: Response) => void;
+  const firstResult = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation === "inventory.move") {
+      writes.push(call);
+      return writes.length === 1 ? firstResult : success({ ...transaction, inventory: [row] }, call.requestId);
+    }
+  });
+
+  const dialog = await move(row);
+  await waitFor(() => expect(writes[0]?.requestId).toBeTruthy());
+  const preview = within(dialog.getByRole("table", { name: "Posting preview" }));
+  expect(preview.getByText(row.id)).toBeDefined();
+  expect(preview.queryByRole("link", { name: row.id })).toBeNull();
+  expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Close" }).disabled).toBe(true);
+  expect(window.location.pathname).toBe(mount);
+  const reply = [
+    {
+      request_id: writes[0]!.requestId!,
+      error: { code: "invalid_input", detail: { field: "value.memo" } },
+    },
+  ] satisfies WamnInventoryInventoryMove010Response;
+  respond(Response.json(reply));
+  expect((await dialog.findByRole("alert")).textContent).toContain("value.memo");
+  expect(await preview.findByRole("link", { name: row.id })).toBeDefined();
+
+  const memo = dialog.getByLabelText<HTMLTextAreaElement>("Memo");
+  expect(memo.disabled).toBe(false);
+  fireEvent.input(memo, { target: { value: "Corrected memo" } });
+  flush();
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await dialog.findByRole("link", { name: transaction.transaction_number });
+  const newRequest = writes.at(-1);
+  expect(newRequest?.requestId).toBeTruthy();
+  expect(newRequest?.requestId).not.toBe(writes[0]?.requestId);
+  expect(newRequest?.value).toMatchObject({ memo: "Corrected memo", idempotency_key: newRequest?.requestId });
+});
+
+it.each([false, true])("refreshes a full filtered page after a removal, with more rows: %s", async (hasMore) => {
+  const rows = Array.from({ length: hasMore ? 202 : 200 }, (_, index) => stock(index + 1));
+  const movedRow = rows[100]!;
+  const secondPageCursor = rows[99]!.cursor;
+  const newEnd = rows[200];
+  const pageReads: (string | undefined)[] = [];
+  let posted = false;
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.move") {
+      posted = true;
+      return success({ ...transaction, inventory: [{ ...movedRow, ...moved }] }, call.requestId);
+    }
+    if (call.operation === "inventory.current") {
+      if (call.query.has("id")) return success({ rows: [{ ...movedRow, ...moved }] });
+      if (call.query.get("location_id") !== JSON.stringify(location)) return success({ rows: rows.slice(0, 100) });
+      const after = call.query.get("after_cursor");
+      const cursor = after ? (JSON.parse(after) as string) : undefined;
+      pageReads.push(cursor);
+      const filtered = posted ? rows.filter(({ id }) => id !== movedRow.id) : rows;
+      const offset = filtered.findIndex((row) => row.cursor === cursor) + 1;
+      return success({ rows: filtered.slice(offset, offset + 100) });
+    }
+  });
+
+  const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
+  await filters.findByRole("option", { name: "A01" });
+  choose(filters.getByLabelText("Location"), location);
+  const next = () => screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
+  await waitFor(() => {
+    expect(pageReads).toHaveLength(1);
+    expect(next().disabled).toBe(false);
+  });
+  fireEvent.click(next());
+  const dialog = await move(movedRow);
+  await dialog.findByRole("link", { name: transaction.transaction_number });
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  const table = within(await screen.findByRole("table", { name: "Current stock" }));
+  expect(pageReads.slice(-2)).toEqual([secondPageCursor, secondPageCursor]);
+  expect(table.queryByRole("link", { name: movedRow.id })).toBeNull();
+  expect(next().disabled).toBe(!hasMore);
+  if (newEnd) {
+    expect(table.getByRole("link", { name: newEnd.id })).toBeDefined();
+    fireEvent.click(next());
+    await table.findByRole("link", { name: rows.at(-1)!.id });
+    expect(pageReads.at(-1)).toBe(newEnd.cursor);
+  }
+});
+
+it.each([
+  "same user and mount",
+  "dismissal after restore",
+  "different user",
+  "different mount",
+  "invalid timestamp",
+] as const)("handles the saved posting after sign-in with %s", async (session) => {
+  const row = stock(1);
+  const writes: Call[] = [];
+  const save = vi.spyOn(Storage.prototype, "setItem");
+  const replaceLocation = vi.fn();
+  function reply(call: Call) {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation === "inventory.move") {
+      writes.push(call);
+      if (writes.length === 1) return new Response(null, { status: 502 });
+      if (writes.length === 2) return new Response(null, { status: 401 });
+      return success({ ...transaction, inventory: [row] }, call.requestId);
+    }
+  }
+
+  const beforeSignIn = start(reply, "", { replaceLocation });
+  const original = await openMove(row);
+  await original.findByRole("option", { name: "A02" });
+  await original.findByRole("option", { name: "Count review" });
+  choose(original.getByLabelText("Destination location"), destination);
+  choose(original.getByLabelText("Reason"), "3");
+  fireEvent.click(original.getByRole("button", { name: "Post" }));
+  fireEvent.click(await original.findByRole("button", { name: "Send again" }));
+  await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith(signInPath));
+  beforeSignIn.unmount();
+
+  const [key, stored] = save.mock.lastCall!;
+  if (session === "invalid timestamp") {
+    const entry = JSON.parse(stored);
+    entry.posting.item.value.occurred_at = "invalid";
+    sessionStorage.setItem(key, JSON.stringify(entry));
+  }
+  start(
+    (call) =>
+      call.operation === "location.query" || call.operation === "inv_trx_reason.query"
+        ? success(page([]))
+        : reply(call),
+    "",
+    {
+      userId: session === "different user" ? "another-user" : user,
+      appMount: session === "different mount" ? "/other-project/wamn-inventory/" : mount,
+    },
+  );
+  if (session !== "same user and mount" && session !== "dismissal after restore") {
+    await screen.findByRole("heading", { name: "Stock" });
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Move" })).toBeNull();
+    expect(writes).toHaveLength(2);
+    return;
+  }
+  const restored = within(await screen.findByRole("dialog", { name: "Move" }));
+  expect(sessionStorage.getItem(key)).toBe(stored);
+  if (session === "dismissal after restore") {
+    fireEvent.click(restored.getByRole("button", { name: "Close" }));
+    await screen.findByRole("heading", { name: "Stock" });
+    expect(sessionStorage.getItem(key)).toBeNull();
+    return;
+  }
+  expect(restored.getByRole("alert").textContent).toMatch(/result is not known/i);
+  const preview = within(restored.getByRole("table", { name: "Posting preview" }));
+  expect(preview.getByRole("link", { name: row.id })).toBeDefined();
+  expect(preview.getByRole("cell", { name: new RegExp(destination) })).toBeDefined();
+  expect(restored.getByLabelText<HTMLSelectElement>("Reason").selectedOptions[0]?.textContent).toBe("3");
+  const retry = restored.getByRole<HTMLButtonElement>("button", { name: "Send again" });
+  await waitFor(() => expect(retry.disabled).toBe(false));
+  fireEvent.click(retry);
+  await restored.findByRole("link", { name: transaction.transaction_number });
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(writes.at(-1)?.requestId).toBe(writes[0]?.requestId);
+  expect(writes.at(-1)?.body).toBe(writes[0]?.body);
+});
+
+it("keeps Reload after a failed refill and a failed Previous read on page two", async () => {
+  const rows = Array.from({ length: 201 }, (_, index) => stock(index + 1));
+  const row = rows[100]!;
+  const beforePageTwo = JSON.stringify(rows[99]!.cursor);
+  let posted = false;
+  let fail = true;
+  let finishReload!: (response: Response) => void;
+  const reloadResponse = new Promise<Response>((resolve) => {
+    finishReload = resolve;
+  });
+  start((call) => {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.move") {
+      posted = true;
+      return success({ ...transaction, inventory: [{ ...row, ...moved }] }, call.requestId);
+    }
+    if (call.operation === "inventory.current") {
+      if (call.query.has("id")) return success({ rows: [{ ...row, ...moved }] });
+      const pageTwo = call.query.get("after_cursor") === beforePageTwo;
+      if (!posted) return success({ rows: pageTwo ? rows.slice(100, 200) : rows.slice(0, 100) });
+      if (!pageTwo) return Response.json({ error: { code: "previous_unavailable" } }, { status: 503 });
+      if (fail) {
+        fail = false;
+        return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+      }
+      return reloadResponse;
+    }
+  });
+
+  const filters = within(await screen.findByRole("group", { name: "Stock filters" }));
+  await filters.findByRole("option", { name: "A01" });
+  choose(filters.getByLabelText("Location"), location);
+  const next = () => screen.getByRole<HTMLButtonElement>("button", { name: "Next page" });
+  await waitFor(() => expect(next().disabled).toBe(false));
+  fireEvent.click(next());
+  const dialog = await move(row);
+  await dialog.findByText(/unavailable/i);
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+
+  const table = within(await screen.findByRole("table", { name: "Current stock" }));
+  expect(table.queryByRole("link", { name: row.id })).toBeNull();
+  const reload = await screen.findByRole<HTMLButtonElement>("button", { name: "Reload" });
+  expect(reload.closest('[role="alert"]')?.textContent).toMatch(/unavailable/i);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next page" }).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+  await screen.findByText(/previous_unavailable/i);
+  expect(next().disabled).toBe(true);
+  expect(reload.disabled).toBe(false);
+  fireEvent.click(reload);
+  await waitFor(() => expect(reload.disabled).toBe(true));
+  expect(reload.closest('[role="alert"]')?.textContent).toMatch(/unavailable/i);
+  finishReload(success({ rows: rows.slice(101) }));
+  await table.findByRole("link", { name: rows.at(-1)!.id });
+  expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Next page" }).disabled).toBe(false);
+});
+
+it("keeps the uncertain posting open when saving fails and lets sign-in try again", async () => {
+  const row = stock(1);
+  let posts = 0;
+  let originalRequestId: string | undefined;
+  const save = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Storage is unavailable", "QuotaExceededError");
+  });
+  const replaceLocation = vi.fn();
+  start(
+    ({ operation, requestId }) => {
+      if (operation === "permission.mine") return grants("inventory.current", "inventory.move");
+      if (operation === "inventory.current") return success({ rows: [row] });
+      if (operation === "inventory.move") {
+        if (++posts === 1) originalRequestId = requestId;
+        return new Response(null, { status: posts === 1 ? 502 : 401 });
+      }
+    },
+    "",
+    { replaceLocation },
+  );
+
+  const dialog = await move(row);
+  fireEvent.click(await dialog.findByRole("button", { name: "Send again" }));
+  await dialog.findByText(/could not save.*storage is unavailable/i);
+  expect(dialog.getByText(/result is not known/i)).toBeDefined();
+  expect(replaceLocation).not.toHaveBeenCalled();
+  const [key] = save.mock.lastCall!;
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(originalRequestId).toBeTruthy();
+  save.mockRestore();
+  fireEvent.click(dialog.getByRole("button", { name: "Try sign-in again" }));
+  await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith(signInPath));
+  expect(JSON.parse(sessionStorage.getItem(key) ?? "null")).toMatchObject({
+    posting: { item: { request_id: originalRequestId } },
+  });
+  expect(posts).toBe(2);
+});
+
+it("restores an in-flight first posting across repeated tab reloads", async () => {
+  const row = stock(1);
+  const writes: Call[] = [];
+  const save = vi.spyOn(Storage.prototype, "setItem");
+  let finishFirstPost!: (response: Response) => void;
+  const firstPost = new Promise<Response>((resolve) => {
+    finishFirstPost = resolve;
+  });
+  function reply(call: Call) {
+    if (call.operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (call.operation === "inventory.current") return success({ rows: [row] });
+    if (call.operation === "inventory.move") {
+      writes.push(call);
+      if (writes.length === 1) return firstPost;
+      return success({ ...transaction, inventory: [row] }, call.requestId);
+    }
+  }
+  const firstView = start(reply);
+  await move(row);
+  await waitFor(() => expect(writes).toHaveLength(1));
+  const [key, stored] = save.mock.lastCall!;
+  expect(sessionStorage.getItem(key)).toBe(stored);
+  firstView.unmount();
+  finishFirstPost(new Response(null, { status: 502 }));
+
+  const secondView = start(reply);
+  const restored = within(await screen.findByRole("dialog", { name: "Move" }));
+  expect(restored.getByRole("alert").textContent).toMatch(/result is not known/i);
+  expect(sessionStorage.getItem(key)).toBe(stored);
+  secondView.unmount();
+
+  start(reply);
+  const dialog = within(await screen.findByRole("dialog", { name: "Move" }));
+  const retry = await dialog.findByRole<HTMLButtonElement>("button", { name: "Send again" });
+  await waitFor(() => expect(retry.disabled).toBe(false));
+  fireEvent.click(retry);
+  await dialog.findByRole("link", { name: transaction.transaction_number });
+  expect(writes[1]?.body).toBe(writes[0]?.body);
+});
+
+it("keeps the pending dialog open and the request ID saved when the browser goes back", async () => {
+  const row = stock(1);
+  const save = vi.spyOn(Storage.prototype, "setItem");
+  let finishPost!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finishPost = resolve;
+  });
+  const post = vi.fn((_requestId?: string) => pending);
+  start(({ operation, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (operation === "inventory.current") return success({ rows: [row] });
+    if (operation === "inventory.move") return post(requestId);
+  }, "previous-page");
+  await screen.findByRole("heading", { name: "Page not found" });
+  window.history.pushState(null, "", mount);
+  window.dispatchEvent(new PopStateEvent("popstate"));
+
+  await move(row);
+  await waitFor(() => expect(post).toHaveBeenCalled());
+  const dialog = screen.getByRole("dialog", { name: "Move" });
+  const [requestId] = post.mock.calls[0]!;
+  expect(requestId).toBeTruthy();
+  const [key] = save.mock.lastCall!;
+  window.history.back();
+  await screen.findByText("Page not found", { selector: "h1" });
+  expect(screen.getByRole("dialog", { name: "Move" })).toBe(dialog);
+  expect(JSON.parse(sessionStorage.getItem(key) ?? "null")).toMatchObject({
+    posting: { item: { request_id: requestId } },
+  });
+  finishPost(new Response(null, { status: 502 }));
+});
+
+it("refreshes Stock when a record Move completes after the browser goes back", async () => {
+  let current = stock(1);
+  let finishPost: (() => void) | undefined;
+  start(({ operation, requestId }) => {
+    if (operation === "permission.mine") return grants("inventory.current", "inventory.move");
+    if (operation === "inventory.current") return success({ rows: [current] });
+    if (operation === "inventory.move") {
+      return new Promise<Response>((resolve) => {
+        finishPost = () => {
+          current = { ...current, ...moved };
+          resolve(success({ ...transaction, inventory: [current] }, requestId));
+        };
+      });
+    }
+  });
+  fireEvent.click(await screen.findByRole("link", { name: current.id }));
+  await screen.findByRole("heading", { name: `Inventory ${current.id}` });
+  const button = await screen.findByRole("button", { name: "Move" });
+  await waitFor(() => expect(button.getAttribute("aria-disabled")).toBeNull());
+  fireEvent.click(button);
+  const dialog = within(await screen.findByRole("dialog", { name: "Move" }));
+  await dialog.findByRole("option", { name: moved.location_number });
+  choose(dialog.getByLabelText("Destination location"), destination);
+  fireEvent.click(dialog.getByRole("button", { name: "Post" }));
+  await waitFor(() => expect(finishPost).toBeDefined());
+
+  window.history.back();
+  await screen.findByText(current.location_number, { selector: "main.inventory-page td" });
+  finishPost!();
+  const close = dialog.getByRole<HTMLButtonElement>("button", { name: "Close" });
+  await waitFor(() => expect(close.disabled).toBe(false));
+  fireEvent.click(close);
+  await screen.findByRole("cell", { name: moved.location_number });
+});
+
+it("keeps the sign-in retry after a first Post returns 401 while storage is unavailable", async () => {
+  const row = stock(1);
+  const save = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Storage is unavailable", "QuotaExceededError");
+  });
+  const replaceLocation = vi.fn();
+  start(
+    ({ operation }) => {
+      if (operation === "permission.mine") return grants("inventory.current", "inventory.move");
+      if (operation === "inventory.current") return success({ rows: [row] });
+      if (operation === "inventory.move") return new Response(null, { status: 401 });
+    },
+    "",
+    { replaceLocation },
+  );
+  const dialog = await move(row);
+  const retry = await dialog.findByRole("button", { name: "Try sign-in again" });
+  const storageError = retry.closest('[role="alert"]');
+  expect(storageError?.textContent).toMatch(/storage is unavailable/i);
+  await waitFor(() =>
+    expect(dialog.getAllByRole("alert").some((alert) => alert !== storageError && !!alert.textContent?.trim())).toBe(
+      true,
+    ),
+  );
+  expect(replaceLocation).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  await waitFor(() => expect(replaceLocation).toHaveBeenCalledWith(signInPath));
+  expect(sessionStorage.getItem(save.mock.lastCall![0])).toBeNull();
+});
