@@ -36,8 +36,14 @@ spec:
               drop: [ALL]
           image: {{ .Values.edge.image | default (printf "%s/wamn-edge-web:%s" .Values.registry .Chart.Version) | quote }}
           args: ["--settings", "/etc/wamn-edge/web.json"]
-          {{- if .Values.objectStore }}
           env:
+            - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ include "wamn-platform.traceEndpoint" . | quote }}}
+            - {name: OTEL_SERVICE_NAME, value: wamn-edge}
+            - {name: OTEL_TRACES_SAMPLER, value: {{ include "wamn-platform.traceSampler" . | quote }}}
+            - {name: OTEL_TRACES_SAMPLER_ARG, value: {{ .Values.traceSamplingRatio | quote }}}
+            - {name: OTEL_LOGS_EXPORTER, value: "none"}
+            - {name: OTEL_METRICS_EXPORTER, value: "none"}
+          {{- if .Values.objectStore }}
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:

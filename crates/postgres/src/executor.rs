@@ -2,6 +2,8 @@
 
 use std::{error::Error, fmt};
 
+use tracing::Instrument as _;
+
 use crate::WamnPostgres;
 use crate::connection_guard::ConnectionGuard;
 use crate::postgres_error_detail;
@@ -106,6 +108,7 @@ pub async fn run_executor_transaction<T, E>(
         Ok(value) => {
             sqlx::raw_sql("COMMIT")
                 .execute(connection.connection())
+                .instrument(tracing::info_span!("wamn.postgres.commit"))
                 .await
                 .map_err(|error| commit_error(&error))?;
             connection.repool();
@@ -114,6 +117,7 @@ pub async fn run_executor_transaction<T, E>(
         Err(error) => {
             if sqlx::raw_sql("ROLLBACK")
                 .execute(connection.connection())
+                .instrument(tracing::info_span!("wamn.postgres.rollback"))
                 .await
                 .is_ok()
             {

@@ -7302,6 +7302,7 @@ dependencies = [
  "wamn-principal",
  "wamn-registry",
  "wamn-role",
+ "wamn-test-infrastructure",
 ]
 
 [[package]]
@@ -7459,18 +7460,22 @@ dependencies = [
  "hyper-util",
  "kube",
  "object_store",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tower-service",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "wamn-digest",
  "wamn-http-client",
  "wamn-identity-protocol",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
+ "wamn-observability",
  "wamn-registry",
 ]
 

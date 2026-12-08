@@ -1327,7 +1327,7 @@ Sampled requests retain their span names, fields, levels, and parent links. Log 
 Without a valid context, startup and local tracing keep their existing behavior.
 Native dispatch and spawned request tasks carry the entered entry span, so they read the same decision.
 Operational logs use INFO.
-Hosts, control, control operation Jobs, and identity send traces to the platform OpenTelemetry collector. See [observability](../operations/observability.md).
+The edge, hosts, control, control operation Jobs, and identity send traces to the platform OpenTelemetry collector. See [observability](../operations/observability.md).
 
 The [deployment guide](../operations/deployment.md) owns probe ports, grace periods, and rollout commands.
 The [native alignment page](native-alignment.md#current-limits) retains the unresolved operator retry and liveness limits.

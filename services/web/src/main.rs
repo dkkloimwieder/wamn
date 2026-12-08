@@ -10,14 +10,9 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::builder()
-                .with_default_directive(tracing_subscriber::filter::LevelFilter::INFO.into())
-                .from_env_lossy(),
-        )
-        .log_internal_errors(false)
-        .init();
+    wamn_observability::initialize(tracing::Level::INFO, false)?;
     let cli = Cli::parse();
-    wamn_web::serve(&cli.settings).await
+    let result = wamn_web::serve(&cli.settings).await;
+    wamn_observability::flush().await;
+    result
 }

@@ -4,6 +4,7 @@ use postgres_protocol::escape;
 use sqlx::Row as _;
 use sqlx::postgres::{PgDatabaseError, PgRow as Row, PgSeverity};
 use std::fmt::Write as _;
+use tracing::Instrument as _;
 
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
@@ -68,6 +69,7 @@ pub(super) async fn commit_transaction(
             batch,
             statement_timeout_ms,
             &mut statements_completed,
+            tracing::info_span!("wamn.postgres.commit", write_log.result = finish.is_some()),
         ))
         .await;
     match result {
@@ -110,6 +112,7 @@ fn log_operation(operation: &wamn_package::canonical_name::CanonicalName) -> &st
 }
 
 type LogQuery = sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>;
+type LogSpan = fn() -> tracing::Span;
 
 /// Claim opaque request bytes on either the operation transaction or an autocommit connection.
 async fn claim_with<F, Fut>(
@@ -119,7 +122,7 @@ async fn claim_with<F, Fut>(
     run: F,
 ) -> Result<Claim, SqlError>
 where
-    F: Fn(LogQuery) -> Fut,
+    F: Fn(LogQuery, LogSpan) -> Fut,
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
     let operation = log_operation(operation);
@@ -128,10 +131,18 @@ where
             .bind(operation)
             .bind(key)
             .bind(request.as_slice());
-        if !run(insert).await?.is_empty() {
+        if !run(insert, || {
+            tracing::info_span!("wamn.postgres.write_log.claim")
+        })
+        .await?
+        .is_empty()
+        {
             return Ok(Claim::New);
         }
-        let rows = run(sqlx::query(READ_SQL).bind(operation).bind(key)).await?;
+        let rows = run(sqlx::query(READ_SQL).bind(operation).bind(key), || {
+            tracing::info_span!("wamn.postgres.write_log.read")
+        })
+        .await?;
         let Some(row) = rows.first() else {
             // Retention or a refused call can remove the conflicting claim.
             continue;
@@ -166,13 +177,16 @@ async fn complete_with<F, Fut>(
     run: F,
 ) -> Result<bool, SqlError>
 where
-    F: Fn(LogQuery) -> Fut,
+    F: Fn(LogQuery, LogSpan) -> Fut,
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
-    let rows = run(sqlx::query(FINISH_SQL)
-        .bind(log_operation(operation))
-        .bind(key)
-        .bind(result))
+    let rows = run(
+        sqlx::query(FINISH_SQL)
+            .bind(log_operation(operation))
+            .bind(key)
+            .bind(result),
+        || tracing::info_span!("wamn.postgres.write_log.record_result"),
+    )
     .await?;
     Ok(!rows.is_empty())
 }
@@ -184,7 +198,10 @@ impl Transaction {
         key: &str,
         request: Vec<u8>,
     ) -> Result<Claim, SqlError> {
-        claim_with(operation, key, request, |query| self.log_statement(query)).await
+        claim_with(operation, key, request, |query, span| {
+            self.log_statement(query, span)
+        })
+        .await
     }
 
     pub(super) fn stage_result(
@@ -201,11 +218,12 @@ impl Transaction {
     }
 
     /// Run one write log statement on this transaction's connection.
-    async fn log_statement(&self, query: LogQuery) -> Result<Vec<Row>, SqlError> {
+    async fn log_statement(&self, query: LogQuery, span: LogSpan) -> Result<Vec<Row>, SqlError> {
         let state = &self.state;
         let mut connection = ConnectionGuard::new(take_conn(state)?);
         let result = query
             .fetch_all(connection.connection())
+            .instrument(span())
             .await
             .map_err(|error| map_pg_error(&error));
         match result {
@@ -251,7 +269,10 @@ impl WriteLog<'_> {
         key: &str,
         request: Vec<u8>,
     ) -> Result<Claim, SqlError> {
-        claim_with(operation, key, request, |query| self.statement(query)).await
+        claim_with(operation, key, request, |query, span| {
+            self.statement(query, span)
+        })
+        .await
     }
 
     /// Record late completion without changing an already completed outcome.
@@ -271,7 +292,10 @@ impl WriteLog<'_> {
         key: &str,
         result: String,
     ) -> Result<bool, SqlError> {
-        complete_with(operation, key, result, |query| self.statement(query)).await
+        complete_with(operation, key, result, |query, span| {
+            self.statement(query, span)
+        })
+        .await
     }
 
     /// Release a refused external claim without recording a result.
@@ -294,19 +318,20 @@ impl WriteLog<'_> {
                 sqlx::query(RELEASE_SQL)
                     .bind(log_operation(operation))
                     .bind(key),
+                || tracing::info_span!("wamn.postgres.write_log.release"),
             )
             .await?;
         Ok(!rows.is_empty())
     }
 
     /// Run one write log statement alone, so it commits at once.
-    async fn statement(&self, query: LogQuery) -> Result<Vec<Row>, SqlError> {
+    async fn statement(&self, query: LogQuery, span: LogSpan) -> Result<Vec<Row>, SqlError> {
         let (mut connection, _pool) = self
             .postgres
             .checkout_guest(self.target.project, self.target.env)
             .await
             .map_err(checkout_pg_error)?;
-        let result = query.fetch_all(&mut *connection).await;
+        let result = query.fetch_all(&mut *connection).instrument(span()).await;
         match result {
             Ok(rows) => Ok(rows),
             Err(error) => {

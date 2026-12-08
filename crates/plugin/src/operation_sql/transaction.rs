@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use sqlx::Statement as _;
+use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
@@ -80,6 +81,7 @@ impl Transaction {
         execution: InvocationExecution,
         sql: String,
         params: Vec<SqlValue>,
+        statement_span: tracing::Span,
     ) -> Result<SqlRows, SqlError> {
         let connection = ConnectionGuard::new(take_conn(&self.state)?);
         open_stream(
@@ -89,6 +91,7 @@ impl Transaction {
             execution,
             sql,
             params,
+            statement_span,
         )
         .await
     }
@@ -110,6 +113,7 @@ impl Transaction {
         with_txn_conn(&self.state, |mut connection| async move {
             let result = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
                 .fetch_one(connection.connection())
+                .instrument(tracing::info_span!("wamn.postgres.wal_position"))
                 .await;
             (connection, result)
         })
@@ -127,11 +131,14 @@ impl Transaction {
                 let statement = sqlx::Executor::prepare(
                     &mut *raw,
                     sqlx::SqlSafeStr::into_sql_str("SELECT id::text, pattern FROM platform.number_sequence WHERE app = $1 AND name = $2"),
-                ).await?;
+                )
+                .instrument(tracing::info_span!("wamn.postgres.prepare_number_sequence"))
+                .await?;
                 sqlx::query_as(statement.sql().clone())
                     .bind(app.as_str())
                     .bind(sequence)
                     .fetch_optional(raw)
+                    .instrument(tracing::info_span!("wamn.postgres.read_number_sequence"))
                     .await
             }.await;
             (connection, result)
@@ -158,6 +165,7 @@ impl Transaction {
                 .bind(app.as_str())
                 .bind(sequence)
                 .execute(connection.connection())
+                .instrument(tracing::info_span!("wamn.postgres.lock_number_sequence"))
                 .await
                 .map(drop);
             (connection, result)
@@ -171,6 +179,7 @@ impl Transaction {
                 .bind(sequence)
                 .bind(pattern)
                 .execute(connection.connection())
+                .instrument(tracing::info_span!("wamn.postgres.set_number_pattern"))
                 .await
                 .map(drop);
             (connection, result)
@@ -194,6 +203,7 @@ impl Transaction {
                         "SELECT platform.set_counter($1::text::uuid, $2, $3, $4)",
                     ),
                 )
+                .instrument(tracing::info_span!("wamn.postgres.prepare_set_counter"))
                 .await?;
                 sqlx::query(statement.sql().clone())
                     .bind(sequence)
@@ -201,6 +211,7 @@ impl Transaction {
                     .bind(key)
                     .bind(value)
                     .execute(raw)
+                    .instrument(tracing::info_span!("wamn.postgres.set_counter"))
                     .await
                     .map(drop)
             }
@@ -373,7 +384,12 @@ mod tests {
         let execution = InvocationExecution::default();
 
         let mut commit = transaction
-            .query(execution.clone(), "COMMIT".into(), Vec::new())
+            .query(
+                execution.clone(),
+                "COMMIT".into(),
+                Vec::new(),
+                tracing::Span::none(),
+            )
             .await?;
         while commit.batches.next().await.is_some() {}
         assert!(matches!(
@@ -389,6 +405,7 @@ mod tests {
                     SqlValue::Text(sequence.to_string()),
                     SqlValue::Text("ORDER-{seq:n}".into()),
                 ],
+                tracing::Span::none(),
             )
             .await;
         assert!(matches!(

@@ -62,6 +62,7 @@ async fn principal_grants(
 async fn env_inactive(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar(ENV_INACTIVE_SQL)
         .fetch_optional(connection)
+        .instrument(tracing::info_span!("wamn.auth.env.query"))
         .await?
         .unwrap_or(false))
 }
@@ -79,6 +80,7 @@ async fn project_pat(
     )
     .bind(token.lookup().to_string())
     .fetch_optional(project)
+    .instrument(tracing::info_span!("wamn.auth.pat.query"))
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -133,6 +135,7 @@ pub(super) async fn resolve_subject(
     .bind(issuer)
     .bind(subject)
     .fetch_optional(&mut *connection)
+    .instrument(tracing::info_span!("wamn.auth.subject.query"))
     .await;
     match result {
         Ok(principal) => Ok(principal.map(wamn_identity_protocol::PrincipalId::from)),

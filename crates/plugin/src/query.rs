@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::stream::BoxStream;
-use tracing::Instrument as _;
 use wamn_postgres::SqlError;
 use wash_runtime::engine::ctx::SharedCtx;
 use wash_runtime::wasmtime::StoreContextMut;
@@ -64,8 +63,8 @@ pub(super) async fn transaction_query<T: 'static + Send>(
                     execution,
                     sql,
                     params.into_iter().map(into_database_value).collect(),
+                    span,
                 )
-                .instrument(span)
                 .await
                 .map_err(into_guest_error);
             record_query_ms("statement.txn.run", &project, started.elapsed());
