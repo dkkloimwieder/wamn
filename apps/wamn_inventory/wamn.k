@@ -7,6 +7,7 @@ _actor_fields = {created_by = {role = "actor"}, updated_by = {role = "actor"}}
 
 manifest.Package {
     package = {id = _package_id, version = "0.1.0"}
+    client_package = {name = "wamn-inventory"}
     sequences = {
         inventory = {pattern = "INV{seq:n,width=6}"}
         inv_trx = {pattern = "IT{seq:n,width=6}"}
