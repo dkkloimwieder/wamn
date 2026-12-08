@@ -67,6 +67,10 @@ spec:
         - podSelector:
             matchLabels: {app.kubernetes.io/name: wamn-identity}
         - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: hosts}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: wamn-edge}
+        - namespaceSelector:
             matchLabels: {wamn.dev/org: "true"}
           podSelector:
             matchLabels: {app.kubernetes.io/component: wamn-control}

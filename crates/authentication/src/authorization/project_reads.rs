@@ -7,10 +7,10 @@ use anyhow::Context as _;
 use sqlx::Row as _;
 use tracing::Instrument as _;
 use wamn_authority::auth_cache::PrincipalGrants;
+use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::secret::PatToken;
-use wamn_identity_protocol::{AuthorityClass, PrincipalId};
 
-use wamn_postgres::{SqlError, WamnPostgres};
+use wamn_postgres::{CheckoutError, Object, SqlError, WamnPostgres};
 
 /// The project database admission mirror, which `wamn_app` reads under its
 /// database boundary.
@@ -62,6 +62,7 @@ async fn principal_grants(
 async fn env_inactive(connection: &mut sqlx::PgConnection) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query_scalar(ENV_INACTIVE_SQL)
         .fetch_optional(connection)
+        .instrument(tracing::info_span!("wamn.auth.env.query"))
         .await?
         .unwrap_or(false))
 }
@@ -79,6 +80,7 @@ async fn project_pat(
     )
     .bind(token.lookup().to_string())
     .fetch_optional(project)
+    .instrument(tracing::info_span!("wamn.auth.pat.query"))
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -115,7 +117,7 @@ fn principal_read_error(context: &'static str, source: sqlx::Error) -> SessionId
             SessionIdentityErrorType::Infrastructure
         },
         context,
-        source: source.into(),
+        source: Arc::new(source.into()),
     }
 }
 
@@ -133,6 +135,7 @@ pub(super) async fn resolve_subject(
     .bind(issuer)
     .bind(subject)
     .fetch_optional(&mut *connection)
+    .instrument(tracing::info_span!("wamn.auth.subject.query"))
     .await;
     match result {
         Ok(principal) => Ok(principal.map(wamn_identity_protocol::PrincipalId::from)),
@@ -159,48 +162,51 @@ pub(super) async fn read_project_pat(
     }
 }
 
+#[derive(Clone)]
+pub(super) enum PlatformGrantReadError {
+    Checkout(CheckoutError),
+    Query(SessionIdentityError),
+}
+
+impl From<PlatformGrantReadError> for anyhow::Error {
+    fn from(error: PlatformGrantReadError) -> Self {
+        match error {
+            PlatformGrantReadError::Checkout(error) => error.into(),
+            PlatformGrantReadError::Query(error) => error.into(),
+        }
+    }
+}
+
 /// Read the current user row, active roles and their permissions.
 pub(super) async fn read_platform_grants(
     postgres: &WamnPostgres,
     project: &wamn_registry::ProjectId,
-    project_env_key: &wamn_registry::ProjectEnvKey,
     principal: &wamn_identity_protocol::PrincipalId,
-) -> anyhow::Result<wamn_authority::auth_cache::PrincipalGrants> {
-    read_principal_grants(
-        postgres,
-        project,
-        project_env_key,
-        principal,
-        AuthorityClass::Platform,
-    )
-    .await
+) -> Result<PrincipalGrants, PlatformGrantReadError> {
+    let (connection, _policy) = postgres
+        .checkout_platform(project)
+        .await
+        .map_err(PlatformGrantReadError::Checkout)?;
+    read_principal_grants(postgres, connection, principal)
+        .await
+        .map_err(PlatformGrantReadError::Query)
 }
 
 async fn read_principal_grants(
     postgres: &WamnPostgres,
-    project: &wamn_registry::ProjectId,
-    project_env_key: &wamn_registry::ProjectEnvKey,
+    mut connection: Object,
     principal: &wamn_identity_protocol::PrincipalId,
-    class: AuthorityClass,
-) -> anyhow::Result<wamn_authority::auth_cache::PrincipalGrants> {
-    let (mut connection, _policy) = match class {
-        AuthorityClass::GuestSql => postgres
-            .checkout_guest(project, project_env_key)
-            .await
-            .context(SqlError::ConnectionUnavailable)?,
-        AuthorityClass::Platform => postgres.checkout_platform(project).await?,
-    };
-    let result = principal_grants(&mut connection, principal)
+) -> Result<PrincipalGrants, SessionIdentityError> {
+    match principal_grants(&mut connection, principal)
         .instrument(tracing::info_span!("wamn.auth.perm.query"))
-        .await;
-    let grants = match result {
-        Ok(grants) => grants,
+        .await
+    {
+        Ok(grants) => Ok(grants),
         Err(error) => {
             postgres.destroy(connection);
-            return Err(principal_read_error("read the principal grants", error).into());
+            Err(principal_read_error("read the principal grants", error))
         }
-    };
-    Ok(grants)
+    }
 }
 
 /// Whether the project or env of `project_env_key` is inactive,
@@ -234,5 +240,9 @@ pub(super) async fn read_guest_grants(
     key: &wamn_registry::ProjectEnvKey,
     principal: &wamn_identity_protocol::PrincipalId,
 ) -> anyhow::Result<wamn_authority::auth_cache::PrincipalGrants> {
-    read_principal_grants(postgres, project, key, principal, AuthorityClass::GuestSql).await
+    let (connection, _policy) = postgres
+        .checkout_guest(project, key)
+        .await
+        .context(SqlError::ConnectionUnavailable)?;
+    Ok(read_principal_grants(postgres, connection, principal).await?)
 }

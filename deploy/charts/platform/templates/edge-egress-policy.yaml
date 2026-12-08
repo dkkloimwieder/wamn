@@ -27,6 +27,12 @@ spec:
       ports: [{port: 8443, protocol: TCP}, {port: {{ .Values.identity.passwordPort }}, protocol: TCP}]
     - to:
         - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: platform}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: opentelemetry-collector, app.kubernetes.io/instance: wamn}
+      ports: [{port: 4317, protocol: TCP}]
+    - to:
+        - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: kube-system}
           podSelector:
             matchLabels: {k8s-app: kube-dns}

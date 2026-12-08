@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use sqlx::PgPool;
@@ -12,6 +13,7 @@ use wamn_identity_protocol::AuthorityClass;
 
 pub(super) const HOST_GUEST_POOL_MAX_SIZE: usize = 16;
 pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
+pub(super) const POOL_PING_IDLE_TIME: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // Credential resolution (per-project connection + policy)

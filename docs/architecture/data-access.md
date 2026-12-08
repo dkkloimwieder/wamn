@@ -947,7 +947,11 @@ A read operation uses REPEATABLE READ. After the insert, the host sets the trans
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 The host sets `client_connection_check_interval` to one second for guest transactions.
 If a guest disables both this check and `statement_timeout`, its query can keep running until PostgreSQL detects the disconnect.
+
 A shared map holds one pool per project and login.
+For both authority classes, checkout pings a connection only after more than one second idle in the pool.
+If the ping fails, SQLx closes the connection and opens a replacement.
+If a dead connection is still within the one-second idle time, checkout returns it and the first statement fails without a retry.
 
 The actor is the `platform."user"` id of the executing principal, never the credential.
 The [execution page](execution.md#native-dispatch) lists the principal that the host binds for each type of delivery.

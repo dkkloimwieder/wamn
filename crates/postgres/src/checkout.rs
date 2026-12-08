@@ -1,13 +1,17 @@
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
+use sqlx::Connection as _;
 use sqlx::postgres::PgPoolOptions;
 use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_registry::ProjectId;
 
 use crate::WamnPostgres;
-use crate::pool::{Object, PoolKey, ProjectPool, ResolvedCredential, destroy_connection};
+use crate::pool::{
+    Object, POOL_PING_IDLE_TIME, PoolKey, ProjectPool, ResolvedCredential, destroy_connection,
+};
 
 /// A failure to obtain a connection for a project and authority class.
 #[derive(Debug)]
@@ -15,10 +19,10 @@ pub struct CheckoutError {
     type_: CheckoutErrorType,
     project: ProjectId,
     class: AuthorityClass,
-    source: Option<anyhow::Error>,
+    source: Option<Arc<anyhow::Error>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum CheckoutErrorType {
     MissingCredentials,
     CredentialResolution,
@@ -38,7 +42,18 @@ impl CheckoutError {
             type_,
             project: project.clone(),
             class,
-            source,
+            source: source.map(Arc::new),
+        }
+    }
+}
+
+impl Clone for CheckoutError {
+    fn clone(&self) -> Self {
+        Self {
+            type_: self.type_,
+            project: self.project.clone(),
+            class: self.class,
+            source: self.source.as_ref().map(Arc::clone),
         }
     }
 }
@@ -57,7 +72,7 @@ impl fmt::Display for CheckoutError {
 
 impl std::error::Error for CheckoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source.as_ref().map(anyhow::Error::as_ref)
+        self.source.as_deref().map(anyhow::Error::as_ref)
     }
 }
 
@@ -66,6 +81,7 @@ impl WamnPostgres {
     async fn build_pool(
         cfg: &ResolvedCredential,
         class: AuthorityClass,
+        ping_idle_time: Duration,
     ) -> anyhow::Result<sqlx::PgPool> {
         let options = crate::connect_options(&cfg.database_url).await?;
         let timeout = cfg.statement_timeout_ms.to_string();
@@ -75,13 +91,26 @@ impl WamnPostgres {
         })?;
         Ok(PgPoolOptions::new()
             .max_connections(size)
-            .acquire_timeout(std::time::Duration::from_millis(cfg.wait_timeout_ms))
+            .acquire_timeout(Duration::from_millis(cfg.wait_timeout_ms))
+            .test_before_acquire(false)
+            .before_acquire(move |connection, metadata| {
+                Box::pin(async move {
+                    if metadata.idle_for > ping_idle_time {
+                        connection
+                            .ping()
+                            .instrument(tracing::info_span!("wamn.postgres.ping"))
+                            .await?;
+                    }
+                    Ok(true)
+                })
+            })
             .after_connect(move |connection, _| {
                 let timeout = timeout.clone();
                 Box::pin(async move {
                     sqlx::query("SELECT set_config('statement_timeout', $1, false)")
                         .bind(timeout)
                         .execute(connection)
+                        .instrument(tracing::info_span!("wamn.postgres.configure_connection"))
                         .await?;
                     Ok(())
                 })
@@ -134,7 +163,7 @@ impl WamnPostgres {
         {
             return Ok(Arc::clone(pool));
         }
-        let pp = match Self::build_pool(&cfg, class).await {
+        let pp = match Self::build_pool(&cfg, class, POOL_PING_IDLE_TIME).await {
             Ok(pool) => Arc::new(ProjectPool {
                 pool,
                 statement_timeout_ms: cfg.statement_timeout_ms,
@@ -215,3 +244,7 @@ impl WamnPostgres {
             .await
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/checkout_live.rs"]
+mod checkout_live;

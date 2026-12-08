@@ -23,6 +23,7 @@ use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_service::Service;
+use tracing::Instrument as _;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
 use wamn_kubernetes_client::client::KubernetesApi;
@@ -44,6 +45,7 @@ const PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 mod browser_session;
+mod proxy_trace;
 #[cfg(test)]
 mod rollout_tests;
 
@@ -443,6 +445,7 @@ fn client_address(
     Ok(std::str::from_utf8(address)?.trim().parse()?)
 }
 
+#[tracing::instrument(name = "wamn.edge.forward", skip_all)]
 async fn proxy_upstream(
     route: &LiveRelease,
     mut request: hyper::Request<hyper::body::Incoming>,
@@ -468,11 +471,13 @@ async fn proxy_upstream(
     }
     .parse()?;
     let address = client_address(request.headers(), peer, trusted_proxy_hops)?;
-    let mut request =
-        match browser_session::forward(request, password_route, password_request).await {
-            Ok(request) => request,
-            Err(status) => return Ok(boxed(empty(status))),
-        };
+    let mut request = match browser_session::forward(request, password_route, password_request)
+        .instrument(tracing::info_span!("wamn.edge.session"))
+        .await
+    {
+        Ok(request) => request,
+        Err(status) => return Ok(boxed(empty(status))),
+    };
     request
         .headers_mut()
         .insert("x-forwarded-for", address.to_string().parse()?);
@@ -495,8 +500,15 @@ async fn proxy_upstream(
     };
     let upstream_host = upstream_host.parse()?;
     request.headers_mut().insert(HOST, upstream_host);
+    let upstream = if password_request {
+        "identity"
+    } else if route.mount.is_some() {
+        "host"
+    } else {
+        "control"
+    };
     let mut response =
-        match tokio::time::timeout(PROXY_TIMEOUT, proxy.client.request(request)).await {
+        match tokio::time::timeout(PROXY_TIMEOUT, proxy.send(request, upstream)).await {
             Ok(response) => response?,
             Err(_) => return Ok(boxed(empty(StatusCode::GATEWAY_TIMEOUT))),
         };
@@ -616,11 +628,13 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let routes = releases.watch();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::pin!(routes);
     loop {
         tokio::select! {
             () = &mut routes => unreachable!("Route watches run until shutdown"),
             signal = tokio::signal::ctrl_c() => { signal?; break; }
+            _ = terminate.recv() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             (accepted, permit) = async {
                 let permit = Arc::clone(&permits).acquire_owned().await

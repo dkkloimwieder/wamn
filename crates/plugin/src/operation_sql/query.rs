@@ -22,6 +22,7 @@ pub(super) async fn open_stream(
     execution: InvocationExecution,
     sql: String,
     params: Vec<SqlValue>,
+    statement_span: tracing::Span,
 ) -> Result<SqlRows, SqlError> {
     let (opened, started) = oneshot::channel();
     let (rows, mut batches) = mpsc::channel(1);
@@ -32,29 +33,37 @@ pub(super) async fn open_stream(
         let result = tokio::select! {
             result = execution.run(async {
                 let conn = connection.connection();
-                let prepared = sqlx::Executor::prepare(&mut *conn, sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql))).await.map_err(|error| map_pg_error(&error))?;
-                let columns = columns_of(&prepared);
-                opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
-                let mut query = sqlx::query(prepared.sql().clone());
-                for (index, param) in params.iter().enumerate() {
-                    PgParam::prepared(param, &prepared, index).bind_to(&mut query, index)?;
-                }
-                let mut stream = query.fetch(&mut *conn);
-                loop {
-                    let permit = rows.reserve().await.map_err(|_| SqlError::ConnectionUnavailable)?;
-                    let mut batch = Vec::new();
-                    for _ in 0..STREAM_BATCH_ROWS {
-                        let Some(row) = stream.try_next().await.map_err(|error| map_pg_error(&error))? else { break; };
-                        batch.push(decode_row(&row)?);
+                async {
+                    let prepared = sqlx::Executor::prepare(&mut *conn, sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+                        .instrument(tracing::info_span!("wamn.postgres.prepare_statement"))
+                        .await
+                        .map_err(|error| map_pg_error(&error))?;
+                    let columns = columns_of(&prepared);
+                    opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
+                    let mut query = sqlx::query(prepared.sql().clone());
+                    for (index, param) in params.iter().enumerate() {
+                        PgParam::prepared(param, &prepared, index).bind_to(&mut query, index)?;
                     }
-                    if batch.is_empty() { break; }
-                    permit.send(batch);
+                    let mut stream = query.fetch(&mut *conn);
+                    loop {
+                        let permit = rows.reserve().await.map_err(|_| SqlError::ConnectionUnavailable)?;
+                        let mut batch = Vec::new();
+                        for _ in 0..STREAM_BATCH_ROWS {
+                            let Some(row) = stream.try_next().await.map_err(|error| map_pg_error(&error))? else { break; };
+                            batch.push(decode_row(&row)?);
+                        }
+                        if batch.is_empty() { break; }
+                        permit.send(batch);
+                    }
+                    Ok::<_, SqlError>(())
                 }
-                drop(stream);
+                .instrument(statement_span)
+                .await?;
                 outcome_uncertain = true;
                 // Qualify both names because the guest can change the search path.
                 let row = sqlx::raw_sql("SELECT pg_catalog.pg_current_xact_id()::pg_catalog.text")
                     .fetch_one(conn)
+                    .instrument(tracing::info_span!("wamn.postgres.check_transaction_identity"))
                     .await
                     .map_err(|error| map_pg_error(&error))?;
                 let current_xid: &str = row.try_get(0).map_err(|error| map_pg_error(&error))?;

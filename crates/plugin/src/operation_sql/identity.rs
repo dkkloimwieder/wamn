@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
 use sqlx::{Connection as _, Statement as _};
+use tracing::Instrument as _;
 
 use wamn_event::Causation;
 use wamn_postgres::ConnectionGuard;
@@ -20,19 +21,20 @@ pub(super) async fn finish_transaction(
     verb: &str,
 ) -> Result<(), sqlx::Error> {
     if verb == "COMMIT" {
-        let statement = sqlx::Executor::prepare(
-            &mut *conn,
-            sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe((verb).to_string())),
-        )
-        .await?;
+        let statement =
+            sqlx::Executor::prepare(&mut *conn, sqlx::SqlSafeStr::into_sql_str("COMMIT"))
+                .instrument(tracing::info_span!("wamn.postgres.prepare_commit"))
+                .await?;
         sqlx::query(statement.sql().clone())
             .execute(&mut *conn)
+            .instrument(tracing::info_span!("wamn.postgres.commit"))
             .await
             .map(|result| result.rows_affected())
             .map(drop)
     } else {
-        sqlx::raw_sql(sqlx::AssertSqlSafe((verb).to_string()))
+        sqlx::raw_sql("ROLLBACK")
             .execute(&mut *conn)
+            .instrument(tracing::info_span!("wamn.postgres.rollback"))
             .await
             .map(|_| ())
     }
@@ -48,6 +50,7 @@ pub(super) async fn rollback_guest_transaction(
         "ROLLBACK;".to_owned(),
         statement_timeout_ms,
         &mut statements_completed,
+        tracing::info_span!("wamn.postgres.rollback"),
     )
     .await;
     match result {
@@ -66,6 +69,7 @@ pub(super) async fn finish_guest_transaction(
     mut batch: String,
     statement_timeout_ms: u32,
     statements_completed: &mut usize,
+    completion: tracing::Span,
 ) -> Result<(), sqlx::Error> {
     write!(
         batch,
@@ -74,11 +78,18 @@ pub(super) async fn finish_guest_transaction(
          SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP; DEALLOCATE ALL;",
     )
     .expect("writing the session reset to String cannot fail");
-    let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(batch)).execute_many(&mut *connection);
-    while results.try_next().await?.is_some() {
-        *statements_completed += 1;
+    async {
+        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(batch)).execute_many(&mut *connection);
+        while results.try_next().await?.is_some() {
+            *statements_completed += 1;
+        }
+        Ok::<_, sqlx::Error>(())
     }
-    drop(results);
+    .instrument(completion)
+    .await?;
     // Protocol Close also succeeds for names that DEALLOCATE ALL removed.
-    connection.clear_cached_statements().await
+    connection
+        .clear_cached_statements()
+        .instrument(tracing::info_span!("wamn.postgres.clear_statement_cache"))
+        .await
 }

@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tracing::Instrument as _;
 use wamn_app::app_config::AppConfig;
 use wamn_app::native_routes::bounded_node_deadline_ms;
 use wamn_app::result_signing::ResultSigningError;
@@ -304,6 +305,7 @@ pub struct CallResult<T> {
     warm: bool,
     reply: oneshot::Sender<T>,
     retired: Arc<AtomicBool>,
+    component_start: Option<tracing::Span>,
 }
 
 /// Dispatch a guest call and wait for its reply within the invocation deadline.
@@ -319,6 +321,7 @@ pub async fn dispatch_guest_call<T: Send + 'static, C: GuestCall>(
         warm,
         reply,
         retired: Arc::clone(&retired),
+        component_start: Some(tracing::info_span!("wamn.component.start")),
     });
     tokio::time::timeout_at(deadline, async {
         let result = target.dispatch(call).await;
@@ -445,8 +448,9 @@ pub async fn call_operation(
     context: node_types::NodeContext,
     input: String,
     execution: &InvocationExecution,
-    result: CallResult<Result<node_types::Emission, node_types::NodeError>>,
+    mut result: CallResult<Result<node_types::Emission, node_types::NodeError>>,
 ) -> anyhow::Result<Option<&'static str>> {
+    drop(result.component_start.take());
     let run = accessor.with(|mut access| {
         let handler = instance
             .get_export_index(&mut access, None, operation.as_str())
@@ -473,7 +477,10 @@ pub async fn call_operation(
             let arguments = [native_call::context_value(context), input];
             let mut results = [Val::Bool(false)];
             execution
-                .run(run.call_concurrent(accessor, &arguments, &mut results))
+                .run(
+                    run.call_concurrent(accessor, &arguments, &mut results)
+                        .instrument(tracing::info_span!("wamn.component.invoke")),
+                )
                 .await
                 .context("operation invocation ended")??;
             json::emission(&results[0])?

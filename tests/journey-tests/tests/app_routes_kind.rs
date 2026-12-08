@@ -13,7 +13,8 @@ use wamn_routes::{HostOperation, HostRouteSet};
 
 common::journey! {
     async fn app_lookups_require_their_grants_and_show_inactive_users() -> anyhow::Result<()> {
-        let mut app = fixture(FIXTURE_PACKAGE, FIXTURE).await?;
+        let source = common::request::fixture(FIXTURE_PACKAGE);
+        let mut app = App::prepare_without_grant_cache(&source, FIXTURE).await?;
         let org = &app.env.org;
         let client = &org.cluster.client;
         let editor_email = format!("editor-{}@example.test", org.name);
