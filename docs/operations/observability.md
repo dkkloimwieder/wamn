@@ -19,6 +19,8 @@ Services use the `parentbased_traceidratio` sampler. By default, they sample 10%
 The collector keeps the traces it receives.
 The edge and host skip child spans on unsampled requests. See [execution observability](../architecture/execution.md).
 
+The `wamn.postgres.ping` span records the time spent on a checkout ping under `wamn.postgres.acquire`.
+
 On kind, `traceSamplingRatio` in `deploy/charts/platform/values-kind.yaml` sets the ratio to 1.
 The platform chart uses the ratio for the edge and identity. It publishes the ratio in `wamn-org-inputs` for org provisioning.
 The org chart sets the ratio in the control environment. Control passes it to operation Jobs and to the environment host chart.
@@ -73,6 +75,7 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.auth.pat.query` | `wamn.auth.identity` | Read the project record for a personal access token | None |
 | `wamn.postgres.acquire` | `wamn.operation.http` or the enclosing authorization span | Connection lookup and wait for a pool connection | `wamn.authority_class` |
 | `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout when SQLx opens a connection | None |
+| `wamn.postgres.ping` | `wamn.postgres.acquire` | Ping a reused connection that was idle for more than one second | None |
 | `wamn.postgres.bind_identity` | `wamn.operation.http` | Begin the transaction and set identity and session values in one batch | `wamn.authority_class` |
 | `wamn.postgres.write_log.claim` | `wamn.operation.http` | Insert one claim, including any wait on a conflicting transaction | None |
 | `wamn.postgres.write_log.read` | `wamn.operation.http` | Read one existing claim or result, including on each retry | None |
