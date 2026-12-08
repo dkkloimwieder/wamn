@@ -97,6 +97,7 @@ cargo xtask inventory-bench --app-url "$WAMN_APP_URL" \
 ```
 
 The [default configuration](bench/default.yaml) uses YAML. Omitted fields use the defaults below. A weight of zero disables an operation in the regular mix.
+The [long configuration](bench/long.yaml) adds a fourth burst of 600 s to the defaults.
 
 | Field | Default | Meaning |
 |---|---|---|
