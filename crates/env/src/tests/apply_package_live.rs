@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use anyhow::ensure;
 use wamn_build_output::COMPILED_MANIFEST;
 use wamn_release::package_source::PackageRoot;
 
@@ -91,107 +90,5 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
         assert_eq!(oid, original);
         assert!(original_mapping);
     }
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn package_apply_keeps_revision_odd_until_a_deploy_succeeds() -> anyhow::Result<()> {
-    use sqlx::migrate::MigrateError;
-    use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-    use wamn_test_infrastructure::database;
-
-    const CREATE_TABLE: &str = "CREATE TABLE fixture_app.item(id int PRIMARY KEY)";
-    const CHANGE_TYPE: &str = "DO $$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM wamn_authority.project_schema_revision
-                           WHERE singleton AND revision % 2 = 1) THEN
-                RAISE EXCEPTION 'the schema revision must be odd before the type change';
-            END IF;
-        END;
-        $$;
-        ALTER TABLE fixture_app.item ALTER COLUMN id TYPE bigint;";
-    const READ_REVISION: &str =
-        "SELECT revision FROM wamn_authority.project_schema_revision WHERE singleton";
-    let project = database::project().await?;
-    let url = project.login_url(WorkloadRoleFamily::Migration.login_name())?;
-    let mut observer = database::observer(&project.postgres, &project.database).await?;
-    let scratch = tempfile::tempdir()?;
-    let apply = async |package| {
-        apply_package::apply_package(ApplyPackageRequest {
-            package,
-            database_url: url.as_str().to_owned(),
-            migration_database_url: url.as_str().to_owned(),
-            org: "acme".parse()?,
-            project: "billing".parse()?,
-            env: "dev".parse()?,
-        })
-        .await
-    };
-    let before: i64 = sqlx::query_scalar(READ_REVISION)
-        .fetch_one(&mut observer)
-        .await?;
-    apply(write_package(
-        scratch.path(),
-        "first",
-        "item",
-        "1.0.0",
-        CREATE_TABLE,
-    )?)
-    .await?;
-    let installed: i64 = sqlx::query_scalar(READ_REVISION)
-        .fetch_one(&mut observer)
-        .await?;
-    ensure!(
-        installed > before && installed % 2 == 0,
-        "package apply did not publish a higher even revision"
-    );
-
-    let upgrade = |directory: &str, version, last_migration| -> anyhow::Result<_> {
-        let package = write_package(
-            &scratch.path().join(directory),
-            "first",
-            "item",
-            version,
-            CREATE_TABLE,
-        )?;
-        let migrations = package.path.join("migrations");
-        std::fs::write(migrations.join("0002_change.up.sql"), CHANGE_TYPE)?;
-        std::fs::write(migrations.join("0003_finish.up.sql"), last_migration)?;
-        Ok(package)
-    };
-    let failure = apply(upgrade("broken", "1.1.0", "SELECT 1 / 0")?)
-        .await
-        .expect_err("the failing package migration must refuse the deploy");
-    ensure!(
-        matches!(
-            failure.downcast_ref::<MigrateError>(),
-            Some(MigrateError::ExecuteMigration(..))
-        ),
-        "the package did not fail in migration execution"
-    );
-    let changed: bool = sqlx::query_scalar(
-        "SELECT atttypid = 'pg_catalog.int8'::regtype FROM pg_catalog.pg_attribute
-         WHERE attrelid = 'fixture_app.item'::regclass AND attname = 'id'",
-    )
-    .fetch_one(&mut observer)
-    .await?;
-    ensure!(changed, "the earlier schema change did not commit");
-    let interrupted: i64 = sqlx::query_scalar(READ_REVISION)
-        .fetch_one(&mut observer)
-        .await?;
-    ensure!(
-        interrupted > installed && interrupted % 2 == 1,
-        "the failed deployment left cache reuse enabled"
-    );
-
-    apply(upgrade("repaired", "1.2.0", "SELECT 1")?).await?;
-    let recovered: i64 = sqlx::query_scalar(READ_REVISION)
-        .fetch_one(&mut observer)
-        .await?;
-    ensure!(
-        recovered > interrupted && recovered % 2 == 0,
-        "successful recovery did not enable cache reuse"
-    );
     Ok(())
 }

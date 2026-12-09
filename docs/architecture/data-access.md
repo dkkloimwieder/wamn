@@ -349,23 +349,24 @@ It releases session advisory locks, closes cursors, removes notification subscri
 The same batch reads PostgreSQL's prepared statement list.
 The host returns the connection to the pool when the list contains no SQL-created statements and its protocol statement count matches SQLx's cache count.
 If either condition fails, the host closes the connection.
-The host closes the connection if PostgreSQL reports a missing or invalid prepared statement during the transaction.
 
-Apps share the project pool. Reuse requires the same PostgreSQL session, app, bound search path, and project schema revision.
-The begin batch reads one revision row by its primary key if the project database has the table.
-An even revision allows reuse. An odd revision or a missing table disables reuse for every guest call.
-The app role can read the revision. The project database owner controls writes.
-The host clears a populated cache before guest SQL runs if reuse is disabled or the cache owner changes.
+Apps share the project pool. Reuse requires the same PostgreSQL session, app, and bound search path.
+If the cache owner changes, the host clears a populated cache before guest SQL runs.
 A clear adds one round trip.
 
-When a managed schema change uses several transactions, it commits an odd revision before its first schema change.
-If the revision is already odd, it stays odd until the last transaction commits an even revision.
-If the deployment fails, each call plans its statements again until a deployment succeeds.
-A managed schema change in one transaction adds two to the revision in that transaction.
+After a deploy changes a prepared statement's result columns, one call per connection can fail.
+The guest receives the `query-error` variant of the WIT type `pg-error` with SQLSTATE `0A000`.
+A missing prepared statement gives the same variant with SQLSTATE `26000`.
+In both cases the host closes the connection and returns the error without a retry.
 
-An open guest transaction can overlap a deployment. The host takes no schema lock at guest begin.
-A call that overlaps a schema change or changes its own search path can receive SQLSTATE `0A000`.
-If that error occurs, the host closes the connection.
+The HTTP response depends on how the operation returns the error.
+If the guest returns a terminal error for a single write request, the HTTP status is 500.
+The response uses the guest's error code, or `terminal` if the guest supplies no code.
+Inventory writes such as `inventory.open` return HTTP 200 with the request element's error code `internal_error`.
+On reads such as `inventory.current`, the host cannot finish the transaction after it closes the connection, so ingress returns HTTP 503 with `execution-failed`.
+
+An open guest transaction can overlap a deployment because the host takes no schema lock at guest begin.
+A change to the search path within a transaction can also cause SQLSTATE `0A000`.
 
 Later transactions of the same app can read that app's cached statement text on the same connection.
 Apps must pass user data as bound parameters and keep it out of SQL text.

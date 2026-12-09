@@ -1,16 +1,18 @@
 use anyhow::{Context as _, ensure};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
+use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection as _, SqlSafeStr as _};
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::{ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError};
 use wamn_test_infrastructure::{database, identity};
 
+use crate::PgError;
 use crate::operation_sql::transaction::{restore_connection, take_conn};
 use crate::operation_sql::{SqlValue, Transaction, begin_on_connection};
+use crate::types::into_guest_error;
 
 const TIMEOUT_MS: u32 = 5000;
 
@@ -49,6 +51,16 @@ impl GuestPool {
             .await
     }
 
+    async fn begin_on_backend(&self, expected_pid: i32) -> anyhow::Result<Transaction> {
+        let mut connection = self.pool.acquire().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid() AS pid")
+            .persistent(false)
+            .fetch_one(&mut *connection)
+            .await?;
+        ensure!(pid == expected_pid, "the pool did not reuse the connection");
+        self.begin_with(connection, &self.identity).await
+    }
+
     async fn begin_with(
         &self,
         connection: Object,
@@ -85,11 +97,8 @@ impl GuestPool {
             Migrator::with_migrations(migrations.collect()),
             table,
         )
-        .await?;
-        let mut tx = connection.begin().await?;
-        wamn_postgres::migrations::advance_project_schema_revision(&mut tx).await?;
-        tx.commit().await?;
-        Ok(())
+        .await
+        .map(drop)
     }
 }
 
@@ -388,34 +397,8 @@ async fn guest_cache_clears_on_an_app_switch_with_the_same_schema() -> anyhow::R
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn guest_queries_before_project_revision_install_do_not_reuse_plans() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    sqlx::raw_sql("DROP TABLE wamn_authority.project_schema_revision")
-        .execute(&mut guest.project.admin().await?)
-        .await?;
-
-    let first = guest.begin().await?;
-    run_parameterized_query(&first).await?;
-    let (backend, prepared_at, _) = plan_stats(&first).await?;
-    commit(&first).await?;
-
-    let second = guest.begin().await?;
-    run_parameterized_query(&second).await?;
-    let (reused_backend, new_prepared_at, _) = plan_stats(&second).await?;
-    ensure!(
-        backend == reused_backend,
-        "the pool did not reuse the connection"
-    );
-    ensure!(
-        prepared_at != new_prepared_at,
-        "the guest query reused its prepared plan before revision install"
-    );
-    commit(&second).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn guest_cache_is_refreshed_after_a_column_type_changes() -> anyhow::Result<()> {
+async fn first_call_after_a_column_type_change_fails_once_and_closes_the_connection()
+-> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
     let create = "CREATE TABLE public.cache_example (value integer);
          INSERT INTO public.cache_example VALUES (42);
@@ -432,10 +415,18 @@ async fn guest_cache_is_refreshed_after_a_column_type_changes() -> anyhow::Resul
             "ALTER TABLE public.cache_example ALTER COLUMN value TYPE bigint",
         ])
         .await?;
+    let stale = guest.begin_on_backend(backend).await?;
+    let outcome = query_outcome(&stale, SELECT_VALUE, Vec::new())
+        .await?
+        .map_err(into_guest_error);
+    ensure!(
+        matches!(outcome, Err(PgError::QueryError((code, _))) if code == "0A000"),
+        "the first call after the type change did not return SQLSTATE 0A000"
+    );
     let next = guest.begin().await?;
     ensure!(
-        backend_pid(&next).await? == backend,
-        "the pool did not reuse the connection"
+        backend_pid(&next).await? != backend,
+        "the stale connection returned to the pool"
     );
     let rows = guest_query(&next, SELECT_VALUE, Vec::new()).await?;
     ensure!(
@@ -447,7 +438,8 @@ async fn guest_cache_is_refreshed_after_a_column_type_changes() -> anyhow::Resul
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn guest_cache_is_refreshed_after_a_function_result_type_changes() -> anyhow::Result<()> {
+async fn first_call_after_a_function_result_type_change_fails_once_and_closes_the_connection()
+-> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
     let create = "CREATE FUNCTION public.cache_fn() RETURNS TABLE(value integer)
              LANGUAGE sql AS $$ SELECT 42 $$;
@@ -468,10 +460,18 @@ async fn guest_cache_is_refreshed_after_a_function_result_type_changes() -> anyh
          GRANT EXECUTE ON FUNCTION public.cache_fn() TO wamn_app;",
         ])
         .await?;
+    let stale = guest.begin_on_backend(backend).await?;
+    let outcome = query_outcome(&stale, sql, Vec::new())
+        .await?
+        .map_err(into_guest_error);
+    ensure!(
+        matches!(outcome, Err(PgError::QueryError((code, _))) if code == "0A000"),
+        "the first call after the type change did not return SQLSTATE 0A000"
+    );
     let next = guest.begin().await?;
     ensure!(
-        backend_pid(&next).await? == backend,
-        "the pool did not reuse the connection"
+        backend_pid(&next).await? != backend,
+        "the stale connection returned to the pool"
     );
     let rows = guest_query(&next, sql, Vec::new()).await?;
     ensure!(

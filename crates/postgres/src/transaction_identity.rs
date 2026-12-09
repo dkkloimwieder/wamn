@@ -175,25 +175,11 @@ const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// Open the snapshot before inserting its caller and switching to READ ONLY.
 const BEGIN_READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
 
-// PL/pgSQL prepares the revision read only if the project has installed the table.
-// Overwrite the transaction-local setting before any guest SQL runs.
-// An absent row uses an odd revision, which disables reuse.
-const STATEMENT_SCOPE: &str = "DO $scope$
-DECLARE schema_revision pg_catalog.int8;
-BEGIN
-    IF pg_catalog.to_regclass('wamn_authority.project_schema_revision') IS NOT NULL THEN
-        SELECT revision INTO schema_revision
-        FROM wamn_authority.project_schema_revision WHERE singleton;
-    END IF;
-    PERFORM pg_catalog.set_config('wamn.statement_revision', COALESCE(schema_revision, 1::pg_catalog.int8)::pg_catalog.text, true);
-END;
-$scope$;
-SELECT pid, backend_start,
-       wamn_authority.current_app(), pg_catalog.current_setting('search_path'),
-       pg_catalog.current_setting('wamn.statement_revision')::pg_catalog.int8
+const STATEMENT_SCOPE: &str = "SELECT pid, backend_start,
+       wamn_authority.current_app(), pg_catalog.current_setting('search_path')
 FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid());";
 
-/// Records the app, search path, and revision that can reuse each guest cache.
+/// Records the app and search path that can reuse each backend's guest cache.
 pub struct GuestStatementCache {
     owners: Mutex<VecDeque<StatementCacheOwner>>,
     capacity: usize,
@@ -210,8 +196,7 @@ impl fmt::Debug for GuestStatementCache {
 struct StatementCacheOwner {
     backend: (i32, DateTime<Utc>),
     app: String,
-    schema: String,
-    revision: i64,
+    search_path: String,
 }
 
 impl GuestStatementCache {
@@ -226,8 +211,7 @@ impl GuestStatementCache {
     fn changed(&self, row: &sqlx::postgres::PgRow) -> Result<bool, sqlx::Error> {
         let backend = (row.try_get(0)?, row.try_get(1)?);
         let app: &str = row.try_get(2)?;
-        let schema: &str = row.try_get(3)?;
-        let revision: i64 = row.try_get(4)?;
+        let search_path: &str = row.try_get(3)?;
         let mut owners = self
             .owners
             .lock()
@@ -236,13 +220,9 @@ impl GuestStatementCache {
             .iter()
             .position(|owner| owner.backend == backend)
             .and_then(|index| owners.remove(index));
-        if revision % 2 != 0 {
-            return Ok(true);
-        }
         if let Some(owner) = previous
             && owner.app == app
-            && owner.schema == schema
-            && owner.revision == revision
+            && owner.search_path == search_path
         {
             owners.push_back(owner);
             return Ok(false);
@@ -253,8 +233,7 @@ impl GuestStatementCache {
         owners.push_back(StatementCacheOwner {
             backend,
             app: app.to_owned(),
-            schema: schema.to_owned(),
-            revision,
+            search_path: search_path.to_owned(),
         });
         Ok(true)
     }
@@ -309,7 +288,7 @@ impl BoundIdentity {
             let xid = rows.first().ok_or(sqlx::Error::RowNotFound)?.try_get(0)?;
             let owner = rows
                 .last()
-                .filter(|row| row.len() == 5)
+                .filter(|row| row.len() == 4)
                 .ok_or(sqlx::Error::RowNotFound)?;
             Ok::<_, sqlx::Error>((xid, statements.changed(owner)?))
         }

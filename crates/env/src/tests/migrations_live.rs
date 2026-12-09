@@ -241,7 +241,25 @@ async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> a
         .execute(&mut client)
         .await?;
     install_project(&mut client, database_name).await?;
+    sqlx::query(
+        "CREATE TABLE wamn_authority.project_schema_revision (
+            singleton boolean PRIMARY KEY CHECK (singleton),
+            revision bigint NOT NULL
+        )",
+    )
+    .execute(&mut client)
+    .await?;
     install_project(&mut client, database_name).await?;
+    let mut observer = database::observer(&system.postgres, database_name).await?;
+    let revision_table_removed: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.to_regclass('wamn_authority.project_schema_revision') IS NULL",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(
+        revision_table_removed,
+        "project setup left the revision table"
+    );
     LifecycleLock::hold(
         DatabaseConnection::Direct(url.as_str()),
         &triple,
@@ -360,7 +378,6 @@ async fn project_setup_runs_twice_and_applies_a_new_migration_after_reset() -> a
     )?;
     install_project_with(&mut client, database_name, Migrator::new(dir.path()).await?).await?;
 
-    let mut observer = database::observer(&system.postgres, database_name).await?;
     let installed: bool =
         sqlx::query_scalar("SELECT to_regclass('catalog.migration_test') IS NOT NULL")
             .fetch_one(&mut observer)

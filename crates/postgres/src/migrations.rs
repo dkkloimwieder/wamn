@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use sqlx::PgConnection as Client;
 use sqlx::migrate::Migrate as _;
 use tokio::time::{Instant, timeout_at};
@@ -33,71 +33,6 @@ pub async fn run(
         .fetch_one(client)
         .await?;
     Ok(usize::try_from(after - before)?)
-}
-
-/// Keep the current revision odd. Commit this before the first schema change.
-pub async fn begin_project_schema_change(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> anyhow::Result<()> {
-    update_project_schema_revision(
-        tx,
-        "UPDATE wamn_authority.project_schema_revision
-         SET revision = revision + (1 - revision % 2) WHERE singleton",
-    )
-    .await
-}
-
-/// Publish an even revision in the final transaction of a multi-transaction change.
-pub async fn finish_project_schema_change(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> anyhow::Result<()> {
-    update_project_schema_revision(
-        tx,
-        "UPDATE wamn_authority.project_schema_revision
-         SET revision = revision + 1 WHERE singleton AND revision % 2 = 1",
-    )
-    .await
-}
-
-/// Advance the revision alongside a single-transaction change, preserving its parity.
-pub async fn advance_project_schema_revision(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> anyhow::Result<()> {
-    update_project_schema_revision(
-        tx,
-        "UPDATE wamn_authority.project_schema_revision
-         SET revision = revision + 2 WHERE singleton",
-    )
-    .await
-}
-
-async fn update_project_schema_revision(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    update: &'static str,
-) -> anyhow::Result<()> {
-    let missing: bool = sqlx::query_scalar(
-        "SELECT pg_catalog.to_regclass('wamn_authority.project_schema_revision') IS NULL",
-    )
-    .fetch_one(&mut **tx)
-    .await
-    .context("find the project schema revision")?;
-    if missing {
-        sqlx::raw_sql(include_str!(
-            "../../../deploy/sql/project-schema-revision.sql"
-        ))
-        .execute(&mut **tx)
-        .await
-        .context("install the project schema revision")?;
-    }
-    let result = sqlx::raw_sql(update)
-        .execute(&mut **tx)
-        .await
-        .context("advance the project schema revision")?;
-    ensure!(
-        result.rows_affected() == 1,
-        "project schema revision is missing or in the wrong state"
-    );
-    Ok(())
 }
 
 /// Take a session lock for a text key. The lock lasts across transactions.

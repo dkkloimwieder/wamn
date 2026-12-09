@@ -631,7 +631,6 @@ pub(crate) async fn reset_database(
     )))
     .execute(&mut *tx)
     .await?;
-    wamn_postgres::migrations::advance_project_schema_revision(&mut tx).await?;
     tx.commit().await?;
     Ok(())
 }

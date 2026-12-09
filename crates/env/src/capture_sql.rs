@@ -2,7 +2,7 @@
 
 use anyhow::Context as _;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use sqlx::{Connection as _, Row as _};
+use sqlx::Row as _;
 use std::fmt::Write as _;
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
@@ -160,16 +160,13 @@ pub async fn apply_cdc_sql(
     );
     let login = wamn_role::CDC_LOGIN.parse()?;
     wamn_postgres::connection_readiness::wait_role(&mut client, &login).await?;
-    let mut tx = client.begin().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(cdc_schema_sql_bundle(
         schemas, database,
     )))
-    .execute(&mut *tx)
+    .execute(&mut client)
     .await
     .map(drop)
     .context("restore CDC maps and grants")?;
-    wamn_postgres::migrations::advance_project_schema_revision(&mut tx).await?;
-    tx.commit().await?;
     let mut capture = wamn_postgres::connect(capture_database_url).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         crate::capture_sql::create_failover_capture_sql(cdc_name),

@@ -147,9 +147,6 @@ pub(crate) async fn apply_project_migrations(
     sqlx::raw_sql(ensure_project_roles_sql())
         .execute(&mut *client)
         .await?;
-    let mut tx = client.begin().await?;
-    migrations::begin_project_schema_change(&mut tx).await?;
-    tx.commit().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(record_history_sql()))
         .execute(&mut *client)
         .await?;
@@ -159,9 +156,10 @@ pub(crate) async fn apply_project_migrations(
     migrations::run(client, migrator, migrations::platform_history_table("project"))
         .await
         .context("apply project migrations")?;
-    let mut tx = client.begin().await?;
-    migrations::finish_project_schema_change(&mut tx).await?;
-    tx.commit().await?;
+    sqlx::raw_sql("DROP TABLE IF EXISTS wamn_authority.project_schema_revision")
+        .execute(client)
+        .await
+        .context("drop the obsolete project schema revision table")?;
     Ok(())
 }
 
@@ -198,7 +196,6 @@ pub(crate) async fn apply_project_grants(
             .execute(&mut *tx)
             .await?;
     }
-    migrations::advance_project_schema_revision(&mut tx).await?;
     tx.commit().await?;
     grant(client, database).await
 }
