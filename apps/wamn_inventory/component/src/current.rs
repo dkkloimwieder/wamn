@@ -149,7 +149,7 @@ mod tests {
             let statement = match sql {
                 statement::BY_ID_STATEMENT => {
                     assert!(
-                        matches!(params.as_slice(), [SqlValue::Text(id)] if id == REQUEST_ID),
+                        matches!(<[SqlValue; 1]>::try_from(params), Ok([SqlValue::Text(id)]) if id == REQUEST_ID),
                         "by_id must bind the request ID as its only parameter"
                     );
                     Statement::ById
