@@ -1976,6 +1976,8 @@ fn inventory_posting_contracts_require_occurred_at() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()> {
+    use sqlx::Column as _;
+
     const PAGE_SIZE: i32 = 100;
 
     let server = start_postgres().await?;
@@ -2096,7 +2098,7 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
         "SELECT id, code, name FROM inv.inventory_status WHERE code = 'active'",
     ).fetch_one(&mut reader).await?;
     let output = package_output(&output, &built.package.id);
-    let read_sql = |name: &str| -> anyhow::Result<String> {
+    let read_sql = |name: &str, statement_name: Option<&str>| -> anyhow::Result<String> {
         let operation = &operations
             .get(name)
             .with_context(|| format!("missing {name}"))?
@@ -2104,7 +2106,7 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
         let statement = operation
             .statements
             .iter()
-            .find(|statement| name != "inventory.current" || statement.name == "current")
+            .find(|statement| statement_name.is_none_or(|name| statement.name == name))
             .with_context(|| format!("missing read statement for {name}"))?;
         let path = Path::new(&statement.path);
         Ok(fs::read_to_string(
@@ -2113,14 +2115,14 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
     };
 
     let get = format!("inventory.{}", CrudAction::Get.as_str());
-    let id: String = sqlx::query(AssertSqlSafe(read_sql(&get)?))
+    let id: String = sqlx::query(AssertSqlSafe(read_sql(&get, None)?))
         .bind("A2-active")
         .fetch_one(&mut reader)
         .await?
         .try_get("id")?;
     assert_eq!(id, "A2-active");
     let query = format!("inventory.{}", CrudAction::Query.as_str());
-    let ids = sqlx::query(AssertSqlSafe(read_sql(&query)?))
+    let ids = sqlx::query(AssertSqlSafe(read_sql(&query, None)?))
         .bind(None::<DateTime<Utc>>)
         .bind(None::<String>)
         .bind(i64::from(PAGE_SIZE))
@@ -2131,7 +2133,7 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
         .collect::<Result<Vec<_>, _>>()?;
     assert!(ids.contains(&id));
 
-    let current = read_sql("inventory.current")?;
+    let current = read_sql("inventory.current", Some("current"))?;
     let row = sqlx::query(AssertSqlSafe(current.as_str()))
         .bind(&id)
         .bind(None::<Uuid>)
@@ -2160,6 +2162,13 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
     assert_eq!(row.try_get::<Option<Uuid>, _>("item_revision_id?")?, None);
     assert_eq!(row.try_get::<Option<String>, _>("item_revision?")?, None);
     assert!(row.try_get::<bool, _>("available!")?);
+
+    let by_id = read_sql("inventory.current", Some("by_id"))?;
+    let unknown = sqlx::query(AssertSqlSafe(by_id.as_str()))
+        .bind(format!("{id}-absent"))
+        .fetch_optional(&mut reader)
+        .await?;
+    assert!(unknown.is_none(), "an unknown ID returned a row");
 
     let missing = Some(Uuid::nil());
     for (item, facility, location, status) in [
@@ -2206,6 +2215,25 @@ async fn inventory_package_builds_and_reads_current_stock() -> anyhow::Result<()
     let revised = first_page.first().context("empty first page")?;
     assert_eq!(revised.try_get::<Option<Uuid>, _>("item_revision_id?")?, Some(revision_id));
     assert_eq!(revised.try_get::<Option<String>, _>("item_revision?")?, Some(revision));
+
+    for listed in [&row, revised] {
+        let by_id_rows = sqlx::query(AssertSqlSafe(by_id.as_str()))
+            .bind(listed.try_get::<&str, _>("id!")?)
+            .fetch_all(&mut reader)
+            .await?;
+        let [by_id_row] = by_id_rows.as_slice() else {
+            anyhow::bail!("an existing ID must return one row");
+        };
+        assert_eq!(by_id_row.columns().len(), listed.columns().len());
+        for (actual, expected) in by_id_row.columns().iter().zip(listed.columns()) {
+            assert_eq!(actual.name(), expected.name());
+            assert_eq!(actual.type_info(), expected.type_info());
+            let column = expected.name();
+            let actual = by_id_row.try_get_raw(actual.ordinal())?;
+            let expected = listed.try_get_raw(expected.ordinal())?;
+            assert!(actual.as_bytes().ok() == expected.as_bytes().ok(), "column {column} differs");
+        }
+    }
 
     let cursor = first_page.last().context("empty first page")?.try_get("cursor!")?;
     let second_page = current_page(Some(cursor))
