@@ -680,11 +680,14 @@ mod tests {
         .execute(&mut *seed)
         .await?;
         sqlx::query(
-            "INSERT INTO platform.number_sequence (app, name, pattern)
-             VALUES ($1, 'purchase_order', $2)",
+            "INSERT INTO platform.number_sequence (app, name, pattern, pattern_parts)
+             VALUES ($1, 'purchase_order', $2, $3)",
         )
         .bind(config.app.as_str())
         .bind(START_PATTERN)
+        .bind(wamn_number_pattern::postgres_parts(
+            &wamn_number_pattern::parse(START_PATTERN)?,
+        ))
         .execute(&mut *seed)
         .await?;
         seed.commit().await?;
@@ -948,6 +951,16 @@ mod tests {
         previous_reader.commit().await?;
         let restored = set("restore-gapless", "purchase_order", gapless_pattern).await?;
         assert_eq!(restored[0]["value"]["pattern"], gapless_pattern);
+        let mut read = guest.begin().await?;
+        wamn_postgres::bind_transaction_identity(
+            &mut read, &actor, "", config.app.as_str(), None, None,
+        )
+        .await?;
+        let number: String = sqlx::query_scalar("SELECT platform.peek_number('purchase_order')")
+            .fetch_one(&mut *read)
+            .await?;
+        assert_eq!(number, "PO-1");
+        read.rollback().await?;
         Ok(())
     }
 

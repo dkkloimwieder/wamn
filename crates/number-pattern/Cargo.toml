@@ -1,9 +1,12 @@
 [package]
 name = "wamn-number-pattern"
-description = "The one parser of document-number patterns, shared by the generator and the guest SQL renderer."
+description = "Parse document-number patterns for validation and PostgreSQL rendering."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

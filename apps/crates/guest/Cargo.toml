@@ -2,11 +2,10 @@
 name = "wamn-guest"
 version.workspace = true
 edition.workspace = true
-description = "Operation SQL access and guest document numbering"
+description = "Operation SQL access and document numbering"
 license = "Apache-2.0"
 
 [dependencies]
-wamn-number-pattern = { workspace = true }
 wit-bindgen = { workspace = true }
 wamn-scalar = { workspace = true }
 wamn-digest = { workspace = true }

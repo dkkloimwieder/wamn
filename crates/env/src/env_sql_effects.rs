@@ -365,23 +365,59 @@ pub(crate) async fn create_number_sequences(
     )
     .await?;
     for sequence in sequences {
+        let pattern = parse_number_pattern(&sequence.pattern)?;
         let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
-            "INSERT INTO platform.number_sequence (app, name, pattern) \
-             VALUES ($1, $2, $3) ON CONFLICT (app, name) DO NOTHING RETURNING id",
+            "INSERT INTO platform.number_sequence (app, name, pattern, pattern_parts) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (app, name) DO NOTHING RETURNING id",
         )
         .bind(sequence.app.as_str())
         .bind(&sequence.name)
         .bind(&sequence.pattern)
+        .bind(wamn_number_pattern::postgres_parts(&pattern))
         .fetch_optional(&mut *transaction)
         .await
         .context("create number sequence")?;
         if let Some(id) = inserted {
-            let pattern = parse_number_pattern(&sequence.pattern)?;
             let counters: Vec<_> = pattern.sequence_counters().collect();
             create_counter_objects(&mut transaction, id, &counters, false).await?;
         }
     }
     transaction.commit().await?;
+    Ok(())
+}
+
+/// Fill parsed parts under the exclusive lock held by project setup.
+pub(crate) async fn backfill_number_patterns(
+    project: &mut sqlx::PgConnection,
+) -> anyhow::Result<()> {
+    let patterns: Vec<(uuid::Uuid, String)> =
+        sqlx::query_as("SELECT id, pattern FROM platform.number_sequence")
+            .fetch_all(&mut *project)
+            .await?;
+    // This derived column does not change the pattern or its audit history.
+    sqlx::raw_sql(
+        "ALTER TABLE platform.number_sequence
+           DISABLE TRIGGER wamn_record_history_stamp,
+           DISABLE TRIGGER wamn_record_history_log",
+    )
+    .execute(&mut *project)
+    .await?;
+    for (id, source) in patterns {
+        let pattern = parse_number_pattern(&source)?;
+        sqlx::query("UPDATE platform.number_sequence SET pattern_parts = $2 WHERE id = $1")
+            .bind(id)
+            .bind(wamn_number_pattern::postgres_parts(&pattern))
+            .execute(&mut *project)
+            .await?;
+    }
+    sqlx::raw_sql(
+        "ALTER TABLE platform.number_sequence
+           ALTER COLUMN pattern_parts SET NOT NULL,
+           ENABLE TRIGGER wamn_record_history_stamp,
+           ENABLE TRIGGER wamn_record_history_log",
+    )
+    .execute(project)
+    .await?;
     Ok(())
 }
 

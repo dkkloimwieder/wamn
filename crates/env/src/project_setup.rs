@@ -182,6 +182,23 @@ pub(crate) async fn apply_project_grants(
             .await?;
         crate::env_sql_effects::move_number_counters(&mut tx).await?;
     }
+    let install_renderer: bool =
+        sqlx::query_scalar("SELECT to_regprocedure('platform.next_number(text,json)') IS NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if install_renderer {
+        sqlx::raw_sql(include_str!(
+            "../../../deploy/sql/project-number-patterns.sql"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        crate::env_sql_effects::backfill_number_patterns(&mut tx).await?;
+        sqlx::raw_sql(include_str!(
+            "../../../deploy/sql/project-number-rendering.sql"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::raw_sql(include_str!("../../../deploy/sql/project-grants.sql"))
         .execute(&mut *tx)
         .await?;

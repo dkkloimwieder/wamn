@@ -55,10 +55,13 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     )
     .await?;
     let mut seed = provisioning_transaction(&mut admin).await?;
+    let source = "PO-{seq:n}-{seq:batch,per=customer}";
     let sequence: Uuid = sqlx::query_scalar(
-        "INSERT INTO platform.number_sequence (app, name, pattern)
-         VALUES ('receiving', 'orders', 'PO-{seq:n}-{seq:batch,per=customer}') RETURNING id",
+        "INSERT INTO platform.number_sequence (app, name, pattern, pattern_parts)
+         VALUES ('receiving', 'orders', $1, $2::text::jsonb) RETURNING id",
     )
+    .bind(source)
+    .bind(wamn_number_pattern::postgres_parts(&wamn_number_pattern::parse(source)?).to_string())
     .fetch_one(&mut *seed)
     .await?;
     seed.commit().await?;
@@ -108,16 +111,27 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
         assert_eq!(common::sqlstate(&error).as_deref(), Some(sqlstate));
         transaction.rollback().await?;
     }
+    let proposed = "ORDER-{seq:n}-{seq:batch,per=customer}";
+    let proposed_parts =
+        wamn_number_pattern::postgres_parts(&wamn_number_pattern::parse(proposed)?).to_string();
     for (statement, required, other) in [
         (
             "SELECT platform.set_pattern(
-                $1, 'ORDER-{seq:n}-{seq:batch,per=customer}', ARRAY['n'], ARRAY['batch']
+                $1, $2, $3::text::jsonb, ARRAY['n'], ARRAY['batch']
              )",
             pattern,
             counter,
         ),
         ("SELECT platform.set_counter($1, 'n', '', 7)", counter, pattern),
     ] {
+        let query = || {
+            let query = sqlx::query(statement).bind(sequence);
+            if required == pattern {
+                query.bind(proposed).bind(proposed_parts.as_str())
+            } else {
+                query
+            }
+        };
         for (app, bound) in [
             ("receiving", Some(other)),
             ("shipping", Some(required)),
@@ -128,8 +142,7 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
                 &mut transaction, &principal, "", app, bound, None,
             )
             .await?;
-            let error = sqlx::query(statement)
-                .bind(sequence)
+            let error = query()
                 .execute(&mut *transaction)
                 .await
                 .expect_err("the bound application and operation must both match");
@@ -142,8 +155,7 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
             &mut transaction, &principal, "", "receiving", Some(required), None,
         )
         .await?;
-        sqlx::query(statement)
-            .bind(sequence)
+        query()
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -170,7 +182,7 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     .bind(sequence)
     .fetch_one(&mut observer)
     .await?;
-    assert_eq!(pattern, "ORDER-{seq:n}-{seq:batch,per=customer}");
+    assert_eq!(pattern, proposed);
     assert_eq!(value, 7);
     assert_eq!(last_issued, None);
 

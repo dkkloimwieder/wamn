@@ -101,6 +101,10 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.connection_http` | `wamn.operation.http` | A guest's configured HTTP effect | `effect.operation`, `effect.outcome`, and the effect fields below |
 | `wamn.blobstore` | `wamn.operation.http` | A guest's object storage effect | `effect.operation`, `effect.outcome`, and the effect fields below |
 
+An authored or generated insert that calls `platform.next_number` uses its existing `wamn.postgres` span.
+A call through a guest numbering accessor uses one `wamn.postgres` span for `next_number` or `peek_number`.
+PostgreSQL reads the sequence, reads or advances counters, and formats the date inside that statement.
+
 The effect fields describe the project, component, and workflow context.
 They are `wamn.project_env_key`, `wamn.project`, `wamn.component`, `wamn.package_id`, `wamn.graph_id`, `wamn.graph_version`, `wamn.node_id`, `wamn.occurrence`, `wamn.component_digest`, `wamn.component_name`, `wamn.operation`, `wamn.run_id`, and `wamn.requirement`.
 The tracing layer also adds source location, thread, and timing attributes. The new spans carry no request payloads, credentials, SQL parameters, or row values.

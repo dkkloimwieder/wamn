@@ -500,7 +500,9 @@ The `number_counter.set` and `number_sequence.set` routes bind the requested app
 Other host routes, host queue transactions, and platform reads bind no application.
 
 An absent application binds an empty value, so a pooled connection keeps no earlier application.
-[Numbering](data-access.md#numbering) reads the host-bound application through `wamn_authority.current_app()` in the operation transaction.
+PostgreSQL renders [document numbers](data-access.md#numbering) for the application that `wamn_authority.current_app()` returns.
+An insert can take the number in its own statement.
+The guest accessors for taking or reading a number each use one statement in the operation transaction.
 
 A platform transaction that only reads binds no principal and no operation.
 Every host read still has its own identity row. There is no autocommit read path.

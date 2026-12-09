@@ -1,4 +1,4 @@
-//! SQL in the host operation transaction and document numbering in the guest.
+//! SQL in the host operation transaction and document numbering in PostgreSQL.
 
 #[expect(
     clippy::same_length_and_capacity,
@@ -242,7 +242,7 @@ async fn collect(
 }
 
 mod numbering;
-pub use numbering::{next_number, peek_number};
+pub use numbering::{next_number, number_keys, peek_number};
 
 /// Convert one generated accessor argument into the frozen WIT value vocabulary.
 pub fn into_sql_value(value: impl IntoSqlValue) -> SqlValue {

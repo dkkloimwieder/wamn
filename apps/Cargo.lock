@@ -1020,7 +1020,6 @@ dependencies = [
  "serde_json",
  "uuid",
  "wamn-digest",
- "wamn-number-pattern",
  "wamn-scalar",
  "wit-bindgen",
 ]
@@ -1058,10 +1057,6 @@ dependencies = [
  "jsonata-core",
  "serde_json",
 ]
-
-[[package]]
-name = "wamn-number-pattern"
-version = "0.1.0"
 
 [[package]]
 name = "wamn-package"

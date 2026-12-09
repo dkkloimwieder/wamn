@@ -1,10 +1,10 @@
 WITH header AS (
     INSERT INTO inv_trx (number, occurred_at, reason_id, memo)
-    VALUES ($1::text, $2::timestamptz, $3::integer, $4::text)
+    VALUES (platform.next_number('inv_trx'), $1::timestamptz, $2::integer, $3::text)
     RETURNING id, number
 ), prior AS MATERIALIZED (
     SELECT stock.id, stock.quantity, stock.location_id, stock.status_id, change.dst_location_id
-    FROM jsonb_to_recordset($5::jsonb) AS change(inventory_id text, dst_location_id uuid)
+    FROM jsonb_to_recordset($4::jsonb) AS change(inventory_id text, dst_location_id uuid)
     JOIN inventory AS stock ON stock.id = change.inventory_id
 ), changed AS (
     UPDATE inventory AS stock

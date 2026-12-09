@@ -10,7 +10,7 @@ manifest.Package {
         base_fixture = {
             package = "platform_fixture"
             version = "2.2.0"
-            digest = "sha256:a65a40dd4d9bee0144a7965c7b49393c03f40ad06cff016aaebb42693205e66c"
+            digest = "sha256:3494a64550b486fa9770f256c766916099344b9b8c034d67c3a6d9e28acbb08e"
             operations = ["widget.archive"]
         }
     }

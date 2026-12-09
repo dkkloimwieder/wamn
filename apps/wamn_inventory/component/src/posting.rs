@@ -44,13 +44,12 @@ pub(super) fn posting_statement_error(error: &StatementError, operation: &str) -
 
 // The bindings have separate request, statement and result types for each route.
 macro_rules! posting_operation {
-    ($module:ident, $interface:ident, $name:literal, $request:ident, $result:ident, $error:ident, $plan:item $(, $inventory_number:ident)?) => {
+    ($module:ident, $interface:ident, $name:literal, $request:ident, $result:ident, $error:ident, $plan:item) => {
         mod $module {
             use wamn_guest::data_access::error::Error;
             use wamn_guest::postgres_statements::{StatementError, TimestampTz, Transaction};
 
             use crate::exports::wamn_inventory::inventory::$interface as contract;
-            use crate::generated::data::sequences::inv_trx;
 
             mod statement {
                 include!(concat!(
@@ -93,18 +92,12 @@ macro_rules! posting_operation {
                     }));
                 }
                 let changes = plan.changes.ok_or(contract::$error::InternalError)?;
-                let number = inv_trx::next().await.map_err(statement_error)?;
-                $(let $inventory_number = crate::generated::data::sequences::inventory::next()
-                    .await
-                    .map_err(statement_error)?;)?
                 let mut posted = statement::post(
                     transaction,
-                    number,
                     TimestampTz(request.occurred_at),
                     request.reason_id,
                     request.memo,
                     changes,
-                    $($inventory_number,)?
                 )
                 .await
                 .map_err(statement_error)?
@@ -221,8 +214,7 @@ posting_operation!(
                 statement_error(error)
             }
         })
-    },
-    inventory_number
+    }
 );
 
 fn validate_merge_selector<'a>(

@@ -6,7 +6,7 @@ _stamp_columns = ["created_at", "created_by", "updated_at", "updated_by"]
 _actor_fields = {created_by = {role = "actor"}, updated_by = {role = "actor"}}
 
 manifest.Package {
-    package = {id = _package_id, version = "0.4.0"}
+    package = {id = _package_id, version = "0.5.0"}
     client_package = {name = "wamn-inventory"}
     sequences = {
         inventory = {pattern = "INV{seq:n,width=6}"}
@@ -253,11 +253,11 @@ manifest.Package {
                 }
             }
             statements = {
-                add_header = {fetch = "optional_one", binds = ["transaction_number", "occurred_at", "reason_id", "memo"]}
+                add_header = {fetch = "optional_one", binds = ["occurred_at", "reason_id", "memo"]}
                 add_line = {
                     fetch = "one"
                     binds = [
-                        "inventory_number", "item_id", "item_revision_id", "location_id", "type_id",
+                        "item_id", "item_revision_id", "location_id", "type_id",
                         "status_id", "quantity", "transaction_id", "line_number",
                     ]
                 }
@@ -281,7 +281,7 @@ manifest.Package {
                 plan = {fetch = "one", binds = ["requested_lines", "reason_id"]}
                 post = {
                     fetch = "bounded_list"
-                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                    binds = ["occurred_at", "reason_id", "memo", "changes"]
                 }
             }
         }
@@ -304,7 +304,7 @@ manifest.Package {
                 plan = {fetch = "one", binds = ["requested_lines", "reason_id"]}
                 post = {
                     fetch = "bounded_list"
-                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                    binds = ["occurred_at", "reason_id", "memo", "changes"]
                 }
             }
         }
@@ -327,7 +327,7 @@ manifest.Package {
                 plan = {fetch = "one", binds = ["requested_lines", "reason_id"]}
                 post = {
                     fetch = "bounded_list"
-                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                    binds = ["occurred_at", "reason_id", "memo", "changes"]
                 }
             }
         }
@@ -348,7 +348,7 @@ manifest.Package {
                 plan = {fetch = "one", binds = ["inventory_id", "expected_row_version", "split_quantity", "reason_id"]}
                 post = {
                     fetch = "bounded_list"
-                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes", "inventory_number"]
+                    binds = ["occurred_at", "reason_id", "memo", "changes"]
                 }
             }
         }
@@ -371,7 +371,7 @@ manifest.Package {
                 plan = {fetch = "one", binds = ["requested_lines", "reason_id", "dst_inventory_id"]}
                 post = {
                     fetch = "bounded_list"
-                    binds = ["transaction_number", "occurred_at", "reason_id", "memo", "changes"]
+                    binds = ["occurred_at", "reason_id", "memo", "changes"]
                 }
             }
         }

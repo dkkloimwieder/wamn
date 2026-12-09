@@ -157,6 +157,12 @@ pub(crate) async fn migrate(
         // Platform helpers precede generated SQL in every verification database.
         install_history_helpers(&client).await?;
         register_verification_principal(&client).await?;
+        sqlx::raw_sql(include_str!(
+            "../../../deploy/sql/project-number-rendering.sql"
+        ))
+        .execute(&client)
+        .await
+        .context("install project numbering functions")?;
         for (index, directory) in directories.iter().enumerate() {
             let mut migrator = migrator(directory).await?;
             migrator.dangerous_set_table_name(verification_migration_table(index));

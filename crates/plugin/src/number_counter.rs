@@ -325,7 +325,13 @@ async fn write_number(
                 .collect();
             let changed = transaction
                 .session
-                .set_pattern(&sequence, &pattern.pattern, &sequence_counters, &row_counters)
+                .set_pattern(
+                    &sequence,
+                    &pattern.pattern,
+                    wamn_number_pattern::postgres_parts(&proposed),
+                    &sequence_counters,
+                    &row_counters,
+                )
                 .await
                 .map_err(write_error)?;
             if !changed {

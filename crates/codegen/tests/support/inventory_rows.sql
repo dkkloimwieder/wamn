@@ -18,7 +18,8 @@ DECLARE
     item_key uuid := '00000000-0000-7000-8000-000000000004';
     stamp timestamptz := transaction_timestamp();
 BEGIN
-    INSERT INTO platform."user" (id) VALUES (fixture_id);
+    INSERT INTO platform."user" (id) SELECT fixture_id
+    WHERE NOT EXISTS (SELECT FROM platform."user" WHERE id = fixture_id);
     INSERT INTO inv.unit_of_measure_type (id, code, name, created_at, created_by, updated_at, updated_by)
     VALUES (fixture_id, 'a1', 'Test', stamp, fixture_id, stamp, fixture_id);
     INSERT INTO inv.unit_of_measure

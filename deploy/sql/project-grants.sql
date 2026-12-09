@@ -36,10 +36,11 @@ GRANT SELECT ON platform.external_system, platform.connection TO wamn_app;
 GRANT SELECT ON platform.file, platform.number_sequence, platform.number_counter TO wamn_app;
 
 -- The app role writes counters and patterns through these functions.
+GRANT EXECUTE ON FUNCTION platform.next_number(text, json), platform.peek_number(text, json) TO wamn_app;
 GRANT EXECUTE ON FUNCTION platform.bump_counter(uuid, text, text) TO wamn_app;
 GRANT EXECUTE ON FUNCTION platform.assign_counter(uuid, text, text) TO wamn_app;
 GRANT EXECUTE ON FUNCTION platform.set_counter(uuid, text, text, bigint) TO wamn_app;
-GRANT EXECUTE ON FUNCTION platform.set_pattern(uuid, text, text[], text[]) TO wamn_app;
+GRANT EXECUTE ON FUNCTION platform.set_pattern(uuid, text, jsonb, text[], text[]) TO wamn_app;
 GRANT EXECUTE ON FUNCTION platform.number_counter_progress(name) TO wamn_app, pg_read_all_data;
 GRANT EXECUTE ON FUNCTION platform.number_counter_patterns(uuid) TO wamn_app;
 

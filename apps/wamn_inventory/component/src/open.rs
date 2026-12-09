@@ -2,7 +2,6 @@ use wamn_guest::data_access::error::Error;
 use wamn_guest::postgres_statements::{Numeric, StatementError, TimestampTz, Transaction, Uuid};
 
 use crate::exports::wamn_inventory::inventory::open as contract;
-use crate::generated::data::sequences::{inv_trx, inventory};
 
 mod statement {
     include!(concat!(
@@ -45,12 +44,8 @@ async fn post(
     request: contract::OpenRequest,
 ) -> Result<contract::OpenResult, Error> {
     crate::posting::validate_text(request.memo.as_deref(), [])?;
-    let number = inv_trx::next()
-        .await
-        .map_err(|error| statement_error(&error))?;
     let header = statement::add_header(
         transaction,
-        number,
         TimestampTz(request.occurred_at),
         request.reason_id,
         request.memo,
@@ -61,12 +56,12 @@ async fn post(
 
     let mut opened = Vec::with_capacity(request.line.len());
     for (line_number, line) in (1..).zip(request.line) {
-        let number = inventory::next()
-            .await
-            .map_err(|error| statement_error(&error))?;
+        crate::quantity::validate(
+            std::iter::once(line.quantity.as_str()),
+            "value.line[].quantity",
+        )?;
         let row = statement::add_line(
             transaction,
-            number,
             Uuid(line.item_id),
             line.item_revision_id.map(Uuid),
             Uuid(line.location_id),
@@ -77,14 +72,7 @@ async fn post(
             line_number,
         )
         .await
-        .map_err(|error| {
-            // Quantity is the only numeric input to add_line.
-            if matches!(error.sqlstate(), Some("22003" | "22P02")) {
-                Error::invalid("value.line[].quantity")
-            } else {
-                statement_error(&error)
-            }
-        })?;
+        .map_err(|error| statement_error(&error))?;
         opened.push(opened_inventory(row)?);
     }
 

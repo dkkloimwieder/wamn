@@ -312,7 +312,7 @@ fn create_accessor(
     for field in &operation.writable_fields {
         binds.push(bind_for_column(shape.column(field)?, field, false));
     }
-    // The numbered field binds the text guest numbering SQL returned.
+    // The numbered field binds its JSON keys as text.
     if let Some((field, _)) = model.number_field() {
         binds.push(accessor_bind(field, SqlValueType::Text, false));
     }

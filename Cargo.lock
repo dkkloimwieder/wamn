@@ -6795,6 +6795,7 @@ dependencies = [
  "tokio",
  "url",
  "wamn-identity-protocol",
+ "wamn-number-pattern",
  "wamn-platform-install",
  "wamn-postgres",
  "wamn-principal",
@@ -6811,7 +6812,6 @@ dependencies = [
  "serde_json",
  "uuid",
  "wamn-digest",
- "wamn-number-pattern",
  "wamn-scalar",
  "wit-bindgen 0.62.0",
 ]
@@ -6850,6 +6850,7 @@ dependencies = [
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-key",
+ "wamn-number-pattern",
  "wamn-observability",
  "wamn-oci-reference",
  "wamn-package",
@@ -7155,6 +7156,9 @@ dependencies = [
 [[package]]
 name = "wamn-number-pattern"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "wamn-observability"

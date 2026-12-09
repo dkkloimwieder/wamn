@@ -37,6 +37,7 @@ interface issue {
 
   record issue-result {
     records: s64,
+    bare-before: option<string>,
     bare: string,
     bare-peek: string,
     gapless: string,

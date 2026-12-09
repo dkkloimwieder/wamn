@@ -51,6 +51,7 @@ fn main() {
         "../identity-protocol/src",
         "../../deploy/sql/record-history.sql",
         "../../deploy/sql/record-history-app-grants.sql",
+        "../../deploy/sql/project-number-rendering.sql",
     ] {
         println!("cargo:rerun-if-changed={input}");
         hash_path(Path::new(input), &mut hash);

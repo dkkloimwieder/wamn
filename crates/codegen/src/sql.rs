@@ -52,7 +52,7 @@ pub(crate) fn get(table: &Table, key: KeyType, tombstoned: bool) -> String {
 
 /// Insert the row and return it, including any database-generated key.
 ///
-/// A numbered field binds last as text. The SQL casts it to the column type.
+/// A numbered field takes a number using the final bind, a JSON object of keys.
 /// An actor field reads `wamn_authority.current_principal_id()`.
 pub(crate) fn create(
     validated: &ValidatedModel<'_>,
@@ -72,8 +72,9 @@ pub(crate) fn create(
             Ok(format!("${}::{}", index + 1, postgres_type(ty)))
         })
         .collect::<Result<Vec<_>, GenerateError>>()?;
-    if let Some((field, _)) = model.number_field() {
-        let bind = format!("${}::text", values.len() + 1);
+    if let Some((field, sequence)) = model.number_field() {
+        let sequence = postgres_protocol::escape::escape_literal(sequence.as_str());
+        let bind = format!("platform.next_number({sequence}, ${}::text::json)", values.len() + 1);
         values.push(match validated.column(field)?.column_type() {
             SqlValueType::Text => bind,
             ty => format!("{bind}::{}", postgres_type(ty)),

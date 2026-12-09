@@ -6,6 +6,8 @@
 
 use std::fmt::Write as _;
 
+use sqlx::Connection as _;
+
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_postgres::transaction_identity_sql;
 use wamn_test_infrastructure::identity;
@@ -19,34 +21,57 @@ const SEQUENCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 /// The application that owns [`SEQUENCE`].
 const APP: &str = "receiving";
 
-/// Seed the project as its database owner and return the App login name.
-fn prelude() -> (&'static str, String) {
-    let app_generation = WorkloadRoleFamily::App.login_name();
+async fn seed_authority_fixture(connection: &mut sqlx::PgConnection) -> anyhow::Result<()> {
     let migration_login = WorkloadRoleFamily::Migration.login_name();
-    let mut script = format!("SET ROLE {migration_login};\n");
-    let bind = transaction_identity_sql(
-        &U1.parse().unwrap(),
+    let user = U1.parse()?;
+    let mut transaction = connection.begin().await?;
+    wamn_test_infrastructure::database::execute(
+        &mut transaction,
+        &format!("SET LOCAL ROLE {migration_login}"),
+    )
+    .await?;
+    wamn_postgres::bind_transaction_identity(
+        &mut transaction,
+        &user,
         "",
         "fixture",
         Some("admin:seed-authority-fixture"),
         None,
-    );
-    writeln!(
-        script,
-        r#"
-BEGIN;
-{bind};
-INSERT INTO platform."user" (id, issuer, sub, type, email)
-  VALUES ('{U1}','https://fixture.example','{U1}','user','u1@t1');
-INSERT INTO platform.role (name) VALUES ('admin'),('auditor');
-INSERT INTO platform.user_role (user_id, role_name) VALUES ('{U1}','admin');
-INSERT INTO platform.permission (role_name, permission) VALUES ('auditor','platform-fixture:widget/get');
-INSERT INTO platform.number_sequence (id, app, name, pattern) VALUES
-  ('{SEQUENCE}','{APP}','purchase_order','P-{{seq:po,width=8}}');
-COMMIT;"#
     )
-    .expect("writing to a String cannot fail");
-    (app_generation, script)
+    .await?;
+    let user = uuid::Uuid::from(user);
+    sqlx::query(
+        r#"INSERT INTO platform."user" (id, issuer, sub, type, email)
+           VALUES ($1, 'https://fixture.example', $1::uuid::text, 'user', 'u1@t1')"#,
+    )
+    .bind(user)
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::raw_sql(
+        "INSERT INTO platform.role (name) VALUES ('admin'), ('auditor');
+         INSERT INTO platform.permission (role_name, permission)
+         VALUES ('auditor', 'platform-fixture:widget/get');",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query("INSERT INTO platform.user_role (user_id, role_name) VALUES ($1, 'admin')")
+        .bind(user)
+        .execute(&mut *transaction)
+        .await?;
+    let pattern = "P-{seq:po,width=8}";
+    let parts = wamn_number_pattern::postgres_parts(&wamn_number_pattern::parse(pattern)?);
+    sqlx::query(
+        "INSERT INTO platform.number_sequence (id, app, name, pattern, pattern_parts)
+         VALUES ($1, $2, 'purchase_order', $3, $4)",
+    )
+    .bind(SEQUENCE.parse::<uuid::Uuid>()?)
+    .bind(APP)
+    .bind(pattern)
+    .bind(parts)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 /// The relations the trust chain resolves `app.user_id` / `app.role` from, the
@@ -66,7 +91,11 @@ async fn author_sql_cannot_write_the_relations_that_authorize_it() {
         .unwrap();
     let url = identity::project(&postgres, "project_authority").await;
 
-    let (app_generation, mut script) = prelude();
+    let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
+    seed_authority_fixture(&mut connection).await.unwrap();
+    let app_generation = WorkloadRoleFamily::App.login_name();
+    let migration_login = WorkloadRoleFamily::Migration.login_name();
+    let mut script = format!("SET ROLE {migration_login};\n");
     let bind = transaction_identity_sql(
         &U1.parse().unwrap(),
         "",
@@ -145,7 +174,6 @@ END $$;
 ROLLBACK;"#
     )
     .expect("writing to a String cannot fail");
-    let mut connection = wamn_postgres::connect(url.as_str()).await.unwrap();
     wamn_test_infrastructure::database::execute(&mut connection, &script)
         .await
         .unwrap();

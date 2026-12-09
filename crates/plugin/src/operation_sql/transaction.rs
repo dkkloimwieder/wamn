@@ -206,6 +206,7 @@ impl Transaction {
         &self,
         sequence: &str,
         pattern: &str,
+        parts: serde_json::Value,
         sequence_counters: &[&str],
         row_counters: &[&str],
     ) -> Result<bool, SqlError> {
@@ -215,7 +216,7 @@ impl Transaction {
                 let statement = sqlx::Executor::prepare(
                     &mut *raw,
                     sqlx::SqlSafeStr::into_sql_str(
-                        "SELECT platform.set_pattern($1::text::uuid, $2, $3, $4)",
+                        "SELECT platform.set_pattern($1::text::uuid, $2, $3, $4, $5)",
                     ),
                 )
                 .instrument(tracing::info_span!(
@@ -226,6 +227,7 @@ impl Transaction {
                     .query_scalar()
                     .bind(sequence)
                     .bind(pattern)
+                    .bind(parts)
                     .bind(sequence_counters)
                     .bind(row_counters)
                     .fetch_one(raw)
@@ -410,10 +412,15 @@ mod tests {
         let principal = identity::platform_principal_id(&mut admin, "wamn:provisioning").await?;
         let mut seed =
             wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+        let pattern = "PO-{seq:n}";
         let sequence: Uuid = sqlx::query_scalar(
-            "INSERT INTO platform.number_sequence (app, name, pattern)
-             VALUES ('receiving', 'orders', 'PO-{seq:n}') RETURNING id",
+            "INSERT INTO platform.number_sequence (app, name, pattern, pattern_parts)
+             VALUES ('receiving', 'orders', $1, $2) RETURNING id",
         )
+        .bind(pattern)
+        .bind(wamn_number_pattern::postgres_parts(
+            &wamn_number_pattern::parse(pattern)?,
+        ))
         .fetch_one(&mut *seed)
         .await?;
         seed.commit().await?;
@@ -450,13 +457,16 @@ mod tests {
             Err(SqlError::QueryError((code, _))) if code == "WAMN2"
         ));
 
+        let proposed = "ORDER-{seq:n}";
+        let parts = wamn_number_pattern::postgres_parts(&wamn_number_pattern::parse(proposed)?);
         let change = transaction
             .query(
                 execution,
-                "SELECT platform.set_pattern($1::text::uuid, $2, ARRAY['n'], ARRAY[]::text[])".into(),
+                "SELECT platform.set_pattern($1::text::uuid, $2, $3::text::jsonb, ARRAY['n'], ARRAY[]::text[])".into(),
                 vec![
                     SqlValue::Text(sequence.to_string()),
-                    SqlValue::Text("ORDER-{seq:n}".into()),
+                    SqlValue::Text(proposed.into()),
+                    SqlValue::Text(parts.to_string()),
                 ],
                 tracing::Span::none(),
             )
