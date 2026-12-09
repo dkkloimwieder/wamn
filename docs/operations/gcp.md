@@ -1614,3 +1614,32 @@ Rates are replies per second, and the other columns are milliseconds.
 
 `current.sql` still plans on every call, because PostgreSQL chooses a custom plan for it each time.
 The other statements mostly run a cached plan. Requests now wait first for one of the 16 guest-sql connections.
+
+#### Run 5 of 2026-12-09, a statement for reads by id and the written join order
+
+Run 5 used platform 0.1.149 and inventory 0.4.0 with `long.yaml` and `clients: 8`. Inventory 0.4.0 reads by id with `by_id.sql`, and its component keeps the written join order. The full report is [inventory-bench-report-2026-12-09-run5.md](inventory-bench-report-2026-12-09-run5.md).
+
+| Workers | Run 4 rate | Run 5 rate | Run 4 p50 | Run 5 p50 | Run 4 p95 | Run 5 p95 | Run 4 p99 | Run 5 p99 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 9.4 | 9.3 | 104.9 | 106.2 | 116.6 | 123.3 | 139.1 | 235.1 |
+| 8 | 76.9 | 86.6 | 99.2 | 89.6 | 135.9 | 118.0 | 159.4 | 164.9 |
+| 16 | 106.5 | 139.1 | 139.8 | 108.1 | 217.7 | 170.7 | 268.5 | 228.7 |
+| 32 | 119.2 | 172.7 | 256.8 | 182.2 | 348.2 | 276.8 | 413.8 | 323.1 |
+| 64 | 121.9 | 176.6 | 510.7 | 348.5 | 640.3 | 498.9 | 688.7 | 575.3 |
+| 128 | 108.8 | 165.1 | 1144.7 | 762.4 | 1362.8 | 942.0 | 1529.0 | 1047.7 |
+
+Rates are replies per second, and the other columns are milliseconds.
+
+| | Run 4 | Run 5 |
+|---|---|---|
+| Database round trips per read | 5 | 5 |
+| Database round trips per write | 11 | 11 |
+| Statement of a read by id | `current.sql` | `by_id.sql` |
+| Plans against calls of that statement, whole run | plans on every call | 436 plans in 47 727 calls |
+| Its planning at 64 workers, ms per call | 68.9 | 0.095 |
+| Guest statements of a read at 64 workers, ms | 80.0 | 8.7 |
+| Guest-sql connection wait at 64 workers, ms | 262 to 265 | 208 to 209 |
+| Database CPU per reply at the 64-worker hold, ms | 12.1 | 8.3 |
+| Refusals, unknown results, transport errors | 0, 0, 0 | 0, 0, 0 |
+
+A read by id now plans only on the first calls of a connection. Requests still wait first for one of the 16 guest-sql connections.
