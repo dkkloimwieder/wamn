@@ -47,7 +47,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     let declared: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "dev", "target": "cloud", "disposable": true,
         "readiness_budget_seconds": 321, "drain_bound_seconds": 432, "revocation_seconds": 30,
-        "connections": {"orders": {"version": 3}},
+        "guest_pool_size": 32, "connections": {"orders": {"version": 3}},
         "projects": [{
             "name": "billing",
             "database": {"instances": 2, "storage": "20Gi", "cpu": "1", "memory": "2Gi",
@@ -72,6 +72,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     reader.commit().await?;
     assert!(empty.projects.is_empty());
     assert_eq!(empty.target, declared.target);
+    assert_eq!(empty.guest_pool_size, wamn_postgres::default_guest_pool_size());
 
     let mut provision = provisioning_transaction(&mut worker).await?;
     for (project, instance) in [(&applied_project.name, "abcd1234"), (&recorded, "wxyz5678")] {
@@ -88,9 +89,15 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     };
     configuration::write_applied(&mut provision, &triple, Some(&applied)).await?;
     configuration::write_env(
-        &mut provision, &triple.org, &triple.env, declared.readiness_budget_seconds,
-        declared.drain_bound_seconds, declared.revocation_seconds,
-    ).await?;
+        &mut provision,
+        &triple.org,
+        &triple.env,
+        declared.readiness_budget_seconds,
+        declared.drain_bound_seconds,
+        declared.revocation_seconds,
+        declared.guest_pool_size,
+    )
+    .await?;
     let expected = serde_json::to_value(&declared)?;
     let project = declared.into_project(&triple.project)?;
     assert!(configuration::write(&mut provision, &project.configuration()).await?);

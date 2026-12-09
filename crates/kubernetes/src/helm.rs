@@ -365,13 +365,22 @@ pub(crate) async fn app_revision_manifest(
             .map(|latest| latest - 1)
             .context("Helm release has no previous revision")?
     };
-    let revision_arg = revision.to_string();
-    let arguments = ["get", "manifest", name, "--revision", &revision_arg].map(OsStr::new);
-    let output = output(&target_arguments(target, &namespace, &arguments)).await;
-    let manifest = manifest_stdout(output, &namespace, name, revision)?;
+    let manifest = revision_manifest(target, &namespace, name, revision).await?;
     require_app_service_route(&manifest, &target.namespace, name)
         .with_context(|| format!("application Helm revision {revision} cannot be restored"))?;
     Ok((revision, manifest))
+}
+
+async fn revision_manifest(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+    revision: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let revision_arg = revision.to_string();
+    let arguments = ["get", "manifest", name, "--revision", &revision_arg].map(OsStr::new);
+    let output = output(&target_arguments(target, namespace, &arguments)).await;
+    manifest_stdout(output, namespace, name, revision)
 }
 
 /// Install or upgrade one release, applying the values files in order.
@@ -497,7 +506,15 @@ async fn release_history(
     namespace: &str,
     name: &str,
 ) -> anyhow::Result<Vec<ReleaseStatus>> {
-    let output = run(&target_arguments(
+    decode_release_history(release_history_output(target, namespace, name).await?)
+}
+
+async fn release_history_output(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Output> {
+    output(&target_arguments(
         target,
         namespace,
         &[
@@ -507,8 +524,43 @@ async fn release_history(
             "json".as_ref(),
         ],
     ))
-    .await?;
-    serde_json::from_slice(&output).context("decode Helm history")
+    .await
+}
+
+fn decode_release_history(output: Output) -> anyhow::Result<Vec<ReleaseStatus>> {
+    serde_json::from_slice(&stdout(output, "helm")?).context("decode Helm history")
+}
+
+async fn project_release_history(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Vec<ReleaseStatus>> {
+    let output = release_history_output(target, namespace, name).await?;
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("release: not found")
+    {
+        return Ok(Vec::new());
+    }
+    decode_release_history(output)
+}
+
+fn has_deployed_revision(history: &[ReleaseStatus]) -> bool {
+    // An upgrade can supersede the old revision before recording the new one as deployed.
+    history
+        .iter()
+        .any(|entry| matches!(entry.status.as_str(), "deployed" | "superseded"))
+}
+
+/// Read whether Helm has a deployed revision for this project.
+pub async fn has_deployed_project_revision(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    Ok(has_deployed_revision(
+        &project_release_history(target, namespace, name).await?,
+    ))
 }
 
 async fn release_row(
@@ -553,6 +605,49 @@ pub async fn recover_pending(
         Some(Recovery::Uninstall) => uninstall(target, namespace, name, wait).await,
         Some(Recovery::Rollback) => rollback(target, namespace, name, None, wait).await,
         None => Ok(()),
+    }
+}
+
+/// Check the saved manifests before recovering a project release.
+///
+/// # Errors
+///
+/// Returns an error if the check refuses recovery or Helm cannot read or recover the release.
+pub async fn recover_project_pending(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+    check: impl AsyncFnOnce(bool, Option<(&[u8], &[u8])>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let history = project_release_history(target, namespace, name).await?;
+    let deployed = has_deployed_revision(&history);
+    let Some(latest) = history.iter().max_by_key(|entry| entry.revision) else {
+        return check(deployed, None).await;
+    };
+    match recovery(&latest.status) {
+        None => check(deployed, None).await,
+        Some(Recovery::Uninstall) => {
+            check(deployed, None).await?;
+            uninstall(target, namespace, name, Wait::None).await
+        }
+        Some(Recovery::Rollback) => {
+            let previous = latest
+                .revision
+                .checked_sub(1)
+                .filter(|revision| *revision > 0)
+                .context("pending project release has no previous revision")?;
+            let pending = revision_manifest(target, namespace, name, latest.revision).await?;
+            let manifest = revision_manifest(target, namespace, name, previous).await?;
+            check(deployed, Some((&pending, &manifest))).await?;
+            rollback(
+                target,
+                namespace,
+                name,
+                Some((previous, &manifest)),
+                Wait::None,
+            )
+            .await
+        }
     }
 }
 
@@ -795,5 +890,20 @@ mod tests {
         assert_eq!(recovery("pending-rollback"), Some(Recovery::Rollback));
         assert_eq!(recovery("deployed"), None);
         assert_eq!(recovery("failed"), None);
+    }
+
+    #[test]
+    fn interrupted_upgrade_preserves_evidence_of_deployment() -> anyhow::Result<()> {
+        let history = serde_json::from_value::<Vec<ReleaseStatus>>(json!([
+            {"revision": 1, "status": "superseded"},
+            {"revision": 2, "status": "pending-upgrade"}
+        ]))?;
+        assert!(has_deployed_revision(&history));
+
+        let first_install = serde_json::from_value::<Vec<ReleaseStatus>>(json!([
+            {"revision": 1, "status": "pending-install"}
+        ]))?;
+        assert!(!has_deployed_revision(&first_install));
+        Ok(())
     }
 }

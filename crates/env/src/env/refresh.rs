@@ -3,10 +3,7 @@
 use anyhow::Context as _;
 use serde_json::{Map, Value, json};
 use std::{cell::Cell, collections::BTreeSet};
-use wamn_kubernetes::{
-    deployment_components::PostgresSettings,
-    helm::{self, Wait},
-};
+use wamn_kubernetes::deployment_components::PostgresSettings;
 use wamn_platform_install::{
     env_install::record_applied_bundle,
     platform_event::{self, EventType, Outcome},
@@ -20,7 +17,8 @@ use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSu
 use super::{
     Platform, broker, chart_values, database,
     document::{Database, EnvDocument},
-    ensure as resources,
+    ensure as resources, lifecycle,
+    release::ProjectRelease,
 };
 use crate::{
     env_sql_effects,
@@ -110,7 +108,7 @@ pub(super) async fn run(
                 .context("environment refresh requires a chart selected by digest")?;
             let settings = platform.cluster.postgres_settings().await?;
             configure_broker(platform, lock, org, env).await?;
-            apply(platform, lock, org, env, &settings, None).await?;
+            apply(platform, lock, org, env, &settings, None, None).await?;
 
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction = provisioning_transaction(&mut connection).await?;
@@ -187,12 +185,34 @@ pub(super) async fn apply(
     env: &EnvName,
     settings: &PostgresSettings,
     drain_bound_seconds: Option<i32>,
+    requested: Option<(GuestPoolSize, &[ProjectRelease<'_>])>,
 ) -> anyhow::Result<()> {
-    for project in read_projects(lock, org, env, settings).await? {
+    let (pool, releases) = match requested {
+        Some(requested) => requested,
+        None => (
+            GuestPoolSize::deployed(env_sql_effects::guest_pool_size(lock, org, env).await?),
+            &[][..],
+        ),
+    };
+    for project in read_projects(lock, org, env, settings, pool).await? {
+        let connection;
+        let fresh_release;
+        let release = if let Some(existing) = releases.iter().find(|r| r.triple == &project.triple)
+        {
+            existing
+        } else {
+            connection = connection_for(
+                &project.triple,
+                &project.instance,
+                &platform.cluster.namespace,
+            );
+            fresh_release =
+                ProjectRelease::new(platform, &project.triple, &connection, pool.requested)?;
+            &fresh_release
+        };
         apply_project(
-            platform,
+            release,
             lock,
-            &project.triple,
             &project.instance,
             project.apply,
             project.apps.iter(),
@@ -203,8 +223,15 @@ pub(super) async fn apply(
     }
     let (projects, drain_bound_seconds) =
         read_host_projects(lock, org, env, drain_bound_seconds).await?;
-    let values =
-        resources::render_host_values(platform, org, env, &projects, drain_bound_seconds).await?;
+    let values = resources::render_host_values(
+        platform,
+        org,
+        env,
+        &projects,
+        drain_bound_seconds,
+        pool.requested,
+    )
+    .await?;
     super::release::upgrade_host(platform, org, env, &values).await
 }
 
@@ -229,6 +256,7 @@ pub(super) async fn read_projects<'a>(
     org: &OrgId,
     env: &EnvName,
     settings: &'a PostgresSettings,
+    pool: GuestPoolSize,
 ) -> anyhow::Result<Vec<RefreshProject<'a>>> {
     let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
     let mut projects = Vec::with_capacity(active.len());
@@ -242,7 +270,7 @@ pub(super) async fn read_projects<'a>(
                 database: applied.database,
                 postgres: settings,
                 schemas: applied.schemas,
-                credentials_ready: false,
+                pool,
             },
             apps,
         });
@@ -250,11 +278,30 @@ pub(super) async fn read_projects<'a>(
     Ok(projects)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GuestPoolSize {
+    pub requested: i32,
+    pub deployed: i32,
+}
+
+impl GuestPoolSize {
+    pub(super) fn deployed(size: i32) -> Self {
+        Self {
+            requested: size,
+            deployed: size,
+        }
+    }
+
+    pub(super) fn changed(self) -> bool {
+        self.requested != self.deployed
+    }
+}
+
 pub(super) struct ProjectApply<'a> {
     pub database: Database,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
-    pub credentials_ready: bool,
+    pub pool: GuestPoolSize,
 }
 
 impl ProjectApply<'_> {
@@ -269,32 +316,46 @@ impl ProjectApply<'_> {
 }
 
 pub(super) async fn apply_project<'a>(
-    platform: &Platform,
+    release: &ProjectRelease<'_>,
     lock: &LifecycleLock,
-    triple: &Triple,
     instance: &InstanceSuffix,
     project: ProjectApply<'_>,
     apps: impl Iterator<Item = &'a AppName>,
-    configure: Option<&EnvDocument>,
+    configure: Option<(&EnvDocument, Option<&AppName>)>,
 ) -> anyhow::Result<()> {
-    let connection = &connection_for(triple, instance, &platform.cluster.namespace);
+    let platform = release.platform;
+    let triple = release.triple;
+    let connection = release.connection;
     let owner = connection.to_json()?;
 
-    let credentials_ready = project.credentials_ready;
+    let pool = project.pool;
+    let selected = configure.map(|(_, app)| app);
+    release.recover(selected).await?;
+    release.require_current_runs_finished(selected).await?;
     let applied = project.with_reader_key(broker::configure_project(platform, triple).await?);
     let paused = env_sql_effects::capture_gap_open(lock, triple).await?;
-    let mut values =
-        chart_values::project_values(platform, triple, instance, connection, Some(&applied), apps)?;
+    let mut values = chart_values::project_values(
+        platform,
+        triple,
+        instance,
+        connection,
+        &applied,
+        pool.requested,
+        apps,
+    )?;
     values["cdcReader"]["pause"] = paused.into();
-    let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
-    let namespace = helm::org_release_namespace(&platform.cluster.namespace);
-    helm::recover_pending(&platform.cluster, &namespace, &release, Wait::None).await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
-    super::release::submit_project(platform, &namespace, &release, &values).await?;
+    release.require_current_runs_finished(None).await?;
+    release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
-    if !credentials_ready {
-        platform.prepare_database(connection).await?;
+    platform.prepare_database(connection).await?;
+    // A restart can close the probe connection while waiting for the new limits.
+    if pool.requested > pool.deployed {
+        release
+            .wait_for_limits(&owner)
+            .await
+            .with_context(|| format!("wait for PostgreSQL connection limits in {triple}"))?;
     }
 
     LifecycleLock::hold(
@@ -329,8 +390,8 @@ pub(super) async fn apply_project<'a>(
             if !applied.schemas.is_empty() && !paused {
                 platform.cluster.wait_reader_ready(triple).await?;
             }
-            if let Some(document) = configure {
-                super::lifecycle::save_project_configuration(
+            if let Some((document, _)) = configure {
+                lifecycle::save_project_configuration(
                     platform,
                     lock,
                     triple,

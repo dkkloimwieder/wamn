@@ -65,6 +65,9 @@ spec:
     parameters:
       max_slot_wal_keep_size: "1GB"
       max_connections: {{ required "cluster.maxConnections is required" .maxConnections | quote }}
+      {{- range $name, $count := .backendParameters }}
+      {{ $name }}: {{ $count | quote }}
+      {{- end }}
       pg_stat_statements.max: "10000"
       pg_stat_statements.track: "all"
       pg_stat_statements.track_planning: "on"

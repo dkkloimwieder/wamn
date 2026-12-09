@@ -43,10 +43,10 @@ mod host_project;
 mod pool;
 
 pub use checkout::CheckoutError;
-pub use host_project::HostProject;
+pub use host_project::{HostProject, default_guest_pool_size};
 pub use pool::{
-    ClassCredentials, CredentialProvider, Object, ProjectConfig, ProjectPool, ResolvedCredential,
-    StaticCredentialProvider, WamnPostgres, destroy_connection,
+    ClassCredentials, CredentialProvider, HOST_PLATFORM_POOL_MAX_SIZE, Object, ProjectConfig,
+    ProjectPool, ResolvedCredential, StaticCredentialProvider, WamnPostgres, destroy_connection,
 };
 
 mod registry;

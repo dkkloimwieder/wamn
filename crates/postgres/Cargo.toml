@@ -23,6 +23,7 @@ serde_json.workspace = true
 sqlx = { workspace = true, features = ["migrate", "postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid", "json"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 wamn-test-infrastructure.workspace = true
 
 [lints]

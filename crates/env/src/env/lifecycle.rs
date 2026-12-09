@@ -2,7 +2,8 @@
 use super::{
     Platform,
     document::{EnvDocument, EnvFile},
-    refresh::{self, ProjectApply},
+    refresh::{self, GuestPoolSize, ProjectApply},
+    release::ProjectRelease,
 };
 use crate::env_sql_effects;
 use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
@@ -11,7 +12,9 @@ use serde_json::{Value, json};
 use wamn_kubernetes::deployment_components::PostgresSettings;
 use wamn_postgres::database::{ConnectionConfig, connection_for};
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
-use wamn_registry::{AppName, Triple, instance_suffix::InstanceSuffix, name};
+use wamn_registry::{
+    AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix, name,
+};
 
 pub(super) async fn configure(
     platform: &mut Platform,
@@ -23,6 +26,7 @@ pub(super) async fn configure(
     let readiness_budget_seconds = document.readiness_budget_seconds;
     let drain_bound_seconds = document.drain_bound_seconds;
     let revocation_seconds = document.revocation_seconds;
+    let requested_pool_size = document.guest_pool_size;
     let prod = document.prod;
     let disposable = document.disposable;
     let settings = platform.cluster.postgres_settings().await?;
@@ -34,6 +38,11 @@ pub(super) async fn configure(
         .first()
         .context("environment has no selected projects")?;
     let (org, env) = (&first.settings.org, &first.settings.env);
+    let pool = GuestPoolSize {
+        requested: requested_pool_size,
+        deployed: env_sql_effects::guest_pool_size(lock, org, env).await?,
+    };
+    validate_project_sizing(lock, org, env, &projects, pool).await?;
     let reserved = env_sql_effects::reserve(lock, &projects, prod, disposable).await?;
     refresh::configure_broker(platform, lock, org, env).await?;
     if projects.iter().any(|project| {
@@ -44,8 +53,19 @@ pub(super) async fn configure(
     }) {
         crate::platform_env::backup_fields(&settings)?;
     }
-    for (project, instance) in projects.iter().zip(reserved) {
-        configure_project(platform, project, app, &instance, &settings, lock)
+    let targets: Vec<_> = projects
+        .iter()
+        .zip(reserved)
+        .map(|(project, instance)| {
+            let triple = project.triple();
+            let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
+            (triple, instance, connection)
+        })
+        .collect();
+    let mut releases = Vec::with_capacity(targets.len());
+    for (project, (triple, instance, connection)) in projects.iter().zip(&targets) {
+        let release = ProjectRelease::new(platform, triple, connection, pool.requested)?;
+        configure_project(&release, project, app, instance, &settings, lock, pool)
             .await
             .with_context(|| {
                 format!(
@@ -53,8 +73,18 @@ pub(super) async fn configure(
                     project.settings.project
                 )
             })?;
+        releases.push(release);
     }
-    refresh::apply(platform, lock, org, env, &settings, Some(drain_bound_seconds)).await?;
+    refresh::apply(
+        platform,
+        lock,
+        org,
+        env,
+        &settings,
+        Some(drain_bound_seconds),
+        Some((pool, &releases)),
+    )
+    .await?;
 
     let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
     let mut transaction = provisioning_transaction(&mut connection).await?;
@@ -76,6 +106,7 @@ pub(super) async fn configure(
         readiness_budget_seconds,
         drain_bound_seconds,
         revocation_seconds,
+        pool.requested,
     )
     .await
     .context("save the applied environment settings")?;
@@ -85,40 +116,65 @@ pub(super) async fn configure(
         .context("commit the environment configuration")
 }
 
+pub(super) async fn validate_project_sizing(
+    lock: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+    selected: &[EnvDocument],
+    pool: GuestPoolSize,
+) -> anyhow::Result<()> {
+    if !pool.changed() {
+        return Ok(());
+    }
+    let check = |project: &ProjectId, memory: &str| {
+        crate::platform_env::require_guest_capacity(
+            project,
+            memory,
+            crate::platform_env::HOST_REPLICAS,
+            pool.requested,
+        )
+    };
+    for document in selected {
+        let database = document
+            .database
+            .as_ref()
+            .context("project database sizing is absent")?;
+        check(&document.settings.project, &database.memory)?;
+    }
+    let selected =
+        |project: &ProjectId| selected.iter().any(|doc| &doc.settings.project == project);
+    let (hosted, _) = env_sql_effects::host_projects(lock, org, env, None, None).await?;
+    let applied = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    for project in hosted.iter().filter(|project| !selected(project)) {
+        ensure!(
+            applied.iter().any(|(sized, _, _)| sized == project),
+            "project {org}/{env}/{project} has no saved database sizing. Include the project and its database sizing in env apply."
+        );
+    }
+    for (project, _, applied) in applied.iter().filter(|(project, _, _)| !selected(project)) {
+        check(project, &applied.database.memory)?;
+    }
+    Ok(())
+}
+
 async fn configure_project(
-    platform: &Platform,
+    release: &ProjectRelease<'_>,
     document: &EnvDocument,
     app: Option<&AppName>,
     instance: &InstanceSuffix,
     settings: &PostgresSettings,
     lock: &LifecycleLock,
+    pool: GuestPoolSize,
 ) -> anyhow::Result<()> {
-    let triple = &document.triple();
-    let configured = env_sql_effects::read_locked_configuration(lock, triple)
-        .await?
-        .is_some();
-    if configured {
-        let connection = connection_for(triple, instance, &platform.cluster.namespace);
-        let owner = connection.to_json()?;
-        platform.prepare_database(&connection).await?;
-        let unfinished =
-            env_sql_effects::unfinished_in_database(&owner, &connection.database, &triple.env, app)
-                .await?;
-        ensure!(
-            unfinished.is_empty(),
-            "{}",
-            super::drain::describe(&unfinished)
-        );
-    }
-    let (project, apps) = read_project(lock, document, triple, instance, settings, configured).await?;
+    let (project, apps) =
+        read_project(lock, document, release.triple, instance, settings, pool).await?;
     refresh::apply_project(
-        platform,
+        release,
         lock,
-        triple,
         instance,
         project,
         apps,
-        Some(document),
+        Some((document, app)),
     )
     .await
 }
@@ -129,8 +185,11 @@ pub(super) async fn read_project<'a>(
     triple: &Triple,
     instance: &InstanceSuffix,
     settings: &'a PostgresSettings,
-    configured: bool,
-) -> anyhow::Result<(ProjectApply<'a>, impl Iterator<Item = &'a AppName> + use<'a>)> {
+    pool: GuestPoolSize,
+) -> anyhow::Result<(
+    ProjectApply<'a>,
+    impl Iterator<Item = &'a AppName> + use<'a>,
+)> {
     let schemas = env_sql_effects::read_project_applied(lock, triple)
         .await?
         .filter(|(recorded, _)| recorded == instance)
@@ -143,7 +202,7 @@ pub(super) async fn read_project<'a>(
                 .context("project database sizing is absent")?,
             postgres: settings,
             schemas,
-            credentials_ready: configured,
+            pool,
         },
         document.apps.keys(),
     ))

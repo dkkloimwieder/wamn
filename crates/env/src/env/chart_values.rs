@@ -28,7 +28,8 @@ pub(super) fn project_values<'a>(
     triple: &Triple,
     instance: &InstanceSuffix,
     connection: &ConnectionConfig,
-    applied: Option<&AppliedProjectSettings>,
+    applied: &AppliedProjectSettings,
+    guest_pool_size: i32,
     apps: impl Iterator<Item = &'a AppName>,
 ) -> anyhow::Result<Value> {
     let image = platform
@@ -41,6 +42,7 @@ pub(super) fn project_values<'a>(
         instance,
         connection,
         applied,
+        guest_pool_size,
         apps,
         ReaderChart {
             image,
@@ -54,26 +56,29 @@ fn render_project_values<'a>(
     triple: &Triple,
     instance: &InstanceSuffix,
     connection: &ConnectionConfig,
-    applied: Option<&AppliedProjectSettings>,
+    applied: &AppliedProjectSettings,
+    guest_pool_size: i32,
     apps: impl Iterator<Item = &'a AppName>,
     reader: ReaderChart<'_>,
 ) -> anyhow::Result<Value> {
-    let mut values = if let Some(applied) = applied {
-        database_values(
-            connection,
-            1,
-            serde_json::to_value(&applied.database)?,
-            &applied.postgres,
-        )?
-    } else {
-        json!({"namespace": connection.credentials.namespace})
-    };
+    let mut values = database_values(
+        connection,
+        crate::platform_env::HOST_REPLICAS,
+        guest_pool_size,
+        &applied.database,
+        &applied.postgres,
+    )?;
     let cluster = name::project_cluster(&connection.database);
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
     set_operation_values(&mut values, triple, &cluster, &connection.database, apps)?;
-    let schemas = applied.map_or(&[][..], |settings| settings.schemas.as_slice());
-    values["publication"] =
-        publication_values(triple, instance, &cluster, &publication, schemas)["publication"].take();
+    values["publication"] = publication_values(
+        triple,
+        instance,
+        &cluster,
+        &publication,
+        &applied.schemas,
+    )["publication"]
+        .take();
     values["databaseConfig"] =
         workload::configuration_values(triple, instance, &workload::connections(connection)?)?;
     values["cdcReader"] = reader_values(
@@ -83,14 +88,17 @@ fn render_project_values<'a>(
         reader.nats_url,
         reader.registry_token_metadata,
     );
-    if let Some(applied) = applied {
-        values["cdcReader"]["natsPublicKey"] = json!(applied.nats_public_key);
-    }
+    values["cdcReader"]["natsPublicKey"] = json!(applied.nats_public_key);
     Ok(values)
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Select a retained database generation for deletion.
+pub fn delete_values(namespace: &str, cluster: &str, database: &str) -> Value {
+    json!({"namespace": namespace, "deleteData": {"database": database, "cluster": cluster}})
+}
 
 /// Set worker and control login values on the project release.
 ///

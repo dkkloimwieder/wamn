@@ -458,6 +458,7 @@ mod tests {
                 std::collections::BTreeMap::new(),
                 std::path::PathBuf::new(),
                 wamn_app::MAX_HOST_CALL_MS,
+                wamn_postgres::default_guest_pool_size(),
             )
             .unwrap(),
         );

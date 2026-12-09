@@ -33,6 +33,7 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
             &namespace,
             &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
             30,
+            32,
             json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}})
                 .as_object()
                 .context("test projects")?,
@@ -69,6 +70,7 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
                 .as_str()
                 .context("host settings JSON")?,
         )?;
+        assert_eq!(settings["guest_pool_size"], 32);
         let policy = objects.iter().find(|object| {
             object["kind"] == "NetworkPolicy" && object["metadata"]["name"] == policy_name
         });

@@ -132,13 +132,14 @@ The `env.configure` Job calls the same refresh code for NATS, projects, and the 
 Pass `env` as a JSON string in the query. Control reads the environment in the org that it serves.
 The response contains an array with one outcome.
 The successful outcome's `value` contains the same environment object that `env.configure` accepts in `document`.
-It contains `org`, `env`, `target`, `prod`, `disposable`, `readiness_budget_seconds`, `drain_bound_seconds`, `revocation_seconds`, and `projects`.
+It contains `org`, `env`, `target`, `prod`, `disposable`, `readiness_budget_seconds`, `drain_bound_seconds`, `revocation_seconds`, `guest_pool_size`, and `projects`.
+The default `guest_pool_size` is 16 connections per host replica to each project database.
 It also contains `connections` if the environment has connection pins.
 Each project contains `name`, `database`, `schema`, and `apps`. The `apps` map lists active applications.
 
 The route uses the same project selection as `configuration::active_applied`.
 It includes only active project deployments with applied configuration, in project name order.
-If an apply stopped before it saved a project's configuration, add that project to the document and apply again to finish it.
+If an apply stopped, include the project and all its applications in the next apply to finish it.
 If the environment has no active project deployments with applied configuration, the route returns `projects: []`.
 If `target_id` is `NULL`, the route uses the only active target. If zero or multiple targets are active, it returns `not_found` for `target`.
 If the environment does not exist, the route returns `env_not_found` for `env`.

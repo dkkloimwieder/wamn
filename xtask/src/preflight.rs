@@ -340,12 +340,6 @@ async fn render(
         .into_projects()
         .next()
         .context("the environment has one project")?;
-    let sizing = serde_json::to_value(
-        document
-            .database
-            .as_ref()
-            .context("project database sizing is absent")?,
-    )?;
     let triple = document.triple();
     let env_namespace = name::env_key(&triple.org, &triple.env);
     // Stand-in database settings. Provisioning reads the committed prod choice and quota.
@@ -428,6 +422,7 @@ async fn render(
         &env_namespace,
         host_image,
         document.drain_bound_seconds,
+        document.guest_pool_size,
         &serde_json::Map::from_iter([(
             project.to_string(),
             host::host_project_values(&triple, &connection)?,
@@ -461,7 +456,16 @@ async fn render(
     // lifecycle.rs::configure: the project release values.
     let cluster = name::project_cluster(&connection.database);
     let publication = name::cdc_object_name(org_id, project, env, &instance);
-    let mut project_values = platform_env::database_values(&connection, 1, sizing, &postgres)?;
+    let mut project_values = platform_env::database_values(
+        &connection,
+        platform_env::HOST_REPLICAS,
+        document.guest_pool_size,
+        document
+            .database
+            .as_ref()
+            .context("project database sizing is absent")?,
+        &postgres,
+    )?;
     wamn_env::env::chart_values::set_operation_values(
         &mut project_values,
         &triple,

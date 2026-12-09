@@ -90,7 +90,16 @@ pub(super) async fn read_host_values(
 ) -> anyhow::Result<Value> {
     let (projects, drain_bound_seconds) =
         read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
-    render_host_values(platform, org, env, &projects, drain_bound_seconds).await
+    let guest_pool_size = env_sql_effects::guest_pool_size(system, org, env).await?;
+    render_host_values(
+        platform,
+        org,
+        env,
+        &projects,
+        drain_bound_seconds,
+        guest_pool_size,
+    )
+    .await
 }
 
 pub(super) async fn read_host_projects(
@@ -120,6 +129,7 @@ pub(super) async fn render_host_values(
     env: &EnvName,
     projects: &Map<String, Value>,
     drain_bound_seconds: i32,
+    guest_pool_size: i32,
 ) -> anyhow::Result<Value> {
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
@@ -138,6 +148,7 @@ pub(super) async fn render_host_values(
         &platform.cluster.namespace,
         image,
         drain_bound_seconds,
+        guest_pool_size,
         projects,
         &platform.nats_url,
         &platform.identity_issuer,
@@ -189,6 +200,7 @@ pub fn host_values(
     namespace: &str,
     image: &str,
     drain_bound_seconds: i32,
+    guest_pool_size: i32,
     projects: &Map<String, Value>,
     nats_url: &str,
     identity_issuer: &str,
@@ -209,6 +221,8 @@ pub fn host_values(
         "serviceAccount":name::env_service_account(org, env),
         "image":image,
         "drainBoundSeconds":drain_bound_seconds,
+        "guestPoolSize":guest_pool_size,
+        "placement":{"replicas":crate::platform_env::HOST_REPLICAS},
         "projects":projects,
         "natsUrl":nats_url,
         "identityIssuer":identity_issuer,

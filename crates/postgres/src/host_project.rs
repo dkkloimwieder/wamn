@@ -4,9 +4,8 @@ use crate::{
     connection_options::read_password,
     database::credential_directory,
     pool::{
-        ClassCredentials, CredentialProvider, HOST_GUEST_POOL_MAX_SIZE,
-        HOST_PLATFORM_POOL_MAX_SIZE, ProjectConfig, ResolvedCredential, StaticCredentialProvider,
-        validate_credential,
+        ClassCredentials, CredentialProvider, HOST_PLATFORM_POOL_MAX_SIZE, ProjectConfig,
+        ResolvedCredential, StaticCredentialProvider, validate_credential,
     },
 };
 use anyhow::Context as _;
@@ -15,6 +14,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use wamn_identity_protocol::AuthorityClass;
+
+/// Default number of guest connections per host and project.
+pub const fn default_guest_pool_size() -> i32 {
+    16
+}
 
 const HOST_WAIT_TIMEOUT_MS: u64 = 2_000;
 const HOST_STATEMENT_TIMEOUT_MS: u32 = 5_000;
@@ -35,6 +39,7 @@ pub(super) struct HostCredentials {
     provider: RwLock<StaticCredentialProvider>,
     credential_root: PathBuf,
     max_timeout_ms: u64,
+    guest_pool_size: usize,
 }
 
 #[async_trait::async_trait]
@@ -57,7 +62,8 @@ impl CredentialProvider for HostCredentials {
 impl WamnPostgres {
     /// Validate host-owned project locations without reading credentials or building pools.
     ///
-    /// The caller's limit caps pool waits and SQL statements for these projects.
+    /// Each project uses the environment's guest pool size.
+    /// The caller's timeout caps pool waits and SQL statements for these projects.
     /// If the caller passes zero, both timeouts use 1 ms.
     ///
     /// # Errors
@@ -66,7 +72,10 @@ impl WamnPostgres {
         projects: BTreeMap<wamn_registry::ProjectId, HostProject>,
         credential_root: PathBuf,
         max_timeout_ms: u64,
+        guest_pool_size: i32,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(guest_pool_size > 0, "guest_pool_size must be positive");
+        let guest_pool_size = usize::try_from(guest_pool_size)?;
         for config in projects.values() {
             anyhow::ensure!(!config.logins.is_empty(), "project has no database logins");
             for (class, secret) in &config.logins {
@@ -83,6 +92,7 @@ impl WamnPostgres {
             provider: RwLock::default(),
             credential_root,
             max_timeout_ms: max_timeout_ms.max(1),
+            guest_pool_size,
         });
         let mut postgres =
             Self::with_provider(Arc::clone(&credentials) as Arc<dyn CredentialProvider>);
@@ -153,7 +163,7 @@ impl WamnPostgres {
         let max_timeout_ms = credentials.max_timeout_ms;
         let next = ProjectConfig {
             credentials: urls,
-            guest_pool_max_size: HOST_GUEST_POOL_MAX_SIZE,
+            guest_pool_max_size: credentials.guest_pool_size,
             platform_pool_max_size: HOST_PLATFORM_POOL_MAX_SIZE,
             wait_timeout_ms: HOST_WAIT_TIMEOUT_MS.min(max_timeout_ms),
             statement_timeout_ms: HOST_STATEMENT_TIMEOUT_MS
@@ -195,6 +205,51 @@ impl WamnPostgres {
                     .await
                     .map_err(|_| anyhow::anyhow!("build project login pool"))?;
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wamn_registry::name;
+
+    #[tokio::test]
+    async fn host_builds_the_requested_guest_pool() -> anyhow::Result<()> {
+        let key: wamn_registry::ProjectEnvKey = "acme--dev--reports".parse()?;
+        let triple = key.triple();
+        let namespace = name::env_key(&triple.org, &triple.env);
+        let database = name::project_env_database_name(
+            &triple.org,
+            &triple.project,
+            &triple.env,
+            &"abcd1234".parse()?,
+        );
+        let root = tempfile::tempdir()?;
+        let login = root.path().join("application-login");
+        std::fs::create_dir(&login)?;
+        // SQLx builds an idle pool without opening the certificate files.
+        for file in ["tls.crt", "tls.key"] {
+            std::fs::File::create(login.join(file))?;
+        }
+        for (size, expected) in [(default_guest_pool_size(), 16), (32, 32)] {
+            let projects = serde_json::from_value(json!({
+                triple.project.as_str(): {
+                    "host": name::project_database_host(&database, &namespace),
+                    "port": 5432,
+                    "database": database,
+                    "logins": {"guest-sql": "application-login"}
+                }
+            }))?;
+            let postgres =
+                WamnPostgres::from_host_config(projects, root.path().to_owned(), 5000, size)?;
+            postgres.bind_host_project(&triple.project, &key).await?;
+            let pool = postgres
+                .ensure_pool(AuthorityClass::GuestSql, &triple.project, Some(&key))
+                .await?;
+            assert_eq!(pool.pool.options().get_max_connections(), expected);
         }
         Ok(())
     }

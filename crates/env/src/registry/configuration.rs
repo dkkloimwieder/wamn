@@ -41,6 +41,8 @@ pub struct EnvConfiguration {
     pub readiness_budget_seconds: i32,
     pub drain_bound_seconds: i32,
     pub revocation_seconds: u32,
+    #[serde(default = "wamn_postgres::default_guest_pool_size")]
+    pub guest_pool_size: i32,
     pub applied: Option<AppliedProjectSettings>,
     pub apps: BTreeMap<AppName, AppConfiguration>,
 }
@@ -159,7 +161,7 @@ pub async fn read(
 ) -> Result<Option<EnvConfiguration>, sqlx::Error> {
     // One statement gives every child the same snapshot, including concurrent client writes.
     let rows = sqlx::query(
-        "SELECT t.name AS target, e.readiness_budget_seconds, e.drain_bound_seconds, e.revocation_seconds, p.schema_mode, \
+        "SELECT t.name AS target, e.readiness_budget_seconds, e.drain_bound_seconds, e.revocation_seconds, e.guest_pool_size, p.schema_mode, \
            CASE WHEN c.record_type=0 THEN p.applied END AS applied, c.* \
          FROM registry.project_env p JOIN registry.env e USING (org,env) \
          JOIN registry.target t ON t.id=e.target_id JOIN LATERAL ( \
@@ -210,6 +212,9 @@ pub async fn read(
                 source: Box::new(source),
             }
         })?,
+        guest_pool_size: row
+            .try_get::<Option<i32>, _>("guest_pool_size")?
+            .unwrap_or_else(wamn_postgres::default_guest_pool_size),
         applied: row
             .try_get::<Option<sqlx::types::Json<AppliedProjectSettings>>, _>("applied")?
             .map(|value| value.0),
@@ -398,7 +403,7 @@ pub async fn write(
     Ok(true)
 }
 
-/// Save the timing settings for the next environment host upgrade.
+/// Save the environment settings after the host upgrade.
 pub(crate) async fn write_env(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
@@ -406,12 +411,13 @@ pub(crate) async fn write_env(
     readiness_budget_seconds: i32,
     drain_bound_seconds: i32,
     revocation_seconds: u32,
+    guest_pool_size: i32,
 ) -> Result<(), sqlx::Error> {
     let revocation_seconds = i32::try_from(revocation_seconds)
         .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
     sqlx::query_scalar(
         "UPDATE registry.env
-         SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5
+         SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5, guest_pool_size=$6
          WHERE org=$1 AND env=$2 RETURNING 1",
     )
     .bind(org.as_str())
@@ -419,6 +425,7 @@ pub(crate) async fn write_env(
     .bind(readiness_budget_seconds)
     .bind(drain_bound_seconds)
     .bind(revocation_seconds)
+    .bind(guest_pool_size)
     .fetch_one(&mut *connection)
     .await
     .map(|_: i32| ())
@@ -508,6 +515,7 @@ mod tests {
             stored.0,
             stored.1,
             stored.2,
+            document.guest_pool_size,
         )
         .await?;
         assert!(write(&mut transaction, &document.configuration()).await?);

@@ -318,8 +318,11 @@ async fn apply_project_chart(
     };
     let values = wamn_env::platform_env::database_values(
         &connection,
-        1,
-        json!({"instances": 1, "cpu": "1", "memory": "1Gi", "storage": "1Gi"}),
+        wamn_env::platform_env::HOST_REPLICAS,
+        wamn_postgres::default_guest_pool_size(),
+        &serde_json::from_value(json!({
+            "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "1Gi",
+        }))?,
         &serde_json::from_value(json!({"image": "postgres"}))?,
     )?;
     let documents = render(

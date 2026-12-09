@@ -103,7 +103,7 @@ impl From<UnfinishedRunRow> for UnfinishedRun {
     }
 }
 
-async fn unfinished(
+pub(crate) async fn unfinished(
     client: &mut sqlx::PgConnection,
     env: &EnvName,
     app: Option<&AppName>,
@@ -191,6 +191,21 @@ pub(crate) async fn host_projects(
     tx.commit().await?;
     drop(client);
     Ok((projects, drain_bound_seconds))
+}
+
+pub(crate) async fn guest_pool_size(
+    system: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<i32> {
+    let mut client = system.client().await;
+    let mut transaction =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut client).await?;
+    let size = crate::registry::deployment::guest_pool_size(&mut transaction, org, env)
+        .await
+        .with_context(|| format!("read guest_pool_size for {org}/{env}"))?;
+    transaction.commit().await?;
+    Ok(size)
 }
 
 /// Whether the environment's CDC is in place, judged by what it observes: the
@@ -1255,16 +1270,6 @@ pub(crate) async fn integration_binding(
         })
     })
     .transpose()
-}
-
-pub(crate) async fn unfinished_in_database(
-    url: &str,
-    database: &str,
-    env: &EnvName,
-    app: Option<&AppName>,
-) -> anyhow::Result<Vec<UnfinishedRun>> {
-    let mut connection = crate::platform_database::wait_project_connection(url, database).await?;
-    unfinished(&mut connection, env, app).await
 }
 
 pub(crate) async fn installed_packages_in_database(

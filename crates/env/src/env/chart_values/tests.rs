@@ -17,7 +17,7 @@ use crate::env::{
     document::EnvFile,
     ensure::host_values,
     lifecycle,
-    refresh::{self, read_host_projects},
+    refresh::{self, GuestPoolSize, read_host_projects},
 };
 use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
 
@@ -35,6 +35,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
              "database": database}
         ]
     }))?;
+    let pool = GuestPoolSize::deployed(file.guest_pool_size);
     let documents: Vec<_> = file.into_projects().collect();
     let first = &documents[0].settings;
     let (org, env) = (&first.org, &first.env);
@@ -95,10 +96,16 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let (project, apps) =
-            lifecycle::read_project(&lock, document, &triple, &instance, &settings, true)
-                .await?;
+            lifecycle::read_project(&lock, document, &triple, &instance, &settings, pool).await?;
         let applied = project.with_reader_key(reader_key.into());
-        let values = render(&triple, &instance, &namespace, &applied, apps)?;
+        let values = render(
+            &triple,
+            &instance,
+            &namespace,
+            &applied,
+            pool.requested,
+            apps,
+        )?;
         let workloads: Vec<_> = document
             .apps
             .keys()
@@ -118,13 +125,14 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     }
 
     let mut refreshed = BTreeMap::new();
-    for project in refresh::read_projects(&lock, org, env, &settings).await? {
+    for project in refresh::read_projects(&lock, org, env, &settings, pool).await? {
         let applied = project.apply.with_reader_key(reader_key.into());
         let values = render(
             &project.triple,
             &project.instance,
             &namespace,
             &applied,
+            pool.requested,
             project.apps.iter(),
         )?;
         refreshed.insert(project.triple.project, values);
@@ -139,13 +147,15 @@ fn render<'a>(
     instance: &InstanceSuffix,
     namespace: &str,
     applied: &AppliedProjectSettings,
+    guest_pool_size: i32,
     apps: impl Iterator<Item = &'a AppName>,
 ) -> anyhow::Result<Value> {
     render_project_values(
         triple,
         instance,
         &connection_for(triple, instance, namespace),
-        Some(applied),
+        applied,
+        guest_pool_size,
         apps,
         ReaderChart {
             image: "registry.example/host:current",
@@ -161,7 +171,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
     let database = json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"});
     let file: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "preview", "target": "cloud", "drain_bound_seconds": 83,
-        "revocation_seconds": 30,
+        "revocation_seconds": 30, "guest_pool_size": 32,
         "projects": [{"name": "billing", "database": database, "apps": {"billing": {}}},
                      {"name": "reports", "database": database, "apps": {"reports": {}}},
                      {"name": "support", "database": database, "apps": {"support": {}}}]
@@ -178,13 +188,18 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
     let readiness_budget_seconds = file.readiness_budget_seconds;
     let drain_bound_seconds = file.drain_bound_seconds;
     let revocation_seconds = file.revocation_seconds;
+    let guest_pool_size = file.guest_pool_size;
     let documents: Vec<_> = file.into_projects().collect();
     let first = &documents[0].settings;
     let (org, env) = (&first.org, &first.env);
     let namespace = name::env_key(org, env);
     let system = wamn_test_infrastructure::database::system().await?;
-    crate::tests::create_projects(&system, org, documents.iter().map(|doc| &doc.settings.project))
-        .await?;
+    crate::tests::create_projects(
+        &system,
+        org,
+        documents.iter().map(|doc| &doc.settings.project),
+    )
+    .await?;
     let worker = wamn_platform_install::provision_org::create_env_worker_login(
         &mut system.admin().await?,
         org,
@@ -221,22 +236,58 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
         readiness_budget_seconds,
         drain_bound_seconds,
         revocation_seconds,
+        guest_pool_size,
     )
     .await?;
     transaction.commit().await?;
 
     let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
+    let selected = &documents[..documents.len() - 1];
+    let stored_pool = crate::env_sql_effects::guest_pool_size(&lock, org, env).await?;
+    lifecycle::validate_project_sizing(
+        &lock,
+        org,
+        env,
+        selected,
+        GuestPoolSize::deployed(stored_pool),
+    )
+    .await?;
+    let changed_pool = GuestPoolSize {
+        requested: 48,
+        deployed: stored_pool,
+    };
+    let error = lifecycle::validate_project_sizing(&lock, org, env, selected, changed_pool)
+        .await
+        .expect_err("an omitted host project has no database sizing");
+    assert!(error.to_string().contains(&format!(
+        "project {} has no saved database sizing",
+        documents.last().unwrap().triple()
+    )));
+    lifecycle::validate_project_sizing(&lock, org, env, &documents, changed_pool).await?;
+    let oversized_pool = GuestPoolSize {
+        requested: 300,
+        deployed: stored_pool,
+    };
+    let error = lifecycle::validate_project_sizing(&lock, org, env, &documents, oversized_pool)
+        .await
+        .expect_err("selected project database capacity exceeded");
+    let message = error.to_string();
+    assert!(message.contains("guest_pool_size 300"), "{message}");
+    assert!(message.contains("above limit 128"), "{message}");
+    assert!(message.contains("database memory 256Mi"), "{message}");
+
     let (configured_projects, configured_drain) =
         read_host_projects(&lock, org, env, Some(drain_bound_seconds)).await?;
     let (refreshed_projects, refreshed_drain) = read_host_projects(&lock, org, env, None).await?;
     lock.release().await;
-    let render_host = |drain_bound_seconds, projects: &Map<String, Value>| {
+    let render_host = |drain_bound_seconds, pool, projects: &Map<String, Value>| {
         host_values(
             org,
             env,
             &namespace,
             "registry.example/host:current",
             drain_bound_seconds,
+            pool,
             projects,
             "tls://nats.example",
             "https://identity.example",
@@ -254,8 +305,8 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
             None,
         )
     };
-    let configure = render_host(configured_drain, &configured_projects);
-    let refreshed = render_host(refreshed_drain, &refreshed_projects);
+    let configure = render_host(configured_drain, guest_pool_size, &configured_projects);
+    let refreshed = render_host(refreshed_drain, stored_pool, &refreshed_projects);
     assert_eq!(configure, refreshed);
     assert_eq!(refreshed["drainBoundSeconds"], drain_bound_seconds);
     let expected: BTreeSet<_> = documents

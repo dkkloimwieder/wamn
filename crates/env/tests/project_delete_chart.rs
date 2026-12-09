@@ -21,11 +21,12 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
     let image = "example.invalid/wamn-host:test";
     let mut values = wamn_env::platform_env::database_values(
         &owner,
-        1,
-        json!({
+        wamn_env::platform_env::HOST_REPLICAS,
+        wamn_postgres::default_guest_pool_size(),
+        &serde_json::from_value(json!({
             "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "10Gi",
             "backup": {"cadence": "0 0 0 * * *", "retention": "1d"},
-        }),
+        }))?,
         &PostgresSettings {
             image: "example.invalid/postgres:test".into(),
             backup: Some(PostgresBackupSettings {
@@ -67,13 +68,25 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
         "api_versions": ["barmancloud.cnpg.io/v1/ObjectStore"],
     });
     let provisioned = wamn_test_infrastructure::helm::template(&render, &[])?;
-    assert!(provisioned.iter().any(|object| object["kind"] == "Cluster"));
+    let provisioned_cluster = provisioned
+        .iter()
+        .find(|object| object["kind"] == "Cluster")
+        .expect("the project chart renders a Cluster");
+    for (name, count) in render["values"]["cluster"]["backendParameters"]
+        .as_object()
+        .unwrap()
+    {
+        assert_eq!(
+            provisioned_cluster["spec"]["postgresql"]["parameters"][name],
+            count.to_string()
+        );
+    }
     assert!(
         provisioned
             .iter()
             .any(|object| object["kind"] == "Deployment")
     );
-    render["values"]["deleteData"] = json!({"database": capture.database, "cluster": cluster});
+    render["values"] = chart_values::delete_values(&namespace, &cluster, &capture.database);
 
     let objects = wamn_test_infrastructure::helm::template(&render, &[])?;
     assert!(

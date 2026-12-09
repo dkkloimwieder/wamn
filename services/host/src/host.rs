@@ -181,6 +181,8 @@ struct Settings {
     env: wamn_registry::EnvName,
     namespace: String,
     drain_bound_seconds: u64,
+    #[serde(default = "wamn_postgres::default_guest_pool_size")]
+    guest_pool_size: i32,
     identity_issuer: Option<String>,
     identity_ca: PathBuf,
     insecure_registry: bool,
@@ -672,6 +674,7 @@ async fn plugins(
         std::mem::take(&mut settings.projects),
         std::mem::take(&mut settings.database_credential_root),
         wamn_app::MAX_HOST_CALL_MS,
+        settings.guest_pool_size,
     )?);
     let envelope = settings
         .oauth_encryption

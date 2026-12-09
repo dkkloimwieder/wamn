@@ -684,6 +684,16 @@ Use 1 to 40 lowercase ASCII letters, digits, and single hyphens for application 
 Put hyphens between letters or digits.
 See [Naming](../architecture/naming.md#environment-names) for the reserved project names.
 The [environment schema](../../crates/env/env.schema.json) describes the YAML fields.
+Set the optional top-level `guest_pool_size` to a positive integer.
+It caps the guest SQL connections from each host replica to each project database.
+The default is 16. Each project's app login limit is the pool size times the number of host replicas.
+PostgreSQL `max_connections` is the sum of the project role limits plus 10, with a minimum of 100.
+If you change the pool size, apply checks the requested size against the database budget.
+For limits above 100, the budget allows one connection per 2 MiB of configured database memory.
+PostgreSQL counts workers and WAL senders against its backend limit. The chart reserves room for those processes before it sets `max_connections`.
+If a pool change would exceed a project's budget, `wamn env apply --env env.yaml` refuses before it changes the environment.
+When you change the guest pool size, include each hosted project that lacks saved sizing.
+A change to `max_connections` restarts the project database.
 Give each project its own `projects[].database` entry in the environment file.
 Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
 To enable backups for a project, set `backup.cadence` and `backup.retention` in its `database` entry.
@@ -735,23 +745,35 @@ The worker requires a provisioned environment with the same `prod` value as the 
 Before the first apply, create each project with the [`project.create` control route](../architecture/control.md#native-control).
 The worker reserves the selected projects and clears the recorded bundle digest in the same transaction.
 The worker asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
-Before it applies the project chart, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
+After recovery and a second unfinished-run check, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
 The reader mounts only that key as `user.creds`.
-The worker upgrades each project chart and runs its SQL in file order.
+The worker upgrades each selected project chart and runs its SQL in file order.
+If the chart changes the running app login limit or `max_connections`, the worker checks for unfinished runs in every app in the project.
+For a deployed project release, apply and refresh read both running limits before Helm recovery and again before chart submission.
+If Helm has a pending revision, the worker also checks its limits and those of the rollback revision.
+After any difference in these limits, the remaining checks in that apply cover every app in the project.
+The same check protects chart updates that change capture or stop a reader for a retained database.
+With `--data`, the worker requests foreground deletion of the reader Deployment with its checked UID.
+The worker waits for the Deployment to disappear, then waits for any remaining reader ReplicaSets and Pods.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
-After the last project succeeds, the worker refreshes all active projects with applied settings.
-It then uses the file's drain bound to upgrade the host.
-After the Helm upgrade succeeds, the worker commits the timing settings.
+After the last selected project succeeds, the worker refreshes all active projects with saved chart settings.
+During apply, both passes through the projects use the requested pool size for the app login limit.
+If the pool grows, the worker waits for each primary PostgreSQL server to report the requested app login limit and `max_connections`.
+It then uses the file's drain bound and guest pool size to upgrade the host.
+After the host upgrade succeeds, the worker saves the pool size and timing settings.
 On a full apply, the same transaction removes unused connection pins.
 Only a standalone environment refresh Job records the bundle digest.
 If an earlier project configuration step fails, the worker stops and names the project. Fix the error and run the command again.
-New projects later in the file stay reserved without applied configuration.
+If the apply fails, the saved pool size stays at its last deployed value.
+A refresh uses that pool size with the latest chart settings saved for each project.
+A refresh uses the saved pool size without applying the budget check for a new request.
 An omitted project schema mode follows the environment's disposable setting.
 To allow schema reset, set `disposable: true` in the environment file.
 Each apply writes this setting from the file.
 The project chart declares one PostgreSQL Cluster and four managed logins per project.
 The installation values pin the PostgreSQL image.
-Project upgrades omit the Helm wait flag. Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
+Project upgrades omit the Helm wait flag. The worker saves the project's chart settings before it submits the chart.
+Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).
@@ -760,7 +782,7 @@ It uses an empty list if no saved settings match.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
 CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
-The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project's applied configuration.
+The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project configuration, including app removals.
 The reader stays paused while a capture gap is open.
 The shared host group uses the runtime operator chart at version 2.13.1.
 At startup, the host uses `POD_NAME` as its host ID and generates a scheduler user key in memory.

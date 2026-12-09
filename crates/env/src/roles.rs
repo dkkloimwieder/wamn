@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_postgres::HOST_PLATFORM_POOL_MAX_SIZE;
 use wamn_registry::name::project_login_certificate;
 
 #[derive(Serialize)]
@@ -9,44 +10,56 @@ use wamn_registry::name::project_login_certificate;
 pub(crate) struct ProjectRole {
     name: &'static str,
     certificate_secret: String,
-    pub(crate) connection_limit: u32,
+    connection_limit: u64,
     in_roles: [&'static str; 1],
     inherit: bool,
     replication: bool,
 }
 
-/// Derive project role limits from the environment host replica count.
-pub(crate) fn project(database: &str, replicas: u32) -> anyhow::Result<Vec<ProjectRole>> {
-    // Keep max_connections within PostgreSQL's supported range.
-    anyhow::ensure!(
-        replicas <= (262_143 - 22) / 24,
-        "host replica count exceeds the PostgreSQL connection budget"
-    );
-    let mut roles = Vec::new();
-    for family in WorkloadRoleFamily::ALL {
-        let name = family.login_name();
-        let connection_limit = match family {
-            WorkloadRoleFamily::App => replicas * 16,
-            WorkloadRoleFamily::Platform => replicas * 8 + 4,
-            WorkloadRoleFamily::Migration => 4,
-        };
-        roles.push(ProjectRole {
-            name,
-            certificate_secret: project_login_certificate(database, name),
-            connection_limit,
-            in_roles: [family.acl_role()],
-            inherit: true,
+/// Each role's limit, including the extra platform connections used outside the host.
+pub(crate) fn limits(replicas: u32, guest_pool_size: u32) -> impl Iterator<Item = RoleLimit> {
+    WorkloadRoleFamily::ALL
+        .into_iter()
+        .map(move |family| RoleLimit {
+            name: family.login_name(),
+            acl_role: family.acl_role(),
+            connections: match family {
+                WorkloadRoleFamily::App => app_connection_limit(replicas, guest_pool_size),
+                WorkloadRoleFamily::Platform => {
+                    u64::from(replicas) * HOST_PLATFORM_POOL_MAX_SIZE as u64 + 4
+                }
+                WorkloadRoleFamily::Migration => 4,
+            },
             replication: false,
-        });
+        })
+        .chain(std::iter::once(RoleLimit {
+            name: wamn_role::CDC_LOGIN,
+            acl_role: wamn_role::CHECKPOINT_ROLE,
+            connections: 4,
+            replication: true,
+        }))
+}
+
+pub(crate) fn app_connection_limit(replicas: u32, guest_pool_size: u32) -> u64 {
+    u64::from(replicas) * u64::from(guest_pool_size)
+}
+
+pub(crate) struct RoleLimit {
+    name: &'static str,
+    acl_role: &'static str,
+    pub(crate) connections: u64,
+    replication: bool,
+}
+
+impl RoleLimit {
+    pub(crate) fn chart_role(self, database: &str) -> ProjectRole {
+        ProjectRole {
+            name: self.name,
+            certificate_secret: project_login_certificate(database, self.name),
+            connection_limit: self.connections,
+            in_roles: [self.acl_role],
+            inherit: !self.replication,
+            replication: self.replication,
+        }
     }
-    let cdc = wamn_role::CDC_LOGIN;
-    roles.push(ProjectRole {
-        name: cdc,
-        certificate_secret: project_login_certificate(database, cdc),
-        connection_limit: 4,
-        in_roles: [wamn_role::CHECKPOINT_ROLE],
-        inherit: false,
-        replication: true,
-    });
-    Ok(roles)
 }

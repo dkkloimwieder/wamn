@@ -18,6 +18,8 @@ pub struct EnvDocument {
     /// Lifetime of cached environment status, subjects, and PATs in seconds.
     /// Zero disables caching for these facts.
     pub revocation_seconds: u32,
+    #[serde(default = "wamn_postgres::default_guest_pool_size")]
+    pub guest_pool_size: i32,
     /// Sizing from the project declaration or its applied chart settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<Database>,
@@ -87,6 +89,10 @@ impl EnvDocument {
     }
 
     pub(super) fn require_valid(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.guest_pool_size > 0,
+            "guest_pool_size must be at least 1"
+        );
         wamn_registry::name::validate_project_env(
             &self.settings.org,
             &self.settings.project,

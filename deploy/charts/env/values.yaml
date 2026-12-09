@@ -9,6 +9,7 @@ objectStore: null
 placement:
   replicas: 1
 drainBoundSeconds: null
+guestPoolSize: null
 projects: {}
 identityIssuer: ""
 natsUrl: ""

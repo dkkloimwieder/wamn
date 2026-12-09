@@ -45,6 +45,7 @@ impl EnvDocument {
             readiness_budget_seconds: self.readiness_budget_seconds,
             drain_bound_seconds: self.drain_bound_seconds,
             revocation_seconds: self.revocation_seconds,
+            guest_pool_size: self.guest_pool_size,
             applied: None,
             apps: self
                 .apps
@@ -68,6 +69,7 @@ impl EnvDocument {
             readiness_budget_seconds: configuration.readiness_budget_seconds,
             drain_bound_seconds: configuration.drain_bound_seconds,
             revocation_seconds: configuration.revocation_seconds,
+            guest_pool_size: configuration.guest_pool_size,
             database: configuration.applied.map(|applied| applied.database),
             apps: configuration
                 .apps

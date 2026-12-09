@@ -2,19 +2,19 @@
 
 use anyhow::{Context as _, ensure};
 use k8s_openapi::api::{
-    apps::v1::Deployment,
+    apps::v1::{Deployment, ReplicaSet},
     core::v1::{ConfigMap, Pod, Secret},
 };
 use kube::{
     Api,
-    api::{DynamicObject, ListParams},
+    api::{DeleteParams, DynamicObject, ListParams, Preconditions},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use wamn_kubernetes_client::client::{
-    KubernetesApi, REQUEST_TIMEOUT, ready, resource, wait_named, workloads,
+    KubernetesApi, REQUEST_TIMEOUT, ready, resource, status_matches, wait_named, workloads,
 };
 use wamn_registry::{AppName, Triple, name};
 
@@ -278,17 +278,60 @@ impl Target {
         serde_json::from_str(postgres).context("decode installation PostgreSQL settings")
     }
 
+    /// Delete the checked reader and wait for Kubernetes to remove its dependents.
+    pub async fn stop_reader(
+        &self,
+        triple: &Triple,
+        reader_uid: Option<String>,
+    ) -> anyhow::Result<()> {
+        let name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+        let deployments = Api::<Deployment>::namespaced(self.client.client(), &self.namespace);
+        if let Some(uid) = reader_uid {
+            let options = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(uid),
+                    resource_version: None,
+                }),
+                ..DeleteParams::foreground()
+            };
+            match request(deployments.delete(&name, &options)).await {
+                Ok(_) => {}
+                Err(error) if status_matches(&error, 404, "NotFound") => {}
+                Err(error) => return Err(error).context("delete the CDC reader Deployment"),
+            }
+        }
+        wait_named(&deployments, &name, Duration::from_secs(120), |object| {
+            Ok(object.is_none().then_some(()))
+        })
+        .await?;
+        self.wait_reader_dependents(triple, true).await
+    }
+
     /// Wait for reader pods, including pods left by an interrupted Deployment delete.
     pub async fn wait_reader_stopped(&self, triple: &Triple) -> anyhow::Result<()> {
+        self.wait_reader_dependents(triple, false).await
+    }
+
+    async fn wait_reader_dependents(
+        &self,
+        triple: &Triple,
+        check_replica_sets: bool,
+    ) -> anyhow::Result<()> {
         let project_env_key = name::project_env_key(&triple.org, &triple.project, &triple.env);
         let selector = format!(
             "app.kubernetes.io/name=wamn-cdc-reader,app.kubernetes.io/instance={project_env_key}"
         );
         let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
+        let replica_sets = check_replica_sets
+            .then(|| Api::<ReplicaSet>::namespaced(self.client.client(), &self.namespace));
         let params = ListParams::default().labels(&selector);
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                if pods.list(&params).await?.items.is_empty() {
+                let no_replica_sets = match &replica_sets {
+                    Some(replica_sets) => replica_sets.list(&params).await?.items.is_empty(),
+                    None => true,
+                };
+                if no_replica_sets && pods.list(&params).await?.items.is_empty() {
                     break Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -447,22 +490,35 @@ impl Target {
         helm::uninstall(self, &namespace, release, helm::Wait::Watcher).await
     }
 
-    /// Refuse foreign resources before the first destructive operation.
-    pub async fn require_ownership(&self, triple: &Triple, database: &str) -> anyhow::Result<()> {
+    /// Refuse foreign resources and return the UID of the checked reader Deployment, if present.
+    pub async fn require_ownership(
+        &self,
+        triple: &Triple,
+        database: &str,
+    ) -> anyhow::Result<Option<String>> {
         let reader = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
         let deployments = Api::<Deployment>::namespaced(self.client.client(), &self.namespace);
-        if let Some(object) = request(deployments.get_opt(&reader)).await? {
+        let reader_uid = if let Some(object) = request(deployments.get_opt(&reader)).await? {
             let coordinate = triple.to_string();
             anyhow::ensure!(
                 object
                     .metadata
                     .annotations
-                    .and_then(|mut values| values.remove("wamn.env"))
-                    .as_deref()
+                    .as_ref()
+                    .and_then(|values| values.get("wamn.env"))
+                    .map(String::as_str)
                     == Some(coordinate.as_str()),
                 "refused: Deployment {reader} does not belong to {triple}"
             );
-        }
+            Some(
+                object
+                    .metadata
+                    .uid
+                    .context("CDC reader Deployment has no UID")?,
+            )
+        } else {
+            None
+        };
         let publications = resource(
             self.client.client(),
             &self.namespace,
@@ -486,7 +542,7 @@ impl Target {
                 "refused: Publication {database} does not belong to {triple}"
             );
         }
-        Ok(())
+        Ok(reader_uid)
     }
 
     pub async fn project_release_exists(&self, release: &str) -> anyhow::Result<bool> {

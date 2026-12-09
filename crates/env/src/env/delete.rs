@@ -33,7 +33,7 @@ use wamn_registry::name::{cdc_object_name, project_env_database_name};
 use wamn_registry::{AppName, Triple, instance_suffix::InstanceSuffix, name};
 
 use super::analyse::app_releases;
-use super::{Platform, chart_values::project_values};
+use super::{Platform, chart_values::delete_values};
 
 /// Deactivate the project in env. With `data`, the database and its roles are
 /// dropped too, and an unfinished run or unreachable project database does
@@ -75,16 +75,7 @@ async fn deactivate_locked(
     let Some((instance, drain_bound_seconds)) = active else {
         if data {
             lines.extend(
-                remove_release(
-                    platform,
-                    system,
-                    triple,
-                    data,
-                    release_present,
-                    deadline,
-                    None,
-                )
-                .await?,
+                remove_release(platform, triple, data, release_present, deadline, None).await?,
             );
         } else {
             lines.push(format!("{triple} has no active deployment"));
@@ -94,14 +85,14 @@ async fn deactivate_locked(
         return Ok(lines);
     };
     let reader_applied =
-        if release_present && platform.cluster.has_reader_deployment(triple).await? {
+        if !data && release_present && platform.cluster.has_reader_deployment(triple).await? {
             Some(env_sql_effects::require_project_applied(system, triple).await?)
         } else {
             None
         };
     let database = project_env_database_name(org, project, env, &instance);
 
-    platform
+    let reader_uid = platform
         .cluster
         .require_ownership(triple, &database)
         .await?;
@@ -128,16 +119,18 @@ async fn deactivate_locked(
             )
             .await?,
         );
-        super::release::delete_reader(
-            platform,
-            system,
-            triple,
-            &instance,
-            reader_applied
-                .as_ref()
-                .map(|applied| (release.as_str(), applied)),
-        )
-        .await?;
+        if data {
+            platform.cluster.stop_reader(triple, reader_uid).await?;
+        } else {
+            super::release::delete_reader(
+                platform,
+                system,
+                triple,
+                &instance,
+                reader_applied.as_ref(),
+            )
+            .await?;
+        }
         remove_capture(
             platform,
             triple,
@@ -165,7 +158,6 @@ async fn deactivate_locked(
     lines.extend(
         remove_release(
             platform,
-            system,
             triple,
             data,
             release_present,
@@ -336,7 +328,6 @@ async fn remove_capture(
 
 async fn remove_release(
     platform: &Platform,
-    system: &LifecycleLock,
     triple: &Triple,
     data: bool,
     release_present: bool,
@@ -365,39 +356,8 @@ async fn remove_release(
                     pairs.push(pair);
                 }
             }
-            let (configuration, applied) = if pairs.is_empty() {
-                (None, None)
-            } else {
-                (
-                    env_sql_effects::read_locked_configuration(system, triple).await?,
-                    env_sql_effects::read_project_applied(system, triple).await?,
-                )
-            };
             for (cluster, database) in pairs {
-                let (_, instance) = database
-                    .rsplit_once(name::INSTANCE_SUFFIX_SEPARATOR)
-                    .context("retained project database has no instance suffix")?;
-                let instance = instance.parse()?;
-                let mut connection =
-                    wamn_postgres::database::connection_for(triple, &instance, &target.namespace);
-                connection.host = format!("{cluster}-rw.{}.svc.cluster.local", target.namespace);
-                let settings = applied
-                    .as_ref()
-                    .filter(|(suffix, _)| suffix == &instance)
-                    .map(|(_, settings)| settings);
-                let mut values = project_values(
-                    platform,
-                    triple,
-                    &instance,
-                    &connection,
-                    settings,
-                    configuration
-                        .iter()
-                        .flat_map(|configuration| configuration.apps.keys()),
-                )?;
-                values["deleteData"] = serde_json::json!({
-                    "database": database, "cluster": cluster,
-                });
+                let values = delete_values(&target.namespace, &cluster, &database);
                 super::release::submit_project(platform, &namespace, &release, &values).await?;
                 helm::uninstall(target, &namespace, &release, wait).await?;
             }

@@ -9,6 +9,7 @@ use crate::registry::configuration::EnvSettings;
 use anyhow::{Context as _, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use wamn_postgres::default_guest_pool_size;
 use wamn_registry::AppName;
 use wamn_registry::{EnvName, OrgId, ProjectId, Triple};
 
@@ -38,6 +39,10 @@ pub struct EnvFile {
     pub drain_bound_seconds: i32,
     #[schemars(range(max = "wamn_app::app_config::MAX_GRANT_CACHE_SECONDS"))]
     pub revocation_seconds: u32,
+    /// Maximum guest SQL connections per host replica to each project database.
+    #[serde(default = "default_guest_pool_size")]
+    #[schemars(range(min = 1))]
+    pub guest_pool_size: i32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub connections: BTreeMap<String, Integration>,
     pub projects: Vec<Project>,
@@ -101,6 +106,10 @@ impl EnvFile {
 
     /// Check the project, connection, and environment settings required for apply.
     pub fn require_valid(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.guest_pool_size > 0,
+            "guest_pool_size must be at least 1"
+        );
         ensure!(!self.projects.is_empty(), "environment has no projects");
         super::plan::require_settings(
             &self.target,
@@ -186,6 +195,7 @@ impl EnvFile {
                 readiness_budget_seconds: self.readiness_budget_seconds,
                 drain_bound_seconds: self.drain_bound_seconds,
                 revocation_seconds: self.revocation_seconds,
+                guest_pool_size: self.guest_pool_size,
                 database: Some(project.database),
                 apps: project.apps,
             })
@@ -204,6 +214,7 @@ impl EnvFile {
             readiness_budget_seconds: self.readiness_budget_seconds,
             drain_bound_seconds: self.drain_bound_seconds,
             revocation_seconds: self.revocation_seconds,
+            guest_pool_size: self.guest_pool_size,
             database: Some(project.database),
             apps: project.apps,
         }

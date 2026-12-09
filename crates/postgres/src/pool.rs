@@ -11,8 +11,8 @@ pub type Object = sqlx::pool::PoolConnection<sqlx::Postgres>;
 
 use wamn_identity_protocol::AuthorityClass;
 
-pub(super) const HOST_GUEST_POOL_MAX_SIZE: usize = 16;
-pub(super) const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
+/// Maximum number of platform connections per host and project.
+pub const HOST_PLATFORM_POOL_MAX_SIZE: usize = 8;
 pub(super) const POOL_PING_IDLE_TIME: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
