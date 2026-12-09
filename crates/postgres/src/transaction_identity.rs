@@ -175,8 +175,12 @@ pub fn transaction_identity_sql(
 /// Open a host write transaction before inserting its caller.
 const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
-/// Open the snapshot before inserting its caller and switching to READ ONLY.
+/// Use the snapshot taken for the caller insert until the read ends.
 const BEGIN_READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+
+// End the WAL lookup transaction before starting the operation's snapshot.
+const READ_WAL_POSITION: &str =
+    "BEGIN READ ONLY; SELECT pg_catalog.pg_current_wal_lsn()::pg_catalog.text; COMMIT;";
 
 const STATEMENT_SCOPE: &str = "SELECT pid AS statement_cache_pid, backend_start,
        wamn_authority.current_app(), pg_catalog.current_setting('search_path')
@@ -247,6 +251,7 @@ impl GuestStatementCache {
 pub struct BoundIdentity {
     batch: String,
     class: AuthorityClass,
+    read: bool,
 }
 
 impl BoundIdentity {
@@ -278,22 +283,27 @@ impl BoundIdentity {
     }
 
     /// Bind the guest transaction and reuse compatible plans.
-    /// Return whether the optional last statement returned a row.
+    /// Return the transaction ID and whether the optional last statement returned a row.
+    /// For a read, also return the WAL position from before its snapshot.
     /// Its flag identifies errors from the last statement.
     pub async fn bind_guest(
         mut self,
         conn: &mut PgConnection,
         statements: &GuestStatementCache,
         last: Option<(sqlx::AssertSqlSafe<String>, &mut bool)>,
-    ) -> Result<(String, bool), SqlError> {
+    ) -> Result<(String, Option<String>, bool), SqlError> {
+        if self.read {
+            self.batch.insert_str(0, READ_WAL_POSITION);
+        }
         self.batch.push_str(STATEMENT_SCOPE);
         let mut started_last = last.map(|(statement, started)| {
             self.append_statement(statement);
             started
         });
-        let (xid, changed, returned_row) = async {
+        let (xid, wal_position, changed, returned_row) = async {
             let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(self.batch)).fetch_many(&mut *conn);
             let mut xid = None;
+            let mut wal_position = None;
             let mut owner = None;
             let mut returned_row = false;
             while let Some(result) = results.try_next().await? {
@@ -303,6 +313,9 @@ impl BoundIdentity {
                         if row.len() == 4 && row.column(0).name() == "statement_cache_pid" =>
                     {
                         owner = Some(row);
+                    }
+                    Either::Right(row) if self.read && wal_position.is_none() => {
+                        wal_position = Some(row.try_get(0)?);
                     }
                     Either::Right(row) if xid.is_none() => xid = Some(row.try_get(0)?),
                     Either::Left(_) if owner.is_some() => {
@@ -318,7 +331,7 @@ impl BoundIdentity {
             if let Some(started) = started_last.as_deref_mut() {
                 *started = false;
             }
-            Ok::<_, sqlx::Error>((xid, statements.changed(&owner)?, returned_row))
+            Ok::<_, sqlx::Error>((xid, wal_position, statements.changed(&owner)?, returned_row))
         }
         .instrument(tracing::info_span!(
             "wamn.postgres.bind_identity",
@@ -335,7 +348,7 @@ impl BoundIdentity {
         if let Some(started) = started_last {
             *started = true;
         }
-        Ok((xid, returned_row))
+        Ok((xid, wal_position, returned_row))
     }
 }
 
@@ -460,7 +473,7 @@ fn prepare_bound_identity(
         }
     }
     batch.push(';');
-    BoundIdentity { batch, class }
+    BoundIdentity { batch, class, read }
 }
 
 #[cfg(test)]

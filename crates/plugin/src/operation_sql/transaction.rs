@@ -35,10 +35,16 @@ pub(crate) struct Transaction {
     pub(super) finish: Mutex<Option<[String; 3]>>,
     xid: String,
     statement_timeout_ms: u32,
+    wal_position: Option<String>,
 }
 
 impl Transaction {
-    pub(super) fn new(connection: ConnectionGuard, xid: String, statement_timeout_ms: u32) -> Self {
+    pub(super) fn new(
+        connection: ConnectionGuard,
+        xid: String,
+        statement_timeout_ms: u32,
+        wal_position: Option<String>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
                 conn: Some(connection.into_connection()),
@@ -47,6 +53,7 @@ impl Transaction {
             finish: Mutex::new(None),
             xid,
             statement_timeout_ms,
+            wal_position,
         }
     }
 }
@@ -94,6 +101,16 @@ impl Transaction {
     }
 
     pub(crate) async fn wal_position(&self) -> Result<String, SqlError> {
+        if let Some(position) = &self.wal_position {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| SqlError::closed_transaction())?;
+            if state.finished || state.conn.is_none() {
+                return Err(SqlError::closed_transaction());
+            }
+            return Ok(position.to_owned());
+        }
         with_txn_conn(&self.state, |mut connection| async move {
             let result = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
                 .fetch_one(connection.connection())
