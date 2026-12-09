@@ -40,23 +40,55 @@ pub(super) async fn finish_transaction(
     }
 }
 
+pub(super) fn check_transaction_sql(xid: &str) -> String {
+    format!(
+        "SELECT 1 / COALESCE(\
+         ((SELECT (wamn_authority.current_identity()).xid) = {}::text::xid8)::integer, 0);",
+        escape::escape_literal(xid),
+    )
+}
+
 pub(super) async fn rollback_guest_transaction(
     mut connection: ConnectionGuard,
+    xid: &str,
     statement_timeout_ms: u32,
 ) -> Result<(), sqlx::Error> {
+    let mut batch = check_transaction_sql(xid);
+    batch.push_str(" ROLLBACK;");
     let mut statements_completed = 0;
+    let completion = tracing::info_span!("wamn.postgres.rollback");
     let result = finish_guest_transaction(
         connection.connection(),
-        "ROLLBACK;".to_owned(),
+        batch,
         statement_timeout_ms,
         &mut statements_completed,
-        tracing::info_span!("wamn.postgres.rollback"),
+        completion.clone(),
     )
     .await;
+    let (result, rollback_statement) = match result {
+        Err(error)
+            if statements_completed == 0
+                && error
+                    .as_database_error()
+                    .is_some_and(|error| error.code().as_deref() == Some("25P02")) =>
+        {
+            // PostgreSQL rejects the identity SELECT in an aborted transaction.
+            let result = finish_guest_transaction(
+                connection.connection(),
+                "ROLLBACK;".to_owned(),
+                statement_timeout_ms,
+                &mut statements_completed,
+                completion,
+            )
+            .await;
+            (result, 1)
+        }
+        result => (result, 2),
+    };
     match result {
         Ok(true) => connection.repool(),
         Ok(false) => tracing::warn!("guest database prepared statements changed"),
-        Err(_) if statements_completed > 0 => {
+        Err(_) if statements_completed >= rollback_statement => {
             tracing::warn!("guest database session reset failed");
         }
         Err(error) => return Err(error),

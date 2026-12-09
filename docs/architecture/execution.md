@@ -270,21 +270,21 @@ A read also carries an ETag, which the host derives and compares.
 A `get` has a strong ETag from the manifest digest of the release and the revision field of the record that it returns.
 The generator writes the revision column of the model into each `get` contract. The model's operations name that one column as `revision_field`.
 A `get` of a model with no revision column has no strong ETag, and the generated client index names that model.
-A `query` or `projection` has a weak ETag from the manifest digest, declared relation names, and the current WAL position.
-A `query` with its changes part has a weak ETag from the manifest digest and the `next_cursor` it returns. It reads no WAL position, and it runs before the host compares the tag.
+A `query` or `projection` has a weak ETag from the manifest digest, declared relation names, and the WAL position captured at read setup.
+A `query` with its changes part has a weak ETag from the manifest digest and the `next_cursor` it returns.
+The route uses the cursor in place of the saved WAL position.
 The [model version source](data-access.md#model-versions) covers commits from every host and can also change after unrelated writes.
 Deployment reads the relations and revision field from the compiled operation contract. A history table stands for its model relation.
 The router forwards `If-None-Match` on a GET, and the host compares it with the weak comparison.
-For a list, the host applies the operation grant and reads the WAL position.
-On a matching ETag, it answers not-modified without running the read.
-For a `get`, the host runs the read and then compares.
+For a list, the host applies the operation grant and captures the WAL position before the read snapshot.
+The route component runs the list or `get` and then compares the tag.
 On not-modified, the router answers 304 with the ETag, the `Cache-Control` and `Vary` of the route, and no body.
-A read without a revision field, or with no declared relations, has no ETag, and a failed version read leaves the list without one.
+A `get` without a revision field or a list without declared relations has no ETag.
 A `get` tag follows `row_version`, so a row that is deleted and created again under the same natural key can match an old tag.
 The separate HTTP component owns the tags.
 
 The entry-only `wamn:operation/operation@0.1.0` interface also provides `wal-position()`.
-It reads the WAL position on the open operation's connection and refuses `not-begun` outside an operation.
+For a read, it returns the saved WAL position without a database call. Outside an open operation, it returns `not-begun`.
 The [operation boundary](data-access.md#the-write-log) owns its transaction lifetime.
 The separate route component computes ETags and handles conditional reads for base routes.
 The routing provider also projects the ETag inputs from the loaded release.
@@ -463,16 +463,28 @@ Admission gives the first lease to the winning insert.
 A recovery call takes an expired lease and preserves the Response checkpoint.
 Workflow runs have no event ordering guarantee.
 
-The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
-A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
-Its statements read one snapshot.
-For a new logged update, the host runs `BEGIN` and inserts the identity.
-If the call has causation, the host emits a transactional message before it claims the write-log key.
-A duplicate reads the stored claim and never runs the guest.
+The host opens a write transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`.
+The [write log](data-access.md#the-write-log) retry depends on that isolation level.
+For a guest read, the host captures the WAL position in a short read-only transaction and commits it.
+In the same PostgreSQL message, it starts the operation with `BEGIN ISOLATION LEVEL REPEATABLE READ` and inserts its caller.
+The insert takes the snapshot that the operation uses. The host then runs `SET TRANSACTION READ ONLY`.
+
+The platform trusts application code. The platform team reviews it.
+A guest that sends `COMMIT` can commit part of an operation and bind another caller for its own later statements.
+The platform team must revisit this trust decision before it runs application code from outside the team.
+
+The host tests the transaction ID in the commit or rollback batch.
+If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
+The host returns the connection to the pool if the reset succeeds and the prepared statement guard passes.
+For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
+
+For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
+The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
+If the insert finds an existing key, a separate read gets the stored claim from a fresh snapshot.
+The guest runs only for a new claim.
 The guest waits for its SQL result before it returns the value that the write log stores.
 The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-SQLx sends transaction setup and causation in one batch on the operation connection.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 

@@ -249,18 +249,19 @@ Its handle exposes `query` on the `wamn_app` login.
 The guest handle exposes no transaction completion methods.
 Every composed member borrows the same operation transaction.
 
-Developer rule: guest SQL never ends the host transaction. Do not issue `COMMIT`, `END` or `ROLLBACK` from guest SQL.
-The host does not inspect SQL text. SQLx 0.9 keeps the protocol transaction status private.
-The host keeps the transaction ID from its identity insert.
-After each successful guest statement, the host reads the current ID with `pg_catalog.pg_current_xact_id()` in a separate statement.
-It compares the IDs before it reports success or accepts another statement for that transaction.
-At host commit, the finish statement requires the original ID through `wamn_authority.current_identity()`.
-If the host cannot confirm the transaction ID or the bound identity, it fails the invocation and discards the connection.
-PostgreSQL can store part of a call before the host detects an early commit. A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
-The old identity does not apply to later transactions. History triggers and row policies refuse statements with no identity.
+The platform trusts application code. The platform team reviews it.
+Leave transaction completion to the host.
+A guest that sends `COMMIT` can commit part of the operation and bind another caller for its own later statements.
+After a guest `COMMIT`, a later failure can reach the caller as an ordinary refusal while earlier writes stay committed.
+The platform team must revisit this trust decision before it runs application code from outside the team.
+
+The host keeps the transaction ID from its identity insert. The commit and rollback batches require that ID through `wamn_authority.current_identity()`.
+A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
+The old identity applies only to its original transaction. History triggers and row policies refuse statements with no identity.
 
 Each query returns column names, a stream of rows, and a closing result.
 The caller consumes the rows, then awaits the closing result to learn whether the query succeeded.
+A statement error closes the guest handle. The host can keep the connection for rollback and reset.
 Dropping the stream early aborts its query and destroys its connection.
 The host buffers a bounded number of rows and applies the statement timeout.
 It imposes no row limit.
@@ -343,12 +344,15 @@ Serialization and deadlock errors reach the caller without an automatic transact
 ### Guest session reset
 
 The host uses one round trip to end the guest transaction and reset the session.
+If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
+For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
 The reset restores authorization, role, settings, and the statement timeout.
 It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
 
 The same batch reads PostgreSQL's prepared statement list.
-The host returns the connection to the pool when the list contains no SQL-created statements and its protocol statement count matches SQLx's cache count.
-If either condition fails, the host closes the connection.
+The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
+If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
+If the reset or either condition fails, the host closes the connection.
 
 Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
 If the cache owner changes, the host clears a populated cache before guest SQL runs.
@@ -395,17 +399,14 @@ The concrete operation owner handles claims for each create, update, delete and 
 The PostgreSQL owner serves HTTP calls and workflow nodes. The edge owns its SQLx SQLite claims.
 Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
-For an operation with SQL, the host begins one transaction for each item, and the steps of that item run inside it:
+For an operation with SQL, the host opens one transaction per item.
 
-1. The host opens the transaction with `BEGIN ISOLATION LEVEL READ COMMITTED` so the read sees the latest committed claim.
-2. The operation owner claims the key with an insert that does nothing on conflict. An uncommitted claim of another transaction makes the insert wait until that transaction ends.
-3. If the insert claimed nothing, the operation owner reads the conflicting claim. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
-4. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
+1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
+2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
+3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
-The host opens the transaction and sets local session identity.
-If the call has causation, the host emits a transactional message before it claims the write-log key.
-After the component returns, the host finishes the claim and commits.
-SQLx runs each statement on the same connection.
+The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
+The host runs both batches and the work on the same connection.
 The [execution path](execution.md#native-dispatch) describes the transaction.
 
 Counter set, pattern set, and generated delete know their complete success result before the work.
@@ -462,10 +463,11 @@ Dropping the store rolls back an unfinished transaction and clears its authority
 
 A read calls `authorize` with the caller handle and sealed operation ID.
 The host makes sure of the caller and its grant.
-It opens a read transaction and claims no write-log key.
-`wal-position` reads `pg_current_wal_lsn()::text` from that transaction.
+It captures `pg_current_wal_lsn()::text` before the operation snapshot in the same setup batch.
+It opens the read transaction and claims no write-log key.
+`wal-position` returns the saved value without a database call.
 `finish-read` commits the transaction and records its delivery outcome.
-A read writes no causation message, so it leaves the list tag valid.
+A read writes no causation message.
 `invoke-write` on a read operation returns `reads-claim-nothing`.
 
 PostgreSQL failures carry `postgres(pg-error)`.
@@ -497,7 +499,8 @@ Its typed `run` export returns the page. The host converts it to a JSON outcome 
 The generated `query` action declares a `limit` that defaults to 100 and accepts 1 to 100.
 The query's typed export fills the default and refuses a limit below 1.
 The entry refuses a limit above the declared maximum or the platform ceiling before the query runs.
-An application query uses `query` on the handle from `statements.operation-transaction()`. The entry reads the WAL position on that connection.
+An application query uses `query` on the handle from `statements.operation-transaction()`.
+The entry gets the WAL position that the host saved during setup.
 The statement reads one row past the limit, and that row says whether a next read has rows.
 A custom projection declares its result class and typed result fields, and no row or byte limit.
 Its authored SQL decides how many rows it returns.
@@ -984,7 +987,8 @@ The application login has only INSERT privileges on `platform.tx_identity`. The 
 The SECURITY DEFINER function `wamn_authority.current_identity()` reads that transaction's row.
 The row carries a required `principal_id`. It can name a user, a service, a platform component, or a workflow run's principal.
 Its accessors expose the principal, role, and application. Policies call them through `(SELECT ...)` and refuse a missing identity.
-A read operation uses REPEATABLE READ. After the insert, the host sets the transaction to READ ONLY.
+A read operation uses `REPEATABLE READ` and takes its snapshot for the insert.
+After the insert, the host sets the transaction to `READ ONLY`.
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 The host sets `client_connection_check_interval` to one second for guest transactions.
 When the deployed component enables `written_join_order`, the same setup statement sets `join_collapse_limit` and `from_collapse_limit` to one.
@@ -1353,16 +1357,17 @@ These rules include model schemas with no event registrations.
 ## Model versions
 
 A model version uses PostgreSQL's current WAL position, the position in its write-ahead log.
-The host reads `pg_current_wal_lsn()::text` before it opens the query snapshot.
-It uses that position for every declared relation in the weak ETag, together with the release digest and relation names.
+The host reads `pg_current_wal_lsn()::text` in a short read-only transaction before the operation transaction begins.
+PostgreSQL executes both transactions in one simple query message. It takes the operation snapshot at the caller insert.
+The route uses the position, release digest, and declared relations to calculate the weak ETag.
 Committed writes from every host advance the WAL position without a counter row or a table-level lock.
-Unrelated writes and rolled-back work can also advance it, so they can invalidate a tag without a change to the queried rows.
-The position belongs to the database server, not to one relation.
+Unrelated WAL activity can invalidate a tag even when the queried rows stay the same.
+The position belongs to the database server.
+PostgreSQL can write the commit record before readers see the new rows, so two reads at the same WAL position can return different rows.
 
-An admitted read-only call emits no causation message, so it does not invalidate its own tag.
-The read uses the callable-HTTP connection and needs no application-table grant.
-The list reads this position before it runs the query, as [execution](execution.md) describes.
-A failed position read leaves the response without an ETag.
+The WAL lookup uses the callable-HTTP connection and needs no application-table grant.
+The list uses the position saved at setup, as [execution](execution.md) describes.
+If PostgreSQL cannot return the position, the setup batch fails.
 Fresh databases install none of these objects. The compiler emits record history triggers as immutable migrations.
 
 ## Canonical values and SQL names

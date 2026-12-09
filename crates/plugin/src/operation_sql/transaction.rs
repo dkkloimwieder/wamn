@@ -11,8 +11,8 @@ use wamn_postgres::{
 };
 use wamn_registry::AppName;
 
-use super::query::open_stream;
-use super::{Claim, CommitFailure, SqlRows, SqlValue};
+use super::query::{open_stream, stale_statement};
+use super::{CommitFailure, SqlRows, SqlValue};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum NumberSequenceLock {
@@ -22,9 +22,9 @@ pub(crate) enum NumberSequenceLock {
 
 #[derive(Debug)]
 pub(super) struct TxnState {
+    // A finished handle can keep its connection for host rollback.
     conn: Option<Object>,
     pub(super) finished: bool,
-    pub(super) outcome_uncertain: bool,
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
@@ -33,21 +33,27 @@ pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
 pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
     pub(super) finish: Mutex<Option<[String; 3]>>,
-    xid: Arc<str>,
+    xid: String,
     statement_timeout_ms: u32,
+    wal_position: Option<String>,
 }
 
 impl Transaction {
-    pub(super) fn new(connection: ConnectionGuard, xid: String, statement_timeout_ms: u32) -> Self {
+    pub(super) fn new(
+        connection: ConnectionGuard,
+        xid: String,
+        statement_timeout_ms: u32,
+        wal_position: Option<String>,
+    ) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
                 conn: Some(connection.into_connection()),
                 finished: false,
-                outcome_uncertain: false,
             })),
             finish: Mutex::new(None),
-            xid: xid.into(),
+            xid,
             statement_timeout_ms,
+            wal_position,
         }
     }
 }
@@ -58,19 +64,14 @@ impl Drop for Transaction {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let finished = state.finished;
         state.finished = true;
         let connection = state.conn.take();
         drop(state);
         if let Some(connection) = connection {
-            if finished {
-                drop(connection);
-            } else {
-                tracing::warn!(
-                    "wamn:postgres transaction dropped without commit/rollback; destroying connection"
-                );
-                destroy_connection(connection);
-            }
+            tracing::warn!(
+                "wamn:postgres transaction dropped without commit/rollback; destroying connection"
+            );
+            destroy_connection(connection);
         }
     }
 }
@@ -87,7 +88,6 @@ impl Transaction {
         open_stream(
             connection,
             Arc::clone(&self.state),
-            Arc::clone(&self.xid),
             execution,
             sql,
             params,
@@ -96,20 +96,21 @@ impl Transaction {
         .await
     }
 
-    pub(crate) async fn claim(
-        &self,
-        operation: &CanonicalName,
-        key: &str,
-        request: Vec<u8>,
-    ) -> Result<Claim, SqlError> {
-        self.claim_request(operation, key, request).await
-    }
-
     pub(crate) fn stage_finish(&self, operation: &CanonicalName, key: &str, result: String) {
         self.stage_result(operation, key, result);
     }
 
     pub(crate) async fn wal_position(&self) -> Result<String, SqlError> {
+        if let Some(position) = &self.wal_position {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| SqlError::closed_transaction())?;
+            if state.finished || state.conn.is_none() {
+                return Err(SqlError::closed_transaction());
+            }
+            return Ok(position.to_owned());
+        }
         with_txn_conn(&self.state, |mut connection| async move {
             let result = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
                 .fetch_one(connection.connection())
@@ -309,35 +310,57 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// Returns the session error if the host cannot confirm the transaction ID after a guest statement.
-    /// Returns other `ROLLBACK` errors after destroying the connection.
-    /// Returns `Ok` if the connection was lost in the original transaction.
+    /// Returns an error and destroys the connection if the identity differs
+    /// or the host cannot roll back the transaction.
+    /// Returns `Ok` if the connection was lost.
     pub(crate) async fn rollback(&self) -> Result<(), SqlError> {
-        {
-            let state = self
+        struct FinishRollback<'a>(&'a Mutex<TxnState>);
+
+        impl Drop for FinishRollback<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .finished = true;
+            }
+        }
+
+        let connection = {
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| SqlError::closed_transaction())?;
-            if state.outcome_uncertain {
-                return Err(SqlError::closed_transaction());
+            match state.conn.take() {
+                Some(connection) => {
+                    // Use the same busy state as a query that owns the connection.
+                    state.finished = false;
+                    ConnectionGuard::new(connection)
+                }
+                None if state.finished => return Ok(()),
+                None => return Err(SqlError::closed_transaction()),
             }
-            if state.finished && state.conn.is_none() {
-                return Ok(());
-            }
-        }
-        let connection = take_conn(&self.state)?;
-        let connection = ConnectionGuard::new(connection);
-        let result =
-            super::identity::rollback_guest_transaction(connection, self.statement_timeout_ms)
-                .await
-                .map_err(|error| map_pg_error(&error));
-        if let Ok(mut transaction) = self.state.lock() {
-            transaction.finished = true;
-        }
+        };
+        let _finish = FinishRollback(&self.state);
+        let result = super::identity::rollback_guest_transaction(
+            connection,
+            &self.xid,
+            self.statement_timeout_ms,
+        )
+        .await
+        .map_err(|error| map_pg_error(&error));
         match result {
             Err(SqlError::ConnectionUnavailable) => Ok(()),
             finished => finished,
         }
+    }
+}
+
+pub(super) fn close_statement_access(state: &SharedTxnState, rollback: Option<ConnectionGuard>) {
+    if let Ok(mut transaction) = state.lock()
+        && !transaction.finished
+    {
+        transaction.finished = true;
+        transaction.conn = rollback.map(ConnectionGuard::into_connection);
     }
 }
 
@@ -374,106 +397,13 @@ where
         }
         Err(e) => {
             let mapped = map_pg_error(&e);
-            // The cache counts can agree after SQLx removes a stale statement.
-            let stale_statement = e
-                .as_database_error()
-                .is_some_and(|error| matches!(error.code().as_deref(), Some("26000" | "0A000")));
-            if stale_statement || connection_lost(&e) {
-                if let Ok(mut st) = state.lock() {
-                    st.finished = true;
-                }
+            if stale_statement(&e) || connection_lost(&e) {
+                close_statement_access(state, None);
                 drop(connection);
             } else {
                 restore_connection(connection, state);
             }
             Err(mapped)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use futures_util::StreamExt as _;
-    use sqlx::types::Uuid;
-    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
-    use wamn_postgres::{SessionIdentity, prepare_identity};
-    use wamn_routes::{HostOperation, HostRouteSet};
-    use wamn_test_infrastructure::{database, identity};
-
-    use super::{ConnectionGuard, InvocationExecution, SqlError, SqlValue, Transaction};
-
-    #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
-    async fn guest_commit_closes_the_handle_before_a_pattern_set() -> anyhow::Result<()> {
-        let project = database::project().await?;
-        let mut admin = project.admin().await?;
-        let principal = identity::platform_principal_id(&mut admin, "wamn:provisioning").await?;
-        let mut seed =
-            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
-        let sequence: Uuid = sqlx::query_scalar(
-            "INSERT INTO platform.number_sequence (app, name, pattern)
-             VALUES ('receiving', 'orders', 'PO-{seq:n}') RETURNING id",
-        )
-        .fetch_one(&mut *seed)
-        .await?;
-        seed.commit().await?;
-
-        let (_, attachment) = HostRouteSet::App
-            .attachments()
-            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberSequenceSet)
-            .expect("the numbering route is registered");
-        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
-        let pool = sqlx::PgPool::connect(login.as_str()).await?;
-        let mut connection = ConnectionGuard::new(pool.acquire().await?);
-        let identity = SessionIdentity {
-            user_id: Some(principal),
-            operation: Some(attachment.operation.clone().into()),
-            app: Some("receiving".parse()?),
-            ..SessionIdentity::default()
-        };
-        let identity = prepare_identity(AuthorityClass::GuestSql, false, &(&identity).into(), 5000)?;
-        let xid = identity.bind(connection.connection()).await?;
-        let transaction = Transaction::new(connection, xid, 5000);
-        let execution = InvocationExecution::default();
-
-        let mut commit = transaction
-            .query(
-                execution.clone(),
-                "COMMIT".into(),
-                Vec::new(),
-                tracing::Span::none(),
-            )
-            .await?;
-        while commit.batches.next().await.is_some() {}
-        assert!(matches!(
-            commit.finished.await?,
-            Err(SqlError::QueryError((code, _))) if code == "WAMN2"
-        ));
-
-        let change = transaction
-            .query(
-                execution,
-                "SELECT platform.set_pattern($1::text::uuid, $2, ARRAY['n'], ARRAY[]::text[])".into(),
-                vec![
-                    SqlValue::Text(sequence.to_string()),
-                    SqlValue::Text("ORDER-{seq:n}".into()),
-                ],
-                tracing::Span::none(),
-            )
-            .await;
-        assert!(matches!(
-            change,
-            Err(SqlError::QueryError((code, _))) if code == "WAMN2"
-        ));
-
-        let mut observer = database::observer(&project.postgres, &project.database).await?;
-        let stored: String = sqlx::query_scalar(
-            "SELECT pattern FROM platform.number_sequence WHERE id = $1",
-        )
-        .bind(sequence)
-        .fetch_one(&mut observer)
-        .await?;
-        assert_eq!(stored, "PO-{seq:n}");
-        Ok(())
     }
 }

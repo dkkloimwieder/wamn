@@ -23,7 +23,7 @@ use wamn_postgres::SessionIdentity;
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
 
-use super::operation_sql::Claim;
+use super::operation_sql::{Claim, ClaimRequest};
 use super::scope_registry;
 use super::write_log::WriteLogStore;
 use super::{OperationHost, OperationTransaction, PgCommitFailure, WAMN_POSTGRES_ID};
@@ -797,17 +797,15 @@ async fn claim_operation(
     request: Vec<u8>,
 ) -> Result<Claim, Refusal> {
     Ok(if transacted {
-        let mut transaction = open
+        let request = ClaimRequest {
+            operation: &open.operation,
+            key: &open.key,
+            bytes: &request,
+        };
+        let known_result = delete.then(|| super::write_log::DELETED_RESULT.to_owned());
+        let (transaction, claim) = open
             .postgres
-            .begin_operation_transaction(open.scope())
-            .await
-            .map_err(Refusal::Postgres)?;
-        if delete {
-            transaction =
-                transaction.with_known_result(super::write_log::DELETED_RESULT.to_owned());
-        }
-        let claim = transaction
-            .begin_opaque(&open.operation, &open.key, request)
+            .begin_claimed_transaction(open.scope(), request, known_result, &mut false)
             .await
             .map_err(Refusal::Postgres)?;
         if matches!(claim, Claim::New) {

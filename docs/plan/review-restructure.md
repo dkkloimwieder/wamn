@@ -56,7 +56,7 @@ See [Isolation and access](../structure.md#isolation-and-access) for the current
 | --- | --- | --- | --- | --- |
 | 5 | High | The system database is one instance with no backup, and holds the NATS operator root and every account key. | T6 | Open. |
 | 6 | High | One backup credential for all orgs (`project/templates/cluster.yaml` ObjectStore). | T7 | Open. |
-| 14 | Medium | Guest SQL could replace the caller in `platform.tx_identity` after ending the host transaction. | Stop guest SQL when the transaction ID changes (T14). | Closed by C1-01 (`aae9e16ec`). `crates/plugin/src/operation_sql/query.rs::open_stream` checks the transaction ID after each successful guest statement. |
+| 14 | Medium | Guest SQL could replace the caller in `platform.tx_identity` after ending the host transaction. | See the current trust decision in T14. | Closed by C1-01 (`aae9e16ec`). The owner changed the transaction rule on 2026-12-09. |
 | 15 | Low | Single-instance project clusters block node drain. | `enablePDB: false` when `instances` is 1. | Open. |
 
 Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is set; default-deny covers ingress and egress in each org namespace; no wildcard or `impersonate` in wamn Roles, with `bind` limited by name; database logins use certificates with one CA per project cluster; TokenReview checks audience, service account and namespace; NATS has one inbox prefix per user and no imports or exports; no cross-org path was found through control; each host pod has its own scheduler user limited to its own subjects (`services/identity-service/src/nats.rs::sign_host_user`); the default data user cannot publish; NATS and Postgres images are pinned by digest.
@@ -105,8 +105,7 @@ Sound today (F): orgs never share a namespace and `allowSharedHosts: false` is s
 
 ### T14. Transaction identity inside a project database
 
-- After each successful guest statement, the host checks the original transaction ID. If it changed, the host fails the call and discards the connection (finding 14).
-- An early guest commit can still store part of a call before the host detects it.
+- The owner trusts application code under the [guest transaction rules](../architecture/data-access.md#operation-references).
 - Future option, not built: only the host sets the identity, through a definer function with a per-connection secret, and a deferred constraint trigger on `platform.tx_identity` fails any commit the host has not marked finished. Not tested.
 - If an unfinished claim survives an early commit, a retry with the same operation, key and input uses the claim's age. It returns `in-progress` through the host call limit plus five seconds. After that it returns `outcome-unknown` (`crates/plugin/src/operation_sql/write_log.rs::unfinished`, `1aa24a080`).
 
