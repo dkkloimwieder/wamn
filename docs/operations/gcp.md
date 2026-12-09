@@ -1586,3 +1586,31 @@ The mean time of each stage of a request in the 8-client run, in milliseconds:
 
 The database node, an `e2-standard-2`, ran at 100 percent CPU at the 16-worker hold. From 32 workers, 8 to 11 database sessions were on CPU in each 5 s sample. No session waited for a lock.
 A read makes 7 round trips to the database and a write makes 16. Bead `wamn-kx5cb` holds the planning cost: the host runs `DEALLOCATE ALL` after each guest transaction, so no plan is reused.
+
+#### Run 4 of 2026-12-09, prepared statements kept
+
+Run 4 used platform 0.1.148 with `long.yaml` and `clients: 8`. The host keeps prepared statements on a guest connection between transactions. The full report is [inventory-bench-report-2026-12-09-run4.md](inventory-bench-report-2026-12-09-run4.md).
+
+| Workers | Run 3 rate | Run 4 rate | Run 3 p50 | Run 4 p50 | Run 3 p95 | Run 4 p95 | Run 3 p99 | Run 4 p99 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 10.1 | 9.4 | 97.4 | 104.9 | 111.5 | 116.6 | 116.9 | 139.1 |
+| 8 | 79.6 | 76.9 | 96.2 | 99.2 | 135.8 | 135.9 | 162.8 | 159.4 |
+| 16 | 105.0 | 106.5 | 147.8 | 139.8 | 223.1 | 217.7 | 254.5 | 268.5 |
+| 32 | 105.2 | 119.2 | 293.8 | 256.8 | 410.2 | 348.2 | 490.3 | 413.8 |
+| 64 | 102.8 | 121.9 | 615.4 | 510.7 | 709.1 | 640.3 | 737.5 | 688.7 |
+| 128 | 104.8 | 108.8 | 1182.4 | 1144.7 | 1383.0 | 1362.8 | 1431.7 | 1529.0 |
+
+Rates are replies per second, and the other columns are milliseconds.
+
+| | Run 3 | Run 4 |
+|---|---|---|
+| Database round trips per read | 7 | 5 |
+| Database round trips per write | 16 | 11 |
+| Statement calls without planning, 16 to 64 workers | almost none | 74 percent |
+| `current.sql` planning at 64 workers, ms per call | 103.7 | 68.9 |
+| Guest-sql connection wait at 64 workers, ms | 410 to 415 | 262 to 265 |
+| Database CPU per reply at the 64-worker hold, ms | 14.3 | 12.1 |
+| Refusals, unknown results, transport errors | 0, 0, 1 | 0, 0, 0 |
+
+`current.sql` still plans on every call, because PostgreSQL chooses a custom plan for it each time.
+The other statements mostly run a cached plan. Requests now wait first for one of the 16 guest-sql connections.
