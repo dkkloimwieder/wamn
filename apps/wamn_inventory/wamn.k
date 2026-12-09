@@ -411,7 +411,7 @@ manifest.Package {
             }
         }
     }
-    components = {wamn_inventory = {}}
+    components = {wamn_inventory = {written_join_order = True}}
     routes = {
         operations = {
             "inventory.open" = {id = "inventory-open-http", path = "/inventory/open"}
