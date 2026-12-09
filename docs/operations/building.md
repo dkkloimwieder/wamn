@@ -229,6 +229,21 @@ The schema module that `wamn.k` imports as `manifest` is [`crates/codegen/kcl/ma
 
 An overlay's `wamn.k` imports nothing from its base; `base_dependencies` stays a declaration (package, version, digest, operations) as today, because the pin is the contract and a language-level import would let the overlay drift from the sealed base. The language adds comments and defaults to the overlay; it does not compose the two packages.
 
+### Written join order
+
+Set `written_join_order = True` in a component's entry under `components` in `wamn.k`.
+Each component has its own choice, which defaults to `False`.
+With `True`, PostgreSQL keeps the order of explicit joins for that component's guest transactions.
+The planner cannot fix a bad explicit join order.
+Use real data sizes when you review the query plans before you enable this choice.
+
+PostgreSQL can reuse a generic plan with different parameter values.
+A generic plan already cached on a connection keeps its previous join order until PostgreSQL plans the statement again.
+
+A component that includes pinned base code uses the choice in its overlay package.
+The overlay author owns the deployed component and checks its plans.
+Each deployed component has one choice for all its code.
+
 ## wamn build
 
 `wamn build` compiles each authored `wamn.k` once and uses committed evidence in `.wamn/describe/`.

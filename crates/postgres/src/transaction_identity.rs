@@ -29,6 +29,8 @@ pub struct SessionIdentity {
     pub project: Option<wamn_registry::ProjectId>,
     /// The local search path. If absent, use `public`.
     pub schema: Option<String>,
+    /// Use the written join order in guest transactions.
+    pub written_join_order: bool,
     pub runner: Option<String>,
     pub role: Option<String>,
     pub user_id: Option<PrincipalId>,
@@ -312,6 +314,8 @@ impl BoundIdentity {
 #[derive(Debug, Default)]
 pub struct TransactionIdentity<'a> {
     pub schema: Option<&'a str>,
+    /// Use the written join order in guest transactions.
+    pub written_join_order: bool,
     pub runner: Option<&'a str>,
     pub role: Option<&'a str>,
     pub principal: Option<&'a PrincipalId>,
@@ -323,6 +327,7 @@ impl<'a> From<&'a SessionIdentity> for TransactionIdentity<'a> {
     fn from(identity: &'a SessionIdentity) -> Self {
         Self {
             schema: identity.schema.as_deref(),
+            written_join_order: identity.written_join_order,
             runner: identity.runner.as_deref(),
             role: identity.role.as_deref(),
             principal: identity.user_id.as_ref(),
@@ -341,6 +346,7 @@ pub fn prepare_identity(
 ) -> Result<BoundIdentity, SqlError> {
     let TransactionIdentity {
         schema,
+        written_join_order,
         runner,
         role,
         principal,
@@ -365,6 +371,7 @@ pub fn prepare_identity(
         schema,
         &bind,
         statement_timeout_ms,
+        written_join_order,
     ))
 }
 
@@ -381,6 +388,7 @@ pub(crate) fn prepare_executor_identity(
         schema,
         &bind,
         statement_timeout_ms,
+        false,
     ))
 }
 
@@ -390,6 +398,7 @@ fn prepare_bound_identity(
     schema: Option<&str>,
     bind: &str,
     statement_timeout_ms: u32,
+    written_join_order: bool,
 ) -> BoundIdentity {
     // The isolation level is stated, not inherited from a session default:
     // the write log's retry reads the identity that its insert waited on, and
@@ -414,6 +423,12 @@ fn prepare_bound_identity(
     .expect("writing transaction setup to String cannot fail");
     if class == AuthorityClass::GuestSql {
         batch.push_str(", set_config('client_connection_check_interval', '1s', true)");
+        if written_join_order {
+            batch.push_str(
+                ", set_config('join_collapse_limit', '1', true), \
+                 set_config('from_collapse_limit', '1', true)",
+            );
+        }
     }
     batch.push(';');
     BoundIdentity { batch, class }

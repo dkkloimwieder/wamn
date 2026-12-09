@@ -2874,10 +2874,14 @@ impl RoutesDeclaration {
     }
 }
 
-/// Import requirements for one package-local component group.
+/// Author-owned declarations for one package-local component group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentDeclaration {
+    /// Apply PostgreSQL's written join order to this component's guest transactions.
+    /// Defaults to false. A composed component uses the overlay's declaration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written_join_order: bool,
     /// External connection aliases available to this component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<crate::canonical_name::CanonicalName>,

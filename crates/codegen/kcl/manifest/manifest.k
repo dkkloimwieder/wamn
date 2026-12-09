@@ -250,6 +250,8 @@ schema Component:
     connections?: [str]
     exports?: {str:any}
     parameters?: {str:[any]}
+    # The deployed component's choice, including any composed base code.
+    written_join_order?: bool = False
 
 schema HttpExposure:
     id: str
