@@ -1643,3 +1643,35 @@ Rates are replies per second, and the other columns are milliseconds.
 | Refusals, unknown results, transport errors | 0, 0, 0 | 0, 0, 0 |
 
 A read by id now plans only on the first calls of a connection. Requests still wait first for one of the 16 guest-sql connections.
+
+#### Runs 6 and 7 of 2026-12-09, fewer database trips and a guest pool of 32
+
+Runs 6 and 7 used platform 0.1.150 and inventory 0.5.0 with `long.yaml` and `clients: 8`. Run 6 kept the guest pool of 16. Before run 7, one `wamn env apply` set `guest_pool_size` to 32. The full report is [inventory-bench-report-2026-12-09-run6.md](inventory-bench-report-2026-12-09-run6.md).
+
+| Workers | Rate 5 | Rate 6 | Rate 7 | p50 5 | p50 6 | p50 7 | p95 5 | p95 6 | p95 7 | p99 5 | p99 6 | p99 7 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 9.3 | 10.3 | 10.6 | 106.2 | 95.2 | 92.2 | 123.3 | 117.6 | 115.3 | 235.1 | 134.8 | 167.8 |
+| 8 | 86.6 | 95.1 | 100.0 | 89.6 | 82.1 | 77.8 | 118.0 | 108.4 | 101.3 | 164.9 | 126.9 | 119.8 |
+| 16 | 139.1 | 145.2 | 149.9 | 108.1 | 103.8 | 97.2 | 170.7 | 161.0 | 170.9 | 228.7 | 191.6 | 221.1 |
+| 32 | 172.7 | 158.1 | 165.2 | 182.2 | 202.6 | 177.0 | 276.8 | 768.7 | 344.7 | 323.1 | 925.9 | 457.9 |
+| 64 | 176.6 | 157.9 | 195.5 | 348.5 | 391.7 | 324.2 | 498.9 | 563.8 | 486.3 | 575.3 | 646.0 | 539.7 |
+| 128 | 165.1 | 154.6 | 196.9 | 762.4 | 786.0 | 638.3 | 942.0 | 1078.8 | 874.1 | 1047.7 | 1256.6 | 981.8 |
+
+Rates are replies per second, and the other columns are milliseconds.
+
+| | Run 5 | Run 6 | Run 7 |
+|---|---|---|---|
+| Guest pool | 16 | 16 | 32 |
+| Database round trips per read | 5 | 3 | 3 |
+| Database round trips per write | 11 | 4 | 4 |
+| Guest-sql connection wait at 64 workers, ms | 208 | 50 | 72 |
+| Guest sessions idle in transaction at the highest hold | 8.8 to 9.1 of 16 | 4.6 of 16 | 13.6 to 14.6 of 32 |
+| Database sessions on CPU at the highest hold | 3.3 to 3.4 | 2.2 | 6.9 to 9.0 |
+| Database CPU per reply at the highest hold, ms | 8.3 | 6.6 | 7.3 to 7.8 |
+| Database node CPU at the highest hold | not sampled | 75 percent | 95 percent |
+| Node of the host pod | not sampled | with the edge, 100 percent | without the edge, 92 to 94 percent |
+| `anetd` and NATS CPU per reply at the highest hold, ms | not sampled | 3.0 and 4.2 | 4.0 and 4.0 |
+| Refusals, unknown results, transport errors | 0, 0, 0 | 0, 0, 0 | 0, 77, 0 |
+
+In run 6 the node of the host and the edge was the limit. In run 7 the database CPU is the limit.
+The 77 unknown results of run 7 came while a draining host pod held 16 connections against the role limit of 32 (bead `wamn-7nlox.7`).
