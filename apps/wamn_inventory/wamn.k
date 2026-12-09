@@ -6,7 +6,7 @@ _stamp_columns = ["created_at", "created_by", "updated_at", "updated_by"]
 _actor_fields = {created_by = {role = "actor"}, updated_by = {role = "actor"}}
 
 manifest.Package {
-    package = {id = _package_id, version = "0.2.0"}
+    package = {id = _package_id, version = "0.3.0"}
     client_package = {name = "wamn-inventory"}
     sequences = {
         inventory = {pattern = "INV{seq:n,width=6}"}
