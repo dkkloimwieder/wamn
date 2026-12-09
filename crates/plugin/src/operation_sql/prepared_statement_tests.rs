@@ -69,15 +69,17 @@ impl GuestPool {
         connection: Object,
         identity: &SessionIdentity,
     ) -> anyhow::Result<Transaction> {
-        Ok(begin_on_connection(
+        let (transaction, _) = begin_on_connection(
             ConnectionGuard::new(connection),
             identity,
             false,
             None,
             TIMEOUT_MS,
             &self.statements,
+            None,
         )
-        .await?)
+        .await?;
+        Ok(transaction)
     }
 
     async fn migrate(&self, scripts: &[&'static str]) -> anyhow::Result<()> {

@@ -51,6 +51,12 @@ pub(super) struct DatabaseTarget<'a> {
     pub(super) env: &'a ProjectEnvKey,
 }
 
+pub(super) struct ClaimRequest<'a> {
+    pub(super) operation: &'a CanonicalName,
+    pub(super) key: &'a str,
+    pub(super) bytes: &'a [u8],
+}
+
 type RowBatches = BoxStream<'static, Vec<Vec<SqlValue>>>;
 type QueryCompletion = BoxFuture<'static, anyhow::Result<Result<(), SqlError>>>;
 
@@ -77,13 +83,14 @@ pub(super) enum CommitFailure {
     Uncertain(SqlError),
 }
 
-pub(crate) async fn begin(
+pub(super) async fn begin(
     postgres: &WamnPostgres,
     target: DatabaseTarget<'_>,
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
-) -> Result<Arc<Transaction>, SqlError> {
+    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+) -> Result<(Arc<Transaction>, bool), SqlError> {
     let (connection, policy) = postgres
         .checkout_guest(target.project, target.env)
         .await
@@ -95,9 +102,10 @@ pub(crate) async fn begin(
         causation,
         policy.statement_timeout_ms,
         &policy.guest_statements,
+        claim,
     )
     .await
-    .map(Arc::new)
+    .map(|(transaction, claimed)| (Arc::new(transaction), claimed))
 }
 
 async fn begin_on_connection(
@@ -107,7 +115,8 @@ async fn begin_on_connection(
     causation: Option<Causation>,
     statement_timeout_ms: u32,
     statements: &GuestStatementCache,
-) -> Result<Transaction, SqlError> {
+    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+) -> Result<(Transaction, bool), SqlError> {
     let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
         read,
@@ -117,10 +126,14 @@ async fn begin_on_connection(
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
-    let xid = bound
-        .bind_guest(connection.connection(), statements)
+    let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
+    let (xid, claimed) = bound
+        .bind_guest(connection.connection(), statements, claim)
         .await?;
-    Ok(Transaction::new(connection, xid, statement_timeout_ms))
+    Ok((
+        Transaction::new(connection, xid, statement_timeout_ms),
+        claimed,
+    ))
 }
 
 pub(crate) async fn claim(

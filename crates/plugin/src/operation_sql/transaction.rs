@@ -12,7 +12,7 @@ use wamn_postgres::{
 use wamn_registry::AppName;
 
 use super::query::{open_stream, stale_statement};
-use super::{Claim, CommitFailure, SqlRows, SqlValue};
+use super::{CommitFailure, SqlRows, SqlValue};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum NumberSequenceLock {
@@ -87,15 +87,6 @@ impl Transaction {
             statement_span,
         )
         .await
-    }
-
-    pub(crate) async fn claim(
-        &self,
-        operation: &CanonicalName,
-        key: &str,
-        request: Vec<u8>,
-    ) -> Result<Claim, SqlError> {
-        self.claim_request(operation, key, request).await
     }
 
     pub(crate) fn stage_finish(&self, operation: &CanonicalName, key: &str, result: String) {
