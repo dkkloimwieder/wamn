@@ -953,7 +953,12 @@ mod tests {
         assert_eq!(restored[0]["value"]["pattern"], gapless_pattern);
         let mut read = guest.begin().await?;
         wamn_postgres::bind_transaction_identity(
-            &mut read, &actor, "", config.app.as_str(), None, None,
+            &mut read,
+            &actor,
+            "",
+            config.app.as_str(),
+            None,
+            None,
         )
         .await?;
         let number: String = sqlx::query_scalar("SELECT platform.peek_number('purchase_order')")

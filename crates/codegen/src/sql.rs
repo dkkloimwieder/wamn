@@ -74,7 +74,10 @@ pub(crate) fn create(
         .collect::<Result<Vec<_>, GenerateError>>()?;
     if let Some((field, sequence)) = model.number_field() {
         let sequence = postgres_protocol::escape::escape_literal(sequence.as_str());
-        let bind = format!("platform.next_number({sequence}, ${}::text::json)", values.len() + 1);
+        let bind = format!(
+            "platform.next_number({sequence}, ${}::text::json)",
+            values.len() + 1
+        );
         values.push(match validated.column(field)?.column_type() {
             SqlValueType::Text => bind,
             ty => format!("{bind}::{}", postgres_type(ty)),

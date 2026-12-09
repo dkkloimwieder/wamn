@@ -1899,7 +1899,8 @@ async fn inventory_inactive_references_block_open_but_allow_existing_stock_chang
             continue;
         }
         let operation = wamn_package::manifest::canonical_operation_identity(
-            package.package(), &format!("inventory.{action}").parse()?,
+            package.package(),
+            &format!("inventory.{action}").parse()?,
         )?;
         let mut transaction =
             identity::transaction(&mut writer, &principal, operation.as_str()).await?;
@@ -1914,11 +1915,25 @@ async fn inventory_inactive_references_block_open_but_allow_existing_stock_chang
             .bind(changes)
             .fetch_all(&mut *transaction)
             .await?;
-        let header: Uuid = posted.first().context("posting returned no rows")?
+        let header: Uuid = posted
+            .first()
+            .context("posting returned no rows")?
             .try_get("transaction_id!")?;
         let (effect_code, mut expected) = match action {
-            "adjust" => ("adjust", vec![(source.id.as_str(), "2", "3", status, source.row_version + 1)]),
-            "status_change" => ("status", vec![(source.id.as_str(), "2", "2", fixture.usable_status, source.row_version + 1)]),
+            "adjust" => (
+                "adjust",
+                vec![(source.id.as_str(), "2", "3", status, source.row_version + 1)],
+            ),
+            "status_change" => (
+                "status",
+                vec![(
+                    source.id.as_str(),
+                    "2",
+                    "2",
+                    fixture.usable_status,
+                    source.row_version + 1,
+                )],
+            ),
             "split" => {
                 let mut child = None;
                 for row in &posted {
@@ -1927,18 +1942,45 @@ async fn inventory_inactive_references_block_open_but_allow_existing_stock_chang
                         child = Some(id);
                     }
                 }
-                ("split", vec![
-                    (source.id.as_str(), "2", "1", status, source.row_version + 1),
-                    (child.context("posting returned no split inventory")?, "0", "1", status, 1),
-                ])
+                (
+                    "split",
+                    vec![
+                        (source.id.as_str(), "2", "1", status, source.row_version + 1),
+                        (
+                            child.context("posting returned no split inventory")?,
+                            "0",
+                            "1",
+                            status,
+                            1,
+                        ),
+                    ],
+                )
             }
-            "merge" => ("merge", vec![
-                (source.id.as_str(), "2", "0", closed, source.row_version + 1),
-                (destination.id.as_str(), "2", "4", status, destination.row_version + 1),
-            ]),
+            "merge" => (
+                "merge",
+                vec![
+                    (source.id.as_str(), "2", "0", closed, source.row_version + 1),
+                    (
+                        destination.id.as_str(),
+                        "2",
+                        "4",
+                        status,
+                        destination.row_version + 1,
+                    ),
+                ],
+            ),
             _ => anyhow::bail!("missing stored posting expectations for {action}"),
         };
-        type StoredEffect = (String, String, String, i32, i32, String, String, Option<i32>);
+        type StoredEffect = (
+            String,
+            String,
+            String,
+            i32,
+            i32,
+            String,
+            String,
+            Option<i32>,
+        );
         let effects: Vec<StoredEffect> = sqlx::query_as(
             "SELECT stock.id::text, effect.src_quantity::text, stock.quantity::text,
                     stock.status_id, stock.row_version, effect_type.code,

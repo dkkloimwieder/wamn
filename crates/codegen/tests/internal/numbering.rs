@@ -588,13 +588,20 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
         let id = "00000000-0000-4000-8000-000000000004";
         seed_numbered_gadget(
             &mut writer,
-            base["sequences"]["gadget_number"]["pattern"].as_str().unwrap(),
+            base["sequences"]["gadget_number"]["pattern"]
+                .as_str()
+                .unwrap(),
         )
         .await
         .unwrap();
         let mut transaction = writer.begin().await.unwrap();
         wamn_postgres::bind_transaction_identity(
-            &mut transaction, &first, "", "fixture", None, None,
+            &mut transaction,
+            &first,
+            "",
+            "fixture",
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -678,11 +685,10 @@ async fn live_a_numbered_integer_field_inserts_the_rendered_number() {
     .unwrap();
     let mut writer = wamn_postgres::connect(database.as_str()).await.unwrap();
     seed_numbered_gadget(&mut writer, pattern).await.unwrap();
-    let principal = wamn_test_infrastructure::identity::platform_principal_id(
-        &mut writer, "wamn:provisioning",
-    )
-    .await
-    .unwrap();
+    let principal =
+        wamn_test_infrastructure::identity::platform_principal_id(&mut writer, "wamn:provisioning")
+            .await
+            .unwrap();
     sqlx::raw_sql(
         "CREATE TABLE public.gadget (
             id uuid PRIMARY KEY, line_no int NOT NULL, part_code text DEFAULT 'fixture',
@@ -696,18 +702,37 @@ async fn live_a_numbered_integer_field_inserts_the_rendered_number() {
     .unwrap();
     let mut transaction = writer.begin().await.unwrap();
     wamn_postgres::bind_transaction_identity(
-        &mut transaction, &principal, "", "fixture", None, None,
+        &mut transaction,
+        &principal,
+        "",
+        "fixture",
+        None,
+        None,
     )
     .await
     .unwrap();
-    sqlx::query("SET LOCAL ROLE wamn_app").execute(&mut *transaction).await.unwrap();
-    sqlx::query(sqlx::AssertSqlSafe(text(&package, "generated/sql/gadget/create.sql")))
-        .bind("00000000-0000-4000-8000-000000000004".parse::<uuid::Uuid>().unwrap())
-        .bind("00000000-0000-4000-8000-000000000003".parse::<uuid::Uuid>().unwrap())
-        .bind("{}")
+    sqlx::query("SET LOCAL ROLE wamn_app")
         .execute(&mut *transaction)
         .await
         .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(text(
+        &package,
+        "generated/sql/gadget/create.sql",
+    )))
+    .bind(
+        "00000000-0000-4000-8000-000000000004"
+            .parse::<uuid::Uuid>()
+            .unwrap(),
+    )
+    .bind(
+        "00000000-0000-4000-8000-000000000003"
+            .parse::<uuid::Uuid>()
+            .unwrap(),
+    )
+    .bind("{}")
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
     transaction.commit().await.unwrap();
     let mut observer = wamn_test_infrastructure::database::observer(&server, "fixture")
         .await
