@@ -5,7 +5,7 @@ use std::sync::Arc;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
 
-use super::operation_sql::{Claim, CommitFailure, DatabaseTarget, Transaction};
+use super::operation_sql::{Claim, ClaimRequest, CommitFailure, DatabaseTarget, Transaction};
 use super::types::into_guest_error;
 use super::{OperationHost, PgError};
 use super::{operation_sql, scope_registry};
@@ -14,7 +14,7 @@ use super::{operation_sql, scope_registry};
 #[derive(Debug, Clone)]
 pub struct OperationTransaction {
     pub(super) session: Arc<Transaction>,
-    known_result: Option<String>,
+    known_result: bool,
 }
 
 /// Whether the Postgres commit could have changed durable data.
@@ -38,32 +38,8 @@ impl std::fmt::Display for PgCommitFailure {
 impl std::error::Error for PgCommitFailure {}
 
 impl OperationTransaction {
-    pub fn with_known_result(mut self, result: String) -> Self {
-        self.known_result = Some(result);
-        self
-    }
-
-    pub async fn begin_opaque(
-        &self,
-        operation: &CanonicalName,
-        key: &str,
-        request: Vec<u8>,
-    ) -> Result<Claim, PgError> {
-        let claim = self
-            .session
-            .claim(operation, key, request)
-            .await
-            .map_err(into_guest_error)?;
-        if matches!(claim, Claim::New)
-            && let Some(result) = &self.known_result
-        {
-            self.session.stage_finish(operation, key, result.to_owned());
-        }
-        Ok(claim)
-    }
-
     pub(super) fn finish_opaque(&self, operation: &CanonicalName, key: &str, result: String) {
-        if self.known_result.is_none() {
+        if !self.known_result {
             self.session.stage_finish(operation, key, result);
         }
     }
@@ -99,6 +75,45 @@ impl OperationHost {
         &self,
         scope: &str,
     ) -> Result<OperationTransaction, PgError> {
+        let (transaction, _) = self.begin_transaction(scope, None).await?;
+        Ok(transaction)
+    }
+
+    pub(super) async fn begin_claimed_transaction(
+        &self,
+        scope: &str,
+        request: ClaimRequest<'_>,
+        known_result: Option<String>,
+        claim_started: &mut bool,
+    ) -> Result<(OperationTransaction, Claim), PgError> {
+        let (mut transaction, claimed) = self
+            .begin_transaction(scope, Some((&request, claim_started)))
+            .await?;
+        let claim = if claimed {
+            Claim::New
+        } else {
+            transaction
+                .session
+                .read_claim(&request)
+                .await
+                .map_err(into_guest_error)?
+        };
+        if matches!(claim, Claim::New)
+            && let Some(result) = known_result
+        {
+            transaction
+                .session
+                .stage_finish(request.operation, request.key, result);
+            transaction.known_result = true;
+        }
+        Ok((transaction, claim))
+    }
+
+    async fn begin_transaction(
+        &self,
+        scope: &str,
+        claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+    ) -> Result<(OperationTransaction, bool), PgError> {
         let identity = scope_registry::require_sql_identity(&self.scopes, scope)?;
         let project = scope_registry::project_for(&self.scopes, scope);
         let target = DatabaseTarget {
@@ -114,12 +129,16 @@ impl OperationHost {
         } else {
             scope_registry::current_run_for(&self.scopes, scope)
         };
-        let session = operation_sql::begin(&self.store, target, &identity, read, causation)
-            .await
-            .map_err(into_guest_error)?;
-        Ok(OperationTransaction {
-            session,
-            known_result: None,
-        })
+        let (session, claimed) =
+            operation_sql::begin(&self.store, target, &identity, read, causation, claim)
+                .await
+                .map_err(into_guest_error)?;
+        Ok((
+            OperationTransaction {
+                session,
+                known_result: false,
+            },
+            claimed,
+        ))
     }
 }

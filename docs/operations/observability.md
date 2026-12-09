@@ -76,8 +76,8 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres.acquire` | `wamn.operation.http` or the enclosing authorization span | Connection lookup and wait for a pool connection | `wamn.authority_class` |
 | `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout when SQLx opens a connection | None |
 | `wamn.postgres.ping` | `wamn.postgres.acquire` | Ping a reused connection that was idle for more than one second | None |
-| `wamn.postgres.bind_identity` | `wamn.operation.http` | Begin the transaction and set identity and session values in one batch | `wamn.authority_class` |
-| `wamn.postgres.write_log.claim` | `wamn.operation.http` | Insert one claim, including any wait on a conflicting transaction | None |
+| `wamn.postgres.bind_identity` | `wamn.operation.http` | Begin the transaction, set identity and session values, and insert the initial claim for a logged write. Includes any wait for the key | `wamn.authority_class` |
+| `wamn.postgres.write_log.claim` | `wamn.operation.http` | Insert an autocommit claim or retry the insert if a conflicting claim disappeared | None |
 | `wamn.postgres.write_log.read` | `wamn.operation.http` | Read one existing claim or result, including on each retry | None |
 | `wamn.postgres.write_log.record_result` | `wamn.operation.http` | Store a result when its update uses its own round trip | None |
 | `wamn.postgres.write_log.release` | `wamn.operation.http` | Delete a refused claim | None |

@@ -466,13 +466,13 @@ Workflow runs have no event ordering guarantee.
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
 Its statements read one snapshot.
-For a new logged update, the host runs `BEGIN` and inserts the identity.
-If the call has causation, the host emits a transactional message before it claims the write-log key.
-A duplicate reads the stored claim and never runs the guest.
+For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
+The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
+If the insert finds an existing key, a separate read gets the stored claim from a fresh snapshot.
+The guest runs only for a new claim.
 The guest waits for its SQL result before it returns the value that the write log stores.
 The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-SQLx sends transaction setup and causation in one batch on the operation connection.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 

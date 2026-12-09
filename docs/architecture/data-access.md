@@ -395,17 +395,14 @@ The concrete operation owner handles claims for each create, update, delete and 
 The PostgreSQL owner serves HTTP calls and workflow nodes. The edge owns its SQLx SQLite claims.
 Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
-For an operation with SQL, the host begins one transaction for each item, and the steps of that item run inside it:
+For an operation with SQL, the host opens one transaction per item.
 
-1. The host opens the transaction with `BEGIN ISOLATION LEVEL READ COMMITTED` so the read sees the latest committed claim.
-2. The operation owner claims the key with an insert that does nothing on conflict. An uncommitted claim of another transaction makes the insert wait until that transaction ends.
-3. If the insert claimed nothing, the operation owner reads the conflicting claim. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
-4. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
+1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
+2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
+3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
-The host opens the transaction and sets local session identity.
-If the call has causation, the host emits a transactional message before it claims the write-log key.
-After the component returns, the host finishes the claim and commits.
-SQLx runs each statement on the same connection.
+The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
+The host runs both batches and the work on the same connection.
 The [execution path](execution.md#native-dispatch) describes the transaction.
 
 Counter set, pattern set, and generated delete know their complete success result before the work.
