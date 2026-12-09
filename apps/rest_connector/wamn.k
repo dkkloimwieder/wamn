@@ -6,13 +6,13 @@ manifest.Package {
         integration = {
             package = "wamn_integration"
             version = "0.1.2"
-            digest = "sha256:b8e080d6468cb2fc44489ab98f4e5ecf252b6c88c1ed726ff5155b1f307023ec"
+            digest = "sha256:5377c58196697ab7da084cf29f93f9713e2d74d1d9ebea0beb481256f80cfbd9"
             operations = ["setting.read", "setting.write", "log.append"]
         }
         consumer = {
             package = "rest_consumer_fixture"
             version = "0.1.2"
-            digest = "sha256:6e6f522a0f8ed66b5541f52a259c37458f40877f9ff3b2970a3319c4f83fe766"
+            digest = "sha256:7b20e28354f9001957e603182a745e39d617c124091706266f6d01eed8de6798"
             operations = ["item.record"]
         }
     }
