@@ -1542,3 +1542,47 @@ The time outside the host at 1 worker:
 
 At 8 workers, a write's `post.sql` took 7.5 ms in run 2 against 13.2 ms in run 1. The counter row is then locked for a shorter time, and `platform.bump_counter` took 6.3 ms against 34.1 ms.
 From 16 workers on, `platform.bump_counter` is again most of the request time. Above 16 workers, the SQL time stays near 200 ms, and only the wait for a guest-sql connection grows.
+
+#### Run 3 of 2026-12-09, numbering without the row lock
+
+Run 3 used platform 0.1.147 and inventory 0.3.0, with `long.yaml` and the same database size as run 2. A second run used 8 clients, because run 3 was client capped from 128 workers. The full report is [inventory-bench-report-2026-12-08-run3.md](inventory-bench-report-2026-12-08-run3.md).
+
+| | Run 2 | Run 3 | Run 3, 8 clients |
+|---|---|---|---|
+| Workers held | 16 | 16, and 128 client capped | 16 and 64 |
+| Highest replies per second at the 16-worker hold | 79.1 | 106.4 | 105.0 |
+| p95 of that step, ms | 721.9 | 228.5 | 223.1 |
+| Replies | 77582 | 104030 | 102097 |
+| Refusals, unknown results, transport errors | 0, 0, 0 | 0, 0, 0 | 0, 0, 1 |
+
+The number statement `platform.bump_counter`, host span p50 in milliseconds:
+
+| Workers | 1 | 8 | 16 | 32 | 64 | 128 |
+|---|---|---|---|---|---|---|
+| Run 2 | 3.0 | 6.1 | 91.8 | 174.6 | 179.6 | none |
+| Run 3 | 1.7 | 2.0 | 4.2 | 6.3 | 6.6 | 6.6 |
+| Run 3, 8 clients | 1.7 | 2.1 | 4.3 | 7.5 | 6.8 | 6.6 |
+
+The server time of `current.sql` and `move post.sql` per call, from 5 s snapshots of `pg_stat_statements` during the 8-client run, in milliseconds:
+
+| Workers | 1 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|
+| `current.sql` planning | 8.2 | 17.6 | 57.8 | 99.8 | 103.7 |
+| `current.sql` execution | 0.2 | 0.2 | 0.7 | 1.1 | 1.4 |
+| `move post.sql` execution | 2.1 | 5.3 | 17.0 | 29.7 | 32.4 |
+
+The mean time of each stage of a request in the 8-client run, in milliseconds:
+
+| Stage | 1 worker, read | 1 worker, write | 16, read | 16, write | 64, read | 64, write |
+|---|---|---|---|---|---|---|
+| Bench p50 | 89.5 | 98.7 | 148.1 | 156.4 | 623.3 | 633.0 |
+| Bench p50 minus edge p50 | 67.7 | 67.7 | 57.3 | 54.0 | 53.7 | 59.7 |
+| Edge root span | 24.0 | 33.4 | 98.5 | 110.7 | 582.6 | 590.3 |
+| Operation | 18.9 | 26.6 | 86.9 | 97.5 | 567.3 | 572.9 |
+| Guest-sql connection wait | 0.2 | 0.3 | 0.4 | 0.4 | 414.7 | 410.6 |
+| Guest statements | 11.2 | 13.8 | 68.2 | 61.3 | 121.7 | 103.2 |
+| Identity checks after statements | 0.8 | 2.8 | 3.1 | 11.8 | 6.2 | 20.6 |
+| Bind, claim, read position, commit, cache clear | 4.3 | 6.7 | 12.6 | 20.6 | 19.8 | 34.0 |
+
+The database node, an `e2-standard-2`, ran at 100 percent CPU at the 16-worker hold. From 32 workers, 8 to 11 database sessions were on CPU in each 5 s sample. No session waited for a lock.
+A read makes 7 round trips to the database and a write makes 16. Bead `wamn-kx5cb` holds the planning cost: the host runs `DEALLOCATE ALL` after each guest transaction, so no plan is reused.
