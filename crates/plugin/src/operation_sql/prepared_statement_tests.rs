@@ -204,6 +204,76 @@ async fn backend_pid(transaction: &Transaction) -> anyhow::Result<i32> {
     Ok(*pid)
 }
 
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_join_order_settings_reset_before_another_app_reuses_the_connection()
+-> anyhow::Result<()> {
+    const SETTINGS: &str = "SELECT pg_catalog.pg_backend_pid(),
+        pg_catalog.current_setting('join_collapse_limit')::integer,
+        pg_catalog.current_setting('from_collapse_limit')::integer,
+        (SELECT reset_val::integer FROM pg_catalog.pg_settings WHERE name = 'join_collapse_limit'),
+        (SELECT reset_val::integer FROM pg_catalog.pg_settings WHERE name = 'from_collapse_limit')";
+
+    let settings = async |transaction: &Transaction| -> anyhow::Result<(i32, [i32; 2], [i32; 2])> {
+        let rows = guest_query(transaction, SETTINGS, Vec::new()).await?;
+        let [row] = rows.as_slice() else {
+            anyhow::bail!("the settings query did not return one row");
+        };
+        let [
+            SqlValue::Int32(pid),
+            SqlValue::Int32(join),
+            SqlValue::Int32(from),
+            SqlValue::Int32(default_join),
+            SqlValue::Int32(default_from),
+        ] = row.as_slice()
+        else {
+            anyhow::bail!("the settings query returned unexpected types");
+        };
+        Ok((*pid, [*join, *from], [*default_join, *default_from]))
+    };
+    let guest = GuestPool::new().await?;
+    let enabled = SessionIdentity {
+        written_join_order: true,
+        ..guest.identity.clone()
+    };
+    let disabled = SessionIdentity {
+        app: Some("shipping".parse()?),
+        ..guest.identity.clone()
+    };
+
+    for commits in [true, false] {
+        let first = guest
+            .begin_with(guest.pool.acquire().await?, &enabled)
+            .await?;
+        let (pid, limits, defaults) = settings(&first).await?;
+        ensure!(
+            defaults.iter().all(|&value| value != 1),
+            "the server defaults must differ from the guest limits"
+        );
+        ensure!(
+            limits == [1, 1],
+            "the enabled guest did not get both limits"
+        );
+        if commits {
+            commit(&first).await?;
+        } else {
+            first.rollback().await?;
+        }
+
+        let next = guest
+            .begin_with(guest.pool.acquire().await?, &disabled)
+            .await?;
+        let (current_pid, limits, _) = settings(&next).await?;
+        ensure!(current_pid == pid, "the pool did not reuse the connection");
+        ensure!(
+            limits == defaults,
+            "the disabled guest did not get the server defaults"
+        );
+        commit(&next).await?;
+    }
+    Ok(())
+}
+
 async fn ensure_replaced(guest: &GuestPool, original: i32) -> anyhow::Result<()> {
     let next = guest.begin().await?;
     ensure!(

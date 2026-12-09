@@ -37,6 +37,9 @@ pub struct AppComponent {
     pub connections: Vec<AppConnection>,
     /// Absent for a component that declares no SQL.
     pub schema: Option<String>,
+    /// Use the written join order in guest transactions for this component.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written_join_order: bool,
     pub operations: BTreeMap<wamn_package::canonical_name::CanonicalName, AppOperation>,
 }
 
@@ -181,6 +184,7 @@ mod tests {
                     digest: wamn_digest::bytes_sha256(sibling.as_bytes()),
                     connections: Vec::new(),
                     schema: None,
+                    written_join_order: false,
                     operations: operations
                         .iter()
                         .map(|export| {

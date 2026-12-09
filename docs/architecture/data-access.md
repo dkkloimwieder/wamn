@@ -350,9 +350,11 @@ The same batch reads PostgreSQL's prepared statement list.
 The host returns the connection to the pool when the list contains no SQL-created statements and its protocol statement count matches SQLx's cache count.
 If either condition fails, the host closes the connection.
 
-Apps share the project pool. Reuse requires the same PostgreSQL session, app, and bound search path.
+Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
 If the cache owner changes, the host clears a populated cache before guest SQL runs.
 A clear adds one round trip.
+Changing `written_join_order` adds no round trip. A generic plan is a plan that PostgreSQL can reuse with different parameter values.
+A cached generic plan keeps its previous join order until PostgreSQL plans the statement again.
 
 After a deploy changes a prepared statement's result columns, one call per connection can fail.
 The guest receives the `query-error` variant of the WIT type `pg-error` with SQLSTATE `0A000`.
@@ -985,6 +987,9 @@ Its accessors expose the principal, role, and application. Policies call them th
 A read operation uses REPEATABLE READ. After the insert, the host sets the transaction to READ ONLY.
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 The host sets `client_connection_check_interval` to one second for guest transactions.
+When the deployed component enables `written_join_order`, the same setup statement sets `join_collapse_limit` and `from_collapse_limit` to one.
+PostgreSQL drops both transaction-local settings at commit or rollback.
+The default uses the server's settings. [Package manifest](../operations/building.md#written-join-order)
 If a guest disables both this check and `statement_timeout`, its query can keep running until PostgreSQL detects the disconnect.
 
 A shared map holds one pool per project and login.

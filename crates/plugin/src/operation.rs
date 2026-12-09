@@ -736,6 +736,7 @@ fn authorize_entry(
             .schema
             .clone()
             .or_else(|| facts.identity.schema.clone()),
+        written_join_order: component.written_join_order,
         user_id: caller.map(|caller| caller.principal_id().to_owned()),
         operation: Some(operation.clone()),
         ..facts.identity.clone()
@@ -1063,6 +1064,7 @@ impl OperationWorkload {
     ) -> anyhow::Result<Arc<AuthorizedInvocation>> {
         let identity = SessionIdentity {
             schema: component.schema.clone(),
+            written_join_order: component.written_join_order,
             user_id: Some(*request.caller.principal_id()),
             role: request.caller.active_role().map(String::from),
             operation: Some(request.operation.clone()),

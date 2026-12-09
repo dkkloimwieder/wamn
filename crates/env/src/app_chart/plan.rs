@@ -84,6 +84,7 @@ pub fn roles(
     let mut typed_operations = BTreeSet::new();
     for (package_id, component) in published_components(package_manifests) {
         let name = component_name(package_id, &component.descriptor.component);
+        let manifest = &package_manifests[package_id];
         let connections = component_connections(
             &component.descriptor,
             &name,
@@ -95,7 +96,7 @@ pub fn roles(
         let operations = component_operations(
             &component.descriptor,
             &name,
-            &package_manifests[package_id],
+            manifest,
             publication.operations.get(package_id),
             &mut typed_operations,
         )?;
@@ -109,6 +110,8 @@ pub fn roles(
                 .get(package_id)
                 .with_context(|| format!("missing runtime schema result for {package_id}"))?
                 .clone(),
+            written_join_order: manifest.components[component.descriptor.component.as_str()]
+                .written_join_order,
             operations,
         });
     }
@@ -614,6 +617,51 @@ mod tests {
     fn sibling(packages: &BTreeMap<PackageName, PackageManifest>, component: &str) -> String {
         let (package, _) = packages.first_key_value().unwrap();
         super::component_name(package, &component.parse().unwrap())
+    }
+
+    #[test]
+    fn written_join_order_reaches_only_the_component_that_declares_it() {
+        let mut packages =
+            packages(&[component("fixed", &[], &[]), component("default", &[], &[])]);
+        let manifest = packages.values_mut().next().unwrap();
+        assert!(
+            manifest
+                .components
+                .values()
+                .all(|declaration| !declaration.written_join_order),
+            "components that omit written_join_order must default to false"
+        );
+        manifest
+            .components
+            .get_mut("fixed")
+            .unwrap()
+            .written_join_order = true;
+        let mut expected: Vec<_> = manifest
+            .components
+            .iter()
+            .map(|(name, declaration)| {
+                let sibling =
+                    super::component_name(&manifest.package.id, &name.as_str().parse().unwrap());
+                (sibling, declaration.written_join_order)
+            })
+            .collect();
+        expected.sort_unstable();
+        *manifest = serde_json::from_value(serde_json::to_value(&*manifest).unwrap()).unwrap();
+
+        let role = render(&packages, &[]).unwrap();
+        let config: wamn_app::app_config::AppConfig = serde_json::from_str(
+            role.config[wamn_app::app_config::APP_CONFIG]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut actual: Vec<_> = config
+            .components
+            .into_iter()
+            .map(|entry| (entry.name, entry.written_join_order))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[test]

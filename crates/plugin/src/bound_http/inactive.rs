@@ -135,6 +135,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
                 binding("files", "wasmcloud:blobstore", "gcs", store_id)?,
             ],
             schema: None,
+            written_join_order: false,
             operations: [(
                 operation.clone(),
                 AppOperation {
