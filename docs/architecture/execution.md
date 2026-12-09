@@ -466,6 +466,16 @@ Workflow runs have no event ordering guarantee.
 The host opens each identity transaction with `BEGIN ISOLATION LEVEL READ COMMITTED`, so a session default cannot change the level that the [write log](data-access.md#the-write-log) retry depends on.
 A read operation opens with `BEGIN ISOLATION LEVEL REPEATABLE READ`. The host inserts its caller, then runs `SET TRANSACTION READ ONLY`.
 Its statements read one snapshot.
+
+The platform trusts application code. The platform team reviews it.
+A guest that sends `COMMIT` can commit part of an operation and bind another caller for its own later statements.
+The platform team must revisit this trust decision before it runs application code from outside the team.
+
+The host tests the transaction ID in the commit or rollback batch.
+If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
+The host returns the connection to the pool if the reset succeeds and the prepared statement guard passes.
+For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
+
 For a new logged update, the host runs `BEGIN` and inserts the identity.
 If the call has causation, the host emits a transactional message before it claims the write-log key.
 A duplicate reads the stored claim and never runs the guest.

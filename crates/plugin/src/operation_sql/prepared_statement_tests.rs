@@ -6,12 +6,15 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError};
+use wamn_postgres::{
+    ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError,
+    bind_transaction_identity,
+};
 use wamn_test_infrastructure::{database, identity};
 
 use crate::PgError;
 use crate::operation_sql::transaction::{restore_connection, take_conn};
-use crate::operation_sql::{SqlValue, Transaction, begin_on_connection};
+use crate::operation_sql::{CommitFailure, SqlValue, Transaction, begin_on_connection};
 use crate::types::into_guest_error;
 
 const TIMEOUT_MS: u32 = 5000;
@@ -278,11 +281,129 @@ async fn ensure_replaced(guest: &GuestPool, original: i32) -> anyhow::Result<()>
     let next = guest.begin().await?;
     ensure!(
         backend_pid(&next).await? != original,
-        "an inconsistent cache returned to the pool"
+        "the pool reused the discarded connection"
     );
     next.wal_position()
         .await
         .map_err(|_| anyhow::anyhow!("host statement failed on the replacement connection"))?;
+    commit(&next).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_commit_allows_later_statements_but_fails_host_commit() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = backend_pid(&transaction).await?;
+    guest_query(&transaction, "COMMIT", Vec::new()).await?;
+    ensure!(
+        backend_pid(&transaction).await? == backend,
+        "the later statement did not run on the same connection"
+    );
+
+    let result = transaction
+        .commit(Some(InvocationExecution::default()))
+        .await;
+    ensure!(
+        matches!(result, Err(CommitFailure::Uncertain(_))),
+        "the host commit did not report an uncertain outcome"
+    );
+    ensure_replaced(&guest, backend).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_commit_and_chain_fails_host_rollback() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let principal =
+        identity::platform_principal_id(&mut guest.project.admin().await?, "wamn:executor").await?;
+    let transaction = guest.begin().await?;
+    let backend = backend_pid(&transaction).await?;
+    guest_query(&transaction, "COMMIT AND CHAIN", Vec::new()).await?;
+    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+    bind_transaction_identity(
+        connection.connection(),
+        &principal,
+        "",
+        "receiving",
+        None,
+        None,
+    )
+    .await?;
+    restore_connection(connection, &transaction.state);
+    let rows = guest_query(
+        &transaction,
+        "SELECT wamn_authority.current_principal_id() = $1::text::uuid",
+        vec![SqlValue::Text(principal.to_string())],
+    )
+    .await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
+        "the replacement transaction did not bind the caller"
+    );
+
+    ensure!(
+        transaction.rollback().await.is_err(),
+        "the host rollback accepted the replacement transaction"
+    );
+    ensure_replaced(&guest, backend).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_statement_error_allows_rollback_and_connection_reuse() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = backend_pid(&transaction).await?;
+    let rows = guest_query(
+        &transaction,
+        "SELECT pg_catalog.pg_try_advisory_lock(8)",
+        Vec::new(),
+    )
+    .await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
+        "the session did not acquire the advisory lock"
+    );
+    guest_query(&transaction, "SAVEPOINT before_error", Vec::new()).await?;
+    let result = query_outcome(&transaction, "SELECT 1 / 0", Vec::new()).await?;
+    ensure!(
+        matches!(result, Err(SqlError::QueryError((code, _))) if code == "22012"),
+        "PostgreSQL did not report division by zero"
+    );
+    let result = query_outcome(
+        &transaction,
+        "ROLLBACK TO SAVEPOINT before_error",
+        Vec::new(),
+    )
+    .await?;
+    ensure!(
+        matches!(result, Err(SqlError::QueryError((code, _))) if code == "WAMN2"),
+        "the guest statement did not receive the closed transaction error"
+    );
+    let result = transaction
+        .commit(Some(InvocationExecution::default()))
+        .await;
+    ensure!(
+        matches!(result, Err(CommitFailure::Uncertain(SqlError::QueryError((code, _)))) if code == "WAMN2"),
+        "the host commit did not receive the closed transaction error"
+    );
+
+    transaction.rollback().await?;
+    let next = guest.begin_on_backend(backend).await?;
+    let rows = guest_query(
+        &next,
+        "SELECT NOT EXISTS (
+            SELECT FROM pg_catalog.pg_locks
+            WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory'
+         )",
+        Vec::new(),
+    )
+    .await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
+        "the reused session still holds the advisory lock"
+    );
     commit(&next).await
 }
 

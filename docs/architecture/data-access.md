@@ -249,18 +249,19 @@ Its handle exposes `query` on the `wamn_app` login.
 The guest handle exposes no transaction completion methods.
 Every composed member borrows the same operation transaction.
 
-Developer rule: guest SQL never ends the host transaction. Do not issue `COMMIT`, `END` or `ROLLBACK` from guest SQL.
-The host does not inspect SQL text. SQLx 0.9 keeps the protocol transaction status private.
-The host keeps the transaction ID from its identity insert.
-After each successful guest statement, the host reads the current ID with `pg_catalog.pg_current_xact_id()` in a separate statement.
-It compares the IDs before it reports success or accepts another statement for that transaction.
-At host commit, the finish statement requires the original ID through `wamn_authority.current_identity()`.
-If the host cannot confirm the transaction ID or the bound identity, it fails the invocation and discards the connection.
-PostgreSQL can store part of a call before the host detects an early commit. A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
-The old identity does not apply to later transactions. History triggers and row policies refuse statements with no identity.
+The platform trusts application code. The platform team reviews it.
+Leave transaction completion to the host.
+A guest that sends `COMMIT` can commit part of the operation and bind another caller for its own later statements.
+After a guest `COMMIT`, a later failure can reach the caller as an ordinary refusal while earlier writes stay committed.
+The platform team must revisit this trust decision before it runs application code from outside the team.
+
+The host keeps the transaction ID from its identity insert. The commit and rollback batches require that ID through `wamn_authority.current_identity()`.
+A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
+The old identity applies only to its original transaction. History triggers and row policies refuse statements with no identity.
 
 Each query returns column names, a stream of rows, and a closing result.
 The caller consumes the rows, then awaits the closing result to learn whether the query succeeded.
+A statement error closes the guest handle. The host can keep the connection for rollback and reset.
 Dropping the stream early aborts its query and destroys its connection.
 The host buffers a bounded number of rows and applies the statement timeout.
 It imposes no row limit.
@@ -343,12 +344,15 @@ Serialization and deadlock errors reach the caller without an automatic transact
 ### Guest session reset
 
 The host uses one round trip to end the guest transaction and reset the session.
+If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
+For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
 The reset restores authorization, role, settings, and the statement timeout.
 It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
 
 The same batch reads PostgreSQL's prepared statement list.
-The host returns the connection to the pool when the list contains no SQL-created statements and its protocol statement count matches SQLx's cache count.
-If either condition fails, the host closes the connection.
+The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
+If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
+If the reset or either condition fails, the host closes the connection.
 
 Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
 If the cache owner changes, the host clears a populated cache before guest SQL runs.

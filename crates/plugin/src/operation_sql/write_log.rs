@@ -9,7 +9,7 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
-use super::identity::finish_guest_transaction;
+use super::identity::{check_transaction_sql, finish_guest_transaction};
 use super::query::interrupted_sql_error;
 use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
@@ -48,12 +48,12 @@ pub(super) async fn commit_transaction(
     statement_timeout_ms: u32,
     execution: &InvocationExecution,
 ) -> Result<(), CommitFailure> {
-    let mut batch = format!(
-        "SELECT 1 / COALESCE(\
-         ((SELECT (wamn_authority.current_identity()).xid) = {}::text::xid8)::integer, 0); \
-         SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
-        escape::escape_literal(xid),
-    );
+    let mut batch = check_transaction_sql(xid);
+    write!(
+        batch,
+        " SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
+    )
+    .expect("writing the statement timeout to String cannot fail");
     if let Some([operation, key, output]) = finish {
         write!(
             batch,
