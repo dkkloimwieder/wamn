@@ -85,11 +85,7 @@ pub(super) struct ModelDescription<'a> {
     pub api: WamnApi,
     pub paths: &'a BTreeMap<String, Vec<String>>,
     pub changes: bool,
-    pub number: Option<(
-        &'a str,
-        &'a wamn_package::manifest::source_name::SourceName,
-        &'a wamn_number_pattern::Pattern,
-    )>,
+    pub number: Option<(&'a str, &'a wamn_number_pattern::Pattern)>,
 }
 
 /// The shared input of every authored-operation guest emitter.
@@ -167,7 +163,7 @@ pub(super) fn emit_model(
                     format!("{model_name}.{field} numbers from undeclared sequence {sequence}"),
                 )
             })?;
-        Some((field, sequence, pattern))
+        Some((field, pattern))
     } else {
         None
     };

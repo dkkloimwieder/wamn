@@ -207,6 +207,7 @@ impl Transaction {
         &self,
         sequence: &str,
         pattern: &str,
+        parts: serde_json::Value,
         sequence_counters: &[&str],
         row_counters: &[&str],
     ) -> Result<bool, SqlError> {
@@ -216,7 +217,7 @@ impl Transaction {
                 let statement = sqlx::Executor::prepare(
                     &mut *raw,
                     sqlx::SqlSafeStr::into_sql_str(
-                        "SELECT platform.set_pattern($1::text::uuid, $2, $3, $4)",
+                        "SELECT platform.set_pattern($1::text::uuid, $2, $3, $4, $5)",
                     ),
                 )
                 .instrument(tracing::info_span!(
@@ -227,6 +228,7 @@ impl Transaction {
                     .query_scalar()
                     .bind(sequence)
                     .bind(pattern)
+                    .bind(parts)
                     .bind(sequence_counters)
                     .bind(row_counters)
                     .fetch_one(raw)

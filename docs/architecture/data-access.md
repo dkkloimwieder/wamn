@@ -546,7 +546,7 @@ The [write log](#the-write-log) section defines unfinished claim responses, late
 ## Numbering
 
 A document number is a rendered text, such as `P-00000017`.
-The guest renders each number with SQL in the application's operation transaction.
+PostgreSQL renders each number in the application's operation transaction.
 An unkeyed counter uses a PostgreSQL sequence by default. Concurrent transactions can take numbers without waiting for each other to commit.
 A rollback leaves a gap. Add `gapless` to an unkeyed counter to hold its row lock until the transaction ends and return the number on rollback.
 
@@ -598,35 +598,44 @@ For example, `B{seq:batch,per=batch_id,width=4}-{seq:line,reset=batch,width=3}` 
 
 ### Rendering
 
-The generated guest accessors call `wamn_guest::postgres_statements::next_number` or `peek_number` with the existing operation transaction.
-These library functions run SQL through that transaction. They have no host numbering import.
-The SQL resolves the sequence through `wamn_authority.current_app()` and the sequence name.
-The host stores the application's name from `env.yaml` in `platform.tx_identity.app`.
-The identity function reads that protected row for the open transaction.
-The functions read the stored pattern, so an edited pattern still applies.
+Call `platform.next_number(sequence_name, keys)` in the statement that needs the number.
+Use `json_build_object` to pass named keys as text.
+Omit the second argument for a pattern without keys.
 
-The keys hold each value that the pattern names as text, or `None` for null.
-The guest checks every required key before it advances a counter.
-It takes counters in name order, after any counter that supplies their key.
-An unkeyed or `reset=` counter calls `platform.bump_counter`.
-A `per=` counter reads its key first and calls `platform.assign_counter` when the key is absent.
-A peek reads the last issued values without advancing a counter.
-For an unkeyed counter that uses a PostgreSQL sequence, this includes numbers taken by transactions that roll back.
+```sql
+INSERT INTO purchase_order (number, site)
+VALUES (platform.next_number('purchase_order', json_build_object('site', $1::text)), $1)
+RETURNING number;
+```
 
-The library returns these SQLSTATE values for refused inputs:
+For a multi-row insert, put the function call in the expression for the number column.
+PostgreSQL calls it for each row that needs a number.
+A generated model create calls it inside the insert for a numbered field.
+The order in which one statement assigns numbers to its rows is unspecified.
 
-- `42704` for an unknown sequence of the application.
-- `22023` for missing, empty or repeated keys or an invalid pattern.
-- `22004` for a null key.
-- `P0002` when a counter issued no number.
+PostgreSQL resolves the sequence by name and by the application that `wamn_authority.current_app()` returns.
+Rust parses patterns when a writer stores them.
+PostgreSQL renders the stored parts and applies the current pattern on the next call.
+It checks all required keys before taking a number.
+It takes counters in name order after any counter that supplies their key.
+Use `platform.peek_number(sequence_name, keys)` to read the last issued number without advancing it.
+For an unkeyed counter that uses a PostgreSQL sequence, the last issued value includes numbers taken by transactions that roll back.
 
-A failed SQL statement aborts the operation transaction.
-The generated callable accessors get the same host transaction through `operation-transaction`.
-They take a key struct with the fields that the default pattern names.
+The functions return these SQLSTATE values:
+
+- `42704` for an unknown sequence of the bound application.
+- `22023` for an invalid keys object, a repeated key, or a missing, empty or non-text required key.
+- `22004` for a required key with a JSON null value.
+
+`platform.peek_number` returns SQL null when a counter issued no number.
+The guest accessor returns `P0002` for that result. The operation can still take a number in the same transaction.
+A refusal from `platform.next_number` or `platform.peek_number` ends the transaction, so check the key values before the call.
+Generated guest accessors take a key struct with the fields that the default pattern names.
+Each accessor calls the corresponding SQL function once in the existing operation transaction.
 
 ### Counters
 
-`platform.number_sequence` holds one row for each application and sequence name, with its pattern.
+`platform.number_sequence` holds one row for each application and sequence name, with its pattern and parsed parts.
 `platform.number_counter_state` holds one row for each sequence, counter, and key value.
 For a row-backed counter, `value` holds the next value or the value assigned to a `per=` key.
 The key `''` holds the next value for a `per=` counter.
@@ -640,6 +649,8 @@ The `platform.number_counter` view provides the last issued value and the next p
 During the first apply with this schema, an exclusive lock waits for writes from the old counter functions to end.
 The database owner creates each sequence object at the stored next value and replaces the old write path in the same transaction.
 Later applies leave those positions alone.
+Project setup parses existing patterns before it installs the renderer.
+An invalid stored pattern causes setup to roll back.
 An application reset keeps number patterns and restarts counters at 1.
 Counter-set claims survive reset within the write log's retention period.
 A retry of a retained claim returns the stored result and leaves the counter at its current position.
@@ -1055,17 +1066,17 @@ The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
 `wamn_app` can use the `platform` schema and read `user`, `role`, `user_role`, `permission`, `env`, and the platform configuration tables.
-It can run the counter functions and `platform.set_pattern` and use the write log. The role has no grant on `platform.pat`.
+It can run the number functions and `platform.set_pattern` and use the write log. The role has no grant on `platform.pat`.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`.
 It refuses a sequence outside the bound application with `undefined_object`.
 It advances a PostgreSQL sequence or updates a row-backed counter. [Counters](#counters)
-The guest calls the counter functions in the host operation transaction.
+`platform.next_number` calls the counter functions inside the statement that takes the number.
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and requires a sequence from the bound application.
 It gives a `per=` counter one value for each key under a transaction advisory lock.
 It refuses the `''` key with `invalid_parameter_value`.
 `platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and checks the application and operation in the bound transaction identity.
 It refuses a value below 1 with `invalid_parameter_value`.
-`platform.set_pattern` is `SECURITY DEFINER` and accepts the counter names from the host's parsed pattern.
+`platform.set_pattern` is `SECURITY DEFINER` and stores the parts and counter names from the host's parsed pattern.
 It checks the application and operation in the same order.
 Both functions refuse a missing sequence with SQLSTATE `42501`.
 Both functions compare the operation name without its version suffix.

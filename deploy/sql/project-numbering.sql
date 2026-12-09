@@ -294,48 +294,6 @@ END;
 $$;
 REVOKE ALL ON FUNCTION platform.set_counter(uuid, text, text, bigint) FROM PUBLIC;
 
-CREATE OR REPLACE FUNCTION platform.set_pattern(target_sequence uuid, target_pattern text,
-                                                sequence_counters text[], row_counters text[])
-RETURNS boolean
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog
-AS $$
-DECLARE
-    caller platform.tx_identity := wamn_authority.current_identity();
-    sequence_app text;
-BEGIN
-    SELECT s.app INTO sequence_app
-      FROM platform.number_sequence AS s
-      WHERE s.id = target_sequence
-      FOR UPDATE;
-    IF sequence_app IS NULL OR caller.app IS DISTINCT FROM sequence_app THEN
-        RAISE EXCEPTION 'number sequence is unavailable to this application'
-            USING ERRCODE = 'insufficient_privilege';
-    END IF;
-    IF split_part(caller.operation, '@', 1) IS DISTINCT FROM 'wamn-control:number-sequence/set' THEN
-        RAISE EXCEPTION 'operation cannot set a number sequence pattern'
-            USING ERRCODE = 'insufficient_privilege';
-    END IF;
-    -- Keep old sequence objects available to callers that read the old pattern.
-    IF EXISTS (
-        SELECT FROM platform.number_counter_state AS c
-        WHERE c.sequence_id = target_sequence AND c.counter = ANY(row_counters)
-          AND c.sequence_object IS NOT NULL
-    ) THEN
-        RETURN false;
-    END IF;
-    PERFORM platform.ensure_number_counter_sequences(target_sequence, sequence_counters);
-    UPDATE platform.number_sequence AS s SET pattern = target_pattern WHERE s.id = target_sequence;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'number sequence is unavailable to this application'
-            USING ERRCODE = 'insufficient_privilege';
-    END IF;
-    RETURN true;
-END;
-$$;
-REVOKE ALL ON FUNCTION platform.set_pattern(uuid, text, text[], text[]) FROM PUBLIC;
-
 CREATE FUNCTION platform.number_counter_patterns(target_sequence uuid)
 RETURNS TABLE(pattern text, history_position bigint)
 LANGUAGE sql STABLE SECURITY DEFINER

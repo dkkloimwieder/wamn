@@ -239,7 +239,7 @@ async fn fixture(package: &str, app: &str) -> anyhow::Result<App> {
 }
 
 common::journey! {
-    /// Generated sequence bindings run in a guest command without any record.
+    /// Generated sequence bindings recover from an empty peek in a guest command.
     async fn a_command_numbers_without_a_record_and_with_a_key_map() -> anyhow::Result<()> {
         let app = fixture(FIXTURE_PACKAGE, FIXTURE).await?;
         let paths = &app.routes;
@@ -257,19 +257,22 @@ common::journey! {
                 }]),
             )
             .await?;
+            let bare_before = (index > 1).then(|| format!("L-{}", index - 1));
             let bare = format!("L-{index}");
             let gapless = format!("G-{index}");
             let observed = &answer[0]["value"];
-            anyhow::ensure!(
-                observed["records"] == "0"
-                    && observed["bare"] == bare
-                    && observed["bare_peek"] == bare
-                    && observed["gapless"] == gapless
-                    && observed["gapless_peek"] == gapless
-                    && observed["keyed"] == keyed
-                    && observed["keyed_peek"] == keyed,
-                "number {index} answers {bare} and {keyed}: {answer}"
-            );
+            for (field, matches) in [
+                ("records", observed["records"] == "0"),
+                ("bare_before", observed["bare_before"] == json!(bare_before)),
+                ("bare", observed["bare"] == bare),
+                ("bare_peek", observed["bare_peek"] == bare),
+                ("gapless", observed["gapless"] == gapless),
+                ("gapless_peek", observed["gapless_peek"] == gapless),
+                ("keyed", observed["keyed"] == keyed),
+                ("keyed_peek", observed["keyed_peek"] == keyed),
+            ] {
+                anyhow::ensure!(matches, "number.issue iteration {index}: unexpected {field}");
+            }
         }
         Ok(())
     }

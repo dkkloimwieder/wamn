@@ -4,6 +4,7 @@
 
 use super::{AuthoredSql, GeneratedPackage};
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 use wamn_identity_protocol::PlatformComponent;
 use wamn_package::manifest::ManifestErrorType as GenerateErrorType;
 use wamn_scalar::SqlValueType;
@@ -512,6 +513,25 @@ async fn project_database() -> (wamn_test_infrastructure::containers::Postgres, 
     (server, database)
 }
 
+async fn seed_numbered_gadget(
+    connection: &mut sqlx::PgConnection,
+    pattern: &str,
+) -> anyhow::Result<()> {
+    let mut transaction =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(connection).await?;
+    let parts = wamn_number_pattern::postgres_parts(&wamn_number_pattern::parse(pattern)?);
+    sqlx::query(
+        "INSERT INTO platform.number_sequence (app, name, pattern, pattern_parts)
+         VALUES ('fixture', 'gadget_number', $1, $2)",
+    )
+    .bind(pattern)
+    .bind(parts)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 /// Run the emitted statements under their emitted column grants, including
 /// an overlay that omits the owner's field declarations.
 #[tokio::test]
@@ -530,7 +550,7 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
             std::slice::from_ref(&base),
         )
         .unwrap();
-        let (_server, database) = project_database().await;
+        let (server, database) = project_database().await;
         sqlx::raw_sql(
             "CREATE SCHEMA inventory; CREATE TABLE inventory.gadget (
             id uuid PRIMARY KEY DEFAULT uuidv7(), part_code text UNIQUE NOT NULL,
@@ -549,48 +569,76 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
             .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
             .await
             .unwrap();
-        let mut observer = wamn_postgres::connect(database.as_str()).await.unwrap();
+        let mut writer = wamn_postgres::connect(database.as_str()).await.unwrap();
         let first = wamn_test_infrastructure::identity::platform_principal_id(
-            &mut observer,
+            &mut writer,
             &PlatformComponent::ApplyPackage.principal_name(),
         )
         .await
         .unwrap();
         let second = wamn_test_infrastructure::identity::platform_principal_id(
-            &mut observer,
+            &mut writer,
             &PlatformComponent::Executor.principal_name(),
         )
         .await
         .unwrap();
-        let bind_first = wamn_postgres::transaction_identity_sql(&first, "", "fixture", None, None);
         let bind_second =
             wamn_postgres::transaction_identity_sql(&second, "", "fixture", None, None);
         let stock = "00000000-0000-4000-8000-000000000003";
         let id = "00000000-0000-4000-8000-000000000004";
-        let create = text(&package, "generated/sql/gadget/create.sql");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "SET ROLE wamn_app; SET search_path TO inventory, pg_catalog;
-            {bind_first}; PREPARE create_gadget AS {create}
-            EXECUTE create_gadget('{id}', '{stock}', 'G-1');"
-        )))
-        .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
+        seed_numbered_gadget(
+            &mut writer,
+            base["sequences"]["gadget_number"]["pattern"]
+                .as_str()
+                .unwrap(),
+        )
         .await
         .unwrap();
-        let row: uuid::Uuid = sqlx::query_scalar("SELECT id FROM inventory.gadget")
-            .fetch_one(&mut observer)
+        let mut transaction = writer.begin().await.unwrap();
+        wamn_postgres::bind_transaction_identity(
+            &mut transaction,
+            &first,
+            "",
+            "fixture",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql("SET LOCAL ROLE wamn_app; SET LOCAL search_path TO inventory, pg_catalog")
+            .execute(&mut *transaction)
             .await
             .unwrap();
+        let create = text(&package, "generated/sql/gadget/create.sql");
+        let keys = json!({"stock_id": stock}).to_string();
+        sqlx::query(sqlx::AssertSqlSafe(create))
+            .bind(id.parse::<uuid::Uuid>().unwrap())
+            .bind(stock.parse::<uuid::Uuid>().unwrap())
+            .bind(keys)
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        let mut observer = wamn_test_infrastructure::database::observer(&server, "fixture")
+            .await
+            .unwrap();
+        let (row, number): (uuid::Uuid, String) =
+            sqlx::query_as("SELECT id, part_code FROM inventory.gadget")
+                .fetch_one(&mut observer)
+                .await
+                .unwrap();
         assert_eq!(row, uuid::Uuid::parse_str(id).unwrap());
+        assert_eq!(number, format!("{stock}-G0001"));
         let update = text(&package, "generated/sql/gadget/update.sql");
-        let actors = async || -> (uuid::Uuid, uuid::Uuid) {
+        let actors = async |observer: &mut sqlx::PgConnection| -> (uuid::Uuid, uuid::Uuid) {
             sqlx::query_as("SELECT created_by, updated_by FROM inventory.gadget")
-                .fetch_one(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
+                .fetch_one(observer)
                 .await
                 .unwrap()
         };
         let first = uuid::Uuid::from(first);
         let second = uuid::Uuid::from(second);
-        assert_eq!(actors().await, (first, first));
+        assert_eq!(actors(&mut observer).await, (first, first));
         // Both an omitted field and the same supplied value leave the actor alone.
         let other_stock = "00000000-0000-4000-8000-000000000002";
         for (present, value) in [(false, stock), (true, stock), (true, other_stock)] {
@@ -607,7 +655,7 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
             .await
             .unwrap();
             assert_eq!(
-                actors().await,
+                actors(&mut observer).await,
                 (first, if value == stock { first } else { second })
             );
         }
@@ -618,9 +666,10 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn live_a_numbered_integer_field_inserts_the_rendered_number() {
-    let (_server, database) = project_database().await;
+    let (server, database) = project_database().await;
     let mut manifest = numbered();
-    manifest["sequences"]["gadget_number"]["pattern"] = json!("{seq:n}");
+    let pattern = "{seq:n,gapless}";
+    manifest["sequences"]["gadget_number"]["pattern"] = json!(pattern);
     manifest["models"]["gadget"]["fields"] = json!({"line_no": {"number": "gadget_number"}});
     manifest["models"]["gadget"]["server_owned_fields"]
         .as_array_mut()
@@ -634,23 +683,67 @@ async fn live_a_numbered_integer_field_inserts_the_rendered_number() {
         &[],
     )
     .unwrap();
-    sqlx::raw_sql("CREATE TABLE public.gadget (id uuid PRIMARY KEY, line_no int NOT NULL, part_code text DEFAULT 'fixture',
-        stock_id uuid NOT NULL, status text DEFAULT 'open', row_version bigint DEFAULT 1,
-        created_at timestamptz DEFAULT now()); GRANT SELECT, INSERT ON public.gadget TO wamn_app;").execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap()).await
+    let mut writer = wamn_postgres::connect(database.as_str()).await.unwrap();
+    seed_numbered_gadget(&mut writer, pattern).await.unwrap();
+    let principal =
+        wamn_test_infrastructure::identity::platform_principal_id(&mut writer, "wamn:provisioning")
+            .await
+            .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE public.gadget (
+            id uuid PRIMARY KEY, line_no int NOT NULL, part_code text DEFAULT 'fixture',
+            stock_id uuid NOT NULL, status text DEFAULT 'open', row_version bigint DEFAULT 1,
+            created_at timestamptz DEFAULT now()
+         );
+         GRANT SELECT, INSERT ON public.gadget TO wamn_app",
+    )
+    .execute(&mut writer)
+    .await
+    .unwrap();
+    let mut transaction = writer.begin().await.unwrap();
+    wamn_postgres::bind_transaction_identity(
+        &mut transaction,
+        &principal,
+        "",
+        "fixture",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL ROLE wamn_app")
+        .execute(&mut *transaction)
+        .await
         .unwrap();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "SET ROLE wamn_app; PREPARE create_gadget AS {}
-        EXECUTE create_gadget('00000000-0000-4000-8000-000000000004', '00000000-0000-4000-8000-000000000003', '42');",
-            text(&package, "generated/sql/gadget/create.sql")
-        ))).execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap()).await
+    sqlx::query(sqlx::AssertSqlSafe(text(
+        &package,
+        "generated/sql/gadget/create.sql",
+    )))
+    .bind(
+        "00000000-0000-4000-8000-000000000004"
+            .parse::<uuid::Uuid>()
+            .unwrap(),
+    )
+    .bind(
+        "00000000-0000-4000-8000-000000000003"
+            .parse::<uuid::Uuid>()
+            .unwrap(),
+    )
+    .bind("{}")
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let mut observer = wamn_test_infrastructure::database::observer(&server, "fixture")
+        .await
         .unwrap();
     let (id, number): (uuid::Uuid, i32) = sqlx::query_as("SELECT id, line_no FROM public.gadget")
-        .fetch_one(&mut wamn_postgres::connect(database.as_str()).await.unwrap())
+        .fetch_one(&mut observer)
         .await
         .unwrap();
     assert_eq!(
         id,
         uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000004").unwrap()
     );
-    assert_eq!(number, 42);
+    assert_eq!(number, 1);
 }

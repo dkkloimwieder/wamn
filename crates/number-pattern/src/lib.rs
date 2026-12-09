@@ -11,8 +11,8 @@
 //!
 //! A `<key>` is `date:FMT`, the name of another counter in the same pattern,
 //! or else a field of the record. The generator validates a package's
-//! patterns with [`parse`] at build, and the guest SQL renderer renders
-//! the same [`Pattern`]. No other parser exists.
+//! patterns with [`parse`] at build. Pattern writers store the parsed parts
+//! for the PostgreSQL renderer.
 
 use std::error::Error;
 use std::fmt;
@@ -69,21 +69,6 @@ impl Counter {
     /// Whether the counter takes its numbers from a PostgreSQL sequence.
     pub const fn uses_postgres_sequence(&self) -> bool {
         matches!(self.policy, Policy::Always) && !self.gapless
-    }
-
-    /// The width the value is padded to, if the token states one.
-    pub const fn width(&self) -> Option<u16> {
-        self.width
-    }
-
-    /// The pad character: `0` unless the token states `pad=`.
-    pub const fn pad(&self) -> char {
-        self.pad
-    }
-
-    /// Whether the value renders in hexadecimal.
-    pub const fn hex(&self) -> bool {
-        self.hex
     }
 
     /// Whether the token renders an unkeyed decimal counter without padding.
@@ -510,22 +495,59 @@ fn syntax(detail: String) -> PatternError {
     PatternError::new(PatternErrorType::Syntax, detail)
 }
 
-/// The date formats the pattern reads: every `{date:}` token and every
-/// `date:` key.
-pub fn date_formats(pattern: &Pattern) -> impl Iterator<Item = DateFormat> + '_ {
-    pattern.parts().iter().filter_map(|part| match part {
-        Part::Date(format) => Some(*format),
-        Part::Counter(counter) => match counter.policy().key() {
-            Some(Key::Date(format)) => Some(*format),
-            _ => None,
-        },
-        Part::Literal(_) | Part::Field(_) => None,
-    })
+/// Encode parsed parts for the PostgreSQL renderer.
+pub fn postgres_parts(pattern: &Pattern) -> serde_json::Value {
+    use serde_json::json;
+
+    let iso_year = pattern.parts.iter().any(|part| match part {
+        Part::Date(DateFormat::Week) => true,
+        Part::Counter(counter) => matches!(counter.policy.key(), Some(Key::Date(DateFormat::Week))),
+        _ => false,
+    });
+    let date_token = |format: DateFormat| match (format, iso_year) {
+        (DateFormat::Year, true) => "IYYY",
+        (DateFormat::ShortYear, true) => "IY",
+        (DateFormat::Week, _) => "IW",
+        _ => format.as_str(),
+    };
+    let parts: Vec<_> = pattern
+        .parts
+        .iter()
+        .map(|part| match part {
+            Part::Literal(text) => json!({"literal": text.as_ref()}),
+            Part::Field(field) => json!({"field": field.as_ref()}),
+            Part::Date(format) => json!({"date": date_token(*format)}),
+            Part::Counter(counter) => json!({"counter": counter.name()}),
+        })
+        .collect();
+    let counters: Vec<_> = counter_order(pattern)
+        .into_iter()
+        .map(|counter| {
+            let (key_field, key_counter, key_date) = match counter.policy.key() {
+                Some(Key::Field(name)) => (Some(name.as_ref()), None, None),
+                Some(Key::Counter(name)) => (None, Some(name.as_ref()), None),
+                Some(Key::Date(format)) => (None, None, Some(date_token(*format))),
+                None => (None, None, None),
+            };
+            json!({
+                "name": counter.name(),
+                "key_field": key_field,
+                "key_counter": key_counter,
+                "key_date": key_date,
+                "per": matches!(counter.policy, Policy::Per(_)),
+                "sequence": counter.uses_postgres_sequence(),
+                "width": counter.width.unwrap_or(0),
+                "pad": counter.pad,
+                "hex": counter.hex,
+            })
+        })
+        .collect();
+    json!({"fields": pattern.fields(), "counters": counters, "parts": parts})
 }
 
 /// The counters of `pattern` in name order, each after the counter its key
 /// names. The parser refuses a cycle, so the order is total.
-pub fn counter_order(pattern: &Pattern) -> Vec<&Counter> {
+fn counter_order(pattern: &Pattern) -> Vec<&Counter> {
     let mut pending = pattern.counters().collect::<Vec<_>>();
     pending.sort_by(|left, right| left.name().cmp(right.name()));
     let mut ordered = Vec::<&Counter>::with_capacity(pending.len());
@@ -542,24 +564,6 @@ pub fn counter_order(pattern: &Pattern) -> Vec<&Counter> {
     ordered
 }
 
-/// One counter value as its token states: decimal or upper-case hex, padded
-/// to the width, never truncated.
-pub fn render_counter(counter: &Counter, value: i64) -> String {
-    let digits = if counter.hex() {
-        format!("{value:X}")
-    } else {
-        value.to_string()
-    };
-    let width = usize::from(counter.width().unwrap_or(0));
-    let mut text = String::with_capacity(width.max(digits.len()));
-    text.extend(std::iter::repeat_n(
-        counter.pad(),
-        width.saturating_sub(digits.len()),
-    ));
-    text.push_str(&digits);
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,7 +573,7 @@ mod tests {
         let pattern = parse("P-{seq:po,width=8}").unwrap();
         assert_eq!(pattern.parts()[0], Part::Literal("P-".into()));
         let po = pattern.counters().next().unwrap();
-        assert_eq!((po.name(), po.width(), po.pad()), ("po", Some(8), '0'));
+        assert_eq!((po.name(), po.width, po.pad), ("po", Some(8), '0'));
         assert!(pattern.fields().is_empty());
 
         let pattern = parse("{field:facility}-PO-{seq:po,reset=facility,width=6}").unwrap();
@@ -604,7 +608,7 @@ mod tests {
     fn options_are_order_free_and_take_the_shorthand_width() {
         let pattern = parse("{seq:n,hex,pad=_,08}").unwrap();
         let n = pattern.counters().next().unwrap();
-        assert_eq!((n.width(), n.pad(), n.hex()), (Some(8), '_', true));
+        assert_eq!((n.width, n.pad, n.hex), (Some(8), '_', true));
         assert!(!pattern.is_bare_counter());
         assert!(parse("{seq:n}").unwrap().is_bare_counter());
         assert!(!parse("N{seq:n}").unwrap().is_bare_counter());

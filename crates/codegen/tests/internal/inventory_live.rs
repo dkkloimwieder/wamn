@@ -16,6 +16,7 @@ use wamn_scalar::{SqlValueType, postgres_type};
 use wamn_test_infrastructure::{
     containers::{Postgres, start_postgres},
     database::observer,
+    identity,
 };
 
 use crate::build::{
@@ -578,8 +579,17 @@ async fn posting_fixture(
     copy_migrations(&inventory_package(), fixture.path(), "migrations")?;
     super::migrate(database.as_str(), &["inv".into()], &[fixture.path()], &[]).await?;
     let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let (fixture, reader) = seed_posting_fixture(server, name, &mut writer).await?;
+    Ok((database, fixture, reader))
+}
+
+async fn seed_posting_fixture(
+    server: &Postgres,
+    name: &str,
+    writer: &mut PgConnection,
+) -> anyhow::Result<(PostingFixture, PgConnection)> {
     sqlx::raw_sql(include_str!("../support/inventory_rows.sql"))
-        .execute(&mut writer)
+        .execute(&mut *writer)
         .await?;
     sqlx::raw_sql(
         "UPDATE inv.inventory_status
@@ -592,7 +602,7 @@ async fn posting_fixture(
                 type_id, status_id, created_at, created_by, updated_at, updated_by
          FROM inv.inventory",
     )
-    .execute(&mut writer)
+    .execute(&mut *writer)
     .await?;
     sqlx::query(
         "INSERT INTO inv.location (facility_id, number, type_id, status_id,
@@ -604,7 +614,7 @@ async fn posting_fixture(
          CROSS JOIN inv.location_status AS status
          WHERE status.code = 'active'",
     )
-    .execute(&mut writer)
+    .execute(&mut *writer)
     .await?;
 
     let mut reader = observer(server, name).await?;
@@ -629,7 +639,6 @@ async fn posting_fixture(
     .fetch_one(&mut reader)
     .await?;
     Ok((
-        database,
         PostingFixture {
             stock,
             destinations,
@@ -1686,7 +1695,6 @@ async fn inventory_postings_refuse_inactive_reasons() -> anyhow::Result<()> {
         if action == "open" {
             let header = inventory_generated_sql("command/inventory/open/add_header.sql")?;
             let opened = sqlx::query(AssertSqlSafe(header.as_str()))
-                .bind("inactive-reason")
                 .bind(Utc::now())
                 .bind(fixture.reason)
                 .bind(None::<&str>)
@@ -1742,7 +1750,6 @@ async fn add_opening_line(
     status_id: i32,
 ) -> anyhow::Result<sqlx::postgres::PgRow> {
     Ok(sqlx::query(AssertSqlSafe(sql))
-        .bind("eligibility-opening")
         .bind(stock.item_id)
         .bind(stock.item_revision_id)
         .bind(stock.location_id)
@@ -1811,12 +1818,46 @@ async fn inventory_open_refuses_an_active_item_of_an_untracked_type() -> anyhow:
 }
 
 #[tokio::test]
-#[ignore = "requires: docker"]
+#[ignore = "requires: docker, bin:helm"]
 async fn inventory_inactive_references_block_open_but_allow_existing_stock_changes() -> anyhow::Result<()> {
     let package = prepare_source(&inventory_package())?;
     let server = start_postgres().await?;
-    let (database, fixture, _) = posting_fixture(&server, "inventory_inactive_references").await?;
+    let name = "inventory_inactive_references";
+    let database = identity::project(&server, name).await;
     let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let principal = identity::platform_principal_id(&mut writer, "wamn:apply-package").await?;
+    sqlx::raw_sql(
+        r#"CREATE SCHEMA inv;
+         SET search_path TO inv, public;
+         INSERT INTO platform.login_principal (login, principal_id)
+         VALUES (current_user, wamn_authority.platform_principal('wamn:apply-package'))
+         ON CONFLICT (login) DO UPDATE SET principal_id = EXCLUDED.principal_id;
+         INSERT INTO platform."user" (id, type, issuer, sub, email)
+         VALUES ('00000000-0000-7000-8000-000000000001', 'user', 'https://fixture.example',
+                 'inventory', 'inventory@example.test')"#,
+    )
+    .execute(&mut writer)
+    .await?;
+    let migrations = tempfile::tempdir()?;
+    copy_migrations(&inventory_package(), migrations.path(), "migrations")?;
+    wamn_postgres::package_migrations::migrator(migrations.path())
+        .await?
+        .run_direct(None, &mut writer, false)
+        .await?;
+    let (fixture, _) = seed_posting_fixture(&server, name, &mut writer).await?;
+    for sequence in package.manifest().sequences.keys() {
+        let pattern = format!("{sequence}-{{seq:n,gapless}}");
+        let parts = wamn_number_pattern::postgres_parts(&wamn_number_pattern::parse(&pattern)?);
+        sqlx::query(
+            "INSERT INTO platform.number_sequence (app, name, pattern, pattern_parts)
+             VALUES ('fixture', $1, $2, $3)",
+        )
+        .bind(sequence.as_str())
+        .bind(pattern)
+        .bind(parts)
+        .execute(&mut writer)
+        .await?;
+    }
     let stock = opening_fixture(&mut writer, &fixture.stock[0]).await?;
 
     let add_line = inventory_generated_sql("command/inventory/open/add_line.sql")?;
@@ -1844,48 +1885,102 @@ async fn inventory_inactive_references_block_open_but_allow_existing_stock_chang
         sqlx::query(deactivate).bind(id).execute(&mut writer).await?;
     }
     // Install the package's stamp triggers before running the posting statements.
-    sqlx::migrate::Migrator::new(inventory_package().join("history")).await?
-        .run_direct(None, &mut writer, false).await?;
+    let mut history = sqlx::migrate::Migrator::new(inventory_package().join("history")).await?;
+    history.dangerous_set_table_name("_sqlx_inventory_history");
+    history.run_direct(None, &mut writer, false).await?;
     let [source, destination] = &fixture.stock;
     let (status, closed): (i32, i32) = sqlx::query_as(
         "SELECT stock.status_id, closed.id FROM inv.inventory AS stock
          CROSS JOIN inv.inventory_status AS closed WHERE stock.id = $1 AND closed.code = 'closed'",
     ).bind(&source.id).fetch_one(&mut writer).await?;
-    let child = "inactive-reference-split";
     for action in posting_actions(&package) {
         let action = action?;
         if matches!(action, "open" | "move") {
             continue;
         }
-        let mut transaction = writer.begin().await?;
+        let operation = wamn_package::manifest::canonical_operation_identity(
+            package.package(),
+            &format!("inventory.{action}").parse()?,
+        )?;
+        let mut transaction =
+            identity::transaction(&mut writer, &principal, operation.as_str()).await?;
         let plan = plan_fixture_posting(&mut transaction, &fixture, action).await?;
         assert_eq!(plan.invalid_field, None, "{action}");
         let changes = plan.changes.with_context(|| format!("missing changes for {action}"))?;
         let sql = inventory_generated_sql(&format!("command/inventory/{action}/post.sql"))?;
-        let mut posting = sqlx::query_scalar::<_, Uuid>(AssertSqlSafe(sql))
-            .bind(format!("inactive-reference-{action}"))
+        let posted = sqlx::query(AssertSqlSafe(sql))
             .bind(Utc::now())
             .bind(fixture.reason)
             .bind(None::<&str>)
-            .bind(changes);
-        if action == "split" {
-            posting = posting.bind(child);
-        }
-        let header = posting.fetch_one(&mut *transaction).await?;
-        let (effect_code, expected) = match action {
-            "adjust" => ("adjust", vec![(source.id.as_str(), "2", "3", status, source.row_version + 1)]),
-            "status_change" => ("status", vec![(source.id.as_str(), "2", "2", fixture.usable_status, source.row_version + 1)]),
-            "split" => ("split", vec![
-                (source.id.as_str(), "2", "1", status, source.row_version + 1),
-                (child, "0", "1", status, 1),
-            ]),
-            "merge" => ("merge", vec![
-                (source.id.as_str(), "2", "0", closed, source.row_version + 1),
-                (destination.id.as_str(), "2", "4", status, destination.row_version + 1),
-            ]),
+            .bind(changes)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let header: Uuid = posted
+            .first()
+            .context("posting returned no rows")?
+            .try_get("transaction_id!")?;
+        let (effect_code, mut expected) = match action {
+            "adjust" => (
+                "adjust",
+                vec![(source.id.as_str(), "2", "3", status, source.row_version + 1)],
+            ),
+            "status_change" => (
+                "status",
+                vec![(
+                    source.id.as_str(),
+                    "2",
+                    "2",
+                    fixture.usable_status,
+                    source.row_version + 1,
+                )],
+            ),
+            "split" => {
+                let mut child = None;
+                for row in &posted {
+                    let id: &str = row.try_get("id!")?;
+                    if id != source.id {
+                        child = Some(id);
+                    }
+                }
+                (
+                    "split",
+                    vec![
+                        (source.id.as_str(), "2", "1", status, source.row_version + 1),
+                        (
+                            child.context("posting returned no split inventory")?,
+                            "0",
+                            "1",
+                            status,
+                            1,
+                        ),
+                    ],
+                )
+            }
+            "merge" => (
+                "merge",
+                vec![
+                    (source.id.as_str(), "2", "0", closed, source.row_version + 1),
+                    (
+                        destination.id.as_str(),
+                        "2",
+                        "4",
+                        status,
+                        destination.row_version + 1,
+                    ),
+                ],
+            ),
             _ => anyhow::bail!("missing stored posting expectations for {action}"),
         };
-        type StoredEffect = (String, String, String, i32, i32, String, String, Option<i32>);
+        type StoredEffect = (
+            String,
+            String,
+            String,
+            i32,
+            i32,
+            String,
+            String,
+            Option<i32>,
+        );
         let effects: Vec<StoredEffect> = sqlx::query_as(
             "SELECT stock.id::text, effect.src_quantity::text, stock.quantity::text,
                     stock.status_id, stock.row_version, effect_type.code,
@@ -1895,6 +1990,7 @@ async fn inventory_inactive_references_block_open_but_allow_existing_stock_chang
              JOIN inv.inv_trx_line_type AS effect_type ON effect_type.id = effect.type_id
              WHERE effect.inv_trx_id = $1 ORDER BY stock.id",
         ).bind(header).fetch_all(&mut *transaction).await?;
+        expected.sort_unstable_by_key(|effect| effect.0);
         assert_eq!(effects.len(), expected.len(), "{action}");
         for (effect, (id, before, after, status, revision)) in effects.iter().zip(expected) {
             let (stock_id, src_quantity, quantity, stock_status, row_version, code, dst_quantity, dst_status) = effect;

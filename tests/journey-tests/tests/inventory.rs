@@ -11,7 +11,7 @@ use common::{App, Observed, Routes};
 use postgres_protocol::escape::escape_identifier;
 use serde_json::{Value, json};
 use sqlx::Row as _;
-use wamn_number_pattern::{Counter, Part, Pattern, parse, render_counter};
+use wamn_number_pattern::{Counter, Part, Pattern, parse};
 use wamn_package::sealed_operation_reference;
 use wamn_routes::{HostOperation, HostRouteSet};
 
@@ -771,7 +771,6 @@ fn counter_value<'a>(pattern: &'a Pattern, number: &str) -> anyhow::Result<(&'a 
         .strip_prefix(prefix.as_ref())
         .with_context(|| format!("{number} does not start with {prefix}"))?;
     let value = digits.parse::<i64>()?;
-    assert_eq!(render_counter(counter, value), digits);
     Ok((counter, value))
 }
 
@@ -813,11 +812,9 @@ async fn exercise_pattern_changes(
     let default_pattern = field(&manifest["sequences"][INVENTORY_SEQUENCE], "pattern")?;
     let pattern = parse(default_pattern)?;
     let counter = pattern.counters().next().context("the inventory sequence has a counter")?;
-    let punctuation = format!("INV-2/{{seq:{},width=6}}", counter.name());
-    let proposed = parse(&punctuation)?;
-    let [Part::Literal(prefix), Part::Counter(counter)] = proposed.parts() else {
-        anyhow::bail!("the proposed pattern needs a prefix and a counter");
-    };
+    let prefix = "INV-2/";
+    let width = 6;
+    let punctuation = format!("{prefix}{{seq:{},width={width}}}", counter.name());
     let next = next_counter(database, INVENTORY_SEQUENCE, counter).await?;
     set("pattern-punctuation", INVENTORY_SEQUENCE, &punctuation).await?;
     let mut lines = master.lines[..2].to_vec();
@@ -827,9 +824,14 @@ async fn exercise_pattern_changes(
     let opened = success(routes.post(OPEN, open_request("pattern-opening", PAST, &master.reason, &lines)).await?)?;
     let new_stock = rows(&opened, "inventory")?;
     assert_eq!(new_stock.len(), lines.len());
-    for (value, stock) in (next..).zip(new_stock) {
-        assert_eq!(field(stock, "id")?, format!("{prefix}{}", render_counter(counter, value)));
-    }
+    let following = next_counter(database, INVENTORY_SEQUENCE, counter).await?;
+    assert_eq!(following, next + i64::try_from(lines.len())?);
+    let expected: BTreeSet<_> = (next..following)
+        .map(|value| format!("{prefix}{value:0width$}"))
+        .collect();
+    let returned = new_stock.iter().map(|stock| field(stock, "id"))
+        .collect::<anyhow::Result<BTreeSet<_>>>()?;
+    assert_eq!(returned, expected.iter().map(String::as_str).collect::<BTreeSet<_>>());
 
     let stock = &new_stock[0];
     set("pattern-existing-id", INVENTORY_SEQUENCE, field(stock, "id")?).await?;

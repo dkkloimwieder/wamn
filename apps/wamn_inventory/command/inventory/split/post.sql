@@ -1,10 +1,10 @@
 WITH header AS (
     INSERT INTO inv_trx (number, occurred_at, reason_id, memo)
-    VALUES ($1::text, $2::timestamptz, $3::integer, $4::text)
+    VALUES (platform.next_number('inv_trx'), $1::timestamptz, $2::integer, $3::text)
     RETURNING id, number
 ), prior AS MATERIALIZED (
     SELECT stock.id, stock.quantity, change.target_quantity, change.split_quantity
-    FROM jsonb_to_record($5::jsonb) AS change(inventory_id text, target_quantity numeric, split_quantity numeric)
+    FROM jsonb_to_record($4::jsonb) AS change(inventory_id text, target_quantity numeric, split_quantity numeric)
     JOIN inventory AS stock ON stock.id = change.inventory_id
 ), changed AS (
     UPDATE inventory AS stock
@@ -17,7 +17,7 @@ WITH header AS (
               prior.quantity AS src_quantity, prior.split_quantity
 ), opened AS (
     INSERT INTO inventory (id, item_id, item_revision_id, location_id, type_id, status_id, quantity, uom_id)
-    SELECT $6::text, changed.item_id, changed.item_revision_id, changed.location_id, changed.type_id,
+    SELECT platform.next_number('inventory'), changed.item_id, changed.item_revision_id, changed.location_id, changed.type_id,
            changed.status_id, changed.split_quantity, changed.uom_id
     FROM changed
     RETURNING id, item_id, item_revision_id, location_id, type_id, status_id, quantity, uom_id, row_version

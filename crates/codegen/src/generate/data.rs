@@ -251,7 +251,7 @@ fn emit_create(
     table: &super::operations::ModelShape<'_>,
     operation: &OperationDeclaration,
     api: &WamnApi,
-    number: Option<(&str, &SourceName, &wamn_number_pattern::Pattern)>,
+    number: Option<(&str, &wamn_number_pattern::Pattern)>,
 ) -> Result<TokenStream, GenerateError> {
     let accessor = api
         .accessors
@@ -285,7 +285,7 @@ fn emit_create(
         .map(|field| rust_ident(field))
         .collect::<Vec<_>>();
     let refuse = statement_error(CrudAction::Create, &constraints(CrudAction::Create));
-    let allocate_number = if let Some((field, sequence, pattern)) = number {
+    let number_keys = if let Some((field, pattern)) = number {
         let keys = pattern
             .fields()
             .into_iter()
@@ -295,11 +295,10 @@ fn emit_create(
                 Ok(quote!((#name, #value)))
             })
             .collect::<Result<Vec<_>, GenerateError>>()?;
-        let sequence = sequence.as_str();
         let target = rust_ident(field);
         let call = quote! {
-            let #target = wamn_guest::postgres_statements::next_number(transaction, #sequence, &[#(#keys),*])
-                .await.map_err(#refuse)?;
+            let #target = wamn_guest::postgres_statements::number_keys(&[#(#keys),*])
+                .map_err(#refuse)?;
         };
         arguments.push(target);
         Some(call)
@@ -322,7 +321,7 @@ fn emit_create(
         pub async fn create(transaction: &mut wamn_guest::postgres_statements::Transaction, #id_parameter #(#parameters),*) -> Result<#row, Error> {
             #parse_id
             #(#values)*
-            #allocate_number
+            #number_keys
             sql::create(transaction, #id_argument #(#arguments),*).await.map_err(#refuse)
         }
     })

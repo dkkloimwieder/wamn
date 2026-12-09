@@ -80,7 +80,6 @@ license = "Apache-2.0"
 wamn-digest = { path = "../crates/digest", version = "0.1.0" }
 wamn-routes = { path = "../crates/routes", version = "0.1.0" }
 wamn-scalar = { path = "../crates/scalar", version = "0.1.0" }
-wamn-number-pattern = { path = "../crates/number-pattern" }
 wamn-jsonata = { path = "../crates/jsonata", version = "0.1.0" }
 # Match the root workspace versions for shared guest dependencies.
 url = "2"
