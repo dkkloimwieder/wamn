@@ -257,6 +257,7 @@ impl PoolKey {
 pub struct ProjectPool {
     pub(super) pool: PgPool,
     pub statement_timeout_ms: u32,
+    pub guest_statements: crate::GuestStatementCache,
 }
 
 /// Discard a connection whose transaction outcome or session state is unknown.

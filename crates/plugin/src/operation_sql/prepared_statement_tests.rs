@@ -1,0 +1,592 @@
+use anyhow::{Context as _, ensure};
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt as _;
+use sqlx::migrate::{Migration, MigrationType, Migrator};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection as _, SqlSafeStr as _};
+use wamn_engine::invocation_scope::InvocationExecution;
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_postgres::{ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError};
+use wamn_test_infrastructure::{database, identity};
+
+use crate::operation_sql::transaction::{restore_connection, take_conn};
+use crate::operation_sql::{SqlValue, Transaction, begin_on_connection};
+
+const TIMEOUT_MS: u32 = 5000;
+
+struct GuestPool {
+    project: database::Project,
+    pool: sqlx::PgPool,
+    identity: SessionIdentity,
+    statements: GuestStatementCache,
+}
+
+impl GuestPool {
+    async fn new() -> anyhow::Result<Self> {
+        let project = database::project().await?;
+        let principal =
+            identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
+                .await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+            .await?;
+        Ok(Self {
+            project,
+            pool,
+            identity: SessionIdentity {
+                user_id: Some(principal),
+                app: Some("receiving".parse()?),
+                ..SessionIdentity::default()
+            },
+            statements: GuestStatementCache::new(1),
+        })
+    }
+
+    async fn begin(&self) -> anyhow::Result<Transaction> {
+        self.begin_with(self.pool.acquire().await?, &self.identity)
+            .await
+    }
+
+    async fn begin_with(
+        &self,
+        connection: Object,
+        identity: &SessionIdentity,
+    ) -> anyhow::Result<Transaction> {
+        Ok(begin_on_connection(
+            ConnectionGuard::new(connection),
+            identity,
+            false,
+            None,
+            TIMEOUT_MS,
+            &self.statements,
+        )
+        .await?)
+    }
+
+    async fn migrate(&self, scripts: &[&'static str]) -> anyhow::Result<()> {
+        let login = self
+            .project
+            .login_url(WorkloadRoleFamily::Migration.login_name())?;
+        let mut connection = wamn_postgres::connect(login.as_str()).await?;
+        let migrations = scripts.iter().zip(1..).map(|(sql, version)| {
+            Migration::new(
+                version,
+                "prepared statement test".into(),
+                MigrationType::Simple,
+                (*sql).into_sql_str(),
+                false,
+            )
+        });
+        let table = wamn_postgres::migrations::platform_history_table("prepared_statement_test");
+        wamn_postgres::migrations::run(
+            &mut connection,
+            Migrator::with_migrations(migrations.collect()),
+            table,
+        )
+        .await?;
+        let mut tx = connection.begin().await?;
+        wamn_postgres::migrations::advance_project_schema_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn guest_query(
+    transaction: &Transaction,
+    sql: &'static str,
+    parameters: Vec<SqlValue>,
+) -> anyhow::Result<Vec<Vec<SqlValue>>> {
+    query_outcome(transaction, sql, parameters)
+        .await?
+        .map_err(|_| anyhow::anyhow!("guest query failed"))
+}
+
+async fn query_outcome(
+    transaction: &Transaction,
+    sql: &'static str,
+    parameters: Vec<SqlValue>,
+) -> anyhow::Result<Result<Vec<Vec<SqlValue>>, SqlError>> {
+    let opened = transaction
+        .query(
+            InvocationExecution::default(),
+            sql.to_owned(),
+            parameters,
+            tracing::Span::none(),
+        )
+        .await;
+    let mut rows = match opened {
+        Ok(rows) => rows,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut result = Vec::new();
+    while let Some(batch) = rows.batches.next().await {
+        result.extend(batch);
+    }
+    Ok(rows.finished.await?.map(|()| result))
+}
+
+async fn commit(transaction: &Transaction) -> anyhow::Result<()> {
+    transaction
+        .commit(Some(InvocationExecution::default()))
+        .await
+        .map_err(|_| anyhow::anyhow!("guest transaction did not commit"))
+}
+
+const PARAMETERIZED_QUERY: &str = "SELECT $1::integer";
+
+async fn run_parameterized_query(transaction: &Transaction) -> anyhow::Result<()> {
+    guest_query(transaction, PARAMETERIZED_QUERY, vec![SqlValue::Int32(7)]).await?;
+    Ok(())
+}
+
+async fn plan_stats(transaction: &Transaction) -> anyhow::Result<(i32, DateTime<Utc>, i64)> {
+    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+    let stats = sqlx::query_as(
+        "SELECT pg_backend_pid(), prepare_time, generic_plans
+         FROM pg_catalog.pg_prepared_statements WHERE statement = $1 AND NOT from_sql",
+    )
+    .bind(PARAMETERIZED_QUERY)
+    .persistent(false)
+    .fetch_one(connection.connection())
+    .await
+    .context("read the plan counters")?;
+    restore_connection(connection, &transaction.state);
+    Ok(stats)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_transactions_reuse_prepared_and_generic_plans() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let first = guest.begin().await?;
+    run_parameterized_query(&first).await?;
+    let (backend, prepared_at, _) = plan_stats(&first).await?;
+    commit(&first).await?;
+
+    for run in 2..=7 {
+        let transaction = guest.begin().await?;
+        run_parameterized_query(&transaction).await?;
+        let (current, prepare_time, generic_plans) = plan_stats(&transaction).await?;
+        ensure!(current == backend, "the guest connection was replaced");
+        ensure!(prepare_time == prepared_at, "the plan was prepared again");
+        if run == 7 {
+            ensure!(generic_plans > 0, "PostgreSQL did not use a generic plan");
+        }
+        transaction.rollback().await?;
+    }
+    Ok(())
+}
+
+async fn backend_pid(transaction: &Transaction) -> anyhow::Result<i32> {
+    let rows = guest_query(
+        transaction,
+        "SELECT pg_catalog.pg_backend_pid()",
+        Vec::new(),
+    )
+    .await?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("the backend identifier query did not return one row");
+    };
+    let [SqlValue::Int32(pid)] = row.as_slice() else {
+        anyhow::bail!("the backend identifier had the wrong type");
+    };
+    Ok(*pid)
+}
+
+async fn ensure_replaced(guest: &GuestPool, original: i32) -> anyhow::Result<()> {
+    let next = guest.begin().await?;
+    ensure!(
+        backend_pid(&next).await? != original,
+        "an inconsistent cache returned to the pool"
+    );
+    next.wal_position()
+        .await
+        .map_err(|_| anyhow::anyhow!("host statement failed on the replacement connection"))?;
+    commit(&next).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_sql_prepare_discards_connection_after_rollback() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = backend_pid(&transaction).await?;
+    guest_query(&transaction, "PREPARE guest_plan AS SELECT 1", Vec::new()).await?;
+    transaction.rollback().await?;
+    ensure_replaced(&guest, backend).await
+}
+
+async fn mark_host_plan(transaction: &Transaction) -> anyhow::Result<i32> {
+    transaction
+        .wal_position()
+        .await
+        .map_err(|_| anyhow::anyhow!("host statement failed"))?;
+    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+    // The WAL position statement is the only prepared statement on this new session.
+    let backend = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM (
+            SELECT set_config('wamn_test.host_plan', name, true)
+            FROM pg_catalog.pg_prepared_statements WHERE NOT from_sql LIMIT 1
+         ) AS prepared",
+    )
+    .persistent(false)
+    .fetch_one(connection.connection())
+    .await?;
+    restore_connection(connection, &transaction.state);
+    Ok(backend)
+}
+
+const DEALLOCATE_HOST_PLAN: &str = "DO $$ BEGIN
+    EXECUTE pg_catalog.format('DEALLOCATE %I', current_setting('wamn_test.host_plan'));
+END $$";
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_deallocate_of_host_plan_discards_connection() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = mark_host_plan(&transaction).await?;
+    guest_query(&transaction, DEALLOCATE_HOST_PLAN, Vec::new()).await?;
+    commit(&transaction).await?;
+    ensure_replaced(&guest, backend).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn missing_host_plan_discards_connection_before_rollback() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = mark_host_plan(&transaction).await?;
+    guest_query(&transaction, DEALLOCATE_HOST_PLAN, Vec::new()).await?;
+    ensure!(
+        matches!(transaction.wal_position().await, Err(SqlError::QueryError((code, _))) if code == "26000"),
+        "the removed host statement did not produce an invalid statement error"
+    );
+    transaction.rollback().await?;
+    ensure_replaced(&guest, backend).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_can_never_return_a_replaced_host_plan_to_the_pool() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = mark_host_plan(&transaction).await?;
+    guest_query(
+        &transaction,
+        "DO $$ DECLARE plan_name text := current_setting('wamn_test.host_plan');
+         BEGIN
+             EXECUTE pg_catalog.format('DEALLOCATE %I', plan_name);
+             EXECUTE pg_catalog.format('PREPARE %I AS SELECT 1', plan_name);
+         END $$",
+        Vec::new(),
+    )
+    .await?;
+    commit(&transaction).await?;
+    ensure_replaced(&guest, backend).await
+}
+
+const SELECT_VALUE: &str = "SELECT value FROM cache_example";
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_cache_is_separate_for_apps_on_one_connection() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    sqlx::raw_sql(
+        "CREATE SCHEMA cache_first;
+         CREATE SCHEMA cache_second;
+         CREATE TABLE cache_first.cache_example (value integer);
+         CREATE TABLE cache_second.cache_example (value text);
+         INSERT INTO cache_first.cache_example VALUES (1);
+         INSERT INTO cache_second.cache_example VALUES ('second');
+         GRANT USAGE ON SCHEMA cache_first, cache_second TO wamn_app;
+         GRANT SELECT ON cache_first.cache_example, cache_second.cache_example TO wamn_app;",
+    )
+    .execute(&mut guest.project.admin().await?)
+    .await?;
+    let mut first_identity = guest.identity.clone();
+    first_identity.schema = Some("cache_first".to_owned());
+    let first = guest
+        .begin_with(guest.pool.acquire().await?, &first_identity)
+        .await?;
+    let backend = backend_pid(&first).await?;
+    let rows = guest_query(&first, SELECT_VALUE, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Int32(1)])),
+        "the first application did not read its own record"
+    );
+    commit(&first).await?;
+
+    let mut second_identity = guest.identity.clone();
+    second_identity.app = Some("shipping".parse()?);
+    second_identity.schema = Some("cache_second".to_owned());
+    let second = guest
+        .begin_with(guest.pool.acquire().await?, &second_identity)
+        .await?;
+    ensure!(
+        backend_pid(&second).await? == backend,
+        "the pool did not reuse the connection"
+    );
+    let rows = guest_query(&second, SELECT_VALUE, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Text(value)] if value == "second")),
+        "the second application did not read its own record"
+    );
+    commit(&second).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_cache_clears_on_an_app_switch_with_the_same_schema() -> anyhow::Result<()> {
+    const QUERY: &str = "SELECT wamn_authority.current_app()";
+    let cache_state = async |transaction: &Transaction| -> anyhow::Result<(i32, bool)> {
+        let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+        let state = sqlx::query_as(
+            "SELECT pg_catalog.pg_backend_pid(), EXISTS (
+                 SELECT 1 FROM pg_catalog.pg_prepared_statements
+                 WHERE statement = $1 AND NOT from_sql
+             )",
+        )
+        .bind(QUERY)
+        .persistent(false)
+        .fetch_one(connection.connection())
+        .await
+        .context("read the app statement cache")?;
+        restore_connection(connection, &transaction.state);
+        Ok(state)
+    };
+
+    let guest = GuestPool::new().await?;
+    let first = guest.begin().await?;
+    guest_query(&first, QUERY, Vec::new()).await?;
+    let (backend, prepared) = cache_state(&first).await?;
+    ensure!(prepared, "the first app did not cache its statement");
+    commit(&first).await?;
+
+    let second_identity = SessionIdentity {
+        app: Some("shipping".parse()?),
+        ..guest.identity.clone()
+    };
+    let second = guest
+        .begin_with(guest.pool.acquire().await?, &second_identity)
+        .await?;
+    let (current, prepared) = cache_state(&second).await?;
+    ensure!(current == backend, "the pool did not reuse the connection");
+    ensure!(
+        !prepared,
+        "the first app's statement survived the app switch"
+    );
+    let rows = guest_query(&second, QUERY, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Text(app)] if app == "shipping")),
+        "the second app did not read its own identity"
+    );
+    commit(&second).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_queries_before_project_revision_install_do_not_reuse_plans() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    sqlx::raw_sql("DROP TABLE wamn_authority.project_schema_revision")
+        .execute(&mut guest.project.admin().await?)
+        .await?;
+
+    let first = guest.begin().await?;
+    run_parameterized_query(&first).await?;
+    let (backend, prepared_at, _) = plan_stats(&first).await?;
+    commit(&first).await?;
+
+    let second = guest.begin().await?;
+    run_parameterized_query(&second).await?;
+    let (reused_backend, new_prepared_at, _) = plan_stats(&second).await?;
+    ensure!(
+        backend == reused_backend,
+        "the pool did not reuse the connection"
+    );
+    ensure!(
+        prepared_at != new_prepared_at,
+        "the guest query reused its prepared plan before revision install"
+    );
+    commit(&second).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_cache_is_refreshed_after_a_column_type_changes() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let create = "CREATE TABLE public.cache_example (value integer);
+         INSERT INTO public.cache_example VALUES (42);
+         GRANT SELECT ON public.cache_example TO wamn_app;";
+    guest.migrate(&[create]).await?;
+    let first = guest.begin().await?;
+    let backend = backend_pid(&first).await?;
+    guest_query(&first, SELECT_VALUE, Vec::new()).await?;
+    commit(&first).await?;
+
+    guest
+        .migrate(&[
+            create,
+            "ALTER TABLE public.cache_example ALTER COLUMN value TYPE bigint",
+        ])
+        .await?;
+    let next = guest.begin().await?;
+    ensure!(
+        backend_pid(&next).await? == backend,
+        "the pool did not reuse the connection"
+    );
+    let rows = guest_query(&next, SELECT_VALUE, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Int64(42)])),
+        "the cached query did not return the record with its new type"
+    );
+    commit(&next).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_cache_is_refreshed_after_a_function_result_type_changes() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let create = "CREATE FUNCTION public.cache_fn() RETURNS TABLE(value integer)
+             LANGUAGE sql AS $$ SELECT 42 $$;
+         GRANT EXECUTE ON FUNCTION public.cache_fn() TO wamn_app;";
+    guest.migrate(&[create]).await?;
+    let first = guest.begin().await?;
+    let backend = backend_pid(&first).await?;
+    let sql = "SELECT value FROM public.cache_fn()";
+    guest_query(&first, sql, Vec::new()).await?;
+    commit(&first).await?;
+
+    guest
+        .migrate(&[
+            create,
+            "DROP FUNCTION public.cache_fn();
+         CREATE FUNCTION public.cache_fn() RETURNS TABLE(value bigint)
+             LANGUAGE sql AS $$ SELECT 42::bigint $$;
+         GRANT EXECUTE ON FUNCTION public.cache_fn() TO wamn_app;",
+        ])
+        .await?;
+    let next = guest.begin().await?;
+    ensure!(
+        backend_pid(&next).await? == backend,
+        "the pool did not reuse the connection"
+    );
+    let rows = guest_query(&next, sql, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Int64(42)])),
+        "the cached function did not return its new type"
+    );
+    commit(&next).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_search_path_change_discards_a_connection_with_a_stale_plan() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    guest
+        .migrate(&["CREATE SCHEMA cache_other;
+         CREATE TABLE public.cache_example (value integer);
+         CREATE TABLE cache_other.cache_example (value text);
+         INSERT INTO public.cache_example VALUES (42);
+         INSERT INTO cache_other.cache_example VALUES ('other');
+         GRANT USAGE ON SCHEMA cache_other TO wamn_app;
+         GRANT SELECT ON public.cache_example, cache_other.cache_example TO wamn_app;"])
+        .await?;
+    let first = guest.begin().await?;
+    let backend = backend_pid(&first).await?;
+    guest_query(&first, "SET LOCAL search_path = cache_other", Vec::new()).await?;
+    let rows = guest_query(&first, SELECT_VALUE, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Text(_)])),
+        "the guest query did not use the local search path"
+    );
+    commit(&first).await?;
+
+    let next = guest.begin().await?;
+    ensure!(
+        backend_pid(&next).await? == backend,
+        "the pool did not reuse the connection"
+    );
+    let stale_plan = match query_outcome(&next, SELECT_VALUE, Vec::new()).await? {
+        Ok(rows) => {
+            ensure!(
+                matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Int32(42)])),
+                "the query returned a result from outside the bound search path"
+            );
+            commit(&next).await?;
+            false
+        }
+        Err(SqlError::QueryError((code, _))) if code == "0A000" => true,
+        Err(_) => anyhow::bail!("the guest query failed with an unexpected error"),
+    };
+
+    let after = guest.begin().await?;
+    if stale_plan {
+        ensure!(
+            backend_pid(&after).await? != backend,
+            "the pool reused a connection with a stale plan"
+        );
+    }
+    let rows = guest_query(&after, SELECT_VALUE, Vec::new()).await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Int32(42)])),
+        "the statement failed to return its result under the bound search path"
+    );
+    commit(&after).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn guest_commit_and_rollback_reset_session_state_before_reuse() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+             EXECUTE pg_catalog.format('GRANT TEMPORARY ON DATABASE %I TO wamn_app', current_database());
+         END $$",
+    )
+    .execute(&mut guest.project.admin().await?)
+    .await?;
+    for commits in [true, false] {
+        let mut connection = guest.pool.acquire().await?;
+        let initial_name: String = sqlx::query_scalar("SHOW application_name")
+            .persistent(false)
+            .fetch_one(&mut *connection)
+            .await?;
+        // Seed state that persists independently of commit or rollback.
+        sqlx::raw_sql(
+            "SET application_name = 'guest_cache_test';
+             SET statement_timeout = '0';
+             SELECT pg_advisory_lock(8);
+             CREATE TEMP TABLE cache_temp ();
+             LISTEN cache_test;",
+        )
+        .execute(&mut *connection)
+        .await?;
+        let transaction = guest.begin_with(connection, &guest.identity).await?;
+        let backend = backend_pid(&transaction).await?;
+        if commits {
+            commit(&transaction).await?;
+        } else {
+            transaction.rollback().await?;
+        }
+        let mut connection = guest.pool.acquire().await?;
+        let clean: bool = sqlx::query_scalar(
+            "SELECT pg_backend_pid() = $1
+                 AND current_setting('application_name') = $2
+                 AND (SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout') = $3
+                 AND NOT EXISTS (SELECT FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')
+                 AND to_regclass('pg_temp.cache_temp') IS NULL
+                 AND NOT EXISTS (SELECT FROM pg_listening_channels())",
+        )
+        .bind(backend)
+        .bind(initial_name)
+        .bind(i32::try_from(TIMEOUT_MS)?)
+        .persistent(false)
+        .fetch_one(&mut *connection)
+        .await?;
+        ensure!(clean, "the reused session carried guest state");
+    }
+    Ok(())
+}

@@ -152,7 +152,8 @@ async fn apply(
     let installed_migrations =
         read_package_migrations(&mut tx, project_env_key, package_id).await?;
     validate_append(&package.migrations, &installed_migrations)?;
-    tx.rollback().await?;
+    wamn_postgres::migrations::begin_project_schema_change(&mut tx).await?;
+    tx.commit().await?;
     let mut tx = migration::begin(client).await?;
     if applied.is_none() {
         crate::release_requirements::install(&mut tx, &package.manifest).await?;
@@ -173,6 +174,7 @@ async fn apply(
     if applied.is_none() {
         operation_grants::ensure_admin_role(&mut tx, project_env_key).await?;
     }
+    wamn_postgres::migrations::finish_project_schema_change(&mut tx).await?;
     tx.commit().await?;
     drop(executor);
     Ok(())

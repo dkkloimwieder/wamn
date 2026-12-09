@@ -165,6 +165,9 @@ impl WamnPostgres {
         }
         let pp = match Self::build_pool(&cfg, class, POOL_PING_IDLE_TIME).await {
             Ok(pool) => Arc::new(ProjectPool {
+                guest_statements: crate::GuestStatementCache::new(
+                    pool.options().get_max_connections(),
+                ),
                 pool,
                 statement_timeout_ms: cfg.statement_timeout_ms,
             }),

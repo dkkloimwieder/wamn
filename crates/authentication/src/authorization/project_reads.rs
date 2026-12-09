@@ -20,13 +20,15 @@ const ENV_INACTIVE_SQL: &str = "SELECT NOT active FROM platform.env";
 /// of that role, in one read. No row means no user row. A role without
 /// permissions, such as `admin`, yields one row with a null permission, and a
 /// principal without active roles yields one row with a null role.
-const PRINCIPAL_GRANTS_SQL: &str = "SELECT u.active, r.role_name, p.permission, u.type = 'user' \
+// Both reads can run on the guest pool. Qualify relations and operators so
+// preparation and execution do not depend on the app's search path.
+const PRINCIPAL_GRANTS_SQL: &str = "SELECT u.active, r.role_name, p.permission, u.type OPERATOR(pg_catalog.=) 'user' \
     FROM platform.\"user\" u \
-    LEFT JOIN (platform.user_role r JOIN platform.role a ON a.name = r.role_name AND a.active) \
-    ON r.user_id = u.id \
+    LEFT JOIN (platform.user_role r JOIN platform.role a ON a.name OPERATOR(pg_catalog.=) r.role_name AND a.active) \
+    ON r.user_id OPERATOR(pg_catalog.=) u.id \
     LEFT JOIN platform.permission p \
-    ON p.role_name = r.role_name \
-    WHERE u.id = $1";
+    ON p.role_name OPERATOR(pg_catalog.=) r.role_name \
+    WHERE u.id OPERATOR(pg_catalog.=) $1";
 
 fn principal_grants_from_rows(
     rows: &[sqlx::postgres::PgRow],

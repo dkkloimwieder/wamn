@@ -15,23 +15,29 @@ use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
 use super::{Claim, CommitFailure, DatabaseTarget};
 
+// Autocommit can borrow any guest connection. These statements qualify all
+// relations, casts, operators and functions whose names use the search path.
+
 /// Insert the claim of one key, or nothing when a committed row holds the key.
 ///
 /// An uncommitted row of another transaction makes this insert wait until that
 /// transaction ends. A commit makes it return no row, and a rollback lets it
 /// insert.
 const CLAIM_SQL: &str = "INSERT INTO platform.write_log (operation, idempotency_key, request) \
-     VALUES ($1::text, $2::text, $3::bytea) \
+     VALUES ($1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.bytea) \
      ON CONFLICT (operation, idempotency_key) DO NOTHING \
      RETURNING idempotency_key";
 
 /// Read the request and the result that a committed claim of one key holds.
-const READ_SQL: &str = "SELECT request, result, extract(epoch FROM (clock_timestamp() - created_at))::float8 FROM platform.write_log \
-     WHERE operation = $1::text AND idempotency_key = $2::text";
+const READ_SQL: &str = "SELECT request, result, \
+     EXTRACT(EPOCH FROM (pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) created_at))::pg_catalog.float8 \
+     FROM platform.write_log WHERE operation OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+     AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text";
 
 /// Store the result in a claim that has none.
-const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::text \
-     WHERE operation = $1::text AND idempotency_key = $2::text AND result IS NULL \
+const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::pg_catalog.text \
+     WHERE operation OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+     AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text AND result IS NULL \
      RETURNING idempotency_key";
 
 /// Check identity, finish the claim, and commit in one batch.
@@ -73,9 +79,10 @@ pub(super) async fn commit_transaction(
         ))
         .await;
     match result {
-        Some(Ok(())) => connection.repool(),
-        Some(Err(error)) if statements_completed >= commit_statement => {
-            tracing::warn!(%error, "guest database session reset failed");
+        Some(Ok(true)) => connection.repool(),
+        Some(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
+        Some(Err(_)) if statements_completed >= commit_statement => {
+            tracing::warn!("guest database session reset failed");
         }
         Some(Err(error)) => {
             let database = error
@@ -99,7 +106,8 @@ pub(super) async fn commit_transaction(
 
 /// Free the key of a two-step claim whose request element was refused.
 const RELEASE_SQL: &str = "DELETE FROM platform.write_log \
-     WHERE operation = $1::text AND idempotency_key = $2::text AND result IS NULL \
+     WHERE operation OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+     AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text AND result IS NULL \
      RETURNING idempotency_key";
 
 /// The write log operation of one operation: the operation without its

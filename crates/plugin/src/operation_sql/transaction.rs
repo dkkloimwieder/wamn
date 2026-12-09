@@ -358,10 +358,8 @@ pub(super) fn take_conn(state: &SharedTxnState) -> Result<Object, SqlError> {
     st.conn.take().ok_or_else(SqlError::closed_transaction)
 }
 
-/// Run `op` with the transaction's connection. Fatal (connection-level)
-/// errors destroy the connection and poison the transaction; statement-level
-/// errors return the connection to the transaction (the transaction is aborted
-/// server-side until the guest rolls back, mirroring libpq semantics).
+/// Run `op` with the transaction's connection. Destroy a lost connection or one
+/// with a stale prepared statement. Other errors leave it for guest rollback.
 async fn with_txn_conn<T, F, Fut>(state: &SharedTxnState, op: F) -> Result<T, SqlError>
 where
     F: FnOnce(ConnectionGuard) -> Fut,
@@ -376,7 +374,11 @@ where
         }
         Err(e) => {
             let mapped = map_pg_error(&e);
-            if connection_lost(&e) {
+            // The cache counts can agree after SQLx removes a stale statement.
+            let stale_statement = e
+                .as_database_error()
+                .is_some_and(|error| matches!(error.code().as_deref(), Some("26000" | "0A000")));
+            if stale_statement || connection_lost(&e) {
                 if let Ok(mut st) = state.lock() {
                     st.finished = true;
                 }

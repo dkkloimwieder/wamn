@@ -340,6 +340,44 @@ Shutdown cancellation destroys that connection, so the pool cannot retain its op
 OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before network I/O. A separate transaction verifies the claim and commits the token and event together.
 Serialization and deadlock errors reach the caller without an automatic transaction retry.
 
+### Guest session reset
+
+The host uses one round trip to end the guest transaction and reset the session.
+The reset restores authorization, role, settings, and the statement timeout.
+It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
+
+The same batch reads PostgreSQL's prepared statement list.
+The host returns the connection to the pool when the list contains no SQL-created statements and its protocol statement count matches SQLx's cache count.
+If either condition fails, the host closes the connection.
+The host closes the connection if PostgreSQL reports a missing or invalid prepared statement during the transaction.
+
+Apps share the project pool. Reuse requires the same PostgreSQL session, app, bound search path, and project schema revision.
+The begin batch reads one revision row by its primary key if the project database has the table.
+An even revision allows reuse. An odd revision or a missing table disables reuse for every guest call.
+The app role can read the revision. The project database owner controls writes.
+The host clears a populated cache before guest SQL runs if reuse is disabled or the cache owner changes.
+A clear adds one round trip.
+
+When a managed schema change uses several transactions, it commits an odd revision before its first schema change.
+If the revision is already odd, it stays odd until the last transaction commits an even revision.
+If the deployment fails, each call plans its statements again until a deployment succeeds.
+A managed schema change in one transaction adds two to the revision in that transaction.
+
+An open guest transaction can overlap a deployment. The host takes no schema lock at guest begin.
+A call that overlaps a schema change or changes its own search path can receive SQLSTATE `0A000`.
+If that error occurs, the host closes the connection.
+
+Later transactions of the same app can read that app's cached statement text on the same connection.
+Apps must pass user data as bound parameters and keep it out of SQL text.
+
+A parse-time setting affects how PostgreSQL interprets SQL. Examples include `transform_null_equals`, `DateStyle`, and `TimeZone`.
+If an app changes one with `SET LOCAL` and prepares a statement, a later transaction of the same app can reuse the analyzed statement.
+PostgreSQL drops the local setting at commit. The host cannot see it afterward and does not inspect guest SQL.
+The effect stays within one app because it owns its cache. PostgreSQL stores row security policies already analyzed, so access rules stay in effect.
+
+This preserves the session cleanup and host deadlines from audit finding C1-03 (`wamn-cjmrb.87`).
+The original audit is in Git history at `a55ac92e4:docs/plan/audit.md`.
+
 ### The write log
 
 `platform.write_log` holds the idempotency record of every create, update, delete and command in one project database.

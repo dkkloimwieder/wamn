@@ -1,10 +1,13 @@
 //! Caller identity scoped to a PostgreSQL transaction.
 
-use std::fmt::Write as _;
+use std::collections::VecDeque;
+use std::fmt::{self, Write as _};
+use std::sync::Mutex;
 
 use postgres_protocol::escape;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use sqlx::{PgConnection, Row as _};
+use sqlx::types::chrono::{DateTime, Utc};
+use sqlx::{Connection as _, PgConnection, Row as _};
 use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
@@ -172,6 +175,91 @@ const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// Open the snapshot before inserting its caller and switching to READ ONLY.
 const BEGIN_READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
 
+// PL/pgSQL prepares the revision read only if the project has installed the table.
+// Overwrite the transaction-local setting before any guest SQL runs.
+// An absent row uses an odd revision, which disables reuse.
+const STATEMENT_SCOPE: &str = "DO $scope$
+DECLARE schema_revision pg_catalog.int8;
+BEGIN
+    IF pg_catalog.to_regclass('wamn_authority.project_schema_revision') IS NOT NULL THEN
+        SELECT revision INTO schema_revision
+        FROM wamn_authority.project_schema_revision WHERE singleton;
+    END IF;
+    PERFORM pg_catalog.set_config('wamn.statement_revision', COALESCE(schema_revision, 1::pg_catalog.int8)::pg_catalog.text, true);
+END;
+$scope$;
+SELECT pid, backend_start,
+       wamn_authority.current_app(), pg_catalog.current_setting('search_path'),
+       pg_catalog.current_setting('wamn.statement_revision')::pg_catalog.int8
+FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid());";
+
+/// Records the app, search path, and revision that can reuse each guest cache.
+pub struct GuestStatementCache {
+    owners: Mutex<VecDeque<StatementCacheOwner>>,
+    capacity: usize,
+}
+
+impl fmt::Debug for GuestStatementCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GuestStatementCache")
+            .finish_non_exhaustive()
+    }
+}
+
+struct StatementCacheOwner {
+    backend: (i32, DateTime<Utc>),
+    app: String,
+    schema: String,
+    revision: i64,
+}
+
+impl GuestStatementCache {
+    /// Keep at most one remembered owner per connection in the pool budget.
+    pub fn new(pool_capacity: u32) -> Self {
+        Self {
+            owners: Mutex::new(VecDeque::new()),
+            capacity: pool_capacity as usize,
+        }
+    }
+
+    fn changed(&self, row: &sqlx::postgres::PgRow) -> Result<bool, sqlx::Error> {
+        let backend = (row.try_get(0)?, row.try_get(1)?);
+        let app: &str = row.try_get(2)?;
+        let schema: &str = row.try_get(3)?;
+        let revision: i64 = row.try_get(4)?;
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = owners
+            .iter()
+            .position(|owner| owner.backend == backend)
+            .and_then(|index| owners.remove(index));
+        if revision % 2 != 0 {
+            return Ok(true);
+        }
+        if let Some(owner) = previous
+            && owner.app == app
+            && owner.schema == schema
+            && owner.revision == revision
+        {
+            owners.push_back(owner);
+            return Ok(false);
+        }
+        if owners.len() >= self.capacity {
+            owners.pop_front();
+        }
+        owners.push_back(StatementCacheOwner {
+            backend,
+            app: app.to_owned(),
+            schema: schema.to_owned(),
+            revision,
+        });
+        Ok(true)
+    }
+}
+
 /// Caller identity and setup sent in one simple-protocol batch.
 #[derive(Debug)]
 pub struct BoundIdentity {
@@ -205,6 +293,39 @@ impl BoundIdentity {
             wamn.authority_class = self.class.as_str()
         ))
         .await
+    }
+
+    /// Bind the guest transaction and reuse compatible plans.
+    pub async fn bind_guest(
+        mut self,
+        conn: &mut PgConnection,
+        statements: &GuestStatementCache,
+    ) -> Result<String, SqlError> {
+        self.batch.push_str(STATEMENT_SCOPE);
+        let (xid, changed) = async {
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(self.batch))
+                .fetch_all(&mut *conn)
+                .await?;
+            let xid = rows.first().ok_or(sqlx::Error::RowNotFound)?.try_get(0)?;
+            let owner = rows
+                .last()
+                .filter(|row| row.len() == 5)
+                .ok_or(sqlx::Error::RowNotFound)?;
+            Ok::<_, sqlx::Error>((xid, statements.changed(owner)?))
+        }
+        .instrument(tracing::info_span!(
+            "wamn.postgres.bind_identity",
+            wamn.authority_class = self.class.as_str()
+        ))
+        .await
+        .map_err(|error| map_pg_error(&error))?;
+        if changed && conn.cached_statements_size() > 0 {
+            conn.clear_cached_statements()
+                .instrument(tracing::info_span!("wamn.postgres.clear_statement_cache"))
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+        }
+        Ok(xid)
     }
 }
 

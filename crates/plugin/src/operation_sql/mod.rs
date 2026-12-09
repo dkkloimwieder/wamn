@@ -22,7 +22,9 @@ pub use native::{
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
-use wamn_postgres::{ConnectionGuard, SessionIdentity, SqlError, WamnPostgres, prepare_identity};
+use wamn_postgres::{
+    ConnectionGuard, GuestStatementCache, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
+};
 use wamn_registry::{ProjectEnvKey, ProjectId};
 use write_log::WriteLog;
 
@@ -86,22 +88,39 @@ pub(crate) async fn begin(
         .checkout_guest(target.project, target.env)
         .await
         .map_err(checkout_pg_error)?;
-    let mut connection = ConnectionGuard::new(connection);
+    begin_on_connection(
+        ConnectionGuard::new(connection),
+        identity,
+        read,
+        causation,
+        policy.statement_timeout_ms,
+        &policy.guest_statements,
+    )
+    .await
+    .map(Arc::new)
+}
+
+async fn begin_on_connection(
+    mut connection: ConnectionGuard,
+    identity: &SessionIdentity,
+    read: bool,
+    causation: Option<Causation>,
+    statement_timeout_ms: u32,
+    statements: &GuestStatementCache,
+) -> Result<Transaction, SqlError> {
     let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
         read,
         &identity.into(),
-        policy.statement_timeout_ms,
+        statement_timeout_ms,
     )?;
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
-    let xid = bound.bind(connection.connection()).await?;
-    Ok(Arc::new(Transaction::new(
-        connection,
-        xid,
-        policy.statement_timeout_ms,
-    )))
+    let xid = bound
+        .bind_guest(connection.connection(), statements)
+        .await?;
+    Ok(Transaction::new(connection, xid, statement_timeout_ms))
 }
 
 pub(crate) async fn claim(
