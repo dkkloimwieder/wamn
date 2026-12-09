@@ -76,7 +76,7 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres.acquire` | `wamn.operation.http` or the enclosing authorization span | Connection lookup and wait for a pool connection | `wamn.authority_class` |
 | `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout when SQLx opens a connection | None |
 | `wamn.postgres.ping` | `wamn.postgres.acquire` | Ping a reused connection that was idle for more than one second | None |
-| `wamn.postgres.bind_identity` | `wamn.operation.http` | Begin the transaction and set identity and session values in one batch | `wamn.authority_class` |
+| `wamn.postgres.bind_identity` | `wamn.operation.http` | Set up the transaction in one batch, including the WAL lookup for guest reads | `wamn.authority_class` |
 | `wamn.postgres.write_log.claim` | `wamn.operation.http` | Insert one claim, including any wait on a conflicting transaction | None |
 | `wamn.postgres.write_log.read` | `wamn.operation.http` | Read one existing claim or result, including on each retry | None |
 | `wamn.postgres.write_log.record_result` | `wamn.operation.http` | Store a result when its update uses its own round trip | None |
@@ -88,7 +88,7 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres` | `wamn.operation.http` | One guest statement through result streaming | `db.system`, `db.operation`, and the effect fields below |
 | `wamn.postgres.prepare_statement` | `wamn.postgres` | Prepare the guest statement and read its column types | None |
 | `wamn.postgres.check_transaction_identity` | `wamn.operation.http` | Read the transaction ID after the guest statement | None |
-| `wamn.postgres.wal_position` | `wamn.operation.http` | Read the current write-ahead log position | None |
+| `wamn.postgres.wal_position` | `wamn.operation.http` | Read the current write-ahead log position on demand in a write transaction | None |
 | `wamn.postgres.prepare_number_sequence` | `wamn.operation.http` | Prepare the number sequence lookup | None |
 | `wamn.postgres.read_number_sequence` | `wamn.operation.http` | Read the number sequence and its pattern | None |
 | `wamn.postgres.prepare_number_patterns` | `wamn.operation.http` | Prepare the lookup of earlier patterns | None |

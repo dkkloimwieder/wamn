@@ -7,6 +7,9 @@ mod transaction;
 mod values;
 mod write_log;
 
+#[cfg(test)]
+mod read_position_tests;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -117,10 +120,15 @@ async fn begin_on_connection(
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
-    let xid = bound
+    let (xid, wal_position) = bound
         .bind_guest(connection.connection(), statements)
         .await?;
-    Ok(Transaction::new(connection, xid, statement_timeout_ms))
+    Ok(Transaction::new(
+        connection,
+        xid,
+        statement_timeout_ms,
+        wal_position,
+    ))
 }
 
 pub(crate) async fn claim(
