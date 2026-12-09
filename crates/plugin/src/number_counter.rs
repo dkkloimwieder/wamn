@@ -16,7 +16,7 @@ use wamn_routes::host_wire::{
 };
 
 use crate::invocation::{AuthorizedInvocation, InvocationRequest};
-use crate::operation_sql::{Claim, NumberSequenceLock};
+use crate::operation_sql::{Claim, ClaimRequest, NumberSequenceLock};
 use crate::{OperationHost, OperationTransaction};
 
 /// A change to the counter or pattern of an application's number sequence.
@@ -67,13 +67,14 @@ pub enum NumberSetRefusal {
 pub struct NumberSetError {
     type_: NumberSetErrorType,
     source: Option<anyhow::Error>,
-    context: String,
 }
 
 #[derive(Debug)]
-enum NumberSetErrorType {
+pub(crate) enum NumberSetErrorType {
     Refused(NumberSetRefusal),
-    Failed,
+    BeginTransaction,
+    ClaimRequest,
+    Failed(String),
 }
 
 impl NumberSetError {
@@ -81,14 +82,30 @@ impl NumberSetError {
     pub fn refusal(&self) -> Option<&NumberSetRefusal> {
         match &self.type_ {
             NumberSetErrorType::Refused(refusal) => Some(refusal),
-            NumberSetErrorType::Failed => None,
+            _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_type(&self) -> &NumberSetErrorType {
+        &self.type_
     }
 }
 
 impl std::fmt::Display for NumberSetError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.context)?;
+        match &self.type_ {
+            NumberSetErrorType::Refused(refusal) => {
+                write!(formatter, "the number set was refused: {refusal:?}")
+            }
+            NumberSetErrorType::BeginTransaction => {
+                formatter.write_str("begin the set's transaction")
+            }
+            NumberSetErrorType::ClaimRequest => {
+                formatter.write_str("claim the request id in the write log")
+            }
+            NumberSetErrorType::Failed(context) => formatter.write_str(context),
+        }?;
         if let Some(source) = &self.source {
             write!(formatter, ": {source:?}")?;
         }
@@ -104,7 +121,6 @@ impl std::error::Error for NumberSetError {
 
 fn refused(refusal: NumberSetRefusal) -> NumberSetError {
     NumberSetError {
-        context: format!("the number set was refused: {refusal:?}"),
         type_: NumberSetErrorType::Refused(refusal),
         source: None,
     }
@@ -112,9 +128,8 @@ fn refused(refusal: NumberSetRefusal) -> NumberSetError {
 
 fn failed(context: impl Into<String>, source: Option<anyhow::Error>) -> NumberSetError {
     NumberSetError {
-        type_: NumberSetErrorType::Failed,
+        type_: NumberSetErrorType::Failed(context.into()),
         source,
-        context: context.into(),
     }
 }
 
@@ -181,30 +196,30 @@ async fn set_in_transaction(
     let answer = set
         .answer()
         .map_err(|error| with_source("encode the number set result", error.into()))?;
-    let transaction = postgres
-        .begin_operation_transaction(scope)
-        .await
-        .map_err(|error| with_source("begin the set's transaction", error.into()))?
-        .with_known_result(answer.to_string());
-    let request =
-        wamn_digest::bytes_sha256(&serde_json::to_vec(set).expect("a number set serializes to JSON"));
-    let begun = match transaction
-        .begin_opaque(
-            &operation.clone().into(),
-            request_id,
-            request.as_bytes().to_vec(),
+    let request = wamn_digest::bytes_sha256(
+        &serde_json::to_vec(set).expect("a number set serializes to JSON"),
+    );
+    let mut claim_started = false;
+    let (transaction, begun) = postgres
+        .begin_claimed_transaction(
+            scope,
+            ClaimRequest {
+                operation: &operation.clone().into(),
+                key: request_id,
+                bytes: request.as_bytes(),
+            },
+            Some(answer.to_string()),
+            &mut claim_started,
         )
         .await
-    {
-        Ok(begun) => begun,
-        Err(error) => {
-            let _ = transaction.rollback().await;
-            return Err(with_source(
-                "claim the request id in the write log",
-                error.into(),
-            ));
-        }
-    };
+        .map_err(|error| NumberSetError {
+            type_: if claim_started {
+                NumberSetErrorType::ClaimRequest
+            } else {
+                NumberSetErrorType::BeginTransaction
+            },
+            source: Some(error.into()),
+        })?;
     match begun {
         Claim::New => {}
         Claim::Finished(result) => {

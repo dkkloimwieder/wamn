@@ -9,7 +9,7 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
-use super::identity::finish_guest_transaction;
+use super::identity::{check_transaction_sql, finish_guest_transaction};
 use super::query::interrupted_sql_error;
 use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
@@ -48,12 +48,12 @@ pub(super) async fn commit_transaction(
     statement_timeout_ms: u32,
     execution: &InvocationExecution,
 ) -> Result<(), CommitFailure> {
-    let mut batch = format!(
-        "SELECT 1 / COALESCE(\
-         ((SELECT (wamn_authority.current_identity()).xid) = {}::text::xid8)::integer, 0); \
-         SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
-        escape::escape_literal(xid),
-    );
+    let mut batch = check_transaction_sql(xid);
+    write!(
+        batch,
+        " SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
+    )
+    .expect("writing the statement timeout to String cannot fail");
     if let Some([operation, key, output]) = finish {
         write!(
             batch,
@@ -119,14 +119,31 @@ fn log_operation(operation: &wamn_package::canonical_name::CanonicalName) -> &st
         .map_or(operation.as_str(), |(operation, _)| operation)
 }
 
+pub(super) fn claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!(
+        "INSERT INTO platform.write_log (operation, idempotency_key, request) \
+         VALUES ({}::pg_catalog.text, {}::pg_catalog.text, pg_catalog.decode({}, 'hex')) \
+         ON CONFLICT (operation, idempotency_key) DO NOTHING RETURNING idempotency_key",
+        escape::escape_literal(log_operation(request.operation)),
+        escape::escape_literal(request.key),
+        escape::escape_literal(&hex::encode(request.bytes)),
+    ))
+}
+
 type LogQuery = sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>;
 type LogSpan = fn() -> tracing::Span;
+
+enum ClaimStep {
+    Insert,
+    Read,
+}
 
 /// Claim opaque request bytes on either the operation transaction or an autocommit connection.
 async fn claim_with<F, Fut>(
     operation: &wamn_package::canonical_name::CanonicalName,
     key: &str,
-    request: Vec<u8>,
+    request: &[u8],
+    mut step: ClaimStep,
     run: F,
 ) -> Result<Claim, SqlError>
 where
@@ -135,17 +152,19 @@ where
 {
     let operation = log_operation(operation);
     loop {
-        let insert = sqlx::query(CLAIM_SQL)
-            .bind(operation)
-            .bind(key)
-            .bind(request.as_slice());
-        if !run(insert, || {
-            tracing::info_span!("wamn.postgres.write_log.claim")
-        })
-        .await?
-        .is_empty()
-        {
-            return Ok(Claim::New);
+        if matches!(step, ClaimStep::Insert) {
+            let insert = sqlx::query(CLAIM_SQL)
+                .bind(operation)
+                .bind(key)
+                .bind(request);
+            if !run(insert, || {
+                tracing::info_span!("wamn.postgres.write_log.claim")
+            })
+            .await?
+            .is_empty()
+            {
+                return Ok(Claim::New);
+            }
         }
         let rows = run(sqlx::query(READ_SQL).bind(operation).bind(key), || {
             tracing::info_span!("wamn.postgres.write_log.read")
@@ -153,10 +172,11 @@ where
         .await?;
         let Some(row) = rows.first() else {
             // Retention or a refused call can remove the conflicting claim.
+            step = ClaimStep::Insert;
             continue;
         };
         let stored: &[u8] = row.get(0);
-        if stored != request.as_slice() {
+        if stored != request {
             return Ok(Claim::Conflict);
         }
         return Ok(match row.get::<Option<String>, _>(1) {
@@ -200,15 +220,17 @@ where
 }
 
 impl Transaction {
-    pub(super) async fn claim_request(
+    pub(crate) async fn read_claim(
         &self,
-        operation: &wamn_package::canonical_name::CanonicalName,
-        key: &str,
-        request: Vec<u8>,
+        request: &super::ClaimRequest<'_>,
     ) -> Result<Claim, SqlError> {
-        claim_with(operation, key, request, |query, span| {
-            self.log_statement(query, span)
-        })
+        claim_with(
+            request.operation,
+            request.key,
+            request.bytes,
+            ClaimStep::Read,
+            |query, span| self.log_statement(query, span),
+        )
         .await
     }
 
@@ -277,9 +299,13 @@ impl WriteLog<'_> {
         key: &str,
         request: Vec<u8>,
     ) -> Result<Claim, SqlError> {
-        claim_with(operation, key, request, |query, span| {
-            self.statement(query, span)
-        })
+        claim_with(
+            operation,
+            key,
+            &request,
+            ClaimStep::Insert,
+            |query, span| self.statement(query, span),
+        )
         .await
     }
 
@@ -347,5 +373,148 @@ impl WriteLog<'_> {
                 Err(map_pg_error(&error))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error as _, sync::Arc};
+
+    use anyhow::Context as _;
+    use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
+    use wamn_authentication::authorization::Authorization;
+    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_postgres::{
+        CredentialProvider, GuestStatementCache, ResolvedCredential, SessionIdentity, WamnPostgres,
+    };
+    use wamn_registry::{ProjectEnvKey, ProjectId};
+    use wamn_routes::host_wire::NumberCounterSetRequest;
+    use wamn_routes::{HostOperation, HostRouteSet};
+    use wamn_test_infrastructure::{database, identity};
+
+    use crate::number_counter::{NumberSet, NumberSetErrorType, set_number};
+    use crate::{OperationHost, PgError};
+
+    use super::super::{ClaimRequest, begin_on_connection};
+    use super::{Claim, ClaimStep, ConnectionGuard, claim_with};
+
+    // The test database listens on a local port instead of the project service address.
+    struct LocalGuestCredential(ResolvedCredential);
+
+    #[async_trait::async_trait]
+    impl CredentialProvider for LocalGuestCredential {
+        async fn resolve(
+            &self,
+            _project: &ProjectId,
+            class: AuthorityClass,
+            _project_env_key: Option<&ProjectEnvKey>,
+        ) -> anyhow::Result<Option<ResolvedCredential>> {
+            Ok((class == AuthorityClass::GuestSql).then(|| self.0.clone()))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn claim_wait_in_begin_returns_statement_timeout() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let principal =
+            identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
+                .await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let pool =
+            sqlx::PgPool::connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+                .await?;
+        let project_env = wamn_registry::name::project_database_key(&project.database)
+            .context("the test database name includes its project coordinates")?;
+        let (attachment_id, attachment) = HostRouteSet::App
+            .attachments()
+            .find(|(_, attachment)| attachment.route.operation == HostOperation::NumberCounterSet)
+            .context("the number counter set route is registered")?;
+        let operation = attachment.operation.clone().into();
+        let set = NumberCounterSetRequest {
+            app: "widget".parse()?,
+            sequence: "sequence".into(),
+            counter: "counter".into(),
+            key: String::new(),
+            value: 1,
+        };
+        let caller = AuthenticatedCaller::new(
+            attachment_id.clone(),
+            principal,
+            CredentialType::Session,
+            false,
+            [attachment.reference.clone()].into(),
+            None,
+        );
+        let credential = LocalGuestCredential(ResolvedCredential {
+            database_url: login.into(),
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 1,
+            wait_timeout_ms: 5000,
+            statement_timeout_ms: 1000,
+        });
+        let pools = Arc::new(WamnPostgres::with_provider(Arc::new(credential)));
+        let authorization = Arc::new(Authorization::new(Arc::clone(&pools)));
+        let host = OperationHost::new(
+            pools,
+            authorization,
+            wamn_engine::engine::MEMORY_CAP_BYTES as u64,
+            Arc::new(wamn_blobstore::client::ObjectStorage::default()),
+        );
+        let identity = SessionIdentity {
+            user_id: Some(principal),
+            app: Some(set.app.clone()),
+            ..SessionIdentity::default()
+        };
+        let statements = GuestStatementCache::new(1);
+        let request = ClaimRequest {
+            operation: &operation,
+            key: "quote' and backslash\\",
+            bytes: &[0, 0xff],
+        };
+        let (holder, _) = begin_on_connection(
+            ConnectionGuard::new(pool.acquire().await?),
+            &identity,
+            false,
+            None,
+            5000,
+            &statements,
+            None,
+        )
+        .await?;
+        let claim = claim_with(
+            request.operation,
+            request.key,
+            request.bytes,
+            ClaimStep::Insert,
+            |query, span| holder.log_statement(query, span),
+        )
+        .await?;
+        assert!(matches!(claim, Claim::New));
+
+        let error = set_number(
+            &host,
+            &project_env.triple().project,
+            &project_env,
+            caller,
+            &attachment.operation,
+            request.key,
+            NumberSet::Counter(&set),
+        )
+        .await
+        .expect_err("an open claim makes the number set wait until its statement times out");
+        let cause = error
+            .source()
+            .and_then(|source| source.downcast_ref::<PgError>());
+        assert!(
+            matches!(cause, Some(PgError::StatementTimeout)),
+            "unexpected cause for the number set error: {error}"
+        );
+        assert!(
+            matches!(error.error_type(), NumberSetErrorType::ClaimRequest),
+            "unexpected number set error: {error}"
+        );
+        holder.rollback().await?;
+        Ok(())
     }
 }
