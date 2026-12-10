@@ -421,7 +421,8 @@ impl Transaction {
                 return Ok(());
             }
             Opened::Transaction(xid) => xid,
-            Opened::Aborted => {
+            // The run does not count, so nothing of it commits.
+            Opened::Discarded(_) => {
                 return Err(CommitFailure::RolledBack(SqlError::closed_transaction()));
             }
         };
@@ -464,7 +465,7 @@ impl Transaction {
                 return Ok(());
             }
             Opened::Transaction(xid) => xid,
-            Opened::Aborted => {
+            Opened::Discarded(_) => {
                 return Err(CommitFailure::RolledBack(SqlError::closed_transaction()));
             }
         };
@@ -518,7 +519,7 @@ impl Transaction {
                 return Ok(());
             }
             Opened::Transaction(xid) => Some(xid),
-            Opened::Aborted => None,
+            Opened::Discarded(xid) => xid,
         };
         let result = super::identity::rollback_guest_transaction(
             connection,
@@ -647,32 +648,15 @@ pub(super) fn record_unanswered_setup(state: &SharedTxnState, error: &SqlError) 
     }
 }
 
-/// Fails a held claim whose answer is lost with its connection, so that a
-/// claim confirmation does not wait for it.
-struct UnansweredClaim<'a>(Option<&'a SharedTxnState>);
-
-impl Drop for UnansweredClaim<'_> {
-    fn drop(&mut self) {
-        if let Some(state) = self.0
-            && let Ok(mut transaction) = state.lock()
-            && transaction.claim
-            && matches!(transaction.setup, Setup::Sending)
-        {
-            transaction.setup = Setup::Failed(SqlError::ConnectionUnavailable);
-            transaction.finished = true;
-            transaction.settled.notify_waiters();
-        }
-    }
-}
-
 /// What the connection holds after its setup batch.
 enum Opened {
     /// The setup batch is still held, so the connection opened no transaction.
     Nothing,
     /// The open transaction with this ID.
     Transaction(String),
-    /// A transaction that the write-log claim aborted.
-    Aborted,
+    /// A transaction whose run does not count. It only rolls back: with its
+    /// ID if it is open, and without one if the write-log claim aborted it.
+    Discarded(Option<String>),
 }
 
 fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
@@ -680,8 +664,7 @@ fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
     match std::mem::replace(&mut st.setup, Setup::Sending) {
         Setup::Held(_) => Ok(Opened::Nothing),
         Setup::Answered(answer) => Ok(Opened::Transaction(answer.xid)),
-        Setup::Discarded(Some(xid)) => Ok(Opened::Transaction(xid)),
-        Setup::Discarded(None) => Ok(Opened::Aborted),
+        Setup::Discarded(xid) => Ok(Opened::Discarded(xid)),
         Setup::Sending | Setup::Failed(_) => Err(SqlError::closed_transaction()),
     }
 }
@@ -691,13 +674,10 @@ fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
 pub(super) async fn take_begun(state: &SharedTxnState) -> Result<GuestConnection, SqlError> {
     let (mut connection, held) = take_session(state)?;
     if let Some(mut begin) = held {
-        // A caller that drops this future drops the connection with it.
-        let mut unanswered = UnansweredClaim(Some(state));
         let mut last_started = false;
         let answer = begin
             .bind(connection.connection(), Some(&mut last_started))
             .await;
-        unanswered.0 = None;
         if let Err(failure) = record_setup(state, answer, last_started) {
             close_statement_access(state, failure.rollback.then_some(connection));
             return Err(failure.error);

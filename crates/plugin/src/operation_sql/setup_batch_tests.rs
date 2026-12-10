@@ -1,5 +1,4 @@
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use futures_util::StreamExt as _;
@@ -501,60 +500,6 @@ async fn commit_with_result(
         .commit(Some(InvocationExecution::default()))
         .await
         .map_err(|_| anyhow::anyhow!("the claimed write did not commit"))
-}
-
-async fn begin_held_claim(
-    pool: &TestGuestPool,
-    identity: &SessionIdentity,
-    request: &ClaimRequest<'_>,
-) -> anyhow::Result<Transaction> {
-    let (transaction, _) = begin_on_connection(
-        pool.acquire().await?,
-        identity,
-        false,
-        None,
-        TIMEOUT_MS,
-        Some(ClaimSend::WithFirstStatement(request)),
-    )
-    .await?;
-    Ok(transaction)
-}
-
-/// A host step that sends a held claim alone and ends before the claim
-/// answers loses the answer with its connection. The claim then fails with
-/// `ConnectionUnavailable`, and the host does not run the write again.
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn a_held_claim_whose_host_step_ends_before_its_answer_fails() -> anyhow::Result<()> {
-    let project = database::project().await?;
-    let identity = caller(&project).await?;
-    let first_pool = TestGuestPool::new(&project)?;
-    let second_pool = TestGuestPool::new(&project)?;
-    admin_sql(&project, CLAIMED_TABLE).await?;
-    let operation = claim_operation()?;
-    let request = claim_request(&operation);
-    let first = begin_held_claim(&first_pool, &identity, &request).await?;
-    query(&first, CLAIMED_INSERT, vec![SqlValue::Int32(1)])
-        .await?
-        .map_err(|_| anyhow::anyhow!("the first write failed"))?;
-
-    let second = begin_held_claim(&second_pool, &identity, &request).await?;
-    // The claim waits on the first write, so the step ends before its answer.
-    ensure!(
-        tokio::time::timeout(Duration::from_millis(200), second.wal_position())
-            .await
-            .is_err(),
-        "the claim behind an open claim of its key answered"
-    );
-    ensure!(
-        matches!(
-            second.claim_held().await,
-            Err(SqlError::ConnectionUnavailable)
-        ),
-        "the claim without an answer did not fail"
-    );
-    first.rollback().await?;
-    Ok(())
 }
 
 /// Run one write with two statements from its claim to its commit and return
