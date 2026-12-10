@@ -1,6 +1,8 @@
 //! Run timed inventory workloads through the normal application client.
 
 mod config;
+mod connection;
+mod cpu;
 mod metrics;
 mod stock;
 
@@ -15,10 +17,11 @@ use clap::ValueEnum;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde::Serialize;
 use tokio::time::{Instant, sleep, sleep_until};
-use wamn_cli::AppClient;
 
 use self::config::{Config, Timings};
-use self::metrics::{BreakTracker, CapturedStep, Hold, InFlight, Measurement, Replies, Step, StepWindow};
+use self::connection::{Client, take_load};
+use self::cpu::CpuUse;
+use self::metrics::{BenchLoad, BreakTracker, CapturedStep, Hold, InFlight, Measurement, Replies, Step, StepWindow};
 use self::stock::{Work, Worker};
 use crate::example_data::app_url;
 
@@ -36,11 +39,11 @@ pub(super) struct Args {
     /// Folder for report.json.
     #[arg(long)]
     out: PathBuf,
-    /// HTTP protocol observed by the operator.
+    /// HTTP protocol of each client's connection. Use the protocol that the app offers.
     #[arg(long, value_enum)]
-    protocol: Option<Protocol>,
-    /// HTTP/2 stream limit observed by the operator.
-    #[arg(long)]
+    protocol: Protocol,
+    /// HTTP/2 stream limit observed by the operator. Required with h2.
+    #[arg(long, required_if_eq("protocol", "h2"))]
     stream_limit: Option<NonZeroUsize>,
 }
 
@@ -76,6 +79,16 @@ struct Burst {
     steps: Vec<Step>,
 }
 
+/// The highest load on the bench in any step of the run.
+#[derive(Debug, Serialize)]
+struct BenchRun {
+    clients: usize,
+    highest_connections: usize,
+    highest_in_flight_per_connection: usize,
+    highest_cpu: CpuUse,
+    steps_near_limit: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct Report<'a> {
     config: &'a Config,
@@ -87,6 +100,7 @@ struct Report<'a> {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     worker_reduction: Option<WorkerReduction>,
+    bench: BenchRun,
     bursts: Vec<Burst>,
 }
 
@@ -101,8 +115,7 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
     let mut clients = Vec::new();
     clients.try_reserve_exact(config.clients).context("allocate configured clients")?;
     for _ in 0..config.clients {
-        clients.push(AppClient::from_env(&url)
-            .map_err(|_| anyhow::anyhow!("load application CLI credentials"))?);
+        clients.push(Client::open(&url, args.protocol)?);
     }
     std::fs::create_dir_all(&args.out).context("create --out folder")?;
     let report_path = args.out.join("report.json");
@@ -115,7 +128,7 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
 
     let start = Utc::now();
     let run_start = start.to_rfc3339();
-    let (catalog, rows) = stock::load(&clients[0]).await?;
+    let (catalog, rows) = stock::load(&clients[0].app).await?;
     let available_rows = rows.len();
     let worker_reduction = (config.workers.maximum > available_rows).then(|| {
         let requested_maximum = config.workers.maximum;
@@ -133,22 +146,32 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
         run_start: &run_start,
         url: url.as_str().trim_end_matches('/'),
     };
-    let h2_limit = args.stream_limit.filter(|_| args.protocol == Some(Protocol::Http2));
+    let h2_limit = args.stream_limit.filter(|_| args.protocol == Protocol::Http2);
     let mut bursts = Vec::with_capacity(timings.bursts.len());
     for &duration in &timings.bursts {
         bursts.push(run_burst(&mut workers, &work, &config, &timings, duration, h2_limit).await?);
         sleep(timings.cooldown).await;
     }
+    let steps = || bursts.iter().flat_map(|burst| &burst.steps).map(|step| &step.bench);
+    let bench = BenchRun {
+        clients: config.clients,
+        highest_connections: steps().map(|load| load.connections).max().unwrap_or(0),
+        highest_in_flight_per_connection: steps()
+            .map(|load| load.highest_in_flight_per_connection).max().unwrap_or(0),
+        highest_cpu: steps().map(|load| load.bench_cpu).fold(CpuUse::default(), CpuUse::max),
+        steps_near_limit: steps().filter(|load| load.bench_near_limit).count(),
+    };
     let report = Report {
         config: &config,
         app_url: work.url,
-        protocol: args.protocol.map_or("not recorded", Protocol::name),
+        protocol: args.protocol.name(),
         stream_limit: args.stream_limit,
         session_resends_note: SESSION_NOTE,
         status_latency_note: STATUS_LATENCY_NOTE,
         start,
         end: Utc::now(),
         worker_reduction,
+        bench,
         bursts,
     };
     let printed = report.print();
@@ -171,10 +194,6 @@ fn next_count(current: usize, workers: &config::Workers) -> usize {
     current.saturating_mul(workers.multiply).min(workers.maximum)
 }
 
-fn exceeds_stream_limit(workers: usize, clients: usize, limit: Option<NonZeroUsize>) -> bool {
-    limit.is_some_and(|limit| workers.div_ceil(clients) > limit.get())
-}
-
 async fn run_burst(
     workers: &mut [Option<Worker>],
     work: &Work<'_>,
@@ -183,6 +202,7 @@ async fn run_burst(
     duration: Duration,
     h2_limit: Option<NonZeroUsize>,
 ) -> anyhow::Result<Burst> {
+    let mut cpu_sample = cpu::Sample::read()?;
     let clock_start = Instant::now();
     let burst_start = Utc::now();
     let in_flight = InFlight::default();
@@ -251,9 +271,20 @@ async fn run_burst(
             }
         }
 
-        let above_stream_limit = exceeds_stream_limit(count, config.clients, h2_limit);
         let window = StepWindow { offset, send: length, drain };
-        let step = CapturedStep::new(window, count, &in_flight, above_stream_limit, replies, carry.is_some());
+        let next_sample = cpu::Sample::read()?;
+        let load = take_load(work.clients.iter().map(|client| &client.connection));
+        let bench_cpu = CpuUse::between(&cpu_sample, &next_sample);
+        cpu_sample = next_sample;
+        // The client holds requests above the stream limit until the connection can carry them.
+        let above_stream_limit = h2_limit.is_some_and(|limit| load.highest_in_flight > limit.get());
+        let bench = BenchLoad {
+            connections: load.connections,
+            highest_in_flight_per_connection: load.highest_in_flight,
+            bench_cpu,
+            bench_near_limit: bench_cpu.near_limit(),
+        };
+        let step = CapturedStep::new(window, count, &in_flight, bench, above_stream_limit, replies, carry.is_some());
         if hold.is_none() {
             hold = tracker.evaluate(&config.stop, step_reports.len() + 1, &step);
             count = hold.as_ref().map_or_else(|| next_count(count, &config.workers), |hold| hold.workers_held);
@@ -287,7 +318,7 @@ impl Report<'_> {
         writeln!(output, "Protocol {} | stream limit {} | {}", self.protocol, stream_limit, self.session_resends_note)?;
         writeln!(output, "{}", self.status_latency_note)?;
         writeln!(output, "Configuration {}", serde_json::to_string(self.config)?)?;
-        writeln!(output, "burst step start end seconds send_seconds drain_seconds workers peak cap sent completed refusals unknown transport http_401 header_only resends req/s p50/p95/p99/max_ms move:N/p50/p95/p99 adjust:N/p50/p95/p99 status:N/p50/p95/p99 current_read:N/p50/p95/p99")?;
+        writeln!(output, "burst step start end seconds send_seconds drain_seconds workers peak cap sent completed refusals unknown transport http_401 header_only resends req/s p50/p95/p99/max_ms move:N/p50/p95/p99 adjust:N/p50/p95/p99 status:N/p50/p95/p99 current_read:N/p50/p95/p99 connections connection_peak bench_cores thread_cores machine_busy/cores bench_near_limit")?;
         for (index, burst) in self.bursts.iter().enumerate() {
             let number = index + 1;
             writeln!(output, "Burst {number} from {} to {}", burst.start.to_rfc3339(), burst.end.to_rfc3339())?;
@@ -298,6 +329,13 @@ impl Report<'_> {
                 writeln!(output, "Hold {}", serde_json::to_string(hold)?)?;
             }
         }
+        let bench = &self.bench;
+        let cpu = &bench.highest_cpu;
+        writeln!(output,
+            "Bench run, highest step values: {} clients | {} connections | {} in flight per connection | bench {:.2} cores, busiest thread {:.2} cores | machine {:.2} of {} cores busy | near its CPU limit in {} steps",
+            bench.clients, bench.highest_connections, bench.highest_in_flight_per_connection,
+            cpu.process_cores, cpu.busiest_thread_cores, cpu.machine_busy_cores, cpu.machine_cores,
+            bench.steps_near_limit)?;
         output.flush().context("flush benchmark table")?;
         Ok(())
     }

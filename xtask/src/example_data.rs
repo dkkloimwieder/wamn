@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use url::{Host, Url};
 use wamn_cli::AppClient;
 use wamn_digest::canonical_json_sha256;
+use wamn_http_client::HttpClient;
 
 pub(super) fn example_request_id(
     namespace: &str,
@@ -58,7 +59,7 @@ pub(super) fn app_url(input: &str) -> anyhow::Result<Url> {
 impl<'a> App<'a> {
     pub(super) fn new(url: &'a Url) -> anyhow::Result<Self> {
         Ok(Self {
-            client: AppClient::from_env(url)?,
+            client: AppClient::from_env(url, HttpClient::shared()?)?,
             url: url.as_str().trim_end_matches('/'),
         })
     }

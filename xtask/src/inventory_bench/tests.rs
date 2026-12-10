@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::config::{self, Config};
 use super::metrics::{Operation::*, Outcome, Reply};
 use super::stock::{assign, classify_error, client_index, mix};
-use super::{exceeds_stream_limit, next_count, step_lengths};
+use super::{next_count, step_lengths};
 
 #[test]
 fn schedules_each_burst_in_steps_with_a_short_final_step() {
@@ -35,14 +35,6 @@ fn assigns_each_row_to_exactly_one_worker_and_rotates_clients() {
 
     let indexes: Vec<_> = (0..workers).map(|worker| client_index(worker, 3)).collect();
     assert_eq!(indexes, [0, 1, 2, 0, 1]);
-}
-
-#[test]
-fn stream_limit_uses_the_client_with_the_most_workers() {
-    let limit = std::num::NonZeroUsize::new(2);
-    assert!(!exceeds_stream_limit(6, 3, limit));
-    assert!(exceeds_stream_limit(7, 3, limit));
-    assert!(!exceeds_stream_limit(7, 3, None));
 }
 
 #[test]

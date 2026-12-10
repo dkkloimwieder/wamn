@@ -12,7 +12,10 @@ use super::ControlHost;
 use crate::route_request;
 
 /// A client for application routes that uses the CLI session.
-pub struct AppClient(ControlHost);
+pub struct AppClient {
+    host: ControlHost,
+    http: HttpClient,
+}
 
 impl fmt::Debug for AppClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -22,18 +25,28 @@ impl fmt::Debug for AppClient {
 
 impl AppClient {
     /// Use WAMN_TOKEN if set, or select the saved session for the application.
-    pub fn from_env(url: &Url) -> anyhow::Result<Self> {
-        Ok(Self(ControlHost::from_env(Some(url.to_string()))?))
+    /// Route calls go through `http`.
+    pub fn from_env(url: &Url, http: HttpClient) -> anyhow::Result<Self> {
+        Ok(Self {
+            host: ControlHost::from_env(Some(url.to_string()))?,
+            http,
+        })
     }
 
     /// Call a route under the API base and return its single response value.
-    pub async fn call(&self, method: Method, path: &str, input: Option<Value>) -> anyhow::Result<Value> {
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        input: Option<Value>,
+    ) -> anyhow::Result<Value> {
         let route = path.split('?').next().unwrap_or(path);
-        let url = format!("{}{path}", self.0.url.trim_end_matches('/'));
+        let url = format!("{}{path}", self.host.url.trim_end_matches('/'));
         let mut response = self
-            .0
+            .host
             .send(async |token| {
-                let request = HttpClient::shared()?
+                let request = self
+                    .http
                     .request(method.clone(), &url)
                     .header(AUTHORIZATION, route_request::bearer(token)?);
                 let request = match &input {

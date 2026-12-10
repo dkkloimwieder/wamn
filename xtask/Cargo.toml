@@ -53,7 +53,7 @@ wamn-oci.workspace = true
 wash-runtime = { workspace = true, features = ["oci"] }
 docker_credential = "=1.4.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "process", "io-util", "signal", "net"] }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["param", "process"] }
 url.workspace = true
 uuid.workspace = true
 wamn-scalar.workspace = true

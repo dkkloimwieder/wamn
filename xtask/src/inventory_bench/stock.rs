@@ -12,6 +12,7 @@ use wamn_cli::AppClient;
 use wamn_routes::{read_query::encode_read_query, route_path};
 
 use super::config::decimal_parts;
+use super::connection::Client;
 use super::metrics::{InFlight, Measurement, OPERATIONS, Operation, Outcome, Reply};
 use crate::example_data::example_request_id;
 
@@ -136,7 +137,7 @@ pub(super) struct Worker {
 }
 
 pub(super) struct Work<'a> {
-    pub clients: &'a [AppClient],
+    pub clients: &'a [Client],
     pub catalog: &'a Catalog,
     pub mix: &'a MixOrder,
     pub adjust_targets: &'a [String; 2],
@@ -403,7 +404,10 @@ pub(super) async fn request(
             let method = if input.is_none() { Method::GET } else { Method::POST };
             in_flight.start_call();
             let start = Instant::now();
-            let answer = client.call(method, &path, input).await;
+            let answer = {
+                let _in_use = client.connection.start();
+                client.app.call(method, &path, input).await
+            };
             let finished = Instant::now();
             let latency = finished - start;
             in_flight.finish_call();

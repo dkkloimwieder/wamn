@@ -93,7 +93,7 @@ Sign in with `wamn login` as described above. Give the user permission to read c
 
 ```bash
 cargo xtask inventory-bench --app-url "$WAMN_APP_URL" \
-  --config apps/wamn_inventory/bench/default.yaml --out /tmp/inventory-bench
+  --config apps/wamn_inventory/bench/default.yaml --out /tmp/inventory-bench --protocol h2 --stream-limit 100
 ```
 
 The [default configuration](bench/default.yaml) uses YAML. Omitted fields use the defaults below. A weight of zero disables an operation in the regular mix.
@@ -107,7 +107,7 @@ The [long configuration](bench/long.yaml) adds a fourth burst of 600 s to the de
 | `workers.start` | `1` | Worker count at the start of each burst. |
 | `workers.multiply` | `2` | Multiply the count by this integer after each step until the maximum. |
 | `workers.maximum` | `512` | Worker limit. The command lowers it to the number of rows if necessary. |
-| `clients` | `1` | Number of application clients. Workers cycle through these clients in order. |
+| `clients` | `1` | Number of application clients. Each HTTP/2 client has its own connection. Workers cycle through these clients in order. |
 | `mix.move` | `3` | Weight for moving a row to the next active location in its facility. |
 | `mix.adjust` | `3` | Weight for adjusting one row. |
 | `mix.status` | `1` | Weight for changing to another active, usable status. |
@@ -125,13 +125,23 @@ When the benchmark triggers a hold, it returns to the worker count from before t
 
 The command prints a table and writes `report.json` to the output folder. The report includes the configuration, app URL, UTC times, worker reduction, and hold details. Each step records peak concurrent calls, request counts, refusal codes, unknown results, transport errors, HTTP 401 replies, and successful replies per second. It shows p50, p95, p99, and maximum latency in milliseconds. It also gives counts and p50, p95, and p99 for each operation.
 
+Each step also records the load on the bench. `connections` is the count of connections that carried requests in the step. `highest_in_flight_per_connection` is the highest count of requests in flight on one connection. This count includes requests that an HTTP/2 client holds until the connection can carry them. For HTTP/1.1, this count is at most 1. `bench_cpu` gives the cores that the bench process and its busiest thread used. It also gives the busy cores and the total cores of the bench machine. `bench_near_limit` is true in three cases, and then the bench can be the limit of the step:
+
+- The bench process used 80 percent of the machine's cores.
+- One bench thread used 80 percent of a core.
+- The machine used 80 percent of its cores.
+
+The last line and `bench` in `report.json` give the configured clients and the highest value of each field in all steps. They also count the steps near the limit.
+
+The CPU figures assume that the bench host has no CPU quota. Run the bench on a workstation, not in a container with a CPU limit.
+
 The step that receives a reply counts it. The final step also counts replies that arrive after the burst stops sending. Throughput uses the elapsed time of the step, including any wait for final replies. The report shows the send window and time spent waiting for final replies separately.
 
 Latency statistics use calls that received a complete reply and non-2xx status replies. For non-2xx statuses, the client returns after it reads the headers. The report counts these samples in `header_only_status_replies` for each step. A body read failure counts as an HTTP reply and as a transport error.
 
-Use `--protocol h2` or `--protocol http/1.1` to record the protocol you observed. The application client does not expose the negotiated protocol. Use `--stream-limit N` to record the HTTP/2 stream limit you observed.
+`--protocol h2` or `--protocol http/1.1` is required. It sets the protocol of every client. Use the protocol that the app offers. Each client has its own connection pool. An HTTP/2 client opens one connection and sends all its requests on it. An HTTP/1.1 client opens a connection for each request in flight. With `--protocol h2`, `--stream-limit N` is required. Give the HTTP/2 stream limit that you observed.
 
-The clients share one connection pool. The benchmark counts calls to the client and cannot see the queue inside its HTTP/2 connection. A step is client capped if its peak call count falls below the worker count. With both `--protocol h2` and `--stream-limit`, a step also counts as capped when the busiest client has more workers than the stream limit. Capped steps skip the throughput rule.
+The benchmark counts calls to each client and cannot see the queue inside its HTTP/2 connection. A step is client capped if its peak call count falls below the worker count. With `--protocol h2`, a step also counts as capped if one connection had more requests in flight than the stream limit. Capped steps skip the throughput rule.
 
 The application client handles session renewal and any resend internally. The report shows `session_resends` as `null`. It counts HTTP 401 replies that reach the benchmark separately.
 

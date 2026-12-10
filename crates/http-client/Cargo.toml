@@ -19,5 +19,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
 url.workspace = true
 
+[dev-dependencies]
+hyper = { workspace = true, features = ["http2", "server"] }
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
+
 [lints]
 workspace = true

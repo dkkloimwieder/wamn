@@ -35,6 +35,8 @@ pub enum Protocols {
     Http1,
     /// Negotiate HTTP/1 and HTTP/2.
     Http1AndHttp2,
+    /// Negotiate HTTP/2 only. A client built with it also sends HTTP/2 without TLS.
+    Http2,
 }
 
 /// Wrap a TCP connector with the caller's TLS trust and protocol policy.
@@ -52,11 +54,11 @@ pub fn tls_connector<R>(
     let builder = match schemes {
         Schemes::HttpsOnly => builder.https_only(),
         Schemes::HttpAndHttps => builder.https_or_http(),
-    }
-    .enable_http1();
+    };
     match protocols {
-        Protocols::Http1 => builder.wrap_connector(http),
-        Protocols::Http1AndHttp2 => builder.enable_http2().wrap_connector(http),
+        Protocols::Http1 => builder.enable_http1().wrap_connector(http),
+        Protocols::Http1AndHttp2 => builder.enable_http1().enable_http2().wrap_connector(http),
+        Protocols::Http2 => builder.enable_http2().wrap_connector(http),
     }
 }
 
@@ -85,6 +87,7 @@ pub struct HttpClientBuilder {
     tls: Option<rustls::ClientConfig>,
     timeout: Duration,
     https_only: bool,
+    protocols: Protocols,
     idle_per_host: Option<usize>,
     idle_timeout: Option<Duration>,
 }
@@ -153,6 +156,13 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Select the HTTP protocols. The default is HTTP/1 and HTTP/2.
+    /// With `Protocols::Http2`, the client opens one connection to a host at a time.
+    pub fn protocols(mut self, protocols: Protocols) -> Self {
+        self.protocols = protocols;
+        self
+    }
+
     /// Replace ambient trust with a nonempty PEM bundle.
     pub fn roots(mut self, pem: &[u8]) -> anyhow::Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
@@ -180,13 +190,14 @@ impl HttpClientBuilder {
             tls,
             HttpConnector::new(),
             Schemes::HttpAndHttps,
-            Protocols::Http1AndHttp2,
+            self.protocols,
         );
         let mut builder = Client::builder(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
             .pool_timer(TokioTimer::new())
-            .retry_canceled_requests(false);
+            .retry_canceled_requests(false)
+            .http2_only(matches!(self.protocols, Protocols::Http2));
         if let Some(timeout) = self.idle_timeout {
             builder.pool_idle_timeout(timeout);
         }
@@ -203,7 +214,8 @@ impl HttpClientBuilder {
 }
 
 impl HttpClient {
-    fn platform_builder() -> HttpClientBuilder {
+    /// Configure a client with the trust, timeout and idle policy of the shared client.
+    pub fn platform_builder() -> HttpClientBuilder {
         HttpClientBuilder {
             idle_per_host: Some(2),
             idle_timeout: Some(Duration::from_secs(30)),
@@ -218,6 +230,7 @@ impl HttpClient {
             tls: None,
             timeout,
             https_only: false,
+            protocols: Protocols::Http1AndHttp2,
             idle_per_host: None,
             idle_timeout: None,
         }

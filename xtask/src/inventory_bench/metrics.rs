@@ -10,6 +10,7 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use super::config::Break;
+use super::cpu::CpuUse;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
@@ -124,6 +125,15 @@ struct OperationReport {
     latency: Latency,
 }
 
+/// The load on the bench during one step.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub(super) struct BenchLoad {
+    pub connections: usize,
+    pub highest_in_flight_per_connection: usize,
+    pub bench_cpu: CpuUse,
+    pub bench_near_limit: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct Step {
     pub start: DateTime<Utc>,
@@ -133,6 +143,8 @@ pub(super) struct Step {
     pub drain_seconds: f64,
     pub workers: usize,
     pub highest_in_flight: usize,
+    #[serde(flatten)]
+    pub bench: BenchLoad,
     pub client_capped: bool,
     pub cap_reason: Option<CapReason>,
     pub requests_sent: usize,
@@ -205,6 +217,7 @@ pub(super) struct CapturedStep {
     window: StepWindow,
     workers: usize,
     highest_in_flight: usize,
+    bench: BenchLoad,
     requests_sent: usize,
     cap_reason: Option<CapReason>,
     replies: Replies,
@@ -215,6 +228,7 @@ impl CapturedStep {
         window: StepWindow,
         workers: usize,
         in_flight: &InFlight,
+        bench: BenchLoad,
         above_stream_limit: bool,
         replies: Replies,
         crossed_boundary: bool,
@@ -227,7 +241,7 @@ impl CapturedStep {
         } else {
             None
         };
-        Self { window, workers, highest_in_flight, requests_sent, cap_reason, replies }
+        Self { window, workers, highest_in_flight, bench, requests_sent, cap_reason, replies }
     }
 
     fn rate(&self) -> Rate {
@@ -237,7 +251,7 @@ impl CapturedStep {
     }
 
     pub fn report(self, burst_start: DateTime<Utc>) -> Step {
-        let CapturedStep { window, workers, highest_in_flight, requests_sent, cap_reason, mut replies } = self;
+        let CapturedStep { window, workers, highest_in_flight, bench, requests_sent, cap_reason, mut replies } = self;
         let start = burst_start + window.offset;
         let end = start + window.elapsed();
         replies.samples.sort_unstable_by_key(|sample| sample.0);
@@ -259,6 +273,7 @@ impl CapturedStep {
             drain_seconds: window.drain.as_secs_f64(),
             workers,
             highest_in_flight,
+            bench,
             client_capped: cap_reason.is_some(),
             cap_reason,
             requests_sent,
@@ -314,8 +329,9 @@ impl Step {
             let result = &self.operations[operation.name()];
             format!("{}/{}", result.count, times(result.latency))
         }).collect::<Vec<_>>().join(" ");
+        let cpu = self.bench.bench_cpu;
         format!(
-            "{burst} {index} {} {} {:.6} {:.6} {:.6} {} {} {} {} {} {} {} {} {} {} null {:.2} {}/{} {operations}",
+            "{burst} {index} {} {} {:.6} {:.6} {:.6} {} {} {} {} {} {} {} {} {} {} null {:.2} {}/{} {operations} {} {} {:.2} {:.2} {:.2}/{} {}",
             self.start.to_rfc3339(), self.end.to_rfc3339(), self.duration_seconds,
             self.send_window_seconds, self.drain_seconds, self.workers,
             self.highest_in_flight,
@@ -325,6 +341,9 @@ impl Step {
             self.unknown_results, self.transport_errors, self.http_401,
             self.header_only_status_replies, self.requests_per_second,
             times(self.latency), format_ms(self.max_ms),
+            self.bench.connections, self.bench.highest_in_flight_per_connection,
+            cpu.process_cores, cpu.busiest_thread_cores, cpu.machine_busy_cores, cpu.machine_cores,
+            if self.bench.bench_near_limit { "yes" } else { "no" },
         )
     }
 }
@@ -439,7 +458,7 @@ mod tests {
             send: Duration::from_secs(1),
             drain: Duration::ZERO,
         };
-        CapturedStep::new(window, workers, &counter, capped, replies, false)
+        CapturedStep::new(window, workers, &counter, BenchLoad::default(), capped, replies, false)
     }
 
     #[test]
