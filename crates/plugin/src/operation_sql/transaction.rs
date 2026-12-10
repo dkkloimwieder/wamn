@@ -42,10 +42,11 @@ pub(super) enum Setup {
     Sending,
     Answered(BeginAnswer),
     /// The run of the operation does not count. The write-log claim found its
-    /// key taken, or the run ended before the claim answered. The host rolls
-    /// back and claims the key again. After a taken key the transaction is
-    /// aborted, and the connection stays for its rollback.
-    Discarded,
+    /// key taken, or the run ended at its deadline before the claim answered.
+    /// The host rolls back and claims the key again. The transaction with this
+    /// ID is open, and without an ID the claim aborted it. A kept connection
+    /// is for the rollback.
+    Discarded(Option<String>),
     /// The batch failed with this error.
     Failed(SqlError),
 }
@@ -164,7 +165,9 @@ impl Transaction {
                     Setup::Held(_) | Setup::Answered(_) => false,
                     Setup::Sending => true,
                     // The statement that sent the batch still places its connection.
-                    Setup::Discarded | Setup::Failed(_) => state.conn.is_none() && !state.finished,
+                    Setup::Discarded(_) | Setup::Failed(_) => {
+                        state.conn.is_none() && !state.finished
+                    }
                 };
                 if !waits {
                     break;
@@ -191,7 +194,7 @@ impl Transaction {
             .setup
         {
             Setup::Answered(_) => Ok(true),
-            Setup::Discarded => Ok(false),
+            Setup::Discarded(_) => Ok(false),
             Setup::Failed(error) => Err(std::mem::replace(error, SqlError::closed_transaction())),
             Setup::Held(_) | Setup::Sending => Err(SqlError::closed_transaction()),
         }
@@ -208,7 +211,7 @@ impl Transaction {
                 .setup
             {
                 Setup::Answered(answer) => answer.wal_position.clone(),
-                Setup::Held(_) | Setup::Sending | Setup::Discarded | Setup::Failed(_) => None,
+                Setup::Held(_) | Setup::Sending | Setup::Discarded(_) | Setup::Failed(_) => None,
             };
             restore_connection(connection, &self.state);
             return position.ok_or_else(SqlError::closed_transaction);
@@ -588,7 +591,7 @@ pub(super) fn record_setup(
     let (setup, outcome) = match answer {
         Ok(answer) => (Setup::Answered(answer), Ok(())),
         Err(error) if last_started && super::write_log::claim_taken(&error) => (
-            Setup::Discarded,
+            Setup::Discarded(None),
             Err(SetupFailure {
                 error,
                 rollback: true,
@@ -610,10 +613,11 @@ pub(super) fn record_setup(
     outcome
 }
 
-/// Keep the answer of a held claim that came after its statement ended. After
-/// the invocation deadline the run does not count, so a claim that holds
-/// discards the run as a taken key does. Returns whether the host rolls back
-/// on the connection.
+/// Keep the answer of a held claim that came after its statement ended, and
+/// return whether the host rolls back on the connection. After the invocation
+/// deadline the run does not count, so a claim that holds discards the run as
+/// a taken key does. Its rollback waits behind the statement on the same
+/// connection, so that the claim again at begin finds no claim of this run.
 pub(super) fn record_late_claim(
     state: &SharedTxnState,
     answer: Result<BeginAnswer, SqlError>,
@@ -621,12 +625,12 @@ pub(super) fn record_late_claim(
     deadline_passed: bool,
 ) -> bool {
     let answer = match answer {
-        Ok(_) if deadline_passed => {
+        Ok(answer) if deadline_passed => {
             if let Ok(mut transaction) = state.lock() {
-                transaction.setup = Setup::Discarded;
+                transaction.setup = Setup::Discarded(Some(answer.xid));
                 transaction.settled.notify_waiters();
             }
-            return false;
+            return true;
         }
         answer => answer,
     };
@@ -643,8 +647,8 @@ pub(super) fn record_unanswered_setup(state: &SharedTxnState, error: &SqlError) 
     }
 }
 
-/// Discards the run of a held claim whose answer is lost with its connection.
-/// The claim again at begin finds the answer.
+/// Fails a held claim whose answer is lost with its connection, so that a
+/// claim confirmation does not wait for it.
 struct UnansweredClaim<'a>(Option<&'a SharedTxnState>);
 
 impl Drop for UnansweredClaim<'_> {
@@ -654,7 +658,7 @@ impl Drop for UnansweredClaim<'_> {
             && transaction.claim
             && matches!(transaction.setup, Setup::Sending)
         {
-            transaction.setup = Setup::Discarded;
+            transaction.setup = Setup::Failed(SqlError::ConnectionUnavailable);
             transaction.finished = true;
             transaction.settled.notify_waiters();
         }
@@ -676,7 +680,8 @@ fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
     match std::mem::replace(&mut st.setup, Setup::Sending) {
         Setup::Held(_) => Ok(Opened::Nothing),
         Setup::Answered(answer) => Ok(Opened::Transaction(answer.xid)),
-        Setup::Discarded => Ok(Opened::Aborted),
+        Setup::Discarded(Some(xid)) => Ok(Opened::Transaction(xid)),
+        Setup::Discarded(None) => Ok(Opened::Aborted),
         Setup::Sending | Setup::Failed(_) => Err(SqlError::closed_transaction()),
     }
 }

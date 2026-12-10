@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use wamn_app::app_config::{AppOperation, AppOperationType};
+use wamn_app::native_routes::bounded_node_deadline_ms;
 use wamn_authentication::authorization::Authorization;
 use wamn_engine::entry_operation::operation::Refusal;
 use wamn_engine::invocation_scope::InvocationExecution;
@@ -30,17 +31,20 @@ use crate::{OperationHost, PgError, scope_registry};
 const WRITTEN_TABLE: &str = "CREATE TABLE public.written_example (id integer);
      GRANT INSERT, SELECT ON public.written_example TO wamn_app;";
 
-const WRITTEN_INSERT: &str = "INSERT INTO public.written_example VALUES ($1)";
+// The insert takes longer than the shortest run, so a run that starts after
+// the deadline of its write cannot finish.
+const WRITTEN_INSERT: &str = "INSERT INTO public.written_example \
+     SELECT $1::integer FROM pg_catalog.pg_sleep(0.02)";
 
 const KEY: &str = "key-1";
 
-/// The time a run has before its dispatch ends, unless a test sets it.
+/// The time a write has before its deadline, unless a test sets it.
 const RUN: Duration = Duration::from_secs(10);
 
-/// A run time that ends while the claim waits for another write of its key.
+/// A write time that ends while the claim waits for another write of its key.
 const SHORT_RUN: Duration = Duration::from_millis(300);
 
-/// The time after which a short run has ended.
+/// The time after which a short write has passed its deadline.
 const AFTER_SHORT_RUN: Duration = Duration::from_millis(600);
 
 /// Holds the first run of a write open after its insert. The run reports on
@@ -149,30 +153,33 @@ impl Writes {
         })
     }
 
-    /// Run one logged write of `input`. Each run of the component inserts the
-    /// `id` of its element and answers with it. The first run has `first` to
-    /// finish, and `pause` holds it open after its insert.
+    /// Run one logged write of `input` that ends after `time`. Each run of the
+    /// component inserts the `id` of its element and answers with it. `pause`
+    /// holds the first run open after its insert.
     async fn write(
         &self,
         input: &Value,
-        first: Duration,
+        time: Duration,
         mut pause: Option<Pause>,
     ) -> anyhow::Result<Result<NodeOutcome, Refusal>> {
-        let mut runs = 0;
+        let deadline = Instant::now() + time;
         OperationHost::invoke_logged_node(
             &self.operation,
             &self.policy,
             input,
             |key: &str| self.open(key),
             |scope: Arc<str>, input: String| {
-                runs += 1;
-                let deadline = Instant::now() + if runs == 1 { first } else { RUN };
-                run_insert(&self.host, scope, input, deadline, pause.take())
+                // Each run has the rest of the write's time, as an HTTP write
+                // gives it, and at least the shortest node deadline.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let run = bounded_node_deadline_ms(u64::try_from(remaining.as_millis()).ok());
+                let run_deadline = Instant::now() + Duration::from_millis(run);
+                run_insert(&self.host, scope, input, run_deadline, pause.take())
             },
             Entry::Workflow,
             WriteSigning {
                 workload: "",
-                deadline: Instant::now() + RUN,
+                deadline,
             },
         )
         .await
@@ -218,22 +225,22 @@ impl Writes {
     }
 
     /// Run a write that holds `KEY` open, and a second write of `second`
-    /// with `second_run` once the first has inserted. After the second claim
+    /// with `second_time` once the first has inserted. After the second claim
     /// waits on the first and `before_finish` passes, the first ends as
     /// `commit` says. Returns the outcome of the second write.
     async fn write_behind_open_key(
         &self,
         second: &Value,
-        second_run: Duration,
+        second_time: Duration,
         before_finish: Duration,
         commit: bool,
-    ) -> anyhow::Result<Result<NodeOutcome, Refusal>> {
+    ) -> anyhow::Result<anyhow::Result<Result<NodeOutcome, Refusal>>> {
         let (held, inserted, finish) = pause();
         let first_input = json!([element(KEY, 1)]);
         let first = self.write(&first_input, RUN, Some(held));
         let behind = async {
             inserted.await?;
-            let ((), outcome) = tokio::try_join!(
+            let (finished, outcome) = tokio::join!(
                 async {
                     self.lock_wait().await?;
                     tokio::time::sleep(before_finish).await;
@@ -241,8 +248,9 @@ impl Writes {
                         .send(commit)
                         .map_err(|_| anyhow::anyhow!("the first write ended early"))
                 },
-                self.write(second, second_run, None),
-            )?;
+                self.write(second, second_time, None),
+            );
+            finished?;
             anyhow::Ok(outcome)
         };
         let (_, outcome) = tokio::try_join!(first, behind)?;
@@ -252,6 +260,13 @@ impl Writes {
 
 /// One run of the component: insert the element's `id` in the transaction of
 /// `scope`. Its dispatch ends at `deadline`, whether or not the statement answered.
+///
+/// This stands in for `ComponentTarget::call` and the `transaction-query` host
+/// call. Both need a running component instance, which a library test has not:
+/// `dispatch_guest_call` takes a `DispatchTarget` of the runtime, and the host
+/// call takes the `Accessor` of a component store. The stand-in sets the scope
+/// execution and ends the dispatch at the deadline, as `ComponentTarget::call`
+/// and `dispatch_guest_call` do.
 async fn run_insert(
     host: &OperationHost,
     scope: Arc<str>,
@@ -349,7 +364,7 @@ async fn a_key_held_by_an_open_write_answers_with_its_result_after_the_commit() 
     let writes = Writes::new(AppOperationType::Write).await?;
     let outcome = writes
         .write_behind_open_key(&json!([element(KEY, 1)]), RUN, Duration::ZERO, true)
-        .await?;
+        .await??;
     ensure!(answers(outcome)? == json!([answer(KEY, 1)]));
     ensure!(
         writes.rows().await? == [1],
@@ -364,7 +379,7 @@ async fn a_key_held_by_a_write_that_rolls_back_commits_the_second_write() -> any
     let writes = Writes::new(AppOperationType::Write).await?;
     let outcome = writes
         .write_behind_open_key(&json!([element(KEY, 2)]), RUN, Duration::ZERO, false)
-        .await?;
+        .await??;
     ensure!(answers(outcome)? == json!([answer(KEY, 2)]));
     ensure!(
         writes.rows().await? == [2],
@@ -382,7 +397,7 @@ async fn a_key_committed_after_the_deadline_answers_with_its_stored_result() -> 
     let writes = Writes::new(AppOperationType::Write).await?;
     let outcome = writes
         .write_behind_open_key(&json!([element(KEY, 1)]), SHORT_RUN, AFTER_SHORT_RUN, true)
-        .await?;
+        .await??;
     ensure!(answers(outcome)? == json!([answer(KEY, 1)]));
     ensure!(
         writes.rows().await? == [1],
@@ -392,20 +407,26 @@ async fn a_key_committed_after_the_deadline_answers_with_its_stored_result() -> 
 }
 
 /// The run of the second write ends while its claim waits. The claim then
-/// holds, so the host discards the run, claims the key at begin and runs the
-/// component again.
+/// holds, so the host rolls the run back, claims the key at begin and runs the
+/// component again. That run starts after the deadline of the write, as a run
+/// after a claim at begin does when the claim answers after the deadline.
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn a_key_rolled_back_after_the_deadline_runs_the_second_write_again() -> anyhow::Result<()> {
+async fn a_key_rolled_back_after_the_deadline_runs_the_second_write_again_past_its_deadline()
+-> anyhow::Result<()> {
     let writes = Writes::new(AppOperationType::Write).await?;
     let outcome = writes
         .write_behind_open_key(&json!([element(KEY, 2)]), SHORT_RUN, AFTER_SHORT_RUN, false)
         .await?;
-    ensure!(answers(outcome)? == json!([answer(KEY, 2)]));
+    let error = outcome
+        .err()
+        .context("the run after the deadline finished")?;
     ensure!(
-        writes.rows().await? == [2],
-        "the second write did not commit once"
+        format!("{error:#}").contains("component dispatch deadline elapsed"),
+        "the write failed for another reason: {error:#}"
     );
+    ensure!(writes.rows().await?.is_empty(), "a write committed");
+    ensure!(writes.stored().await?.is_empty(), "a result was stored");
     Ok(())
 }
 
@@ -422,7 +443,7 @@ async fn a_claim_that_waits_past_the_statement_timeout_is_refused() -> anyhow::R
             Duration::from_millis(TIMEOUT_MS.into()) + SHORT_RUN,
             true,
         )
-        .await?;
+        .await??;
     ensure!(
         matches!(outcome, Err(Refusal::Postgres(PgError::StatementTimeout))),
         "the claim did not return the statement timeout: {outcome:?}"

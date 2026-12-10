@@ -188,8 +188,9 @@ pub async fn invoke(
                 }
                 // The key is taken: claim it again, and discard the result of the run.
                 Ok(false) if !claimed_again => claimed_again = true,
-                // The backend rolled the second run back too. Another request
-                // took the key in between, so the caller can retry.
+                // A backend that holds its claims again after a taken key ends
+                // here. The host's backend claims again at begin, so it never
+                // does. The backend rolled the run back, so the caller can retry.
                 Ok(false) => return Ok(Err(Refusal::Postgres(PgError::SerializationFailure))),
                 Err(refusal) => return Ok(Err(refusal)),
             }
