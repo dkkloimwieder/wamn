@@ -483,7 +483,7 @@ The begin batch carries the key and request hash as escaped literals, just as th
 If the insert finds an existing key, a separate read gets the stored claim from a fresh snapshot.
 The guest runs only for a new claim.
 The guest waits for its SQL result before it returns the value that the write log stores.
-The host finishes the write-log claim and commits.
+The host finishes the write-log claim through `platform.finish_write_log` and commits.
 A missing finish row causes a SQL error, and the host rolls back.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.

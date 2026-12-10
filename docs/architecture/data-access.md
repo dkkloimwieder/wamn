@@ -390,7 +390,7 @@ The original audit is in Git history at `a55ac92e4:docs/plan/audit.md`.
 `platform.write_log` holds the idempotency record of every create, update, delete and command in one project database.
 The first project migration installs it, so no application migration names it.
 It has no project column and no row policy, because the database is the project, and no record history: the rows the work writes carry the actor.
-`wamn_app` holds `INSERT`, `SELECT`, `UPDATE (result)` and `DELETE` on it.
+`wamn_app` holds no privilege on it. The host claims, reads, finishes and releases keys through the `SECURITY DEFINER` functions `platform.claim_write_log`, `platform.read_write_log`, `platform.finish_write_log` and `platform.release_write_log` of [project migration 0002](../../deploy/sql/project/0002_write_log_functions.sql). Each function runs one statement on the table, so its waits, conflicts and errors are those of that statement.
 Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.
 The key is the input field that the route's `idempotency` names: `idempotency_key` for a create, and `value.idempotency_key` for a command item.
 An update, a delete, and any other route without a key field key each item by its `request_id`.
@@ -401,7 +401,7 @@ Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
 For an operation with SQL, the host opens one transaction per item.
 
-1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
+1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert through `platform.claim_write_log` in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
 2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
 3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
@@ -1066,7 +1066,7 @@ The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
 `wamn_app` can use the `platform` schema and read `user`, `role`, `user_role`, `permission`, `env`, and the platform configuration tables.
-It can run the number functions and `platform.set_pattern` and use the write log. The role has no grant on `platform.pat`.
+It can run the number functions, `platform.set_pattern` and the [write log](#the-write-log) functions. It has no privilege on `platform.write_log` and no grant on `platform.pat`.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`.
 It refuses a sequence outside the bound application with `undefined_object`.
 It advances a PostgreSQL sequence or updates a row-backed counter. [Counters](#counters)
