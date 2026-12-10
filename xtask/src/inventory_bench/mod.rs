@@ -318,7 +318,7 @@ impl Report<'_> {
         writeln!(output, "Protocol {} | stream limit {} | {}", self.protocol, stream_limit, self.session_resends_note)?;
         writeln!(output, "{}", self.status_latency_note)?;
         writeln!(output, "Configuration {}", serde_json::to_string(self.config)?)?;
-        writeln!(output, "burst step start end seconds send_seconds drain_seconds workers peak cap sent completed refusals unknown transport http_401 header_only resends req/s p50/p95/p99/max_ms move:N/p50/p95/p99 adjust:N/p50/p95/p99 status:N/p50/p95/p99 current_read:N/p50/p95/p99 connections connection_peak bench_cores thread_cores machine_busy/cores bench_near_limit")?;
+        writeln!(output, "burst step start end seconds send_seconds drain_seconds workers peak cap sent completed refusals unknown transport http_401 header_only resends req/s reads/s writes/s p50/p95/p99/max_ms move:N/p50/p95/p99 adjust:N/p50/p95/p99 status:N/p50/p95/p99 current_read:N/p50/p95/p99 connections connection_peak bench_cores thread_cores machine_busy/cores bench_near_limit")?;
         for (index, burst) in self.bursts.iter().enumerate() {
             let number = index + 1;
             writeln!(output, "Burst {number} from {} to {}", burst.start.to_rfc3339(), burst.end.to_rfc3339())?;

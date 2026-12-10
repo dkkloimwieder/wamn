@@ -156,6 +156,10 @@ pub(super) struct Step {
     pub header_only_status_replies: usize,
     session_resends: Option<usize>,
     pub requests_per_second: f64,
+    /// Completed current reads per second.
+    pub reads_per_second: f64,
+    /// Completed moves, adjustments and status changes per second.
+    pub writes_per_second: f64,
     #[serde(flatten)]
     pub latency: Latency,
     pub max_ms: Option<f64>,
@@ -168,7 +172,7 @@ pub(super) struct Replies {
     counts: [usize; OPERATIONS.len()],
     sample_counts: [usize; OPERATIONS.len()],
     http_replies: usize,
-    completed: usize,
+    completed: [usize; OPERATIONS.len()],
     refusals: BTreeMap<String, usize>,
     unknown: usize,
     transport: usize,
@@ -189,7 +193,7 @@ impl Replies {
             self.samples.push((measurement.latency, measurement.operation));
         }
         match measurement.outcome {
-            Outcome::Completed => self.completed += 1,
+            Outcome::Completed => self.completed[index] += 1,
             Outcome::Refused(code) => *self.refusals.entry(code).or_default() += 1,
             Outcome::Unknown => self.unknown += 1,
             Outcome::Transport { unauthorized } => {
@@ -197,6 +201,10 @@ impl Replies {
                 self.http_401 += usize::from(unauthorized);
             }
         }
+    }
+
+    fn completed(&self) -> usize {
+        self.completed.iter().sum()
     }
 }
 
@@ -247,7 +255,7 @@ impl CapturedStep {
     fn rate(&self) -> Rate {
         let elapsed_micros = u64::try_from(self.window.elapsed().as_micros())
             .unwrap_or(u64::MAX).max(1);
-        Rate { completed: self.replies.completed, elapsed_micros }
+        Rate { completed: self.replies.completed(), elapsed_micros }
     }
 
     pub fn report(self, burst_start: DateTime<Utc>) -> Step {
@@ -265,6 +273,8 @@ impl CapturedStep {
             (operation.name(), OperationReport { count, latency })
         }).collect();
         let duration_seconds = window.elapsed().as_secs_f64();
+        let completed = replies.completed();
+        let reads = replies.completed[Operation::CurrentRead as usize];
         Step {
             start,
             end,
@@ -277,14 +287,16 @@ impl CapturedStep {
             client_capped: cap_reason.is_some(),
             cap_reason,
             requests_sent,
-            completed: replies.completed,
+            completed,
             refused_by_code: replies.refusals,
             unknown_results: replies.unknown,
             transport_errors: replies.transport,
             http_401: replies.http_401,
             header_only_status_replies: replies.header_only_status_replies,
             session_resends: None,
-            requests_per_second: replies.completed as f64 / duration_seconds,
+            requests_per_second: per_second(completed, duration_seconds),
+            reads_per_second: per_second(reads, duration_seconds),
+            writes_per_second: per_second(completed - reads, duration_seconds),
             latency: latency(replies.samples.len(), replies.samples.iter().map(|sample| sample.0)),
             max_ms: replies.samples.last().map(|sample| milliseconds(sample.0)),
             operations,
@@ -313,6 +325,11 @@ fn percentile_rank(count: usize, percent: usize) -> usize {
     (count * percent).div_ceil(100)
 }
 
+#[expect(clippy::cast_precision_loss, reason = "a step completes far fewer than 2^52 requests")]
+fn per_second(count: usize, seconds: f64) -> f64 {
+    count as f64 / seconds
+}
+
 fn milliseconds(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
@@ -331,7 +348,7 @@ impl Step {
         }).collect::<Vec<_>>().join(" ");
         let cpu = self.bench.bench_cpu;
         format!(
-            "{burst} {index} {} {} {:.6} {:.6} {:.6} {} {} {} {} {} {} {} {} {} {} null {:.2} {}/{} {operations} {} {} {:.2} {:.2} {:.2}/{} {}",
+            "{burst} {index} {} {} {:.6} {:.6} {:.6} {} {} {} {} {} {} {} {} {} {} null {:.2} {:.2} {:.2} {}/{} {operations} {} {} {:.2} {:.2} {:.2}/{} {}",
             self.start.to_rfc3339(), self.end.to_rfc3339(), self.duration_seconds,
             self.send_window_seconds, self.drain_seconds, self.workers,
             self.highest_in_flight,
@@ -340,6 +357,7 @@ impl Step {
             if refusals.is_empty() { "-" } else { &refusals },
             self.unknown_results, self.transport_errors, self.http_401,
             self.header_only_status_replies, self.requests_per_second,
+            self.reads_per_second, self.writes_per_second,
             times(self.latency), format_ms(self.max_ms),
             self.bench.connections, self.bench.highest_in_flight_per_connection,
             cpu.process_cores, cpu.busiest_thread_cores, cpu.machine_busy_cores, cpu.machine_cores,
@@ -406,7 +424,7 @@ fn breaking_rules(config: &Break, previous: Option<Rate>, step: &CapturedStep) -
     }
     let mut rules = Vec::new();
     let outcomes: usize = replies.counts.iter().sum();
-    let error_share = (outcomes - replies.completed) as f64 / outcomes as f64;
+    let error_share = (outcomes - replies.completed()) as f64 / outcomes as f64;
     if error_share > config.error_share {
         rules.push(Rule::ErrorShare);
     }
@@ -593,6 +611,25 @@ mod tests {
         assert_eq!(
             breaking_rules(&config, previous, &capped_slow),
             [Rule::ErrorShare, Rule::P95],
+        );
+    }
+
+    #[test]
+    fn a_step_reports_completed_reads_and_writes_per_second() {
+        let mut sample = step(1, 6, 1, false, false);
+        for outcome in [Outcome::Completed, Outcome::Completed, Outcome::Unknown] {
+            sample.replies.record(Measurement {
+                operation: Operation::CurrentRead,
+                latency: Duration::from_millis(5),
+                outcome,
+                reply: Reply::Full,
+            }, P95);
+        }
+        let report = sample.report(Utc::now());
+        assert_eq!(report.duration_seconds, 1.0);
+        assert_eq!(
+            [report.requests_per_second, report.reads_per_second, report.writes_per_second],
+            [8.0, 2.0, 6.0],
         );
     }
 
