@@ -1675,3 +1675,39 @@ Rates are replies per second, and the other columns are milliseconds.
 
 In run 6 the node of the host and the edge was the limit. In run 7 the database CPU is the limit.
 The 77 unknown results of run 7 came while a draining host pod held 16 connections against the role limit of 32 (bead `wamn-7nlox.7`).
+
+#### Run 8 of 2026-12-10, edge keeps connections and host handover
+
+Run 8 used platform 0.1.151 with `long.yaml` and `clients: 8`. The edge keeps and renews its connections to the host, and a host goes unready before it refuses requests. The full report is [inventory-bench-report-2026-12-09-run8.md](inventory-bench-report-2026-12-09-run8.md).
+
+| Workers | Rate 7 | Rate 8 | p50 7 | p50 8 | p95 7 | p95 8 | p99 7 | p99 8 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 10.6 | 10.4 | 92.2 | 94.8 | 115.3 | 108.5 | 167.8 | 137.7 |
+| 8 | 100.0 | 85.3 | 77.8 | 85.0 | 101.3 | 135.7 | 119.8 | 204.5 |
+| 16 | 149.9 | 122.6 | 97.2 | 125.2 | 170.9 | 200.7 | 221.1 | 277.7 |
+| 32 | 165.2 | 104.7 | 177.0 | 297.1 | 344.7 | 458.7 | 457.9 | 540.2 |
+| 64 | 195.5 | 93.2 | 324.2 | 646.5 | 486.3 | 1012.5 | 539.7 | 1173.2 |
+| 128 | 196.9 | not reached | 638.3 | | 874.1 | | 981.8 | |
+
+Rates are replies per second, and the other columns are milliseconds. Run 7 held 64 and 128 workers, and run 8 held 16.
+
+CPU in milliseconds per reply at the holds:
+
+| Run, held workers | Replies per second | Database | Host | Edge | CDC reader | NATS | `anetd` | All three nodes |
+|---|---|---|---|---|---|---|---|---|
+| 7, 64 | 176.7 | 7.79 | 5.04 | 1.30 | 0.62 | 3.97 | 4.05 | 27.99 |
+| 7, 128 | 181.8 | 7.26 | 4.83 | 1.24 | 0.60 | 3.79 | 4.01 | 27.57 |
+| 8, 16 | 107.7 | 8.19 | 5.07 | 0.60 | 0.72 | 4.04 | 1.90 | 27.45 |
+
+Handover checks before run 8:
+
+| Check | Target | Result |
+|---|---|---|
+| Host and edge images | 0.1.151 | 0.1.151 |
+| Failed reads during the host restart | none | 113 of 186 polled reads failed, 02:41:32Z to 02:44:12Z, bead `wamn-5irew` |
+| Connections refused by the database during the restart | none | 0 |
+| Traced reads with `wamn.edge.connect` | absent on a reused connection | 0 of 12, then 5 of 21 |
+| Edge forward mean of a read by id | | 9.7 and 10.5 ms, against 15.4 ms in the read cost measurement |
+
+At 16 workers, 4.3 percent of traced requests open an edge connection, against all of them in run 7.
+In run 8 the host pod ran on node `fpjm` with the database, and that node ran at 100 percent CPU. In run 7 the host ran on `k77b`. That placement set the limit of run 8 (bead `wamn-ox23w`).
