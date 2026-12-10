@@ -198,8 +198,9 @@ async fn a_statement_sent_when_begin_did_not_run_is_refused_by_the_row_rules() -
     Ok(())
 }
 
-/// A TCP relay in front of the test database. It counts answer rounds: each
-/// time the server answers after the client sent data.
+/// A TCP relay in front of the test database. It counts the bytes that the
+/// client sends and the answer rounds: each time the server answers after the
+/// client sent data.
 struct Relay {
     port: u16,
     rounds: Arc<Mutex<Rounds>>,
@@ -209,6 +210,7 @@ struct Relay {
 struct Rounds {
     client_sent: bool,
     count: usize,
+    client_bytes: usize,
 }
 
 impl Relay {
@@ -247,6 +249,18 @@ impl Relay {
             .unwrap_or_else(PoisonError::into_inner)
             .count
     }
+
+    /// The bytes that the client sent, after the sender and the relay ran.
+    async fn client_bytes(&self) -> usize {
+        // The connection task writes, then the relay reads. Each needs a turn.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        self.rounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .client_bytes
+    }
 }
 
 async fn forward(
@@ -263,6 +277,7 @@ async fn forward(
             let mut rounds = rounds.lock().unwrap_or_else(PoisonError::into_inner);
             if from_client {
                 rounds.client_sent = true;
+                rounds.client_bytes += read;
             } else if rounds.client_sent {
                 rounds.client_sent = false;
                 rounds.count += 1;
@@ -272,20 +287,6 @@ async fn forward(
             break;
         }
     }
-}
-
-/// A pool of the app login whose connections go through a new relay.
-async fn relayed_pool(project: &Project) -> anyhow::Result<(Relay, TestGuestPool)> {
-    let mut url = project.login_url(wamn_role::APP_LOGIN)?;
-    let target = (
-        url.host_str().context("the login has a host")?.to_owned(),
-        url.port().context("the login has a port")?,
-    );
-    let relay = Relay::start(target).await?;
-    url.set_port(Some(relay.port))
-        .map_err(|()| anyhow::anyhow!("set the relay port"))?;
-    let pool = TestGuestPool::with_url(project, url)?;
-    Ok((relay, pool))
 }
 
 const READ_BY_ID: &str =
@@ -314,12 +315,31 @@ async fn counted_read(
 ) -> anyhow::Result<(usize, i32)> {
     let connection = pool.acquire().await?;
     let before = relay.rounds();
+    let sent = relay.client_bytes().await;
     let read = begin(connection, identity, true).await?;
+    ensure!(
+        relay.client_bytes().await == sent,
+        "authorize sent data before the first statement"
+    );
     let backend = read_by_id(&read).await?;
     read.finish_read(Some(InvocationExecution::default()))
         .await
         .map_err(|_| anyhow::anyhow!("the read did not finish"))?;
     Ok((relay.rounds() - before, backend))
+}
+
+/// A guest pool whose connections go through a relay.
+async fn relayed_pool(project: &Project) -> anyhow::Result<(Relay, TestGuestPool)> {
+    let mut url = project.login_url(wamn_role::APP_LOGIN)?;
+    let target = (
+        url.host_str().context("the login has a host")?.to_owned(),
+        url.port().context("the login has a port")?,
+    );
+    let relay = Relay::start(target).await?;
+    url.set_port(Some(relay.port))
+        .map_err(|()| anyhow::anyhow!("set the relay port"))?;
+    let pool = TestGuestPool::with_url(project, url)?;
+    Ok((relay, pool))
 }
 
 #[tokio::test]
@@ -349,6 +369,25 @@ async fn a_read_by_id_waits_for_one_trip() -> anyhow::Result<()> {
     ensure!(
         rounds == 1,
         "a read by id with a cached statement waited for {rounds} rounds"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_read_with_no_statement_sends_nothing() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let identity = caller(&project).await?;
+    let (relay, pool) = relayed_pool(&project).await?;
+    let connection = pool.acquire().await?;
+    let sent = relay.client_bytes().await;
+    let read = begin(connection, &identity, true).await?;
+    read.finish_read(Some(InvocationExecution::default()))
+        .await
+        .map_err(|_| anyhow::anyhow!("the read did not finish"))?;
+    ensure!(
+        relay.client_bytes().await == sent,
+        "a read with no statement sent data"
     );
     Ok(())
 }

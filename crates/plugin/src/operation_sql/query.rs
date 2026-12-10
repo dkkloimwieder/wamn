@@ -44,7 +44,7 @@ pub(super) async fn open_stream(
                     // The first statement sends the held setup batch. The
                     // statement follows it before the host waits for an answer.
                     let sent = match held {
-                        Some(begin) => Some((begin.send(conn).await?, begin)),
+                        Some(mut begin) => Some((begin.send(conn).await?, begin)),
                         None => None,
                     };
                     let mut setup = std::pin::pin!(future::maybe_done(async {

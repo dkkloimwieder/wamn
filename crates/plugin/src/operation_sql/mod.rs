@@ -175,14 +175,18 @@ async fn begin_with_batch(
                 }
                 _ => None,
             };
-            let begin = bound.hold_guest(identity, last);
+            let begin = bound.hold_guest(connection.connection(), identity, last);
             return Ok((
                 Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
                 false,
             ));
         }
     };
-    let begin = bound.hold_guest(identity, Some(write_log::claim_sql(request)));
+    let mut begin = bound.hold_guest(
+        connection.connection(),
+        identity,
+        Some(write_log::claim_sql(request)),
+    );
     let answer = begin.bind(connection.connection(), Some(started)).await?;
     let claimed = answer.returned_row;
     Ok((

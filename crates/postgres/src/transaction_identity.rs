@@ -228,6 +228,7 @@ impl BoundIdentity {
     /// Hold the guest setup batch with an optional last statement. Sends nothing.
     pub fn hold_guest(
         mut self,
+        session: &GuestSession,
         identity: &SessionIdentity,
         last: Option<sqlx::AssertSqlSafe<String>>,
     ) -> GuestBegin {
@@ -240,19 +241,15 @@ impl BoundIdentity {
         if let Some(statement) = last {
             self.append_statement(statement);
         }
+        let app = identity.app.as_ref().map_or("", |app| app.as_str());
+        let search_path = identity.schema.as_deref().unwrap_or("public");
         GuestBegin {
             batch: self.batch,
             class: self.class,
             read: self.read,
             setup_statements,
-            app: identity
-                .app
-                .as_ref()
-                .map_or_else(String::new, |app| app.as_str().to_owned()),
-            search_path: identity
-                .schema
-                .clone()
-                .unwrap_or_else(|| "public".to_owned()),
+            new_owner: (!session.is_statement_owner(app, search_path))
+                .then(|| (app.to_owned(), search_path.to_owned())),
         }
     }
 }
@@ -263,9 +260,9 @@ pub struct GuestBegin {
     class: AuthorityClass,
     read: bool,
     setup_statements: usize,
-    // The owner of the prepared statements that the transaction uses.
-    app: String,
-    search_path: String,
+    // The app and search path that take over the prepared statements, if they
+    // differ from the owner of the session.
+    new_owner: Option<(String, String)>,
 }
 
 impl fmt::Debug for GuestBegin {
@@ -293,9 +290,14 @@ impl GuestBegin {
     /// # Errors
     ///
     /// Returns the mapped driver error if the connection is closed.
-    pub async fn send(&self, session: &mut GuestSession) -> Result<SimpleQueryStream, SqlError> {
+    pub async fn send(
+        &mut self,
+        session: &mut GuestSession,
+    ) -> Result<SimpleQueryStream, SqlError> {
         // A changed owner queues the closes of its statements ahead of the batch.
-        session.set_statement_owner(&self.app, &self.search_path);
+        if let Some(owner) = self.new_owner.take() {
+            session.set_statement_owner(owner);
+        }
         // Simple protocol permits BEGIN and setup in one message. Every value
         // is escaped with PostgreSQL's literal rules before batching.
         session
@@ -373,18 +375,19 @@ impl GuestBegin {
     ///
     /// Returns the errors of [`Self::send`] and [`Self::answer`].
     pub async fn bind(
-        &self,
+        &mut self,
         session: &mut GuestSession,
         started_last: Option<&mut bool>,
     ) -> Result<BeginAnswer, SqlError> {
+        let span = tracing::info_span!(
+            "wamn.postgres.bind_identity",
+            wamn.authority_class = self.class.as_str()
+        );
         async {
             let results = self.send(session).await?;
             self.answer(results, started_last).await
         }
-        .instrument(tracing::info_span!(
-            "wamn.postgres.bind_identity",
-            wamn.authority_class = self.class.as_str()
-        ))
+        .instrument(span)
         .await
     }
 }
