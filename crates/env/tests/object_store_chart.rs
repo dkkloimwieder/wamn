@@ -1,4 +1,4 @@
-//! Render the environment host's object store settings and egress policy.
+//! Render the environment host's settings and deployment.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -15,8 +15,6 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
     let env = "dev".parse()?;
     let namespace = name::env_key(&org, &env);
     let host = name::env_host_name(&org, &env);
-    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/env");
-    let metadata: Value = serde_saphyr::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
     let origin = "http://wamn-object-store.platform.svc.cluster.local:9000";
     let destinations = json!([
         {"cidr": "172.18.0.4/32", "port": 9000},
@@ -27,38 +25,7 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
     let settings_name = format!("{host}-settings");
 
     for object_store in [None, Some(&object_store)] {
-        let values = host_values(
-            &org,
-            &env,
-            &namespace,
-            &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
-            30,
-            32,
-            json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}})
-                .as_object()
-                .context("test projects")?,
-            "tls://nats.example:4222",
-            "https://identity.example",
-            8080_u16.try_into()?,
-            false,
-            false,
-            &[],
-            &Value::Null,
-            "workflow-inbox",
-            &wamn_platform_install::org::TraceSettings {
-                endpoint: "http://collector.example:4317".into(),
-                sampler: "always_on".into(),
-                sampling_ratio: "1".into(),
-            },
-            object_store,
-        );
-        let objects = template(
-            &json!({
-                "chart": chart, "version": metadata["version"], "name": host,
-                "namespace": wamn_kubernetes::helm::org_release_namespace(&namespace), "values": values,
-            }),
-            &[],
-        )?;
+        let objects = template(&host_render(&org, &env, object_store)?, &[])?;
         let settings = objects
             .iter()
             .find(|object| {
@@ -130,4 +97,71 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn fractional_drain_delay_rounds_the_minimum_bound_up() -> anyhow::Result<()> {
+    let mut render = host_render(&"sample".parse()?, &"dev".parse()?, None)?;
+    render["values"]["runtime-operator"]["runtime"]["drainDelaySeconds"] = json!(5.5);
+    render["values"]["drainBoundSeconds"] = json!(17);
+    assert!(template(&render, &[]).is_err());
+
+    render["values"]["drainBoundSeconds"] = json!(18);
+    let objects = template(&render, &[])?;
+    let pod = &objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment")
+        .context("rendered host Deployment")?["spec"]["template"]["spec"];
+    assert_eq!(pod["terminationGracePeriodSeconds"], 18);
+    assert!(
+        pod["containers"]
+            .as_array()
+            .context("rendered host containers")?
+            .iter()
+            .filter_map(|container| container["args"].as_array())
+            .flatten()
+            .any(|arg| arg == "--drain-delay=5.5s")
+    );
+    Ok(())
+}
+
+fn host_render(
+    org: &wamn_registry::OrgId,
+    env: &wamn_registry::EnvName,
+    object_store: Option<&Value>,
+) -> anyhow::Result<Value> {
+    let namespace = name::env_key(org, env);
+    let host = name::env_host_name(org, env);
+    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/env");
+    let metadata: Value = serde_saphyr::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
+    let values = host_values(
+        org,
+        env,
+        &namespace,
+        &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
+        30,
+        32,
+        json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}})
+            .as_object()
+            .context("test projects")?,
+        "tls://nats.example:4222",
+        "https://identity.example",
+        8080_u16.try_into()?,
+        false,
+        false,
+        &[],
+        &Value::Null,
+        "workflow-inbox",
+        &wamn_platform_install::org::TraceSettings {
+            endpoint: "http://collector.example:4317".into(),
+            sampler: "always_on".into(),
+            sampling_ratio: "1".into(),
+        },
+        object_store,
+    );
+    Ok(json!({
+        "chart": chart, "version": metadata["version"], "name": host,
+        "namespace": wamn_kubernetes::helm::org_release_namespace(&namespace), "values": values,
+    }))
 }

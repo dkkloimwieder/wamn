@@ -104,7 +104,12 @@ impl WorkloadCommand<'_> {
             Some(Owner::CheckingStart | Owner::CancelCheck)
         ) {
             let removed = removed(status(&self.id).await);
-            self.reconcile_start(removed)?;
+            if let Err(refusal) = self.reconcile_start(removed) {
+                if self.active {
+                    self.stop(stop, status).await?;
+                }
+                return Err(refusal.into());
+            }
         }
         let mut state = self.drain.state.subscribe();
         let result = tokio::select! {
@@ -181,6 +186,8 @@ impl WorkloadCommand<'_> {
             };
             if refusal.is_none() {
                 *owner = Owner::Starting;
+            } else if matches!(refusal, Some(StartRefusalType::Stopping)) && !removed {
+                *owner = Owner::OperatorStop;
             } else {
                 if removed {
                     state.workloads.remove(&self.id);
@@ -475,7 +482,13 @@ impl HostCommandHandler for Commands {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::time::Duration;
 
+    use tokio::time::Instant;
+    use wash_runtime::host::probes::ProbeState;
+
+    use super::super::tests::test_pools;
+    use super::super::{Shutdown, shutdown_budget, stop_combined_after, stop_native_after_control};
     use super::*;
 
     fn stop_reply(state: v2::WorkloadState) -> v2::WorkloadStopResponse {
@@ -627,6 +640,148 @@ mod tests {
                 .workload_state(),
             v2::WorkloadState::Running
         );
+    }
+
+    #[tokio::test]
+    async fn stop_during_restart_status_retries_native_teardown_once() {
+        let drain = WorkloadDrain::default();
+        drain.start_for_test("app");
+        drain
+            .stop_action("app")
+            .unwrap()
+            .stop(
+                |_| async { Ok(stop_reply(v2::WorkloadState::Stopping)) },
+                |_| async { Ok(status_reply(v2::WorkloadState::Stopping)) },
+            )
+            .await
+            .unwrap();
+
+        let checked = tokio::sync::Notify::new();
+        let status = Cell::new(v2::WorkloadState::Stopping);
+        let mut restart = std::pin::pin!(drain.start(Arc::from("app")).unwrap().start(
+            async { panic!("operator stopped the restart") },
+            |_| async {
+                assert_eq!(
+                    status.replace(v2::WorkloadState::NotFound),
+                    v2::WorkloadState::Stopping
+                );
+                Ok(stop_reply(v2::WorkloadState::Stopping))
+            },
+            |_| async {
+                if status.get() == v2::WorkloadState::Stopping {
+                    checked.notified().await;
+                }
+                Ok(status_reply(status.get()))
+            },
+        ));
+        assert!(futures_util::poll!(&mut restart).is_pending());
+        let reply = drain.stop_action("app").err().unwrap();
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::Stopping
+        );
+        checked.notify_one();
+        let error = restart.await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StartRefusal>().unwrap().reason,
+            StartRefusalType::Stopping
+        ));
+        assert_eq!(status.get(), v2::WorkloadState::NotFound);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_commit_leaves_time_to_stop_a_resident_workload() {
+        let (stop_http, _) = tokio::sync::watch::channel(false);
+        let probes = ProbeState::default();
+        let drain = WorkloadDrain::default();
+        let pools = test_pools();
+        let delay = Duration::from_secs(5);
+        let commit = drain.admit_commit().unwrap();
+        drain.start_for_test("app");
+        let error = stop_combined_after(
+            async { Ok(()) },
+            std::future::pending(),
+            std::future::pending(),
+            async {
+                let reply = drain.stop_action("app").err().unwrap();
+                assert_eq!(
+                    reply.workload_status.unwrap().workload_state(),
+                    v2::WorkloadState::Stopping
+                );
+                Ok(())
+            },
+            drain.stop_residents(
+                |_| async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(stop_reply(v2::WorkloadState::Stopping))
+                },
+                |_| async { Ok(status_reply(v2::WorkloadState::NotFound)) },
+            ),
+            async { Ok(()) },
+            Shutdown {
+                stop_http,
+                probes: &probes,
+                workload_drain: &drain,
+                pools: &pools,
+                delay,
+                budget: shutdown_budget(17, delay).unwrap(),
+            },
+        )
+        .await
+        .unwrap_err();
+        drop(commit);
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        let reply = drain.stop_action("app").err().unwrap();
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::NotFound
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plugin_cleanup_waits_for_a_blocked_operator_stop_at_the_minimum_bound() {
+        let (stop_http, _) = tokio::sync::watch::channel(false);
+        let probes = ProbeState::default();
+        let drain = WorkloadDrain::default();
+        let pools = test_pools();
+        let delay = Duration::from_secs(5);
+        let budget = shutdown_budget(17, delay).unwrap();
+        drain.start_for_test("app");
+        let mut operator = drain.stop_action("app").unwrap();
+        let mut unbind = std::pin::pin!(operator.stop(
+            |_| std::future::pending(),
+            |_| async { panic!("unbind is still blocked") },
+        ));
+        assert!(futures_util::poll!(&mut unbind).is_pending());
+
+        let started = Instant::now();
+        let stopping_control = Cell::new(false);
+        let result = stop_combined_after(
+            async { Ok(()) },
+            std::future::pending(),
+            std::future::pending(),
+            async { Ok(()) },
+            drain.stop_residents(|_| std::future::pending(), |_| std::future::pending()),
+            stop_native_after_control(
+                async {
+                    stopping_control.set(true);
+                    unbind.await.map(|_| ())
+                },
+                async { panic!("control still owns the blocked stop") },
+            ),
+            Shutdown {
+                stop_http,
+                probes: &probes,
+                workload_drain: &drain,
+                pools: &pools,
+                delay,
+                budget,
+            },
+        )
+        .await;
+        assert!(stopping_control.get());
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert_eq!(started.elapsed(), budget);
     }
 
     #[tokio::test]

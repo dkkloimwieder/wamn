@@ -1311,16 +1311,16 @@ An absent first beat fails through the normal silence budget.
 
 On SIGTERM or SIGINT, the host goes unready and keeps serving HTTP for the drain delay.
 At drain start, the host refuses new workload starts, schedule ticks, NATS deliveries, and lease recovery.
-Queue transactions that received permission to commit can finish before workload teardown. The host rolls back all other pending queue admissions.
+The host bounds its wait for queue commits before it stops workloads. The host rolls back queue transactions that did not receive permission to commit.
 NATS keeps unadmitted events for redelivery. The host defers operator stops for resident workloads.
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
 After refusal, the edge closes idle upstream connections within about one renewal period (three seconds by default) plus its cleanup interval.
 At the start of drain, the host closes idle PostgreSQL connections for both logins in every project.
 Active connections close when their work ends. Requests can acquire fresh connections during drain.
-Ingress failure, probe failure, or command-task failure follows the failure cleanup path.
+Ingress failure, probe failure, or control failure ends the drain delay and starts failure cleanup.
 The process bounds plugin coordination, auxiliary task cleanup, telemetry flush, and final runtime shutdown.
-Cleanup timeout remains an error and can leave plugin cleanup incomplete.
+Global plugin cleanup starts only after control shuts down successfully. A cleanup timeout remains an error.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
 The platform edge reuses connections to the host, control, and identity for up to the configured renewal time.

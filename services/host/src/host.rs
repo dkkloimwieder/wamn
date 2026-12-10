@@ -599,14 +599,16 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         "wamn-host runtime startup completed"
     );
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let stopped = async {
+    let signal = async {
         tokio::select! {
             signal = tokio::signal::ctrl_c() => signal.context("receive SIGINT"),
             _ = sigterm.recv() => Ok(()),
+        }
+    };
+    let listener_gone = async {
+        tokio::select! {
             () = ingress_connections.stopped() => Err(anyhow::anyhow!("native HTTP ingress stopped unexpectedly")),
-            task = probe_tasks.join_next(), if !probe_tasks.is_empty() => {
-                Err(probe_listener_failure(task.as_ref()))
-            }
+            error = watch_probes(&mut probe_tasks) => Err(error),
         }
     };
     let control_gone = async {
@@ -616,17 +618,14 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         }
     };
     let result = stop_combined_after(
-        stopped,
+        signal,
+        listener_gone,
         control_gone,
         drain_ingress(&ingress_server),
         workload_drain.stop_workloads(&native_host),
-        async |deadline| {
-            let control_budget = deadline.saturating_duration_since(Instant::now()) / 2;
-            let control_result =
-                wamn_engine::lifecycle::bounded_cleanup(control_budget, control.shutdown()).await;
-            let host_result = Arc::clone(&native_host).stop().await;
-            control_result.and(host_result)
-        },
+        stop_native_after_control(control.shutdown(), async {
+            Arc::clone(&native_host).stop().await
+        }),
         Shutdown {
             stop_http,
             probes: &probe_state,
@@ -637,7 +636,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
         },
     )
     .await;
-    // Abort and join auxiliary tasks even when the native command task skipped Host::stop.
+    drop(control);
     probe_tasks.abort_all();
     let probe_result = wamn_engine::lifecycle::bounded_cleanup(PROBE_CLEANUP_BUDGET, async {
         while probe_tasks.join_next().await.is_some() {}
@@ -848,8 +847,21 @@ async fn drain_ingress(ingress: &Ingress<ExpectedHostRouter>) -> anyhow::Result<
     Ok(())
 }
 
-fn probe_listener_failure(task: Option<&Result<(), tokio::task::JoinError>>) -> anyhow::Error {
-    anyhow::anyhow!("native probe listener stopped unexpectedly: {task:?}")
+async fn watch_probes(tasks: &mut tokio::task::JoinSet<()>) -> anyhow::Error {
+    match tasks.join_next().await {
+        Some(Ok(())) => anyhow::anyhow!("native probe listener stopped unexpectedly"),
+        Some(Err(error)) => anyhow::Error::new(error).context("native probe listener failed"),
+        None => std::future::pending().await,
+    }
+}
+
+async fn stop_native_after_control(
+    stop_control: impl Future<Output = anyhow::Result<()>>,
+    stop_host: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    // An incomplete control shutdown can leave command tasks using plugins.
+    stop_control.await.context("shut down host control")?;
+    stop_host.await
 }
 
 struct Shutdown<'a> {
@@ -862,18 +874,20 @@ struct Shutdown<'a> {
 }
 
 async fn stop_combined_after(
-    stopped: impl Future<Output = anyhow::Result<()>>,
+    signal: impl Future<Output = anyhow::Result<()>>,
+    listener_gone: impl Future<Output = anyhow::Result<()>>,
     control_gone: impl Future<Output = anyhow::Result<()>>,
     stop_ingress: impl Future<Output = anyhow::Result<()>>,
     stop_workloads: impl Future<Output = anyhow::Result<()>>,
-    cleanup: impl AsyncFnOnce(Instant) -> anyhow::Result<()>,
+    cleanup: impl Future<Output = anyhow::Result<()>>,
     shutdown: Shutdown<'_>,
 ) -> anyhow::Result<()> {
-    tokio::pin!(control_gone);
-    let (result, control_failed) = tokio::select! {
+    tokio::pin!(listener_gone, control_gone);
+    let (mut result, mut control_failed) = tokio::select! {
         biased;
         error = &mut control_gone => (error, true),
-        result = stopped => (result, false),
+        error = &mut listener_gone => (error, false),
+        result = signal => (result, false),
     };
     let started = Instant::now();
     let deadline = started + shutdown.budget;
@@ -884,6 +898,7 @@ async fn stop_combined_after(
     };
     let reserve = shutdown.budget.saturating_sub(delay) / 4;
     let http_deadline = deadline - reserve * 2;
+    let commit_deadline = http_deadline + reserve / 2;
     let workload_deadline = deadline - reserve;
     shutdown.probes.drain();
     shutdown.workload_drain.begin_drain();
@@ -895,20 +910,37 @@ async fn stop_combined_after(
         .pools
         .drain_until(deadline, async {
             if !delay.is_zero() {
-                tokio::time::sleep_until(started + delay).await;
+                tokio::select! {
+                    biased;
+                    error = &mut control_gone => {
+                        result = error;
+                        control_failed = true;
+                    }
+                    error = &mut listener_gone => result = error,
+                    () = tokio::time::sleep_until(started + delay) => {},
+                }
             }
             shutdown.stop_http.send_replace(true);
             let http = tokio::time::timeout_at(http_deadline, stop_ingress)
                 .await
                 .context("ingress connections exceeded the drain bound")
                 .and_then(std::convert::identity);
+            let commits = tokio::time::timeout_at(
+                commit_deadline,
+                shutdown.workload_drain.wait_for_admitted_commits(),
+            )
+            .await
+            .context("admitted workflow commits exceeded the drain bound");
             let workloads = tokio::time::timeout_at(workload_deadline, async {
-                shutdown.workload_drain.wait_for_admitted_commits().await;
                 let stopped = stop_workloads.await;
                 if !control_failed {
                     tokio::select! {
                         biased;
-                        _ = &mut control_gone => {},
+                        error = &mut control_gone => {
+                            if result.is_ok() {
+                                result = error;
+                            }
+                        }
                         result = shutdown.workload_drain.wait_for_operator_stops() => result?,
                     }
                 }
@@ -917,11 +949,11 @@ async fn stop_combined_after(
             .await
             .context("workload stops exceeded the drain bound")
             .and_then(std::convert::identity);
-            let native = tokio::time::timeout_at(deadline, cleanup(deadline))
+            let native = tokio::time::timeout_at(deadline, cleanup)
                 .await
                 .context("native cleanup exceeded the drain bound")
                 .and_then(std::convert::identity);
-            http.and(workloads).and(native)
+            http.and(commits).and(workloads).and(native)
         })
         .await;
     if let Err(error) = &cleanup_result {
@@ -937,7 +969,7 @@ mod tests {
 
     use super::*;
 
-    fn test_pools() -> WamnPostgres {
+    pub(super) fn test_pools() -> WamnPostgres {
         WamnPostgres::with_provider(Arc::new(wamn_postgres::StaticCredentialProvider::default()))
     }
 
@@ -1001,12 +1033,13 @@ mod tests {
         let mut shutdown = std::pin::pin!(stop_combined_after(
             async { Ok(()) },
             std::future::pending(),
+            std::future::pending(),
             drain_ingress(&ingress),
             async {
                 assert_eq!(started.elapsed(), Duration::from_secs(9));
                 std::future::pending().await
             },
-            async |_| {
+            async {
                 assert_eq!(started.elapsed(), Duration::from_secs(11));
                 std::future::pending().await
             },
@@ -1077,9 +1110,10 @@ mod tests {
         let mut shutdown = std::pin::pin!(stop_combined_after(
             async { Ok(()) },
             std::future::pending(),
+            std::future::pending(),
             drain_ingress(&ingress),
             async { Ok(()) },
-            async |_| Ok(()),
+            async { Ok(()) },
             Shutdown {
                 stop_http,
                 probes: &probes,
@@ -1132,6 +1166,7 @@ mod tests {
         let pools = test_pools();
         let started = Instant::now();
         let result = stop_combined_after(
+            std::future::pending(),
             async { Err(UnexpectedStop.into()) },
             std::future::pending(),
             async {
@@ -1140,7 +1175,7 @@ mod tests {
                 Ok(())
             },
             async { Ok(()) },
-            async |_| Ok(()),
+            async { Ok(()) },
             Shutdown {
                 stop_http,
                 probes: &probes,
@@ -1155,6 +1190,52 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn probe_failure_ends_the_signal_delay() {
+        let (stop_http, stopping) = tokio::sync::watch::channel(false);
+        let probes = ProbeState::default();
+        let listener = probes::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        let probe = tasks.spawn(probes::serve(
+            listener,
+            probes.clone(),
+            std::future::pending(),
+        ));
+        let workload_drain = commands::WorkloadDrain::default();
+        let pools = test_pools();
+        let delay = Duration::from_secs(5);
+        let mut shutdown = std::pin::pin!(stop_combined_after(
+            async { Ok(()) },
+            async { Err(watch_probes(&mut tasks).await) },
+            std::future::pending(),
+            async { Ok(()) },
+            async { Ok(()) },
+            async { Ok(()) },
+            Shutdown {
+                stop_http,
+                probes: &probes,
+                workload_drain: &workload_drain,
+                pools: &pools,
+                delay,
+                budget: shutdown_budget(17, delay).unwrap(),
+            },
+        ));
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(!*stopping.borrow());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let failed_at = Instant::now();
+        probe.abort();
+        let error = shutdown.await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<tokio::task::JoinError>()
+                .unwrap()
+                .is_cancelled()
+        );
+        assert!(*stopping.borrow());
+        assert_eq!(Instant::now(), failed_at);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dead_control_skips_waiting_for_operator_stops() {
         let (stop_http, _) = tokio::sync::watch::channel(false);
         let probes = ProbeState::default();
@@ -1164,10 +1245,11 @@ mod tests {
         workload_drain.start_for_test("app");
         let result = stop_combined_after(
             std::future::pending(),
+            std::future::pending(),
             async { Err(UnexpectedStop.into()) },
             async { Ok(()) },
             async { Ok(()) },
-            async |_| {
+            async {
                 assert_eq!(started.elapsed(), Duration::ZERO);
                 Ok(())
             },

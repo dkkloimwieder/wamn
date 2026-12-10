@@ -162,7 +162,7 @@ impl WamnPostgres {
                 let drain = Arc::clone(&self.drain);
                 tokio::spawn(async move {
                     let mut ticks = drain_ticks();
-                    let close = async {
+                    let scan = async {
                         // Pool::close disables try_acquire, then waits for every
                         // permit before it closes idle sessions. Collect those
                         // sessions first, including returns already in SQLx's ping.
@@ -170,7 +170,6 @@ impl WamnPostgres {
                             ticks.tick().await;
                             pool.close_idle();
                         }
-                        pool.pool.close().await;
                     };
                     let bound = async {
                         let started = drain.started.notified();
@@ -181,9 +180,12 @@ impl WamnPostgres {
                         tokio::time::sleep_until(deadline).await;
                     };
                     tokio::select! {
-                        () = close => {},
-                        () = bound => drop(pool.pool.close()),
+                        () = scan => {},
+                        () = bound => {},
                     }
+                    // Finish closing a return that raced the last scan, even
+                    // if the shutdown caller's deadline has passed.
+                    pool.pool.close().await;
                     registry
                         .write()
                         .expect("pool registry lock poisoned")

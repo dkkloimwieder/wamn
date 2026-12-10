@@ -713,9 +713,10 @@ It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
 The environment chart requires a drain delay of at least five seconds and a drain bound of at least the delay plus 12 seconds.
+If the delay includes a fraction of a second, round the minimum drain bound up to the next second.
 
 On SIGTERM, the host goes unready and continues to serve requests for `--drain-delay`, which defaults to five seconds.
-The host shares the drain bound across the delay, ingress wait, workload stop, and native cleanup.
+The host shares the drain bound across the delay, ingress wait, queue commits, workload stops, and native cleanup.
 The host reserves four seconds for final teardown. Probe cleanup gets one second, telemetry flush gets two, and runtime shutdown gets one.
 The draining host closes idle PostgreSQL connections at once and closes each active connection when its work ends.
 
