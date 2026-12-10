@@ -154,13 +154,17 @@ async fn begin_with_batch(
 ) -> Result<(Transaction, bool), SqlError> {
     let Some((request, started)) = claim else {
         // The first statement sends the setup batch with it.
-        let begin = bound.hold_guest(identity, None);
+        let begin = bound.hold_guest(connection.connection(), identity, None);
         return Ok((
             Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
             false,
         ));
     };
-    let begin = bound.hold_guest(identity, Some(write_log::claim_sql(request)));
+    let mut begin = bound.hold_guest(
+        connection.connection(),
+        identity,
+        Some(write_log::claim_sql(request)),
+    );
     let answer = begin.bind(connection.connection(), Some(started)).await?;
     let claimed = answer.returned_row;
     Ok((

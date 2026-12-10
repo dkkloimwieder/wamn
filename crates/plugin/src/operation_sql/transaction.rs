@@ -504,7 +504,7 @@ fn take_xid(state: &SharedTxnState) -> Result<Option<String>, SqlError> {
 /// and the host waits for its answer.
 pub(super) async fn take_begun(state: &SharedTxnState) -> Result<GuestConnection, SqlError> {
     let (mut connection, held) = take_session(state)?;
-    if let Some(begin) = held {
+    if let Some(mut begin) = held {
         match begin.bind(connection.connection(), None).await {
             Ok(answer) => record_setup(state, answer),
             Err(error) => {

@@ -474,15 +474,16 @@ impl GuestSession {
         self.statements.contains_key(sql)
     }
 
-    pub(super) fn set_statement_owner(&mut self, app: &str, search_path: &str) {
-        if self
-            .owner
+    /// Whether the prepared statements belong to this app and search path.
+    pub(super) fn is_statement_owner(&self, app: &str, search_path: &str) -> bool {
+        self.owner
             .as_ref()
             .is_some_and(|(owner, path)| owner == app && path == search_path)
-        {
-            return;
-        }
-        self.owner = Some((app.to_owned(), search_path.to_owned()));
+    }
+
+    /// Give the prepared statements to a new app and search path.
+    pub(super) fn set_statement_owner(&mut self, owner: (String, String)) {
+        self.owner = Some(owner);
         if !self.statements.is_empty() {
             // Dropping the statement handles queues their protocol closes
             // ahead of the next request. Nothing waits for them.
