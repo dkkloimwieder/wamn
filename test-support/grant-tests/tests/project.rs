@@ -334,6 +334,43 @@ async fn app_login_refusals() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The app login writes platform data only through platform functions.
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn app_login_writes_no_platform_table() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let login = WorkloadRoleFamily::App.login_name();
+    let mut admin = project.admin().await?;
+    // A column privilege check also counts the privilege on the table.
+    let tables: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT format('%I.%I', n.nspname, c.relname),
+                has_table_privilege($1::name, c.oid, 'DELETE')
+                    OR has_any_column_privilege($1::name, c.oid, 'INSERT, UPDATE'),
+                has_any_column_privilege($1::name, c.oid, 'SELECT')
+         FROM pg_catalog.pg_class AS c
+         JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'platform' AND c.relkind IN ('r', 'p')
+         ORDER BY 1",
+    )
+    .bind(login)
+    .fetch_all(&mut admin)
+    .await?;
+    let writable: Vec<&str> = tables
+        .iter()
+        .filter_map(|(table, writes, _)| writes.then_some(table.as_str()))
+        .collect();
+    let readable: Vec<&str> = tables
+        .iter()
+        .filter_map(|(table, _, reads)| reads.then_some(table.as_str()))
+        .collect();
+    println!("{login} reads {readable:?}");
+    assert!(
+        writable.is_empty(),
+        "{login} can insert, update or delete in {writable:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn platform_login_refusals() -> anyhow::Result<()> {

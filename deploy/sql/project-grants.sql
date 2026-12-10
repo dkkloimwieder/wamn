@@ -25,11 +25,14 @@ GRANT SELECT ON platform.user_role TO wamn_app;
 GRANT SELECT ON platform.permission TO wamn_app;
 GRANT SELECT ON platform.env TO wamn_app;
 
--- The app role inserts and reads write log claims. It can update the result
--- and delete refused claims.
-GRANT SELECT, INSERT ON platform.write_log TO wamn_app;
-GRANT UPDATE (result) ON platform.write_log TO wamn_app;
-GRANT DELETE ON platform.write_log TO wamn_app;
+-- The app role claims, reads, finishes and releases write log keys only
+-- through these functions.
+REVOKE ALL ON platform.write_log FROM wamn_app;
+GRANT EXECUTE ON FUNCTION platform.claim_write_log(text, text, bytea),
+    platform.read_write_log(text, text),
+    platform.finish_write_log(text, text, text),
+    platform.release_write_log(text, text)
+TO wamn_app;
 
 GRANT SELECT ON platform.external_system, platform.connection TO wamn_app;
 -- The app role can read the configuration tables.
