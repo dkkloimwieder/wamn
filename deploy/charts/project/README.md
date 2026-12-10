@@ -10,7 +10,7 @@ The environment worker uses Helm for environment apply and project deactivation.
 During reset, the project operation Job uses Helm to upgrade the project and host releases.
 CloudNativePG creates the database at bootstrap. The Database resource installs the extensions.
 `env apply` derives the Cluster name and login Secret names from the registered project generation.
-It sets connection limits for four managed logins. The application and platform limits depend on the host replica count.
+It sets connection limits for four managed logins. The application and platform limits depend on the environment setting `host_pods`.
 The environment file provides sizing. The installation values provide the image and object-storage connection.
 Set `cluster.nodeSelector` and `cluster.tolerations` to place every database instance. Env apply and env refresh set them from the platform `nodeRoles` value.
 If backups are configured, Helm creates an ObjectStore and ScheduledBackup for the project generation.

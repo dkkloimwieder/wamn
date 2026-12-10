@@ -97,6 +97,23 @@ tar -xOzf deploy/charts/platform/charts/runtime-operator-2.13.1.tgz \
   kubectl apply --server-side --force-conflicts -f -
 ```
 
+## Move applications to WorkloadDaemonSet
+
+An application release now runs as a WorkloadDaemonSet, with one instance on each host pod. Before this release, an application ran as a WorkloadDeployment with one instance.
+`wamn platform rollout` does not deploy applications again. Until its next deploy, each existing application keeps its WorkloadDeployment. Control status leaves it out, `wamn rollback` refuses it, and only one host pod serves it.
+After the platform upgrade, deploy each application once. Find the package digest of each application in its WorkloadDeployment:
+
+```bash
+kubectl get workloaddeployments -n <org>--<env> \
+  -o custom-columns='APP:.metadata.annotations.wamn\.app,DIGEST:.metadata.annotations.wamn\.package-digest'
+wamn deploy --env env.yaml --app <app> --release <digest>
+```
+
+The first deploy replaces the WorkloadDeployment with a WorkloadDaemonSet. The application can have no instance for a short time during that deploy.
+If that deploy fails, Helm rolls back to the WorkloadDeployment. So the worker and the project operation account keep their rights on WorkloadDeployments.
+The project admission policy checks WorkloadDeployments, and the environment quota counts them. These rights and checks exist only for the move. Bead wamn-xo1dv follow-up removes them.
+If the readiness check fails after Helm reports success, the worker rolls back and Helm restores the WorkloadDeployment. The worker then reports the rollback as failed, because the restored release has no WorkloadDaemonSet to check.
+
 ## Local platform
 
 Use Docker, kind 0.33.0, Helm, kubectl, OpenSSL, and the pinned KCL compiler on the deployment host.

@@ -32,8 +32,9 @@ rules:
   - {apiGroups: [cert-manager.io], resources: [certificates, issuers], verbs: {{ $manage }}}
   - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: {{ $manage }}}
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddaemonsets], verbs: {{ $manage }}}
-  # The first upgrade after the move to WorkloadDaemonSet removes the old WorkloadDeployment.
-  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: [get, delete]}
+  # Only for the move to WorkloadDaemonSet: the first upgrade deletes the old WorkloadDeployment,
+  # and a rollback of that upgrade creates it again. Bead wamn-xo1dv follow-up removes this rule.
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: {{ $manage }}}
   - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list]}
 ---
 {{ include "wamn-env-boundary.roleBinding" (dict "name" $worker "namespace" $namespace "account" $worker "accountNamespace" $namespace) }}
