@@ -206,17 +206,6 @@ impl Inner {
         .map_err(|_| IdentityServiceError::new("signing key rotation timed out"))?
     }
 
-    async fn prune_tx_identity(&self) -> Result<(), IdentityServiceError> {
-        tokio::time::timeout(IO_TIMEOUT, async {
-            let mut database = connect_database(&self.connection).await?;
-            wamn_identity::identity::issuer::prune_tx_identity(&mut database.client)
-                .await
-                .map_err(|error| IdentityServiceError::new(error.context))
-        })
-        .await
-        .map_err(|_| IdentityServiceError::new("transaction identity cleanup timed out"))?
-    }
-
     async fn database(
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, Database>, IdentityServiceError> {

@@ -28,9 +28,11 @@ async fn set_statement_timeout(
     Ok(())
 }
 
-async fn prune_identities(connection: &mut sqlx::PgConnection) -> anyhow::Result<()> {
+async fn prune_credentials(connection: &mut sqlx::PgConnection) -> anyhow::Result<()> {
     let mut transaction = connection.begin().await?;
-    crate::control_sql::prune_transaction_identities(&mut transaction).await?;
+    sqlx::raw_sql("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *transaction)
+        .await?;
     delete_retired_credentials(&mut transaction).await?;
     transaction.commit().await?;
     Ok(())
@@ -56,11 +58,11 @@ where
             let login: wamn_postgres::ConnectionInput<'static> = login?.into();
             let deadline = Instant::now() + DATABASE_TIMEOUT;
             let mut project = wamn_postgres::connect(login).await?;
-            if let Err(error) = timeout_at(deadline, prune_identities(&mut project))
+            if let Err(error) = timeout_at(deadline, prune_credentials(&mut project))
                 .await
                 .unwrap_or_else(|error| Err(error.into()))
             {
-                tracing::warn!(%error, %triple, "transaction identity and credential retention failed");
+                tracing::warn!(%error, %triple, "credential retention failed");
             }
             let authority = timeout(DATABASE_TIMEOUT, async {
                 let mut system = system.acquire().await?;

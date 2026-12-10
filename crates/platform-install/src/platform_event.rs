@@ -103,11 +103,16 @@ pub async fn record(
     job: Option<(&str, &str)>,
 ) -> anyhow::Result<()> {
     let mut transaction = connection.begin().await?;
-    sqlx::query("INSERT INTO platform.tx_identity (principal_id, role, app) VALUES ($1, '', '')")
-        .bind(Uuid::from(command.principal_id))
-        .execute(&mut *transaction)
-        .await
-        .context("bind the platform event principal")?;
+    wamn_postgres::bind_transaction_identity(
+        &mut transaction,
+        &command.principal_id,
+        "",
+        "",
+        None,
+        None,
+    )
+    .await
+    .context("bind the platform event principal")?;
     record_in(&mut transaction, org, command, outcome, job).await?;
     transaction
         .commit()

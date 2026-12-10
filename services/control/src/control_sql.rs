@@ -288,19 +288,3 @@ pub(crate) async fn org_role_holders(
     .fetch_one(connection)
     .await
 }
-
-/// Prune transaction identities and set the five-second statement timeout for this transaction.
-///
-/// # Errors
-/// Returns an error if either database statement fails.
-pub(crate) async fn prune_transaction_identities(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql("SET LOCAL statement_timeout = '5s'")
-        .execute(&mut **transaction)
-        .await?;
-    sqlx::query("SELECT platform.prune_tx_identity()")
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
-}

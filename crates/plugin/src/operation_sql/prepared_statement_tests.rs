@@ -6,10 +6,7 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{
-    ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError,
-    bind_transaction_identity,
-};
+use wamn_postgres::{ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError};
 use wamn_test_infrastructure::{database, identity};
 
 use crate::PgError;
@@ -289,66 +286,6 @@ async fn ensure_replaced(guest: &GuestPool, original: i32) -> anyhow::Result<()>
         .await
         .map_err(|_| anyhow::anyhow!("host statement failed on the replacement connection"))?;
     commit(&next).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn guest_commit_allows_later_statements_but_fails_host_commit() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let backend = backend_pid(&transaction).await?;
-    guest_query(&transaction, "COMMIT", Vec::new()).await?;
-    ensure!(
-        backend_pid(&transaction).await? == backend,
-        "the later statement did not run on the same connection"
-    );
-
-    let result = transaction
-        .commit(Some(InvocationExecution::default()))
-        .await;
-    ensure!(
-        matches!(result, Err(CommitFailure::Uncertain(_))),
-        "the host commit did not report an uncertain outcome"
-    );
-    ensure_replaced(&guest, backend).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn guest_commit_and_chain_fails_host_rollback() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let principal =
-        identity::platform_principal_id(&mut guest.project.admin().await?, "wamn:executor").await?;
-    let transaction = guest.begin().await?;
-    let backend = backend_pid(&transaction).await?;
-    guest_query(&transaction, "COMMIT AND CHAIN", Vec::new()).await?;
-    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
-    bind_transaction_identity(
-        connection.connection(),
-        &principal,
-        "",
-        "receiving",
-        None,
-        None,
-    )
-    .await?;
-    restore_connection(connection, &transaction.state);
-    let rows = guest_query(
-        &transaction,
-        "SELECT wamn_authority.current_principal_id() = $1::text::uuid",
-        vec![SqlValue::Text(principal.to_string())],
-    )
-    .await?;
-    ensure!(
-        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
-        "the replacement transaction did not bind the caller"
-    );
-
-    ensure!(
-        transaction.rollback().await.is_err(),
-        "the host rollback accepted the replacement transaction"
-    );
-    ensure_replaced(&guest, backend).await
 }
 
 #[tokio::test]

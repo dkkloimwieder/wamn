@@ -22,4 +22,3 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON wamn_run.run_queue TO wamn_platform;
 
 GRANT SELECT, DELETE ON platform.write_log TO wamn_platform;
 GRANT SELECT, INSERT, UPDATE ON wamn_history.pruning_watermark TO wamn_platform;
-GRANT EXECUTE ON FUNCTION platform.prune_tx_identity() TO wamn_platform;

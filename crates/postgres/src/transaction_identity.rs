@@ -96,13 +96,12 @@ fn validate_sql_identity(
     Ok(())
 }
 
-/// Allow a role to bind and read its own transaction identity through the authority functions.
+/// Allow a role to read the caller of its transaction through the authority functions.
 pub fn grant_identity_surface_sql(role: &str) -> String {
     let role = escape_identifier(role);
     format!(
         "GRANT USAGE ON SCHEMA platform, wamn_authority TO {role}; \
-         REVOKE ALL ON platform.tx_identity, platform.login_principal FROM {role}; \
-         GRANT INSERT ON platform.tx_identity TO {role}; \
+         REVOKE ALL ON platform.login_principal FROM {role}; \
          GRANT EXECUTE ON FUNCTION wamn_authority.current_identity(), \
            wamn_authority.current_principal_id(), wamn_authority.current_role(), \
            wamn_authority.current_app(), wamn_authority.platform_principal(text) TO {role};"
@@ -145,14 +144,33 @@ pub async fn bind_transaction_identity(
     operation: Option<&str>,
     runner: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    let statement = transaction_identity_sql(principal, role, app, operation, runner);
-    sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+    let statement = format!(
+        "SELECT {}",
+        caller_settings_expressions(["$1", "$2", "$3", "$4", "$5"])
+    );
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .bind(principal.to_string())
+        .bind(role)
+        .bind(app)
+        .bind(operation.unwrap_or_default())
+        .bind(runner.unwrap_or_default())
         .execute(connection)
         .await?;
     Ok(())
 }
 
-/// Render the binding statement for a simple-protocol transaction batch.
+/// The settings that hold the caller of a transaction: principal, role,
+/// application, operation and runner.
+const CALLER_SETTINGS: [&str; 5] = [
+    "wamn.principal_id",
+    "wamn.role",
+    "wamn.app",
+    "wamn.operation",
+    "wamn.runner",
+];
+
+/// Render the binding statements for a simple-protocol transaction batch.
+/// `SET LOCAL` also runs inside PL/pgSQL, where a `SELECT` needs a destination.
 pub fn transaction_identity_sql(
     principal: &PrincipalId,
     role: &str,
@@ -160,22 +178,52 @@ pub fn transaction_identity_sql(
     operation: Option<&str>,
     runner: Option<&str>,
 ) -> String {
-    let role = escape_literal(role);
-    let app = escape_literal(app);
-    let operation = operation.map(escape_literal);
-    let runner = runner.map(escape_literal);
-    format!(
-        "INSERT INTO platform.tx_identity (principal_id, role, app, operation, runner) \
-         VALUES ('{principal}'::uuid, {role}, {app}, {}, {})",
-        operation.as_deref().unwrap_or("NULL"),
-        runner.as_deref().unwrap_or("NULL"),
-    )
+    CALLER_SETTINGS
+        .iter()
+        .zip(caller_literals(principal, role, app, operation, runner))
+        .map(|(name, value)| format!("SET LOCAL {name} = {value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
-/// Open a host write transaction before inserting its caller.
+/// Escape the caller values in the order of `CALLER_SETTINGS`.
+/// An absent operation or runner is the empty string, which reads as no value.
+fn caller_literals(
+    principal: &PrincipalId,
+    role: &str,
+    app: &str,
+    operation: Option<&str>,
+    runner: Option<&str>,
+) -> [String; 5] {
+    [
+        escape_literal(&principal.to_string()),
+        escape_literal(role),
+        escape_literal(app),
+        escape_literal(operation.unwrap_or_default()),
+        escape_literal(runner.unwrap_or_default()),
+    ]
+}
+
+/// Set each caller setting from a SQL text expression in the order of
+/// `CALLER_SETTINGS`, for the open transaction only.
+pub(crate) fn caller_settings_expressions<T: AsRef<str>>(values: [T; 5]) -> String {
+    CALLER_SETTINGS
+        .iter()
+        .zip(values)
+        .map(|(name, value)| {
+            format!(
+                "pg_catalog.set_config('{name}', {}, true)",
+                value.as_ref()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Open a host write transaction.
 const BEGIN_READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
-/// Use the snapshot taken for the caller insert until the read ends.
+/// Use the snapshot that the setup statement takes until the read ends.
 const BEGIN_READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
 
 // End the WAL lookup transaction before starting the operation's snapshot.
@@ -261,29 +309,23 @@ impl BoundIdentity {
         self.batch.push(';');
     }
 
-    /// Start the transaction, bind the caller, and return its transaction ID.
-    pub async fn bind(&self, conn: &mut sqlx::PgConnection) -> Result<String, SqlError> {
-        async {
-            // Simple protocol permits BEGIN and setup in one round trip. Every
-            // value is escaped with PostgreSQL's literal rules before batching.
-            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(self.batch.as_str()))
-                .fetch_all(conn)
-                .await
-                .map_err(|error| map_pg_error(&error))?;
-            rows.first()
-                .ok_or(sqlx::Error::RowNotFound)
-                .and_then(|row| row.try_get(0))
-                .map_err(|error| map_pg_error(&error))
-        }
-        .instrument(tracing::info_span!(
-            "wamn.postgres.bind_identity",
-            wamn.authority_class = self.class.as_str()
-        ))
-        .await
+    /// Start the transaction and set its caller.
+    pub async fn bind(&self, conn: &mut sqlx::PgConnection) -> Result<(), SqlError> {
+        // Simple protocol permits BEGIN and setup in one round trip. Every
+        // value is escaped with PostgreSQL's literal rules before batching.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(self.batch.as_str()))
+            .execute(conn)
+            .instrument(tracing::info_span!(
+                "wamn.postgres.bind_identity",
+                wamn.authority_class = self.class.as_str()
+            ))
+            .await
+            .map(drop)
+            .map_err(|error| map_pg_error(&error))
     }
 
     /// Bind the guest transaction and reuse compatible plans.
-    /// Return the transaction ID and whether the optional last statement returned a row.
+    /// Return whether the optional last statement returned a row.
     /// For a read, also return the WAL position from before its snapshot.
     /// Its flag identifies errors from the last statement.
     pub async fn bind_guest(
@@ -291,7 +333,7 @@ impl BoundIdentity {
         conn: &mut PgConnection,
         statements: &GuestStatementCache,
         last: Option<(sqlx::AssertSqlSafe<String>, &mut bool)>,
-    ) -> Result<(String, Option<String>, bool), SqlError> {
+    ) -> Result<(Option<String>, bool), SqlError> {
         if self.read {
             self.batch.insert_str(0, READ_WAL_POSITION);
         }
@@ -300,9 +342,8 @@ impl BoundIdentity {
             self.append_statement(statement);
             started
         });
-        let (xid, wal_position, changed, returned_row) = async {
+        let (wal_position, changed, returned_row) = async {
             let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(self.batch)).fetch_many(&mut *conn);
-            let mut xid = None;
             let mut wal_position = None;
             let mut owner = None;
             let mut returned_row = false;
@@ -317,7 +358,6 @@ impl BoundIdentity {
                     Either::Right(row) if self.read && wal_position.is_none() => {
                         wal_position = Some(row.try_get(0)?);
                     }
-                    Either::Right(row) if xid.is_none() => xid = Some(row.try_get(0)?),
                     Either::Left(_) if owner.is_some() => {
                         if let Some(started) = started_last.as_deref_mut() {
                             *started = true;
@@ -326,12 +366,11 @@ impl BoundIdentity {
                     _ => {}
                 }
             }
-            let xid = xid.ok_or(sqlx::Error::RowNotFound)?;
             let owner = owner.ok_or(sqlx::Error::RowNotFound)?;
             if let Some(started) = started_last.as_deref_mut() {
                 *started = false;
             }
-            Ok::<_, sqlx::Error>((xid, wal_position, statements.changed(&owner)?, returned_row))
+            Ok::<_, sqlx::Error>((wal_position, statements.changed(&owner)?, returned_row))
         }
         .instrument(tracing::info_span!(
             "wamn.postgres.bind_identity",
@@ -348,7 +387,7 @@ impl BoundIdentity {
         if let Some(started) = started_last {
             *started = true;
         }
-        Ok((xid, wal_position, returned_row))
+        Ok((wal_position, returned_row))
     }
 }
 
@@ -400,18 +439,18 @@ pub fn prepare_identity(
     validate_sql_identity(schema, runner, role)?;
     let principal = principal
         .ok_or_else(|| SqlError::QueryError(("55000".to_owned(), "actor-required".to_owned())))?;
-    let bind = transaction_identity_sql(
+    let caller = caller_settings_expressions(caller_literals(
         principal,
         role.unwrap_or_default(),
         app.map_or("", AppName::as_str),
         operation.map(CanonicalName::as_str),
         runner,
-    );
+    ));
     Ok(prepare_bound_identity(
         class,
         read,
         schema,
-        &bind,
+        &caller,
         statement_timeout_ms,
         written_join_order,
     ))
@@ -423,12 +462,12 @@ pub(crate) fn prepare_executor_identity(
     statement_timeout_ms: u32,
 ) -> Result<BoundIdentity, SqlError> {
     validate_sql_identity(schema, None, None)?;
-    let bind = crate::platform_identity::platform_identity_sql(PlatformComponent::Executor);
+    let caller = crate::platform_identity::platform_caller_sql(PlatformComponent::Executor);
     Ok(prepare_bound_identity(
         AuthorityClass::Platform,
         read,
         schema,
-        &bind,
+        &caller,
         statement_timeout_ms,
         false,
     ))
@@ -438,7 +477,7 @@ fn prepare_bound_identity(
     class: AuthorityClass,
     read: bool,
     schema: Option<&str>,
-    bind: &str,
+    caller: &str,
     statement_timeout_ms: u32,
     written_join_order: bool,
 ) -> BoundIdentity {
@@ -453,13 +492,13 @@ fn prepare_bound_identity(
         BEGIN_READ_COMMITTED
     };
     let schema = escape::escape_literal(schema.unwrap_or("public"));
-    let mut batch = format!("{begin}; {bind} RETURNING pg_current_xact_id()::text;");
+    let mut batch = format!("{begin};");
     if read {
         batch.push_str("SET TRANSACTION READ ONLY;");
     }
     write!(
         batch,
-        "SELECT set_config('statement_timeout', '{statement_timeout_ms}', true), \
+        "SELECT {caller}, set_config('statement_timeout', '{statement_timeout_ms}', true), \
              set_config('search_path', {schema}, true)",
     )
     .expect("writing transaction setup to String cannot fail");

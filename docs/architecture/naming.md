@@ -105,7 +105,7 @@ Rust passes a platform principal name to PostgreSQL when it binds a transaction.
 A principal ID uses lowercase UUID text with hyphens on HTTP and WIT interfaces.
 The parser refuses uppercase text and other UUID spellings.
 Rust carries the UUID inside `PrincipalId`. SQLx reads and writes it as PostgreSQL `uuid`.
-This includes PAT principals, workflow actors, and `platform.tx_identity.principal_id`.
+This includes PAT principals and workflow actors. The `wamn.principal_id` caller setting holds the same UUID text.
 
 `LoginName` preserves the exact PostgreSQL login name.
 A name contains 1 to 63 bytes and no NUL byte.

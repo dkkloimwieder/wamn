@@ -339,8 +339,9 @@ Bind the provisioning actor in the same transaction so that PostgreSQL can recor
 ```sql
 BEGIN;
 SET LOCAL ROLE wamn_system;
-INSERT INTO platform.tx_identity (principal_id, role, app, operation)
-VALUES (wamn_authority.platform_principal('wamn:provisioning'), '', '', 'wamn:provisioning');
+SELECT set_config('wamn.principal_id', wamn_authority.platform_principal('wamn:provisioning')::text, true),
+       set_config('wamn.role', '', true), set_config('wamn.app', '', true),
+       set_config('wamn.operation', 'wamn:provisioning', true);
 UPDATE registry.env SET nats_connections = 96 WHERE org = 'acme' AND env = 'dev';
 COMMIT;
 ```
@@ -1360,8 +1361,9 @@ Run this transaction in `psql` on that administrative connection:
 \prompt 'Replacement email: ' replacement_email
 BEGIN;
 SET LOCAL ROLE wamn_system;
-INSERT INTO platform.tx_identity(principal_id, role, app, operation)
-VALUES (:'administrator_id'::uuid, '', '', 'admin:change-email');
+SELECT set_config('wamn.principal_id', :'administrator_id', true),
+       set_config('wamn.role', '', true), set_config('wamn.app', '', true),
+       set_config('wamn.operation', 'admin:change-email', true);
 SELECT EXISTS (
     SELECT 1 FROM identity.principal
     WHERE id = :'principal_id'::uuid AND type = 'user'
@@ -1414,7 +1416,7 @@ Org and environment provisioning use the same ConfigMap after the Job completes.
 Both installers use this order.
 
 1. For the system database, `postgres` makes sure that the required roles exist. Setup then switches to `wamn_system` to install the history helpers, apply the migrations, and apply the system grants. It restores `postgres` to revoke `CONNECT` from `PUBLIC` on other databases. For a project database, setup uses `wamn_migration` for all four steps.
-2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
+2. Run `record-history.sql` and its caller function grants. Run `record-history-app-grants.sql` next.
 3. Apply pending numbered SQL files through SQLx. The system uses `deploy/sql/system/` and each project uses `deploy/sql/project/`.
 4. For a project, the installer updates counter storage and applies `project-grants.sql` in one transaction as the migration owner.
    For both databases, run `definer-privileges.sql` and apply the grants and revokes for that database as the migration owner.
@@ -1517,18 +1519,12 @@ Control sends identity a projected service account token for the `wamn-identity`
 NATS runs in operator mode and authenticates clients with user JWTs.
 Identity signs the `PLATFORM` account and one account for each environment. [NATS accounts](../architecture/platform-services.md#events)
 
-### Transaction identity retention
+### Credential retention
 
-Identity prunes system transaction identities in its one-minute maintenance loop.
-It calls `platform.prune_tx_identity()` with a five-second statement timeout and logs any error.
-
-Each org's control service removes expired project transaction identities every minute in a separate task.
-The same transaction removes retired connection credential values.
+Each org's control service removes retired connection credential values every minute in a separate task.
 Maintenance runs do not overlap. For each project database, connection and cleanup share a five-second limit.
 The same task then has five seconds to copy current authority from the system database.
 After that, it gives [record history and write log pruning](../architecture/data-access.md#retention-task) five seconds on the same project connection.
 It logs a failed target and proceeds to the next project database.
 Shutdown cancels the task before the service drains HTTP connections.
 It connects to each configured project as `wamn_platform_login`.
-It deletes rows with `xid < pg_snapshot_xmin(pg_current_snapshot())`.
-The UNLOGGED table `platform.tx_identity` stays outside CDC publications. A crash discards its rows.

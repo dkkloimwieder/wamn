@@ -256,15 +256,11 @@ async fn app_login_refusals() -> anyhow::Result<()> {
         "{login} reaches mapped platform logins: {reached:?}"
     );
 
-    // Identity storage: no read, no login mapping, no change to a bound identity.
+    // Login mapping: no read and no change.
     let mut contract: Vec<String> = [
-        "SELECT FROM platform.tx_identity",
         "SELECT FROM platform.login_principal",
         "INSERT INTO platform.login_principal (login, principal_id) \
          VALUES (current_user, uuidv7())",
-        "UPDATE platform.tx_identity SET role = role",
-        "DELETE FROM platform.tx_identity",
-        "TRUNCATE platform.tx_identity",
     ]
     .map(String::from)
     .to_vec();
@@ -296,46 +292,11 @@ async fn app_login_refusals() -> anyhow::Result<()> {
         .execute(&mut actor)
         .await?;
 
-    // A bound identity is not replaced, and no identity binds another transaction.
     let principal = wamn_test_infrastructure::identity::platform_principal_id(
         &mut admin,
         &wamn_principal::PlatformComponent::Executor.principal_name(),
     )
     .await?;
-    let mut transaction = actor.begin().await?;
-    wamn_postgres::bind_transaction_identity(
-        &mut transaction,
-        &principal,
-        "viewer",
-        "fixture",
-        None,
-        None,
-    )
-    .await?;
-    let replaced = wamn_postgres::bind_transaction_identity(
-        &mut transaction,
-        &principal,
-        "admin",
-        "fixture",
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(common::sqlstate(&replaced).as_deref(), Some("23505"));
-    transaction.rollback().await?;
-    let mut transaction = actor.begin().await?;
-    let other = sqlx::query(
-        "INSERT INTO platform.tx_identity (xid, principal_id, role, app) \
-         VALUES ('1'::xid8, $1, 'viewer', 'fixture')",
-    )
-    .bind(sqlx::types::Uuid::from(principal))
-    .execute(&mut *transaction)
-    .await
-    .unwrap_err();
-    assert_eq!(common::sqlstate(&other).as_deref(), Some("42501"));
-    transaction.rollback().await?;
-
     // Catalog rows stay hidden from a transaction without a bound identity.
     let mut seed = admin.begin().await?;
     wamn_postgres::bind_platform_identity(

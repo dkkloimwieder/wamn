@@ -156,9 +156,6 @@ async fn run_server(
             if let Err(error) = maintenance_state.rotate_keys().await {
                 tracing::error!(%error, "scheduled signing key rotation failed");
             }
-            if let Err(error) = maintenance_state.prune_tx_identity().await {
-                tracing::warn!(%error, "system transaction identity retention failed");
-            }
         }
     };
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 8443))

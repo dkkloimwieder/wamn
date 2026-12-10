@@ -19,7 +19,7 @@
 -- Both trigger functions compare JSONB text, so a change of numeric scale alone
 -- is a change.
 
--- Caller identity belongs to the transaction, never to a session setting.
+-- The caller of a transaction lives in settings local to that transaction.
 CREATE SCHEMA IF NOT EXISTS platform AUTHORIZATION CURRENT_USER;
 CREATE SCHEMA IF NOT EXISTS wamn_authority AUTHORIZATION CURRENT_USER;
 REVOKE ALL ON SCHEMA wamn_authority FROM PUBLIC;
@@ -42,36 +42,26 @@ $$;
 ALTER FUNCTION wamn_authority.platform_principal(text) OWNER TO CURRENT_USER;
 REVOKE ALL ON FUNCTION wamn_authority.platform_principal(text) FROM PUBLIC;
 
-CREATE UNLOGGED TABLE IF NOT EXISTS platform.tx_identity (
-    xid xid8 PRIMARY KEY DEFAULT pg_current_xact_id(),
-    principal_id uuid NOT NULL,
-    role text NOT NULL,
-    app text NOT NULL,
-    operation text,
-    runner text
-);
-ALTER TABLE platform.tx_identity OWNER TO CURRENT_USER;
-REVOKE ALL ON platform.tx_identity FROM PUBLIC;
-
-CREATE OR REPLACE FUNCTION platform.prune_tx_identity() RETURNS void
-LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
-    DELETE FROM platform.tx_identity WHERE xid < pg_snapshot_xmin(pg_current_snapshot())
-$$;
-ALTER FUNCTION platform.prune_tx_identity() OWNER TO CURRENT_USER;
-REVOKE ALL ON FUNCTION platform.prune_tx_identity() FROM PUBLIC;
-
-CREATE OR REPLACE FUNCTION wamn_authority.check_identity_xid()
-RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-BEGIN
-    IF NEW.xid IS DISTINCT FROM pg_current_xact_id() THEN
-        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'identity-transaction-required';
+-- A database installed before the caller settings keeps a caller table. Drop
+-- it and its functions before the type of the same name takes its place.
+DO $caller_table$ BEGIN
+    IF EXISTS (SELECT FROM pg_catalog.pg_class
+               WHERE oid = to_regclass('platform.tx_identity') AND relkind = 'r') THEN
+        DROP FUNCTION wamn_authority.current_identity();
+        DROP TABLE platform.tx_identity;
+        DROP FUNCTION wamn_authority.check_identity_xid();
+        DROP FUNCTION platform.prune_tx_identity();
     END IF;
-    RETURN NEW;
-END
-$$;
-REVOKE ALL ON FUNCTION wamn_authority.check_identity_xid() FROM PUBLIC;
-CREATE OR REPLACE TRIGGER identity_xid BEFORE INSERT ON platform.tx_identity
-    FOR EACH ROW EXECUTE FUNCTION wamn_authority.check_identity_xid();
+    IF to_regtype('platform.tx_identity') IS NULL THEN
+        CREATE TYPE platform.tx_identity AS (
+            principal_id uuid,
+            role text,
+            app text,
+            operation text,
+            runner text
+        );
+    END IF;
+END $caller_table$;
 
 CREATE TABLE IF NOT EXISTS platform.login_principal (
     login name PRIMARY KEY,
@@ -84,14 +74,23 @@ SELECT pg_get_userbyid(datdba), wamn_authority.platform_principal('wamn:provisio
 FROM pg_database WHERE datname = current_database()
 ON CONFLICT (login) DO NOTHING;
 
+-- The caller of a transaction is five settings that the transaction sets with
+-- set_config(name, value, true): wamn.principal_id, wamn.role, wamn.app,
+-- wamn.operation and wamn.runner. A setting that was never set reads NULL, and
+-- one whose transaction ended reads ''. Both mean no caller. A login with no
+-- caller resolves its principal through platform.login_principal.
 CREATE OR REPLACE FUNCTION wamn_authority.current_identity()
 RETURNS platform.tx_identity
 LANGUAGE sql SECURITY DEFINER STABLE
 SET search_path = pg_catalog AS $$
-    SELECT identity FROM platform.tx_identity AS identity
-    WHERE xid = pg_current_xact_id()
+    SELECT ROW(caller.principal_id::uuid, current_setting('wamn.role', true),
+               current_setting('wamn.app', true),
+               NULLIF(current_setting('wamn.operation', true), ''),
+               NULLIF(current_setting('wamn.runner', true), ''))::platform.tx_identity
+      FROM (SELECT NULLIF(current_setting('wamn.principal_id', true), '')) AS caller(principal_id)
+     WHERE caller.principal_id IS NOT NULL
     UNION ALL
-    SELECT ROW(pg_current_xact_id(), principal_id, '', '',
+    SELECT ROW(principal_id, '', '',
                CASE principal_id
                    WHEN wamn_authority.platform_principal('wamn:apply-package') THEN 'wamn:apply-package'
                    ELSE 'wamn:provisioning'
@@ -100,22 +99,31 @@ SET search_path = pg_catalog AS $$
      -- SECURITY DEFINER changes current_user. The native role setting retains
      -- the invoking role, or session_user when SET ROLE is not active.
      WHERE login = COALESCE(NULLIF(current_setting('role'), 'none'), session_user)::name
-       AND NOT EXISTS (SELECT FROM platform.tx_identity WHERE xid = pg_current_xact_id())
+       AND NULLIF(current_setting('wamn.principal_id', true), '') IS NULL
 $$;
 ALTER FUNCTION wamn_authority.current_identity() OWNER TO CURRENT_USER;
 REVOKE ALL ON FUNCTION wamn_authority.current_identity() FROM PUBLIC;
 
+-- A bound caller is read from its settings. Only a transaction with no caller
+-- calls current_identity() for the login's principal.
 CREATE OR REPLACE FUNCTION wamn_authority.current_principal_id()
 RETURNS uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT (SELECT wamn_authority.current_identity()).principal_id
+    SELECT COALESCE(NULLIF(current_setting('wamn.principal_id', true), '')::uuid,
+                    (wamn_authority.current_identity()).principal_id)
 $$;
 CREATE OR REPLACE FUNCTION wamn_authority.current_role()
 RETURNS text LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT (SELECT wamn_authority.current_identity()).role
+    SELECT CASE WHEN NULLIF(current_setting('wamn.principal_id', true), '') IS NULL
+                THEN (wamn_authority.current_identity()).role
+                ELSE current_setting('wamn.role', true)
+           END
 $$;
 CREATE OR REPLACE FUNCTION wamn_authority.current_app()
 RETURNS text LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
-    SELECT (SELECT wamn_authority.current_identity()).app
+    SELECT CASE WHEN NULLIF(current_setting('wamn.principal_id', true), '') IS NULL
+                THEN (wamn_authority.current_identity()).app
+                ELSE current_setting('wamn.app', true)
+           END
 $$;
 REVOKE ALL ON FUNCTION wamn_authority.current_principal_id(),
     wamn_authority.current_role(), wamn_authority.current_app() FROM PUBLIC;

@@ -9,14 +9,14 @@ async fn guest_sql_login_has_no_grant_on_credential_tables() -> anyhow::Result<(
     let project = database::project().await?;
     let mut admin = project.admin().await?;
     let login = WorkloadRoleFamily::App.login_name();
-    // Positive control: the same check sees the login's identity grant.
-    let binds: bool = sqlx::query_scalar(
-        "SELECT has_table_privilege($1::text::name, 'platform.tx_identity', 'INSERT')",
+    // Positive control: the same check sees the login's read of connections.
+    let reads: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege($1::text::name, 'platform.connection', 'SELECT')",
     )
     .bind(login)
     .fetch_one(&mut admin)
     .await?;
-    assert!(binds, "{login} cannot bind its transaction identity");
+    assert!(reads, "{login} cannot read platform.connection");
     let grants: Vec<String> = sqlx::query_scalar(
         "SELECT tablename::text FROM pg_tables
          WHERE schemaname='platform'
