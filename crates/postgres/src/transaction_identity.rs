@@ -297,8 +297,8 @@ impl GuestBegin {
             .map_err(|error| map_guest_error(&error))
     }
 
-    /// Read the answer of the sent batch. Pass the flag only with a last
-    /// statement: it identifies the errors of that statement.
+    /// Read the answer of the sent batch. The flag says whether the setup
+    /// statements ran, so that an error comes from the optional last statement.
     ///
     /// # Errors
     ///

@@ -11,7 +11,8 @@ use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{BeginAnswer, GuestBegin, GuestConnection, SqlError};
 
 use super::transaction::{
-    SharedTxnState, close_statement_access, record_setup, restore_connection,
+    SharedTxnState, close_statement_access, record_setup, record_unanswered_setup,
+    restore_connection,
 };
 use super::values::{
     PreparedCount, columns_of, decode_row, guest_params, map_query_error, refuse_extra_values,
@@ -46,10 +47,10 @@ pub(super) async fn open_stream(
                         None => None,
                     };
                     let mut setup = std::pin::pin!(future::maybe_done(async {
-                        match sent {
-                            Some((results, begin)) => begin.answer(results, None).await.map(Some),
-                            None => Ok(None),
-                        }
+                        let (results, begin) = sent?;
+                        let mut last_started = false;
+                        let answer = begin.answer(results, Some(&mut last_started)).await;
+                        Some((answer, last_started))
                     }));
                     let prepare_span = if conn.is_prepared(&sql) {
                         tracing::Span::none()
@@ -64,13 +65,13 @@ pub(super) async fn open_stream(
                     let prepared = match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            keep_setup(setup.as_mut(), &state).await?;
+                            keep_setup(setup.as_mut(), &state, &mut can_rollback).await?;
                             return Err(statement_error(error, &mut can_rollback));
                         }
                     };
                     let columns = columns_of(&prepared);
                     if params.len() > prepared.params().len() {
-                        keep_setup(setup.as_mut(), &state).await?;
+                        keep_setup(setup.as_mut(), &state, &mut can_rollback).await?;
                         opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                         let refusal = refuse_extra_values(&params, &prepared)?;
                         // PostgreSQL's refusal of the Bind message leaves a transaction to roll back.
@@ -80,7 +81,7 @@ pub(super) async fn open_stream(
                     let values = PreparedCount::new(guest_params(&params), prepared.params().len());
                     // The first poll of the query sends it.
                     let mut query = std::pin::pin!(future::maybe_done(conn.client().query_raw(&prepared, values)));
-                    poll_alongside(keep_setup(setup.as_mut(), &state), query.as_mut()).await?;
+                    poll_alongside(keep_setup(setup.as_mut(), &state, &mut can_rollback), query.as_mut()).await?;
                     opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                     query.as_mut().await;
                     let stream = query.as_mut().take_output().expect("the query answers once");
@@ -107,10 +108,12 @@ pub(super) async fn open_stream(
             () = rows.closed() => Err(SqlError::ConnectionUnavailable),
         };
         // Release the connection before reporting completion.
-        if result.is_ok() {
-            restore_connection(connection, &state);
-        } else {
-            close_statement_access(&state, can_rollback.then_some(connection));
+        match &result {
+            Ok(()) => restore_connection(connection, &state),
+            Err(error) => {
+                record_unanswered_setup(&state, error);
+                close_statement_access(&state, can_rollback.then_some(connection));
+            }
         }
         drop(rows);
         if let Some(opened) = opened { let _ = opened.send(result.map(|()| Vec::new())); }
@@ -150,17 +153,19 @@ async fn poll_alongside<W: Future, O: Future<Output = ()>>(
 async fn keep_setup<F>(
     mut setup: Pin<&mut MaybeDone<F>>,
     state: &SharedTxnState,
+    can_rollback: &mut bool,
 ) -> Result<(), SqlError>
 where
-    F: Future<Output = Result<Option<BeginAnswer>, SqlError>>,
+    F: Future<Output = Option<(Result<BeginAnswer, SqlError>, bool)>>,
 {
     setup.as_mut().await;
-    match setup.take_output() {
-        Some(Ok(Some(answer))) => record_setup(state, answer),
-        Some(Ok(None)) | None => {}
-        Some(Err(error)) => return Err(error),
-    }
-    Ok(())
+    let Some(Some((answer, last_started))) = setup.take_output() else {
+        return Ok(());
+    };
+    record_setup(state, answer, last_started).map_err(|failure| {
+        *can_rollback = failure.rollback;
+        failure.error
+    })
 }
 
 /// Map a statement error and record whether the host can roll back on its connection.

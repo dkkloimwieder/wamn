@@ -49,12 +49,15 @@ pub(super) fn check_transaction_sql(xid: &str) -> String {
     )
 }
 
+/// Roll back the transaction with this ID, or without an ID a transaction that
+/// the write-log claim aborted. An aborted transaction refuses the identity
+/// test, and nothing in it can commit.
 pub(super) async fn rollback_guest_transaction(
     mut connection: GuestConnection,
-    xid: &str,
+    xid: Option<&str>,
     statement_timeout_ms: u32,
 ) -> Result<(), SqlError> {
-    let mut batch = check_transaction_sql(xid);
+    let mut batch = xid.map_or_default(check_transaction_sql);
     batch.push_str(" ROLLBACK;");
     let mut statements_completed = 0;
     let completion = tracing::info_span!("wamn.postgres.rollback");
@@ -68,7 +71,8 @@ pub(super) async fn rollback_guest_transaction(
     .await;
     let (result, rollback_statement) = match result {
         Err(error)
-            if statements_completed == 0
+            if xid.is_some()
+                && statements_completed == 0
                 && error
                     .database()
                     .is_some_and(|error| error.code().code() == "25P02") =>
@@ -84,7 +88,7 @@ pub(super) async fn rollback_guest_transaction(
             .await;
             (result, 1)
         }
-        result => (result, 2),
+        result => (result, 1 + usize::from(xid.is_some())),
     };
     match result {
         Ok(true) => connection.repool(),

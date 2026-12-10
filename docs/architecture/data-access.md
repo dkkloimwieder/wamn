@@ -402,9 +402,12 @@ Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
 For an operation with SQL, the host opens one transaction per item.
 
-1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
-2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
-3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
+1. The host holds a batch of `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert. It runs the component, and the first statement of the component sends the batch with it. If the component sends no statement, the host sends the batch alone after the component returns.
+2. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing, and the batch fails with a division by zero. PostgreSQL then refuses the statements behind it. The host rolls back and discards the result of the component. It claims the key again with the batch at begin, as in steps 3 and 4, and it waits for that batch before it runs any work.
+3. If that insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
+4. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
+
+Because the component runs before the host knows the claim, a repeated request runs the component again. Only its database work is discarded.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
 The host runs both batches and the work on the same connection.
@@ -1038,8 +1041,9 @@ The host sends its first statement right behind the setup batch, and it waits on
 For a statement that the connection has not prepared, the prepare goes with the setup batch, and the statement takes a second trip.
 `finish-read` sends the commit and reset and replies at once. So a read by id with a cached statement waits for one trip.
 A guest transaction without a claim that is not a read uses the same setup order, and it waits for its commit.
-A logged guest write waits for setup and its claim in one batch before it sends any app statement.
-After the last statement, the host waits for a batch that commits and resets the session.
+A logged guest write holds its setup and claim batch in the same way. Its first statement sends the batch, and the host waits once for both answers.
+After the last statement, the host waits for a batch that commits and resets the session. So a write with two cached statements waits for three trips.
+The setup batch of a number set carries its claim and goes alone at begin, because the set needs the claim before its work.
 
 The actor is the `platform."user"` id of the executing principal, never the credential.
 The [execution page](execution.md#native-dispatch) lists the principal that the host binds for each type of delivery.

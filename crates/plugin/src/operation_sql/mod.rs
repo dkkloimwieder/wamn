@@ -63,6 +63,16 @@ pub(super) struct ClaimRequest<'a> {
     pub(super) bytes: &'a [u8],
 }
 
+/// When a transaction sends its write-log claim.
+pub(super) enum ClaimSend<'a, 'b> {
+    /// With the setup batch at begin. The host waits for the claim, and the
+    /// flag says whether an error came from the claim.
+    AtBegin(&'a ClaimRequest<'b>, &'a mut bool),
+    /// With the setup batch before the first statement. [`Transaction::claim_held`]
+    /// confirms the claim after the operation ran.
+    WithFirstStatement(&'a ClaimRequest<'b>),
+}
+
 type RowBatches = BoxStream<'static, Vec<Vec<SqlValue>>>;
 type QueryCompletion = BoxFuture<'static, anyhow::Result<Result<(), SqlError>>>;
 
@@ -95,7 +105,7 @@ pub(super) async fn begin(
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
-    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+    claim: Option<ClaimSend<'_, '_>>,
 ) -> Result<(Arc<Transaction>, bool), SqlError> {
     let (connection, policy) = postgres
         .checkout_guest_sql(target.project, target.env)
@@ -113,13 +123,15 @@ pub(super) async fn begin(
     .map(|(transaction, claimed)| (Arc::new(transaction), claimed))
 }
 
+/// Begin a guest transaction. The flag says whether a claim sent at begin
+/// inserted its key.
 async fn begin_on_connection(
     mut connection: GuestConnection,
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
     statement_timeout_ms: u32,
-    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+    claim: Option<ClaimSend<'_, '_>>,
 ) -> Result<(Transaction, bool), SqlError> {
     let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
@@ -130,13 +142,22 @@ async fn begin_on_connection(
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
-    let Some((request, started)) = claim else {
+    let (request, started) = match claim {
+        Some(ClaimSend::AtBegin(request, started)) => (request, started),
         // The first statement sends the setup batch with it.
-        let begin = bound.hold_guest(connection.connection(), identity, None);
-        return Ok((
-            Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
-            false,
-        ));
+        held => {
+            let last = match held {
+                Some(ClaimSend::WithFirstStatement(request)) => {
+                    Some(write_log::held_claim_sql(request))
+                }
+                _ => None,
+            };
+            let begin = bound.hold_guest(connection.connection(), identity, last);
+            return Ok((
+                Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
+                false,
+            ));
+        }
     };
     let begin = bound.hold_guest(
         connection.connection(),

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
 
-use super::operation_sql::{Claim, ClaimRequest, CommitFailure, DatabaseTarget, Transaction};
+use super::operation_sql::{
+    Claim, ClaimRequest, ClaimSend, CommitFailure, DatabaseTarget, Transaction,
+};
 use super::types::into_guest_error;
 use super::{OperationHost, PgError};
 use super::{operation_sql, scope_registry};
@@ -48,6 +50,21 @@ impl OperationTransaction {
     pub(super) fn finish_opaque(&self, operation: &CanonicalName, key: &str, result: String) {
         if !self.known_result {
             self.session.stage_finish(operation, key, result);
+        }
+    }
+
+    /// Confirm a claim that the transaction held until its first statement.
+    /// `false` means that another request holds the key, and the transaction
+    /// only rolls back.
+    pub(super) async fn claim_held(&self) -> Result<bool, PgError> {
+        self.session.claim_held().await.map_err(into_guest_error)
+    }
+
+    fn stage_known_result(&mut self, request: &ClaimRequest<'_>, known_result: Option<String>) {
+        if let Some(result) = known_result {
+            self.session
+                .stage_finish(request.operation, request.key, result);
+            self.known_result = true;
         }
     }
 
@@ -95,7 +112,7 @@ impl OperationHost {
         claim_started: &mut bool,
     ) -> Result<(OperationTransaction, Claim), PgError> {
         let (mut transaction, claimed) = self
-            .begin_transaction(scope, Some((&request, claim_started)))
+            .begin_transaction(scope, Some(ClaimSend::AtBegin(&request, claim_started)))
             .await?;
         let claim = if claimed {
             Claim::New
@@ -106,21 +123,32 @@ impl OperationHost {
                 .await
                 .map_err(into_guest_error)?
         };
-        if matches!(claim, Claim::New)
-            && let Some(result) = known_result
-        {
-            transaction
-                .session
-                .stage_finish(request.operation, request.key, result);
-            transaction.known_result = true;
+        if matches!(claim, Claim::New) {
+            transaction.stage_known_result(&request, known_result);
         }
         Ok((transaction, claim))
+    }
+
+    /// Begin a transaction that holds its claim until the first statement.
+    /// The operation runs as a new claim, and
+    /// [`OperationTransaction::claim_held`] confirms the claim after it.
+    pub(super) async fn begin_held_claim(
+        &self,
+        scope: &str,
+        request: ClaimRequest<'_>,
+        known_result: Option<String>,
+    ) -> Result<OperationTransaction, PgError> {
+        let (mut transaction, _) = self
+            .begin_transaction(scope, Some(ClaimSend::WithFirstStatement(&request)))
+            .await?;
+        transaction.stage_known_result(&request, known_result);
+        Ok(transaction)
     }
 
     async fn begin_transaction(
         &self,
         scope: &str,
-        claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+        claim: Option<ClaimSend<'_, '_>>,
     ) -> Result<(OperationTransaction, bool), PgError> {
         let identity = scope_registry::require_sql_identity(&self.scopes, scope)?;
         let project = scope_registry::project_for(&self.scopes, scope);

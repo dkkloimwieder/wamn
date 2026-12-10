@@ -169,6 +169,22 @@ pub(super) fn claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSaf
     ))
 }
 
+/// The claim held with the setup batch until the first statement. When a
+/// committed claim holds the key, it fails the batch with a division by zero,
+/// the way the commit batch fails when its update changes no row.
+pub(super) fn held_claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!(
+        "WITH claimed AS ({}) \
+         SELECT 1 OPERATOR(pg_catalog./) pg_catalog.count(*)::pg_catalog.int4 FROM claimed",
+        claim_sql(request).0,
+    ))
+}
+
+/// Test whether a held claim found its key taken.
+pub(super) fn claim_taken(error: &SqlError) -> bool {
+    matches!(error, SqlError::QueryError((code, _)) if code == "22012")
+}
+
 type LogParams<'a> = &'a [&'a (dyn ToSql + Sync)];
 type LogSpan = fn() -> tracing::Span;
 

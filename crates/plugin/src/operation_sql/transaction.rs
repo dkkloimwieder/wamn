@@ -36,6 +36,18 @@ pub(super) enum Setup {
     // The owner of the connection has taken the held batch to send it.
     Sending,
     Answered(BeginAnswer),
+    /// The write-log claim found its key taken. The transaction is aborted,
+    /// and the connection stays for its rollback.
+    Taken,
+    /// The batch failed with this error.
+    Failed(SqlError),
+}
+
+/// The error of a setup batch for the statement or host step that sent it.
+pub(super) struct SetupFailure {
+    pub(super) error: SqlError,
+    /// The transaction is open, and the host rolls it back on the connection.
+    pub(super) rollback: bool,
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
@@ -116,6 +128,37 @@ impl Transaction {
         self.stage_result(operation, key, result);
     }
 
+    /// Confirm the write-log claim of the setup batch after the operation ran.
+    /// A claim that no statement sent goes alone now. `false` means that a
+    /// committed claim holds the key: the transaction only rolls back.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the setup batch.
+    pub(crate) async fn claim_held(&self) -> Result<bool, SqlError> {
+        let held = matches!(
+            self.state
+                .lock()
+                .map_err(|_| SqlError::closed_transaction())?
+                .setup,
+            Setup::Held(_)
+        );
+        if held && let Ok(connection) = take_begun(&self.state).await {
+            restore_connection(connection, &self.state);
+        }
+        match &self
+            .state
+            .lock()
+            .map_err(|_| SqlError::closed_transaction())?
+            .setup
+        {
+            Setup::Answered(_) => Ok(true),
+            Setup::Taken => Ok(false),
+            Setup::Failed(error) => Err(error.clone()),
+            Setup::Held(_) | Setup::Sending => Err(SqlError::closed_transaction()),
+        }
+    }
+
     pub(crate) async fn wal_position(&self) -> Result<String, SqlError> {
         if self.read {
             // A read takes its position in the setup batch, before its snapshot.
@@ -127,7 +170,7 @@ impl Transaction {
                 .setup
             {
                 Setup::Answered(answer) => answer.wal_position.clone(),
-                Setup::Held(_) | Setup::Sending => None,
+                Setup::Held(_) | Setup::Sending | Setup::Taken | Setup::Failed(_) => None,
             };
             restore_connection(connection, &self.state);
             return position.ok_or_else(SqlError::closed_transaction);
@@ -330,10 +373,16 @@ impl Transaction {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        // A claim sends its setup batch at begin, so a held batch has no result to record.
-        let Some(xid) = take_xid(state).map_err(CommitFailure::Uncertain)? else {
-            connection.repool();
-            return Ok(());
+        // The host confirms a claim before it commits, so a held batch has no result to record.
+        let xid = match take_opened(state).map_err(CommitFailure::Uncertain)? {
+            Opened::Nothing => {
+                connection.repool();
+                return Ok(());
+            }
+            Opened::Transaction(xid) => xid,
+            Opened::Aborted => {
+                return Err(CommitFailure::RolledBack(SqlError::closed_transaction()));
+            }
         };
         super::write_log::commit_transaction(
             connection,
@@ -368,9 +417,15 @@ impl Transaction {
         let execution =
             execution.ok_or(CommitFailure::Uncertain(SqlError::ConnectionUnavailable))?;
         // A read with no statement sent nothing and opened no transaction.
-        let Some(xid) = take_xid(state).map_err(CommitFailure::Uncertain)? else {
-            connection.repool();
-            return Ok(());
+        let xid = match take_opened(state).map_err(CommitFailure::Uncertain)? {
+            Opened::Nothing => {
+                connection.repool();
+                return Ok(());
+            }
+            Opened::Transaction(xid) => xid,
+            Opened::Aborted => {
+                return Err(CommitFailure::RolledBack(SqlError::closed_transaction()));
+            }
         };
         super::write_log::send_read_commit(
             connection,
@@ -416,13 +471,17 @@ impl Transaction {
             }
         };
         let _finish = FinishRollback(&self.state);
-        let Some(xid) = take_xid(&self.state)? else {
-            connection.repool();
-            return Ok(());
+        let xid = match take_opened(&self.state)? {
+            Opened::Nothing => {
+                connection.repool();
+                return Ok(());
+            }
+            Opened::Transaction(xid) => Some(xid),
+            Opened::Aborted => None,
         };
         let result = super::identity::rollback_guest_transaction(
             connection,
-            &xid,
+            xid.as_deref(),
             self.statement_timeout_ms,
         )
         .await;
@@ -475,21 +534,67 @@ pub(super) fn take_session(
     Ok((connection, held))
 }
 
-/// Keep the answer of the setup batch.
-pub(super) fn record_setup(state: &SharedTxnState, answer: BeginAnswer) {
+/// Keep the outcome of a sent setup batch. `last_started` says whether its
+/// setup statements ran and only its last statement, a held claim, was left.
+///
+/// # Errors
+///
+/// Returns the batch error for the statement or host step that sent it.
+pub(super) fn record_setup(
+    state: &SharedTxnState,
+    answer: Result<BeginAnswer, SqlError>,
+    last_started: bool,
+) -> Result<(), SetupFailure> {
+    let (setup, outcome) = match answer {
+        Ok(answer) => (Setup::Answered(answer), Ok(())),
+        Err(error) if last_started && super::write_log::claim_taken(&error) => (
+            Setup::Taken,
+            Err(SetupFailure {
+                error,
+                rollback: true,
+            }),
+        ),
+        // A failed setup batch leaves no transaction to roll back.
+        Err(error) => (
+            Setup::Failed(error.clone()),
+            Err(SetupFailure {
+                error,
+                rollback: false,
+            }),
+        ),
+    };
     if let Ok(mut transaction) = state.lock() {
-        transaction.setup = Setup::Answered(answer);
+        transaction.setup = setup;
+    }
+    outcome
+}
+
+/// Keep the error of a setup batch that a statement sent but whose answer it did not read.
+pub(super) fn record_unanswered_setup(state: &SharedTxnState, error: &SqlError) {
+    if let Ok(mut transaction) = state.lock()
+        && matches!(transaction.setup, Setup::Sending)
+    {
+        transaction.setup = Setup::Failed(error.clone());
     }
 }
 
-/// Take the transaction ID. `None` means that the setup batch is still held,
-/// so the connection sent nothing and has no transaction.
-fn take_xid(state: &SharedTxnState) -> Result<Option<String>, SqlError> {
+/// What the connection holds after its setup batch.
+enum Opened {
+    /// The setup batch is still held, so the connection opened no transaction.
+    Nothing,
+    /// The open transaction with this ID.
+    Transaction(String),
+    /// A transaction that the write-log claim aborted.
+    Aborted,
+}
+
+fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
     let mut st = state.lock().map_err(|_| SqlError::closed_transaction())?;
     match std::mem::replace(&mut st.setup, Setup::Sending) {
-        Setup::Held(_) => Ok(None),
-        Setup::Answered(answer) => Ok(Some(answer.xid)),
-        Setup::Sending => Err(SqlError::closed_transaction()),
+        Setup::Held(_) => Ok(Opened::Nothing),
+        Setup::Answered(answer) => Ok(Opened::Transaction(answer.xid)),
+        Setup::Taken => Ok(Opened::Aborted),
+        Setup::Sending | Setup::Failed(_) => Err(SqlError::closed_transaction()),
     }
 }
 
@@ -498,13 +603,13 @@ fn take_xid(state: &SharedTxnState) -> Result<Option<String>, SqlError> {
 pub(super) async fn take_begun(state: &SharedTxnState) -> Result<GuestConnection, SqlError> {
     let (mut connection, held) = take_session(state)?;
     if let Some(begin) = held {
-        match begin.bind(connection.connection(), None).await {
-            Ok(answer) => record_setup(state, answer),
-            Err(error) => {
-                // A failed setup batch leaves no transaction to roll back.
-                close_statement_access(state, None);
-                return Err(error);
-            }
+        let mut last_started = false;
+        let answer = begin
+            .bind(connection.connection(), Some(&mut last_started))
+            .await;
+        if let Err(failure) = record_setup(state, answer, last_started) {
+            close_statement_access(state, failure.rollback.then_some(connection));
+            return Err(failure.error);
         }
     }
     Ok(connection)

@@ -3,7 +3,7 @@
 use std::fmt;
 
 /// Database refusals exposed to an application SQL caller.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SqlError {
     SerializationFailure,
     ConnectionUnavailable,

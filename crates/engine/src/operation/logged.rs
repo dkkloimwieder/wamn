@@ -100,6 +100,14 @@ pub trait LoggedOperation: Send {
         element: &Value,
     ) -> impl Future<Output = anyhow::Result<NodeOutcome>> + Send;
 
+    /// Confirm a new claim after its invocation. A backend that sends the
+    /// claim with the first statement of the invocation returns `false` when
+    /// another request holds the key. The backend has then rolled back the
+    /// work of the invocation, and the engine claims the key again.
+    fn claim_held(&mut self) -> impl Future<Output = Result<bool, Refusal>> + Send {
+        std::future::ready(Ok(true))
+    }
+
     fn settle(
         &mut self,
         settlement: Settlement,
@@ -162,9 +170,25 @@ pub async fn invoke(
             }
             continue;
         }
-        let claim = match backend.claim(key, request_hash(element, key_field)).await {
-            Ok(claim) => claim,
-            Err(refusal) => return Ok(Err(refusal)),
+        let mut invoked = None;
+        let claim = loop {
+            let claim = match backend.claim(key, request_hash(element, key_field)).await {
+                Ok(claim) => claim,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if !matches!(claim, Claim::New) {
+                break claim;
+            }
+            let outcome = backend.invoke(element).await;
+            match backend.claim_held().await {
+                Ok(true) => {
+                    invoked = Some(outcome);
+                    break claim;
+                }
+                // The key is taken: claim it again, and discard the result of the run.
+                Ok(false) => {}
+                Err(refusal) => return Ok(Err(refusal)),
+            }
         };
         let (mut answer, committed) = match claim {
             Claim::Finished(result) => {
@@ -193,7 +217,7 @@ pub async fn invoke(
                     false,
                 )
             }
-            Claim::New => match backend.invoke(element).await {
+            Claim::New => match invoked.expect("a new claim holds after its invocation") {
                 Ok(Ok(emission)) => {
                     port = emission.port.or(port);
                     if emission.payload.len() > response_bytes {
@@ -574,6 +598,10 @@ mod tests {
         claims: usize,
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the fixture answers without host I/O"
+    )]
     impl LoggedOperation for LoggedCommand {
         fn envelope_maximum(&self) -> Option<u32> {
             Some(self.maximum)
@@ -633,6 +661,61 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(backend.claims, 1);
+    }
+
+    /// A backend whose first claim finds its key taken after the run.
+    struct TakenAfterRun {
+        claims: usize,
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the fixture answers without host I/O"
+    )]
+    impl LoggedOperation for TakenAfterRun {
+        async fn claim(&mut self, _: &str, _: Vec<u8>) -> Result<Claim, Refusal> {
+            self.claims += 1;
+            Ok(if self.claims == 1 {
+                Claim::New
+            } else {
+                Claim::Finished(r#"{"value":"stored"}"#.into())
+            })
+        }
+
+        async fn invoke(&mut self, _: &Value) -> anyhow::Result<NodeOutcome> {
+            Ok(Ok(Emission {
+                payload: r#"[{"request_id":"first","value":"run"}]"#.into(),
+                port: None,
+            }))
+        }
+
+        async fn claim_held(&mut self) -> Result<bool, Refusal> {
+            Ok(false)
+        }
+
+        async fn settle(&mut self, _: Settlement) -> Result<(), SettlementError> {
+            unreachable!("a taken key needs no settlement")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_taken_after_the_run_answers_with_the_stored_result() {
+        let operation = "shop:orders/place@1.0.0".parse().unwrap();
+        let mut backend = TakenAfterRun { claims: 0 };
+        let emission = invoke(
+            &mut backend,
+            &operation,
+            &json!([{"request_id": "first"}]),
+            None,
+            Entry::Workflow,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let answers: Value = serde_json::from_str(&emission.payload).unwrap();
+        assert_eq!(answers, json!([{"request_id": "first", "value": "stored"}]));
+        assert_eq!(backend.claims, 2);
     }
 
     #[tokio::test]
