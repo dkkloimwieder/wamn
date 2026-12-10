@@ -78,11 +78,19 @@ pub(crate) async fn check_app_workloads(
 ) -> anyhow::Result<()> {
     let expected = app_workloads(target, manifest)?;
     let daemon_sets = workloads(target.client.client(), &target.namespace);
+    let instances = resource(
+        target.client.client(),
+        &target.namespace,
+        "runtime.wasmcloud.dev",
+        "v1alpha1",
+        "Workload",
+        "workloads",
+    );
     let mut pending = String::new();
     timeout_at(deadline, async {
         'retry: loop {
             for workload in &expected {
-                if let Some(reason) = read_app_workload(&daemon_sets, workload).await? {
+                if let Some(reason) = read_app_workload(&daemon_sets, &instances, workload).await? {
                     pending = reason;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue 'retry;
@@ -103,6 +111,7 @@ pub(crate) async fn check_app_workloads(
 
 async fn read_app_workload(
     daemon_sets: &Api<DynamicObject>,
+    instances: &Api<DynamicObject>,
     workload: &Value,
 ) -> anyhow::Result<Option<String>> {
     let name = workload["metadata"]["name"]
@@ -115,44 +124,20 @@ async fn read_app_workload(
     else {
         return Ok(Some(format!("workload {name} is absent")));
     };
-    app_workload_pending(workload, &daemon_set)
+    let instances = instances
+        .list(&ListParams::default())
+        .await
+        .with_context(|| format!("list the instances of workload {name}"))?;
+    app_workload_pending(workload, &daemon_set, &instances.items)
         .with_context(|| format!("check workload {name}"))
         .map(|pending| pending.map(|reason| format!("workload {name}: {reason}")))
 }
 
-/// The instances of a WorkloadDaemonSet carry its template. The workload is
-/// current when its template carries this release's package digest and
-/// revision, it is Ready for its own generation, and every desired host is
-/// ready and runs no instance of an older template.
-fn app_workload_pending(
-    workload: &Value,
-    daemon_set: &DynamicObject,
-) -> anyhow::Result<Option<String>> {
-    for key in [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION] {
-        let expected = workload["spec"]["template"]["annotations"][key]
-            .as_str()
-            .with_context(|| format!("Helm workload template has no {key} annotation"))?;
-        if daemon_set.data["spec"]["template"]["annotations"][key].as_str() != Some(expected) {
-            return Ok(Some(format!("unexpected {key} annotation")));
-        }
-    }
-    let generation = daemon_set
-        .metadata
-        .generation
-        .filter(|generation| *generation > 0);
-    let ready = generation.is_some_and(|generation| {
-        daemon_set.data["status"]["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|condition| {
-                condition["type"] == "Ready"
-                    && condition["status"] == "True"
-                    && condition["observedGeneration"].as_i64() == Some(generation)
-            })
-    });
-    if !ready {
-        return Ok(Some("workload is not Ready for its generation".into()));
+/// Why the status of a WorkloadDaemonSet does not yet show every desired host
+/// ready and updated, or `None` when it does.
+pub fn hosts_pending(daemon_set: &DynamicObject) -> Option<String> {
+    if !ready(daemon_set) {
+        return Some("workload is not Ready".into());
     }
     let status = &daemon_set.data["status"];
     let hosts = |field: &str| status[field].as_i64().unwrap_or(0);
@@ -161,8 +146,84 @@ fn app_workload_pending(
         hosts("readyHosts"),
         hosts("updatedHosts"),
     );
-    Ok((desired == 0 || ready != desired || updated != desired)
-        .then(|| format!("{ready} ready and {updated} updated of {desired} desired hosts")))
+    (desired == 0 || ready != desired || updated != desired)
+        .then(|| format!("{ready} ready and {updated} updated of {desired} desired hosts"))
+}
+
+/// The instances of a WorkloadDaemonSet carry its template annotations. The
+/// runtime operator stamps no generation on a WorkloadDaemonSet, so its status
+/// can still describe the previous template. The workload is current when its
+/// template carries this release's package digest and revision, its status
+/// shows every desired host ready and updated, and every instance it controls
+/// that is not being deleted is Ready and carries this release's package
+/// digest and revision, one set of `replicasPerHost` instances for each
+/// desired host. The chart writes the revision into the template spec too, so
+/// each release starts new instances.
+fn app_workload_pending(
+    workload: &Value,
+    daemon_set: &DynamicObject,
+    instances: &[DynamicObject],
+) -> anyhow::Result<Option<String>> {
+    let annotation = |key: &str| {
+        workload["spec"]["template"]["annotations"][key]
+            .as_str()
+            .with_context(|| format!("Helm workload template has no {key} annotation"))
+    };
+    let keys = [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION];
+    for key in keys {
+        let expected = annotation(key)?;
+        if daemon_set.data["spec"]["template"]["annotations"][key].as_str() != Some(expected) {
+            return Ok(Some(format!("unexpected {key} annotation")));
+        }
+    }
+    if let Some(reason) = hosts_pending(daemon_set) {
+        return Ok(Some(reason));
+    }
+    let uid = daemon_set
+        .metadata
+        .uid
+        .as_deref()
+        .context("workload has no UID")?;
+    let mut current = 0;
+    for instance in instances.iter().filter(|instance| {
+        instance.metadata.deletion_timestamp.is_none()
+            && instance
+                .metadata
+                .owner_references
+                .iter()
+                .flatten()
+                .any(|owner| owner.controller == Some(true) && owner.uid == uid)
+    }) {
+        let name = instance.metadata.name.as_deref().unwrap_or_default();
+        for key in keys {
+            let found = instance
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(key));
+            if found.map(String::as_str) != Some(annotation(key)?) {
+                return Ok(Some(format!(
+                    "instance {name} has another {key} annotation"
+                )));
+            }
+        }
+        if !ready(instance) {
+            return Ok(Some(format!("instance {name} is not Ready")));
+        }
+        current += 1;
+    }
+    // The runtime operator places one instance on each host when the spec sets no count.
+    let per_host = daemon_set.data["spec"]["replicasPerHost"]
+        .as_i64()
+        .unwrap_or(1);
+    let expected = daemon_set.data["status"]["desiredHosts"]
+        .as_i64()
+        .unwrap_or(0)
+        * per_host;
+    Ok(
+        (current != expected)
+            .then(|| format!("{current} of {expected} instances run this release")),
+    )
 }
 
 fn app_workloads(target: &Target, mut manifest: &[u8]) -> anyhow::Result<Vec<Value>> {
@@ -596,47 +657,104 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn app_readiness_requires_every_host_on_the_selected_template() -> anyhow::Result<()> {
-        let digest = wamn_digest::bytes_sha256(b"application package");
-        let workload = json!({"spec": {"template": {"annotations": {
-            PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "2"
-        }}}});
-        let mut daemon_set: DynamicObject = serde_json::from_value(json!({
-            "metadata": {"name": "app-http", "generation": 3},
-            "spec": {"template": {"annotations": {
-                PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "1"
+    const DAEMON_SET_UID: &str = "0b6f3c1e-daemon-set";
+
+    /// A WorkloadDaemonSet with its status as runtime operator 2.13.1 writes it:
+    /// the Ready condition carries no observedGeneration.
+    fn daemon_set(digest: &str, revision: &str, hosts: i64) -> anyhow::Result<DynamicObject> {
+        Ok(serde_json::from_value(json!({
+            "metadata": {"name": "app-http", "generation": 3, "uid": DAEMON_SET_UID},
+            "spec": {"replicasPerHost": 1, "template": {"annotations": {
+                PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: revision
             }}},
             "status": {
-                "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 3}],
-                "desiredHosts": 2, "readyHosts": 2, "updatedHosts": 2
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "desiredHosts": hosts, "readyHosts": hosts, "updatedHosts": hosts
             }
-        }))?;
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+        }))?)
+    }
+
+    /// An instance that the WorkloadDaemonSet controls, as the operator starts it.
+    fn instance(name: &str, digest: &str, revision: &str) -> anyhow::Result<DynamicObject> {
+        Ok(serde_json::from_value(json!({
+            "metadata": {
+                "name": name,
+                "annotations": {
+                    PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: revision
+                },
+                "ownerReferences": [{
+                    "apiVersion": "runtime.wasmcloud.dev/v1alpha1",
+                    "kind": "WorkloadDaemonSet",
+                    "name": "app-http",
+                    "uid": DAEMON_SET_UID,
+                    "controller": true
+                }]
+            },
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        }))?)
+    }
+
+    fn release(digest: &str) -> Value {
+        json!({"spec": {"template": {"annotations": {
+            PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "2"
+        }}}})
+    }
+
+    #[test]
+    fn app_readiness_requires_every_host_on_the_selected_template() -> anyhow::Result<()> {
+        let digest = wamn_digest::bytes_sha256(b"application package").to_string();
+        let workload = release(&digest);
+        let instances = [instance("a", &digest, "2")?, instance("b", &digest, "2")?];
+        let mut daemon_set = daemon_set(&digest, "1", 2)?;
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
 
         daemon_set.data["spec"]["template"]["annotations"][RELEASE_REVISION_ANNOTATION] =
             json!("2");
-        daemon_set.metadata.generation = Some(4);
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
-
-        daemon_set.data["status"]["conditions"][0]["observedGeneration"] = json!(4);
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_none());
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_none());
 
         daemon_set.data["status"]["conditions"][0]["status"] = json!("False");
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
 
         daemon_set.data["status"]["conditions"][0]["status"] = json!("True");
         daemon_set.data["status"]["updatedHosts"] = json!(1);
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
 
         daemon_set.data["status"]["updatedHosts"] = json!(2);
         daemon_set.data["status"]["readyHosts"] = json!(1);
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
 
         for field in ["desiredHosts", "readyHosts", "updatedHosts"] {
             daemon_set.data["status"][field] = json!(0);
         }
-        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+        assert!(app_workload_pending(&workload, &daemon_set, &[])?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn app_readiness_waits_for_instances_of_the_selected_package() -> anyhow::Result<()> {
+        let old = wamn_digest::bytes_sha256(b"old application package").to_string();
+        let new = wamn_digest::bytes_sha256(b"new application package").to_string();
+        let workload = release(&new);
+        // The status still describes the old template when the instances are read.
+        let daemon_set = daemon_set(&new, "2", 1)?;
+
+        let mut instances = vec![instance("old", &old, "1")?, instance("new", &new, "2")?];
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
+
+        instances[0].metadata.deletion_timestamp =
+            serde_json::from_value(json!("2026-12-10T23:00:00Z"))?;
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_none());
+
+        instances[1].data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
+
+        instances[1].data["status"]["conditions"][0]["status"] = json!("True");
+        instances[1].metadata.owner_references = None;
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
+
+        // A redeploy of the same package does not pass on the previous revision's instance.
+        let redeploy = [instance("previous", &new, "1")?];
+        assert!(app_workload_pending(&workload, &daemon_set, &redeploy)?.is_some());
         Ok(())
     }
 }

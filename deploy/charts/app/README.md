@@ -23,7 +23,9 @@ Application upgrades also use `--rollback-on-failure`. Automatic and manual roll
 A revision selected for explicit rollback must include a mounted app route on its HTTP Service.
 
 After Helm reports success, each WorkloadDaemonSet template must carry the selected package digest and content revision.
-The WorkloadDaemonSet must report Ready for its own generation, and every desired host must have a ready instance of that template and no older instance.
+The WorkloadDaemonSet must report Ready, and its status must show every desired host ready and updated.
+The runtime operator does not record which generation that status describes, so the worker also reads the Workloads that the WorkloadDaemonSet controls.
+Each Workload that is not being deleted must be Ready and carry the selected package digest, with `replicasPerHost` Workloads for each desired host.
 If the check fails after an upgrade, the worker rolls back to the previous Helm revision. It checks the restored release before reporting the rollback.
 If the check fails after a first install, the worker uninstalls the release and reports the failure.
 

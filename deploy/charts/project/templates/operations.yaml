@@ -168,6 +168,10 @@ rules:
     resources: [workloaddaemonsets]
     resourceNames: {{ . | toJson }}
     verbs: [get, patch, delete]
+  # The readiness check reads the instances of each WorkloadDaemonSet.
+  - apiGroups: [runtime.wasmcloud.dev]
+    resources: [workloads]
+    verbs: [list]
   # Only for the move to WorkloadDaemonSet: the first upgrade deletes the old WorkloadDeployment,
   # and a rollback of that upgrade creates it again. Bead wamn-il8am removes these rules.
   - apiGroups: [runtime.wasmcloud.dev]

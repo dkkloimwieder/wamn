@@ -24,6 +24,7 @@ use kube::{Api, ResourceExt as _, core::Selector};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
+use wamn_kubernetes::deployment_components::hosts_pending;
 use wamn_registry::name;
 
 const OBSERVE: Duration = Duration::from_secs(30);
@@ -286,11 +287,7 @@ impl Watches {
         for workload in app {
             // Every desired host runs a ready instance of the current template.
             self.workloads.check(workload, returned, fresh, |object| {
-                ready_condition(object).is_some_and(|condition| {
-                    object.metadata.generation.is_some_and(|generation| {
-                        condition["observedGeneration"].as_i64() == Some(generation)
-                    })
-                }) && every_host_current(object)
+                hosts_pending(object).is_none()
             })?;
         }
         Ok(())
@@ -306,14 +303,6 @@ fn ready_condition(object: &DynamicObject) -> Option<&serde_json::Value> {
 
 fn ready(object: &DynamicObject) -> bool {
     ready_condition(object).is_some()
-}
-
-fn every_host_current(workload: &DynamicObject) -> bool {
-    let status = &workload.data["status"];
-    let desired = status["desiredHosts"].as_i64().unwrap_or(0);
-    desired > 0
-        && status["readyHosts"].as_i64() == Some(desired)
-        && status["updatedHosts"].as_i64() == Some(desired)
 }
 
 fn observed_generation(object: &DynamicObject) -> bool {

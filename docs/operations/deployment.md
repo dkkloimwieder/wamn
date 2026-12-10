@@ -928,7 +928,9 @@ If the lifecycle lock session fails, the operation stops and returns an error.
 
 If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
 If Helm reports success, the worker waits for each WorkloadDaemonSet to carry the selected package digest and content revision in its template.
-The WorkloadDaemonSet must report Ready for its own generation, and every desired host must have a ready instance of that template and no older instance.
+The WorkloadDaemonSet must report Ready, and its status must show every desired host ready and updated.
+The runtime operator does not record which generation that status describes, so the worker also reads the Workloads that the WorkloadDaemonSet controls.
+Each Workload that is not being deleted must be Ready and carry the selected package digest, with `replicasPerHost` Workloads for each desired host.
 If this check fails after an upgrade, the worker rolls back to the previous Helm revision and checks readiness for that revision.
 After the restored workloads pass the check, the worker reports the deploy as failed and rolled back.
 If the check fails after a first install, the worker uninstalls the release and reports the deploy as failed.
