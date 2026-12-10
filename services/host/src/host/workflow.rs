@@ -55,6 +55,7 @@ pub(super) struct Workflow {
     operations: Arc<WamnOperation>,
     workloads: RwLock<HashMap<Box<str>, Arc<Workload>>>,
     broker: Arc<broker::Broker>,
+    drain: Arc<super::commands::WorkloadDrain>,
 }
 
 struct Workload {
@@ -99,6 +100,7 @@ impl Workflow {
         pools: Arc<wamn_postgres::WamnPostgres>,
         operations: Arc<WamnOperation>,
         nats_server: String,
+        drain: Arc<super::commands::WorkloadDrain>,
     ) -> Self {
         Self {
             postgres,
@@ -106,6 +108,7 @@ impl Workflow {
             operations,
             workloads: RwLock::default(),
             broker: Arc::new(broker::Broker::new(nats_server)),
+            drain,
         }
     }
 

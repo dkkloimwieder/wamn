@@ -712,7 +712,15 @@ The optional `readiness_budget_seconds` field caps the readiness wait after Helm
 It defaults to 600 seconds.
 The optional `drain_bound_seconds` field sets how long the host can drain before shutdown.
 It defaults to 300 seconds.
-Both fields accept positive integers.
+The environment chart requires a drain bound of at least the configured drain delay plus ten seconds.
+
+On SIGTERM, the host goes unready and continues to serve requests for `--drain-delay`, which defaults to five seconds.
+The host shares the drain bound across the delay, ingress wait, workload stop, and native cleanup.
+It reserves two seconds for final process teardown.
+The draining host closes idle PostgreSQL connections at once and closes each active connection when its work ends.
+
+Host pod readiness means that the host can accept workload placement.
+An app route has no endpoint while its one workload replica moves to a new host (bead wamn-0vdmr).
 
 Save this kind example as `env.yaml` in the repository root.
 The platform registers the target named `cloud` on kind too.

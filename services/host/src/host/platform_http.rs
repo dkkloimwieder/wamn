@@ -14,6 +14,7 @@ pub(super) struct PlatformHttp {
     files: Arc<Files>,
     routing: Arc<IngressRouting>,
     workflow: Arc<Workflow>,
+    stopping: tokio::sync::watch::Receiver<bool>,
 }
 
 impl PlatformHttp {
@@ -22,12 +23,14 @@ impl PlatformHttp {
         files: Arc<Files>,
         routing: Arc<IngressRouting>,
         workflow: Arc<Workflow>,
+        stopping: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         Self {
             ingress,
             files,
             routing,
             workflow,
+            stopping,
         }
     }
 
@@ -105,6 +108,11 @@ impl HostHandler for PlatformHttp {
     }
     async fn stopped(&self) {
         self.ingress.stopped().await;
+        // Keep attached control available for operator stop replies after an
+        // explicit HTTP stop. The host still observes unexpected ingress exits.
+        if *self.stopping.borrow() {
+            std::future::pending::<()>().await;
+        }
     }
     fn port(&self) -> u16 {
         self.ingress.port()
@@ -225,10 +233,11 @@ mod tests {
             pools,
             operations,
             "nats://nats.example.com:4222".to_owned(),
+            Arc::default(),
         ));
         let (_stop, stopping) = tokio::sync::watch::channel(false);
         let ingress = wash_runtime::host::http::Ingress::builder(
-            wamn_engine::expected_router::expected_host_router(None, stopping),
+            wamn_engine::expected_router::expected_host_router(None, stopping.clone()),
             "127.0.0.1:0".parse().expect("loopback address"),
         )
         .build()
@@ -239,6 +248,7 @@ mod tests {
             files,
             routing,
             workflow,
+            stopping,
         ));
         let _host = wash_runtime::host::Host::builder()
             .with_engine(wamn_engine::engine::build_engine(&[]).expect("production engine"))

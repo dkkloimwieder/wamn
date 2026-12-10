@@ -179,25 +179,14 @@ impl WamnPostgres {
                 .is_some_and(|previous| previous != &next.credentials);
             provider.insert(project.clone(), next);
             if changed {
-                let mut pools = self
-                    .pools
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let keys: Vec<_> = pools
-                    .keys()
-                    .filter(|key| key.project == *project)
-                    .cloned()
-                    .collect();
-                keys.into_iter()
-                    .filter_map(|key| pools.remove(&key))
-                    .collect()
+                self.retire_project_pools(project)
             } else {
                 Vec::new()
             }
         };
         drop(binding);
-        for pool in retired {
-            pool.pool.close().await;
+        for retirement in retired {
+            retirement.await.context("retire project login pool")?;
         }
         for class in AuthorityClass::ALL {
             if config.logins.contains_key(class.as_str()) {

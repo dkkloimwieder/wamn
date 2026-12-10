@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use sqlx::Connection as _;
 use sqlx::postgres::PgPoolOptions;
+use tokio::time::Instant;
 use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_registry::ProjectId;
@@ -76,25 +77,157 @@ impl std::error::Error for CheckoutError {
     }
 }
 
+fn drain_ticks() -> tokio::time::Interval {
+    let mut ticks = tokio::time::interval(Duration::from_millis(25));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks
+}
+
+impl ProjectPool {
+    async fn acquire(&self) -> Result<Object, sqlx::Error> {
+        let mut retiring = self.retiring.subscribe();
+        let acquired = tokio::select! {
+            biased;
+            _ = retiring.wait_for(|retiring| *retiring) => return Err(sqlx::Error::PoolClosed),
+            result = self.pool.acquire() => result,
+        };
+        if *retiring.borrow() {
+            return Err(sqlx::Error::PoolClosed);
+        }
+        acquired
+    }
+
+    fn close_idle(&self) {
+        // SQLx runs each close independently and bounds it. A slow close
+        // leaves the next scan free to collect other idle sessions.
+        while let Some(mut connection) = self.pool.try_acquire() {
+            connection.close_on_drop();
+        }
+    }
+}
+
 impl WamnPostgres {
+    /// Close idle sessions while shutdown runs. Checked-out sessions close when
+    /// returned, and checkout can still open connections for admitted work.
+    /// Stop scanning by the shutdown deadline. Release callbacks stay active.
+    pub async fn drain_until<T>(&self, deadline: Instant, shutdown: impl Future<Output = T>) -> T {
+        let deadline = *self.drain.deadline.get_or_init(|| deadline);
+        self.drain.started.notify_waiters();
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut deadline = std::pin::pin!(tokio::time::sleep_until(deadline));
+        let mut ticks = drain_ticks();
+        let mut result = None;
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut deadline => return match result {
+                    Some(result) => result,
+                    None => shutdown.await,
+                },
+                _ = ticks.tick() => {
+                    let pools = self.pools.read().expect("pool registry lock poisoned");
+                    let mut open = false;
+                    for pool in pools.active.values().chain(&pools.retiring) {
+                        pool.close_idle();
+                        open |= pool.pool.size() != 0;
+                    }
+                    if let Some(result) = result.take_if(|_| !open && pools.retiring.is_empty()) {
+                        return result;
+                    }
+                }
+                value = &mut shutdown, if result.is_none() => {
+                    result = Some(value);
+                    ticks.reset_immediately();
+                },
+            }
+        }
+    }
+
+    pub(super) fn retire_project_pools(
+        &self,
+        project: &ProjectId,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut pools = self.pools.write().expect("pool registry lock poisoned");
+        let retiring: Vec<_> = pools
+            .active
+            .extract_if(|key, _| key.project == *project)
+            .map(|(_, pool)| pool)
+            .collect();
+        retiring
+            .into_iter()
+            .map(|pool| {
+                pool.retiring.send_replace(true);
+                pools.retiring.push(Arc::clone(&pool));
+                let registry = Arc::clone(&self.pools);
+                let drain = Arc::clone(&self.drain);
+                tokio::spawn(async move {
+                    let mut ticks = drain_ticks();
+                    let close = async {
+                        // Pool::close disables try_acquire, then waits for every
+                        // permit before it closes idle sessions. Collect those
+                        // sessions first, including returns already in SQLx's ping.
+                        while pool.pool.size() != 0 {
+                            ticks.tick().await;
+                            pool.close_idle();
+                        }
+                        pool.pool.close().await;
+                    };
+                    let bound = async {
+                        let started = drain.started.notified();
+                        if drain.deadline.get().is_none() {
+                            started.await;
+                        }
+                        let deadline = *drain.deadline.get().expect("pool drain started");
+                        tokio::time::sleep_until(deadline).await;
+                    };
+                    tokio::select! {
+                        () = close => {},
+                        () = bound => drop(pool.pool.close()),
+                    }
+                    registry
+                        .write()
+                        .expect("pool registry lock poisoned")
+                        .retiring
+                        .retain(|retiring| !Arc::ptr_eq(retiring, &pool));
+                })
+            })
+            .collect()
+    }
+
     /// Build one SQLx pool for the selected login and database.
     async fn build_pool(
+        &self,
         cfg: &ResolvedCredential,
         class: AuthorityClass,
         ping_idle_time: Duration,
-    ) -> anyhow::Result<sqlx::PgPool> {
+    ) -> anyhow::Result<ProjectPool> {
         let options = crate::connect_options(&cfg.database_url).await?;
         let timeout = cfg.statement_timeout_ms.to_string();
         let size = u32::try_from(match class {
             AuthorityClass::GuestSql => cfg.guest_pool_max_size,
             AuthorityClass::Platform => cfg.platform_pool_max_size,
         })?;
-        Ok(PgPoolOptions::new()
+        let (retiring, _) = tokio::sync::watch::channel(false);
+        let drain_on_release = Arc::clone(&self.drain);
+        let discard_idle = Arc::clone(&self.drain);
+        let retire_on_release = retiring.clone();
+        let pool = PgPoolOptions::new()
             .max_connections(size)
             .acquire_timeout(Duration::from_millis(cfg.wait_timeout_ms))
             .test_before_acquire(false)
+            .after_release(move |_, _| {
+                Box::pin(std::future::ready(Ok(drain_on_release
+                    .deadline
+                    .get()
+                    .is_none()
+                    && !*retire_on_release.borrow())))
+            })
             .before_acquire(move |connection, metadata| {
+                let draining = discard_idle.deadline.get().is_some();
                 Box::pin(async move {
+                    if draining {
+                        return Ok(false);
+                    }
                     if metadata.idle_for > ping_idle_time {
                         connection
                             .ping()
@@ -115,7 +248,13 @@ impl WamnPostgres {
                     Ok(())
                 })
             })
-            .connect_lazy_with(options))
+            .connect_lazy_with(options);
+        Ok(ProjectPool {
+            pool,
+            retiring,
+            guest_statements: crate::GuestStatementCache::new(size),
+            statement_timeout_ms: cfg.statement_timeout_ms,
+        })
     }
 
     pub(super) async fn ensure_pool(
@@ -159,18 +298,13 @@ impl WamnPostgres {
             .pools
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .get(&key)
         {
             return Ok(Arc::clone(pool));
         }
-        let pp = match Self::build_pool(&cfg, class, POOL_PING_IDLE_TIME).await {
-            Ok(pool) => Arc::new(ProjectPool {
-                guest_statements: crate::GuestStatementCache::new(
-                    pool.options().get_max_connections(),
-                ),
-                pool,
-                statement_timeout_ms: cfg.statement_timeout_ms,
-            }),
+        let pp = match self.build_pool(&cfg, class, POOL_PING_IDLE_TIME).await {
+            Ok(pool) => Arc::new(pool),
             Err(e) => {
                 tracing::warn!(
                     project = %project,
@@ -185,7 +319,7 @@ impl WamnPostgres {
             .pools
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(Arc::clone(w.entry(key).or_insert(pp)))
+        Ok(Arc::clone(w.active.entry(key).or_insert(pp)))
     }
 
     pub fn destroy(&self, obj: Object) {
@@ -199,8 +333,14 @@ impl WamnPostgres {
         project_env_key: Option<&wamn_registry::ProjectEnvKey>,
     ) -> Result<(Object, Arc<ProjectPool>), CheckoutError> {
         async {
-            let pp = self.ensure_pool(class, project, project_env_key).await?;
-            let obj = pp.pool.acquire().await.map_err(|e| {
+            let mut pp = self.ensure_pool(class, project, project_env_key).await?;
+            let mut acquired = pp.acquire().await;
+            if matches!(acquired, Err(sqlx::Error::PoolClosed)) && *pp.retiring.borrow() {
+                // Resolve again only after the stale acquisition has been cancelled.
+                pp = self.ensure_pool(class, project, project_env_key).await?;
+                acquired = pp.acquire().await;
+            }
+            let obj = acquired.map_err(|e| {
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),

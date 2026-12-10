@@ -17,7 +17,11 @@ use wamn_plugin::run_store::{
     LeaseTurn, PostgresRunStore, RunAdmission, RunAdmitted, RunTrigger,
 };
 use wamn_plugin::workflow::admission::{self as stored, Definition};
+use wamn_postgres::WamnPostgres;
+use wamn_registry::ProjectId;
 use wash_runtime::wasmtime::component::Accessor;
+
+use crate::host::commands::WorkloadDrain;
 
 pub(super) fn wit_definition(definition: Definition) -> wit_run::Workflow {
     wit_run::Workflow {
@@ -146,6 +150,45 @@ impl Workload {
     }
 }
 
+enum AdmissionError {
+    Draining,
+    Storage(LeaseError),
+}
+
+impl From<LeaseError> for AdmissionError {
+    fn from(error: LeaseError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<AdmissionError> for Refusal {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::Draining => Self::Unavailable,
+            AdmissionError::Storage(error) => storage_error(&error),
+        }
+    }
+}
+
+async fn admission_write<T>(
+    database: &WamnPostgres,
+    drain: &WorkloadDrain,
+    project: &ProjectId,
+    write: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, LeaseError>,
+) -> Result<T, AdmissionError> {
+    executor_write(database, project, async |connection| {
+        if drain.is_draining() {
+            return Err(AdmissionError::Draining);
+        }
+        let result = write(connection).await?;
+        if drain.is_draining() {
+            return Err(AdmissionError::Draining);
+        }
+        Ok(result)
+    })
+    .await
+}
+
 impl Workflow {
     async fn schedules(
         &self,
@@ -155,7 +198,7 @@ impl Workflow {
         let key = due.to_rfc3339_opts(SecondsFormat::Secs, true);
         let input = serde_json::json!({ "due": &key });
         let app = &workload.app;
-        let admitted = executor_write(&self.database, &app.project, async |connection| {
+        let write = async |connection: &mut sqlx::PgConnection| {
             let rows = stored::schedules(connection, app).await?;
             let mut admitted = Vec::new();
             for row in rows {
@@ -190,9 +233,8 @@ impl Workflow {
                 }
             }
             Ok(admitted)
-        })
-        .await
-        .map_err(|error| storage_error(&error))?;
+        };
+        let admitted = admission_write(&self.database, &self.drain, &app.project, write).await?;
         Ok(admitted
             .into_iter()
             .map(|run| run.issue(workload))
@@ -252,7 +294,7 @@ impl Workflow {
         {
             return Err(invalid("data-change subject disagrees with the envelope"));
         }
-        let result = executor_write(&self.database, &app.project, async |connection| {
+        let write = async |connection: &mut sqlx::PgConnection| {
             let row = stored::data_change(connection, app, &message.workflow_id, &envelope).await?;
             let Some(row) = row else { return Ok(None) };
             let condition = row.condition()?;
@@ -291,9 +333,8 @@ impl Workflow {
                 )
                 .await
                 .map(Some)
-        })
-        .await
-        .map_err(|error| storage_error(&error))?;
+        };
+        let result = admission_write(&self.database, &self.drain, &app.project, write).await?;
         match result {
             Some(Admission::Leased(run)) => Ok(Some(run.issue(workload))),
             Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict),
@@ -303,7 +344,7 @@ impl Workflow {
 
     async fn take(&self, workload: &Workload) -> Result<Option<wit_run::LeasedRun>, Refusal> {
         let app = &workload.app;
-        let result = executor_write(&self.database, &app.project, async |connection| {
+        let write = async |connection: &mut sqlx::PgConnection| {
             let mut runs = PostgresRunStore::new(connection);
             runs.reap_exhausted(&app.app, &app.env).await?;
             let turn = runs
@@ -358,10 +399,10 @@ impl Workflow {
                 input_json,
                 checkpoint_json,
             })))
-        })
-        .await
-        .map_err(|error| storage_error(&error))?
-        .map_err(|error| storage_error(&error))?;
+        };
+        let result = admission_write(&self.database, &self.drain, &app.project, write)
+            .await?
+            .map_err(|error| storage_error(&error))?;
         Ok(result.map(|run| run.issue(workload)))
     }
 }
@@ -413,6 +454,9 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             Ok(service) => service,
             Err(error) => return Ok(Err(error)),
         };
+        if plugin.drain.is_draining() {
+            return Ok(Err(Refusal::Unavailable));
+        }
         Ok(plugin.schedules(&workload, due).await)
     }
 
@@ -423,6 +467,9 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             Ok(service) => service,
             Err(error) => return Ok(Err(error)),
         };
+        if plugin.drain.is_draining() {
+            return Ok(Ok(Vec::new()));
+        }
         Ok(plugin.consumers(&workload).await)
     }
 
@@ -434,6 +481,10 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             Ok(service) => service,
             Err(error) => return Ok(Err(error)),
         };
+        if plugin.drain.is_draining() {
+            // The consumer leaves a temporary refusal unacknowledged for redelivery.
+            return Ok(Err(Refusal::Unavailable));
+        }
         Ok(plugin.data_change(&workload, message).await)
     }
 
@@ -444,6 +495,9 @@ impl<T: Send + 'static> wit_run::HostWithStore<T> for SharedCtx {
             Ok(service) => service,
             Err(error) => return Ok(Err(error)),
         };
+        if plugin.drain.is_draining() {
+            return Ok(Err(Refusal::Unavailable));
+        }
         Ok(plugin.take(&workload).await)
     }
 
@@ -556,4 +610,41 @@ fn lease(service: BoundService, handle: &str) -> Result<LeasedAuthority, Refusal
     let authority = workload.authority(handle)?;
     let generation = authority.generation.ok_or(Refusal::InvalidAuthority)?;
     Ok((plugin, workload, authority, generation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
+    use wamn_test_infrastructure::database;
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn queued_admission_refuses_after_drain_starts() -> anyhow::Result<()> {
+        let database = database::project().await?;
+        let project: ProjectId = "billing".parse()?;
+        let config = ProjectConfig {
+            credentials: ClassCredentials::default().with_class(
+                AuthorityClass::Platform,
+                database.login_url(WorkloadRoleFamily::Platform.login_name())?,
+            ),
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 1,
+            wait_timeout_ms: 5_000,
+            statement_timeout_ms: 5_000,
+        };
+        let pools = WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::new(
+            [(project.clone(), config)].into(),
+        )));
+        let (held, _) = pools.checkout_platform(&project).await?;
+        let drain = WorkloadDrain::default();
+        let mut admission =
+            std::pin::pin!(admission_write(&pools, &drain, &project, async |_| Ok(())));
+        assert!(futures_util::poll!(&mut admission).is_pending());
+        drain.begin_drain();
+        drop(held);
+        assert!(matches!(admission.await, Err(AdmissionError::Draining)));
+        Ok(())
+    }
 }

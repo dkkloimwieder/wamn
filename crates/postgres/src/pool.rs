@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -256,6 +256,7 @@ impl PoolKey {
 #[derive(Debug)]
 pub struct ProjectPool {
     pub(super) pool: PgPool,
+    pub(super) retiring: tokio::sync::watch::Sender<bool>,
     pub statement_timeout_ms: u32,
     pub guest_statements: crate::GuestStatementCache,
 }
@@ -282,8 +283,20 @@ pub struct WamnPostgres {
     pub(super) host_projects:
         std::collections::BTreeMap<wamn_registry::ProjectId, crate::host_project::HostProject>,
     pub(super) host_credentials: Option<Arc<crate::host_project::HostCredentials>>,
-    /// Pools indexed by project and authenticated login.
-    pub(super) pools: std::sync::RwLock<HashMap<PoolKey, Arc<ProjectPool>>>,
+    pub(super) drain: Arc<PoolDrain>,
+    pub(super) pools: Arc<RwLock<Pools>>,
+}
+
+#[derive(Default)]
+pub(super) struct Pools {
+    pub(super) active: HashMap<PoolKey, Arc<ProjectPool>>,
+    pub(super) retiring: Vec<Arc<ProjectPool>>,
+}
+
+#[derive(Default)]
+pub(super) struct PoolDrain {
+    pub(super) deadline: OnceLock<tokio::time::Instant>,
+    pub(super) started: tokio::sync::Notify,
 }
 
 impl WamnPostgres {
@@ -293,7 +306,8 @@ impl WamnPostgres {
             provider,
             host_projects: std::collections::BTreeMap::new(),
             host_credentials: None,
-            pools: std::sync::RwLock::new(HashMap::new()),
+            drain: Arc::default(),
+            pools: Arc::default(),
         }
     }
 

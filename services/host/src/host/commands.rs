@@ -1,175 +1,345 @@
 //! Workload identity policy around the runtime's default OCI start.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context as _;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use wash_runtime::host::{Host, HostApi as _};
+use wash_runtime::types::{WorkloadState, WorkloadStatus, WorkloadStopResponse};
 use wash_runtime::washlet::{HostCommandHandler, HostControlDefaults, types::v2};
 
 pub(super) struct Commands {
     pub drain: Arc<WorkloadDrain>,
 }
 
-/// How a workload participates in draining.
-#[derive(Debug, Clone, Copy)]
-enum WorkloadClass {
-    Service,
-    Component,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Starting,
+    CancelStart,
+    Resident,
+    OperatorStop,
+    RetryStop,
 }
 
-/// Tracks admission and the operator stops still needed during drain.
 #[derive(Debug, Default)]
 struct WorkloadAdmission {
     draining: bool,
-    pending_stops: BTreeSet<String>,
-    services: BTreeSet<String>,
-    components: BTreeSet<String>,
+    workloads: BTreeMap<Arc<str>, Owner>,
+    operator_stops: BTreeMap<Arc<str>, bool>,
 }
 
-impl WorkloadAdmission {
-    /// Record a workload before starting it.
-    ///
-    /// # Errors
-    /// Refuses new starts after draining begins.
-    fn admit(&mut self, workload: &str, class: WorkloadClass) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.draining, "host is draining");
-        self.pending_stops.insert(workload.to_owned());
-        match class {
-            WorkloadClass::Service => &mut self.services,
-            WorkloadClass::Component => &mut self.components,
-        }
-        .insert(workload.to_owned());
-        Ok(())
-    }
-
-    /// Forget a stopped workload or a failed start.
-    fn stopped(&mut self, workload: &str) {
-        self.pending_stops.remove(workload);
-        self.services.remove(workload);
-        self.components.remove(workload);
-    }
-
-    /// Acknowledge the operator stop while deferring component teardown.
-    fn defer_component_stop(&mut self, workload: &str) -> bool {
-        if self.draining && self.components.contains(workload) {
-            self.pending_stops.remove(workload);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Refuse subsequent starts.
-    fn begin_drain(&mut self) {
-        self.draining = true;
-    }
-
-    /// Services that must stop before HTTP drains.
-    fn services(&self) -> &BTreeSet<String> {
-        &self.services
-    }
-
-    /// Whether the host has started draining.
-    fn is_draining(&self) -> bool {
-        self.draining
-    }
-
-    /// Whether every workload has received its operator stop.
-    fn operator_stops_complete(&self) -> bool {
-        self.pending_stops.is_empty()
-    }
-
-    /// Components retained until HTTP requests finish.
-    fn components(&self) -> &BTreeSet<String> {
-        &self.components
-    }
-}
-
-/// Keep control alive until the operator requests every workload's stop.
-/// Native ingress shutdown also shuts down the attached control loop.
+/// Owns each workload from admission through teardown.
 #[derive(Default)]
 pub(super) struct WorkloadDrain {
     state: tokio::sync::watch::Sender<WorkloadAdmission>,
 }
 
-impl WorkloadDrain {
-    fn admit(&self, workload: &str, service: bool) -> anyhow::Result<()> {
-        let class = if service {
-            WorkloadClass::Service
-        } else {
-            WorkloadClass::Component
+#[derive(Debug)]
+struct StartRefusal {
+    id: Arc<str>,
+    reason: StartRefusalType,
+}
+
+#[derive(Debug)]
+enum StartRefusalType {
+    Draining,
+    AlreadyExists,
+    Stopping,
+}
+
+impl std::fmt::Display for StartRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.reason {
+            StartRefusalType::Draining => "host is draining",
+            StartRefusalType::AlreadyExists => "workload already exists",
+            StartRefusalType::Stopping => "workload is stopping",
         };
-        let mut result = Ok(());
-        self.state
-            .send_modify(|state| result = state.admit(workload, class));
+        write!(f, "start workload {}: {reason}", self.id)
+    }
+}
+
+impl std::error::Error for StartRefusal {}
+
+struct WorkloadCommand<'a> {
+    drain: &'a WorkloadDrain,
+    id: Arc<str>,
+    active: bool,
+}
+
+impl Drop for WorkloadCommand<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.drain.state.send_modify(|state| {
+                let owner = state
+                    .workloads
+                    .get_mut(&self.id)
+                    .expect("active command owns workload");
+                *owner = match *owner {
+                    Owner::Starting => Owner::Resident,
+                    _ => Owner::RetryStop,
+                };
+            });
+        }
+    }
+}
+
+impl WorkloadCommand<'_> {
+    async fn start<Stop, Status>(
+        mut self,
+        start: impl Future<Output = anyhow::Result<v2::WorkloadStartResponse>>,
+        stop: impl FnOnce(&str) -> Stop,
+        status: impl Fn(&str) -> Status,
+    ) -> anyhow::Result<v2::WorkloadStartResponse>
+    where
+        Stop: Future<Output = anyhow::Result<v2::WorkloadStopResponse>>,
+        Status: Future<Output = anyhow::Result<v2::WorkloadStatusResponse>>,
+    {
+        let mut state = self.drain.state.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = state.wait_for(|state| {
+                state.draining || state.workloads.get(&self.id) == Some(&Owner::CancelStart)
+            }) => None,
+            result = start => Some(result),
+        };
+        // Dropping the start can leave native recovery in progress.
+        let keep = match &result {
+            Some(Ok(response))
+                if response.workload_status.as_ref().is_some_and(|status| {
+                    status.workload_state() == v2::WorkloadState::Running
+                }) =>
+            {
+                true
+            }
+            Some(_) => !removed(status(&self.id).await),
+            None => true,
+        };
+        let mut stop_requested = false;
+        self.drain.state.send_modify(|state| {
+            let owner = state
+                .workloads
+                .get_mut(&self.id)
+                .expect("start owns workload");
+            stop_requested = *owner == Owner::CancelStart;
+            if stop_requested {
+                *owner = Owner::OperatorStop;
+            } else {
+                if keep {
+                    *owner = Owner::Resident;
+                } else {
+                    state.workloads.remove(&self.id);
+                    state.operator_stops.remove(&self.id);
+                }
+                self.active = false;
+            }
+        });
+
+        if stop_requested {
+            self.stop(stop, status).await?;
+            return Err(StartRefusal {
+                id: Arc::clone(&self.id),
+                reason: StartRefusalType::Stopping,
+            }
+            .into());
+        }
+        result.unwrap_or_else(|| {
+            Err(StartRefusal {
+                id: Arc::clone(&self.id),
+                reason: StartRefusalType::Draining,
+            }
+            .into())
+        })
+    }
+
+    async fn stop<Stop, Status>(
+        &mut self,
+        stop: impl FnOnce(&str) -> Stop,
+        status: impl FnOnce(&str) -> Status,
+    ) -> anyhow::Result<v2::WorkloadStopResponse>
+    where
+        Stop: Future<Output = anyhow::Result<v2::WorkloadStopResponse>>,
+        Status: Future<Output = anyhow::Result<v2::WorkloadStatusResponse>>,
+    {
+        let result = stop(&self.id).await;
+        let removed = removed(status(&self.id).await);
+        self.drain.state.send_modify(|state| {
+            if removed {
+                state.workloads.remove(&self.id);
+                state.operator_stops.remove(&self.id);
+            } else {
+                *state
+                    .workloads
+                    .get_mut(&self.id)
+                    .expect("stop owns workload") = Owner::RetryStop;
+            }
+        });
+        self.active = false;
         result
     }
+}
 
-    fn stopped(&self, workload: &str) {
-        self.state.send_modify(|state| state.stopped(workload));
+fn removed(status: anyhow::Result<v2::WorkloadStatusResponse>) -> bool {
+    status.is_ok_and(|response| {
+        response
+            .workload_status
+            .is_some_and(|status| status.workload_state() == v2::WorkloadState::NotFound)
+    })
+}
+
+impl WorkloadDrain {
+    fn start(&self, id: Arc<str>) -> Result<WorkloadCommand<'_>, StartRefusal> {
+        let mut refusal = None;
+        self.state.send_if_modified(|state| {
+            refusal = if state.draining {
+                Some(StartRefusalType::Draining)
+            } else if state.workloads.contains_key(&id) {
+                Some(StartRefusalType::AlreadyExists)
+            } else {
+                state.workloads.insert(Arc::clone(&id), Owner::Starting);
+                return true;
+            };
+            false
+        });
+        if let Some(reason) = refusal {
+            return Err(StartRefusal { id, reason });
+        }
+        Ok(WorkloadCommand {
+            drain: self,
+            id,
+            active: true,
+        })
     }
 
-    fn defer_component_stop(&self, workload: &str) -> Option<v2::WorkloadStopResponse> {
-        let mut deferred = false;
-        self.state
-            .send_modify(|state| deferred = state.defer_component_stop(workload));
-        // Native component stop closes instance pools and can interrupt active
-        // HTTP calls. Acknowledge the request now, but retain the workload for
-        // teardown after ingress drains. Repeated stops receive the same reply.
-        deferred.then(|| {
-            wash_runtime::types::WorkloadStopResponse {
-                workload_status: wash_runtime::types::WorkloadStatus {
-                    workload_id: workload.to_owned(),
-                    workload_state: wash_runtime::types::WorkloadState::Stopping,
-                    message: "Waiting for HTTP requests to drain".to_owned(),
+    #[cfg(test)]
+    pub(super) fn start_for_test(&self, id: &str) {
+        drop(self.start(Arc::from(id)).expect("admit test workload"));
+    }
+
+    fn stop_action(&self, id: &str) -> Result<WorkloadCommand<'_>, v2::WorkloadStopResponse> {
+        let mut command = None;
+        let mut found = false;
+        self.state.send_if_modified(|state| {
+            let mut changed = false;
+            if let Some(acknowledged) = state.operator_stops.get_mut(id) {
+                changed = !*acknowledged;
+                *acknowledged = true;
+                found = true;
+            }
+            if let Some((key, owner)) = state.workloads.get_key_value(id) {
+                found = true;
+                let next = match *owner {
+                    Owner::Starting => Owner::CancelStart,
+                    Owner::RetryStop | Owner::Resident
+                        if !state.draining || *owner == Owner::RetryStop =>
+                    {
+                        command = Some(WorkloadCommand {
+                            drain: self,
+                            id: Arc::clone(key),
+                            active: true,
+                        });
+                        Owner::OperatorStop
+                    }
+                    _ => return changed,
+                };
+                *state.workloads.get_mut(id).expect("stop found workload") = next;
+                return true;
+            }
+            changed
+        });
+        command.ok_or_else(|| {
+            let (workload_state, message) = if found {
+                (WorkloadState::Stopping, "Workload is stopping")
+            } else {
+                (WorkloadState::NotFound, "Workload not found")
+            };
+            WorkloadStopResponse {
+                workload_status: WorkloadStatus {
+                    workload_id: id.to_owned(),
+                    message: message.to_owned(),
+                    workload_state,
                 },
             }
             .into()
         })
     }
 
-    /// Stop components only after the caller's HTTP drain completes.
-    pub async fn stop_components(
-        &self,
-        host: &Host,
-        drained: impl std::future::Future<Output = ()>,
-    ) -> anyhow::Result<()> {
-        drained.await;
-        let components = self.state.borrow().components().clone();
-        for workload_id in components {
-            host.workload_stop(wash_runtime::types::WorkloadStopRequest {
-                workload_id: workload_id.clone(),
-            })
-            .await?;
-            self.stopped(&workload_id);
-        }
-        Ok(())
+    pub(super) fn is_draining(&self) -> bool {
+        self.state.borrow().draining
     }
 
-    pub async fn stop(&self, host: &Host, bound: Duration) -> anyhow::Result<()> {
-        self.state.send_modify(WorkloadAdmission::begin_drain);
-        let services = self.state.borrow().services().clone();
-        let mut state = self.state.subscribe();
-        tokio::time::timeout(bound, async {
-            // Workload stop aborts the service supervisor, including its restart
-            // loop. Host::stop alone stops plugins, not running service tasks.
-            for workload_id in services.iter().map(String::as_str) {
-                host.workload_stop(wash_runtime::types::WorkloadStopRequest {
-                    workload_id: workload_id.to_owned(),
-                })
-                .await?;
-            }
-            // A local stop does not release the operator's finalizer. Keep
-            // control alive for the operator's own stop, within the same bound.
-            state
-                .wait_for(WorkloadAdmission::operator_stops_complete)
-                .await?;
-            anyhow::Ok(())
+    pub(super) fn begin_drain(&self) {
+        self.state.send_modify(|state| {
+            state.draining = true;
+            state.operator_stops = state
+                .workloads
+                .iter()
+                .filter(|(_, owner)| matches!(owner, Owner::Resident | Owner::Starting))
+                .map(|(id, _)| (Arc::clone(id), false))
+                .collect();
+        });
+    }
+
+    pub(super) async fn stop_workloads(&self, host: &Host) -> anyhow::Result<()> {
+        self.stop_residents(async |id: Arc<str>| {
+            host.workload_stop(wash_runtime::types::WorkloadStopRequest {
+                workload_id: id.to_string(),
+            })
+            .await?;
+            Ok(())
         })
         .await
-        .context("workloads did not receive operator stops within the drain bound")?
+    }
+
+    async fn stop_residents(
+        &self,
+        stop: impl AsyncFn(Arc<str>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.state.subscribe();
+        state
+            .wait_for(|state| {
+                !state
+                    .workloads
+                    .values()
+                    .any(|owner| matches!(owner, Owner::Starting | Owner::CancelStart))
+            })
+            .await?;
+        let mut residents = Vec::new();
+        self.state.send_modify(|state| {
+            residents.extend(
+                state
+                    .workloads
+                    .extract_if(.., |_, owner| *owner == Owner::Resident)
+                    .map(|(id, _)| id),
+            );
+        });
+        let mut stops: FuturesUnordered<_> = residents.into_iter().map(|id| stop(id)).collect();
+        let mut result = Ok(());
+        while let Some(stopped) = stops.next().await {
+            result = result.and(stopped);
+        }
+        state
+            .wait_for(|state| {
+                !state
+                    .workloads
+                    .values()
+                    .any(|owner| *owner == Owner::OperatorStop)
+            })
+            .await?;
+        result
+    }
+
+    pub(super) async fn wait_for_operator_stops(&self) -> anyhow::Result<()> {
+        self.state
+            .subscribe()
+            .wait_for(|state| {
+                state
+                    .operator_stops
+                    .values()
+                    .all(|acknowledged| *acknowledged)
+            })
+            .await?;
+        Ok(())
     }
 }
 
@@ -188,21 +358,22 @@ impl HostCommandHandler for Commands {
         for component in components {
             wamn_oci_reference::validate_component_start_reference(&component.image)?;
         }
-        let workload_id = request.workload_id.clone();
-        self.drain.admit(&workload_id, workload.service.is_some())?;
-        let mut draining = self.drain.state.subscribe();
-        // The runtime still owns reservations, pulls, verification, compilation and stop races.
-        let result = tokio::select! {
-            biased;
-            _ = draining.wait_for(WorkloadAdmission::is_draining) => {
-                Err(anyhow::anyhow!("host is draining"))
-            }
-            result = defaults.start(request) => result,
-        };
-        if result.is_err() {
-            self.drain.stopped(&workload_id);
-        }
-        result
+        let owner = self.drain.start(Arc::from(request.workload_id.as_str()))?;
+        owner
+            .start(
+                Box::pin(defaults.start(request)),
+                |id| {
+                    defaults.stop(v2::WorkloadStopRequest {
+                        workload_id: id.to_owned(),
+                    })
+                },
+                |id| {
+                    defaults.status(v2::WorkloadStatusRequest {
+                        workload_id: id.to_owned(),
+                    })
+                },
+            )
+            .await
     }
 
     async fn stop(
@@ -210,153 +381,164 @@ impl HostCommandHandler for Commands {
         defaults: &HostControlDefaults,
         request: v2::WorkloadStopRequest,
     ) -> anyhow::Result<v2::WorkloadStopResponse> {
-        let workload = request.workload_id.clone();
-        if let Some(response) = self.drain.defer_component_stop(&workload) {
-            return Ok(response);
-        }
-        let result = defaults.stop(request).await?;
-        self.drain.stopped(&workload);
-        Ok(result)
+        let mut owner = match self.drain.stop_action(&request.workload_id) {
+            Ok(owner) => owner,
+            Err(reply) => return Ok(reply),
+        };
+        owner
+            .stop(
+                move |_| defaults.stop(request),
+                |id| {
+                    defaults.status(v2::WorkloadStatusRequest {
+                        workload_id: id.to_owned(),
+                    })
+                },
+            )
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn drain_waits_for_operator_stop_and_refuses_restarts() {
-        use wash_runtime::types::{
-            Workload, WorkloadStartRequest, WorkloadState, WorkloadStatusRequest,
-        };
+    fn stop_reply(state: v2::WorkloadState) -> v2::WorkloadStopResponse {
+        v2::WorkloadStopResponse {
+            workload_status: Some(v2::WorkloadStatus {
+                workload_id: "app".to_owned(),
+                workload_state: state.into(),
+                ..Default::default()
+            }),
+        }
+    }
 
-        let host = Host::builder().build().unwrap();
-        for workload_id in ["service", "http"] {
-            let started = host
-                .workload_start(WorkloadStartRequest {
-                    workload_id: workload_id.into(),
-                    workload: Workload {
-                        namespace: "test".into(),
-                        name: workload_id.into(),
-                        owner: None,
-                        annotations: std::collections::HashMap::new(),
-                        service: None,
-                        components: Vec::new(),
-                        host_interfaces: Vec::new(),
-                        volumes: Vec::new(),
-                    },
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                started.workload_status.workload_state,
-                WorkloadState::Running
-            );
+    fn status_reply(state: v2::WorkloadState) -> v2::WorkloadStatusResponse {
+        v2::WorkloadStatusResponse {
+            workload_status: stop_reply(state).workload_status,
         }
+    }
+
+    #[tokio::test]
+    async fn operator_stop_cancels_a_pending_start_and_its_owner_stops_once() {
         let drain = WorkloadDrain::default();
-        drain.admit("service", true).unwrap();
-        drain.admit("http", false).unwrap();
-        assert!(drain.defer_component_stop("http").is_none());
-        let stopping = drain.stop(&host, Duration::from_secs(5));
-        tokio::pin!(stopping);
-        tokio::select! {
-            biased;
-            result = &mut stopping => panic!("operator has not stopped the workload: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        let status = host
-            .workload_status(WorkloadStatusRequest {
-                workload_id: "service".into(),
-            })
+        let calls = Cell::new(0);
+        let starting = drain.start(Arc::from("app")).unwrap();
+        let mut start = std::pin::pin!(starting.start(
+            std::future::pending(),
+            |_| async {
+                calls.set(calls.get() + 1);
+                assert_eq!(
+                    drain
+                        .stop_action("app")
+                        .err()
+                        .unwrap()
+                        .workload_status
+                        .unwrap()
+                        .workload_state(),
+                    v2::WorkloadState::Stopping
+                );
+                Ok(stop_reply(v2::WorkloadState::Stopping))
+            },
+            |_| async { Ok(status_reply(v2::WorkloadState::NotFound)) },
+        ));
+        assert!(futures_util::poll!(&mut start).is_pending());
+        let reply = drain.stop_action("app").err().unwrap();
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::Stopping
+        );
+        assert_eq!(calls.get(), 0);
+        assert!(matches!(
+            start
+                .await
+                .unwrap_err()
+                .downcast_ref::<StartRefusal>()
+                .unwrap()
+                .reason,
+            StartRefusalType::Stopping
+        ));
+        assert_eq!(calls.get(), 1);
+        let reply = drain.stop_action("app").err().unwrap();
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_native_stop_retains_ownership_for_an_operator_retry() {
+        let drain = WorkloadDrain::default();
+        drain.start_for_test("app");
+        let mut operator = drain.stop_action("app").unwrap();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let mut stop = std::pin::pin!(operator.stop(
+            |_| async {
+                finished.await?;
+                Ok(stop_reply(v2::WorkloadState::Stopping))
+            },
+            |_| async { Ok(status_reply(v2::WorkloadState::Stopping)) },
+        ));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        drain.begin_drain();
+        let mut local = std::pin::pin!(
+            drain.stop_residents(async |_| { panic!("operator owns the native stop") })
+        );
+        assert!(futures_util::poll!(&mut local).is_pending());
+        let reply = drain.stop_action("app").err().unwrap();
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::Stopping
+        );
+
+        finish.send(()).unwrap();
+        stop.await.unwrap();
+        let mut retry = drain
+            .stop_action("app")
+            .expect("operator can retry native cleanup");
+        retry
+            .stop(
+                |_| async { Ok(stop_reply(v2::WorkloadState::Stopping)) },
+                |_| async { Ok(status_reply(v2::WorkloadState::NotFound)) },
+            )
             .await
             .unwrap();
+        local.await.unwrap();
+        drain.wait_for_operator_stops().await.unwrap();
+        let reply = drain.stop_action("app").err().unwrap();
         assert_eq!(
-            status.workload_status.workload_state,
-            WorkloadState::NotFound
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::NotFound
         );
-        assert!(drain.admit("service", true).is_err());
-        assert!(drain.admit("new-http", false).is_err());
-        // Local teardown completed, but a reply to the operator is still due.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::select! {
-            biased;
-            result = &mut stopping => panic!("local stop must not stand in for an operator reply: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        drain.stopped("service");
-        tokio::select! {
-            biased;
-            result = &mut stopping => panic!("operator has not stopped the component: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        assert!(drain.defer_component_stop("service").is_none());
-        assert!(drain.defer_component_stop("unknown").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_teardown_retains_ownership_and_accepts_operator_stops() {
+        let drain = WorkloadDrain::default();
+        let starting = drain.start(Arc::from("app")).unwrap();
+        drain.begin_drain();
+        assert!(drain.start(Arc::from("new-app")).is_err());
+        let finish = tokio::sync::Notify::new();
+        let mut local = std::pin::pin!(drain.stop_residents(async |_| {
+            finish.notified().await;
+            Ok(())
+        }));
+        assert!(futures_util::poll!(&mut local).is_pending());
+        drop(starting);
+        assert!(futures_util::poll!(&mut local).is_pending());
+
         for _ in 0..2 {
-            let response = drain.defer_component_stop("http").unwrap();
+            let response = drain
+                .stop_action("app")
+                .err()
+                .expect("local drain owns the stop");
             let status = response.workload_status.unwrap();
-            assert_eq!(status.workload_id, "http");
+            assert_eq!(status.workload_id, "app");
             assert_eq!(status.workload_state(), v2::WorkloadState::Stopping);
         }
-        stopping.await.unwrap();
-
-        let (finished, in_flight) = tokio::sync::oneshot::channel();
-        let teardown = drain.stop_components(&host, async { in_flight.await.unwrap() });
-        tokio::pin!(teardown);
-        tokio::select! {
-            biased;
-            result = &mut teardown => panic!("HTTP has not drained: {result:?}"),
-            () = tokio::task::yield_now() => {}
-        }
-        let status = host
-            .workload_status(WorkloadStatusRequest {
-                workload_id: "http".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            status.workload_status.workload_state,
-            WorkloadState::Running
-        );
-        finished.send(()).unwrap();
-        teardown.await.unwrap();
-        let status = host
-            .workload_status(WorkloadStatusRequest {
-                workload_id: "http".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            status.workload_status.workload_state,
-            WorkloadState::NotFound
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn drain_ends_at_its_bound_when_operator_stop_never_arrives() {
-        for (workload, service) in [("service", true), ("http", false)] {
-            let host = Host::builder().build().unwrap();
-            let drain = WorkloadDrain::default();
-            drain.admit(workload, service).unwrap();
-            let started = tokio::time::Instant::now();
-            let _error = drain
-                .stop(&host, Duration::from_secs(1))
-                .await
-                .expect_err("no operator stop arrived");
-            assert_eq!(started.elapsed(), Duration::from_secs(1));
-            assert!(drain.admit(workload, service).is_err());
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn already_stopped_workloads_need_no_operator_reply() {
-        let host = Host::builder().build().unwrap();
-        let drain = WorkloadDrain::default();
-        drain.admit("service", true).unwrap();
-        drain.stopped("service");
-        drain.admit("http", false).unwrap();
-        drain.stopped("http");
-        let started = tokio::time::Instant::now();
-        drain.stop(&host, Duration::from_secs(1)).await.unwrap();
-        assert_eq!(started.elapsed(), Duration::ZERO);
+        drain.wait_for_operator_stops().await.unwrap();
+        finish.notify_one();
+        local.await.unwrap();
     }
 }

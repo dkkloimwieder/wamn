@@ -1304,26 +1304,30 @@ Generated operation components remain the primitive UI. Composite screens may be
 
 ## Process lifecycle
 
-Host readiness requires a real native command-loop beat.
+The host goes ready after it attaches native control.
 Each release has its own queue worker and explicit executor scope. Queue liveness follows durable polls and successful lease renewals.
 No timer creates a synthetic beat.
 An absent first beat fails through the normal silence budget.
 
-The host drains readiness, stops new schedule and event admission, and starts native HTTP shutdown together.
-The same admission signal refuses further HTTP requests on existing connections.
-One shutdown signal stops HTTP admission. Every resident release then drains its pinned queue within the shared shutdown bound. Shared cleanup follows.
+On SIGTERM or SIGINT, the host goes unready and keeps serving HTTP for the drain delay.
+At drain start, the host refuses new workload starts, schedule ticks, NATS deliveries, and lease recovery.
+NATS keeps unadmitted events for redelivery. The host defers operator stops for resident workloads.
+At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
+The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
+After refusal, the edge closes idle upstream connections within about one renewal period (three seconds by default) plus its cleanup interval.
+At the start of drain, the host closes idle PostgreSQL connections for both logins in every project.
+Active connections close when their work ends. Requests can acquire fresh connections during drain.
 Ingress failure, probe failure, or command-task failure follows the failure cleanup path.
 The process bounds plugin coordination, auxiliary task cleanup, telemetry flush, and final runtime shutdown.
 Cleanup timeout remains an error and can leave plugin cleanup incomplete.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
 The platform edge closes each upstream connection after its response, so the next request selects a current Service endpoint.
-Connection drain can therefore consume the shutdown budget even after admitted responses finish.
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
-On SIGTERM or SIGINT, the host sets one deadline for ingress shutdown and native cleanup.
-The budget is `drain_bound_seconds` minus two seconds, with a minimum of zero seconds.
+The host sets one deadline for the drain delay, ingress shutdown, and native cleanup.
+The budget is `drain_bound_seconds` minus two seconds. The drain bound must be at least the drain delay plus ten seconds.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
 The run store refuses a transition of the old generation with `lease-lost`.

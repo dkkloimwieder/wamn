@@ -77,6 +77,10 @@ data:
 {{- $stock := index .Subcharts "runtime-operator" }}
 {{- $stockValues := deepCopy $stock.Values }}
 {{- $runtime := $stockValues.runtime }}
+{{- $minimumDrain := add ($runtime.drainDelaySeconds | default 5) 10 }}
+{{- if lt (int64 $drain) $minimumDrain }}
+{{- fail (printf "drain_bound_seconds is %v, but its minimum is %v seconds" $drain $minimumDrain) }}
+{{- end }}
 {{- $_ := set $runtime.image "registry" "" }}
 {{- $image := required "Set image to the tagged, pinned host image." .Values.image }}
 {{- $tag := regexFind ":[^/:@]+@sha256:[a-f0-9]{64}$" $image }}

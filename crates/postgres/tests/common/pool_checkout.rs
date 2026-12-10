@@ -5,7 +5,10 @@ use sqlx::PgPool;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_test_infrastructure::containers::Postgres;
 
-use crate::{WamnPostgres, pool::ResolvedCredential};
+use crate::{
+    WamnPostgres,
+    pool::{ResolvedCredential, StaticCredentialProvider},
+};
 
 pub(super) const STATEMENT_TIMEOUT_MS: u32 = 2345;
 
@@ -21,7 +24,10 @@ pub(super) async fn build_test_pool(
         wait_timeout_ms: 5000,
         statement_timeout_ms: STATEMENT_TIMEOUT_MS,
     };
-    WamnPostgres::build_pool(&credential, class, ping_idle_time).await
+    WamnPostgres::with_provider(std::sync::Arc::new(StaticCredentialProvider::default()))
+        .build_pool(&credential, class, ping_idle_time)
+        .await
+        .map(|pool| pool.pool)
 }
 
 pub(super) async fn terminate_idle_backend(
