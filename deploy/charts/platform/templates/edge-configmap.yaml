@@ -6,10 +6,15 @@
 {{- $bucket = printf "gs://%s" $buckets.web -}}
 {{- end -}}
 {{- $passwordUrl := printf "%s:%d" .Values.global.identityIssuer (int .Values.identity.passwordPort) -}}
+{{- $renewal := int .Values.edge.upstreamConnectionRenewalSeconds -}}
+{{- /* The environment chart requires at least five seconds of host drain delay. */ -}}
+{{- if or (lt $renewal 1) (ge $renewal 5) -}}
+{{- fail "edge.upstreamConnectionRenewalSeconds must be positive and below the minimum host drain delay of 5 seconds." -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: wamn-edge
   namespace: hosts
 data:
-  web.json: {{ dict "bucket" $bucket "identity_password_url" $passwordUrl "platform_domain" .Values.platformDomain "trusted_proxy_hops" .Values.edge.trustedProxyHops | toJson | quote }}
+  web.json: {{ dict "bucket" $bucket "identity_password_url" $passwordUrl "platform_domain" .Values.platformDomain "trusted_proxy_hops" .Values.edge.trustedProxyHops "upstream_connection_renewal_seconds" $renewal | toJson | quote }}

@@ -294,6 +294,7 @@ identity:
 edge:
   image: ""
   trustedProxyHops: 1
+  upstreamConnectionRenewalSeconds: 3
   resources:
     requests:
       cpu: 50m

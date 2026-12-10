@@ -77,6 +77,9 @@ data:
 {{- $stock := index .Subcharts "runtime-operator" }}
 {{- $stockValues := deepCopy $stock.Values }}
 {{- $runtime := $stockValues.runtime }}
+{{- if lt (int $runtime.drainDelaySeconds) 5 }}
+{{- fail "runtime-operator.runtime.drainDelaySeconds must be at least 5 seconds for the platform edge." }}
+{{- end }}
 {{- $_ := set $runtime.image "registry" "" }}
 {{- $image := required "Set image to the tagged, pinned host image." .Values.image }}
 {{- $tag := regexFind ":[^/:@]+@sha256:[a-f0-9]{64}$" $image }}

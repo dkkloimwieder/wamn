@@ -1,18 +1,17 @@
 //! Trace the HTTP exchange while preserving the streaming response.
 
-use std::future::poll_fn;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response};
-use hyper_util::client::legacy::connect::capture_connection;
 use opentelemetry::propagation::Injector;
 use tracing::{Instrument as _, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
+use crate::upstream::Lease;
 use crate::{Proxy, ProxyBody};
 
 impl Proxy {
@@ -20,7 +19,7 @@ impl Proxy {
         &self,
         mut request: Request<ProxyBody>,
         upstream: &'static str,
-    ) -> Result<Response<ResponseBody>, hyper_util::client::legacy::Error> {
+    ) -> anyhow::Result<Response<ResponseBody>> {
         let forward = Span::current();
         let context = forward.context();
         let headers = request.headers_mut();
@@ -31,40 +30,16 @@ impl Proxy {
         });
 
         let outbound = tracing::info_span!("wamn.edge.outbound", upstream);
-        if outbound.is_disabled() {
-            return self.client.request(request).await.map(|response| {
-                response.map(|body| ResponseBody {
-                    body,
-                    transfer: None,
-                })
-            });
-        }
-
+        let trace_body = !outbound.is_disabled();
         async {
-            let connection = capture_connection(&mut request);
-            let mut response = pin!(self.client.request(request));
-            let mut connecting = Some(tracing::info_span!("wamn.edge.connect"));
-            let mut first_byte = None;
-            let response = poll_fn(|cx| {
-                let result = response.as_mut().poll(cx);
-                // Hyper publishes the selected connection as part of polling
-                // the request, before it starts to send it on that connection.
-                if connecting.is_some() && connection.connection_metadata().is_some() {
-                    drop(connecting.take());
-                    first_byte = Some(tracing::info_span!("wamn.edge.first_byte"));
-                }
-                result
-            })
-            .await;
-            drop(first_byte);
-            drop(connecting);
-            Ok(response?.map(|body| ResponseBody {
-                transfer: (!body.is_end_stream()).then(|| BodyTrace {
+            let (response, lease) = self.request(request).await?;
+            Ok(response.map(|body| {
+                let transfer = (!body.is_end_stream() && trace_body).then(|| BodyTrace {
                     forward,
                     outbound: Span::current(),
                     transfer: tracing::info_span!("wamn.edge.body"),
-                }),
-                body,
+                });
+                ResponseBody::new(body, lease, transfer)
             }))
         }
         .instrument(outbound)
@@ -84,7 +59,24 @@ impl Injector for TraceHeaders<'_> {
 
 pub(super) struct ResponseBody {
     body: Incoming,
+    lease: Option<Lease>,
     transfer: Option<BodyTrace>,
+}
+
+impl ResponseBody {
+    fn new(body: Incoming, lease: Lease, transfer: Option<BodyTrace>) -> Self {
+        let lease = if body.is_end_stream() {
+            lease.reuse();
+            None
+        } else {
+            Some(lease)
+        };
+        Self {
+            body,
+            lease,
+            transfer,
+        }
+    }
 }
 
 struct BodyTrace {
@@ -110,7 +102,16 @@ impl Body for ResponseBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if self.body.is_end_stream() || matches!(&frame, Poll::Ready(None | Some(Err(_)))) {
+        if matches!(&frame, Poll::Ready(Some(Err(_)))) {
+            drop(self.lease.take());
+            drop(self.transfer.take());
+        } else if self.body.is_end_stream()
+            || matches!(&frame, Poll::Ready(None))
+            || matches!(&frame, Poll::Ready(Some(Ok(frame))) if frame.is_trailers())
+        {
+            if let Some(lease) = self.lease.take() {
+                lease.reuse();
+            }
             drop(self.transfer.take());
         }
         frame
@@ -169,9 +170,13 @@ mod tests {
                     .await?;
                 Ok::<_, anyhow::Error>(())
             });
-            let proxy = crate::proxy(include_bytes!("fixtures/rollout-ca.pem"))?;
+            let proxy = crate::proxy(
+                include_bytes!("fixtures/rollout-ca.pem"),
+                Duration::from_secs(3),
+            )?;
             let request = Request::builder()
                 .uri(format!("http://{address}/"))
+                .header(hyper::header::HOST, address.to_string())
                 .header("traceparent", "invalid incoming header")
                 .body(
                     Empty::<Bytes>::new()

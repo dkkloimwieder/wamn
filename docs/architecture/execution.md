@@ -1317,8 +1317,12 @@ The process bounds plugin coordination, auxiliary task cleanup, telemetry flush,
 Cleanup timeout remains an error and can leave plugin cleanup incomplete.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
-The platform edge closes each upstream connection after its response, so the next request selects a current Service endpoint.
-Connection drain can therefore consume the shutdown budget even after admitted responses finish.
+The platform edge reuses connections to the host, control, and identity for up to the configured renewal time.
+The default is three seconds from the dial. At that age, the edge stops assigning new requests to the connection. Requests already in progress can finish.
+An edge that dials just before the Service withdraws a draining host can still send requests until the connection reaches its renewal age.
+Endpoint withdrawal must reach every edge node early enough that withdrawal time plus renewal time fits within the host drain delay.
+The defaults allow two seconds for withdrawal.
+If a kept connection closes, the edge retries a request only if Hyper still holds the whole unsent request.
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
