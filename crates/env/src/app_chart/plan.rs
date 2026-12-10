@@ -21,7 +21,7 @@ const NATS_VERSION: &str = "0.1.3";
 
 const HTTP_SUFFIX: &str = "http";
 
-/// The route WorkloadDeployment and its Service share the name `<release>-http`.
+/// The route WorkloadDaemonSet and its Service share the name `<release>-http`.
 pub fn workload_name(release_name: &str) -> String {
     wamn_registry::name::resource_suffix(release_name, HTTP_SUFFIX)
 }

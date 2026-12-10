@@ -68,8 +68,8 @@ The request cannot select an image, command, credential, namespace, or chart pat
 Deploy resolves the package, its dependencies, and their bindings under the lifecycle lock.
 It reads the manifest of each application and integration image and of the ingress and workflow images pinned in the chart.
 After those reads and the workflow checks pass, deploy applies SQL and upgrades the application.
-Control reads the current package digest and content revision from the WorkloadDeployment.
-The rollback worker reads the target package digest and application configuration from the WorkloadDeployment in the saved Helm manifest.
+Control reads the current package digest and content revision from the WorkloadDaemonSet.
+The rollback worker reads the target package digest and application configuration from the WorkloadDaemonSet in the saved Helm manifest.
 Job status is visible only through the authorized target and operation annotations.
 Control writes command starts and dispatch refusals or failures to `provisioning.platform_event`. Workers use the apply login to write the result of a command they run.
 
@@ -132,8 +132,8 @@ The `env.configure` Job calls the same refresh code for NATS, projects, and the 
 Pass `env` as a JSON string in the query. Control reads the environment in the org that it serves.
 The response contains an array with one outcome.
 The successful outcome's `value` contains the same environment object that `env.configure` accepts in `document`.
-It contains `org`, `env`, `target`, `prod`, `disposable`, `readiness_budget_seconds`, `drain_bound_seconds`, `revocation_seconds`, `guest_pool_size`, and `projects`.
-The default `guest_pool_size` is 16 connections per host replica to each project database.
+It contains `org`, `env`, `target`, `prod`, `disposable`, `readiness_budget_seconds`, `drain_bound_seconds`, `revocation_seconds`, `host_pods`, `guest_pool_size`, and `projects`.
+The default `host_pods` is 1. The default `guest_pool_size` is 16 connections per host pod to each project database.
 It also contains `connections` if the environment has connection pins.
 Each project contains `name`, `database`, `schema`, and `apps`. The `apps` map lists active applications.
 

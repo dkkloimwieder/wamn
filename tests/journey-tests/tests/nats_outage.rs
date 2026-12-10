@@ -200,19 +200,19 @@ common::journey! {
         env.deploy(&fixture(), SECOND).await?;
         until(
             HOST_DEADLINE,
-            "the WorkloadDeployment applied after the outage is Ready",
+            "the WorkloadDaemonSet applied after the outage is Ready",
             || async {
-                let deployments = app_objects(
+                let workloads = app_objects(
                     env,
-                    "WorkloadDeployment",
-                    "workloaddeployments",
+                    "WorkloadDaemonSet",
+                    "workloaddaemonsets",
                     SECOND,
                 )
                 .await?;
-                Ok((!deployments.is_empty()
-                    && deployments
+                Ok((!workloads.is_empty()
+                    && workloads
                         .iter()
-                        .all(|deployment| condition(deployment, "Ready") == Some("True")))
+                        .all(|workload| condition(workload, "Ready") == Some("True")))
                 .then_some(()))
             },
         )

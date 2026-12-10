@@ -31,8 +31,10 @@ rules:
   - {apiGroups: [barmancloud.cnpg.io], resources: [objectstores], verbs: {{ $manage }}}
   - {apiGroups: [cert-manager.io], resources: [certificates, issuers], verbs: {{ $manage }}}
   - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: {{ $manage }}}
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddaemonsets], verbs: {{ $manage }}}
+  # Only for the move to WorkloadDaemonSet: the first upgrade deletes the old WorkloadDeployment,
+  # and a rollback of that upgrade creates it again. Bead wamn-il8am removes this rule.
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: {{ $manage }}}
-  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloadreplicasets], verbs: [get]}
   - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list]}
 ---
 {{ include "wamn-env-boundary.roleBinding" (dict "name" $worker "namespace" $namespace "account" $worker "accountNamespace" $namespace) }}
@@ -56,7 +58,7 @@ rules:
   - {apiGroups: [""], resources: [pods/log], verbs: [get]}
   - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
   - {apiGroups: [apps], resources: [deployments], verbs: [get, list, watch]}
-  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: [get, list, watch]}
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddaemonsets], verbs: [get, list, watch]}
 ---
 {{ include "wamn-env-boundary.roleBinding" (dict "name" "wamn-control-operations" "namespace" $namespace "account" .Values.controlAccount "accountNamespace" .Values.org) }}
 ---

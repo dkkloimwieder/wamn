@@ -6,23 +6,24 @@ Each application release has one route workload. Its ingress configuration comes
 The HTTP Service publishes the app and project names, release digest, and optional browser pin in the `wamn.dev/web-release` annotation.
 The workload uses the HTTP Service DNS name as its Host binding.
 
-Each application release records its top package OCI digest in the WorkloadDeployment annotation `wamn.package-digest`.
+Each application release records its top package OCI digest in the WorkloadDaemonSet annotation `wamn.package-digest`.
 The annotation `wamn.release-revision` records the revision that rendered the live content.
-The workload template includes the content revision so that the operator selects a replica set for that revision.
+The WorkloadDaemonSet runs one instance of the application on each host pod.
+The operator compares only the template spec, so the route component configuration includes the content revision. Each release then replaces every instance.
 When Helm rolls back to a revision, it restores the saved manifest and its annotations.
 Status reports the content revision from the restored annotation.
 If revision 3 restored revision 1, a rollback to revision 3 makes status report revision 1.
 
 Without `--revision`, the worker selects the revision immediately before the latest Helm revision.
 The selected revision can be a rollback entry.
-The worker reads the package digest and `wamn.app` configuration from the WorkloadDeployment in the saved manifest.
+The worker reads the package digest and `wamn.app` configuration from the WorkloadDaemonSet in the saved manifest.
 It uses that configuration to check enabled workflows before it runs Helm rollback.
 Application upgrades and rollbacks use `--wait=watcher`. The environment worker Role grants `list` and `watch` on the non-Secret resources the watcher observes.
 Application upgrades also use `--rollback-on-failure`. Automatic and manual rollback both keep committed SQL migrations.
 A revision selected for explicit rollback must include a mounted app route on its HTTP Service.
 
-After Helm reports success, each WorkloadDeployment must report Ready. Its current replica set must carry the selected package digest and content revision.
-The replica set must also report Ready for its own generation. The worker Role grants `get` on WorkloadReplicaSets for this check.
+After Helm reports success, each WorkloadDaemonSet template must carry the selected package digest and content revision.
+The WorkloadDaemonSet must report Ready for its own generation, and every desired host must have a ready instance of that template and no older instance.
 If the check fails after an upgrade, the worker rolls back to the previous Helm revision. It checks the restored release before reporting the rollback.
 If the check fails after a first install, the worker uninstalls the release and reports the failure.
 

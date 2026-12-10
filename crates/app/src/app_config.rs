@@ -30,7 +30,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AppComponent {
-    /// The sibling component name in the WorkloadDeployment.
+    /// The sibling component name in the WorkloadDaemonSet.
     pub name: String,
     pub package: wamn_package::PackageName,
     pub digest: wamn_digest::Digest,
@@ -47,7 +47,7 @@ pub struct AppComponent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AppOperation {
-    /// The sibling component name used for dispatch in the WorkloadDeployment.
+    /// The sibling component name used for dispatch in the WorkloadDaemonSet.
     pub component: String,
     pub public: bool,
     pub host_transaction: bool,

@@ -411,13 +411,14 @@ pub(crate) async fn write_env(
     readiness_budget_seconds: i32,
     drain_bound_seconds: i32,
     revocation_seconds: u32,
-    guest_pool_size: i32,
+    capacity: crate::platform_env::HostCapacity,
 ) -> Result<(), sqlx::Error> {
     let revocation_seconds = i32::try_from(revocation_seconds)
         .map_err(|source| sqlx::Error::Encode(Box::new(source)))?;
     sqlx::query_scalar(
         "UPDATE registry.env
-         SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5, guest_pool_size=$6
+         SET readiness_budget_seconds=$3, drain_bound_seconds=$4, revocation_seconds=$5,
+             host_pods=$6, guest_pool_size=$7
          WHERE org=$1 AND env=$2 RETURNING 1",
     )
     .bind(org.as_str())
@@ -425,7 +426,8 @@ pub(crate) async fn write_env(
     .bind(readiness_budget_seconds)
     .bind(drain_bound_seconds)
     .bind(revocation_seconds)
-    .bind(guest_pool_size)
+    .bind(capacity.host_pods)
+    .bind(capacity.guest_pool_size)
     .fetch_one(&mut *connection)
     .await
     .map(|_: i32| ())
@@ -515,7 +517,10 @@ mod tests {
             stored.0,
             stored.1,
             stored.2,
-            document.guest_pool_size,
+            crate::platform_env::HostCapacity {
+                host_pods: 1,
+                guest_pool_size: document.guest_pool_size,
+            },
         )
         .await?;
         assert!(write(&mut transaction, &document.configuration()).await?);

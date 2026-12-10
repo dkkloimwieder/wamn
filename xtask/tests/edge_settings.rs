@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use wamn_env::env::ensure::host_values;
+use wamn_env::platform_env::HostCapacity;
 use wamn_registry::{configuration::HOST_HTTP_PORT, name};
 use wamn_test_infrastructure::containers::{PLATFORM_CHART, render_platform_with};
 use wamn_test_infrastructure::helm::template;
@@ -21,7 +22,10 @@ fn edge_renewal_is_below_the_host_drain_delay() -> anyhow::Result<()> {
         &namespace,
         &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
         30,
-        32,
+        HostCapacity {
+            host_pods: 1,
+            guest_pool_size: 32,
+        },
         json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}})
             .as_object()
             .context("test projects")?,

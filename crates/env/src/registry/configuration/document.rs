@@ -37,6 +37,7 @@ struct StoredEnvironment {
     readiness_budget_seconds: i32,
     drain_bound_seconds: i32,
     revocation_seconds: i32,
+    host_pods: Option<i32>,
     guest_pool_size: Option<i32>,
     connections: Json<BTreeMap<String, Integration>>,
     projects: Json<Vec<StoredProject>>,
@@ -60,7 +61,7 @@ async fn read_applied_environment(
     sqlx::query_as::<_, StoredEnvironment>(
         "SELECT t.name AS target,
                 ARRAY(SELECT name FROM registry.target WHERE $3 AND e.target_id IS NULL AND active LIMIT 2) AS active_targets,
-                e.prod, e.disposable, e.readiness_budget_seconds, e.drain_bound_seconds, e.revocation_seconds, e.guest_pool_size,
+                e.prod, e.disposable, e.readiness_budget_seconds, e.drain_bound_seconds, e.revocation_seconds, e.host_pods, e.guest_pool_size,
                 COALESCE((SELECT jsonb_object_agg(name, jsonb_build_object('version', version))
                     FROM registry.env_integration WHERE $3 AND org=e.org AND env=e.env), '{}') AS connections,
                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
@@ -138,6 +139,9 @@ pub async fn read_document(
             .revocation_seconds
             .try_into()
             .context("read revocation_seconds")?,
+        host_pods: row
+            .host_pods
+            .unwrap_or_else(crate::platform_env::default_host_pods),
         guest_pool_size: row
             .guest_pool_size
             .unwrap_or_else(wamn_postgres::default_guest_pool_size),

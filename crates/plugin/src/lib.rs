@@ -107,7 +107,7 @@ use bindings::wamn::postgres::types::{PgError, SqlValue};
 pub const WAMN_POSTGRES_ID: &str = "wamn-postgres";
 
 /// Per-workload config key carrying the project identity (plumbed end-to-end
-/// from the WorkloadDeployment CRD's `localResources.config`, i.e. set by the
+/// from the WorkloadDaemonSet template's `localResources.config`, i.e. set by the
 /// platform, not the guest).
 pub const PROJECT_ENV_KEY_CONFIG_KEY: &str = "wamn.project_env_key";
 

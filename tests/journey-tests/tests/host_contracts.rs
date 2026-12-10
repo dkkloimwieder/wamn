@@ -322,17 +322,17 @@ common::journey! {
             created.get("value").is_some(),
             "the create commits: {created}"
         );
-        let deployments = || {
+        let workloads = || {
             app_objects(
                 env,
-                "WorkloadDeployment",
-                "workloaddeployments",
+                "WorkloadDaemonSet",
+                "workloaddaemonsets",
                 FIXTURE,
             )
         };
         ensure!(
-            !deployments().await?.is_empty(),
-            "{FIXTURE} has no WorkloadDeployment"
+            !workloads().await?.is_empty(),
+            "{FIXTURE} has no WorkloadDaemonSet"
         );
 
         reapply(env, |file| {
@@ -341,8 +341,8 @@ common::journey! {
         .await?;
         until(
             RUNTIME_DEADLINE,
-            "the WorkloadDeployments of the unlisted application go",
-            || async { Ok(deployments().await?.is_empty().then_some(())) },
+            "the WorkloadDaemonSets of the unlisted application go",
+            || async { Ok(workloads().await?.is_empty().then_some(())) },
         )
         .await?;
         let routes = &app.routes;

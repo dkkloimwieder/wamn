@@ -21,8 +21,7 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
     let image = "example.invalid/wamn-host:test";
     let mut values = wamn_env::platform_env::database_values(
         &owner,
-        wamn_env::platform_env::HOST_REPLICAS,
-        wamn_postgres::default_guest_pool_size(),
+        wamn_env::platform_env::HostCapacity::default(),
         &serde_json::from_value(json!({
             "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "10Gi",
             "backup": {"cadence": "0 0 0 * * *", "retention": "1d"},

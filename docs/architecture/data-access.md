@@ -408,6 +408,7 @@ The host then reports `outcome-unknown`, and the claim stays open, as an [unfini
 Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.
 The key is the input field that the route's `idempotency` names: `idempotency_key` for a create, and `value.idempotency_key` for a command item.
 An update, a delete, and any other route without a key field key each item by its `request_id`.
+Every host pod of an environment claims keys in the same project database. So a repeated key that reaches another host pod gets the answer that the first pod gives: the stored result, or the state of the open claim.
 
 The concrete operation owner handles claims for each create, update, delete and command.
 The PostgreSQL owner serves HTTP calls and workflow nodes. The edge owns its SQLx SQLite claims.

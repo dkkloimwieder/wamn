@@ -466,7 +466,7 @@ NATS uses debug logging on kind. Identity logs the account public key and the cl
 
 If the journey, capture, or cleanup fails, the suite also records pod logs and Kubernetes events.
 It includes the previous logs of restarted containers.
-It also records WorkloadDeployment, WorkloadReplicaSet and CloudNativePG Cluster status.
+It also records WorkloadDaemonSet, Workload and CloudNativePG Cluster status.
 The capture covers the org, environment and project namespaces, plus `platform` and `kube-system`.
 Helm history contains revision, time, state, chart and app version.
 Helm status contains release name, namespace, revision, state and deployment times.

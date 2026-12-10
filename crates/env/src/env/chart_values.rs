@@ -29,7 +29,7 @@ pub(super) fn project_values<'a>(
     instance: &InstanceSuffix,
     connection: &ConnectionConfig,
     applied: &AppliedProjectSettings,
-    guest_pool_size: i32,
+    capacity: crate::platform_env::HostCapacity,
     apps: impl Iterator<Item = &'a AppName>,
 ) -> anyhow::Result<Value> {
     let image = platform
@@ -42,7 +42,7 @@ pub(super) fn project_values<'a>(
         instance,
         connection,
         applied,
-        guest_pool_size,
+        capacity,
         apps,
         &ReaderChart {
             image,
@@ -59,15 +59,14 @@ fn render_project_values<'a>(
     instance: &InstanceSuffix,
     connection: &ConnectionConfig,
     applied: &AppliedProjectSettings,
-    guest_pool_size: i32,
+    capacity: crate::platform_env::HostCapacity,
     apps: impl Iterator<Item = &'a AppName>,
     reader: &ReaderChart<'_>,
     node_roles: bool,
 ) -> anyhow::Result<Value> {
     let mut values = database_values(
         connection,
-        crate::platform_env::HOST_REPLICAS,
-        guest_pool_size,
+        capacity,
         &applied.database,
         &applied.postgres,
         node_roles,

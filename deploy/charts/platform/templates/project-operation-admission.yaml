@@ -9,7 +9,8 @@ spec:
       - apiGroups: [runtime.wasmcloud.dev]
         apiVersions: [v1alpha1]
         operations: [CREATE, UPDATE]
-        resources: [workloaddeployments]
+        # WorkloadDeployment only until releases move to WorkloadDaemonSet (bead wamn-il8am).
+        resources: [workloaddaemonsets, workloaddeployments]
         scope: Namespaced
       - apiGroups: [""]
         apiVersions: [v1]

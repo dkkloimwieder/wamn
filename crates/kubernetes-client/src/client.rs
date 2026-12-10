@@ -339,14 +339,18 @@ pub fn resource(
     Api::namespaced_with(client, namespace, &resource)
 }
 
+/// The object type of an application workload in a Helm manifest.
+pub const WORKLOAD_KIND: &str = "WorkloadDaemonSet";
+
+/// The application workloads: one WorkloadDaemonSet for each application release.
 pub fn workloads(client: Client, namespace: &str) -> Api<DynamicObject> {
     resource(
         client,
         namespace,
         "runtime.wasmcloud.dev",
         "v1alpha1",
-        "WorkloadDeployment",
-        "workloaddeployments",
+        WORKLOAD_KIND,
+        "workloaddaemonsets",
     )
 }
 

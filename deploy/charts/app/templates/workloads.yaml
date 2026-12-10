@@ -5,7 +5,7 @@
 {{- $config := required "route.config is required" .Values.route.config }}
 ---
 apiVersion: runtime.wasmcloud.dev/v1alpha1
-kind: WorkloadDeployment
+kind: WorkloadDaemonSet
 metadata:
   name: {{ $service }}
   namespace: {{ $namespace | quote }}
@@ -14,10 +14,12 @@ metadata:
     wamn.package-digest: {{ .Values.release.manifestDigest | quote }}
     wamn.release-revision: {{ $revision }}
 spec:
-  replicas: 1
+  # Every host pod of the environment runs one instance of the application.
+  replicasPerHost: 1
   template:
     annotations:
       {{- include "app.annotations" . | nindent 6 }}
+      wamn.package-digest: {{ .Values.release.manifestDigest | quote }}
       wamn.release-revision: {{ $revision }}
       wamn.project_env_key: {{ required "route.config.wamn.project_env_key is required" (index $config "wamn.project_env_key") | quote }}
     spec:
@@ -67,6 +69,8 @@ spec:
             allowedIpNameLookups: []
             config:
               {{- toYaml $config | nindent 14 }}
+              # The operator compares only the template spec. The revision makes each release replace every instance.
+              wamn.release-revision: {{ $revision }}
         {{- range .Values.components }}
         - name: {{ .name | quote }}
           image: {{ .image | quote }}
