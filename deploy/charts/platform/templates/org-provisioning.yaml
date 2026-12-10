@@ -32,6 +32,9 @@ data:
   {{- if .Values.nodeRoles }}
   nodeRoles: "true"
   {{- end }}
+  {{- with .Values.hostCoreInstances }}
+  hostCoreInstances: {{ . | quote }}
+  {{- end }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}
   postgresBackup: {{ . | toJson | quote }}

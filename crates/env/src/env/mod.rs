@@ -61,6 +61,8 @@ pub struct Platform {
     pub workload_network: WorkloadNetwork,
     /// Whether project databases and environment hosts run on the nodes of their role.
     pub node_roles: bool,
+    /// Core instances that each host pod admits at once. None keeps the host default.
+    pub host_core_instances: Option<NonZeroU32>,
     /// Origin and egress destinations for the platform object store, if configured.
     pub object_store: Option<serde_json::Value>,
     /// Settings passed to the host chart.

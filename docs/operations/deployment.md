@@ -597,6 +597,19 @@ The refresh renders the host and project releases again. An environment with no 
 If the bundle did not change, the rollout skips the environment. To apply the value there, run `wamn env create --env <file>` for that environment again.
 An environment apply is not needed.
 
+### Host core instances
+
+The platform value `hostCoreInstances` sets how many core instances each environment host pod admits at once. The host renders it as `--core-instances`.
+The default is null, and the host keeps its own default of 512. A request holds the core instances of the ingress component and of the application component that serves it. When the pool is full, the host refuses the next instantiation.
+A core instance is a counter in the pool and reserves no memory. The linear memories, stacks and tables of the components hold the memory, and the host's guest memory budget bounds them.
+
+```yaml
+hostCoreInstances: 768
+```
+
+The platform chart writes `hostCoreInstances` to `wamn-org-inputs`. The org install copies it to the control and worker settings as `host_core_instances`. Control and the environment worker add it to the env chart values as `coreInstances`.
+Apply a change in the same way as `nodeRoles`.
+
 ## Sign in with the CLI
 
 Set `WAMN_CONTROL_URL` to `https://<org host>` for control commands.

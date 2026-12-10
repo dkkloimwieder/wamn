@@ -31,6 +31,12 @@
       "type": "boolean",
       "description": "Run project database instances and environment hosts on the nodes of their role. See docs/operations/deployment.md#node-roles."
     },
+    "hostCoreInstances": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "maximum": 4294967295,
+      "description": "Core instances that each environment host pod admits at once. Null keeps the host default. See docs/operations/deployment.md#host-core-instances."
+    },
     "envDefaultCpuMillicores": {
       "type": "integer",
       "minimum": 1,

@@ -9,6 +9,8 @@ objectStore: null
 # Run project database instances on nodes labeled and tainted wamn.dev/role=database,
 # and environment hosts on nodes labeled and tainted wamn.dev/role=host.
 nodeRoles: false
+# Core instances that each environment host pod admits at once. Null keeps the host default.
+hostCoreInstances: null
 # Populated by wamn platform deploy from the Kubernetes API Service and endpoints.
 apiServer: []
 global:

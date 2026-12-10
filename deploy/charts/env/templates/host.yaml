@@ -120,6 +120,9 @@ data:
         (printf "--data-nats-tls-ca=%s" $ca)
     )
 ) $placement }}
+{{- with .Values.coreInstances }}
+{{- $_ := set $group "extraArgs" (append $group.extraArgs (printf "--core-instances=%d" (int64 .))) }}
+{{- end }}
 {{- $_ := set $runtime "hostGroups" (list $group) }}
 {{- $_ := set $runtime "terminationGracePeriodSeconds" $drain }}
 {{- $_ := set $runtime.serviceAccount "name" (required "Set serviceAccount." .Values.serviceAccount) }}

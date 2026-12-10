@@ -78,6 +78,8 @@ pub struct Configuration {
     /// Whether project databases and environment hosts run on the nodes of their role.
     #[serde(default)]
     pub node_roles: bool,
+    /// Core instances that each environment host pod admits at once. None keeps the host default.
+    pub host_core_instances: Option<NonZeroU32>,
     /// Platform object store settings for environment host releases.
     pub object_store: Option<serde_json::Value>,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
@@ -158,6 +160,7 @@ impl Configuration {
             nats_members: self.nats_members,
             workload_network: self.workload_network.clone(),
             node_roles: self.node_roles,
+            host_core_instances: self.host_core_instances,
             object_store: self.object_store.clone(),
             host_tracing: tracing,
             oauth_encryption: self.oauth_encryption.clone(),
@@ -428,22 +431,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn node_roles_input_reaches_the_control_and_worker_settings() -> anyhow::Result<()> {
-        use serde_json::{Value, json};
-        use wamn_platform_install::{
-            env_install::chart_inputs,
-            org::{Provider, org_values},
-        };
-
+    /// The org inputs that the platform chart writes, without the optional ones.
+    fn platform_inputs() -> serde_json::Value {
         let digest = format!("sha256:{}", "a".repeat(64));
-        let (org, env) = ("acme".parse()?, "prod".parse()?);
-        let database = wamn_postgres::database::connection_for(
-            &wamn_registry::Triple::new("acme".parse()?, "prod".parse()?, "billing".parse()?),
-            &"abcd1234".parse()?,
-            "acme--prod",
-        );
-        let platform_inputs = json!({
+        serde_json::json!({
             "base": "wamn.example", "provider": "gcp", "registry": "registry.example/wamn",
             "controlImage": format!("registry.example/wamn-control:test@{digest}"),
             "appChart": format!("oci://registry.example/wamn/app@{digest}"),
@@ -457,7 +448,24 @@ mod tests {
             "applyTransactionDatabaseHost": "apply-transaction.platform.svc.cluster.local",
             "postgresImage": "registry.example/postgres:test",
             "identityIssuer": "https://identity.example", "natsUrl": "tls://nats.example:4222",
-        });
+        })
+    }
+
+    #[test]
+    fn node_roles_input_reaches_the_control_and_worker_settings() -> anyhow::Result<()> {
+        use serde_json::Value;
+        use wamn_platform_install::{
+            env_install::chart_inputs,
+            org::{Provider, org_values},
+        };
+
+        let (org, env) = ("acme".parse()?, "prod".parse()?);
+        let database = wamn_postgres::database::connection_for(
+            &wamn_registry::Triple::new("acme".parse()?, "prod".parse()?, "billing".parse()?),
+            &"abcd1234".parse()?,
+            "acme--prod",
+        );
+        let platform_inputs = platform_inputs();
         for (input, expected) in [
             (None, None),
             (Some("false"), None),
@@ -477,6 +485,41 @@ mod tests {
             worker["apply_database"]["username"] = "wamn_apply".into();
             let configuration: super::Configuration = serde_json::from_value(worker.take())?;
             assert_eq!(configuration.node_roles, expected == Some(true));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn host_core_instances_input_reaches_the_control_and_worker_settings() -> anyhow::Result<()> {
+        use wamn_platform_install::{
+            env_install::chart_inputs,
+            org::{Provider, org_values},
+        };
+
+        let (org, env) = ("acme".parse()?, "prod".parse()?);
+        let database = wamn_postgres::database::connection_for(
+            &wamn_registry::Triple::new("acme".parse()?, "prod".parse()?, "billing".parse()?),
+            &"abcd1234".parse()?,
+            "acme--prod",
+        );
+        for expected in [None, super::NonZeroU32::new(768)] {
+            let mut inputs = platform_inputs();
+            if let Some(count) = expected {
+                inputs["hostCoreInstances"] = count.to_string().into();
+            }
+            let control = org_values(&inputs, Provider::Gcp, &database, &org, &[])?;
+            let mut worker = chart_inputs(&org, &env, &inputs, &database, &[])?;
+            let worker = &mut worker["workerSettings"];
+            // The env SQL Job adds the apply login before the worker reads its settings.
+            worker["apply_database"]["username"] = "wamn_apply".into();
+            let configuration: super::Configuration = serde_json::from_value(worker.take())?;
+            assert_eq!(configuration.host_core_instances, expected);
+            assert_eq!(
+                control["control"]["configuration"]
+                    .get("host_core_instances")
+                    .and_then(serde_json::Value::as_u64),
+                expected.map(|count| u64::from(count.get()))
+            );
         }
         Ok(())
     }

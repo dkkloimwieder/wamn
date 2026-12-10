@@ -160,6 +160,7 @@ fn host_render(
         },
         object_store,
         false,
+        None,
     );
     Ok(json!({
         "chart": chart, "version": metadata["version"], "name": host,

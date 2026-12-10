@@ -305,6 +305,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
             },
             None,
             false,
+            None,
         )
     };
     let configure = render_host(configured_drain, guest_pool_size, &configured_projects);
@@ -354,6 +355,7 @@ fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
             },
             None,
             node_roles,
+            None,
         );
         let release = name::env_host_name(&org, &env);
         let objects = template_chart("env", &release, &namespace, &values)?;
@@ -363,6 +365,65 @@ fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
             Vec::new()
         };
         assert_eq!(node_placements(&objects), expected);
+    }
+    Ok(())
+}
+
+/// The platform's core instance setting reaches the host command, and an
+/// unset one leaves the host default.
+#[test]
+#[ignore = "requires: bin:helm"]
+fn core_instances_reach_the_host_command() -> anyhow::Result<()> {
+    let (org, env) = ("sample".parse()?, "dev".parse()?);
+    let namespace = name::env_key(&org, &env);
+    let projects =
+        json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}});
+    for core_instances in [None, std::num::NonZeroU32::new(768)] {
+        let values = host_values(
+            &org,
+            &env,
+            &namespace,
+            &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
+            30,
+            32,
+            projects.as_object().unwrap(),
+            "tls://nats.example",
+            "https://identity.example",
+            NonZeroU16::new(8080).unwrap(),
+            false,
+            false,
+            &[],
+            &Value::Null,
+            "workflow-inbox",
+            &wamn_platform_install::org::TraceSettings {
+                endpoint: "http://collector.example:4317".into(),
+                sampler: "always_on".into(),
+                sampling_ratio: "1".into(),
+            },
+            None,
+            false,
+            core_instances,
+        );
+        let release = name::env_host_name(&org, &env);
+        let objects = template_chart("env", &release, &namespace, &values)?;
+        let flags: Vec<&str> = objects
+            .iter()
+            .filter(|object| object["kind"] == "Deployment")
+            .flat_map(|deployment| {
+                deployment["spec"]["template"]["spec"]["containers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .flat_map(|container| container["args"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .filter(|arg| arg.starts_with("--core-instances"))
+            .collect();
+        let expected: Vec<String> = core_instances
+            .map(|count| format!("--core-instances={count}"))
+            .into_iter()
+            .collect();
+        assert_eq!(flags, expected);
     }
     Ok(())
 }

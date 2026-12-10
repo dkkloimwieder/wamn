@@ -221,6 +221,13 @@ pub fn org_values(
     if inputs.get("nodeRoles").is_some_and(|value| value == "true") {
         values["control"]["configuration"]["node_roles"] = true.into();
     }
+    // The platform chart writes hostCoreInstances only when it is set.
+    if inputs.get("hostCoreInstances").is_some() {
+        let core_instances: NonZeroU32 = field(inputs, "hostCoreInstances")?
+            .parse()
+            .context("decode hostCoreInstances from wamn-org-inputs")?;
+        values["control"]["configuration"]["host_core_instances"] = core_instances.get().into();
+    }
     Ok(values)
 }
 

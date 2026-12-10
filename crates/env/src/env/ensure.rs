@@ -161,6 +161,7 @@ pub(super) async fn render_host_values(
         &platform.host_tracing,
         platform.object_store.as_ref(),
         platform.node_roles,
+        platform.host_core_instances,
     ))
 }
 
@@ -214,6 +215,7 @@ pub fn host_values(
     tracing: &wamn_platform_install::org::TraceSettings,
     object_store: Option<&Value>,
     node_roles: bool,
+    core_instances: Option<std::num::NonZeroU32>,
 ) -> Value {
     let mut values = json!({
         "org":org,
@@ -249,6 +251,9 @@ pub fn host_values(
     }
     if node_roles {
         crate::node_role::place(&mut values["placement"], crate::node_role::NodeRole::Host);
+    }
+    if let Some(core_instances) = core_instances {
+        values["coreInstances"] = core_instances.get().into();
     }
     values
 }

@@ -439,6 +439,7 @@ async fn render(
         &wamn_platform_install::org::trace_settings(inputs)?,
         boundary["workerSettings"].get("object_store"),
         node_roles,
+        Option::<std::num::NonZeroU32>::deserialize(&control["host_core_instances"])?,
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
     rendered.push(
