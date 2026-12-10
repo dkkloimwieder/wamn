@@ -7423,7 +7423,6 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "wamn-app",

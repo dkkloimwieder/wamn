@@ -30,7 +30,9 @@ use transaction::Setup;
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
-use wamn_postgres::{GuestConnection, SessionIdentity, SqlError, WamnPostgres, prepare_identity};
+use wamn_postgres::{
+    BoundIdentity, GuestConnection, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
+};
 use wamn_registry::{ProjectEnvKey, ProjectId};
 use write_log::WriteLog;
 
@@ -114,7 +116,7 @@ pub(super) async fn begin(
 }
 
 async fn begin_on_connection(
-    mut connection: GuestConnection,
+    connection: GuestConnection,
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
@@ -130,19 +132,35 @@ async fn begin_on_connection(
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
+    begin_with_batch(
+        connection,
+        bound,
+        identity,
+        read,
+        statement_timeout_ms,
+        claim,
+    )
+    .await
+}
+
+/// Hold the setup batch for the first statement, or send it now with a claim.
+async fn begin_with_batch(
+    mut connection: GuestConnection,
+    bound: BoundIdentity,
+    identity: &SessionIdentity,
+    read: bool,
+    statement_timeout_ms: u32,
+    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
+) -> Result<(Transaction, bool), SqlError> {
     let Some((request, started)) = claim else {
         // The first statement sends the setup batch with it.
-        let begin = bound.hold_guest(connection.connection(), identity, None);
+        let begin = bound.hold_guest(identity, None);
         return Ok((
             Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
             false,
         ));
     };
-    let begin = bound.hold_guest(
-        connection.connection(),
-        identity,
-        Some(write_log::claim_sql(request)),
-    );
+    let begin = bound.hold_guest(identity, Some(write_log::claim_sql(request)));
     let answer = begin.bind(connection.connection(), Some(started)).await?;
     let claimed = answer.returned_row;
     Ok((

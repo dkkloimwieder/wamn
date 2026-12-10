@@ -112,6 +112,13 @@ impl Transaction {
         .await
     }
 
+    /// Send a held setup batch alone and wait for its answer.
+    pub(crate) async fn send_setup(&self) -> Result<(), SqlError> {
+        let connection = take_begun(&self.state).await?;
+        restore_connection(connection, &self.state);
+        Ok(())
+    }
+
     pub(crate) fn stage_finish(&self, operation: &CanonicalName, key: &str, result: String) {
         self.stage_result(operation, key, result);
     }

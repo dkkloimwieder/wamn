@@ -133,9 +133,11 @@ pub(super) async fn send_read_commit(
             match tokio::time::timeout_at(deadline, sent.answer(&mut statements_completed)).await {
                 Ok(Ok(true)) => connection.repool(),
                 Ok(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
-                Ok(Err(_)) | Err(_) => {
-                    tracing::warn!("guest database read commit or session reset failed");
-                }
+                Ok(Err(error)) => tracing::warn!(
+                    sqlstate = error.database().map_or("", |error| error.code().code()),
+                    "guest database read commit or session reset failed"
+                ),
+                Err(_) => tracing::warn!("guest database read commit passed its deadline"),
             }
         }
         .instrument(completion),
