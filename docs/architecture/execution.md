@@ -284,7 +284,7 @@ A `get` tag follows `row_version`, so a row that is deleted and created again un
 The separate HTTP component owns the tags.
 
 The entry-only `wamn:operation/operation@0.1.0` interface also provides `wal-position()`.
-For a read, after the first guest statement, it returns the saved WAL position without a database call. Before that statement, it sends the setup batch alone. Outside an open operation, it returns `not-begun`.
+For a read, it returns the saved WAL position without a database call. Outside an open operation, it returns `not-begun`.
 The [operation boundary](data-access.md#the-write-log) owns its transaction lifetime.
 The separate route component computes ETags and handles conditional reads for base routes.
 The routing provider also projects the ETag inputs from the loaded release.
@@ -468,8 +468,6 @@ The [write log](data-access.md#the-write-log) retry depends on that isolation le
 For a guest read, the host captures the WAL position in a short read-only transaction and commits it.
 In the same PostgreSQL message, it starts the operation with `BEGIN ISOLATION LEVEL REPEATABLE READ` and inserts its caller.
 The insert takes the snapshot that the operation uses. The host then runs `SET TRANSACTION READ ONLY`.
-For a transaction that `authorize` opens and for a logged write, the host holds this setup batch until the first guest statement and sends the statement right behind it.
-The batch of a logged write includes its [write-log](data-access.md#the-write-log) claim.
 
 The platform trusts application code. The platform team reviews it.
 A guest that sends `COMMIT` can commit part of an operation and bind another caller for its own later statements.
@@ -480,15 +478,10 @@ If the rollback identity test fails with `25P02`, the host sends a second batch 
 The host returns the connection to the pool if the reset succeeds and the prepared statement guard passes.
 For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
 
-For a logged update, the host holds one batch that opens the transaction, sets the identity, emits any causation message, and claims the key.
-The first guest statement sends the batch with it, so the guest runs before the host knows the claim.
+For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
-If the key is taken, the batch fails, and the host rolls back and discards the run of the guest.
-The host then claims the key at begin and waits for that batch.
 If the insert finds an existing key, a separate read gets the stored claim from a fresh snapshot.
-After that claim, the guest runs only for a new claim.
-A number set claims its key at begin.
-The [write log](data-access.md#the-write-log) describes each claim outcome.
+The guest runs only for a new claim.
 The guest waits for its SQL result before it returns the value that the write log stores.
 The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.

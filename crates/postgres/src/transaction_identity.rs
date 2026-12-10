@@ -1,12 +1,14 @@
 //! Caller identity scoped to a PostgreSQL transaction.
 
+use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
+use std::sync::Mutex;
 
 use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use sqlx::{PgConnection, Row as _};
-use tokio_postgres::{SimpleQueryMessage, SimpleQueryStream};
+use sqlx::types::chrono::{DateTime, Utc};
+use sqlx::{Column as _, Connection as _, Either, PgConnection, Row as _};
 use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
@@ -17,7 +19,7 @@ use wamn_role::{
     SYSTEM_ROLE,
 };
 
-use crate::{GuestSession, SqlError, map_guest_error, map_pg_error};
+use crate::{SqlError, map_pg_error};
 
 /// The complete host-injected identity set for an operation session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -180,20 +182,76 @@ const BEGIN_READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ";
 const READ_WAL_POSITION: &str =
     "BEGIN READ ONLY; SELECT pg_catalog.pg_current_wal_lsn()::pg_catalog.text; COMMIT;";
 
+const STATEMENT_SCOPE: &str = "SELECT pid AS statement_cache_pid, backend_start,
+       wamn_authority.current_app(), pg_catalog.current_setting('search_path')
+FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid());";
+
+/// Records the app and search path that can reuse each backend's guest cache.
+pub struct GuestStatementCache {
+    owners: Mutex<VecDeque<StatementCacheOwner>>,
+    capacity: usize,
+}
+
+impl fmt::Debug for GuestStatementCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GuestStatementCache")
+            .finish_non_exhaustive()
+    }
+}
+
+struct StatementCacheOwner {
+    backend: (i32, DateTime<Utc>),
+    app: String,
+    search_path: String,
+}
+
+impl GuestStatementCache {
+    /// Keep at most one remembered owner per connection in the pool budget.
+    pub fn new(pool_capacity: u32) -> Self {
+        Self {
+            owners: Mutex::new(VecDeque::new()),
+            capacity: pool_capacity as usize,
+        }
+    }
+
+    fn changed(&self, row: &sqlx::postgres::PgRow) -> Result<bool, sqlx::Error> {
+        let backend = (row.try_get(0)?, row.try_get(1)?);
+        let app: &str = row.try_get(2)?;
+        let search_path: &str = row.try_get(3)?;
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = owners
+            .iter()
+            .position(|owner| owner.backend == backend)
+            .and_then(|index| owners.remove(index));
+        if let Some(owner) = previous
+            && owner.app == app
+            && owner.search_path == search_path
+        {
+            owners.push_back(owner);
+            return Ok(false);
+        }
+        if owners.len() >= self.capacity {
+            owners.pop_front();
+        }
+        owners.push_back(StatementCacheOwner {
+            backend,
+            app: app.to_owned(),
+            search_path: search_path.to_owned(),
+        });
+        Ok(true)
+    }
+}
+
 /// Caller identity and setup sent in one simple-protocol batch.
+#[derive(Debug)]
 pub struct BoundIdentity {
     batch: String,
     class: AuthorityClass,
     read: bool,
-    appended: usize,
-}
-
-impl fmt::Debug for BoundIdentity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoundIdentity")
-            .field("class", &self.class)
-            .finish_non_exhaustive()
-    }
 }
 
 impl BoundIdentity {
@@ -201,7 +259,6 @@ impl BoundIdentity {
     pub fn append_statement(&mut self, statement: impl sqlx::SqlSafeStr) {
         self.batch.push_str(statement.into_sql_str().as_str());
         self.batch.push(';');
-        self.appended += 1;
     }
 
     /// Start the transaction, bind the caller, and return its transaction ID.
@@ -225,170 +282,73 @@ impl BoundIdentity {
         .await
     }
 
-    /// Hold the guest setup batch with an optional last statement. Sends nothing.
-    pub fn hold_guest(
+    /// Bind the guest transaction and reuse compatible plans.
+    /// Return the transaction ID and whether the optional last statement returned a row.
+    /// For a read, also return the WAL position from before its snapshot.
+    /// Its flag identifies errors from the last statement.
+    pub async fn bind_guest(
         mut self,
-        session: &GuestSession,
-        identity: &SessionIdentity,
-        last: Option<sqlx::AssertSqlSafe<String>>,
-    ) -> GuestBegin {
+        conn: &mut PgConnection,
+        statements: &GuestStatementCache,
+        last: Option<(sqlx::AssertSqlSafe<String>, &mut bool)>,
+    ) -> Result<(String, Option<String>, bool), SqlError> {
         if self.read {
             self.batch.insert_str(0, READ_WAL_POSITION);
         }
-        // BEGIN, identity, optional READ ONLY and session settings. The WAL
-        // lookup adds BEGIN, SELECT and COMMIT. Causation adds one SELECT.
-        let setup_statements = (if self.read { 7 } else { 3 }) + self.appended;
-        if let Some(statement) = last {
+        self.batch.push_str(STATEMENT_SCOPE);
+        let mut started_last = last.map(|(statement, started)| {
             self.append_statement(statement);
-        }
-        let app = identity.app.as_ref().map_or("", |app| app.as_str());
-        let search_path = identity.schema.as_deref().unwrap_or("public");
-        GuestBegin {
-            batch: self.batch,
-            class: self.class,
-            read: self.read,
-            setup_statements,
-            new_owner: (!session.is_statement_owner(app, search_path))
-                .then(|| (app.to_owned(), search_path.to_owned())),
-        }
-    }
-}
-
-/// The guest setup batch, held until it is sent.
-pub struct GuestBegin {
-    batch: String,
-    class: AuthorityClass,
-    read: bool,
-    setup_statements: usize,
-    // The app and search path that take over the prepared statements, if they
-    // differ from the owner of the session.
-    new_owner: Option<(String, String)>,
-}
-
-impl fmt::Debug for GuestBegin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GuestBegin")
-            .field("class", &self.class)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The answer to a guest setup batch.
-#[derive(Debug)]
-pub struct BeginAnswer {
-    pub xid: String,
-    /// The WAL position from before the snapshot of a read.
-    pub wal_position: Option<String>,
-    /// Whether the optional last statement returned a row.
-    pub returned_row: bool,
-}
-
-impl GuestBegin {
-    /// Set the statement cache owner of the session, queue the batch, and
-    /// return its answer stream. Waits for nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns the mapped driver error if the connection is closed.
-    pub async fn send(
-        &mut self,
-        session: &mut GuestSession,
-    ) -> Result<SimpleQueryStream, SqlError> {
-        // A changed owner queues the closes of its statements ahead of the batch.
-        if let Some(owner) = self.new_owner.take() {
-            session.set_statement_owner(owner);
-        }
-        // Simple protocol permits BEGIN and setup in one message. Every value
-        // is escaped with PostgreSQL's literal rules before batching.
-        session
-            .client()
-            .simple_query_raw(&self.batch)
-            .await
-            .map_err(|error| map_guest_error(&error))
-    }
-
-    /// Read the answer of the sent batch. The flag says whether the setup
-    /// statements ran, so that an error comes from the optional last statement.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first error of the batch, or a missing row error.
-    pub async fn answer(
-        &self,
-        results: SimpleQueryStream,
-        mut started_last: Option<&mut bool>,
-    ) -> Result<BeginAnswer, SqlError> {
-        let mut results = std::pin::pin!(results);
-        let mut xid = None;
-        let mut wal_position = None;
-        let mut completed = 0;
-        let mut returned_row = false;
-        let read = async {
+            started
+        });
+        let (xid, wal_position, changed, returned_row) = async {
+            let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(self.batch)).fetch_many(&mut *conn);
+            let mut xid = None;
+            let mut wal_position = None;
+            let mut owner = None;
+            let mut returned_row = false;
             while let Some(result) = results.try_next().await? {
                 match result {
-                    SimpleQueryMessage::Row(row) if completed == 1 && self.read => {
-                        wal_position = row.try_get(0)?.map(str::to_owned);
+                    Either::Right(_) if owner.is_some() => returned_row = true,
+                    Either::Right(row)
+                        if row.len() == 4 && row.column(0).name() == "statement_cache_pid" =>
+                    {
+                        owner = Some(row);
                     }
-                    SimpleQueryMessage::Row(row) if completed == if self.read { 4 } else { 1 } => {
-                        xid = row.try_get(0)?.map(str::to_owned);
+                    Either::Right(row) if self.read && wal_position.is_none() => {
+                        wal_position = Some(row.try_get(0)?);
                     }
-                    SimpleQueryMessage::Row(_) if started_last.as_deref() == Some(&true) => {
-                        returned_row = true;
-                    }
-                    SimpleQueryMessage::CommandComplete(_) => {
-                        completed += 1;
-                        if completed == self.setup_statements
-                            && let Some(started) = started_last.as_deref_mut()
-                        {
+                    Either::Right(row) if xid.is_none() => xid = Some(row.try_get(0)?),
+                    Either::Left(_) if owner.is_some() => {
+                        if let Some(started) = started_last.as_deref_mut() {
                             *started = true;
                         }
                     }
                     _ => {}
                 }
             }
-            Ok::<_, tokio_postgres::Error>(())
-        };
-        read.await.map_err(|error| map_guest_error(&error))?;
-        if let Some(started) = started_last.as_deref_mut() {
-            *started = false;
+            let xid = xid.ok_or(sqlx::Error::RowNotFound)?;
+            let owner = owner.ok_or(sqlx::Error::RowNotFound)?;
+            if let Some(started) = started_last.as_deref_mut() {
+                *started = false;
+            }
+            Ok::<_, sqlx::Error>((xid, wal_position, statements.changed(&owner)?, returned_row))
         }
-        let missing = || map_pg_error(&sqlx::Error::RowNotFound);
-        let xid = xid.ok_or_else(missing)?;
-        let wal_position = if self.read {
-            Some(wal_position.ok_or_else(missing)?)
-        } else {
-            None
-        };
+        .instrument(tracing::info_span!(
+            "wamn.postgres.bind_identity",
+            wamn.authority_class = self.class.as_str()
+        ))
+        .await
+        .map_err(|error| map_pg_error(&error))?;
+        if changed && conn.cached_statements_size() > 0 {
+            conn.clear_cached_statements()
+                .instrument(tracing::info_span!("wamn.postgres.clear_statement_cache"))
+                .await
+                .map_err(|error| map_pg_error(&error))?;
+        }
         if let Some(started) = started_last {
             *started = true;
         }
-        Ok(BeginAnswer {
-            xid,
-            wal_position,
-            returned_row,
-        })
-    }
-
-    /// Send the batch alone and wait for its answer.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::send`] and [`Self::answer`].
-    pub async fn bind(
-        &mut self,
-        session: &mut GuestSession,
-        started_last: Option<&mut bool>,
-    ) -> Result<BeginAnswer, SqlError> {
-        let span = tracing::info_span!(
-            "wamn.postgres.bind_identity",
-            wamn.authority_class = self.class.as_str()
-        );
-        async {
-            let results = self.send(session).await?;
-            self.answer(results, started_last).await
-        }
-        .instrument(span)
-        .await
+        Ok((xid, wal_position, returned_row))
     }
 }
 
@@ -513,12 +473,7 @@ fn prepare_bound_identity(
         }
     }
     batch.push(';');
-    BoundIdentity {
-        batch,
-        class,
-        read,
-        appended: 0,
-    }
+    BoundIdentity { batch, class, read }
 }
 
 #[cfg(test)]

@@ -27,10 +27,7 @@ pub(super) async fn build_test_pool(
     WamnPostgres::with_provider(std::sync::Arc::new(StaticCredentialProvider::default()))
         .build_pool(&credential, class, ping_idle_time)
         .await
-        .map(|pool| match pool.pool {
-            crate::pool::ProjectPools::Platform(pool) => pool,
-            crate::pool::ProjectPools::Guest { budget, .. } => budget.reads.clone(),
-        })
+        .map(|pool| pool.pool)
 }
 
 pub(super) async fn terminate_idle_backend(

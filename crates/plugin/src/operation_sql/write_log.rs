@@ -1,18 +1,17 @@
 //! Operation claims and outcomes in the write log.
 
 use postgres_protocol::escape;
+use sqlx::Row as _;
+use sqlx::postgres::{PgDatabaseError, PgRow as Row, PgSeverity};
 use std::fmt::Write as _;
-use tokio_postgres::Row;
-use tokio_postgres::error::Severity;
-use tokio_postgres::types::ToSql;
 use tracing::Instrument as _;
 
 use wamn_engine::invocation_scope::InvocationExecution;
-use wamn_postgres::{GuestConnection, SqlError, WamnPostgres, map_guest_error};
+use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
-use super::identity::{check_transaction_sql, finish_guest_transaction, send_finish};
+use super::identity::{check_transaction_sql, finish_guest_transaction};
 use super::query::interrupted_sql_error;
-use super::transaction::{Transaction, restore_connection, take_begun};
+use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
 use super::{Claim, CommitFailure, DatabaseTarget};
 
@@ -42,7 +41,13 @@ const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::pg_catalog.
      RETURNING idempotency_key";
 
 /// Check identity, finish the claim, and commit in one batch.
-fn commit_batch(xid: &str, finish: Option<&[String; 3]>, statement_timeout_ms: u32) -> String {
+pub(super) async fn commit_transaction(
+    mut connection: ConnectionGuard,
+    xid: &str,
+    finish: Option<&[String; 3]>,
+    statement_timeout_ms: u32,
+    execution: &InvocationExecution,
+) -> Result<(), CommitFailure> {
     let mut batch = check_transaction_sql(xid);
     write!(
         batch,
@@ -62,18 +67,6 @@ fn commit_batch(xid: &str, finish: Option<&[String; 3]>, statement_timeout_ms: u
         .expect("writing write log completion to String cannot fail");
     }
     batch.push_str("COMMIT;");
-    batch
-}
-
-/// Commit and wait for the answer.
-pub(super) async fn commit_transaction(
-    mut connection: GuestConnection,
-    xid: &str,
-    finish: Option<&[String; 3]>,
-    statement_timeout_ms: u32,
-    execution: &InvocationExecution,
-) -> Result<(), CommitFailure> {
-    let batch = commit_batch(xid, finish, statement_timeout_ms);
     let commit_statement = 3 + usize::from(finish.is_some());
     let mut statements_completed = 0;
     let result = execution
@@ -92,14 +85,15 @@ pub(super) async fn commit_transaction(
             tracing::warn!("guest database session reset failed");
         }
         Some(Err(error)) => {
-            let database = error.database();
+            let database = error
+                .as_database_error()
+                .and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
             // Until the identity check passes, the guest can have committed.
-            let refused =
-                database.is_some_and(|error| error.parsed_severity() == Some(Severity::Error));
+            let refused = database.is_some_and(|error| error.severity() == PgSeverity::Error);
             return Err(if refused && statements_completed > 0 {
-                CommitFailure::RolledBack(error.into())
+                CommitFailure::RolledBack(map_pg_error(&error))
             } else {
-                CommitFailure::Uncertain(error.into())
+                CommitFailure::Uncertain(map_pg_error(&error))
             });
         }
         None if statements_completed >= commit_statement => drop(connection),
@@ -107,41 +101,6 @@ pub(super) async fn commit_transaction(
             return Err(CommitFailure::Uncertain(interrupted_sql_error(execution)));
         }
     }
-    Ok(())
-}
-
-/// Send the commit and reset of a read and return before their answer.
-/// The connection goes back to the pool only after a good answer by the deadline.
-pub(super) async fn send_read_commit(
-    mut connection: GuestConnection,
-    xid: &str,
-    statement_timeout_ms: u32,
-    deadline: tokio::time::Instant,
-) -> Result<(), CommitFailure> {
-    let completion = tracing::info_span!("wamn.postgres.commit", write_log.result = false);
-    let sent = send_finish(
-        connection.connection(),
-        commit_batch(xid, None, statement_timeout_ms),
-        statement_timeout_ms,
-    )
-    .instrument(completion.clone())
-    .await
-    .map_err(|error| CommitFailure::Uncertain(error.into()))?;
-    tokio::spawn(
-        async move {
-            let mut statements_completed = 0;
-            match tokio::time::timeout_at(deadline, sent.answer(&mut statements_completed)).await {
-                Ok(Ok(true)) => connection.repool(),
-                Ok(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
-                Ok(Err(error)) => tracing::warn!(
-                    sqlstate = error.database().map_or("", |error| error.code().code()),
-                    "guest database read commit or session reset failed"
-                ),
-                Err(_) => tracing::warn!("guest database read commit passed its deadline"),
-            }
-        }
-        .instrument(completion),
-    );
     Ok(())
 }
 
@@ -171,43 +130,8 @@ pub(super) fn claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSaf
     ))
 }
 
-/// The claim held with the setup batch until the first statement. When a
-/// committed claim holds the key, it fails the batch with a division by zero,
-/// the way the commit batch fails when its update changes no row.
-pub(super) fn held_claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSafe<String> {
-    sqlx::AssertSqlSafe(format!(
-        "WITH claimed AS ({}) \
-         SELECT 1 OPERATOR(pg_catalog./) pg_catalog.count(*)::pg_catalog.int4 FROM claimed",
-        claim_sql(request).0,
-    ))
-}
-
-/// Test whether a held claim found its key taken.
-pub(super) fn claim_taken(error: &SqlError) -> bool {
-    matches!(error, SqlError::QueryError((code, _)) if code == "22012")
-}
-
-type LogParams<'a> = &'a [&'a (dyn ToSql + Sync)];
+type LogQuery = sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>;
 type LogSpan = fn() -> tracing::Span;
-
-enum ClaimConnection<'a> {
-    Transaction(&'a Transaction),
-    Autocommit(&'a WriteLog<'a>),
-}
-
-impl ClaimConnection<'_> {
-    async fn query(
-        &self,
-        sql: &str,
-        params: LogParams<'_>,
-        span: LogSpan,
-    ) -> Result<Vec<Row>, SqlError> {
-        match self {
-            Self::Transaction(transaction) => transaction.log_statement(sql, params, span).await,
-            Self::Autocommit(log) => log.statement(sql, params, span).await,
-        }
-    }
-}
 
 enum ClaimStep {
     Insert,
@@ -215,30 +139,37 @@ enum ClaimStep {
 }
 
 /// Claim opaque request bytes on either the operation transaction or an autocommit connection.
-async fn claim_with(
+async fn claim_with<F, Fut>(
     operation: &wamn_package::canonical_name::CanonicalName,
     key: &str,
     request: &[u8],
     mut step: ClaimStep,
-    connection: ClaimConnection<'_>,
-) -> Result<Claim, SqlError> {
+    run: F,
+) -> Result<Claim, SqlError>
+where
+    F: Fn(LogQuery, LogSpan) -> Fut,
+    Fut: Future<Output = Result<Vec<Row>, SqlError>>,
+{
     let operation = log_operation(operation);
     loop {
-        if matches!(step, ClaimStep::Insert)
-            && !connection
-                .query(CLAIM_SQL, &[&operation, &key, &request], || {
-                    tracing::info_span!("wamn.postgres.write_log.claim")
-                })
-                .await?
-                .is_empty()
-        {
-            return Ok(Claim::New);
-        }
-        let rows = connection
-            .query(READ_SQL, &[&operation, &key], || {
-                tracing::info_span!("wamn.postgres.write_log.read")
+        if matches!(step, ClaimStep::Insert) {
+            let insert = sqlx::query(CLAIM_SQL)
+                .bind(operation)
+                .bind(key)
+                .bind(request);
+            if !run(insert, || {
+                tracing::info_span!("wamn.postgres.write_log.claim")
             })
-            .await?;
+            .await?
+            .is_empty()
+            {
+                return Ok(Claim::New);
+            }
+        }
+        let rows = run(sqlx::query(READ_SQL).bind(operation).bind(key), || {
+            tracing::info_span!("wamn.postgres.write_log.read")
+        })
+        .await?;
         let Some(row) = rows.first() else {
             // Retention or a refused call can remove the conflicting claim.
             step = ClaimStep::Insert;
@@ -248,7 +179,7 @@ async fn claim_with(
         if stored != request {
             return Ok(Claim::Conflict);
         }
-        return Ok(match row.get::<_, Option<String>>(1) {
+        return Ok(match row.get::<Option<String>, _>(1) {
             Some(result) => Claim::Finished(result),
             None => unfinished(row.get(2)),
         });
@@ -266,6 +197,28 @@ fn unfinished(age_seconds: f64) -> Claim {
     }
 }
 
+/// Return whether completing the claim changed an open record.
+async fn complete_with<F, Fut>(
+    operation: &wamn_package::canonical_name::CanonicalName,
+    key: &str,
+    result: String,
+    run: F,
+) -> Result<bool, SqlError>
+where
+    F: Fn(LogQuery, LogSpan) -> Fut,
+    Fut: Future<Output = Result<Vec<Row>, SqlError>>,
+{
+    let rows = run(
+        sqlx::query(FINISH_SQL)
+            .bind(log_operation(operation))
+            .bind(key)
+            .bind(result),
+        || tracing::info_span!("wamn.postgres.write_log.record_result"),
+    )
+    .await?;
+    Ok(!rows.is_empty())
+}
+
 impl Transaction {
     pub(crate) async fn read_claim(
         &self,
@@ -276,7 +229,7 @@ impl Transaction {
             request.key,
             request.bytes,
             ClaimStep::Read,
-            ClaimConnection::Transaction(self),
+            |query, span| self.log_statement(query, span),
         )
         .await
     }
@@ -295,17 +248,14 @@ impl Transaction {
     }
 
     /// Run one write log statement on this transaction's connection.
-    async fn log_statement(
-        &self,
-        sql: &str,
-        params: LogParams<'_>,
-        span: LogSpan,
-    ) -> Result<Vec<Row>, SqlError> {
+    async fn log_statement(&self, query: LogQuery, span: LogSpan) -> Result<Vec<Row>, SqlError> {
         let state = &self.state;
-        let mut connection = take_begun(state).await?;
-        let result = log_query(&mut connection, sql, params)
+        let mut connection = ConnectionGuard::new(take_conn(state)?);
+        let result = query
+            .fetch_all(connection.connection())
             .instrument(span())
-            .await;
+            .await
+            .map_err(|error| map_pg_error(&error));
         match result {
             Ok(rows) => {
                 restore_connection(connection, state);
@@ -354,7 +304,7 @@ impl WriteLog<'_> {
             key,
             &request,
             ClaimStep::Insert,
-            ClaimConnection::Autocommit(self),
+            |query, span| self.statement(query, span),
         )
         .await
     }
@@ -376,14 +326,10 @@ impl WriteLog<'_> {
         key: &str,
         result: String,
     ) -> Result<bool, SqlError> {
-        let rows = self
-            .statement(
-                FINISH_SQL,
-                &[&log_operation(operation), &key, &result],
-                || tracing::info_span!("wamn.postgres.write_log.record_result"),
-            )
-            .await?;
-        Ok(!rows.is_empty())
+        complete_with(operation, key, result, |query, span| {
+            self.statement(query, span)
+        })
+        .await
     }
 
     /// Release a refused external claim without recording a result.
@@ -402,45 +348,32 @@ impl WriteLog<'_> {
         key: &str,
     ) -> Result<bool, SqlError> {
         let rows = self
-            .statement(RELEASE_SQL, &[&log_operation(operation), &key], || {
-                tracing::info_span!("wamn.postgres.write_log.release")
-            })
+            .statement(
+                sqlx::query(RELEASE_SQL)
+                    .bind(log_operation(operation))
+                    .bind(key),
+                || tracing::info_span!("wamn.postgres.write_log.release"),
+            )
             .await?;
         Ok(!rows.is_empty())
     }
 
     /// Run one write log statement alone, so it commits at once.
-    async fn statement(
-        &self,
-        sql: &str,
-        params: LogParams<'_>,
-        span: LogSpan,
-    ) -> Result<Vec<Row>, SqlError> {
+    async fn statement(&self, query: LogQuery, span: LogSpan) -> Result<Vec<Row>, SqlError> {
         let (mut connection, _pool) = self
             .postgres
-            .checkout_guest_sql(self.target.project, self.target.env)
+            .checkout_guest(self.target.project, self.target.env)
             .await
             .map_err(checkout_pg_error)?;
-        let rows = log_query(&mut connection, sql, params)
-            .instrument(span())
-            .await?;
-        connection.repool();
-        Ok(rows)
+        let result = query.fetch_all(&mut *connection).instrument(span()).await;
+        match result {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                self.postgres.destroy(connection);
+                Err(map_pg_error(&error))
+            }
+        }
     }
-}
-
-async fn log_query(
-    connection: &mut GuestConnection,
-    sql: &str,
-    params: LogParams<'_>,
-) -> Result<Vec<Row>, SqlError> {
-    let session = connection.connection();
-    let result = async {
-        let statement = session.prepare(sql, &[]).await?;
-        session.client().query(&statement, params).await
-    }
-    .await;
-    result.map_err(|error| map_guest_error(&error))
 }
 
 #[cfg(test)]
@@ -450,8 +383,11 @@ mod tests {
     use anyhow::Context as _;
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_authentication::authorization::Authorization;
-    use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-    use wamn_postgres::{ResolvedCredential, SessionIdentity, WamnPostgres};
+    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_postgres::{
+        CredentialProvider, GuestStatementCache, ResolvedCredential, SessionIdentity, WamnPostgres,
+    };
+    use wamn_registry::{ProjectEnvKey, ProjectId};
     use wamn_routes::host_wire::NumberCounterSetRequest;
     use wamn_routes::{HostOperation, HostRouteSet};
     use wamn_test_infrastructure::{database, identity};
@@ -459,9 +395,23 @@ mod tests {
     use crate::number_counter::{NumberSet, NumberSetErrorType, set_number};
     use crate::{OperationHost, PgError};
 
-    use super::super::test_pool::{LocalGuestCredential, TestGuestPool};
     use super::super::{ClaimRequest, begin_on_connection};
-    use super::{Claim, ClaimConnection, ClaimStep, claim_with};
+    use super::{Claim, ClaimStep, ConnectionGuard, claim_with};
+
+    // The test database listens on a local port instead of the project service address.
+    struct LocalGuestCredential(ResolvedCredential);
+
+    #[async_trait::async_trait]
+    impl CredentialProvider for LocalGuestCredential {
+        async fn resolve(
+            &self,
+            _project: &ProjectId,
+            class: AuthorityClass,
+            _project_env_key: Option<&ProjectEnvKey>,
+        ) -> anyhow::Result<Option<ResolvedCredential>> {
+            Ok((class == AuthorityClass::GuestSql).then(|| self.0.clone()))
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
@@ -471,7 +421,9 @@ mod tests {
             identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
                 .await?;
         let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
-        let pool = TestGuestPool::new(&project)?;
+        let pool =
+            sqlx::PgPool::connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+                .await?;
         let project_env = wamn_registry::name::project_database_key(&project.database)
             .context("the test database name includes its project coordinates")?;
         let (attachment_id, attachment) = HostRouteSet::App
@@ -514,19 +466,28 @@ mod tests {
             app: Some(set.app.clone()),
             ..SessionIdentity::default()
         };
+        let statements = GuestStatementCache::new(1);
         let request = ClaimRequest {
             operation: &operation,
             key: "quote' and backslash\\",
             bytes: &[0, 0xff],
         };
-        let (holder, _) =
-            begin_on_connection(pool.acquire().await?, &identity, false, None, 5000, None).await?;
+        let (holder, _) = begin_on_connection(
+            ConnectionGuard::new(pool.acquire().await?),
+            &identity,
+            false,
+            None,
+            5000,
+            &statements,
+            None,
+        )
+        .await?;
         let claim = claim_with(
             request.operation,
             request.key,
             request.bytes,
             ClaimStep::Insert,
-            ClaimConnection::Transaction(&holder),
+            |query, span| holder.log_statement(query, span),
         )
         .await?;
         assert!(matches!(claim, Claim::New));

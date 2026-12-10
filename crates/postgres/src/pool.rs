@@ -208,19 +208,24 @@ pub(super) async fn validate_credential(
     if class == AuthorityClass::GuestSql {
         let key = project_env_key.context("guest SQL requires a project coordinate")?;
         let triple = key.triple();
-        let login = crate::guest_connect::GuestLogin::resolve(&resolved.database_url).await?;
-        let database = login.database();
+        let options: sqlx::postgres::PgConnectOptions =
+            crate::connection_options::configuration(&resolved.database_url)
+                .await?
+                .parse()?;
+        let database = options
+            .get_database()
+            .context("project database is absent")?;
         anyhow::ensure!(
             &triple.project == project
-                && login.username().as_str() == wamn_role::APP_LOGIN
+                && options.get_username() == wamn_role::APP_LOGIN
                 && wamn_registry::name::project_database_key(database).as_ref() == Some(key)
-                && login.host()
+                && options.get_host()
                     == wamn_registry::name::project_database_host(
                         database,
                         &wamn_registry::name::env_key(&triple.org, &triple.env),
                     )
-                && login.port() == 5432
-                && !login.is_socket(),
+                && options.get_port() == 5432
+                && options.get_socket().is_none(),
             "the {class} credential does not match project {key} and its database endpoint"
         );
     }
@@ -250,19 +255,10 @@ impl PoolKey {
 /// An open project pool and the statement timeout applied to its transactions.
 #[derive(Debug)]
 pub struct ProjectPool {
-    pub(super) pool: ProjectPools,
+    pub(super) pool: PgPool,
     pub(super) retiring: tokio::sync::watch::Sender<bool>,
     pub statement_timeout_ms: u32,
-}
-
-#[derive(Debug)]
-pub(super) enum ProjectPools {
-    Platform(PgPool),
-    Guest {
-        budget: Arc<crate::guest_pool::LoginBudget>,
-        statements: crate::guest_pool::GuestPool,
-        wait: Duration,
-    },
+    pub guest_statements: crate::GuestStatementCache,
 }
 
 /// Discard a connection whose transaction outcome or session state is unknown.

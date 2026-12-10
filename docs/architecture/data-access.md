@@ -350,14 +350,13 @@ The reset restores authorization, role, settings, and the statement timeout.
 It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
 
 The same batch reads PostgreSQL's prepared statement list.
-The list must contain no SQL-created statements. The protocol statement count must match the host's count.
+The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
 If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
 If the reset or either condition fails, the host closes the connection.
-For a guest read, `finish-read` sends the commit and reset batch and replies at once.
-The connection goes back to the pool only after a good answer. Otherwise the host closes it and logs a warning.
 
-Apps share the project pool. Each connection records the app and search path that own its prepared statements.
-If either value changes, the host clears the cache when it sends the setup batch. The close messages go just before the batch, and the host waits for none of them.
+Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
+If the cache owner changes, the host clears a populated cache before guest SQL runs.
+A clear adds one round trip.
 Changing `written_join_order` adds no round trip. A generic plan is a plan that PostgreSQL can reuse with different parameter values.
 A cached generic plan keeps its previous join order until PostgreSQL plans the statement again.
 
@@ -402,13 +401,9 @@ Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
 For an operation with SQL, the host opens one transaction per item.
 
-1. The host holds a batch of `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert. It runs the component, and the first statement of the component sends the batch with it. If the component sends no statement, the host sends the batch alone after the component returns.
-2. If a committed claim holds the key, the insert claims nothing, and the batch fails at once with a division by zero. If an open transaction holds the key, the insert waits. A commit of that transaction fails the batch in the same way, and a rollback lets the insert claim the key. PostgreSQL refuses the statements behind a failed batch. The host rolls back and discards the result of the component. It claims the key again once, with the batch at begin as in steps 3 and 4, and it waits for that batch before it runs any work.
-   If the component ends before the claim answers, for example at its deadline, the host still reads the answer. The statement timeout of the batch limits that wait, and a timeout refuses the request with `statement-timeout`, as a claim at begin does. A taken key rolls back as above. If the claim holds after the invocation deadline, the host also discards the run. It rolls back on the same connection after the statement of the run, claims the key at begin, and runs the component again. That run has only the rest of the time of the request.
-3. If that insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
-4. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
-
-Because the component runs before the host knows the claim, a repeated request runs the component again. Only its database work is discarded.
+1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
+2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
+3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
 The host runs both batches and the work on the same connection.
@@ -468,15 +463,10 @@ Dropping the store rolls back an unfinished transaction and clears its authority
 
 A read calls `authorize` with the caller handle and sealed operation ID.
 The host makes sure of the caller and its grant.
-It checks out a connection, holds the setup batch, and sends nothing.
-The first guest statement sends the setup batch and the statement together, and the host waits once for both.
-A setup batch error is the result of that statement.
-The batch captures `pg_current_wal_lsn()::text` before the operation snapshot.
+It captures `pg_current_wal_lsn()::text` before the operation snapshot in the same setup batch.
 It opens the read transaction and claims no write-log key.
-A read that sends no statement sends nothing and opens no transaction.
-After the first statement, `wal-position` returns the saved value without a database call.
-Before it, `wal-position` sends the setup batch alone.
-`finish-read` sends the commit and records its delivery outcome. It replies before the commit answer arrives.
+`wal-position` returns the saved value without a database call.
+`finish-read` commits the transaction and records its delivery outcome.
 A read writes no causation message.
 `invoke-write` on a read operation returns `reads-claim-nothing`.
 
@@ -1017,38 +1007,10 @@ PostgreSQL drops both transaction-local settings at commit or rollback.
 The default uses the server's settings. [Package manifest](../operations/building.md#written-join-order)
 If a guest disables both this check and `statement_timeout`, its query can keep running until PostgreSQL detects the disconnect.
 
-The host pools connections by project and login. Guest statements use tokio-postgres with a deadpool pool.
-Authorization reads use SQLx on the same guest login.
-One resolution of the guest credential gives the options of both clients.
-The resolution reads the `PG*` environment first and then the URL or the mounted configuration, as SQLx does.
-The resolution does not read a password file.
-An unknown URL parameter fails the resolution, and the error names no input text.
-The two clients share the login's `guest_pool_size`.
-A checkout reserves its place under a short lock. The checkout connects, pings, and closes outside the lock.
-When the budget is full, an idle session of the other client closes and gives its place.
-With a `guest_pool_size` of one, each switch between the clients closes one connection and opens a new one.
-The new connection repeats TLS, login, and the statement timeout setup.
-A login serves one client type. Checkout refuses a class whose login already has a pool of the other client type.
-Checkout pings a connection only after more than one second idle in the pool.
-If the ping fails, the pool replaces the connection.
-Within the idle threshold, the first statement on a dead connection fails.
-When a guest connection returns after a credential change or during a drain, it closes at once.
-The guest client differs from SQLx in three trips inside the driver.
-It omits the Sync after a release and the column-origin lookup on a first read.
-For a type that is not built in, it prepares and runs a type lookup per type, where SQLx used one batch. Each connection caches the result.
-
-A guest read sends nothing at `authorize`.
-The host sends its first statement right behind the setup batch, and it waits once for both answers.
-On a multi-thread runtime, the two messages can leave in two writes. The host still waits only once.
-If the setup answer is an error, the host does not send a statement that has not left yet.
-For a statement that the connection has not prepared, the prepare goes with the setup batch, and the statement takes a second trip.
-`finish-read` sends the commit and reset and replies at once. So a read by id with a cached statement waits for one trip.
-Any other transaction that `authorize` opens uses the same setup order, and it waits for its commit.
-When a workflow node transaction begins, it waits for its setup batch, as before.
-For a read, the `wamn.postgres.bind_identity` span is gone, `wamn.postgres.clear_statement_cache` no longer exists, and `wamn.postgres.prepare_statement` appears only for a statement that the connection has not prepared.
-A logged guest write, from HTTP or a workflow node, holds its setup and claim batch in the same way. Its first statement sends the batch, and the host waits once for both answers.
-After the last statement, the host waits for a batch that commits and resets the session. So a write with two cached statements waits for three trips.
-The setup batch of a number set carries its claim and goes alone at begin, because the set needs the claim before its work.
+A shared map holds one pool per project and login.
+For both authority classes, checkout pings a connection only after more than one second idle in the pool.
+If the ping fails, SQLx closes the connection and opens a replacement.
+If a dead connection is still within the one-second idle time, checkout returns it and the first statement fails without a retry.
 
 The actor is the `platform."user"` id of the executing principal, never the credential.
 The [execution page](execution.md#native-dispatch) lists the principal that the host binds for each type of delivery.

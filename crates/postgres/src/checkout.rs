@@ -10,11 +10,8 @@ use wamn_identity_protocol::AuthorityClass;
 use wamn_registry::ProjectId;
 
 use crate::WamnPostgres;
-use crate::guest_connect::GuestLogin;
-use crate::guest_pool::{GuestConnection, GuestPoolSettings, LoginBudget, build_guest_pool};
 use crate::pool::{
-    Object, POOL_PING_IDLE_TIME, PoolKey, ProjectPool, ProjectPools, ResolvedCredential,
-    destroy_connection,
+    Object, POOL_PING_IDLE_TIME, PoolKey, ProjectPool, ResolvedCredential, destroy_connection,
 };
 
 /// A failure to obtain a connection for a project and authority class.
@@ -33,8 +30,6 @@ enum CheckoutErrorType {
     CredentialIdentity,
     PoolBuild,
     PoolAcquire,
-    /// The class's login already has a pool of the other client type.
-    LoginConflict,
 }
 
 impl CheckoutError {
@@ -88,93 +83,25 @@ fn drain_ticks() -> tokio::time::Interval {
     ticks
 }
 
-pub(super) enum CheckedOut {
-    Sqlx(Object),
-    Guest(GuestConnection),
-}
-
 impl ProjectPool {
-    async fn acquire(&self, guest_statement: bool) -> anyhow::Result<CheckedOut> {
+    async fn acquire(&self) -> Result<Object, sqlx::Error> {
         let mut retiring = self.retiring.subscribe();
         let acquired = tokio::select! {
             biased;
-            _ = retiring.wait_for(|retiring| *retiring) => anyhow::bail!("project pool is retiring"),
-            result = self.pool.acquire(guest_statement) => result?,
+            _ = retiring.wait_for(|retiring| *retiring) => return Err(sqlx::Error::PoolClosed),
+            result = self.pool.acquire() => result,
         };
-        anyhow::ensure!(!*retiring.borrow(), "project pool is retiring");
-        Ok(acquired)
-    }
-}
-
-impl ProjectPools {
-    async fn acquire(&self, guest_statement: bool) -> anyhow::Result<CheckedOut> {
-        match self {
-            Self::Platform(pool) => Ok(CheckedOut::Sqlx(pool.acquire().await?)),
-            // Both clients of the guest login share its connection budget.
-            Self::Guest {
-                budget,
-                statements,
-                wait,
-            } => {
-                // Boxed: the budget loops would add their state to every checkout future.
-                Box::pin(tokio::time::timeout(*wait, async {
-                    Ok(if guest_statement {
-                        CheckedOut::Guest(budget.acquire_guest(statements).await?)
-                    } else {
-                        CheckedOut::Sqlx(budget.acquire_read(statements).await?)
-                    })
-                }))
-                .await?
-            }
+        if *retiring.borrow() {
+            return Err(sqlx::Error::PoolClosed);
         }
-    }
-
-    /// Whether this pool holds the client type that the class uses.
-    fn serves(&self, class: AuthorityClass) -> bool {
-        matches!(
-            (self, class),
-            (Self::Platform(_), AuthorityClass::Platform)
-                | (Self::Guest { .. }, AuthorityClass::GuestSql)
-        )
-    }
-
-    fn size(&self) -> usize {
-        match self {
-            Self::Platform(pool) => pool.size() as usize,
-            Self::Guest {
-                budget, statements, ..
-            } => budget.reads.size() as usize + statements.status().size,
-        }
+        acquired
     }
 
     fn close_idle(&self) {
-        let sqlx = match self {
-            Self::Platform(pool) => pool,
-            Self::Guest {
-                budget, statements, ..
-            } => {
-                drop(statements.retain(|_, _| false));
-                &budget.reads
-            }
-        };
-        while let Some(mut connection) = sqlx.try_acquire() {
+        // SQLx runs each close independently and bounds it. A slow close
+        // leaves the next scan free to collect other idle sessions.
+        while let Some(mut connection) = self.pool.try_acquire() {
             connection.close_on_drop();
-        }
-    }
-
-    async fn close(&self) {
-        match self {
-            Self::Platform(pool) => pool.close().await,
-            Self::Guest {
-                budget, statements, ..
-            } => {
-                statements.close();
-                budget.reads.close().await;
-                let mut ticks = drain_ticks();
-                while statements.status().size != 0 {
-                    ticks.tick().await;
-                }
-            }
         }
     }
 }
@@ -201,7 +128,7 @@ impl WamnPostgres {
                     let pools = self.pools.read().expect("pool registry lock poisoned");
                     let mut open = false;
                     for pool in pools.active.values().chain(&pools.retiring) {
-                        pool.pool.close_idle();
+                        pool.close_idle();
                         open |= pool.pool.size() != 0;
                     }
                     if let Some(result) = result.take_if(|_| !open && pools.retiring.is_empty()) {
@@ -241,7 +168,7 @@ impl WamnPostgres {
                         // sessions first, including returns already in SQLx's ping.
                         while pool.pool.size() != 0 {
                             ticks.tick().await;
-                            pool.pool.close_idle();
+                            pool.close_idle();
                         }
                     };
                     let bound = async {
@@ -269,21 +196,14 @@ impl WamnPostgres {
             .collect()
     }
 
-    /// Build the pools for the selected login and database.
+    /// Build one SQLx pool for the selected login and database.
     async fn build_pool(
         &self,
         cfg: &ResolvedCredential,
         class: AuthorityClass,
         ping_idle_time: Duration,
     ) -> anyhow::Result<ProjectPool> {
-        // One resolution of the guest login serves both of its clients.
-        let (options, guest) = match class {
-            AuthorityClass::Platform => (crate::connect_options(&cfg.database_url).await?, None),
-            AuthorityClass::GuestSql => {
-                let login = GuestLogin::resolve(&cfg.database_url).await?;
-                (login.sqlx_options(), Some(login))
-            }
-        };
+        let options = crate::connect_options(&cfg.database_url).await?;
         let timeout = cfg.statement_timeout_ms.to_string();
         let size = u32::try_from(match class {
             AuthorityClass::GuestSql => cfg.guest_pool_max_size,
@@ -293,16 +213,11 @@ impl WamnPostgres {
         let drain_on_release = Arc::clone(&self.drain);
         let discard_idle = Arc::clone(&self.drain);
         let retire_on_release = retiring.clone();
-        let released = guest.as_ref().map(|_| Arc::new(tokio::sync::Notify::new()));
-        let notify_on_release = released.as_ref().map(Arc::clone);
-        let sqlx = PgPoolOptions::new()
+        let pool = PgPoolOptions::new()
             .max_connections(size)
             .acquire_timeout(Duration::from_millis(cfg.wait_timeout_ms))
             .test_before_acquire(false)
             .after_release(move |_, _| {
-                if let Some(released) = &notify_on_release {
-                    released.notify_waiters();
-                }
                 Box::pin(std::future::ready(Ok(drain_on_release
                     .deadline
                     .get()
@@ -336,32 +251,10 @@ impl WamnPostgres {
                 })
             })
             .connect_lazy_with(options);
-        let pool = match (guest, released) {
-            (Some(login), Some(released)) => {
-                let wait = Duration::from_millis(cfg.wait_timeout_ms);
-                let budget = Arc::new(LoginBudget::new(sqlx, cfg.guest_pool_max_size, released));
-                let statements = build_guest_pool(
-                    login,
-                    &budget,
-                    GuestPoolSettings {
-                        wait,
-                        statement_timeout_ms: cfg.statement_timeout_ms,
-                        ping_idle_time,
-                        drain: Arc::clone(&self.drain),
-                        retiring: retiring.subscribe(),
-                    },
-                )?;
-                ProjectPools::Guest {
-                    budget,
-                    statements,
-                    wait,
-                }
-            }
-            _ => ProjectPools::Platform(sqlx),
-        };
         Ok(ProjectPool {
             pool,
             retiring,
+            guest_statements: crate::GuestStatementCache::new(size),
             statement_timeout_ms: cfg.statement_timeout_ms,
         })
     }
@@ -399,27 +292,10 @@ impl WamnPostgres {
                 return Err(failure(CheckoutErrorType::CredentialResolution, Some(e)));
             }
         };
-        // A guest credential never reaches SQLx's URL parser, which reads and logs a password file.
-        let login = if class == AuthorityClass::GuestSql {
-            GuestLogin::login_name(&cfg.database_url)
-                .await
-                .map_err(anyhow::Error::from)
-        } else {
-            crate::identity(&cfg.database_url)
-                .await
-                .map(|(login, _)| login)
-        }
-        .map_err(|error| failure(CheckoutErrorType::CredentialIdentity, Some(error)))?;
+        let (login, _) = crate::identity(&cfg.database_url)
+            .await
+            .map_err(|error| failure(CheckoutErrorType::CredentialIdentity, Some(error)))?;
         let key = PoolKey::new(project, login);
-        // One login keeps one client type: the guest path never receives a SQLx pool.
-        let conflict = || {
-            tracing::warn!(
-                project = %project,
-                class = class.as_str(),
-                "wamn:postgres: login already serves another authority class"
-            );
-            failure(CheckoutErrorType::LoginConflict, None)
-        };
         if let Some(pool) = self
             .pools
             .read()
@@ -427,11 +303,7 @@ impl WamnPostgres {
             .active
             .get(&key)
         {
-            return if pool.pool.serves(class) {
-                Ok(Arc::clone(pool))
-            } else {
-                Err(conflict())
-            };
+            return Ok(Arc::clone(pool));
         }
         let pp = match self.build_pool(&cfg, class, POOL_PING_IDLE_TIME).await {
             Ok(pool) => Arc::new(pool),
@@ -449,32 +321,26 @@ impl WamnPostgres {
             .pools
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pool = w.active.entry(key).or_insert(pp);
-        if pool.pool.serves(class) {
-            Ok(Arc::clone(pool))
-        } else {
-            Err(conflict())
-        }
+        Ok(Arc::clone(w.active.entry(key).or_insert(pp)))
     }
 
     pub fn destroy(&self, obj: Object) {
         destroy_connection(obj);
     }
 
-    async fn checkout(
+    async fn checkout_class(
         &self,
         class: AuthorityClass,
         project: &wamn_registry::ProjectId,
         project_env_key: Option<&wamn_registry::ProjectEnvKey>,
-        guest_statement: bool,
-    ) -> Result<(CheckedOut, Arc<ProjectPool>), CheckoutError> {
+    ) -> Result<(Object, Arc<ProjectPool>), CheckoutError> {
         async {
             let mut pp = self.ensure_pool(class, project, project_env_key).await?;
-            let mut acquired = pp.acquire(guest_statement).await;
-            if acquired.is_err() && *pp.retiring.borrow() {
+            let mut acquired = pp.acquire().await;
+            if matches!(acquired, Err(sqlx::Error::PoolClosed)) && *pp.retiring.borrow() {
                 // Resolve again only after the stale acquisition has been cancelled.
                 pp = self.ensure_pool(class, project, project_env_key).await?;
-                acquired = pp.acquire(guest_statement).await;
+                acquired = pp.acquire().await;
             }
             let obj = acquired.map_err(|e| {
                 tracing::warn!(
@@ -483,7 +349,12 @@ impl WamnPostgres {
                     error = %e,
                     "wamn:postgres pool checkout failed"
                 );
-                CheckoutError::new(CheckoutErrorType::PoolAcquire, project, class, Some(e))
+                CheckoutError::new(
+                    CheckoutErrorType::PoolAcquire,
+                    project,
+                    class,
+                    Some(e.into()),
+                )
             })?;
             Ok((obj, pp))
         }
@@ -494,42 +365,7 @@ impl WamnPostgres {
         .await
     }
 
-    async fn checkout_class(
-        &self,
-        class: AuthorityClass,
-        project: &wamn_registry::ProjectId,
-        project_env_key: Option<&wamn_registry::ProjectEnvKey>,
-    ) -> Result<(Object, Arc<ProjectPool>), CheckoutError> {
-        let (CheckedOut::Sqlx(connection), pool) = self
-            .checkout(class, project, project_env_key, false)
-            .await?
-        else {
-            unreachable!("SQLx checkout selected");
-        };
-        Ok((connection, pool))
-    }
-
-    /// Acquire a guest session for an application statement or write claim.
-    pub async fn checkout_guest_sql(
-        &self,
-        project: &wamn_registry::ProjectId,
-        project_env_key: &wamn_registry::ProjectEnvKey,
-    ) -> Result<(GuestConnection, Arc<ProjectPool>), CheckoutError> {
-        let (CheckedOut::Guest(connection), pool) = self
-            .checkout(
-                AuthorityClass::GuestSql,
-                project,
-                Some(project_env_key),
-                true,
-            )
-            .await?
-        else {
-            unreachable!("guest statement checkout selected");
-        };
-        Ok((connection, pool))
-    }
-
-    /// Acquire an authorization read connection with the guest login.
+    /// Acquire a connection for guest-visible `wamn:postgres` calls.
     ///
     /// Checkout uses [`AuthorityClass::GuestSql`] and a credential for the given
     /// project and project environment key.
@@ -557,56 +393,3 @@ impl WamnPostgres {
 #[cfg(test)]
 #[path = "../tests/internal/checkout_live.rs"]
 mod checkout_live;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pool::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
-
-    /// A platform credential that names the guest login cannot share its pool.
-    #[tokio::test]
-    async fn a_login_keeps_the_client_type_of_its_first_pool() {
-        let key: wamn_registry::ProjectEnvKey = "acme--dev--billing".parse().unwrap();
-        let triple = key.triple();
-        let database = wamn_registry::name::project_env_database_name(
-            &triple.org,
-            &triple.project,
-            &triple.env,
-            &"a1b2c3d4".parse().unwrap(),
-        );
-        let url = format!(
-            "postgres://{}:pw@{}:5432/{database}",
-            wamn_role::APP_LOGIN,
-            wamn_registry::name::project_database_host(
-                &database,
-                &wamn_registry::name::env_key(&triple.org, &triple.env),
-            )
-        );
-        let config = ProjectConfig {
-            credentials: ClassCredentials::default()
-                .with_class(AuthorityClass::GuestSql, url.as_str())
-                .with_class(AuthorityClass::Platform, url.as_str()),
-            guest_pool_max_size: 1,
-            platform_pool_max_size: 1,
-            wait_timeout_ms: 1,
-            statement_timeout_ms: 1,
-        };
-        for (first, second) in [
-            (AuthorityClass::Platform, AuthorityClass::GuestSql),
-            (AuthorityClass::GuestSql, AuthorityClass::Platform),
-        ] {
-            let mut provider = StaticCredentialProvider::default();
-            provider.insert(triple.project.clone(), config.clone());
-            let postgres = WamnPostgres::with_provider(Arc::new(provider));
-            postgres
-                .ensure_pool(first, &triple.project, Some(&key))
-                .await
-                .expect("the first class builds its pool");
-            let error = postgres
-                .ensure_pool(second, &triple.project, Some(&key))
-                .await
-                .expect_err("the other class must not receive that pool");
-            assert!(matches!(error.type_, CheckoutErrorType::LoginConflict));
-        }
-    }
-}

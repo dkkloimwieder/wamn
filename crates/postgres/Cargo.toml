@@ -15,14 +15,6 @@ wamn-registry.workspace = true
 wamn-role.workspace = true
 wamn-identity-protocol.workspace = true
 postgres-protocol.workspace = true
-deadpool.workspace = true
-deadpool-postgres.workspace = true
-hashlink.workspace = true
-percent-encoding.workspace = true
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
-tokio-postgres.workspace = true
-tokio-postgres-rustls.workspace = true
-webpki-roots.workspace = true
 wamn-principal.workspace = true
 url.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }

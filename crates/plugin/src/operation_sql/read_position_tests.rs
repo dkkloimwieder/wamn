@@ -2,13 +2,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use futures_util::StreamExt as _;
-use sqlx::Connection as _;
+use sqlx::{Connection as _, postgres::PgPoolOptions};
 use wamn_engine::invocation_scope::InvocationExecution;
-use wamn_postgres::SessionIdentity;
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
+use wamn_postgres::{ConnectionGuard, GuestStatementCache, SessionIdentity};
 use wamn_test_infrastructure::{database, identity};
 
 use super::begin_on_connection;
-use super::test_pool::TestGuestPool;
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
@@ -35,19 +35,22 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
     .execute(&mut writer)
     .await?;
 
-    let pool = TestGuestPool::new(&project)?;
+    let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+        .await?;
     let mut connection = pool.acquire().await?;
-    let reader_pid: i32 = connection
-        .connection()
-        .client()
-        .query_typed_one("SELECT pg_catalog.pg_backend_pid()", &[])
-        .await?
-        .try_get(0)?;
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .persistent(false)
+        .fetch_one(&mut *connection)
+        .await?;
     let identity = SessionIdentity {
         user_id: Some(principal),
         app: Some("receiving".parse()?),
         ..SessionIdentity::default()
     };
+    let statements = GuestStatementCache::new(1);
 
     let mut observer = database::observer(&project.postgres, &project.database).await?;
     let mut blocker = project.admin().await?;
@@ -56,10 +59,22 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
         .execute(&mut *lock)
         .await?;
 
-    let (read, _) = begin_on_connection(connection, &identity, true, None, 5000, None).await?;
-    // The first call of the read sends its setup batch.
-    let (position, before_write) =
-        tokio::try_join!(async { anyhow::Ok(read.wal_position().await?) }, async {
+    let ((read, _), before_write) = tokio::try_join!(
+        async {
+            anyhow::Ok(
+                begin_on_connection(
+                    ConnectionGuard::new(connection),
+                    &identity,
+                    true,
+                    None,
+                    5000,
+                    &statements,
+                    None,
+                )
+                .await?,
+            )
+        },
+        async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
@@ -85,7 +100,8 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
                 .await?;
             lock.rollback().await?;
             anyhow::Ok(before_write)
-        })?;
+        }
+    )?;
 
     // A read using READ COMMITTED would miss the row after this deletion.
     let mut deletion = writer.begin().await?;
@@ -112,6 +128,7 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
         "the operation snapshot did not retain the writer's row"
     );
 
+    let position = read.wal_position().await?;
     let precedes_write: bool = sqlx::query_scalar("SELECT $1::text::pg_lsn <= $2::text::pg_lsn")
         .bind(position)
         .bind(before_write)

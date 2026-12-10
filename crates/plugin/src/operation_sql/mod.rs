@@ -9,10 +9,6 @@ mod write_log;
 
 #[cfg(test)]
 mod read_position_tests;
-#[cfg(test)]
-mod setup_batch_tests;
-#[cfg(test)]
-pub(crate) mod test_pool;
 
 use std::fmt;
 use std::sync::Arc;
@@ -26,12 +22,11 @@ pub use native::{
     administration_transaction, executor_write, prepare_administration,
     run_administration_transaction,
 };
-use transaction::Setup;
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
 use wamn_postgres::{
-    BoundIdentity, GuestConnection, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
+    ConnectionGuard, GuestStatementCache, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
 };
 use wamn_registry::{ProjectEnvKey, ProjectId};
 use write_log::WriteLog;
@@ -63,16 +58,6 @@ pub(super) struct ClaimRequest<'a> {
     pub(super) operation: &'a CanonicalName,
     pub(super) key: &'a str,
     pub(super) bytes: &'a [u8],
-}
-
-/// When a transaction sends its write-log claim.
-pub(super) enum ClaimSend<'a, 'b> {
-    /// With the setup batch at begin. The host waits for the claim, and the
-    /// flag says whether an error came from the claim.
-    AtBegin(&'a ClaimRequest<'b>, &'a mut bool),
-    /// With the setup batch before the first statement. [`Transaction::claim_held`]
-    /// confirms the claim after the operation ran.
-    WithFirstStatement(&'a ClaimRequest<'b>),
 }
 
 type RowBatches = BoxStream<'static, Vec<Vec<SqlValue>>>;
@@ -107,33 +92,33 @@ pub(super) async fn begin(
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
-    claim: Option<ClaimSend<'_, '_>>,
+    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
 ) -> Result<(Arc<Transaction>, bool), SqlError> {
     let (connection, policy) = postgres
-        .checkout_guest_sql(target.project, target.env)
+        .checkout_guest(target.project, target.env)
         .await
         .map_err(checkout_pg_error)?;
     begin_on_connection(
-        connection,
+        ConnectionGuard::new(connection),
         identity,
         read,
         causation,
         policy.statement_timeout_ms,
+        &policy.guest_statements,
         claim,
     )
     .await
     .map(|(transaction, claimed)| (Arc::new(transaction), claimed))
 }
 
-/// Begin a guest transaction. The flag says whether a claim sent at begin
-/// inserted its key.
 async fn begin_on_connection(
-    connection: GuestConnection,
+    mut connection: ConnectionGuard,
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
     statement_timeout_ms: u32,
-    claim: Option<ClaimSend<'_, '_>>,
+    statements: &GuestStatementCache,
+    claim: Option<(&ClaimRequest<'_>, &mut bool)>,
 ) -> Result<(Transaction, bool), SqlError> {
     let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
@@ -144,66 +129,12 @@ async fn begin_on_connection(
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
-    begin_with_batch(
-        connection,
-        bound,
-        identity,
-        read,
-        statement_timeout_ms,
-        claim,
-    )
-    .await
-}
-
-/// Hold the setup batch for the first statement, or send it now with a claim
-/// at begin.
-async fn begin_with_batch(
-    mut connection: GuestConnection,
-    bound: BoundIdentity,
-    identity: &SessionIdentity,
-    read: bool,
-    statement_timeout_ms: u32,
-    claim: Option<ClaimSend<'_, '_>>,
-) -> Result<(Transaction, bool), SqlError> {
-    let (request, started) = match claim {
-        Some(ClaimSend::AtBegin(request, started)) => (request, started),
-        // The first statement sends the setup batch with it.
-        held => {
-            let last = match held {
-                Some(ClaimSend::WithFirstStatement(request)) => {
-                    Some(write_log::held_claim_sql(request))
-                }
-                _ => None,
-            };
-            let claim = last.is_some();
-            let begin = bound.hold_guest(connection.connection(), identity, last);
-            return Ok((
-                Transaction::new(
-                    connection,
-                    Setup::Held(begin),
-                    claim,
-                    statement_timeout_ms,
-                    read,
-                ),
-                false,
-            ));
-        }
-    };
-    let mut begin = bound.hold_guest(
-        connection.connection(),
-        identity,
-        Some(write_log::claim_sql(request)),
-    );
-    let answer = begin.bind(connection.connection(), Some(started)).await?;
-    let claimed = answer.returned_row;
+    let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
+    let (xid, wal_position, claimed) = bound
+        .bind_guest(connection.connection(), statements, claim)
+        .await?;
     Ok((
-        Transaction::new(
-            connection,
-            Setup::Answered(answer),
-            false,
-            statement_timeout_ms,
-            read,
-        ),
+        Transaction::new(connection, xid, statement_timeout_ms, wal_position),
         claimed,
     ))
 }

@@ -3,10 +3,13 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
-use tokio_postgres::types::Type;
+use sqlx::postgres::PgPoolOptions;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{GuestConnection, SessionIdentity, SqlError, transaction_identity_sql};
+use wamn_postgres::{
+    ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError,
+    bind_transaction_identity,
+};
 use wamn_test_infrastructure::{database, identity};
 
 use crate::PgError;
@@ -14,12 +17,13 @@ use crate::operation_sql::transaction::{restore_connection, take_conn};
 use crate::operation_sql::{CommitFailure, SqlValue, Transaction, begin_on_connection};
 use crate::types::into_guest_error;
 
-use crate::operation_sql::test_pool::{TIMEOUT_MS, TestGuestPool};
+const TIMEOUT_MS: u32 = 5000;
 
 struct GuestPool {
     project: database::Project,
-    pool: TestGuestPool,
+    pool: sqlx::PgPool,
     identity: SessionIdentity,
+    statements: GuestStatementCache,
 }
 
 impl GuestPool {
@@ -28,7 +32,11 @@ impl GuestPool {
         let principal =
             identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
                 .await?;
-        let pool = TestGuestPool::new(&project)?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+            .await?;
         Ok(Self {
             project,
             pool,
@@ -37,6 +45,7 @@ impl GuestPool {
                 app: Some("receiving".parse()?),
                 ..SessionIdentity::default()
             },
+            statements: GuestStatementCache::new(1),
         })
     }
 
@@ -47,23 +56,29 @@ impl GuestPool {
 
     async fn begin_on_backend(&self, expected_pid: i32) -> anyhow::Result<Transaction> {
         let mut connection = self.pool.acquire().await?;
-        let pid: i32 = connection
-            .connection()
-            .client()
-            .query_typed_one("SELECT pg_catalog.pg_backend_pid() AS pid", &[])
-            .await?
-            .try_get(0)?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid() AS pid")
+            .persistent(false)
+            .fetch_one(&mut *connection)
+            .await?;
         ensure!(pid == expected_pid, "the pool did not reuse the connection");
         self.begin_with(connection, &self.identity).await
     }
 
     async fn begin_with(
         &self,
-        connection: GuestConnection,
+        connection: Object,
         identity: &SessionIdentity,
     ) -> anyhow::Result<Transaction> {
-        let (transaction, _) =
-            begin_on_connection(connection, identity, false, None, TIMEOUT_MS, None).await?;
+        let (transaction, _) = begin_on_connection(
+            ConnectionGuard::new(connection),
+            identity,
+            false,
+            None,
+            TIMEOUT_MS,
+            &self.statements,
+            None,
+        )
+        .await?;
         Ok(transaction)
     }
 
@@ -141,18 +156,16 @@ async fn run_parameterized_query(transaction: &Transaction) -> anyhow::Result<()
 }
 
 async fn plan_stats(transaction: &Transaction) -> anyhow::Result<(i32, DateTime<Utc>, i64)> {
-    let mut connection = take_conn(&transaction.state)?;
-    let row = connection
-        .connection()
-        .client()
-        .query_typed_one(
-            "SELECT pg_backend_pid(), prepare_time, generic_plans
+    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+    let stats = sqlx::query_as(
+        "SELECT pg_backend_pid(), prepare_time, generic_plans
          FROM pg_catalog.pg_prepared_statements WHERE statement = $1 AND NOT from_sql",
-            &[(&PARAMETERIZED_QUERY, Type::TEXT)],
-        )
-        .await
-        .context("read the plan counters")?;
-    let stats = (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+    )
+    .bind(PARAMETERIZED_QUERY)
+    .persistent(false)
+    .fetch_one(connection.connection())
+    .await
+    .context("read the plan counters")?;
     restore_connection(connection, &transaction.state);
     Ok(stats)
 }
@@ -309,18 +322,16 @@ async fn guest_commit_and_chain_fails_host_rollback() -> anyhow::Result<()> {
     let transaction = guest.begin().await?;
     let backend = backend_pid(&transaction).await?;
     guest_query(&transaction, "COMMIT AND CHAIN", Vec::new()).await?;
-    let mut connection = take_conn(&transaction.state)?;
-    connection
-        .connection()
-        .client()
-        .batch_execute(&transaction_identity_sql(
-            &principal,
-            "",
-            "receiving",
-            None,
-            None,
-        ))
-        .await?;
+    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+    bind_transaction_identity(
+        connection.connection(),
+        &principal,
+        "",
+        "receiving",
+        None,
+        None,
+    )
+    .await?;
     restore_connection(connection, &transaction.state);
     let rows = guest_query(
         &transaction,
@@ -414,20 +425,17 @@ async fn mark_host_plan(transaction: &Transaction) -> anyhow::Result<i32> {
         .wal_position()
         .await
         .map_err(|_| anyhow::anyhow!("host statement failed"))?;
-    let mut connection = take_conn(&transaction.state)?;
+    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
     // The WAL position statement is the only prepared statement on this new session.
-    let backend = connection
-        .connection()
-        .client()
-        .query_typed_one(
-            "SELECT pg_backend_pid() FROM (
+    let backend = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM (
             SELECT set_config('wamn_test.host_plan', name, true)
             FROM pg_catalog.pg_prepared_statements WHERE NOT from_sql LIMIT 1
          ) AS prepared",
-            &[],
-        )
-        .await?
-        .try_get(0)?;
+    )
+    .persistent(false)
+    .fetch_one(connection.connection())
+    .await?;
     restore_connection(connection, &transaction.state);
     Ok(backend)
 }
@@ -536,20 +544,18 @@ async fn guest_cache_is_separate_for_apps_on_one_connection() -> anyhow::Result<
 async fn guest_cache_clears_on_an_app_switch_with_the_same_schema() -> anyhow::Result<()> {
     const QUERY: &str = "SELECT wamn_authority.current_app()";
     let cache_state = async |transaction: &Transaction| -> anyhow::Result<(i32, bool)> {
-        let mut connection = take_conn(&transaction.state)?;
-        let row = connection
-            .connection()
-            .client()
-            .query_typed_one(
-                "SELECT pg_catalog.pg_backend_pid(), EXISTS (
+        let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
+        let state = sqlx::query_as(
+            "SELECT pg_catalog.pg_backend_pid(), EXISTS (
                  SELECT 1 FROM pg_catalog.pg_prepared_statements
                  WHERE statement = $1 AND NOT from_sql
              )",
-                &[(&QUERY, Type::TEXT)],
-            )
-            .await
-            .context("read the app statement cache")?;
-        let state = (row.try_get(0)?, row.try_get(1)?);
+        )
+        .bind(QUERY)
+        .persistent(false)
+        .fetch_one(connection.connection())
+        .await
+        .context("read the app statement cache")?;
         restore_connection(connection, &transaction.state);
         Ok(state)
     };
@@ -568,8 +574,6 @@ async fn guest_cache_clears_on_an_app_switch_with_the_same_schema() -> anyhow::R
     let second = guest
         .begin_with(guest.pool.acquire().await?, &second_identity)
         .await?;
-    // The first statement sends the setup batch, which clears the cache.
-    guest_query(&second, "SELECT 1", Vec::new()).await?;
     let (current, prepared) = cache_state(&second).await?;
     ensure!(current == backend, "the pool did not reuse the connection");
     ensure!(
@@ -739,24 +743,20 @@ async fn guest_commit_and_rollback_reset_session_state_before_reuse() -> anyhow:
     .await?;
     for commits in [true, false] {
         let mut connection = guest.pool.acquire().await?;
-        let initial_name: String = connection
-            .connection()
-            .client()
-            .query_typed_one("SHOW application_name", &[])
-            .await?
-            .try_get(0)?;
+        let initial_name: String = sqlx::query_scalar("SHOW application_name")
+            .persistent(false)
+            .fetch_one(&mut *connection)
+            .await?;
         // Seed state that persists independently of commit or rollback.
-        connection
-            .connection()
-            .client()
-            .batch_execute(
-                "SET application_name = 'guest_cache_test';
+        sqlx::raw_sql(
+            "SET application_name = 'guest_cache_test';
              SET statement_timeout = '0';
              SELECT pg_advisory_lock(8);
              CREATE TEMP TABLE cache_temp ();
              LISTEN cache_test;",
-            )
-            .await?;
+        )
+        .execute(&mut *connection)
+        .await?;
         let transaction = guest.begin_with(connection, &guest.identity).await?;
         let backend = backend_pid(&transaction).await?;
         if commits {
@@ -765,74 +765,21 @@ async fn guest_commit_and_rollback_reset_session_state_before_reuse() -> anyhow:
             transaction.rollback().await?;
         }
         let mut connection = guest.pool.acquire().await?;
-        let clean: bool = connection.connection().client().query_typed_one(
+        let clean: bool = sqlx::query_scalar(
             "SELECT pg_backend_pid() = $1
                  AND current_setting('application_name') = $2
                  AND (SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout') = $3
                  AND NOT EXISTS (SELECT FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')
                  AND to_regclass('pg_temp.cache_temp') IS NULL
                  AND NOT EXISTS (SELECT FROM pg_listening_channels())",
-            &[(&backend, Type::INT4), (&initial_name, Type::TEXT), (&i32::try_from(TIMEOUT_MS)?, Type::INT4)],
         )
-        .await?.try_get(0)?;
-        connection.repool();
+        .bind(backend)
+        .bind(initial_name)
+        .bind(i32::try_from(TIMEOUT_MS)?)
+        .persistent(false)
+        .fetch_one(&mut *connection)
+        .await?;
         ensure!(clean, "the reused session carried guest state");
     }
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn missing_argument_returns_the_server_refusal_and_keeps_the_connection() -> anyhow::Result<()>
-{
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let backend = backend_pid(&transaction).await?;
-    let result = query_outcome(
-        &transaction,
-        "SELECT $1::integer, $2::integer",
-        vec![SqlValue::Int32(1)],
-    )
-    .await?;
-    ensure!(
-        matches!(result, Err(SqlError::QueryError((code, _))) if code == "08P01"),
-        "PostgreSQL did not refuse the Bind message"
-    );
-    transaction.rollback().await?;
-    let next = guest.begin_on_backend(backend).await?;
-    commit(&next).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn invalid_numeric_argument_returns_its_input_sqlstate() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let result = query_outcome(
-        &transaction,
-        "SELECT $1::integer, $2::numeric",
-        vec![SqlValue::Int32(1), SqlValue::Numeric("0x10".into())],
-    )
-    .await?;
-    ensure!(
-        matches!(result, Err(SqlError::QueryError((code, _))) if code == "22P02"),
-        "the invalid numeric argument did not return its input error"
-    );
-    transaction.rollback().await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn copy_response_closes_the_connection() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let backend = backend_pid(&transaction).await?;
-    let result = query_outcome(&transaction, "COPY (SELECT 1) TO STDOUT", Vec::new()).await?;
-    ensure!(
-        matches!(result, Err(SqlError::ConnectionUnavailable)),
-        "a COPY response did not end the connection"
-    );
-    transaction.rollback().await?;
-    ensure_replaced(&guest, backend).await
 }

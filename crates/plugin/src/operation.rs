@@ -374,7 +374,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let trace = accessor.with(|mut access| invocation_trace(&mut access.get()));
         if let Some(transaction) = open.transaction()
             && let Err(failure) = trace
-                .run(transaction.finish_read(open.postgres.scopes.execution(open.scope())))
+                .run(transaction.commit(open.postgres.scopes.execution(open.scope())))
                 .await
         {
             return Ok(Err(match failure {
@@ -444,7 +444,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
                     false,
                 )?;
                 let transaction = postgres
-                    .hold_operation_transaction(open.scope())
+                    .begin_operation_transaction(open.scope())
                     .await
                     .map_err(Refusal::Postgres)?;
                 scope_registry::bind_operation_transaction(
@@ -790,14 +790,11 @@ fn authorize_entry(
     Ok((open, facts))
 }
 
-/// Claim the key of one request element. A held claim goes with the first
-/// statement of the operation, and the operation runs as a new claim.
 async fn claim_operation(
     open: &OpenOperation,
     transacted: bool,
     delete: bool,
     request: Vec<u8>,
-    hold: bool,
 ) -> Result<Claim, Refusal> {
     Ok(if transacted {
         let request = ClaimRequest {
@@ -806,19 +803,11 @@ async fn claim_operation(
             bytes: &request,
         };
         let known_result = delete.then(|| super::write_log::DELETED_RESULT.to_owned());
-        let (transaction, claim) = if hold {
-            let transaction = open
-                .postgres
-                .begin_held_claim(open.scope(), request, known_result)
-                .await
-                .map_err(Refusal::Postgres)?;
-            (transaction, Claim::New)
-        } else {
-            open.postgres
-                .begin_claimed_transaction(open.scope(), request, known_result, &mut false)
-                .await
-                .map_err(Refusal::Postgres)?
-        };
+        let (transaction, claim) = open
+            .postgres
+            .begin_claimed_transaction(open.scope(), request, known_result, &mut false)
+            .await
+            .map_err(Refusal::Postgres)?;
         if matches!(claim, Claim::New) {
             scope_registry::bind_operation_transaction(
                 &open.postgres.scopes,
@@ -868,8 +857,6 @@ struct PostgresLogged<'a, Prepare, Invoke> {
     open: Option<OpenOperation>,
     signing: Option<WriteSigning<'a>>,
     signing_invocations: VecDeque<OpenOperation>,
-    /// A held claim found its key taken, so the next claim waits for its answer at begin.
-    claim_at_begin: bool,
 }
 
 impl<Prepare, Invoke, Fut> LoggedOperation for PostgresLogged<'_, Prepare, Invoke>
@@ -894,7 +881,6 @@ where
             self.policy.host_transaction,
             self.policy.type_ == Some(AppOperationType::Delete),
             hash,
-            !std::mem::take(&mut self.claim_at_begin),
         )
         .await;
         match &claim {
@@ -918,34 +904,6 @@ where
     async fn invoke(&mut self, element: &serde_json::Value) -> anyhow::Result<NodeOutcome> {
         let open = self.open.as_ref().expect("the element holds a new claim");
         (self.invoke)(Arc::from(open.scope()), serde_json::to_string(&[element])?).await
-    }
-
-    async fn claim_held(&mut self) -> Result<bool, Refusal> {
-        let open = self.open.as_mut().expect("the element holds a new claim");
-        // An autocommit claim committed before the operation ran.
-        let Some(transaction) = open.transaction() else {
-            return Ok(true);
-        };
-        let held = transaction.claim_held().await;
-        if matches!(held, Ok(true)) {
-            return Ok(true);
-        }
-        // The key is taken, or the setup batch failed: discard the run.
-        let rollback = transaction.rollback().await;
-        scope_registry::revoke_operation_transaction(&open.postgres.scopes, open.scope());
-        let outcome = match (held, rollback) {
-            (Ok(_), Ok(())) => Ok(false),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(Refusal::Postgres(error)),
-        };
-        // A failure records its delivery outcome here, as a claim at begin
-        // does. The claim again records the outcome of a taken key.
-        if outcome.is_err() {
-            open.record(DeliveryClass::ExecutionFailed);
-        }
-        open.settled = true;
-        self.open = None;
-        self.claim_at_begin = outcome.is_ok();
-        outcome
     }
 
     async fn settle(&mut self, settlement: Settlement) -> Result<(), SettlementError> {
@@ -1067,7 +1025,6 @@ impl OperationHost {
                 open: None,
                 signing,
                 signing_invocations: VecDeque::new(),
-                claim_at_begin: false,
             },
             operation,
             input,
@@ -1311,6 +1268,3 @@ impl OperationHost {
         Ok(outcome)
     }
 }
-
-#[cfg(test)]
-mod held_claim_tests;

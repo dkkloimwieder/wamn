@@ -13,6 +13,7 @@ use tracing::subscriber::Interest;
 use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{Layer as _, Registry};
 use wash_runtime::observability::{install_providers, log_configuration};
 
@@ -50,7 +51,9 @@ pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
     let providers = match install_providers() {
         Ok(providers) => providers,
         Err(error) => {
-            install(SampledSpans(Registry::default().with(fmt_layer)))?;
+            SampledSpans(Registry::default().with(fmt_layer))
+                .try_init()
+                .context("failed to install the tracing subscriber")?;
             tracing::warn!("failed to set up OTLP export: {error:#}; continuing without it");
             log_configuration();
             return Ok(());
@@ -63,29 +66,16 @@ pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
     let otel_tracer_layer = providers
         .tracing_layer()
         .map(|layer| layer.with_filter(level));
-    install(SampledSpans(
+    SampledSpans(
         Registry::default()
             .with(fmt_layer)
             .with(otel_logs_layer)
             .with(otel_tracer_layer),
-    ))?;
+    )
+    .try_init()
+    .context("failed to install the tracing subscriber")?;
     log_configuration();
     Ok(())
-}
-
-/// Install the process subscriber and bridge `log` records into it.
-///
-/// tokio-postgres logs SQL text and parameter values. The bridge drops its
-/// records before any output or export sees them; other targets keep their levels.
-fn install(subscriber: impl Subscriber + Send + Sync + 'static) -> anyhow::Result<()> {
-    use tracing_log::AsLog as _;
-    tracing::subscriber::set_global_default(subscriber)
-        .context("failed to install the tracing subscriber")?;
-    tracing_log::LogTracer::builder()
-        .with_max_level(LevelFilter::current().as_log())
-        .ignore_crate("tokio_postgres")
-        .init()
-        .context("failed to install the log bridge")
 }
 
 /// Whether the active OpenTelemetry span lets a new span be created.

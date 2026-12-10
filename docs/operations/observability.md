@@ -5,7 +5,6 @@ OTLP is the OpenTelemetry protocol.
 The collector receives spans from the edge, hosts, control, control operation Jobs, and identity. It also receives host logs.
 The collector removes span URL user names and passwords and strips queries from span, span event, and log attributes.
 A host at debug level still writes the full URI to its own pod log. [Collector URL and trace context group rules](deployment.md#collector-url-queries)
-The records of the `tokio_postgres` crate hold SQL text and parameter values. The `log` bridge drops them. Other targets keep their levels.
 On GCP, it writes the spans and logs to the bucket `gs://wamn-dev-otel`.
 Each gzip file contains one OTLP JSON batch. Object paths use UTC hours.
 
@@ -63,12 +62,7 @@ The first-byte span uses the response-header boundary. Its duration includes req
 ### Authorization and database spans
 
 Each query span times one host-issued SQL call. A prepare span can finish without network I/O when SQLx reuses a prepared statement.
-If the connection has not prepared a guest statement, the statement has a prepare span.
 PostgreSQL executes some transaction steps in a single protocol message. The commit span covers the result record when it shares that message.
-If a guest statement comes first in a transaction that `authorize` opens or in a logged write, the setup batch goes with that statement. In a logged write, the batch includes the write-log claim.
-Then the transaction has no `wamn.postgres.bind_identity` span, and the setup wait is part of the `wamn.postgres` span.
-So each wait of a guest read or write on the database has one span. A read by id with a cached statement closes one database span, and then it replies.
-A write with two cached statements closes three: one for each statement and one for its commit.
 
 | Span | Parent | What it times | Attributes set by the request path |
 | --- | --- | --- | --- |
@@ -80,18 +74,19 @@ A write with two cached statements closes three: one for each statement and one 
 | `wamn.auth.subject.query` | `wamn.operation.http` | Resolve a session subject to a project principal | None |
 | `wamn.auth.pat.query` | `wamn.auth.identity` | Read the project record for a personal access token | None |
 | `wamn.postgres.acquire` | `wamn.operation.http` or the enclosing authorization span | Connection lookup and wait for a pool connection | `wamn.authority_class` |
-| `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout on a new connection | None |
+| `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout when SQLx opens a connection | None |
 | `wamn.postgres.ping` | `wamn.postgres.acquire` | Ping a reused connection that was idle for more than one second | None |
-| `wamn.postgres.bind_identity` | `wamn.operation.http` | Send the transaction setup batch alone and wait for it. The batch holds the caller identity and session values. For a number set, and for a logged write that claims its key again, it also holds the write-log claim and any key wait. If a host step, such as `wal-position`, comes before the first guest statement, or a logged write sends no statement, a transaction that `authorize` opens or a logged write also sends the batch alone. The batch includes the WAL lookup for guest reads. | `wamn.authority_class` |
+| `wamn.postgres.bind_identity` | `wamn.operation.http` | Set the caller identity and session values in the transaction setup batch. The batch includes the WAL lookup for guest reads or the initial write-log claim and any key wait for logged writes. | `wamn.authority_class` |
 | `wamn.postgres.write_log.claim` | `wamn.operation.http` | Insert an autocommit claim or retry the insert if a conflicting claim disappeared | None |
 | `wamn.postgres.write_log.read` | `wamn.operation.http` | Read one existing claim or result, including on each retry | None |
 | `wamn.postgres.write_log.record_result` | `wamn.operation.http` | Store a result when its update uses its own round trip | None |
 | `wamn.postgres.write_log.release` | `wamn.operation.http` | Delete a refused claim | None |
 | `wamn.postgres.prepare_commit` | `wamn.operation.http` | Prepare an administration commit | None |
-| `wamn.postgres.commit` | `wamn.operation.http` | Commit, including identity validation and session reset in a guest transaction. For a guest read, `finish-read` sends the batch and replies. The span ends at the answer. | Guest batch only, `write_log.result` says whether it includes the write-log update |
-| `wamn.postgres.rollback` | `wamn.operation.http` | Roll back, including the transaction identity test and session reset in a guest transaction. A transaction that its write-log claim aborted rolls back without the identity test. | None |
-| `wamn.postgres` | `wamn.operation.http` | One guest statement through result streaming. The first statement of a transaction that `authorize` opens or of a logged write also sends the setup batch and waits for its answer, including any write-log claim and key wait. | `db.system`, `db.operation`, and the effect fields below |
-| `wamn.postgres.prepare_statement` | `wamn.postgres` | Prepare a guest statement that the connection has not prepared, and read its column types | None |
+| `wamn.postgres.commit` | `wamn.operation.http` | Commit, including identity validation and session reset in a guest transaction | Guest batch only, `write_log.result` says whether it includes the write-log update |
+| `wamn.postgres.rollback` | `wamn.operation.http` | Roll back, including the transaction identity test and session reset in a guest transaction | None |
+| `wamn.postgres.clear_statement_cache` | `wamn.operation.http` | Clear SQLx's prepared statements before guest SQL runs when the session's cache cannot be reused | None |
+| `wamn.postgres` | `wamn.operation.http` | One guest statement through result streaming | `db.system`, `db.operation`, and the effect fields below |
+| `wamn.postgres.prepare_statement` | `wamn.postgres` | Prepare the guest statement and read its column types | None |
 | `wamn.postgres.wal_position` | `wamn.operation.http` | Read the current write-ahead log position on demand in a write transaction | None |
 | `wamn.postgres.prepare_number_sequence` | `wamn.operation.http` | Prepare the number sequence lookup | None |
 | `wamn.postgres.read_number_sequence` | `wamn.operation.http` | Read the number sequence and its pattern | None |
