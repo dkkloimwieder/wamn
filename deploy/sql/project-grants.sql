@@ -25,12 +25,13 @@ GRANT SELECT ON platform.user_role TO wamn_app;
 GRANT SELECT ON platform.permission TO wamn_app;
 GRANT SELECT ON platform.env TO wamn_app;
 
--- The app role claims, reads, finishes and releases write log keys only
--- through these functions.
+-- The app role claims, reads, finishes, completes and releases write log keys
+-- only through these functions.
 REVOKE ALL ON platform.write_log FROM wamn_app;
 GRANT EXECUTE ON FUNCTION platform.claim_write_log(text, text, bytea),
     platform.read_write_log(text, text),
     platform.finish_write_log(text, text, text),
+    platform.complete_write_log(text, text, text),
     platform.release_write_log(text, text)
 TO wamn_app;
 

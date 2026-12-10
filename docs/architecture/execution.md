@@ -473,8 +473,9 @@ A read takes no transaction id and writes no row.
 The [trust rulings](data-access.md#application-sql-trust) govern application SQL.
 A guest that sends `COMMIT` can commit part of an operation and set another caller for its own later statements.
 
-The commit and rollback batches test no transaction id.
-The host returns the connection to the pool if the reset succeeds and the prepared statement guard passes.
+The commit or rollback batch ends the transaction and resets the session in one round trip.
+It does not test which transaction it ends.
+The host returns the connection to the pool if the reset succeeds.
 
 For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
@@ -483,6 +484,9 @@ The guest runs only for a new claim.
 The guest waits for its SQL result before it returns the value that the write log stores.
 The host finishes the write-log claim through `platform.finish_write_log` and commits.
 A missing finish row causes a SQL error, and the host rolls back.
+If application SQL ended the host transaction, no caller remains, so the finish refuses with SQLSTATE `WAMN3`.
+The host then reports `outcome-unknown` and leaves the claim open.
+A two-step claim stores its result through `platform.complete_write_log`.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.
 

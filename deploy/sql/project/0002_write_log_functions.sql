@@ -1,7 +1,7 @@
--- The host claims, reads, finishes and releases write log keys through these
--- functions. The app role holds no right on platform.write_log itself.
--- Each function runs one statement, so its waits, conflicts and errors are
--- those of the statement alone.
+-- The host claims, reads, finishes, completes and releases write log keys
+-- through these functions. The app role holds no right on platform.write_log itself.
+-- Each function changes or reads the table with one statement, so its waits,
+-- conflicts and errors are those of that statement.
 -- ---------------------------------------------------------------------------
 
 -- Insert the claim of one key, and return the key. A committed row of the key
@@ -38,8 +38,10 @@ $$;
 REVOKE ALL ON FUNCTION platform.read_write_log(text, text) FROM PUBLIC;
 
 -- Store the result in the claim of one key that has none, and return the key.
-CREATE FUNCTION platform.finish_write_log(target_operation text, target_key text,
-                                          target_result text)
+-- A claim that commits before its result, such as a two-step claim, completes
+-- through this function.
+CREATE FUNCTION platform.complete_write_log(target_operation text, target_key text,
+                                            target_result text)
 RETURNS SETOF text
 LANGUAGE sql
 SECURITY DEFINER
@@ -49,6 +51,26 @@ AS $$
      WHERE entry.operation = target_operation AND entry.idempotency_key = target_key
        AND entry.result IS NULL
     RETURNING entry.idempotency_key
+$$;
+REVOKE ALL ON FUNCTION platform.complete_write_log(text, text, text) FROM PUBLIC;
+
+-- Complete the claim in the transaction that holds it, before its commit.
+-- The begin batch always sets wamn.principal_id, and the setting ends with the
+-- transaction. With no caller, application SQL has ended the host transaction,
+-- so the function refuses with SQLSTATE WAMN3 and the claim stays open.
+CREATE FUNCTION platform.finish_write_log(target_operation text, target_key text,
+                                          target_result text)
+RETURNS SETOF text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF NULLIF(current_setting('wamn.principal_id', true), '') IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'WAMN3', MESSAGE = 'caller-required';
+    END IF;
+    RETURN QUERY SELECT platform.complete_write_log(target_operation, target_key, target_result);
+END
 $$;
 REVOKE ALL ON FUNCTION platform.finish_write_log(text, text, text) FROM PUBLIC;
 

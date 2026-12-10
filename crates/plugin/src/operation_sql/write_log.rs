@@ -32,9 +32,13 @@ const CLAIM_SQL: &str = "SELECT * FROM platform.claim_write_log($1::pg_catalog.t
 const READ_SQL: &str =
     "SELECT * FROM platform.read_write_log($1::pg_catalog.text, $2::pg_catalog.text)";
 
-/// Store the result in a claim that has none.
-const FINISH_SQL: &str = "SELECT * FROM platform.finish_write_log($1::pg_catalog.text, \
+/// Store the result in a committed claim that has none.
+const COMPLETE_SQL: &str = "SELECT * FROM platform.complete_write_log($1::pg_catalog.text, \
      $2::pg_catalog.text, $3::pg_catalog.text)";
+
+/// The SQLSTATE of `platform.finish_write_log` when the transaction has no
+/// caller, because application SQL ended the host transaction.
+const CALLER_REQUIRED: &str = "WAMN3";
 
 /// Finish the claim and commit in one batch.
 pub(super) async fn commit_transaction(
@@ -68,8 +72,7 @@ pub(super) async fn commit_transaction(
         ))
         .await;
     match result {
-        Some(Ok(true)) => connection.repool(),
-        Some(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
+        Some(Ok(())) => connection.repool(),
         Some(Err(_)) if statements_completed >= commit_statement => {
             tracing::warn!("guest database session reset failed");
         }
@@ -78,7 +81,11 @@ pub(super) async fn commit_transaction(
                 .as_database_error()
                 .and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
             // A refusal before any statement completes leaves the outcome unknown.
-            let refused = database.is_some_and(|error| error.severity() == PgSeverity::Error);
+            // So does a finish with no caller: application SQL ended the host
+            // transaction, and the claim stays open.
+            let refused = database.is_some_and(|error| {
+                error.severity() == PgSeverity::Error && error.code() != CALLER_REQUIRED
+            });
             return Err(if refused && statements_completed > 0 {
                 CommitFailure::RolledBack(map_pg_error(&error))
             } else {
@@ -195,7 +202,7 @@ where
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
     let rows = run(
-        sqlx::query(FINISH_SQL)
+        sqlx::query(COMPLETE_SQL)
             .bind(log_operation(operation))
             .bind(key)
             .bind(result),
@@ -383,7 +390,7 @@ mod tests {
     use crate::number_counter::{NumberSet, NumberSetErrorType, set_number};
     use crate::{OperationHost, PgError};
 
-    use super::super::{ClaimRequest, DatabaseTarget, begin_on_connection};
+    use super::super::{ClaimRequest, CommitFailure, DatabaseTarget, begin_on_connection};
     use super::{Claim, ClaimStep, ConnectionGuard, WriteLog, claim_with};
 
     // The test database listens on a local port instead of the project service address.
@@ -657,6 +664,82 @@ mod tests {
                 );
             } else {
                 assert!(matches!(claim, Claim::New), "{claim:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_write_whose_sql_ends_its_transaction_leaves_the_claim_open() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let principal =
+            identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
+                .await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let holders =
+            sqlx::PgPool::connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+                .await?;
+        let mut observer = database::observer(&project.postgres, &project.database).await?;
+        let identity = SessionIdentity {
+            user_id: Some(principal),
+            app: Some("widget".parse()?),
+            ..SessionIdentity::default()
+        };
+        let statements = GuestStatementCache::new(1);
+        let operation: CanonicalName = "fixture:widget/create@1.0.0".parse()?;
+        let bytes = [0, 0xff];
+
+        for (key, guest_sql) in [
+            ("normal", &[][..]),
+            ("commit", &["COMMIT"][..]),
+            ("commit-and-begin", &["COMMIT", "BEGIN"][..]),
+        ] {
+            let request = ClaimRequest {
+                operation: &operation,
+                key,
+                bytes: &bytes,
+            };
+            let mut started = false;
+            let (transaction, claimed) = begin_on_connection(
+                ConnectionGuard::new(holders.acquire().await?),
+                &identity,
+                false,
+                None,
+                5000,
+                &statements,
+                Some((&request, &mut started)),
+            )
+            .await?;
+            assert!(claimed, "{key}");
+            for sql in guest_sql {
+                let rows = transaction
+                    .query(
+                        InvocationExecution::default(),
+                        (*sql).to_owned(),
+                        Vec::new(),
+                        tracing::Span::none(),
+                    )
+                    .await?;
+                rows.finished.await??;
+            }
+            transaction.stage_finish(&operation, key, "done".to_owned());
+            let outcome = transaction
+                .commit(Some(InvocationExecution::default()))
+                .await;
+            let open: bool = sqlx::query_scalar(
+                "SELECT result IS NULL FROM platform.write_log WHERE idempotency_key = $1",
+            )
+            .bind(key)
+            .fetch_one(&mut observer)
+            .await?;
+            if guest_sql.is_empty() {
+                assert!(outcome.is_ok() && !open, "{key}: {outcome:?}");
+            } else {
+                assert!(
+                    matches!(outcome, Err(CommitFailure::Uncertain(_))) && open,
+                    "{key}: {outcome:?}"
+                );
             }
         }
         Ok(())

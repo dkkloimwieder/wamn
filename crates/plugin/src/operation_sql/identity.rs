@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
-use sqlx::{Connection as _, Either, Row as _, Statement as _};
+use sqlx::Statement as _;
 use tracing::Instrument as _;
 
 use wamn_event::Causation;
@@ -54,8 +54,7 @@ pub(super) async fn rollback_guest_transaction(
     )
     .await;
     match result {
-        Ok(true) => connection.repool(),
-        Ok(false) => tracing::warn!("guest database prepared statements changed"),
+        Ok(()) => connection.repool(),
         Err(_) if statements_completed >= 1 => {
             tracing::warn!("guest database session reset failed");
         }
@@ -64,38 +63,28 @@ pub(super) async fn rollback_guest_transaction(
     Ok(())
 }
 
-/// Settle the transaction and return whether the reset session can be reused.
+/// Settle the transaction and reset the session settings in the same batch.
 pub(super) async fn finish_guest_transaction(
     connection: &mut sqlx::PgConnection,
     mut batch: String,
     statement_timeout_ms: u32,
     statements_completed: &mut usize,
     completion: tracing::Span,
-) -> Result<bool, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
     write!(
         batch,
-        "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; \
-         SELECT pg_catalog.set_config('statement_timeout', '{statement_timeout_ms}', false); \
-         SELECT pg_catalog.pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; DISCARD TEMP;",
+        "RESET ALL; \
+         SELECT pg_catalog.set_config('statement_timeout', '{statement_timeout_ms}', false);",
     )
     .expect("writing the session reset to String cannot fail");
-    batch.push_str(
-        "SELECT count(*) FILTER (WHERE from_sql) = 0, count(*) FILTER (WHERE NOT from_sql) \
-         FROM pg_catalog.pg_prepared_statements;",
-    );
-    let cached = connection.cached_statements_size();
     async {
         let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(batch)).fetch_many(connection);
-        let mut guard = None;
         while let Some(result) = results.try_next().await? {
-            match result {
-                Either::Left(_) => *statements_completed += 1,
-                Either::Right(row) => guard = Some(row),
+            if result.is_left() {
+                *statements_completed += 1;
             }
         }
-        let guard = guard.ok_or(sqlx::Error::RowNotFound)?;
-        let protocol_count: i64 = guard.try_get(1)?;
-        Ok(guard.try_get::<bool, _>(0)? && usize::try_from(protocol_count) == Ok(cached))
+        Ok(())
     }
     .instrument(completion)
     .await

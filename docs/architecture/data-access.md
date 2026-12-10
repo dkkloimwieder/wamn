@@ -254,6 +254,9 @@ Leave transaction completion to the host.
 A guest that sends `COMMIT` can commit part of the operation and set another caller for its own later statements.
 After a guest `COMMIT`, a later failure can reach the caller as an ordinary refusal while earlier writes stay committed.
 
+The commit and rollback batches do not test which transaction they end.
+A write whose application SQL ends the transaction still answers `outcome-unknown`, because `platform.finish_write_log` refuses with no caller.
+A read has no claim, so its commit succeeds.
 The caller settings apply only to their own transaction.
 After a guest `COMMIT`, a statement sees no caller until one is set again. History triggers and row policies refuse statements with no caller.
 
@@ -355,13 +358,9 @@ The exception keeps the begin of a transaction to one simple-protocol message.
 ### Guest session reset
 
 The host uses one round trip to end the guest transaction and reset the session.
-The reset restores authorization, role, settings, and the statement timeout.
-It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
-
-The same batch reads PostgreSQL's prepared statement list.
-The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
-If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
-If the reset or either condition fails, the host closes the connection.
+After `COMMIT` or `ROLLBACK`, the batch runs `RESET ALL` and sets the session statement timeout again.
+If the batch succeeds, the host returns the connection to the pool.
+If the reset fails, the host closes the connection.
 
 Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
 If the cache owner changes, the host clears a populated cache before guest SQL runs.
@@ -399,7 +398,11 @@ The original audit is in Git history at `a55ac92e4:docs/plan/audit.md`.
 `platform.write_log` holds the idempotency record of every create, update, delete and command in one project database.
 The first project migration installs it, so no application migration names it.
 It has no project column and no row policy, because the database is the project, and no record history: the rows the work writes carry the actor.
-`wamn_app` holds no privilege on it. The host claims, reads, finishes and releases keys through the `SECURITY DEFINER` functions `platform.claim_write_log`, `platform.read_write_log`, `platform.finish_write_log` and `platform.release_write_log` of [project migration 0002](../../deploy/sql/project/0002_write_log_functions.sql). Each function runs one statement on the table, so its waits, conflicts and errors are those of that statement.
+`wamn_app` holds no privilege on it. The host claims, reads, finishes, completes and releases keys through the `SECURITY DEFINER` functions `platform.claim_write_log`, `platform.read_write_log`, `platform.finish_write_log`, `platform.complete_write_log` and `platform.release_write_log` of [project migration 0002](../../deploy/sql/project/0002_write_log_functions.sql). Each function changes or reads the table with one statement, so its waits, conflicts and errors are those of that statement.
+`platform.complete_write_log` stores the result in an open claim. A two-step claim completes through it in its own statement.
+`platform.finish_write_log` completes the claim in the commit batch. It first refuses with SQLSTATE `WAMN3` when the transaction has no caller.
+The begin batch always sets the caller, and the caller ends with the transaction. So no caller means that application SQL ended the host transaction, with `COMMIT` alone or with a new `BEGIN` after it.
+The host then reports `outcome-unknown`, and the claim stays open, as an [unfinished claim](#the-write-log) does.
 Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.
 The key is the input field that the route's `idempotency` names: `idempotency_key` for a create, and `value.idempotency_key` for a command item.
 An update, a delete, and any other route without a key field key each item by its `request_id`.
@@ -412,7 +415,7 @@ For an operation with SQL, the host opens one transaction per item.
 
 1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert through `platform.claim_write_log` in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
 2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
-3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
+3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim through `platform.finish_write_log`, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
 The host runs both batches and the work on the same connection.
