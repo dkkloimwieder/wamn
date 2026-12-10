@@ -40,7 +40,7 @@ pub(super) async fn open_stream(
                     let columns = columns_of(&prepared);
                     opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                     if params.len() > prepared.params().len() {
-                        let refusal = refuse_extra_values(&params, prepared.params())?;
+                        let refusal = refuse_extra_values(&params, &prepared)?;
                         // PostgreSQL's refusal of the Bind message leaves a transaction to roll back.
                         can_rollback = true;
                         return Err(refusal);

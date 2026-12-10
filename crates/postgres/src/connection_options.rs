@@ -87,9 +87,11 @@ pub async fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, Stri
         let config: ConnectionConfig = serde_json::from_str(&input)?;
         Ok((config.username, config.database))
     } else {
-        // SQLx's URL parser logs unknown option values and reads the password file.
-        let (username, database) = url_login(&url::Url::parse(&input)?)?;
-        Ok((username.parse()?, database.context("database is absent")?))
+        let options: PgConnectOptions = input.parse()?;
+        Ok((
+            options.get_username().parse()?,
+            options.get_database().context("database is absent")?.into(),
+        ))
     }
 }
 

@@ -68,15 +68,15 @@ pub(super) fn decode_row(row: &Row, search_path: Option<&str>) -> Result<Vec<Sql
         .collect()
 }
 
-/// The type name that SQLx reports: its upper-case name for a built-in type,
-/// and PostgreSQL's `regtype` text for another type.
+/// The type name that SQLx reports: its upper-case name for a type in SQLx's
+/// list, and PostgreSQL's `regtype` text for every other type.
 fn postgres_type_name(type_: &Type, search_path: Option<&str>) -> String {
     match *type_ {
         Type::CHAR => "\"CHAR\"".into(),
         Type::BPCHAR => "CHAR".into(),
         _ => match type_.kind() {
             Kind::Array(element) => format!("{}[]", postgres_type_name(element, search_path)),
-            _ if Type::from_oid(type_.oid()).is_some() => type_.name().to_ascii_uppercase(),
+            _ if sqlx_names(type_) => type_.name().to_ascii_uppercase(),
             _ if type_.schema() == "pg_catalog" || Some(type_.schema()) == search_path => {
                 quote_identifier(type_.name()).into_owned()
             }
@@ -89,6 +89,62 @@ fn postgres_type_name(type_: &Type, search_path: Option<&str>) -> String {
     }
 }
 
+/// The types that SQLx 0.9 names itself (`PgType::display_name` in
+/// sqlx-postgres `type_info.rs`). Their arrays are in that list too.
+fn sqlx_names(type_: &Type) -> bool {
+    matches!(
+        *type_,
+        Type::BOOL
+            | Type::BYTEA
+            | Type::NAME
+            | Type::INT8
+            | Type::INT2
+            | Type::INT4
+            | Type::TEXT
+            | Type::OID
+            | Type::JSON
+            | Type::POINT
+            | Type::LSEG
+            | Type::PATH
+            | Type::BOX
+            | Type::POLYGON
+            | Type::LINE
+            | Type::CIDR
+            | Type::FLOAT4
+            | Type::FLOAT8
+            | Type::UNKNOWN
+            | Type::CIRCLE
+            | Type::MACADDR8
+            | Type::MACADDR
+            | Type::INET
+            | Type::VARCHAR
+            | Type::DATE
+            | Type::TIME
+            | Type::TIMESTAMP
+            | Type::TIMESTAMPTZ
+            | Type::INTERVAL
+            | Type::TIMETZ
+            | Type::BIT
+            | Type::VARBIT
+            | Type::NUMERIC
+            | Type::RECORD
+            | Type::UUID
+            | Type::JSONB
+            | Type::INT4_RANGE
+            | Type::NUM_RANGE
+            | Type::TS_RANGE
+            | Type::TSTZ_RANGE
+            | Type::DATE_RANGE
+            | Type::INT8_RANGE
+            | Type::JSONPATH
+            | Type::MONEY
+            | Type::VOID
+    )
+}
+
+/// PostgreSQL's `quote_identifier`, which `regtype` output uses: it quotes a
+/// name that is not plain lower case or that is a keyword other than an
+/// unreserved one.
 fn quote_identifier(name: &str) -> std::borrow::Cow<'_, str> {
     let plain = name
         .chars()
@@ -96,13 +152,32 @@ fn quote_identifier(name: &str) -> std::borrow::Cow<'_, str> {
         .is_some_and(|first| first.is_ascii_lowercase() || first == '_')
         && name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !QUOTED_KEYWORDS.split(' ').any(|keyword| keyword == name);
     if plain {
         name.into()
     } else {
         format!("\"{}\"", name.replace('"', "\"\"")).into()
     }
 }
+
+/// The PostgreSQL 18 keywords that are not unreserved (`kwlist.h`).
+const QUOTED_KEYWORDS: &str = "\
+    all analyse analyze and any array as asc asymmetric authorization between bigint binary \
+    bit boolean both case cast char character check coalesce collate collation column \
+    concurrently constraint create cross current_catalog current_date current_role \
+    current_schema current_time current_timestamp current_user dec decimal default deferrable \
+    desc distinct do else end except exists extract false fetch float for foreign freeze from \
+    full grant greatest group grouping having ilike in initially inner inout int integer \
+    intersect interval into is isnull join json json_array json_arrayagg json_exists \
+    json_object json_objectagg json_query json_scalar json_serialize json_table json_value \
+    lateral leading least left like limit localtime localtimestamp merge_action national \
+    natural nchar none normalize not notnull null nullif numeric offset on only or order out \
+    outer overlaps overlay placing position precision primary real references returning right \
+    row select session_user setof similar smallint some substring symmetric system_user table \
+    tablesample then time timestamp to trailing treat trim true union unique user using values \
+    varchar variadic verbose when where window with xmlattributes xmlconcat xmlelement \
+    xmlexists xmlforest xmlnamespaces xmlparse xmlpi xmlroot xmlserialize xmltable";
 
 /// SQLx's TIMESTAMPTZ decoder, with its range diagnostic for infinity and
 /// for years beyond chrono's range.
@@ -215,10 +290,7 @@ fn numeric_parse_error(source: DecimalParseError) -> NumericEncodeError {
         // BigDecimal uses Other when a decimal exponent cannot fit its scale.
         DecimalParseError::Other(_) => NumericEncodeErrorType::OutOfRange,
         DecimalParseError::ParseInt(error)
-            if matches!(
-                error.kind(),
-                IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
-            ) =>
+            if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) =>
         {
             NumericEncodeErrorType::OutOfRange
         }
@@ -332,8 +404,7 @@ impl fmt::Display for BindError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Encoding argument ${} failed: {}",
-            self.parameter, self.source
+            "Encoding argument ${} failed: {}", self.parameter, self.source
         )
     }
 }
@@ -392,6 +463,14 @@ pub(super) fn guest_params(values: &[SqlValue]) -> impl ExactSizeIterator<Item =
 /// exist and PostgreSQL refuses it, as it does for SQLx: its SQLSTATE and
 /// message, an aborted transaction that the host rolls back, and the
 /// connection kept. The caller refuses more values than the statement takes.
+///
+/// So `len` is larger than the number of values that the iterator yields. This
+/// depends on tokio-postgres 0.7.18: `encode_bind` compares `len` with the
+/// statement, and `frontend::bind` counts the values that it writes. When the
+/// `log` level for `tokio_postgres` is Debug, `query_raw` first collects the
+/// values into a `Vec`, and the driver refuses the true count itself. The log
+/// bridge in `wamn-observability` drops `tokio_postgres`, so the host never
+/// takes that path.
 pub(super) struct PreparedCount<I> {
     params: I,
     prepared: usize,
@@ -513,11 +592,13 @@ fn bind_failure(source: ValueError) -> SqlError {
 ///
 /// SQLx encodes every value before PostgreSQL counts them, so an encoding
 /// error is returned first. tokio-postgres cannot send this Bind message, so
-/// the host returns the refusal with PostgreSQL's SQLSTATE and text.
+/// the host returns the refusal with PostgreSQL's SQLSTATE and text. The
+/// statement name is the driver's, for example `s0` where SQLx sent `sqlx_s_1`.
 pub(super) fn refuse_extra_values(
     values: &[SqlValue],
-    prepared: &[Type],
+    statement: &Statement,
 ) -> Result<SqlError, SqlError> {
+    let prepared = statement.params();
     let mut buffer = BytesMut::new();
     for param in guest_params(values) {
         let type_ = prepared
@@ -531,11 +612,21 @@ pub(super) fn refuse_extra_values(
     Ok(SqlError::QueryError((
         "08P01".into(),
         format!(
-            "bind message supplies {} parameters, but prepared statement requires {}",
+            "bind message supplies {} parameters, but prepared statement \"{}\" requires {}",
             values.len(),
+            statement_name(statement),
             prepared.len()
         ),
     )))
+}
+
+/// The protocol name of a statement. tokio-postgres 0.7.18 shows it only in
+/// the statement's `Debug` text, which starts with the name.
+fn statement_name(statement: &Statement) -> String {
+    format!("{statement:?}")
+        .strip_prefix("Statement { name: \"")
+        .and_then(|rest| rest.split_once('"'))
+        .map_or_else(String::new, |(name, _)| name.to_owned())
 }
 
 /// Map execution errors, including the original SQLSTATE for invalid numeric input.
@@ -585,11 +676,7 @@ mod tests {
                 [vec![32768, 32767, 0, 0], vec![9999; 32768]].concat(),
             ),
             ("1e131071", "1e131071".into(), vec![1, 32767, 0, 0, 1000]),
-            (
-                "1e-16382",
-                "1e-16382".into(),
-                vec![1, 0xf000, 0, 16382, 100],
-            ),
+            ("1e-16382", "1e-16382".into(), vec![1, 0xf000, 0, 16382, 100]),
             ("1e-16383", "1e-16383".into(), vec![1, 0xf000, 0, 16383, 10]),
             (
                 "131072 integer and 16383 fractional digits",
@@ -604,8 +691,7 @@ mod tests {
             let param = guest_params(&values).next().expect("one value");
             match param.to_sql(&Type::NUMERIC, &mut buffer) {
                 Ok(IsNull::No) => {
-                    let expected: Vec<u8> =
-                        expected.into_iter().flat_map(u16::to_be_bytes).collect();
+                    let expected: Vec<u8> = expected.into_iter().flat_map(u16::to_be_bytes).collect();
                     if *buffer != expected {
                         errors.push(format!("{name}: incorrect numeric bytes"));
                     }
@@ -661,17 +747,12 @@ mod tests {
             (&[0, 0, 0xd000, 0], "Infinity"),
             (&[0, 0, 0xf000, 0], "-Infinity"),
             (
-                &[
-                    9, 7, 0x4000, 5, 12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1200,
-                ],
+                &[9, 7, 0x4000, 5, 12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1200],
                 "-123456789012345678901234567890.12000",
             ),
         ];
         for &(fields, expected) in cases {
-            let bytes: Vec<u8> = fields
-                .iter()
-                .flat_map(|field| field.to_be_bytes())
-                .collect();
+            let bytes: Vec<u8> = fields.iter().flat_map(|field| field.to_be_bytes()).collect();
             let text = decode_binary_numeric(&bytes).expect("decode binary numeric");
             assert_eq!(text, expected);
         }
@@ -698,6 +779,19 @@ mod tests {
             "receiving.mood[]"
         );
         assert_eq!(postgres_type_name(&Type::INT4_ARRAY, None), "INT4[]");
+    }
+
+    /// A type outside SQLx's list keeps the `regtype` text, and a keyword is quoted.
+    #[test]
+    fn other_types_keep_their_regtype_names() {
+        assert_eq!(postgres_type_name(&Type::PG_LSN_ARRAY, None), "pg_lsn[]");
+        let order = Type::new(
+            "order".into(),
+            90_003,
+            Kind::Enum(vec!["open".into()]),
+            "receiving".into(),
+        );
+        assert_eq!(postgres_type_name(&order, Some("receiving")), "\"order\"");
     }
 
     /// An infinite TIMESTAMPTZ keeps SQLx's range diagnostic.

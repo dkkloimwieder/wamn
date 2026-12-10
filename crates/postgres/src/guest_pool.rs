@@ -191,8 +191,10 @@ impl LoginBudget {
                 let _place = ReadPlace(self, step);
                 return Ok(self.reads.acquire().await?);
             }
-            // The closed session's socket task releases its place.
-            if !close_one_idle(statements) {
+            if close_one_idle(statements) {
+                // One close frees one place: its socket task releases the place and wakes this wait.
+                released.await;
+            } else {
                 Self::wait(released).await;
             }
         }
@@ -456,7 +458,10 @@ impl GuestSession {
                     self.count_type_queries(field.type_());
                 }
             }
-            Kind::Array(element) | Kind::Domain(element) | Kind::Range(element) => {
+            Kind::Array(element)
+            | Kind::Domain(element)
+            | Kind::Range(element)
+            | Kind::Multirange(element) => {
                 self.count_type_queries(element);
             }
             _ => {}

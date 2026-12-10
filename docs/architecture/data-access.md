@@ -1023,7 +1023,9 @@ Checkout pings a connection only after more than one second idle in the pool.
 If the ping fails, the pool replaces the connection.
 Within the idle threshold, the first statement on a dead connection fails.
 When a guest connection returns after a credential change or during a drain, it closes at once.
-The guest client omits two trips that SQLx makes inside the driver: the Sync after a release and the column-origin lookup on a first read.
+The guest client differs from SQLx in three trips inside the driver. The app-visible trips and their order stay the same.
+It omits the Sync after a release and the column-origin lookup on a first read.
+For a type that is not built in, it prepares and runs a type lookup per type, where SQLx used one batch. Each connection caches the result.
 
 A guest read waits for setup, sends its statements, then waits for commit and reset.
 A logged guest write waits for setup and its claim in one batch before it sends any app statement.

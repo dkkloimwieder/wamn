@@ -392,6 +392,7 @@ impl WamnPostgres {
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),
+                    error = %e,
                     "wamn:postgres: credential resolution failed"
                 );
                 return Err(failure(CheckoutErrorType::CredentialResolution, Some(e)));
@@ -429,6 +430,7 @@ impl WamnPostgres {
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),
+                    error = %e,
                     "wamn:postgres: pool build failed"
                 );
                 return Err(failure(CheckoutErrorType::PoolBuild, Some(e)));
@@ -469,6 +471,7 @@ impl WamnPostgres {
                 tracing::warn!(
                     project = %project,
                     class = class.as_str(),
+                    error = %e,
                     "wamn:postgres pool checkout failed"
                 );
                 CheckoutError::new(CheckoutErrorType::PoolAcquire, project, class, Some(e))

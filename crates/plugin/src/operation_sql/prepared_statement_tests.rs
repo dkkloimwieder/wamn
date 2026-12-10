@@ -803,6 +803,25 @@ async fn missing_argument_returns_the_server_refusal_and_keeps_the_connection() 
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn invalid_numeric_argument_returns_its_input_sqlstate() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let result = query_outcome(
+        &transaction,
+        "SELECT $1::integer, $2::numeric",
+        vec![SqlValue::Int32(1), SqlValue::Numeric("0x10".into())],
+    )
+    .await?;
+    ensure!(
+        matches!(result, Err(SqlError::QueryError((code, _))) if code == "22P02"),
+        "the invalid numeric argument did not return its input error"
+    );
+    transaction.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn copy_response_closes_the_connection() -> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
     let transaction = guest.begin().await?;
