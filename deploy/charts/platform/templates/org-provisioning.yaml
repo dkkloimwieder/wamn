@@ -33,7 +33,7 @@ data:
   nodeRoles: "true"
   {{- end }}
   {{- with .Values.hostCoreInstances }}
-  hostCoreInstances: {{ . | quote }}
+  hostCoreInstances: {{ printf "%d" (int64 .) | quote }}
   {{- end }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}

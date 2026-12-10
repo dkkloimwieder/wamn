@@ -22,6 +22,7 @@ The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`
 
 Set `nodeRoles: true` to run project database instances and environment hosts on the nodes of their role.
 The chart then writes `nodeRoles` to `wamn-org-inputs`. The default `false` writes nothing and keeps the default placement. [Node roles](../../../docs/operations/deployment.md#node-roles)
+Set `hostCoreInstances` to the core instance limit of each environment host pod. The chart writes it to `wamn-org-inputs`. The default null writes nothing and keeps the host default. [Host core instances](../../../docs/operations/deployment.md#host-core-instances)
 
 The chart runs three NATS members. Each member runs JetStream and has a 16 GiB file store on a 20 GiB volume by default.
 `global.natsFileStoreBytes` sets the file store size per member and identity's budget for environment accounts.

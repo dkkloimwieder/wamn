@@ -599,9 +599,9 @@ An environment apply is not needed.
 
 ### Host core instances
 
-The platform value `hostCoreInstances` sets how many core instances each environment host pod admits at once. The host renders it as `--core-instances`.
-The default is null, and the host keeps its own default of 512. A request holds the core instances of the ingress component and of the application component that serves it. When the pool is full, the host refuses the next instantiation.
-A core instance is a counter in the pool and reserves no memory. The linear memories, stacks and tables of the components hold the memory, and the host's guest memory budget bounds them.
+The platform value `hostCoreInstances` sets how many core instances each environment host pod admits at once. The env chart renders it as the host flag `--core-instances`, and the host reads the flag.
+If the value is null, the chart renders no flag, and the host uses its default, `DEFAULT_CORE_INSTANCES` in `crates/engine/src/engine.rs`. A request holds the core instances of the ingress component and of the application component that serves it. When the pool is full, the host refuses the next instantiation.
+The host sets no memory count, so wasmCloud sizes the memory, stack and component instance pools to the same count, and the table pool to four times it. Each unit of the setting therefore adds one linear memory slot, one fiber stack and four tables to the pool. A memory slot reserves 4 GiB of address space and a 32 MiB guard. A stack maps 2 MiB at startup, and a table reserves 160 KiB. Each of these uses physical memory only when a guest touches it. The guest memory budget of the host bounds the physical memory.
 
 ```yaml
 hostCoreInstances: 768
