@@ -96,8 +96,9 @@ cargo xtask inventory-bench --app-url "$WAMN_APP_URL" \
   --config apps/wamn_inventory/bench/default.yaml --out /tmp/inventory-bench --protocol h2 --stream-limit 100
 ```
 
-The [default configuration](bench/default.yaml) uses YAML. Omitted fields use the defaults below. A weight of zero disables an operation in the regular mix.
+The [default configuration](bench/default.yaml) uses YAML. Omitted fields use the defaults below. A weight of zero disables an operation in the regular mix. If the file gives `mix`, each operation that it omits has weight zero.
 The [long configuration](bench/long.yaml) adds a fourth burst of 600 s to the defaults.
+The [mixed](bench/mixed.yaml), [writes](bench/writes.yaml) and [reads](bench/reads.yaml) configurations use 30 s steps, bursts of 180 s, 540 s, 900 s and 1800 s, and 8 clients. Their mixes are half current reads, postings only, and current reads only. The [short mixed configuration](bench/mixed-short.yaml) runs the mixed configuration with the first two bursts only.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -119,11 +120,11 @@ The [long configuration](bench/long.yaml) adds a fourth burst of 600 s to the de
 | `break.minimum_replies` | `20` | Steps with fewer HTTP replies reset the consecutive count. Every HTTP status counts. Transport errors still count toward the error share. |
 | `adjust.targets` | `["1000", "1001"]` | Two distinct positive decimals as text. An adjustment uses the second target if the row holds the first. Otherwise, it uses the first. |
 
-The mix weights must sum to 1,000 or less. Each worker owns its rows and waits for a reply before it sends another request. The worker runs the mix in a fixed order and skips commands the row cannot accept. After a stale or unknown result, the worker waits for the mix to reach a current read. A successful read lets the worker post to that row again.
+The mix weights must sum to 1,000 or less. Each worker owns its rows and waits for a reply before it sends another request. The worker runs the mix in a fixed order and skips commands the row cannot accept. After a stale or unknown result, the next request of the worker for that row is a current read, also in a mix without current reads. This read does not move the worker's place in the mix, and the report counts it as a current read. A successful read lets the worker post to that row again.
 
 When the benchmark triggers a hold, it returns to the worker count from before the consecutive steps. It keeps that count until the burst ends. Pending calls still finish when a worker stops sending. Each burst uses the latest row versions.
 
-The command prints a table and writes `report.json` to the output folder. The report includes the configuration, app URL, UTC times, worker reduction, and hold details. Each step records peak concurrent calls, request counts, refusal codes, unknown results, transport errors, HTTP 401 replies, and successful replies per second. It shows p50, p95, p99, and maximum latency in milliseconds. It also gives counts and p50, p95, and p99 for each operation.
+The command prints a table and writes `report.json` to the output folder. The report includes the configuration, app URL, UTC times, worker reduction, and hold details. Each step records peak concurrent calls, request counts, refusal codes, unknown results, transport errors, HTTP 401 replies, and successful replies per second. `reads_per_second` gives the successful current reads per second, and `writes_per_second` gives the successful moves, adjustments and status changes per second. It shows p50, p95, p99, and maximum latency in milliseconds. It also gives counts and p50, p95, and p99 for each operation.
 
 Each step also records the load on the bench. `connections` is the count of connections that carried requests in the step. `highest_in_flight_per_connection` is the highest count of requests in flight on one connection. This count includes requests that an HTTP/2 client holds until the connection can carry them. For HTTP/1.1, this count is at most 1. `bench_cpu` gives the cores that the bench process and its busiest thread used. It also gives the busy cores and the total cores of the bench machine. `bench_near_limit` is true in three cases, and then the bench can be the limit of the step:
 
