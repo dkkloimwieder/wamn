@@ -210,12 +210,7 @@ pub(crate) fn caller_settings_expressions<T: AsRef<str>>(values: [T; 5]) -> Stri
     CALLER_SETTINGS
         .iter()
         .zip(values)
-        .map(|(name, value)| {
-            format!(
-                "pg_catalog.set_config('{name}', {}, true)",
-                value.as_ref()
-            )
-        })
+        .map(|(name, value)| format!("pg_catalog.set_config('{name}', {}, true)", value.as_ref()))
         .collect::<Vec<_>>()
         .join(", ")
 }

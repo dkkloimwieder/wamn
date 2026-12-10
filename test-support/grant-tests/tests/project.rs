@@ -49,11 +49,9 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
 
     let project = database::project().await?;
     let mut admin = project.admin().await?;
-    let principal = wamn_test_infrastructure::identity::platform_principal_id(
-        &mut admin,
-        "wamn:provisioning",
-    )
-    .await?;
+    let principal =
+        wamn_test_infrastructure::identity::platform_principal_id(&mut admin, "wamn:provisioning")
+            .await?;
     let mut seed = provisioning_transaction(&mut admin).await?;
     let source = "PO-{seq:n}-{seq:batch,per=customer}";
     let sequence: Uuid = sqlx::query_scalar(
@@ -85,7 +83,12 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     ] {
         let mut transaction = guest.begin().await?;
         wamn_postgres::bind_transaction_identity(
-            &mut transaction, &principal, "", "shipping", None, None,
+            &mut transaction,
+            &principal,
+            "",
+            "shipping",
+            None,
+            None,
         )
         .await?;
         let error = sqlx::query(statement)
@@ -99,7 +102,12 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
     for (key, sqlstate) in [(None, "22004"), (Some(""), "22023")] {
         let mut transaction = guest.begin().await?;
         wamn_postgres::bind_transaction_identity(
-            &mut transaction, &principal, "", "receiving", None, None,
+            &mut transaction,
+            &principal,
+            "",
+            "receiving",
+            None,
+            None,
         )
         .await?;
         let error = sqlx::query("SELECT platform.assign_counter($1, 'batch', $2)")
@@ -122,7 +130,11 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
             pattern,
             counter,
         ),
-        ("SELECT platform.set_counter($1, 'n', '', 7)", counter, pattern),
+        (
+            "SELECT platform.set_counter($1, 'n', '', 7)",
+            counter,
+            pattern,
+        ),
     ] {
         let query = || {
             let query = sqlx::query(statement).bind(sequence);
@@ -139,7 +151,12 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
         ] {
             let mut transaction = guest.begin().await?;
             wamn_postgres::bind_transaction_identity(
-                &mut transaction, &principal, "", app, bound, None,
+                &mut transaction,
+                &principal,
+                "",
+                app,
+                bound,
+                None,
             )
             .await?;
             let error = query()
@@ -152,18 +169,26 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
 
         let mut transaction = guest.begin().await?;
         wamn_postgres::bind_transaction_identity(
-            &mut transaction, &principal, "", "receiving", Some(required), None,
+            &mut transaction,
+            &principal,
+            "",
+            "receiving",
+            Some(required),
+            None,
         )
         .await?;
-        query()
-            .execute(&mut *transaction)
-            .await?;
+        query().execute(&mut *transaction).await?;
         transaction.commit().await?;
     }
 
     let mut transaction = guest.begin().await?;
     wamn_postgres::bind_transaction_identity(
-        &mut transaction, &principal, "", "receiving", Some(counter), None,
+        &mut transaction,
+        &principal,
+        "",
+        "receiving",
+        Some(counter),
+        None,
     )
     .await?;
     sqlx::query("SELECT platform.set_counter($1, 'n', '', 13)")
@@ -201,7 +226,12 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
 
     let mut transaction = guest.begin().await?;
     wamn_postgres::bind_transaction_identity(
-        &mut transaction, &principal, "", "receiving", None, None,
+        &mut transaction,
+        &principal,
+        "",
+        "receiving",
+        None,
+        None,
     )
     .await?;
     let issued: i64 = sqlx::query_scalar("SELECT platform.bump_counter($1, 'n', '')")
@@ -219,7 +249,12 @@ async fn numbering_sets_require_the_bound_application_and_operation() -> anyhow:
         .await?;
     let mut transaction = guest.begin().await?;
     wamn_postgres::bind_transaction_identity(
-        &mut transaction, &principal, "", "receiving", Some(counter), None,
+        &mut transaction,
+        &principal,
+        "",
+        "receiving",
+        Some(counter),
+        None,
     )
     .await?;
     sqlx::query("SELECT platform.set_counter($1, 'n', '', 20)")
