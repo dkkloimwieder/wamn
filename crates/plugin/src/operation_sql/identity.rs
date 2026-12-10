@@ -2,11 +2,12 @@ use std::fmt::Write as _;
 
 use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
-use sqlx::{Connection as _, Either, Row as _, Statement as _};
+use sqlx::Statement as _;
+use tokio_postgres::SimpleQueryMessage;
 use tracing::Instrument as _;
 
 use wamn_event::Causation;
-use wamn_postgres::ConnectionGuard;
+use wamn_postgres::{GuestConnection, GuestSession, SqlError, map_guest_error};
 
 pub(super) fn causation_sql(run: &Causation) -> sqlx::AssertSqlSafe<String> {
     let json = serde_json::to_string(run).expect("Causation serializes to JSON");
@@ -49,10 +50,10 @@ pub(super) fn check_transaction_sql(xid: &str) -> String {
 }
 
 pub(super) async fn rollback_guest_transaction(
-    mut connection: ConnectionGuard,
+    mut connection: GuestConnection,
     xid: &str,
     statement_timeout_ms: u32,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), SqlError> {
     let mut batch = check_transaction_sql(xid);
     batch.push_str(" ROLLBACK;");
     let mut statements_completed = 0;
@@ -69,8 +70,8 @@ pub(super) async fn rollback_guest_transaction(
         Err(error)
             if statements_completed == 0
                 && error
-                    .as_database_error()
-                    .is_some_and(|error| error.code().as_deref() == Some("25P02")) =>
+                    .database()
+                    .is_some_and(|error| error.code().code() == "25P02") =>
         {
             // PostgreSQL rejects the identity SELECT in an aborted transaction.
             let result = finish_guest_transaction(
@@ -91,19 +92,19 @@ pub(super) async fn rollback_guest_transaction(
         Err(_) if statements_completed >= rollback_statement => {
             tracing::warn!("guest database session reset failed");
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
 
 /// Settle the transaction and return whether the reset session can be reused.
 pub(super) async fn finish_guest_transaction(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut GuestSession,
     mut batch: String,
     statement_timeout_ms: u32,
     statements_completed: &mut usize,
     completion: tracing::Span,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, GuestFinishError> {
     write!(
         batch,
         "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; \
@@ -117,20 +118,71 @@ pub(super) async fn finish_guest_transaction(
     );
     let cached = connection.cached_statements_size();
     async {
-        let mut results = sqlx::raw_sql(sqlx::AssertSqlSafe(batch)).fetch_many(connection);
+        let mut results = std::pin::pin!(connection.client().simple_query_raw(&batch).await?);
         let mut guard = None;
         while let Some(result) = results.try_next().await? {
             match result {
-                Either::Left(_) => *statements_completed += 1,
-                Either::Right(row) => guard = Some(row),
+                SimpleQueryMessage::CommandComplete(_) => *statements_completed += 1,
+                SimpleQueryMessage::Row(row) => guard = Some(row),
+                _ => {}
             }
         }
-        let guard = guard.ok_or(sqlx::Error::RowNotFound)?;
-        let protocol_count: i64 = guard.try_get(1)?;
-        Ok(guard.try_get::<bool, _>(0)? && usize::try_from(protocol_count) == Ok(cached))
+        let guard = guard.ok_or_else(GuestFinishError::missing_reset_row)?;
+        let protocol_count = guard
+            .try_get(1)?
+            .and_then(|text| text.parse::<usize>().ok());
+        Ok(guard.try_get(0)? == Some("t") && protocol_count == Some(cached))
     }
     .instrument(completion)
     .await
+}
+
+#[derive(Debug)]
+pub(super) struct GuestFinishError {
+    source: Option<tokio_postgres::Error>,
+}
+
+impl std::fmt::Display for GuestFinishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("guest transaction completion failed")
+    }
+}
+
+impl std::error::Error for GuestFinishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|source| source as &dyn std::error::Error)
+    }
+}
+
+impl GuestFinishError {
+    fn missing_reset_row() -> Self {
+        Self { source: None }
+    }
+
+    pub(super) fn database(&self) -> Option<&tokio_postgres::error::DbError> {
+        self.source
+            .as_ref()
+            .and_then(tokio_postgres::Error::as_db_error)
+    }
+}
+
+impl From<tokio_postgres::Error> for GuestFinishError {
+    fn from(source: tokio_postgres::Error) -> Self {
+        Self {
+            source: Some(source),
+        }
+    }
+}
+
+impl From<GuestFinishError> for SqlError {
+    fn from(error: GuestFinishError) -> Self {
+        error.source.as_ref().map_or_else(
+            || wamn_postgres::map_pg_error(&sqlx::Error::RowNotFound),
+            map_guest_error,
+        )
+    }
 }
 
 #[cfg(test)]

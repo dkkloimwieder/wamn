@@ -17,30 +17,58 @@ use crate::database::{ConnectionConfig, credential_directory};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Open options using the credential directory in the connection configuration.
-async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConnectOptions> {
-    let directory = credential_directory(&config.credential_root, &config.credentials.name)?;
-    let options = PgConnectOptions::new_without_pgpass()
-        .host(&config.host)
-        .port(config.port)
-        .database(&config.database)
-        .username(config.username.as_str())
-        .ssl_root_cert(directory.join("ca.crt"));
+/// The CA and the login secret that a mounted credential directory holds.
+pub(crate) struct MountedLogin {
+    pub(crate) root: PathBuf,
+    pub(crate) secret: MountedSecret,
+}
 
+pub(crate) enum MountedSecret {
+    Password(String),
+    Certificate { cert: PathBuf, key: PathBuf },
+}
+
+/// Read the mounted login: a password, or a certificate and key without a password.
+pub(crate) async fn mounted_login(config: &ConnectionConfig) -> anyhow::Result<MountedLogin> {
+    let directory = credential_directory(&config.credential_root, &config.credentials.name)?;
+    let root = directory.join("ca.crt");
     let cert = directory.join("tls.crt");
     let key = directory.join("tls.key");
     let has_cert = credential_exists(&cert).await?;
     let has_key = credential_exists(&key).await?;
     if !has_cert && !has_key {
         let password = read_password(&directory, &config.username).await?;
-        return Ok(options.password(&password));
+        return Ok(MountedLogin {
+            root,
+            secret: MountedSecret::Password(password),
+        });
     }
 
     if !has_cert || !has_key || credential_exists(&directory.join("password")).await? {
         return Err(CertificateLayoutError { directory }.into());
     }
-    // SQLx reads the files on each new connection, including after certificate renewal.
-    Ok(options.ssl_client_cert(cert).ssl_client_key(key))
+    Ok(MountedLogin {
+        root,
+        secret: MountedSecret::Certificate { cert, key },
+    })
+}
+
+/// Open options using the credential directory in the connection configuration.
+async fn credential_options(config: &ConnectionConfig) -> anyhow::Result<PgConnectOptions> {
+    let login = mounted_login(config).await?;
+    let options = PgConnectOptions::new_without_pgpass()
+        .host(&config.host)
+        .port(config.port)
+        .database(&config.database)
+        .username(config.username.as_str())
+        .ssl_root_cert(login.root);
+    Ok(match login.secret {
+        MountedSecret::Password(password) => options.password(&password),
+        // SQLx reads the files on each new connection, including after certificate renewal.
+        MountedSecret::Certificate { cert, key } => {
+            options.ssl_client_cert(cert).ssl_client_key(key)
+        }
+    })
 }
 
 /// Read a mounted component configuration or borrow an explicit command input.
@@ -59,12 +87,34 @@ pub async fn identity(input: &str) -> anyhow::Result<(wamn_role::LoginName, Stri
         let config: ConnectionConfig = serde_json::from_str(&input)?;
         Ok((config.username, config.database))
     } else {
-        let options: PgConnectOptions = input.parse()?;
-        Ok((
-            options.get_username().parse()?,
-            options.get_database().context("database is absent")?.into(),
-        ))
+        // SQLx's URL parser logs unknown option values and reads the password file.
+        let (username, database) = url_login(&url::Url::parse(&input)?)?;
+        Ok((username.parse()?, database.context("database is absent")?))
     }
+}
+
+/// The login and the database that a URL names, with SQLx's precedence:
+/// `PGUSER` and `PGDATABASE`, then the URL, then its `user` and `dbname` parameters.
+pub(crate) fn url_login(url: &url::Url) -> Result<(String, Option<String>), std::str::Utf8Error> {
+    let decode = |text| percent_encoding::percent_decode_str(text).decode_utf8();
+    let mut username = decode(url.username())?.into_owned();
+    if username.is_empty() {
+        username = std::env::var("PGUSER").unwrap_or_default();
+    }
+    let path = url.path().trim_start_matches('/');
+    let mut database = if path.is_empty() {
+        std::env::var("PGDATABASE").ok()
+    } else {
+        Some(decode(path)?.into_owned())
+    };
+    for (name, value) in url.query_pairs() {
+        match &*name {
+            "user" => username = value.into_owned(),
+            "dbname" => database = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok((username, database))
 }
 
 /// Read a mounted password after checking the login name.

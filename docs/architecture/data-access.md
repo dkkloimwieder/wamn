@@ -350,12 +350,12 @@ The reset restores authorization, role, settings, and the statement timeout.
 It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
 
 The same batch reads PostgreSQL's prepared statement list.
-The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
+The list must contain no SQL-created statements. The protocol statement count must match the host's count.
 If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
 If the reset or either condition fails, the host closes the connection.
 
-Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
-If the cache owner changes, the host clears a populated cache before guest SQL runs.
+Apps share the project pool. Each connection records the app and search path that own its prepared statements.
+If either value changes, the host clears the cache before it runs app SQL.
 A clear adds one round trip.
 Changing `written_join_order` adds no round trip. A generic plan is a plan that PostgreSQL can reuse with different parameter values.
 A cached generic plan keeps its previous join order until PostgreSQL plans the statement again.
@@ -1007,10 +1007,27 @@ PostgreSQL drops both transaction-local settings at commit or rollback.
 The default uses the server's settings. [Package manifest](../operations/building.md#written-join-order)
 If a guest disables both this check and `statement_timeout`, its query can keep running until PostgreSQL detects the disconnect.
 
-A shared map holds one pool per project and login.
-For both authority classes, checkout pings a connection only after more than one second idle in the pool.
-If the ping fails, SQLx closes the connection and opens a replacement.
-If a dead connection is still within the one-second idle time, checkout returns it and the first statement fails without a retry.
+The host pools connections by project and login. Guest statements use tokio-postgres with a deadpool pool.
+Authorization reads use SQLx on the same guest login.
+One resolution of the guest credential gives the options of both clients.
+The resolution reads the `PG*` environment first and then the URL or the mounted configuration, as SQLx does.
+The resolution does not read a password file.
+An unknown URL parameter fails the resolution, and the error names no input text.
+The two clients share the login's `guest_pool_size`.
+A checkout reserves its place under a short lock. The checkout connects, pings, and closes outside the lock.
+When the budget is full, an idle session of the other client closes and gives its place.
+With a `guest_pool_size` of one, each switch between the clients closes one connection and opens a new one.
+The new connection repeats TLS, login, and the statement timeout setup.
+A login serves one client type. Checkout refuses a class whose login already has a pool of the other client type.
+Checkout pings a connection only after more than one second idle in the pool.
+If the ping fails, the pool replaces the connection.
+Within the idle threshold, the first statement on a dead connection fails.
+When a guest connection returns after a credential change or during a drain, it closes at once.
+The guest client omits two trips that SQLx makes inside the driver: the Sync after a release and the column-origin lookup on a first read.
+
+A guest read waits for setup, sends its statements, then waits for commit and reset.
+A logged guest write waits for setup and its claim in one batch before it sends any app statement.
+After the last statement, the host waits for a batch that commits and resets the session.
 
 The actor is the `platform."user"` id of the executing principal, never the credential.
 The [execution page](execution.md#native-dispatch) lists the principal that the host binds for each type of delivery.

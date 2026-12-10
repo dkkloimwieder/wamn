@@ -255,7 +255,7 @@ fn binding_error(type_: OperationErrorType, scope: &str, source: anyhow::Error) 
         scope: scope.to_owned(),
         source,
     };
-    tracing::warn!(category = ?error.source.type_, error = %error, "operation binding refused");
+    tracing::warn!(category = ?error.source.type_, "operation binding refused");
     Refusal::Postgres(match error.source.type_ {
         SessionIdentityErrorType::Authorization => super::PgError::PermissionDenied,
         SessionIdentityErrorType::Infrastructure => super::PgError::ConnectionUnavailable,
@@ -673,15 +673,14 @@ async fn invoke_http_write(
         },
     )
     .await;
-    match result {
-        Ok(result) => result.map(|outcome| outcome.map(|emission| emission.payload)),
-        Err(error) => {
-            tracing::warn!(%error, %operation, "operation execution failed");
-            Ok(Err(NodeError::Retryable(ErrorDetail {
-                code: Some(EXECUTION_FAILED.into()),
-                message: "operation execution failed".into(),
-            })))
-        }
+    if let Ok(result) = result {
+        result.map(|outcome| outcome.map(|emission| emission.payload))
+    } else {
+        tracing::warn!(%operation, "operation execution failed");
+        Ok(Err(NodeError::Retryable(ErrorDetail {
+            code: Some(EXECUTION_FAILED.into()),
+            message: "operation execution failed".into(),
+        })))
     }
 }
 

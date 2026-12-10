@@ -5,6 +5,7 @@ OTLP is the OpenTelemetry protocol.
 The collector receives spans from the edge, hosts, control, control operation Jobs, and identity. It also receives host logs.
 The collector removes span URL user names and passwords and strips queries from span, span event, and log attributes.
 A host at debug level still writes the full URI to its own pod log. [Collector URL and trace context group rules](deployment.md#collector-url-queries)
+The records of the `tokio_postgres` crate hold SQL text and parameter values. The `log` bridge drops them. Other targets keep their levels.
 On GCP, it writes the spans and logs to the bucket `gs://wamn-dev-otel`.
 Each gzip file contains one OTLP JSON batch. Object paths use UTC hours.
 
@@ -74,7 +75,7 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.auth.subject.query` | `wamn.operation.http` | Resolve a session subject to a project principal | None |
 | `wamn.auth.pat.query` | `wamn.auth.identity` | Read the project record for a personal access token | None |
 | `wamn.postgres.acquire` | `wamn.operation.http` or the enclosing authorization span | Connection lookup and wait for a pool connection | `wamn.authority_class` |
-| `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout when SQLx opens a connection | None |
+| `wamn.postgres.configure_connection` | `wamn.postgres.acquire` | Set the statement timeout on a new connection | None |
 | `wamn.postgres.ping` | `wamn.postgres.acquire` | Ping a reused connection that was idle for more than one second | None |
 | `wamn.postgres.bind_identity` | `wamn.operation.http` | Set the caller identity and session values in the transaction setup batch. The batch includes the WAL lookup for guest reads or the initial write-log claim and any key wait for logged writes. | `wamn.authority_class` |
 | `wamn.postgres.write_log.claim` | `wamn.operation.http` | Insert an autocommit claim or retry the insert if a conflicting claim disappeared | None |
@@ -84,7 +85,7 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres.prepare_commit` | `wamn.operation.http` | Prepare an administration commit | None |
 | `wamn.postgres.commit` | `wamn.operation.http` | Commit, including identity validation and session reset in a guest transaction | Guest batch only, `write_log.result` says whether it includes the write-log update |
 | `wamn.postgres.rollback` | `wamn.operation.http` | Roll back, including the transaction identity test and session reset in a guest transaction | None |
-| `wamn.postgres.clear_statement_cache` | `wamn.operation.http` | Clear SQLx's prepared statements before guest SQL runs when the session's cache cannot be reused | None |
+| `wamn.postgres.clear_statement_cache` | `wamn.operation.http` | Clear prepared statements when the app or search path changes on a guest connection | None |
 | `wamn.postgres` | `wamn.operation.http` | One guest statement through result streaming | `db.system`, `db.operation`, and the effect fields below |
 | `wamn.postgres.prepare_statement` | `wamn.postgres` | Prepare the guest statement and read its column types | None |
 | `wamn.postgres.wal_position` | `wamn.operation.http` | Read the current write-ahead log position on demand in a write transaction | None |

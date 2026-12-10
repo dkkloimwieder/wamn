@@ -1,14 +1,13 @@
 //! Connection ownership and completion for an operation transaction.
 
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use sqlx::Statement as _;
+use tokio_postgres::types::Type;
 use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
-use wamn_postgres::{
-    ConnectionGuard, Object, SqlError, connection_lost, destroy_connection, map_pg_error,
-};
+use wamn_postgres::{GuestConnection, SqlError, guest_connection_lost, map_guest_error};
 use wamn_registry::AppName;
 
 use super::query::{open_stream, stale_statement};
@@ -23,13 +22,12 @@ pub(crate) enum NumberSequenceLock {
 #[derive(Debug)]
 pub(super) struct TxnState {
     // A finished handle can keep its connection for host rollback.
-    conn: Option<Object>,
+    conn: Option<GuestConnection>,
     pub(super) finished: bool,
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
 
-#[derive(Debug)]
 pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
     pub(super) finish: Mutex<Option<[String; 3]>>,
@@ -38,16 +36,22 @@ pub(crate) struct Transaction {
     wal_position: Option<String>,
 }
 
+impl fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction").finish_non_exhaustive()
+    }
+}
+
 impl Transaction {
     pub(super) fn new(
-        connection: ConnectionGuard,
+        connection: GuestConnection,
         xid: String,
         statement_timeout_ms: u32,
         wal_position: Option<String>,
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
-                conn: Some(connection.into_connection()),
+                conn: Some(connection),
                 finished: false,
             })),
             finish: Mutex::new(None),
@@ -71,7 +75,7 @@ impl Drop for Transaction {
             tracing::warn!(
                 "wamn:postgres transaction dropped without commit/rollback; destroying connection"
             );
-            destroy_connection(connection);
+            drop(connection);
         }
     }
 }
@@ -84,7 +88,7 @@ impl Transaction {
         params: Vec<SqlValue>,
         statement_span: tracing::Span,
     ) -> Result<SqlRows, SqlError> {
-        let connection = ConnectionGuard::new(take_conn(&self.state)?);
+        let connection = take_conn(&self.state)?;
         open_stream(
             connection,
             Arc::clone(&self.state),
@@ -112,10 +116,19 @@ impl Transaction {
             return Ok(position.to_owned());
         }
         with_txn_conn(&self.state, |mut connection| async move {
-            let result = sqlx::query_scalar("SELECT pg_current_wal_lsn()::text")
-                .fetch_one(connection.connection())
-                .instrument(tracing::info_span!("wamn.postgres.wal_position"))
-                .await;
+            let result = async {
+                let session = connection.connection();
+                let statement = session
+                    .prepare("SELECT pg_current_wal_lsn()::text", &[])
+                    .await?;
+                session
+                    .client()
+                    .query_one(&statement, &[])
+                    .await?
+                    .try_get(0)
+            }
+            .instrument(tracing::info_span!("wamn.postgres.wal_position"))
+            .await;
             (connection, result)
         })
         .await
@@ -129,18 +142,17 @@ impl Transaction {
         with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
                 let raw = connection.connection();
-                let statement = sqlx::Executor::prepare(
-                    &mut *raw,
-                    sqlx::SqlSafeStr::into_sql_str("SELECT id::text, pattern FROM platform.number_sequence WHERE app = $1 AND name = $2"),
+                let statement = raw.prepare(
+                    "SELECT id::text, pattern FROM platform.number_sequence WHERE app = $1 AND name = $2",
+                    &[],
                 )
                 .instrument(tracing::info_span!("wamn.postgres.prepare_number_sequence"))
                 .await?;
-                sqlx::query_as(statement.sql().clone())
-                    .bind(app.as_str())
-                    .bind(sequence)
-                    .fetch_optional(raw)
+                raw.client().query_opt(&statement, &[&app.as_str(), &sequence])
                     .instrument(tracing::info_span!("wamn.postgres.read_number_sequence"))
-                    .await
+                    .await?
+                    .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
             }.await;
             (connection, result)
         })
@@ -162,13 +174,19 @@ impl Transaction {
             }
         };
         with_txn_conn(&self.state, |mut connection| async move {
-            let result = sqlx::query(statement)
-                .bind(app.as_str())
-                .bind(sequence)
-                .execute(connection.connection())
-                .instrument(tracing::info_span!("wamn.postgres.lock_number_sequence"))
-                .await
-                .map(drop);
+            let result = async {
+                let session = connection.connection();
+                let prepared = session
+                    .prepare(statement, &[Type::TEXT, Type::TEXT])
+                    .await?;
+                session
+                    .client()
+                    .execute(&prepared, &[&app.as_str(), &sequence])
+                    .await
+                    .map(drop)
+            }
+            .instrument(tracing::info_span!("wamn.postgres.lock_number_sequence"))
+            .await;
             (connection, result)
         })
         .await
@@ -181,21 +199,21 @@ impl Transaction {
         with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
                 let raw = connection.connection();
-                let statement = sqlx::Executor::prepare(
-                    &mut *raw,
-                    sqlx::SqlSafeStr::into_sql_str(
+                let statement = raw
+                    .prepare(
                         "SELECT pattern FROM platform.number_counter_patterns($1::text::uuid)
-                         ORDER BY history_position DESC",
-                    ),
-                )
-                .instrument(tracing::info_span!("wamn.postgres.prepare_number_patterns"))
-                .await?;
-                statement
-                    .query_scalar()
-                    .bind(sequence)
-                    .fetch_all(raw)
+                     ORDER BY history_position DESC",
+                        &[],
+                    )
+                    .instrument(tracing::info_span!("wamn.postgres.prepare_number_patterns"))
+                    .await?;
+                raw.client()
+                    .query(&statement, &[&sequence])
                     .instrument(tracing::info_span!("wamn.postgres.read_number_patterns"))
-                    .await
+                    .await?
+                    .into_iter()
+                    .map(|row| row.try_get(0))
+                    .collect()
             }
             .await;
             (connection, result)
@@ -214,26 +232,29 @@ impl Transaction {
         with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
                 let raw = connection.connection();
-                let statement = sqlx::Executor::prepare(
-                    &mut *raw,
-                    sqlx::SqlSafeStr::into_sql_str(
+                let statement = raw
+                    .prepare(
                         "SELECT platform.set_pattern($1::text::uuid, $2, $3, $4, $5)",
-                    ),
-                )
-                .instrument(tracing::info_span!(
-                    "wamn.postgres.prepare_set_number_pattern"
-                ))
-                .await?;
-                statement
-                    .query_scalar()
-                    .bind(sequence)
-                    .bind(pattern)
-                    .bind(parts)
-                    .bind(sequence_counters)
-                    .bind(row_counters)
-                    .fetch_one(raw)
+                        &[],
+                    )
+                    .instrument(tracing::info_span!(
+                        "wamn.postgres.prepare_set_number_pattern"
+                    ))
+                    .await?;
+                raw.client()
+                    .query_one(
+                        &statement,
+                        &[
+                            &sequence,
+                            &pattern,
+                            &parts,
+                            &sequence_counters,
+                            &row_counters,
+                        ],
+                    )
                     .instrument(tracing::info_span!("wamn.postgres.set_number_pattern"))
-                    .await
+                    .await?
+                    .try_get(0)
             }
             .await;
             (connection, result)
@@ -251,20 +272,15 @@ impl Transaction {
         with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
                 let raw = connection.connection();
-                let statement = sqlx::Executor::prepare(
-                    &mut *raw,
-                    sqlx::SqlSafeStr::into_sql_str(
+                let statement = raw
+                    .prepare(
                         "SELECT platform.set_counter($1::text::uuid, $2, $3, $4)",
-                    ),
-                )
-                .instrument(tracing::info_span!("wamn.postgres.prepare_set_counter"))
-                .await?;
-                sqlx::query(statement.sql().clone())
-                    .bind(sequence)
-                    .bind(counter)
-                    .bind(key)
-                    .bind(value)
-                    .execute(raw)
+                        &[],
+                    )
+                    .instrument(tracing::info_span!("wamn.postgres.prepare_set_counter"))
+                    .await?;
+                raw.client()
+                    .execute(&statement, &[&sequence, &counter, &key, &value])
                     .instrument(tracing::info_span!("wamn.postgres.set_counter"))
                     .await
                     .map(drop)
@@ -287,7 +303,6 @@ impl Transaction {
     ) -> Result<(), CommitFailure> {
         let state = &self.state;
         let connection = take_conn(state).map_err(CommitFailure::Uncertain)?;
-        let connection = ConnectionGuard::new(connection);
         if let Ok(mut transaction) = state.lock() {
             transaction.finished = true;
         }
@@ -336,7 +351,7 @@ impl Transaction {
                 Some(connection) => {
                     // Use the same busy state as a query that owns the connection.
                     state.finished = false;
-                    ConnectionGuard::new(connection)
+                    connection
                 }
                 None if state.finished => return Ok(()),
                 None => return Err(SqlError::closed_transaction()),
@@ -348,8 +363,7 @@ impl Transaction {
             &self.xid,
             self.statement_timeout_ms,
         )
-        .await
-        .map_err(|error| map_pg_error(&error));
+        .await;
         match result {
             Err(SqlError::ConnectionUnavailable) => Ok(()),
             finished => finished,
@@ -357,25 +371,25 @@ impl Transaction {
     }
 }
 
-pub(super) fn close_statement_access(state: &SharedTxnState, rollback: Option<ConnectionGuard>) {
+pub(super) fn close_statement_access(state: &SharedTxnState, rollback: Option<GuestConnection>) {
     if let Ok(mut transaction) = state.lock()
         && !transaction.finished
     {
         transaction.finished = true;
-        transaction.conn = rollback.map(ConnectionGuard::into_connection);
+        transaction.conn = rollback;
     }
 }
 
-pub(super) fn restore_connection(connection: ConnectionGuard, state: &SharedTxnState) {
+pub(super) fn restore_connection(connection: GuestConnection, state: &SharedTxnState) {
     let Ok(mut transaction) = state.lock() else {
         return;
     };
     if !transaction.finished {
-        transaction.conn = Some(connection.into_connection());
+        transaction.conn = Some(connection);
     }
 }
 
-pub(super) fn take_conn(state: &SharedTxnState) -> Result<Object, SqlError> {
+pub(super) fn take_conn(state: &SharedTxnState) -> Result<GuestConnection, SqlError> {
     let mut st = state.lock().map_err(|_| SqlError::closed_transaction())?;
     if st.finished {
         return Err(SqlError::closed_transaction());
@@ -387,10 +401,10 @@ pub(super) fn take_conn(state: &SharedTxnState) -> Result<Object, SqlError> {
 /// with a stale prepared statement. Other errors leave it for guest rollback.
 async fn with_txn_conn<T, F, Fut>(state: &SharedTxnState, op: F) -> Result<T, SqlError>
 where
-    F: FnOnce(ConnectionGuard) -> Fut,
-    Fut: std::future::Future<Output = (ConnectionGuard, Result<T, sqlx::Error>)>,
+    F: FnOnce(GuestConnection) -> Fut,
+    Fut: std::future::Future<Output = (GuestConnection, Result<T, tokio_postgres::Error>)>,
 {
-    let connection = ConnectionGuard::new(take_conn(state)?);
+    let connection = take_conn(state)?;
     let (connection, result) = op(connection).await;
     match result {
         Ok(v) => {
@@ -398,8 +412,8 @@ where
             Ok(v)
         }
         Err(e) => {
-            let mapped = map_pg_error(&e);
-            if stale_statement(&e) || connection_lost(&e) {
+            let mapped = map_guest_error(&e);
+            if stale_statement(&e) || guest_connection_lost(&e) {
                 close_statement_access(state, None);
                 drop(connection);
             } else {

@@ -2,108 +2,156 @@
 
 use std::{error::Error, fmt, num::IntErrorKind, str::FromStr};
 
-use chrono::{DateTime, Utc};
-use sqlx::postgres::{PgArgumentBuffer, PgRow, PgStatement, PgTypeInfo, PgValueFormat, PgValueRef};
-use sqlx::query::Query;
-use sqlx::types::{BigDecimal, Json};
-use sqlx::{
-    Column as _, Decode, Encode, Row as _, Statement as _, Type, TypeInfo as _, ValueRef as _,
-};
+use bytes::BytesMut;
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use sqlx::types::BigDecimal;
+use tokio_postgres::types::{FromSql, IsNull, Json, Kind, ToSql, Type};
+use tokio_postgres::{Row, Statement};
 
-use wamn_postgres::{SqlError, map_pg_error};
+use wamn_postgres::{SqlError, map_guest_error};
 
 use super::SqlValue;
 
-pub fn columns_of(stmt: &PgStatement) -> Vec<String> {
+type ValueError = Box<dyn Error + Send + Sync>;
+
+pub(super) fn columns_of(stmt: &Statement) -> Vec<String> {
     stmt.columns()
         .iter()
         .map(|column| column.name().to_owned())
         .collect()
 }
 
-pub fn decode_row(row: &PgRow) -> Result<Vec<SqlValue>, SqlError> {
-    (0..row.len())
-        .map(|index| {
-            let value = row
-                .try_get_raw(index)
-                .map_err(|error| map_pg_error(&error))?;
-            if value.is_null() {
+struct RawValue<'a>(&'a [u8]);
+
+impl<'a> FromSql<'a> for RawValue<'a> {
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, ValueError> {
+        Ok(Self(raw))
+    }
+}
+
+/// Decode a row. `search_path` names the schema whose types need no qualifier.
+pub(super) fn decode_row(row: &Row, search_path: Option<&str>) -> Result<Vec<SqlValue>, SqlError> {
+    row.columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let raw = row
+                .try_get::<_, Option<RawValue<'_>>>(index)
+                .map_err(|error| map_guest_error(&error))?;
+            let Some(RawValue(raw)) = raw else {
                 return Ok(SqlValue::Null);
-            }
-            let decoded = match value.type_info().name() {
-                "BOOL" => SqlValue::Boolean(row.try_get(index).map_err(|e| map_pg_error(&e))?),
-                "INT2" => SqlValue::Int32(i32::from(
-                    row.try_get::<i16, _>(index).map_err(|e| map_pg_error(&e))?,
-                )),
-                "INT4" => SqlValue::Int32(row.try_get(index).map_err(|e| map_pg_error(&e))?),
-                "INT8" => SqlValue::Int64(row.try_get(index).map_err(|e| map_pg_error(&e))?),
-                "FLOAT4" => SqlValue::Float64(f64::from(
-                    row.try_get::<f32, _>(index).map_err(|e| map_pg_error(&e))?,
-                )),
-                "FLOAT8" => SqlValue::Float64(row.try_get(index).map_err(|e| map_pg_error(&e))?),
-                "BYTEA" => SqlValue::Bytes(row.try_get(index).map_err(|e| map_pg_error(&e))?),
-                "NUMERIC" => SqlValue::Numeric(
-                    row.try_get::<Numeric, _>(index)
-                        .map_err(|e| map_pg_error(&e))?
-                        .0,
-                ),
-                "TIMESTAMPTZ" => SqlValue::Timestamptz(wamn_scalar::format_timestamptz(
-                    row.try_get(index).map_err(|e| map_pg_error(&e))?,
-                )),
-                "JSON" | "JSONB" => SqlValue::Json(
-                    row.try_get::<Json<Box<serde_json::value::RawValue>>, _>(index)
-                        .map_err(|e| map_pg_error(&e))?
-                        .0
-                        .get()
-                        .to_owned(),
-                ),
-                "UUID" => SqlValue::Uuid(
-                    row.try_get::<uuid::Uuid, _>(index)
-                        .map_err(|e| map_pg_error(&e))?
-                        .to_string(),
-                ),
-                "TEXT" | "VARCHAR" | "CHAR" | "NAME" | "UNKNOWN" => {
-                    SqlValue::Text(row.try_get(index).map_err(|e| map_pg_error(&e))?)
-                }
-                other => {
-                    return Err(SqlError::QueryError((
-                        "WAMN1".into(),
-                        format!("unsupported column type {other}"),
-                    )));
-                }
             };
-            Ok(decoded)
+            let type_ = column.type_();
+            match decode_value(type_, raw) {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => Err(SqlError::QueryError((
+                    "WAMN1".into(),
+                    format!(
+                        "unsupported column type {}",
+                        postgres_type_name(type_, search_path)
+                    ),
+                ))),
+                Err(source) => Err(SqlError::QueryError((
+                    "XX000".into(),
+                    sqlx::Error::ColumnDecode {
+                        index: index.to_string(),
+                        source,
+                    }
+                    .to_string(),
+                ))),
+            }
         })
         .collect()
+}
+
+/// The type name that SQLx reports: its upper-case name for a built-in type,
+/// and PostgreSQL's `regtype` text for another type.
+fn postgres_type_name(type_: &Type, search_path: Option<&str>) -> String {
+    match *type_ {
+        Type::CHAR => "\"CHAR\"".into(),
+        Type::BPCHAR => "CHAR".into(),
+        _ => match type_.kind() {
+            Kind::Array(element) => format!("{}[]", postgres_type_name(element, search_path)),
+            _ if Type::from_oid(type_.oid()).is_some() => type_.name().to_ascii_uppercase(),
+            _ if type_.schema() == "pg_catalog" || Some(type_.schema()) == search_path => {
+                quote_identifier(type_.name()).into_owned()
+            }
+            _ => format!(
+                "{}.{}",
+                quote_identifier(type_.schema()),
+                quote_identifier(type_.name())
+            ),
+        },
+    }
+}
+
+fn quote_identifier(name: &str) -> std::borrow::Cow<'_, str> {
+    let plain = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain {
+        name.into()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\"")).into()
+    }
+}
+
+/// SQLx's TIMESTAMPTZ decoder, with its range diagnostic for infinity and
+/// for years beyond chrono's range.
+fn timestamptz(raw: &[u8]) -> Result<DateTime<Utc>, ValueError> {
+    let microseconds = i64::from_sql(&Type::INT8, raw)?;
+    NaiveDate::from_ymd_opt(2000, 1, 1)
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .and_then(|epoch| epoch.checked_add_signed(TimeDelta::microseconds(microseconds)))
+        .map(|time| time.and_utc())
+        .ok_or_else(|| {
+            format!(
+                "Postgres TIMESTAMP out of range for NaiveDateTime: {microseconds} microseconds from 2000-01-01"
+            )
+            .into()
+        })
+}
+
+fn decode_value(type_: &Type, raw: &[u8]) -> Result<Option<SqlValue>, ValueError> {
+    Ok(Some(match *type_ {
+        Type::BOOL => SqlValue::Boolean(bool::from_sql(type_, raw)?),
+        Type::INT2 => SqlValue::Int32(i32::from(i16::from_sql(type_, raw)?)),
+        Type::INT4 => SqlValue::Int32(i32::from_sql(type_, raw)?),
+        Type::INT8 => SqlValue::Int64(i64::from_sql(type_, raw)?),
+        Type::FLOAT4 => SqlValue::Float64(f64::from(f32::from_sql(type_, raw)?)),
+        Type::FLOAT8 => SqlValue::Float64(f64::from_sql(type_, raw)?),
+        Type::BYTEA => SqlValue::Bytes(raw.to_vec()),
+        Type::NUMERIC => SqlValue::Numeric(decode_binary_numeric(raw)?),
+        Type::TIMESTAMPTZ => {
+            SqlValue::Timestamptz(wamn_scalar::format_timestamptz(timestamptz(raw)?))
+        }
+        Type::JSON | Type::JSONB => SqlValue::Json(
+            Json::<&serde_json::value::RawValue>::from_sql(type_, raw)?
+                .0
+                .get()
+                .to_owned(),
+        ),
+        Type::UUID => SqlValue::Uuid(uuid::Uuid::from_sql(type_, raw)?.to_string()),
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
+            SqlValue::Text(std::str::from_utf8(raw)?.to_owned())
+        }
+        _ => return Ok(None),
+    }))
 }
 
 pub(super) fn checkout_pg_error(_: wamn_postgres::CheckoutError) -> SqlError {
     SqlError::ConnectionUnavailable
 }
 
-/// SQLx decodes finite decimals. PostgreSQL also permits three non-finite values.
-struct Numeric(String);
-
-impl Type<sqlx::Postgres> for Numeric {
-    fn type_info() -> PgTypeInfo {
-        BigDecimal::type_info()
-    }
-}
-
-impl<'r> Decode<'r, sqlx::Postgres> for Numeric {
-    fn decode(value: PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
-        if value.format() == PgValueFormat::Text {
-            return Ok(Self(value.as_str()?.to_owned()));
-        }
-        decode_binary_numeric(value.as_bytes()?, || BigDecimal::decode(value)).map(Self)
-    }
-}
-
-fn decode_binary_numeric(
-    bytes: &[u8],
-    decode_decimal: impl FnOnce() -> Result<BigDecimal, sqlx::error::BoxDynError>,
-) -> Result<String, sqlx::error::BoxDynError> {
-    // The header contains ndigits, weight, sign, and dscale in network byte order.
+fn decode_binary_numeric(bytes: &[u8]) -> Result<String, ValueError> {
     let &[_, _, _, _, sign_hi, sign_lo, scale_hi, scale_lo, ..] = bytes else {
         return Err("incomplete PostgreSQL numeric header".into());
     };
@@ -117,13 +165,35 @@ fn decode_binary_numeric(
         return Ok(special.to_owned());
     }
 
-    // SQLx derives the scale from the stored groups of four digits.
     let scale = i64::from(u16::from_be_bytes([scale_hi, scale_lo]));
-    let mut decimal = decode_decimal()?;
+    let mut decimal = finite_decimal(bytes)?;
     if decimal.fractional_digit_count() != scale {
         decimal = decimal.with_scale(scale);
     }
     Ok(decimal.to_plain_string())
+}
+
+fn finite_decimal(bytes: &[u8]) -> Result<BigDecimal, ValueError> {
+    use std::fmt::Write as _;
+    let count = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]);
+    if count == 0 {
+        return Ok(BigDecimal::from(0));
+    }
+    if bytes.len() != 8 + usize::from(count) * 2 {
+        return Err("invalid PostgreSQL numeric digit count".into());
+    }
+    let mut digits = String::with_capacity(usize::from(count) * 4 + 12);
+    if bytes[4] == 0x40 {
+        digits.push('-');
+    }
+    for group in bytes[8..].as_chunks::<2>().0 {
+        let value = u16::from_be_bytes(*group);
+        write!(digits, "{value:04}").expect("writing to String cannot fail");
+    }
+    let exponent = (i32::from(weight) + 1 - i32::from(count)) * 4;
+    write!(digits, "e{exponent}").expect("writing to String cannot fail");
+    Ok(digits.parse()?)
 }
 
 type DecimalParseError = <BigDecimal as FromStr>::Err;
@@ -145,7 +215,10 @@ fn numeric_parse_error(source: DecimalParseError) -> NumericEncodeError {
         // BigDecimal uses Other when a decimal exponent cannot fit its scale.
         DecimalParseError::Other(_) => NumericEncodeErrorType::OutOfRange,
         DecimalParseError::ParseInt(error)
-            if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) =>
+            if matches!(
+                error.kind(),
+                IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
+            ) =>
         {
             NumericEncodeErrorType::OutOfRange
         }
@@ -172,10 +245,10 @@ impl Error for NumericEncodeError {
     }
 }
 
-fn encode_numeric(
-    text: &str,
-    buffer: &mut PgArgumentBuffer,
-) -> Result<sqlx::encode::IsNull, NumericEncodeError> {
+fn encode_numeric(text: &str, mut append: impl FnMut(&[u8])) -> Result<(), NumericEncodeError> {
+    // PostgreSQL stores the scale in 14 bits, including for zero.
+    const MAX_SCALE: u16 = 16_383;
+    const MAX_WHOLE_DIGITS: i64 = 131_072;
     let special = match text {
         "NaN" => Some(0xc0),
         "Infinity" => Some(0xd0),
@@ -183,8 +256,8 @@ fn encode_numeric(
         _ => None,
     };
     if let Some(sign) = special {
-        buffer.extend_from_slice(&[0, 0, 0, 0, sign, 0, 0, 0]);
-        return Ok(sqlx::encode::IsNull::No);
+        append(&[0, 0, 0, 0, sign, 0, 0, 0]);
+        return Ok(());
     }
 
     let decimal: BigDecimal = text.parse().map_err(numeric_parse_error)?;
@@ -194,17 +267,14 @@ fn encode_numeric(
         source: None,
     };
 
-    // PostgreSQL stores the scale in 14 bits, including for zero.
-    const MAX_SCALE: u16 = 16_383;
-    const MAX_WHOLE_DIGITS: i64 = 131_072;
     let scale_on_wire = u16::try_from(scale.max(0))
         .ok()
         .filter(|&scale| scale <= MAX_SCALE)
         .ok_or_else(out_of_range)?;
     if coefficient.bits() == 0 {
-        buffer.extend_from_slice(&[0; 6]);
-        buffer.extend_from_slice(&scale_on_wire.to_be_bytes());
-        return Ok(sqlx::encode::IsNull::No);
+        append(&[0; 6]);
+        append(&scale_on_wire.to_be_bytes());
+        return Ok(());
     }
 
     let digits = coefficient.magnitude().to_radix_be(10);
@@ -235,13 +305,13 @@ fn encode_numeric(
         sign.to_be_bytes(),
         scale_on_wire.to_be_bytes(),
     ] {
-        buffer.extend_from_slice(&field);
+        append(&field);
     }
-    buffer.extend_from_slice(&numeric_group(first, first_width).to_be_bytes());
+    append(&numeric_group(first, first_width).to_be_bytes());
     for group in rest.chunks(4) {
-        buffer.extend_from_slice(&numeric_group(group, 4).to_be_bytes());
+        append(&numeric_group(group, 4).to_be_bytes());
     }
-    Ok(sqlx::encode::IsNull::No)
+    Ok(())
 }
 
 fn numeric_group(digits: &[u8], width: usize) -> u16 {
@@ -255,14 +325,15 @@ fn numeric_group(digits: &[u8], width: usize) -> u16 {
 #[derive(Debug)]
 pub(super) struct BindError {
     parameter: usize,
-    source: sqlx::error::BoxDynError,
+    source: ValueError,
 }
 
 impl fmt::Display for BindError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Encoding argument ${} failed: {}", self.parameter, self.source
+            "Encoding argument ${} failed: {}",
+            self.parameter, self.source
         )
     }
 }
@@ -283,120 +354,201 @@ impl From<BindError> for SqlError {
                 };
                 Self::QueryError((state.into(), error.to_string()))
             }
-            None => map_pg_error(&sqlx::Error::Encode(Box::new(error))),
+            None => Self::QueryError((
+                "XX000".into(),
+                sqlx::Error::Encode(Box::new(error)).to_string(),
+            )),
         }
     }
 }
 
-/// A guest value binds with its native PostgreSQL type.
-#[derive(Debug)]
-pub struct PgParam<'a>(pub &'a SqlValue, pub Option<&'a PgTypeInfo>);
+/// A guest value and its parameter number. The prepared type directs
+/// narrowing; other values keep their native binary representation.
+pub(super) struct GuestParam<'a> {
+    value: &'a SqlValue,
+    parameter: usize,
+}
 
-impl<'a> PgParam<'a> {
-    pub fn prepared(value: &'a SqlValue, statement: &'a PgStatement, index: usize) -> Self {
-        let ty = match statement.parameters() {
-            Some(sqlx::Either::Left(parameters)) => parameters.get(index),
-            _ => None,
-        };
-        Self(value, ty)
-    }
-
-    pub(super) fn bind_to(
-        self,
-        query: &mut Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
-        index: usize,
-    ) -> Result<(), BindError> {
-        query.try_bind(self).map_err(|source| BindError {
-            parameter: index + 1,
-            source,
-        })
+impl fmt::Debug for GuestParam<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestParam")
+            .field("parameter", &self.parameter)
+            .finish_non_exhaustive()
     }
 }
 
-impl Type<sqlx::Postgres> for PgParam<'_> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
-    }
-    fn compatible(_: &PgTypeInfo) -> bool {
-        true
+/// The guest values in parameter order.
+pub(super) fn guest_params(values: &[SqlValue]) -> impl ExactSizeIterator<Item = GuestParam<'_>> {
+    values.iter().enumerate().map(|(index, value)| GuestParam {
+        value,
+        parameter: index + 1,
+    })
+}
+
+/// Guest values that report the prepared parameter count to the driver.
+///
+/// tokio-postgres refuses a count that differs from the statement before it
+/// sends anything. With fewer values, the Bind message carries the values that
+/// exist and PostgreSQL refuses it, as it does for SQLx: its SQLSTATE and
+/// message, an aborted transaction that the host rolls back, and the
+/// connection kept. The caller refuses more values than the statement takes.
+pub(super) struct PreparedCount<I> {
+    params: I,
+    prepared: usize,
+}
+
+impl<'a, I: ExactSizeIterator<Item = GuestParam<'a>>> PreparedCount<I> {
+    pub(super) fn new(params: I, prepared: usize) -> Self {
+        debug_assert!(params.len() <= prepared, "the caller refuses extra values");
+        Self { params, prepared }
     }
 }
 
-impl Encode<'_, sqlx::Postgres> for PgParam<'_> {
-    fn produces(&self) -> Option<PgTypeInfo> {
-        if let Some(ty) = self.1 {
-            return Some(ty.clone());
+impl<'a, I: Iterator<Item = GuestParam<'a>>> Iterator for PreparedCount<I> {
+    type Item = GuestParam<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let param = self.params.next()?;
+        self.prepared -= 1;
+        Some(param)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.prepared, Some(self.prepared))
+    }
+}
+
+impl<'a, I: Iterator<Item = GuestParam<'a>>> ExactSizeIterator for PreparedCount<I> {}
+
+impl GuestParam<'_> {
+    /// The type that SQLx gives a value beyond the prepared parameters.
+    fn native_type(&self) -> &'static Type {
+        match self.value {
+            SqlValue::Null => &Type::UNKNOWN,
+            SqlValue::Boolean(_) => &Type::BOOL,
+            SqlValue::Int32(_) => &Type::INT4,
+            SqlValue::Int64(_) => &Type::INT8,
+            SqlValue::Float64(_) => &Type::FLOAT8,
+            SqlValue::Bytes(_) => &Type::BYTEA,
+            SqlValue::Text(_) => &Type::TEXT,
+            SqlValue::Numeric(_) => &Type::NUMERIC,
+            SqlValue::Timestamptz(_) => &Type::TIMESTAMPTZ,
+            SqlValue::Json(_) => &Type::JSONB,
+            SqlValue::Uuid(_) => &Type::UUID,
         }
-        Some(match self.0 {
-            SqlValue::Null => Self::type_info(),
-            SqlValue::Boolean(_) => <bool as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Int32(_) => <i32 as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Int64(_) => <i64 as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Float64(_) => <f64 as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Bytes(_) => <Vec<u8> as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Text(_) => <String as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Numeric(_) => BigDecimal::type_info(),
-            SqlValue::Timestamptz(_) => <DateTime<Utc> as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Json(_) => <Json<serde_json::Value> as Type<sqlx::Postgres>>::type_info(),
-            SqlValue::Uuid(_) => <uuid::Uuid as Type<sqlx::Postgres>>::type_info(),
-        })
     }
 
-    fn encode_by_ref(
-        &self,
-        buffer: &mut PgArgumentBuffer,
-    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        match self.0 {
-            SqlValue::Null => Ok(sqlx::encode::IsNull::Yes),
-            SqlValue::Boolean(value) => {
-                <bool as Encode<sqlx::Postgres>>::encode_by_ref(value, buffer)
+    fn encode(&self, type_: &Type, buffer: &mut BytesMut) -> Result<IsNull, ValueError> {
+        match self.value {
+            SqlValue::Null => Ok(IsNull::Yes),
+            SqlValue::Boolean(value) => value.to_sql(&Type::BOOL, buffer),
+            SqlValue::Int32(value) if *type_ == Type::INT2 => {
+                i16::try_from(*value)?.to_sql(type_, buffer)
             }
-            SqlValue::Int32(value) if self.1.is_some_and(|ty| ty.name() == "INT2") => {
-                <i16 as Encode<sqlx::Postgres>>::encode_by_ref(&i16::try_from(*value)?, buffer)
-            }
-            SqlValue::Int32(value) => <i32 as Encode<sqlx::Postgres>>::encode_by_ref(value, buffer),
-            SqlValue::Int64(value) => <i64 as Encode<sqlx::Postgres>>::encode_by_ref(value, buffer),
-            SqlValue::Float64(value) if self.1.is_some_and(|ty| ty.name() == "FLOAT4") => {
+            SqlValue::Int32(value) => value.to_sql(&Type::INT4, buffer),
+            SqlValue::Int64(value) => value.to_sql(&Type::INT8, buffer),
+            SqlValue::Float64(value) if *type_ == Type::FLOAT4 => {
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "PostgreSQL REAL requires f32 rounding; finite overflow is rejected below"
+                    reason = "PostgreSQL REAL rounds to f32 and rejects finite overflow"
                 )]
                 let narrowed = *value as f32;
                 if value.is_finite() && !narrowed.is_finite() {
                     return Err("value is outside the PostgreSQL REAL range".into());
                 }
-                <f32 as Encode<sqlx::Postgres>>::encode_by_ref(&narrowed, buffer)
+                narrowed.to_sql(type_, buffer)
             }
-            SqlValue::Float64(value) => {
-                <f64 as Encode<sqlx::Postgres>>::encode_by_ref(value, buffer)
+            SqlValue::Float64(value) => value.to_sql(&Type::FLOAT8, buffer),
+            SqlValue::Bytes(value) => value.as_slice().to_sql(&Type::BYTEA, buffer),
+            SqlValue::Text(value) => value.as_str().to_sql(&Type::TEXT, buffer),
+            SqlValue::Numeric(value) => {
+                encode_numeric(value, |bytes| buffer.extend_from_slice(bytes))?;
+                Ok(IsNull::No)
             }
-            SqlValue::Bytes(value) => {
-                <Vec<u8> as Encode<sqlx::Postgres>>::encode_by_ref(value, buffer)
-            }
-            SqlValue::Text(value) => {
-                <String as Encode<sqlx::Postgres>>::encode_by_ref(value, buffer)
-            }
-            SqlValue::Numeric(value) => Ok(encode_numeric(value, buffer)?),
-            SqlValue::Timestamptz(value) => {
-                <DateTime<Utc> as Encode<sqlx::Postgres>>::encode_by_ref(
-                    &value.parse::<DateTime<Utc>>()?,
-                    buffer,
-                )
-            }
+            SqlValue::Timestamptz(value) => value
+                .parse::<DateTime<Utc>>()?
+                .to_sql(&Type::TIMESTAMPTZ, buffer),
             SqlValue::Json(value) => {
-                <Json<Box<serde_json::value::RawValue>> as Encode<sqlx::Postgres>>::encode_by_ref(
-                    &Json(serde_json::from_str::<Box<serde_json::value::RawValue>>(
-                        value,
-                    )?),
-                    buffer,
-                )
+                let json = serde_json::from_str::<&serde_json::value::RawValue>(value)?;
+                buffer.extend_from_slice(if *type_ == Type::JSON || *type_ == Type::JSON_ARRAY {
+                    b" "
+                } else {
+                    &[1]
+                });
+                buffer.extend_from_slice(json.get().as_bytes());
+                Ok(IsNull::No)
             }
-            SqlValue::Uuid(value) => <uuid::Uuid as Encode<sqlx::Postgres>>::encode_by_ref(
-                &value.parse::<uuid::Uuid>()?,
-                buffer,
-            ),
+            SqlValue::Uuid(value) => value.parse::<uuid::Uuid>()?.to_sql(&Type::UUID, buffer),
         }
     }
+}
+
+impl ToSql for GuestParam<'_> {
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    /// A failure carries the parameter number, which the driver keeps private.
+    fn to_sql(&self, type_: &Type, buffer: &mut BytesMut) -> Result<IsNull, ValueError> {
+        self.encode(type_, buffer).map_err(|source| {
+            Box::new(BindError {
+                parameter: self.parameter,
+                source,
+            }) as ValueError
+        })
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+}
+
+/// Map a value that [`GuestParam`] could not encode.
+fn bind_failure(source: ValueError) -> SqlError {
+    match source.downcast::<BindError>() {
+        Ok(error) => (*error).into(),
+        Err(source) => SqlError::QueryError(("XX000".into(), source.to_string())),
+    }
+}
+
+/// PostgreSQL's refusal of more values than the statement takes.
+///
+/// SQLx encodes every value before PostgreSQL counts them, so an encoding
+/// error is returned first. tokio-postgres cannot send this Bind message, so
+/// the host returns the refusal with PostgreSQL's SQLSTATE and text.
+pub(super) fn refuse_extra_values(
+    values: &[SqlValue],
+    prepared: &[Type],
+) -> Result<SqlError, SqlError> {
+    let mut buffer = BytesMut::new();
+    for param in guest_params(values) {
+        let type_ = prepared
+            .get(param.parameter - 1)
+            .unwrap_or_else(|| param.native_type());
+        buffer.clear();
+        param
+            .to_sql_checked(type_, &mut buffer)
+            .map_err(bind_failure)?;
+    }
+    Ok(SqlError::QueryError((
+        "08P01".into(),
+        format!(
+            "bind message supplies {} parameters, but prepared statement requires {}",
+            values.len(),
+            prepared.len()
+        ),
+    )))
+}
+
+/// Map execution errors, including the original SQLSTATE for invalid numeric input.
+pub(super) fn map_query_error(error: tokio_postgres::Error) -> SqlError {
+    if error.as_db_error().is_some()
+        || !Error::source(&error).is_some_and(<dyn Error>::is::<BindError>)
+    {
+        return map_guest_error(&error);
+    }
+    let Some(source) = error.into_source() else {
+        unreachable!("the error has a value source");
+    };
+    bind_failure(source)
 }
 
 #[cfg(test)]
@@ -433,7 +585,11 @@ mod tests {
                 [vec![32768, 32767, 0, 0], vec![9999; 32768]].concat(),
             ),
             ("1e131071", "1e131071".into(), vec![1, 32767, 0, 0, 1000]),
-            ("1e-16382", "1e-16382".into(), vec![1, 0xf000, 0, 16382, 100]),
+            (
+                "1e-16382",
+                "1e-16382".into(),
+                vec![1, 0xf000, 0, 16382, 100],
+            ),
             ("1e-16383", "1e-16383".into(), vec![1, 0xf000, 0, 16383, 10]),
             (
                 "131072 integer and 16383 fractional digits",
@@ -443,15 +599,18 @@ mod tests {
         ];
         let mut errors = Vec::new();
         for (name, text, expected) in cases {
-            let mut buffer = PgArgumentBuffer::default();
-            match PgParam(&SqlValue::Numeric(text), None).encode_by_ref(&mut buffer) {
-                Ok(sqlx::encode::IsNull::No) => {
-                    let expected: Vec<u8> = expected.into_iter().flat_map(u16::to_be_bytes).collect();
+            let mut buffer = BytesMut::new();
+            let values = [SqlValue::Numeric(text)];
+            let param = guest_params(&values).next().expect("one value");
+            match param.to_sql(&Type::NUMERIC, &mut buffer) {
+                Ok(IsNull::No) => {
+                    let expected: Vec<u8> =
+                        expected.into_iter().flat_map(u16::to_be_bytes).collect();
                     if *buffer != expected {
                         errors.push(format!("{name}: incorrect numeric bytes"));
                     }
                 }
-                Ok(sqlx::encode::IsNull::Yes) => errors.push(format!("{name}: encoded as NULL")),
+                Ok(IsNull::Yes) => errors.push(format!("{name}: encoded as NULL")),
                 Err(error) => errors.push(format!("{name}: {error}")),
             }
         }
@@ -471,12 +630,18 @@ mod tests {
             ("0x10", "22P02"),
             ("1e1_0", "22P02"),
         ] {
-            let mut query = sqlx::query("SELECT $1::int4, $2::numeric").bind(1_i32);
-            let value = SqlValue::Numeric(text.into());
-            let error = PgParam(&value, None)
-                .bind_to(&mut query, 1)
-                .map_err(SqlError::from)
-                .expect_err("invalid numeric parameter must fail before execution");
+            // The driver encodes each value with its prepared type and stops at the first failure.
+            let values = [SqlValue::Int32(1), SqlValue::Numeric(text.into())];
+            let prepared = [Type::INT4, Type::NUMERIC];
+            let source = guest_params(&values)
+                .zip(&prepared)
+                .find_map(|(param, type_)| param.to_sql_checked(type_, &mut BytesMut::new()).err())
+                .expect("invalid numeric parameter must fail before execution");
+            let parameter = source
+                .downcast_ref::<BindError>()
+                .map(|error| error.parameter);
+            assert_eq!(parameter, Some(2), "{text} must name its parameter");
+            let error = bind_failure(source);
             let SqlError::QueryError((state, _)) = error else {
                 panic!("{text}: {error}");
             };
@@ -487,28 +652,65 @@ mod tests {
     #[test]
     fn binary_numeric_preserves_postgres_text() {
         // Each fixture contains the four header fields and any base-10000 digits.
-        let cases: &[(&[u16], Option<&str>, &str)] = &[
-            (&[2, 0, 0, 3, 1, 1250], Some("1.1250"), "1.125"),
-            (&[2, 0, 0, 4, 1, 1250], Some("1.1250"), "1.1250"),
-            (&[0, 0, 0, 0], Some("0"), "0"),
-            (&[0, 0, 0, 2], Some("0"), "0.00"),
-            (&[0, 0, 0xc000, 0], None, "NaN"),
-            (&[0, 0, 0xd000, 0], None, "Infinity"),
-            (&[0, 0, 0xf000, 0], None, "-Infinity"),
+        let cases: &[(&[u16], &str)] = &[
+            (&[2, 0, 0, 3, 1, 1250], "1.125"),
+            (&[2, 0, 0, 4, 1, 1250], "1.1250"),
+            (&[0, 0, 0, 0], "0"),
+            (&[0, 0, 0, 2], "0.00"),
+            (&[0, 0, 0xc000, 0], "NaN"),
+            (&[0, 0, 0xd000, 0], "Infinity"),
+            (&[0, 0, 0xf000, 0], "-Infinity"),
             (
-                &[9, 7, 0x4000, 5, 12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1200],
-                Some("-123456789012345678901234567890.1200"),
+                &[
+                    9, 7, 0x4000, 5, 12, 3456, 7890, 1234, 5678, 9012, 3456, 7890, 1200,
+                ],
                 "-123456789012345678901234567890.12000",
             ),
         ];
-        for &(fields, decimal, expected) in cases {
-            let bytes: Vec<u8> = fields.iter().flat_map(|field| field.to_be_bytes()).collect();
-            // SQLx keeps PgValueRef construction private. Supply its finite decode result.
-            let text = decode_binary_numeric(&bytes, || {
-                Ok(decimal.expect("expected a finite numeric").parse()?)
-            })
-            .expect("decode binary numeric");
+        for &(fields, expected) in cases {
+            let bytes: Vec<u8> = fields
+                .iter()
+                .flat_map(|field| field.to_be_bytes())
+                .collect();
+            let text = decode_binary_numeric(&bytes).expect("decode binary numeric");
             assert_eq!(text, expected);
         }
+    }
+
+    /// WAMN1 names an app type as PostgreSQL's `regtype` text, as SQLx did.
+    #[test]
+    fn unsupported_app_types_keep_their_public_names() {
+        let mood = Type::new(
+            "mood".into(),
+            90_001,
+            Kind::Enum(vec!["calm".into()]),
+            "receiving".into(),
+        );
+        let moods = Type::new(
+            "_mood".into(),
+            90_002,
+            Kind::Array(mood),
+            "receiving".into(),
+        );
+        assert_eq!(postgres_type_name(&moods, Some("receiving")), "mood[]");
+        assert_eq!(
+            postgres_type_name(&moods, Some("shipping")),
+            "receiving.mood[]"
+        );
+        assert_eq!(postgres_type_name(&Type::INT4_ARRAY, None), "INT4[]");
+    }
+
+    /// An infinite TIMESTAMPTZ keeps SQLx's range diagnostic.
+    #[test]
+    fn infinite_timestamptz_reports_its_range() {
+        let error = decode_value(&Type::TIMESTAMPTZ, &i64::MAX.to_be_bytes())
+            .expect_err("infinity does not fit a timestamp");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Postgres TIMESTAMP out of range for NaiveDateTime: {} microseconds from 2000-01-01",
+                i64::MAX
+            )
+        );
     }
 }

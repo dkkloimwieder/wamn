@@ -10,6 +10,7 @@ anyhow.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
 tracing.workspace = true
 tracing-core.workspace = true
+tracing-log.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 wash-runtime.workspace = true
 

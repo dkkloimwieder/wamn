@@ -9,6 +9,8 @@ mod write_log;
 
 #[cfg(test)]
 mod read_position_tests;
+#[cfg(test)]
+mod test_pool;
 
 use std::fmt;
 use std::sync::Arc;
@@ -25,9 +27,7 @@ pub use native::{
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
-use wamn_postgres::{
-    ConnectionGuard, GuestStatementCache, SessionIdentity, SqlError, WamnPostgres, prepare_identity,
-};
+use wamn_postgres::{GuestConnection, SessionIdentity, SqlError, WamnPostgres, prepare_identity};
 use wamn_registry::{ProjectEnvKey, ProjectId};
 use write_log::WriteLog;
 
@@ -95,16 +95,15 @@ pub(super) async fn begin(
     claim: Option<(&ClaimRequest<'_>, &mut bool)>,
 ) -> Result<(Arc<Transaction>, bool), SqlError> {
     let (connection, policy) = postgres
-        .checkout_guest(target.project, target.env)
+        .checkout_guest_sql(target.project, target.env)
         .await
         .map_err(checkout_pg_error)?;
     begin_on_connection(
-        ConnectionGuard::new(connection),
+        connection,
         identity,
         read,
         causation,
         policy.statement_timeout_ms,
-        &policy.guest_statements,
         claim,
     )
     .await
@@ -112,12 +111,11 @@ pub(super) async fn begin(
 }
 
 async fn begin_on_connection(
-    mut connection: ConnectionGuard,
+    mut connection: GuestConnection,
     identity: &SessionIdentity,
     read: bool,
     causation: Option<Causation>,
     statement_timeout_ms: u32,
-    statements: &GuestStatementCache,
     claim: Option<(&ClaimRequest<'_>, &mut bool)>,
 ) -> Result<(Transaction, bool), SqlError> {
     let mut bound = prepare_identity(
@@ -131,7 +129,7 @@ async fn begin_on_connection(
     }
     let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
     let (xid, wal_position, claimed) = bound
-        .bind_guest(connection.connection(), statements, claim)
+        .bind_guest(connection.connection(), identity, claim)
         .await?;
     Ok((
         Transaction::new(connection, xid, statement_timeout_ms, wal_position),

@@ -238,7 +238,10 @@ mod tests {
             let pool = postgres
                 .ensure_pool(AuthorityClass::GuestSql, &triple.project, Some(&key))
                 .await?;
-            assert_eq!(pool.pool.options().get_max_connections(), expected);
+            let crate::pool::ProjectPools::Guest { statements, .. } = &pool.pool else {
+                panic!("host must build a guest pool");
+            };
+            assert_eq!(statements.status().max_size, expected);
         }
         Ok(())
     }

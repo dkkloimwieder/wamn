@@ -7,6 +7,8 @@ mod connection_options;
 pub mod connection_readiness;
 pub mod database;
 mod executor;
+mod guest_connect;
+mod guest_pool;
 pub mod migration_scope;
 pub mod migrations;
 pub mod operation_grant_lock;
@@ -29,13 +31,16 @@ pub use executor::{
 };
 
 mod sql_error;
-pub use sql_error::{SqlError, connection_lost, map_pg_error, postgres_error_detail};
+pub use sql_error::{
+    SqlError, connection_lost, guest_connection_lost, map_guest_error, map_pg_error,
+    postgres_error_detail,
+};
 
 mod transaction_identity;
 pub use transaction_identity::{
-    BoundIdentity, GuestStatementCache, SessionIdentity, TransactionIdentity,
-    bind_transaction_identity, grant_identity_surface_sql, prepare_identity, record_history_sql,
-    transaction_identity_sql, valid_runner, valid_schema,
+    BoundIdentity, SessionIdentity, TransactionIdentity, bind_transaction_identity,
+    grant_identity_surface_sql, prepare_identity, record_history_sql, transaction_identity_sql,
+    valid_runner, valid_schema,
 };
 
 mod checkout;
@@ -43,6 +48,7 @@ mod host_project;
 mod pool;
 
 pub use checkout::CheckoutError;
+pub use guest_pool::{GuestConnection, GuestSession};
 pub use host_project::{HostProject, default_guest_pool_size};
 pub use pool::{
     ClassCredentials, CredentialProvider, HOST_PLATFORM_POOL_MAX_SIZE, Object, ProjectConfig,

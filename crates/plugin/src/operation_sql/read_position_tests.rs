@@ -2,13 +2,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use futures_util::StreamExt as _;
-use sqlx::{Connection as _, postgres::PgPoolOptions};
+use sqlx::Connection as _;
 use wamn_engine::invocation_scope::InvocationExecution;
-use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{ConnectionGuard, GuestStatementCache, SessionIdentity};
+use wamn_postgres::SessionIdentity;
 use wamn_test_infrastructure::{database, identity};
 
 use super::begin_on_connection;
+use super::test_pool::TestGuestPool;
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
@@ -35,22 +35,19 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
     .execute(&mut writer)
     .await?;
 
-    let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(wamn_postgres::connect_options(login.as_str()).await?)
-        .await?;
+    let pool = TestGuestPool::new(&project)?;
     let mut connection = pool.acquire().await?;
-    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
-        .persistent(false)
-        .fetch_one(&mut *connection)
-        .await?;
+    let reader_pid: i32 = connection
+        .connection()
+        .client()
+        .query_typed_one("SELECT pg_catalog.pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
     let identity = SessionIdentity {
         user_id: Some(principal),
         app: Some("receiving".parse()?),
         ..SessionIdentity::default()
     };
-    let statements = GuestStatementCache::new(1);
 
     let mut observer = database::observer(&project.postgres, &project.database).await?;
     let mut blocker = project.admin().await?;
@@ -61,18 +58,7 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
 
     let ((read, _), before_write) = tokio::try_join!(
         async {
-            anyhow::Ok(
-                begin_on_connection(
-                    ConnectionGuard::new(connection),
-                    &identity,
-                    true,
-                    None,
-                    5000,
-                    &statements,
-                    None,
-                )
-                .await?,
-            )
+            anyhow::Ok(begin_on_connection(connection, &identity, true, None, 5000, None).await?)
         },
         async {
             tokio::time::timeout(Duration::from_secs(10), async {

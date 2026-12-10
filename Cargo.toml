@@ -166,6 +166,7 @@ tokio-rustls = "0.26"
 tower-service = "0.3"
 tracing = "0.1"
 tracing-core = "0.1"
+tracing-log = "0.2"
 tracing-opentelemetry = { version = "=0.33.0", default-features = false }
 tracing-subscriber = "0.3"
 async-trait = "0.1"
@@ -191,6 +192,13 @@ wamn-event = { path = "crates/event", version = "0.1.0" }
 wamn-app = { path = "crates/app", version = "0.1.0" }
 wamn-engine = { path = "crates/engine", version = "0.1.0" }
 postgres-protocol = "0.6.12"
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = "0.13"
+deadpool-postgres = "0.14"
+deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
+hashlink = "0.11"
+percent-encoding = "2"
+webpki-roots = "1"
 wamn-number-pattern = { path = "crates/number-pattern", version = "0.1.0" }
 wamn-identity = { path = "crates/identity", version = "0.1.0" }
 wamn-identity-client = { path = "crates/identity-client", version = "0.1.0" }

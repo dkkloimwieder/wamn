@@ -1,21 +1,22 @@
 //! Stream query results with bounded buffering and a separate completion result.
 
 use futures_util::TryStreamExt as _;
-use sqlx::Statement as _;
-use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use tokio::sync::{mpsc, oneshot};
+use tokio_postgres::error::Severity;
 use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
-use wamn_postgres::{ConnectionGuard, SqlError, map_pg_error};
+use wamn_postgres::{GuestConnection, SqlError};
 
 use super::transaction::{SharedTxnState, close_statement_access, restore_connection};
-use super::values::{PgParam, columns_of, decode_row};
+use super::values::{
+    PreparedCount, columns_of, decode_row, guest_params, map_query_error, refuse_extra_values,
+};
 use super::{SqlRows, SqlValue};
 
 const STREAM_BATCH_ROWS: usize = 500;
 
 pub(super) async fn open_stream(
-    mut connection: ConnectionGuard,
+    mut connection: GuestConnection,
     state: SharedTxnState,
     execution: InvocationExecution,
     sql: String,
@@ -28,35 +29,33 @@ pub(super) async fn open_stream(
     tokio::spawn(async move {
         let mut opened = Some(opened);
         let mut can_rollback = false;
-        let mut statement_error = |error: sqlx::Error| {
-            can_rollback = error
-                .as_database_error()
-                .and_then(|error| error.try_downcast_ref::<PgDatabaseError>())
-                .is_some_and(|error| error.severity() == PgSeverity::Error)
-                && !stale_statement(&error);
-            map_pg_error(&error)
-        };
         let result = tokio::select! {
             result = execution.run(async {
                 let conn = connection.connection();
                 async {
-                    let prepared = sqlx::Executor::prepare(&mut *conn, sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(sql)))
+                    let prepared = conn.prepare(&sql, &[])
                         .instrument(tracing::info_span!("wamn.postgres.prepare_statement"))
                         .await
-                        .map_err(&mut statement_error)?;
+                        .map_err(|error| statement_error(error, &mut can_rollback))?;
                     let columns = columns_of(&prepared);
                     opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
-                    let mut query = sqlx::query(prepared.sql().clone());
-                    for (index, param) in params.iter().enumerate() {
-                        PgParam::prepared(param, &prepared, index).bind_to(&mut query, index)?;
+                    if params.len() > prepared.params().len() {
+                        let refusal = refuse_extra_values(&params, prepared.params())?;
+                        // PostgreSQL's refusal of the Bind message leaves a transaction to roll back.
+                        can_rollback = true;
+                        return Err(refusal);
                     }
-                    let mut stream = query.fetch(&mut *conn);
+                    let values = PreparedCount::new(guest_params(&params), prepared.params().len());
+                    let mut stream = std::pin::pin!(conn.client().query_raw(&prepared, values)
+                        .await
+                        .map_err(|error| statement_error(error, &mut can_rollback))?);
+                    let search_path = conn.search_path();
                     loop {
                         let permit = rows.reserve().await.map_err(|_| SqlError::ConnectionUnavailable)?;
                         let mut batch = Vec::new();
                         for _ in 0..STREAM_BATCH_ROWS {
-                            let Some(row) = stream.try_next().await.map_err(&mut statement_error)? else { break; };
-                            batch.push(decode_row(&row)?);
+                            let Some(row) = stream.try_next().await.map_err(|error| statement_error(error, &mut can_rollback))? else { break; };
+                            batch.push(decode_row(&row, search_path)?);
                         }
                         if batch.is_empty() { break; }
                         permit.send(batch);
@@ -94,11 +93,19 @@ pub(super) async fn open_stream(
     })
 }
 
-pub(super) fn stale_statement(error: &sqlx::Error) -> bool {
-    // The cache counts can agree after SQLx removes a stale statement.
+/// Map a statement error and record whether the host can roll back on its connection.
+fn statement_error(error: tokio_postgres::Error, can_rollback: &mut bool) -> SqlError {
+    *can_rollback = error
+        .as_db_error()
+        .is_some_and(|error| error.parsed_severity() == Some(Severity::Error))
+        && !stale_statement(&error);
+    map_query_error(error)
+}
+
+pub(super) fn stale_statement(error: &tokio_postgres::Error) -> bool {
     error
-        .as_database_error()
-        .is_some_and(|error| matches!(error.code().as_deref(), Some("26000" | "0A000")))
+        .code()
+        .is_some_and(|code| matches!(code.code(), "26000" | "0A000"))
 }
 
 pub(super) fn interrupted_sql_error(execution: &InvocationExecution) -> SqlError {
