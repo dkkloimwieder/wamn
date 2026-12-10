@@ -180,7 +180,7 @@ pub fn org_values(
     }
     let internal_registry = pod_registry_reference(registry, pod_registry.as_ref());
     let tracing = trace_settings(inputs)?;
-    Ok(json!({
+    let mut values = json!({
         "org": org, "base": field(inputs, "base")?, "registry": internal_registry,
         "provider": provider,
         "controlName": name::control_resource(org),
@@ -216,7 +216,12 @@ pub fn org_values(
                 "oauth_encryption": oauth_encryption,
             },
         },
-    }))
+    });
+    // The platform chart writes nodeRoles only when it is on.
+    if inputs.get("nodeRoles").is_some_and(|value| value == "true") {
+        values["control"]["configuration"]["node_roles"] = true.into();
+    }
+    Ok(values)
 }
 
 pub(crate) fn gcp_metadata_destinations() -> [Value; 2] {

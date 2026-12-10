@@ -59,6 +59,8 @@ pub struct Platform {
     pub nats_members: NonZeroU32,
     /// Network settings from the platform chart.
     pub workload_network: WorkloadNetwork,
+    /// Whether project databases and environment hosts run on the nodes of their role.
+    pub node_roles: bool,
     /// Origin and egress destinations for the platform object store, if configured.
     pub object_store: Option<serde_json::Value>,
     /// Settings passed to the host chart.

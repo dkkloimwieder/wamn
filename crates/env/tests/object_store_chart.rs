@@ -159,6 +159,7 @@ fn host_render(
             sampling_ratio: "1".into(),
         },
         object_store,
+        false,
     );
     Ok(json!({
         "chart": chart, "version": metadata["version"], "name": host,

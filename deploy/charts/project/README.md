@@ -12,6 +12,7 @@ CloudNativePG creates the database at bootstrap. The Database resource installs 
 `env apply` derives the Cluster name and login Secret names from the registered project generation.
 It sets connection limits for four managed logins. The application and platform limits depend on the host replica count.
 The environment file provides sizing. The installation values provide the image and object-storage connection.
+Set `cluster.nodeSelector` and `cluster.tolerations` to place every database instance. Env apply and env refresh set them from the platform `nodeRoles` value.
 If backups are configured, Helm creates an ObjectStore and ScheduledBackup for the project generation.
 Helm keeps the live Cluster and ObjectStore unless `env deactivate-project --data` removes them.
 To restore into a separate release, see [Backup and recovery](../../../docs/operations/backup-and-recovery.md).

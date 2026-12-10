@@ -29,6 +29,9 @@ data:
   objectStore: {{ dict "origin" (include "wamn-platform.objectStoreOrigin" $) "egress" .egress | toJson | quote }}
   {{- end }}
   workloadNetwork: {{ .Values.workloadNetwork | toJson | quote }}
+  {{- if .Values.nodeRoles }}
+  nodeRoles: "true"
+  {{- end }}
   postgresImage: {{ include "wamn-platform.postgresImage" . | quote }}
   {{- with .Values.postgres.backup }}
   postgresBackup: {{ . | toJson | quote }}

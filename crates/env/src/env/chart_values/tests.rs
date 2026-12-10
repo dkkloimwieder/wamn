@@ -157,11 +157,12 @@ fn render<'a>(
         applied,
         guest_pool_size,
         apps,
-        ReaderChart {
+        &ReaderChart {
             image: "registry.example/host:current",
             nats_url: "tls://nats.example",
             registry_token_metadata: false,
         },
+        false,
     )
 }
 
@@ -303,6 +304,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
                 sampling_ratio: "1".into(),
             },
             None,
+            false,
         )
     };
     let configure = render_host(configured_drain, guest_pool_size, &configured_projects);
@@ -319,4 +321,165 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
         expected
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
+    let (org, env) = ("sample".parse()?, "dev".parse()?);
+    let namespace = name::env_key(&org, &env);
+    let projects =
+        json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}});
+    for node_roles in [false, true] {
+        let values = host_values(
+            &org,
+            &env,
+            &namespace,
+            &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
+            30,
+            32,
+            projects.as_object().unwrap(),
+            "tls://nats.example",
+            "https://identity.example",
+            NonZeroU16::new(8080).unwrap(),
+            false,
+            false,
+            &[],
+            &Value::Null,
+            "workflow-inbox",
+            &wamn_platform_install::org::TraceSettings {
+                endpoint: "http://collector.example:4317".into(),
+                sampler: "always_on".into(),
+                sampling_ratio: "1".into(),
+            },
+            None,
+            node_roles,
+        );
+        let release = name::env_host_name(&org, &env);
+        let objects = template_chart("env", &release, &namespace, &values)?;
+        let expected = if node_roles {
+            role_placement("Deployment", "host")
+        } else {
+            Vec::new()
+        };
+        assert_eq!(node_placements(&objects), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
+    let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
+    let instance = "abcd1234".parse()?;
+    let apps: [AppName; 1] = ["billing".parse()?];
+    for instances in [1, 2] {
+        let applied = AppliedProjectSettings {
+            database: serde_json::from_value(
+                json!({"instances": instances, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
+            )?,
+            postgres: PostgresSettings {
+                image: "registry.example/postgres:current".into(),
+                backup: None,
+            },
+            nats_public_key: "reader-key".into(),
+            schemas: vec![triple.project.as_str().parse()?],
+        };
+        for node_roles in [false, true] {
+            let values = render_project_values(
+                &triple,
+                &instance,
+                &connection_for(&triple, &instance, &namespace),
+                &applied,
+                32,
+                apps.iter(),
+                &ReaderChart {
+                    image: "registry.example/host:current",
+                    nats_url: "tls://nats.example",
+                    registry_token_metadata: false,
+                },
+                node_roles,
+            )?;
+            let objects = template_chart("project", &release, &namespace, &values)?;
+            let cluster = objects
+                .iter()
+                .find(|object| object["kind"] == "Cluster")
+                .unwrap();
+            // The role keeps the anti-affinity of a database with more than one instance.
+            assert_eq!(
+                cluster["spec"]["affinity"]["enablePodAntiAffinity"].as_bool(),
+                (instances > 1).then_some(true)
+            );
+            let expected = if node_roles {
+                role_placement("Cluster", "database")
+            } else {
+                Vec::new()
+            };
+            assert_eq!(node_placements(&objects), expected);
+        }
+    }
+    Ok(())
+}
+
+/// Render a chart of this repository at its own version.
+fn template_chart(
+    chart: &str,
+    release: &str,
+    namespace: &str,
+    values: &Value,
+) -> anyhow::Result<Vec<Value>> {
+    let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/charts")
+        .join(chart);
+    let metadata: Value = serde_saphyr::from_slice(&std::fs::read(chart.join("Chart.yaml"))?)?;
+    wamn_test_infrastructure::helm::template(
+        &json!({
+            "chart": chart, "version": metadata["version"], "name": release,
+            "namespace": wamn_kubernetes::helm::org_release_namespace(namespace),
+            "values": values,
+        }),
+        &[],
+    )
+}
+
+/// The object type, node selector and tolerations of each rendered field set that has either.
+fn node_placements(objects: &[Value]) -> Vec<(Value, Value, Value)> {
+    fn visit(kind: &Value, value: &Value, found: &mut Vec<(Value, Value, Value)>) {
+        match value {
+            Value::Object(fields) => {
+                if fields.contains_key("nodeSelector") || fields.contains_key("tolerations") {
+                    found.push((
+                        kind.clone(),
+                        value["nodeSelector"].clone(),
+                        value["tolerations"].clone(),
+                    ));
+                }
+                for field in fields.values() {
+                    visit(kind, field, found);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    visit(kind, item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for object in objects {
+        visit(&object["kind"], object, &mut found);
+    }
+    found
+}
+
+/// The placement that the node role contract gives one object.
+fn role_placement(kind: &str, role: &str) -> Vec<(Value, Value, Value)> {
+    vec![(
+        json!(kind),
+        json!({"wamn.dev/role": role}),
+        json!([{"key": "wamn.dev/role", "operator": "Equal", "value": role, "effect": "NoSchedule"}]),
+    )]
 }

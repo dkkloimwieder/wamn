@@ -35,6 +35,7 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
                 secret: "backup-login".into(),
             }),
         },
+        false,
     )?;
     chart_values::set_operation_values(
         &mut values,

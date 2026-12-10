@@ -27,6 +27,10 @@
         "gcp"
       ]
     },
+    "nodeRoles": {
+      "type": "boolean",
+      "description": "Run project database instances and environment hosts on the nodes of their role. See docs/operations/deployment.md#node-roles."
+    },
     "envDefaultCpuMillicores": {
       "type": "integer",
       "minimum": 1,

@@ -407,6 +407,7 @@ async fn render(
         .as_str()
         .context("control configuration has no registry")?;
     let registry_token_metadata = control["registry_token_metadata"] == true;
+    let node_roles = control["node_roles"] == true;
     let host_image = chart.image("host")?;
 
     let (org_id, env, project) = (&triple.org, &triple.env, &triple.project);
@@ -437,6 +438,7 @@ async fn render(
         &inbox,
         &wamn_platform_install::org::trace_settings(inputs)?,
         boundary["workerSettings"].get("object_store"),
+        node_roles,
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
     rendered.push(
@@ -465,6 +467,7 @@ async fn render(
             .as_ref()
             .context("project database sizing is absent")?,
         &postgres,
+        node_roles,
     )?;
     wamn_env::env::chart_values::set_operation_values(
         &mut project_values,

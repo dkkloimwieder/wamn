@@ -134,6 +134,7 @@ pub fn database_values(
     guest_pool_size: i32,
     database_sizing: &Database,
     settings: &PostgresSettings,
+    node_roles: bool,
 ) -> anyhow::Result<Value> {
     use wamn_registry::name;
     let database = &connection.database;
@@ -160,6 +161,9 @@ pub fn database_values(
             .collect(),
     );
     sizing["initializeRoles"] = crate::project_setup::ensure_project_roles_sql().into();
+    if node_roles {
+        crate::node_role::place(&mut sizing, crate::node_role::NodeRole::Database);
+    }
     let extensions = crate::sql::PLATFORM_EXTENSIONS.map(|name| json!({"name":name}));
     Ok(json!({
         "namespace":connection.credentials.namespace,
@@ -234,6 +238,7 @@ projects:
                 file.guest_pool_size,
                 &project.database,
                 &settings,
+                false,
             )?;
             let cluster = &values["cluster"];
             let app = cluster["roles"]

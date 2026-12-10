@@ -565,6 +565,37 @@ The project added three pods that requested 450m CPU and 576 MiB memory in total
 The host requested 250m CPU and 64 MiB. The CDC reader and the database instance each requested 100m CPU and 256 MiB.
 The three nodes had about 1,162m CPU and 9,526 MiB memory available for more requests.
 
+### Node roles
+
+The platform value `nodeRoles` puts project databases and environment hosts on their own nodes.
+The default is `false`. With `false`, the charts render the same objects as before, and pods use the default placement.
+The kind and GCP values files leave it off.
+
+| Role | Pods | Node label | Node taint |
+| --- | --- | --- | --- |
+| `database` | Every CloudNativePG instance of a project database | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
+| `host` | The environment host pods | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
+| `platform` | All other pods: NATS, edge, control, identity, CDC reader, operators, and platform databases | `wamn.dev/role=platform` | None |
+
+With `nodeRoles: true`, the database and host pods select the label of their role and tolerate its taint.
+The other pods select no label. The taints keep them off the database and host nodes. Nothing reads the `platform` label.
+Create the labeled and tainted nodes before you set the value. Otherwise the database and host pods stay `Pending`. [GKE node pools](gcp.md#node-pools-for-node-roles)
+
+Add the value to the platform values file, for example `platform-gcp.yaml`.
+
+```yaml
+nodeRoles: true
+```
+
+The platform chart writes `nodeRoles` to `wamn-org-inputs`. The org install copies it to the control and worker settings as `node_roles`.
+Control and the environment worker then add the selector and the toleration to the env chart `placement` values and the project chart `cluster` values.
+
+To apply a change, run `wamn platform deploy platform-gcp.yaml --only platform`, then `wamn platform rollout`.
+The rollout installs each org again. It refreshes each environment that has at least one applied project and whose applied bundle is not the deployed bundle.
+The refresh renders the host and project releases again. An environment with no applied project has no host or database to move. CloudNativePG then restarts each database instance on a database node.
+If the bundle did not change, the rollout skips the environment. To apply the value there, run `wamn env create --env <file>` for that environment again.
+An environment apply is not needed.
+
 ## Sign in with the CLI
 
 Set `WAMN_CONTROL_URL` to `https://<org host>` for control commands.

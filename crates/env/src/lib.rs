@@ -12,6 +12,7 @@ pub mod env_registry;
 pub mod env_sql;
 mod env_sql_effects;
 pub mod migrations;
+mod node_role;
 mod package_catalog;
 mod platform_database;
 pub mod platform_env;
