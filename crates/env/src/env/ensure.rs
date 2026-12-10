@@ -160,6 +160,7 @@ pub(super) async fn render_host_values(
         &workflow,
         &platform.host_tracing,
         platform.object_store.as_ref(),
+        platform.node_roles,
     ))
 }
 
@@ -212,6 +213,7 @@ pub fn host_values(
     workflow_inbox: &str,
     tracing: &wamn_platform_install::org::TraceSettings,
     object_store: Option<&Value>,
+    node_roles: bool,
 ) -> Value {
     let mut values = json!({
         "org":org,
@@ -244,6 +246,9 @@ pub fn host_values(
     });
     if let Some(object_store) = object_store {
         values["objectStore"].clone_from(object_store);
+    }
+    if node_roles {
+        crate::node_role::place(&mut values["placement"], crate::node_role::NodeRole::Host);
     }
     values
 }

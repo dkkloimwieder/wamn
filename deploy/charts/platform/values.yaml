@@ -6,6 +6,9 @@ podRegistry: null
 registryEndpoint: null
 registryEgress: []
 objectStore: null
+# Run project database instances on nodes labeled and tainted wamn.dev/role=database,
+# and environment hosts on nodes labeled and tainted wamn.dev/role=host.
+nodeRoles: false
 # Populated by wamn platform deploy from the Kubernetes API Service and endpoints.
 apiServer: []
 global:

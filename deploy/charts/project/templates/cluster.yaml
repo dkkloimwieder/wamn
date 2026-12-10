@@ -77,11 +77,21 @@ spec:
       hot_standby_feedback: "on"
       logical_decoding_work_mem: "16MB"
       {{- end }}
-  {{- if ge (int .instances) 2 }}
+  {{- if or (ge (int .instances) 2) .nodeSelector }}
   affinity:
+    {{- if ge (int .instances) 2 }}
     enablePodAntiAffinity: true
     topologyKey: kubernetes.io/hostname
     podAntiAffinityType: preferred
+    {{- end }}
+    {{- with .nodeSelector }}
+    nodeSelector: {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .tolerations }}
+    tolerations: {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- end }}
+  {{- if ge (int .instances) 2 }}
   replicationSlots:
     highAvailability:
       enabled: true

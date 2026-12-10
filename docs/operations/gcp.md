@@ -763,6 +763,35 @@ After GKE creates the cluster, the owner grants access to identity, the collecto
 
 On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measurements](deployment.md#google-cloud-platform)
 
+### Node pools for node roles
+
+Owner block V approved three node pools, one for each node role. [Node roles](deployment.md#node-roles)
+
+| Pool | Nodes | Machine type | Label | Taint |
+| --- | --- | --- | --- | --- |
+| `database` | 1 | `t2d-standard-8` | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
+| `host` | 2 | `t2d-standard-4` | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
+| `platform` | 3 | `t2d-standard-4` | `wamn.dev/role=platform` | None |
+
+Each pool uses the service account, workload metadata, disk type, and disk size of `default-pool`. Autoscaling stays off.
+If the zone refuses `t2d`, use the `n2-standard` type with the same core count. If it also refuses `n2`, use `e2-standard`.
+The example creates the `database` pool. For the other pools, change the name, node count, machine type, label, and taint.
+The `platform` pool has no `--node-taints` flag.
+
+```bash
+gcloud container node-pools create database --cluster=wamn --project wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+  --machine-type=t2d-standard-8 --num-nodes=1 --no-enable-autoscaling \
+  --service-account=wamn-nodes@wamn-dev.iam.gserviceaccount.com --workload-metadata=GKE_METADATA \
+  --disk-type=pd-balanced --disk-size=50 \
+  --node-labels=wamn.dev/role=database --node-taints=wamn.dev/role=database:NoSchedule
+```
+
+Create the pools before you set `nodeRoles: true` in `platform-gcp.yaml`.
+Then deploy the platform and run the rollout. [Node roles](deployment.md#node-roles)
+To move the other pods off `default-pool`, drain its nodes one at a time. Keep two of the three NATS members ready.
+Then resize `default-pool` to zero nodes. Do not delete it.
+
 ### Owner cleanup
 
 These cleanup items are pending. The agent left the resources in place.
@@ -1104,6 +1133,7 @@ The cert-manager and trust-manager webhooks run in `cert-manager`. That namespac
 
 The guard scales each pool to zero at 03:00 New York time.
 Restore the approved node pool sizes in GKE. `default-pool` has 3 nodes.
+With node roles, `database` has 1 node, `host` has 2, `platform` has 3, and `default-pool` stays at zero. [Node pools for node roles](#node-pools-for-node-roles)
 After the pools resume, wait for `wamn-pg-1` and `wamn-nats` to be ready.
 After pod replacement, reopen port-forwards.
 

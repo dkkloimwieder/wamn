@@ -44,14 +44,16 @@ pub(super) fn project_values<'a>(
         applied,
         guest_pool_size,
         apps,
-        ReaderChart {
+        &ReaderChart {
             image,
             nats_url: &platform.nats_url,
             registry_token_metadata: platform.packages.registry_token_metadata,
         },
+        platform.node_roles,
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "resolved inputs for one chart")]
 fn render_project_values<'a>(
     triple: &Triple,
     instance: &InstanceSuffix,
@@ -59,7 +61,8 @@ fn render_project_values<'a>(
     applied: &AppliedProjectSettings,
     guest_pool_size: i32,
     apps: impl Iterator<Item = &'a AppName>,
-    reader: ReaderChart<'_>,
+    reader: &ReaderChart<'_>,
+    node_roles: bool,
 ) -> anyhow::Result<Value> {
     let mut values = database_values(
         connection,
@@ -67,6 +70,7 @@ fn render_project_values<'a>(
         guest_pool_size,
         &applied.database,
         &applied.postgres,
+        node_roles,
     )?;
     let cluster = name::project_cluster(&connection.database);
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);

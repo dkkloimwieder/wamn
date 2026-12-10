@@ -20,6 +20,9 @@ Create the credentials Secret outside Helm. [Local platform](../../../docs/opera
 `wamn platform deploy` supplies the fixed workload HTTP port and IPv4 exclusions from Rust.
 The platform chart publishes both through `workloadNetwork` in `wamn-org-inputs`.
 
+Set `nodeRoles: true` to run project database instances and environment hosts on the nodes of their role.
+The chart then writes `nodeRoles` to `wamn-org-inputs`. The default `false` writes nothing and keeps the default placement. [Node roles](../../../docs/operations/deployment.md#node-roles)
+
 The chart runs three NATS members. Each member runs JetStream and has a 16 GiB file store on a 20 GiB volume by default.
 `global.natsFileStoreBytes` sets the file store size per member and identity's budget for environment accounts.
 Each full resolver has a separate 1 GiB volume. Each NATS init container waits for identity to publish the operator JWT.
