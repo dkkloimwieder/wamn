@@ -1,6 +1,6 @@
 //! Stream query results with bounded buffering and a separate completion result.
 
-use futures_util::TryStreamExt as _;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::error::Severity;
 use tracing::Instrument as _;
@@ -46,9 +46,11 @@ pub(super) async fn open_stream(
                         return Err(refusal);
                     }
                     let values = PreparedCount::new(guest_params(&params), prepared.params().len());
+                    // A row stream reports a closed connection if it is polled after its end.
                     let mut stream = std::pin::pin!(conn.client().query_raw(&prepared, values)
                         .await
-                        .map_err(|error| statement_error(error, &mut can_rollback))?);
+                        .map_err(|error| statement_error(error, &mut can_rollback))?
+                        .fuse());
                     let search_path = conn.search_path();
                     loop {
                         let permit = rows.reserve().await.map_err(|_| SqlError::ConnectionUnavailable)?;
