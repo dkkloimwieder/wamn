@@ -1,4 +1,4 @@
 apiVersion: v2
 name: wamn-env-boundary
 type: application
-version: 0.1.150
+version: 0.1.151
