@@ -288,6 +288,14 @@
         "image": {
           "type": "string"
         },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxConnections": {
+          "type": "integer",
+          "minimum": 1
+        },
         "trustedProxyHops": {
           "type": "integer",
           "minimum": 0

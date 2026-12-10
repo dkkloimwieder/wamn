@@ -11,10 +11,14 @@
 {{- if or (lt $renewal 1) (ge $renewal 5) -}}
 {{- fail "edge.upstreamConnectionRenewalSeconds must be positive and below the minimum host drain delay of 5 seconds." -}}
 {{- end -}}
+{{- $settings := dict "bucket" $bucket "identity_password_url" $passwordUrl "platform_domain" .Values.platformDomain "trusted_proxy_hops" .Values.edge.trustedProxyHops "upstream_connection_renewal_seconds" $renewal -}}
+{{- with .Values.edge.maxConnections }}
+{{- $_ := set $settings "max_connections" (int .) -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: wamn-edge
   namespace: hosts
 data:
-  web.json: {{ dict "bucket" $bucket "identity_password_url" $passwordUrl "platform_domain" .Values.platformDomain "trusted_proxy_hops" .Values.edge.trustedProxyHops "upstream_connection_renewal_seconds" $renewal | toJson | quote }}
+  web.json: {{ $settings | toJson | quote }}

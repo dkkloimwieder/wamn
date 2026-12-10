@@ -10,6 +10,10 @@ wamn-edge
 8080
 {{- end -}}
 
+{{- define "wamn-platform.edgeHealthPort" -}}
+8081
+{{- end -}}
+
 {{- define "wamn-platform.edgeHealthPath" -}}
 /healthz
 {{- end -}}

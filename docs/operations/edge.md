@@ -79,3 +79,25 @@ Web watches Services with the `wamn.dev/web-release=true` label and Namespaces w
 It keeps its route table in memory.
 It serves HTTP 503 for routes until both initial lists finish. The `/healthz` endpoint stays available.
 If a watch ends, web keeps its routes while it requests a fresh list.
+
+### Health port, connection limit and pod count
+
+The service answers `/healthz` on port 8081, its own listener. The readiness probe and the GCP load balancer health check use that port, so a probe never waits in the listen queue behind request connections.
+Both listeners use a listen queue of 4096. The kernel caps it at `net.core.somaxconn`.
+
+`max_connections` in the JSON settings is the most connections that one edge pod serves at once. The default is 1024.
+Set `edge.maxConnections` in the platform Helm values to change it. Leave it out to use the default.
+The edge accepts every connection. On a connection over the limit, it answers the request with HTTP 503 at once and closes the connection. The pod stays ready and stays a load balancer backend.
+A connection keeps its place in the limit while it is open, idle keep-alive time included. Hyper closes an idle connection after 30 seconds.
+The reason for the default is memory. One idle connection measured 18 KiB, and a proxied request adds its upstream connection. 1024 connections take about 40 MiB of the 128 MiB edge memory limit. The rest holds the route table and the short-lived refused connections of a burst.
+If you raise the limit, raise `edge.resources.limits.memory` by about 40 KiB for each added connection.
+
+Set `edge.replicas` in the platform Helm values to change the edge pod count. The default is 1.
+The chart asks the scheduler to put each edge pod on its own node. A pod count of one per platform node spreads the load across the nodes.
+Any count of 1 or more is correct:
+
+- Each pod watches the routes and keeps its own route table. A new pod serves HTTP 503 for routes until its own lists finish.
+- Browser sessions live in cookies. The edge sends them to identity and keeps no session state.
+- Each pod keeps its own pool of idle upstream connections.
+- The connection limit applies to each pod. The limit of the service is the pod count times `max_connections`.
+- Throttling happens upstream. The edge only forwards the client address.

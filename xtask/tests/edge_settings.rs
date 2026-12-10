@@ -1,10 +1,12 @@
-//! Render the edge settings and refuse renewal at or above the host drain delay.
+//! Render the edge settings, pod count and health port, and refuse renewal at or above the host drain delay.
+
+use std::path::Path;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use wamn_env::env::ensure::host_values;
 use wamn_registry::{configuration::HOST_HTTP_PORT, name};
-use wamn_test_infrastructure::containers::render_platform_with;
+use wamn_test_infrastructure::containers::{PLATFORM_CHART, render_platform_with};
 use wamn_test_infrastructure::helm::template;
 
 #[test]
@@ -83,5 +85,56 @@ fn edge_renewal_is_below_the_host_drain_delay() -> anyhow::Result<()> {
             .is_err()
         );
     }
+    Ok(())
+}
+
+fn find<'a>(objects: &'a [Value], type_: &str) -> anyhow::Result<&'a Value> {
+    objects
+        .iter()
+        .find(|object| object["kind"] == type_)
+        .with_context(|| format!("rendered {type_}"))
+}
+
+fn web_settings(objects: &[Value]) -> anyhow::Result<Value> {
+    let data = find(objects, "ConfigMap")?["data"]["web.json"]
+        .as_str()
+        .context("rendered web settings")?;
+    Ok(serde_json::from_str(data)?)
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn edge_pod_count_connection_limit_and_health_port_render() -> anyhow::Result<()> {
+    let templates = [
+        "templates/edge-deployment.yaml",
+        "templates/edge-configmap.yaml",
+        "templates/edge-gateway.yaml",
+    ];
+    let chart = Path::new(PLATFORM_CHART);
+    let mut values: Value =
+        serde_saphyr::from_slice(&std::fs::read(chart.join("values-gcp.yaml"))?)?;
+    let objects = render_platform_with(values.clone(), &templates)?;
+    // wamn-web owns the default connection limit.
+    assert!(web_settings(&objects)?.get("max_connections").is_none());
+    // The readiness probe and the load balancer health check read the health listener.
+    let container = &find(&objects, "Deployment")?["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["readinessProbe"]["httpGet"]["port"], "health");
+    let health = container["ports"]
+        .as_array()
+        .context("container ports")?
+        .iter()
+        .find(|port| port["name"] == "health")
+        .context("health port")?;
+    let policy = find(&objects, "HealthCheckPolicy")?;
+    assert_eq!(
+        policy["spec"]["default"]["config"]["httpHealthCheck"]["port"],
+        health["containerPort"]
+    );
+
+    values["edge"]["replicas"] = json!(3);
+    values["edge"]["maxConnections"] = json!(2048);
+    let objects = render_platform_with(values, &templates)?;
+    assert_eq!(find(&objects, "Deployment")?["spec"]["replicas"], 3);
+    assert_eq!(web_settings(&objects)?["max_connections"], 2048);
     Ok(())
 }
