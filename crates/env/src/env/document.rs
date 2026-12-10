@@ -90,7 +90,7 @@ impl EnvDocument {
     }
 }
 
-/// The release metadata rendered on an application's WorkloadDeployment.
+/// The release metadata rendered on an application's WorkloadDaemonSet.
 #[derive(Debug)]
 pub struct WorkloadRelease {
     pub package_digest: wamn_digest::Digest,

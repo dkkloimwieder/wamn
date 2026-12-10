@@ -55,19 +55,24 @@ pub async fn drain_bound_seconds(
         .await
 }
 
-/// Read the environment's applied guest pool size.
-pub(crate) async fn guest_pool_size(
+/// Read the environment's applied host pods and guest pool size.
+pub(crate) async fn host_capacity(
     connection: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
     env: &wamn_registry::EnvName,
-) -> Result<i32, sqlx::Error> {
-    let size: Option<i32> =
-        sqlx::query_scalar("SELECT guest_pool_size FROM registry.env WHERE org=$1 AND env=$2")
-            .bind(org.as_str())
-            .bind(env.as_str())
-            .fetch_one(connection)
-            .await?;
-    Ok(size.unwrap_or_else(wamn_postgres::default_guest_pool_size))
+) -> Result<crate::platform_env::HostCapacity, sqlx::Error> {
+    let (host_pods, guest_pool_size): (Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT host_pods, guest_pool_size FROM registry.env WHERE org=$1 AND env=$2",
+    )
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .fetch_one(connection)
+    .await?;
+    let default = crate::platform_env::HostCapacity::default();
+    Ok(crate::platform_env::HostCapacity {
+        host_pods: host_pods.unwrap_or(default.host_pods),
+        guest_pool_size: guest_pool_size.unwrap_or(default.guest_pool_size),
+    })
 }
 
 /// Read whether the project deployment's environment permits a database reset.

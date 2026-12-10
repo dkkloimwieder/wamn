@@ -14,7 +14,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use wamn_kubernetes_client::client::{
-    KubernetesApi, REQUEST_TIMEOUT, ready, resource, status_matches, wait_named, workloads,
+    KubernetesApi, REQUEST_TIMEOUT, WORKLOAD_KIND, ready, resource, status_matches, wait_named,
+    workloads,
 };
 use wamn_registry::{AppName, Triple, name};
 
@@ -68,29 +69,20 @@ fn kept_by_release(object: &kube::api::DynamicObject, release: &str) -> bool {
         })
 }
 
-pub(crate) async fn check_app_replica_sets(
+/// Wait until every application workload of the release runs this release on every host.
+pub(crate) async fn check_app_workloads(
     target: &Target,
     release: &str,
     manifest: &[u8],
     deadline: Instant,
 ) -> anyhow::Result<()> {
     let expected = app_workloads(target, manifest)?;
-    let deployments = workloads(target.client.client(), &target.namespace);
-    let replica_sets = resource(
-        target.client.client(),
-        &target.namespace,
-        "runtime.wasmcloud.dev",
-        "v1alpha1",
-        "WorkloadReplicaSet",
-        "workloadreplicasets",
-    );
+    let daemon_sets = workloads(target.client.client(), &target.namespace);
     let mut pending = String::new();
     timeout_at(deadline, async {
         'retry: loop {
             for workload in &expected {
-                if let Some(reason) =
-                    read_app_replica_set(&deployments, &replica_sets, workload).await?
-                {
+                if let Some(reason) = read_app_workload(&daemon_sets, workload).await? {
                     pending = reason;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue 'retry;
@@ -109,73 +101,47 @@ pub(crate) async fn check_app_replica_sets(
     })?
 }
 
-async fn read_app_replica_set(
-    deployments: &Api<DynamicObject>,
-    replica_sets: &Api<DynamicObject>,
+async fn read_app_workload(
+    daemon_sets: &Api<DynamicObject>,
     workload: &Value,
 ) -> anyhow::Result<Option<String>> {
     let name = workload["metadata"]["name"]
         .as_str()
         .context("Helm workload has no name")?;
-    let Some(deployment) = deployments
+    let Some(daemon_set) = daemon_sets
         .get_opt(name)
         .await
         .with_context(|| format!("read Helm workload {name}"))?
     else {
         return Ok(Some(format!("workload {name} is absent")));
     };
-    let Some(current) = deployment.data["status"]["currentReplicaSet"]["name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-    else {
-        return Ok(Some(format!("workload {name} has no current replica set")));
-    };
-    let Some(replica_set) = replica_sets
-        .get_opt(current)
-        .await
-        .with_context(|| format!("read current replica set {current} for workload {name}"))?
-    else {
-        return Ok(Some(format!(
-            "current replica set {current} for workload {name} is absent"
-        )));
-    };
-    app_replica_set_pending(workload, &deployment, &replica_set)
-        .with_context(|| format!("check current replica set {current} for workload {name}"))
-        .map(|pending| {
-            pending.map(|reason| {
-                format!("current replica set {current} for workload {name}: {reason}")
-            })
-        })
+    app_workload_pending(workload, &daemon_set)
+        .with_context(|| format!("check workload {name}"))
+        .map(|pending| pending.map(|reason| format!("workload {name}: {reason}")))
 }
 
-fn app_replica_set_pending(
+/// The instances of a WorkloadDaemonSet carry its template. The workload is
+/// current when its template carries this release's package digest and
+/// revision, it is Ready for its own generation, and every desired host is
+/// ready and runs no instance of an older template.
+fn app_workload_pending(
     workload: &Value,
-    deployment: &DynamicObject,
-    replica_set: &DynamicObject,
+    daemon_set: &DynamicObject,
 ) -> anyhow::Result<Option<String>> {
     for key in [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION] {
-        let expected = workload["metadata"]["annotations"][key]
+        let expected = workload["spec"]["template"]["annotations"][key]
             .as_str()
-            .with_context(|| format!("Helm workload has no {key} annotation"))?;
-        let actual = replica_set
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|values| values.get(key))
-            .map(String::as_str);
-        if actual != Some(expected) {
+            .with_context(|| format!("Helm workload template has no {key} annotation"))?;
+        if daemon_set.data["spec"]["template"]["annotations"][key].as_str() != Some(expected) {
             return Ok(Some(format!("unexpected {key} annotation")));
         }
     }
-    if !ready(deployment) {
-        return Ok(Some("workload is not Ready".into()));
-    }
-    let generation = replica_set
+    let generation = daemon_set
         .metadata
         .generation
         .filter(|generation| *generation > 0);
     let ready = generation.is_some_and(|generation| {
-        replica_set.data["status"]["conditions"]
+        daemon_set.data["status"]["conditions"]
             .as_array()
             .into_iter()
             .flatten()
@@ -185,14 +151,26 @@ fn app_replica_set_pending(
                     && condition["observedGeneration"].as_i64() == Some(generation)
             })
     });
-    Ok((!ready).then(|| "replica set is not Ready for its generation".into()))
+    if !ready {
+        return Ok(Some("workload is not Ready for its generation".into()));
+    }
+    let status = &daemon_set.data["status"];
+    let hosts = |field: &str| status[field].as_i64().unwrap_or(0);
+    let (desired, ready, updated) = (
+        hosts("desiredHosts"),
+        hosts("readyHosts"),
+        hosts("updatedHosts"),
+    );
+    Ok((desired == 0 || ready != desired || updated != desired).then(|| {
+        format!("{ready} ready and {updated} updated of {desired} desired hosts")
+    }))
 }
 
 fn app_workloads(target: &Target, mut manifest: &[u8]) -> anyhow::Result<Vec<Value>> {
     let mut expected = Vec::new();
     for document in helm::manifest_documents(&mut manifest) {
         let document = document?;
-        if document["kind"] == "WorkloadDeployment" {
+        if document["kind"] == WORKLOAD_KIND {
             ensure!(
                 document["metadata"]["namespace"] == target.namespace,
                 "Helm workload is outside the selected namespace"
@@ -620,41 +598,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn app_readiness_requires_the_selected_replica_set() -> anyhow::Result<()> {
+    fn app_readiness_requires_every_host_on_the_selected_template() -> anyhow::Result<()> {
         let digest = wamn_digest::bytes_sha256(b"application package");
-        let workload = json!({"metadata": {"annotations": {
+        let workload = json!({"spec": {"template": {"annotations": {
             PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "2"
-        }}});
-        let mut deployment: DynamicObject = serde_json::from_value(json!({"status": {
-            "currentReplicaSet": {"name": "old"},
-            "conditions": [{"type": "Ready", "status": "True"}]
-        }}))?;
-        let mut replica_set: DynamicObject = serde_json::from_value(json!({
-            "metadata": {"name": "old", "generation": 3, "annotations": {
+        }}}});
+        let mut daemon_set: DynamicObject = serde_json::from_value(json!({
+            "metadata": {"name": "app-http", "generation": 3},
+            "spec": {"template": {"annotations": {
                 PACKAGE_DIGEST_ANNOTATION: digest, RELEASE_REVISION_ANNOTATION: "1"
-            }},
-            "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 3}]}
+            }}},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 3}],
+                "desiredHosts": 2, "readyHosts": 2, "updatedHosts": 2
+            }
         }))?;
-        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
 
-        deployment.data["status"]["currentReplicaSet"]["name"] = json!("new");
-        replica_set.metadata.name = Some("new".into());
-        replica_set.metadata.annotations = Some(BTreeMap::from([
-            (PACKAGE_DIGEST_ANNOTATION.into(), digest.to_string()),
-            (RELEASE_REVISION_ANNOTATION.into(), "2".into()),
-        ]));
-        replica_set.metadata.generation = Some(4);
-        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+        daemon_set.data["spec"]["template"]["annotations"][RELEASE_REVISION_ANNOTATION] =
+            json!("2");
+        daemon_set.metadata.generation = Some(4);
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
 
-        replica_set.data["status"]["conditions"][0]["observedGeneration"] = json!(4);
-        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_none());
+        daemon_set.data["status"]["conditions"][0]["observedGeneration"] = json!(4);
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_none());
 
-        replica_set.data["status"]["conditions"][0]["status"] = json!("False");
-        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+        daemon_set.data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
 
-        replica_set.data["status"]["conditions"][0]["status"] = json!("True");
-        deployment.data["status"]["conditions"][0]["status"] = json!("False");
-        assert!(app_replica_set_pending(&workload, &deployment, &replica_set)?.is_some());
+        daemon_set.data["status"]["conditions"][0]["status"] = json!("True");
+        daemon_set.data["status"]["updatedHosts"] = json!(1);
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+
+        daemon_set.data["status"]["updatedHosts"] = json!(2);
+        daemon_set.data["status"]["readyHosts"] = json!(1);
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
+
+        for field in ["desiredHosts", "readyHosts", "updatedHosts"] {
+            daemon_set.data["status"][field] = json!(0);
+        }
+        assert!(app_workload_pending(&workload, &daemon_set)?.is_some());
         Ok(())
     }
 }

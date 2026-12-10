@@ -17,8 +17,9 @@ use crate::env::{
     document::EnvFile,
     ensure::host_values,
     lifecycle,
-    refresh::{self, GuestPoolSize, read_host_projects},
+    refresh::{self, HostSizing, read_host_projects},
 };
+use crate::platform_env::HostCapacity;
 use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
 
 #[tokio::test]
@@ -35,7 +36,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
              "database": database}
         ]
     }))?;
-    let pool = GuestPoolSize::deployed(file.guest_pool_size);
+    let sizing = HostSizing::deployed(file.host_capacity());
     let documents: Vec<_> = file.into_projects().collect();
     let first = &documents[0].settings;
     let (org, env) = (&first.org, &first.env);
@@ -96,14 +97,14 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let (project, apps) =
-            lifecycle::read_project(&lock, document, &triple, &instance, &settings, pool).await?;
+            lifecycle::read_project(&lock, document, &triple, &instance, &settings, sizing).await?;
         let applied = project.with_reader_key(reader_key.into());
         let values = render(
             &triple,
             &instance,
             &namespace,
             &applied,
-            pool.requested,
+            sizing.requested,
             apps,
         )?;
         let workloads: Vec<_> = document
@@ -125,14 +126,14 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     }
 
     let mut refreshed = BTreeMap::new();
-    for project in refresh::read_projects(&lock, org, env, &settings, pool).await? {
+    for project in refresh::read_projects(&lock, org, env, &settings, sizing).await? {
         let applied = project.apply.with_reader_key(reader_key.into());
         let values = render(
             &project.triple,
             &project.instance,
             &namespace,
             &applied,
-            pool.requested,
+            sizing.requested,
             project.apps.iter(),
         )?;
         refreshed.insert(project.triple.project, values);
@@ -147,7 +148,7 @@ fn render<'a>(
     instance: &InstanceSuffix,
     namespace: &str,
     applied: &AppliedProjectSettings,
-    guest_pool_size: i32,
+    capacity: HostCapacity,
     apps: impl Iterator<Item = &'a AppName>,
 ) -> anyhow::Result<Value> {
     render_project_values(
@@ -155,7 +156,7 @@ fn render<'a>(
         instance,
         &connection_for(triple, instance, namespace),
         applied,
-        guest_pool_size,
+        capacity,
         apps,
         &ReaderChart {
             image: "registry.example/host:current",
@@ -189,7 +190,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
     let readiness_budget_seconds = file.readiness_budget_seconds;
     let drain_bound_seconds = file.drain_bound_seconds;
     let revocation_seconds = file.revocation_seconds;
-    let guest_pool_size = file.guest_pool_size;
+    let capacity = file.host_capacity();
     let documents: Vec<_> = file.into_projects().collect();
     let first = &documents[0].settings;
     let (org, env) = (&first.org, &first.env);
@@ -237,25 +238,28 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
         readiness_budget_seconds,
         drain_bound_seconds,
         revocation_seconds,
-        guest_pool_size,
+        capacity,
     )
     .await?;
     transaction.commit().await?;
 
     let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
     let selected = &documents[..documents.len() - 1];
-    let stored_pool = crate::env_sql_effects::guest_pool_size(&lock, org, env).await?;
+    let stored = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
     lifecycle::validate_project_sizing(
         &lock,
         org,
         env,
         selected,
-        GuestPoolSize::deployed(stored_pool),
+        HostSizing::deployed(stored),
     )
     .await?;
-    let changed_pool = GuestPoolSize {
-        requested: 48,
-        deployed: stored_pool,
+    let changed_pool = HostSizing {
+        requested: HostCapacity {
+            guest_pool_size: 48,
+            ..stored
+        },
+        deployed: stored,
     };
     let error = lifecycle::validate_project_sizing(&lock, org, env, selected, changed_pool)
         .await
@@ -265,9 +269,12 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
         documents.last().unwrap().triple()
     )));
     lifecycle::validate_project_sizing(&lock, org, env, &documents, changed_pool).await?;
-    let oversized_pool = GuestPoolSize {
-        requested: 300,
-        deployed: stored_pool,
+    let oversized_pool = HostSizing {
+        requested: HostCapacity {
+            guest_pool_size: 300,
+            ..stored
+        },
+        deployed: stored,
     };
     let error = lifecycle::validate_project_sizing(&lock, org, env, &documents, oversized_pool)
         .await
@@ -281,14 +288,14 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
         read_host_projects(&lock, org, env, Some(drain_bound_seconds)).await?;
     let (refreshed_projects, refreshed_drain) = read_host_projects(&lock, org, env, None).await?;
     lock.release().await;
-    let render_host = |drain_bound_seconds, pool, projects: &Map<String, Value>| {
+    let render_host = |drain_bound_seconds, capacity, projects: &Map<String, Value>| {
         host_values(
             org,
             env,
             &namespace,
             "registry.example/host:current",
             drain_bound_seconds,
-            pool,
+            capacity,
             projects,
             "tls://nats.example",
             "https://identity.example",
@@ -307,8 +314,8 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
             false,
         )
     };
-    let configure = render_host(configured_drain, guest_pool_size, &configured_projects);
-    let refreshed = render_host(refreshed_drain, stored_pool, &refreshed_projects);
+    let configure = render_host(configured_drain, capacity, &configured_projects);
+    let refreshed = render_host(refreshed_drain, stored, &refreshed_projects);
     assert_eq!(configure, refreshed);
     assert_eq!(refreshed["drainBoundSeconds"], drain_bound_seconds);
     let expected: BTreeSet<_> = documents
@@ -337,7 +344,10 @@ fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
             &namespace,
             &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
             30,
-            32,
+            HostCapacity {
+                host_pods: 1,
+                guest_pool_size: 32,
+            },
             projects.as_object().unwrap(),
             "tls://nats.example",
             "https://identity.example",
@@ -393,7 +403,10 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
                 &instance,
                 &connection_for(&triple, &instance, &namespace),
                 &applied,
-                32,
+                HostCapacity {
+                    host_pods: 1,
+                    guest_pool_size: 32,
+                },
                 apps.iter(),
                 &ReaderChart {
                     image: "registry.example/host:current",

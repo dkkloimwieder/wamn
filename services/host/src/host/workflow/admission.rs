@@ -836,4 +836,107 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Each host pod runs the workflow service of every application. A schedule tick or a
+    /// data change that both pods admit starts one run, and an expired lease goes to one pod.
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn two_host_pods_admit_and_lease_each_run_once() -> anyhow::Result<()> {
+        let database = database::project().await?;
+        let project = "billing".parse()?;
+        let pods = [
+            ("pod-a", admission_pool(&database, &project)?),
+            ("pod-b", admission_pool(&database, &project)?),
+        ];
+        let mut observer = database::observer(&database.postgres, &database.database).await?;
+        let principal: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM platform.\"user\" WHERE display_name = $1")
+                .bind(wamn_identity_protocol::WORKFLOW_USER_NAME)
+                .fetch_one(&mut observer)
+                .await?;
+        let (app, env) = ("fixture".parse()?, "dev".parse()?);
+        let drain = WorkloadDrain::default();
+        let failed = |error: AdmissionError<'_>| anyhow::anyhow!("{error}");
+
+        for (trigger, key) in [
+            (RunTrigger::Schedule, "2026-12-10T00:00:00Z"),
+            (RunTrigger::DataChange, "source-event"),
+        ] {
+            let run = RunAdmission {
+                app: &app,
+                env: &env,
+                workflow_id: &"admitted".parse()?,
+                workflow_version: 1,
+                graph_hash: &wamn_digest::bytes_sha256(b"fixture"),
+                execution_principal_id: &principal.into(),
+                execution_role: "fixture",
+                trigger,
+                invoked_by: "fixture",
+                invoked_by_user_id: None,
+                idempotency_key: key,
+                input: &serde_json::json!({}),
+                source_run: None,
+                root_run: None,
+                depth: None,
+            };
+            let mut admitted = Vec::new();
+            for (runner, pool) in &pods {
+                // The first lease expires at once, so that both pods compete for the run.
+                let admission = admission_write(pool, &drain, &project, "admit", async |connection| {
+                    PostgresRunStore::new(connection).admit_run(&run, runner, 1).await
+                })
+                .await
+                .map_err(failed)?;
+                admitted.push(admission);
+            }
+            let [
+                RunAdmitted::Leased { run_id, generation },
+                RunAdmitted::Existing { run_id: existing },
+            ] = &admitted[..]
+            else {
+                panic!("{trigger:?}: expected one new run, got {admitted:?}");
+            };
+            assert_eq!(run_id, existing, "{trigger:?}");
+
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let take = async |(runner, pool): &(&str, WamnPostgres)| {
+                admission_write(pool, &drain, &project, "take", async |connection| {
+                    PostgresRunStore::new(connection)
+                        .lease_next(runner, &app, &env, LEASE_MS)
+                        .await
+                })
+                .await
+                .map_err(failed)
+            };
+            let (first, second) = tokio::join!(take(&pods[0]), take(&pods[1]));
+            let leased: Vec<_> = [first?, second?]
+                .into_iter()
+                .zip(&pods)
+                .filter_map(|(turn, (runner, _))| match turn {
+                    LeaseTurn::Leased(LeaseResult::Ready {
+                        run_id,
+                        lease_generation,
+                        ..
+                    }) => Some((*runner, run_id, lease_generation)),
+                    _ => None,
+                })
+                .collect();
+            let [(_, leased_run, leased_generation)] = &leased[..] else {
+                panic!("{trigger:?}: expected one pod to lease the run, got {leased:?}");
+            };
+            assert_eq!(leased_run, run_id, "{trigger:?}");
+            assert_eq!(*leased_generation, generation + 1, "{trigger:?}");
+
+            let (runner, pool) = &pods[0];
+            let renewal = admission_write(pool, &drain, &project, "renew", async |connection| {
+                PostgresRunStore::new(connection)
+                    .renew(run_id, runner, *generation, LEASE_MS)
+                    .await
+            })
+            .await
+            .map_err(failed)?;
+            assert_eq!(renewal, LeaseRenewal::LeaseLost, "{trigger:?}");
+        }
+        Ok(())
+    }
 }

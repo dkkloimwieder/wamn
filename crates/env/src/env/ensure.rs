@@ -2,6 +2,7 @@
 //! Application activation reads these resources without creating or reconciling them.
 
 use crate::env_sql_effects;
+use crate::platform_env::HostCapacity;
 use crate::registry::lifecycle_lock::LifecycleLock;
 use anyhow::Context as _;
 use serde_json::{Map, Value, json};
@@ -90,14 +91,14 @@ pub(super) async fn read_host_values(
 ) -> anyhow::Result<Value> {
     let (projects, drain_bound_seconds) =
         read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
-    let guest_pool_size = env_sql_effects::guest_pool_size(system, org, env).await?;
+    let capacity = env_sql_effects::host_capacity(system, org, env).await?;
     render_host_values(
         platform,
         org,
         env,
         &projects,
         drain_bound_seconds,
-        guest_pool_size,
+        capacity,
     )
     .await
 }
@@ -129,7 +130,7 @@ pub(super) async fn render_host_values(
     env: &EnvName,
     projects: &Map<String, Value>,
     drain_bound_seconds: i32,
-    guest_pool_size: i32,
+    capacity: HostCapacity,
 ) -> anyhow::Result<Value> {
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
@@ -148,7 +149,7 @@ pub(super) async fn render_host_values(
         &platform.cluster.namespace,
         image,
         drain_bound_seconds,
-        guest_pool_size,
+        capacity,
         projects,
         &platform.nats_url,
         &platform.identity_issuer,
@@ -201,7 +202,7 @@ pub fn host_values(
     namespace: &str,
     image: &str,
     drain_bound_seconds: i32,
-    guest_pool_size: i32,
+    capacity: HostCapacity,
     projects: &Map<String, Value>,
     nats_url: &str,
     identity_issuer: &str,
@@ -223,8 +224,8 @@ pub fn host_values(
         "serviceAccount":name::env_service_account(org, env),
         "image":image,
         "drainBoundSeconds":drain_bound_seconds,
-        "guestPoolSize":guest_pool_size,
-        "placement":{"replicas":crate::platform_env::HOST_REPLICAS},
+        "guestPoolSize":capacity.guest_pool_size,
+        "placement":{"replicas":capacity.host_pods},
         "projects":projects,
         "natsUrl":nats_url,
         "identityIssuer":identity_issuer,

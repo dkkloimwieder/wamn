@@ -10,8 +10,27 @@ use wamn_registry::ProjectId;
 
 use crate::env::document::Database;
 
-/// Number of hosts in the environment deployment.
-pub const HOST_REPLICAS: u32 = 1;
+/// Default number of host pods that serve an environment.
+pub const fn default_host_pods() -> i32 {
+    1
+}
+
+/// The host pods of an environment and the guest pool of each pod.
+/// Every connection limit of a project database derives from this pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCapacity {
+    pub host_pods: i32,
+    pub guest_pool_size: i32,
+}
+
+impl Default for HostCapacity {
+    fn default() -> Self {
+        Self {
+            host_pods: default_host_pods(),
+            guest_pool_size: wamn_postgres::default_guest_pool_size(),
+        }
+    }
+}
 
 const MIN_CONNECTIONS: u64 = 100;
 const POSTGRES_MAX_BACKENDS: u64 = 262_143;
@@ -29,7 +48,7 @@ const BYTES_PER_CONNECTION: f64 = 2.0 * 1024.0 * 1024.0;
 #[derive(Debug)]
 struct ConnectionBudgetError {
     project: ProjectId,
-    guest_pool_size: i32,
+    capacity: HostCapacity,
     required: u64,
     limit: u64,
     reason: String,
@@ -39,17 +58,22 @@ impl fmt::Display for ConnectionBudgetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "project {}: guest_pool_size {} requires max_connections {}, above limit {} ({})",
-            self.project, self.guest_pool_size, self.required, self.limit, self.reason,
+            "project {}: host_pods {} with guest_pool_size {} requires max_connections {}, above limit {} ({})",
+            self.project,
+            self.capacity.host_pods,
+            self.capacity.guest_pool_size,
+            self.required,
+            self.limit,
+            self.reason,
         )
     }
 }
 
 impl std::error::Error for ConnectionBudgetError {}
 
-pub(crate) fn max_connections(replicas: u32, guest_pool_size: u32) -> u64 {
+pub(crate) fn max_connections(capacity: HostCapacity) -> u64 {
     // Reserve headroom for PostgreSQL and the operator.
-    let role_connections = crate::roles::limits(replicas, guest_pool_size)
+    let role_connections = crate::roles::limits(capacity)
         .map(|role| role.connections)
         .sum::<u64>();
     (role_connections + 10).max(MIN_CONNECTIONS)
@@ -58,10 +82,9 @@ pub(crate) fn max_connections(replicas: u32, guest_pool_size: u32) -> u64 {
 pub(crate) fn require_guest_capacity(
     project: &ProjectId,
     memory: &str,
-    replicas: u32,
-    guest_pool_size: i32,
+    capacity: HostCapacity,
 ) -> anyhow::Result<()> {
-    let required = max_connections(replicas, u32::try_from(guest_pool_size)?);
+    let required = max_connections(capacity);
     let memory_bytes = memory_bytes(memory).with_context(|| {
         format!("project {project}: database memory must be a positive Kubernetes quantity")
     })?;
@@ -81,7 +104,7 @@ pub(crate) fn require_guest_capacity(
     if required > limit {
         return Err(ConnectionBudgetError {
             project: project.clone(),
-            guest_pool_size,
+            capacity,
             required,
             limit,
             reason: if memory_limit >= backend_limit {
@@ -130,8 +153,7 @@ fn memory_bytes(quantity: &str) -> Option<f64> {
 /// Project sizing and role values for the chart.
 pub fn database_values(
     connection: &ConnectionConfig,
-    replicas: u32,
-    guest_pool_size: i32,
+    capacity: HostCapacity,
     database_sizing: &Database,
     settings: &PostgresSettings,
     node_roles: bool,
@@ -139,9 +161,8 @@ pub fn database_values(
     use wamn_registry::name;
     let database = &connection.database;
     let cluster = name::project_cluster(database);
-    let guest_pool_size = u32::try_from(guest_pool_size)?;
-    let max_connections = max_connections(replicas, guest_pool_size);
-    let roles: Vec<_> = crate::roles::limits(replicas, guest_pool_size)
+    let max_connections = max_connections(capacity);
+    let roles: Vec<_> = crate::roles::limits(capacity)
         .map(|role| role.chart_role(database))
         .collect();
     let mut sizing = serde_json::to_value(database_sizing)?;
@@ -206,6 +227,7 @@ org: acme
 env: dev
 target: cloud
 revocation_seconds: 60
+host_pods: 3
 projects:
   - name: reports
     database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 512Mi}
@@ -213,7 +235,8 @@ projects:
 ";
 
     #[test]
-    fn guest_pool_size_sets_role_and_database_connection_limits() -> anyhow::Result<()> {
+    fn host_pods_and_guest_pool_size_set_role_and_database_connection_limits()
+    -> anyhow::Result<()> {
         for (setting, expected_role, expected_database) in [
             ("", 48, 100),
             ("guest_pool_size: 32\n", 96, 142),
@@ -234,8 +257,7 @@ projects:
             };
             let values = database_values(
                 &connection,
-                3,
-                file.guest_pool_size,
+                file.host_capacity(),
                 &project.database,
                 &settings,
                 false,
@@ -256,8 +278,12 @@ projects:
     #[test]
     fn postgres_backend_limit_reserves_the_workers_that_the_chart_sets() -> anyhow::Result<()> {
         let project = "reports".parse()?;
-        require_guest_capacity(&project, "512Gi", HOST_REPLICAS, 262_053)?;
-        let error = require_guest_capacity(&project, "512Gi", HOST_REPLICAS, 262_054)
+        let capacity = |guest_pool_size| HostCapacity {
+            host_pods: 1,
+            guest_pool_size,
+        };
+        require_guest_capacity(&project, "512Gi", capacity(262_053))?;
+        let error = require_guest_capacity(&project, "512Gi", capacity(262_054))
             .expect_err("PostgreSQL backend capacity exceeded");
         let message = error.to_string();
         assert!(message.contains("above limit 262083"), "{message}");

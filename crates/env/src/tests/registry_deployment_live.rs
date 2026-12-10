@@ -47,7 +47,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     let declared: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "dev", "target": "cloud", "disposable": true,
         "readiness_budget_seconds": 321, "drain_bound_seconds": 432, "revocation_seconds": 30,
-        "guest_pool_size": 32, "connections": {"orders": {"version": 3}},
+        "host_pods": 2, "guest_pool_size": 32, "connections": {"orders": {"version": 3}},
         "projects": [{
             "name": "billing",
             "database": {"instances": 2, "storage": "20Gi", "cpu": "1", "memory": "2Gi",
@@ -72,7 +72,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     reader.commit().await?;
     assert!(empty.projects.is_empty());
     assert_eq!(empty.target, declared.target);
-    assert_eq!(empty.guest_pool_size, wamn_postgres::default_guest_pool_size());
+    assert_eq!(empty.host_capacity(), crate::platform_env::HostCapacity::default());
 
     let mut provision = provisioning_transaction(&mut worker).await?;
     for (project, instance) in [(&applied_project.name, "abcd1234"), (&recorded, "wxyz5678")] {
@@ -95,7 +95,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
         declared.readiness_budget_seconds,
         declared.drain_bound_seconds,
         declared.revocation_seconds,
-        declared.guest_pool_size,
+        declared.host_capacity(),
     )
     .await?;
     let expected = serde_json::to_value(&declared)?;

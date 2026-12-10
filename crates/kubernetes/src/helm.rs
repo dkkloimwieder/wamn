@@ -15,7 +15,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     Target,
-    deployment_components::check_app_replica_sets,
+    deployment_components::check_app_workloads,
     job::JOB_RESULT_TIME,
     web_release::{ReleaseAnnotation, WEB_RELEASE_ANNOTATION, WEB_RELEASE_LABEL},
 };
@@ -455,7 +455,7 @@ pub async fn upgrade(
             let manifest = candidate["manifest"]
                 .as_str()
                 .context("upgraded Helm release has no manifest")?;
-            check_app_replica_sets(
+            check_app_workloads(
                 target,
                 name,
                 manifest.as_bytes(),
@@ -690,7 +690,7 @@ pub(crate) async fn rollback(
         mutation_output(target, namespace, name, "rollback", &arguments, helm_wait).await?;
     stdout(output, operation)?;
     if let Some((manifest, check_end, readiness)) = check {
-        check_app_replica_sets(
+        check_app_workloads(
             target,
             name,
             manifest,

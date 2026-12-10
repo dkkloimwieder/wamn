@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     env_sql_effects,
+    platform_env::HostCapacity,
     registry::{
         configuration::{self, AppliedProjectSettings},
         lifecycle_lock::LifecycleLock,
@@ -185,16 +186,16 @@ pub(super) async fn apply(
     env: &EnvName,
     settings: &PostgresSettings,
     drain_bound_seconds: Option<i32>,
-    requested: Option<(GuestPoolSize, &[ProjectRelease<'_>])>,
+    requested: Option<(HostSizing, &[ProjectRelease<'_>])>,
 ) -> anyhow::Result<()> {
-    let (pool, releases) = match requested {
+    let (sizing, releases) = match requested {
         Some(requested) => requested,
         None => (
-            GuestPoolSize::deployed(env_sql_effects::guest_pool_size(lock, org, env).await?),
+            HostSizing::deployed(env_sql_effects::host_capacity(lock, org, env).await?),
             &[][..],
         ),
     };
-    for project in read_projects(lock, org, env, settings, pool).await? {
+    for project in read_projects(lock, org, env, settings, sizing).await? {
         let connection;
         let fresh_release;
         let release = if let Some(existing) = releases.iter().find(|r| r.triple == &project.triple)
@@ -207,7 +208,7 @@ pub(super) async fn apply(
                 &platform.cluster.namespace,
             );
             fresh_release =
-                ProjectRelease::new(platform, &project.triple, &connection, pool.requested)?;
+                ProjectRelease::new(platform, &project.triple, &connection, sizing.requested)?;
             &fresh_release
         };
         apply_project(
@@ -229,7 +230,7 @@ pub(super) async fn apply(
         env,
         &projects,
         drain_bound_seconds,
-        pool.requested,
+        sizing.requested,
     )
     .await?;
     super::release::upgrade_host(platform, org, env, &values).await
@@ -256,7 +257,7 @@ pub(super) async fn read_projects<'a>(
     org: &OrgId,
     env: &EnvName,
     settings: &'a PostgresSettings,
-    pool: GuestPoolSize,
+    sizing: HostSizing,
 ) -> anyhow::Result<Vec<RefreshProject<'a>>> {
     let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
     let mut projects = Vec::with_capacity(active.len());
@@ -270,7 +271,7 @@ pub(super) async fn read_projects<'a>(
                 database: applied.database,
                 postgres: settings,
                 schemas: applied.schemas,
-                pool,
+                sizing,
             },
             apps,
         });
@@ -279,21 +280,27 @@ pub(super) async fn read_projects<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct GuestPoolSize {
-    pub requested: i32,
-    pub deployed: i32,
+pub(super) struct HostSizing {
+    pub requested: HostCapacity,
+    pub deployed: HostCapacity,
 }
 
-impl GuestPoolSize {
-    pub(super) fn deployed(size: i32) -> Self {
+impl HostSizing {
+    pub(super) fn deployed(capacity: HostCapacity) -> Self {
         Self {
-            requested: size,
-            deployed: size,
+            requested: capacity,
+            deployed: capacity,
         }
     }
 
     pub(super) fn changed(self) -> bool {
         self.requested != self.deployed
+    }
+
+    /// More host pods or a larger guest pool raise the project connection limits.
+    fn raises_limits(self) -> bool {
+        self.requested.host_pods > self.deployed.host_pods
+            || self.requested.guest_pool_size > self.deployed.guest_pool_size
     }
 }
 
@@ -301,7 +308,7 @@ pub(super) struct ProjectApply<'a> {
     pub database: Database,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
-    pub pool: GuestPoolSize,
+    pub sizing: HostSizing,
 }
 
 impl ProjectApply<'_> {
@@ -328,7 +335,7 @@ pub(super) async fn apply_project<'a>(
     let connection = release.connection;
     let owner = connection.to_json()?;
 
-    let pool = project.pool;
+    let sizing = project.sizing;
     let selected = configure.map(|(_, app)| app);
     release.recover(selected).await?;
     release.require_current_runs_finished(selected).await?;
@@ -340,7 +347,7 @@ pub(super) async fn apply_project<'a>(
         instance,
         connection,
         &applied,
-        pool.requested,
+        sizing.requested,
         apps,
     )?;
     values["cdcReader"]["pause"] = paused.into();
@@ -351,7 +358,7 @@ pub(super) async fn apply_project<'a>(
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
     platform.prepare_database(connection).await?;
     // A restart can close the probe connection while waiting for the new limits.
-    if pool.requested > pool.deployed {
+    if sizing.raises_limits() {
         release
             .wait_for_limits(&owner)
             .await

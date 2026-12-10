@@ -336,6 +336,7 @@ async fn render(
     let env_file = directory.join("env.yaml");
     std::fs::write(&env_file, ENV)?;
     let file = EnvFile::compile(&env_file)?;
+    let capacity = file.host_capacity();
     let mut document = file
         .into_projects()
         .next()
@@ -423,7 +424,7 @@ async fn render(
         &env_namespace,
         host_image,
         document.drain_bound_seconds,
-        document.guest_pool_size,
+        capacity,
         &serde_json::Map::from_iter([(
             project.to_string(),
             host::host_project_values(&triple, &connection)?,
@@ -460,8 +461,7 @@ async fn render(
     let publication = name::cdc_object_name(org_id, project, env, &instance);
     let mut project_values = platform_env::database_values(
         &connection,
-        platform_env::HOST_REPLICAS,
-        document.guest_pool_size,
+        capacity,
         document
             .database
             .as_ref()

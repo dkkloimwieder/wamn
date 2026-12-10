@@ -138,7 +138,7 @@ Control and stateless worker SQL use separate PgBouncer transaction Poolers. The
 Clients check the pooler hostname and TLS certificate against the platform CA.
 The project chart owns each project's PostgreSQL Cluster, database, managed logins, backups, and change capture resources.
 The environment chart owns the shared host group.
-The application chart sets `wamn.package-digest` and `wamn.release-revision` on the WorkloadDeployment.
+The application chart sets `wamn.package-digest` and `wamn.release-revision` on the WorkloadDaemonSet.
 The worker upgrades each project chart once in file order. It upgrades the environment chart after the projects succeed.
 Each project keeps its own database authority, connection facts, and loaded release selections.
 A workflow run keeps its workflow version and uses the live application workload.

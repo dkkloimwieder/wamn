@@ -180,8 +180,8 @@ The first two counts share one query through the existing environment administra
 Each count read has a two-second timeout, and both reads run concurrently.
 A failed or timed-out read logs a warning and returns null for its counts, without failing the runtime status answer.
 
-The control service reads the shared host Deployment and application WorkloadDeployments from the recorded environment namespace.
-It reads the package digest and content revision from each WorkloadDeployment.
+The control service reads the shared host Deployment and application WorkloadDaemonSets from the recorded environment namespace.
+It reads the package digest and content revision from each WorkloadDaemonSet.
 The content revision stays the same after a rollback restores that revision's saved manifest.
 
 An application route runs under the administration credential, in a host-owned READ COMMITTED transaction that binds the caller and the sealed operation id.
@@ -454,7 +454,11 @@ Guest context stays a plain attribute.
 The host's native logging callback enters the invocation span stored in the active scope before it emits each record.
 The scope retains signing authority through commit and replay.
 Cancellation or shutdown revokes both records. Normal completion releases them after result signing.
-The release chart starts the workflow component as the `service` of every application WorkloadDeployment.
+The release chart starts the workflow component as the `service` of every application WorkloadDaemonSet.
+Every host pod runs one instance of each application, so each workflow service runs once on each host pod.
+Admission keys a schedule tick by its due minute and a data change by its source event id. The run's unique idempotency key makes the second admission return the existing run.
+The instances pull data changes from one durable consumer, so each message goes to one instance at a time.
+A lease of an expired run locks the run with `SKIP LOCKED` and advances the lease generation. Renewal, checkpoint and completion require the lease owner and generation.
 It uses the pinned `platform.workflow.image` and imports `wamn:workflow`, `wasi:clocks`, and `wasmcloud:nats/jetstream@0.1.3`.
 The [workflow plugin](../../services/host/src/host/workflow.rs) serves the `wamn:workflow` interfaces.
 `wamn-plugin` implements run admission, leases, checkpoints, and settlement on the caller’s authorized connection.

@@ -18,7 +18,7 @@ use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSu
 use super::{Platform, chart_values::project_values, drain};
 use crate::{
     env_sql_effects,
-    platform_env::{HOST_REPLICAS, max_connections},
+    platform_env::{HostCapacity, max_connections},
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
 
@@ -122,9 +122,8 @@ impl<'a> ProjectRelease<'a> {
         platform: &'a Platform,
         triple: &'a Triple,
         connection: &'a ConnectionConfig,
-        guest_pool_size: i32,
+        capacity: HostCapacity,
     ) -> anyhow::Result<Self> {
-        let size = u32::try_from(guest_pool_size)?;
         Ok(Self {
             platform,
             triple,
@@ -132,8 +131,8 @@ impl<'a> ProjectRelease<'a> {
             namespace: helm::org_release_namespace(&platform.cluster.namespace),
             name: name::project_env_resource_name(&triple.org, &triple.project, &triple.env),
             limits: ConnectionLimits {
-                app: i32::try_from(crate::roles::app_connection_limit(HOST_REPLICAS, size))?,
-                server: i32::try_from(max_connections(HOST_REPLICAS, size))?,
+                app: i32::try_from(crate::roles::app_connection_limit(capacity))?,
+                server: i32::try_from(max_connections(capacity))?,
             },
             check_all_apps: Cell::new(false),
         })
@@ -337,8 +336,7 @@ pub(super) async fn update_capture(
 ) -> anyhow::Result<()> {
     let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let apps = env_sql_effects::app_names(system, triple).await?;
-    let guest_pool_size =
-        env_sql_effects::guest_pool_size(system, &triple.org, &triple.env).await?;
+    let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
     if let Some(schemas) = publication {
         applied.schemas = schemas.to_vec();
     }
@@ -348,11 +346,11 @@ pub(super) async fn update_capture(
         instance,
         connection,
         &applied,
-        guest_pool_size,
+        capacity,
         apps.iter(),
     )?;
     values["cdcReader"]["pause"] = paused.into();
-    let release = ProjectRelease::new(platform, triple, connection, guest_pool_size)?;
+    let release = ProjectRelease::new(platform, triple, connection, capacity)?;
     release.recover(None).await?;
     release.require_installed().await?;
     if publication.is_some() {
@@ -392,22 +390,21 @@ pub(super) async fn delete_reader(
     if let Some(applied) = applied {
         let configuration = env_sql_effects::read_locked_configuration(system, triple).await?;
         let connection = connection_for(triple, instance, &target.namespace);
-        let guest_pool_size =
-            env_sql_effects::guest_pool_size(system, &triple.org, &triple.env).await?;
+        let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
         let mut values = project_values(
             platform,
             triple,
             instance,
             &connection,
             applied,
-            guest_pool_size,
+            capacity,
             configuration
                 .iter()
                 .flat_map(|configuration| configuration.apps.keys()),
         )?;
         values["cdcReader"]["pause"] = true.into();
         values["publication"]["reclaimPolicy"] = "delete".into();
-        let release = ProjectRelease::new(platform, triple, &connection, guest_pool_size)?;
+        let release = ProjectRelease::new(platform, triple, &connection, capacity)?;
         release.recover(None).await?;
         release.require_installed().await?;
         release.require_current_runs_finished(None).await?;

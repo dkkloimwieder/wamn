@@ -2,7 +2,7 @@
 use super::{
     Platform,
     document::{EnvDocument, EnvFile},
-    refresh::{self, GuestPoolSize, ProjectApply},
+    refresh::{self, HostSizing, ProjectApply},
     release::ProjectRelease,
 };
 use crate::env_sql_effects;
@@ -26,7 +26,7 @@ pub(super) async fn configure(
     let readiness_budget_seconds = document.readiness_budget_seconds;
     let drain_bound_seconds = document.drain_bound_seconds;
     let revocation_seconds = document.revocation_seconds;
-    let requested_pool_size = document.guest_pool_size;
+    let requested = document.host_capacity();
     let prod = document.prod;
     let disposable = document.disposable;
     let settings = platform.cluster.postgres_settings().await?;
@@ -38,11 +38,11 @@ pub(super) async fn configure(
         .first()
         .context("environment has no selected projects")?;
     let (org, env) = (&first.settings.org, &first.settings.env);
-    let pool = GuestPoolSize {
-        requested: requested_pool_size,
-        deployed: env_sql_effects::guest_pool_size(lock, org, env).await?,
+    let sizing = HostSizing {
+        requested,
+        deployed: env_sql_effects::host_capacity(lock, org, env).await?,
     };
-    validate_project_sizing(lock, org, env, &projects, pool).await?;
+    validate_project_sizing(lock, org, env, &projects, sizing).await?;
     let reserved = env_sql_effects::reserve(lock, &projects, prod, disposable).await?;
     refresh::configure_broker(platform, lock, org, env).await?;
     if projects.iter().any(|project| {
@@ -64,8 +64,8 @@ pub(super) async fn configure(
         .collect();
     let mut releases = Vec::with_capacity(targets.len());
     for (project, (triple, instance, connection)) in projects.iter().zip(&targets) {
-        let release = ProjectRelease::new(platform, triple, connection, pool.requested)?;
-        configure_project(&release, project, app, instance, &settings, lock, pool)
+        let release = ProjectRelease::new(platform, triple, connection, sizing.requested)?;
+        configure_project(&release, project, app, instance, &settings, lock, sizing)
             .await
             .with_context(|| {
                 format!(
@@ -82,7 +82,7 @@ pub(super) async fn configure(
         env,
         &settings,
         Some(drain_bound_seconds),
-        Some((pool, &releases)),
+        Some((sizing, &releases)),
     )
     .await?;
 
@@ -106,7 +106,7 @@ pub(super) async fn configure(
         readiness_budget_seconds,
         drain_bound_seconds,
         revocation_seconds,
-        pool.requested,
+        sizing.requested,
     )
     .await
     .context("save the applied environment settings")?;
@@ -121,17 +121,16 @@ pub(super) async fn validate_project_sizing(
     org: &OrgId,
     env: &EnvName,
     selected: &[EnvDocument],
-    pool: GuestPoolSize,
+    sizing: HostSizing,
 ) -> anyhow::Result<()> {
-    if !pool.changed() {
+    if !sizing.changed() {
         return Ok(());
     }
     let check = |project: &ProjectId, memory: &str| {
         crate::platform_env::require_guest_capacity(
             project,
             memory,
-            crate::platform_env::HOST_REPLICAS,
-            pool.requested,
+            sizing.requested,
         )
     };
     for document in selected {
@@ -164,10 +163,10 @@ async fn configure_project(
     instance: &InstanceSuffix,
     settings: &PostgresSettings,
     lock: &LifecycleLock,
-    pool: GuestPoolSize,
+    sizing: HostSizing,
 ) -> anyhow::Result<()> {
     let (project, apps) =
-        read_project(lock, document, release.triple, instance, settings, pool).await?;
+        read_project(lock, document, release.triple, instance, settings, sizing).await?;
     refresh::apply_project(
         release,
         lock,
@@ -185,7 +184,7 @@ pub(super) async fn read_project<'a>(
     triple: &Triple,
     instance: &InstanceSuffix,
     settings: &'a PostgresSettings,
-    pool: GuestPoolSize,
+    sizing: HostSizing,
 ) -> anyhow::Result<(
     ProjectApply<'a>,
     impl Iterator<Item = &'a AppName> + use<'a>,
@@ -202,7 +201,7 @@ pub(super) async fn read_project<'a>(
                 .context("project database sizing is absent")?,
             postgres: settings,
             schemas,
-            pool,
+            sizing,
         },
         document.apps.keys(),
     ))

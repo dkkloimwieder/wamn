@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 use anyhow::Context as _;
 use serde_json::{Value, json};
 use wamn_env::env::ensure::host_values;
+use wamn_env::platform_env::HostCapacity;
 use wamn_registry::name;
 use wamn_test_infrastructure::helm::template;
 
@@ -25,7 +26,7 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
     let settings_name = format!("{host}-settings");
 
     for object_store in [None, Some(&object_store)] {
-        let objects = template(&host_render(&org, &env, object_store)?, &[])?;
+        let objects = template(&host_render(&org, &env, object_store, HostCapacity::default())?, &[])?;
         let settings = objects
             .iter()
             .find(|object| {
@@ -102,7 +103,7 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
 #[test]
 #[ignore = "requires: bin:helm"]
 fn fractional_drain_delay_rounds_the_minimum_bound_up() -> anyhow::Result<()> {
-    let mut render = host_render(&"sample".parse()?, &"dev".parse()?, None)?;
+    let mut render = host_render(&"sample".parse()?, &"dev".parse()?, None, HostCapacity::default())?;
     render["values"]["runtime-operator"]["runtime"]["drainDelaySeconds"] = json!(5.5);
     render["values"]["drainBoundSeconds"] = json!(17);
     assert!(template(&render, &[]).is_err());
@@ -126,10 +127,30 @@ fn fractional_drain_delay_rounds_the_minimum_bound_up() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires: bin:helm"]
+fn host_pods_sets_the_number_of_host_pods() -> anyhow::Result<()> {
+    let capacity = HostCapacity {
+        host_pods: 2,
+        ..HostCapacity::default()
+    };
+    let objects = template(
+        &host_render(&"sample".parse()?, &"dev".parse()?, None, capacity)?,
+        &[],
+    )?;
+    let deployment = objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment")
+        .context("rendered host Deployment")?;
+    assert_eq!(deployment["spec"]["replicas"], capacity.host_pods);
+    Ok(())
+}
+
 fn host_render(
     org: &wamn_registry::OrgId,
     env: &wamn_registry::EnvName,
     object_store: Option<&Value>,
+    capacity: HostCapacity,
 ) -> anyhow::Result<Value> {
     let namespace = name::env_key(org, env);
     let host = name::env_host_name(org, env);
@@ -141,7 +162,7 @@ fn host_render(
         &namespace,
         &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
         30,
-        32,
+        capacity,
         json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}})
             .as_object()
             .context("test projects")?,

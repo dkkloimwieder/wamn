@@ -429,8 +429,8 @@ async fn capture_namespace(cluster: &Cluster, root: &Path, namespace: &str) {
         capture_events(&events, &directory, password),
         async {
             for (kind, plural) in [
-                ("WorkloadDeployment", "workloaddeployments"),
-                ("WorkloadReplicaSet", "workloadreplicasets"),
+                ("WorkloadDaemonSet", "workloaddaemonsets"),
+                ("Workload", "workloads"),
             ] {
                 capture_status(
                     &host::runtime(client, namespace, kind, plural),

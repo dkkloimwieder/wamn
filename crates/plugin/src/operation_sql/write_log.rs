@@ -525,10 +525,10 @@ mod tests {
     }
 
     impl GuestDatabase {
-        fn new(login: &url::Url, database: &str) -> anyhow::Result<Self> {
+        fn new(login: &url::Url, database: &str, pool_size: usize) -> anyhow::Result<Self> {
             let credential = LocalGuestCredential(ResolvedCredential {
                 database_url: login.clone().into(),
-                guest_pool_max_size: 2,
+                guest_pool_max_size: pool_size,
                 platform_pool_max_size: 1,
                 wait_timeout_ms: 5000,
                 statement_timeout_ms: 5000,
@@ -558,7 +558,7 @@ mod tests {
     async fn a_committed_key_answers_its_claim() -> anyhow::Result<()> {
         let project = database::project().await?;
         let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
-        let guest = GuestDatabase::new(&login, &project.database)?;
+        let guest = GuestDatabase::new(&login, &project.database, 2)?;
         let log = guest.write_log();
         let operation: CanonicalName = "fixture:widget/create@1.0.0".parse()?;
         let request = vec![0, 0xff];
@@ -583,6 +583,58 @@ mod tests {
         Ok(())
     }
 
+    /// Two host pods serve one environment: each opens its whole guest pool, and a key
+    /// that one pod finished answers the other pod with the stored result.
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn two_host_pods_share_the_project_database() -> anyhow::Result<()> {
+        let capacity = database::HostCapacity {
+            host_pods: 2,
+            guest_pool_size: 32,
+        };
+        let project = database::project_for(capacity).await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let pool_size = usize::try_from(capacity.guest_pool_size)?;
+        let first = GuestDatabase::new(&login, &project.database, pool_size)?;
+        let second = GuestDatabase::new(&login, &project.database, pool_size)?;
+
+        // Every pod holds its whole guest pool at once, and the database refuses none.
+        let checkouts = futures_util::future::try_join_all(
+            [&first, &second]
+                .into_iter()
+                .flat_map(|pod| std::iter::repeat_n(pod, pool_size))
+                .map(|pod| pod.postgres.checkout_guest(&pod.project, &pod.project_env)),
+        )
+        .await?;
+        drop(checkouts);
+
+        let operation: CanonicalName = "fixture:widget/create@1.0.0".parse()?;
+        let request = vec![0, 0xff];
+        let claim = first
+            .write_log()
+            .claim(&operation, "repeated", request.clone())
+            .await?;
+        assert!(matches!(claim, Claim::New), "{claim:?}");
+        let claim = second
+            .write_log()
+            .claim(&operation, "repeated", request.clone())
+            .await?;
+        assert!(matches!(claim, Claim::InProgress), "{claim:?}");
+        first
+            .write_log()
+            .complete(&operation, "repeated", "done".to_owned())
+            .await?;
+        let claim = second
+            .write_log()
+            .claim(&operation, "repeated", request)
+            .await?;
+        assert!(
+            matches!(&claim, Claim::Finished(result) if result == "done"),
+            "{claim:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
     async fn a_key_of_an_open_transaction_waits_for_its_end() -> anyhow::Result<()> {
@@ -591,7 +643,7 @@ mod tests {
             identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
                 .await?;
         let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
-        let guest = GuestDatabase::new(&login, &project.database)?;
+        let guest = GuestDatabase::new(&login, &project.database, 2)?;
         let holders =
             sqlx::PgPool::connect_with(wamn_postgres::connect_options(login.as_str()).await?)
                 .await?;

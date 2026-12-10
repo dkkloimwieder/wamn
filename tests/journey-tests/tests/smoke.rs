@@ -700,8 +700,8 @@ common::journey! {
         let triple = &env.triple;
         let namespace = env.namespace();
         let resource = kube::api::ApiResource::from_gvk_with_plural(
-            &kube::api::GroupVersionKind::gvk("runtime.wasmcloud.dev", "v1alpha1", "WorkloadDeployment"),
-            "workloaddeployments",
+            &kube::api::GroupVersionKind::gvk("runtime.wasmcloud.dev", "v1alpha1", "WorkloadDaemonSet"),
+            "workloaddaemonsets",
         );
         let workloads = Api::<kube::api::DynamicObject>::namespaced_with(
             env.org.cluster.client.clone(), &namespace, &resource,

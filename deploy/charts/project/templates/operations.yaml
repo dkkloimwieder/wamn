@@ -160,17 +160,19 @@ rules:
     resources: [jobs]
     verbs: [get]
   {{- with $operation.workloads }}
-  # The Helm watcher lists by resource kind and the operator generates ReplicaSet names.
+  # The Helm watcher lists by resource kind.
   - apiGroups: [runtime.wasmcloud.dev]
-    resources: [workloaddeployments]
+    resources: [workloaddaemonsets]
     verbs: [create, list, watch]
+  - apiGroups: [runtime.wasmcloud.dev]
+    resources: [workloaddaemonsets]
+    resourceNames: {{ . | toJson }}
+    verbs: [get, patch, delete]
+  # The first upgrade after the move to WorkloadDaemonSet removes the old WorkloadDeployment.
   - apiGroups: [runtime.wasmcloud.dev]
     resources: [workloaddeployments]
     resourceNames: {{ . | toJson }}
-    verbs: [get, patch, delete]
-  - apiGroups: [runtime.wasmcloud.dev]
-    resources: [workloadreplicasets]
-    verbs: [get]
+    verbs: [get, delete]
   - apiGroups: [""]
     resources: [services]
     verbs: [create, list, watch]

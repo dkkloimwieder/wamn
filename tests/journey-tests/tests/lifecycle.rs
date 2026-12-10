@@ -42,7 +42,7 @@ const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 common::journey! {
-    async fn failed_rollout_restores_the_serving_replica_set() -> anyhow::Result<()> {
+    async fn failed_rollout_keeps_the_serving_instances() -> anyhow::Result<()> {
         let original = rollback_source("WAMN_ROLLBACK_FIXTURE_SOURCE")?;
         let broken = rollback_source("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE")?;
         let next = rollback_source("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE")?;
@@ -51,7 +51,6 @@ common::journey! {
         let routes = &app.routes;
         let widget = create_widget(routes).await?;
         require_version(routes, &widget, Version::One).await?;
-
         let triple = &env.triple;
         let release = resource_names::app_release_name(
             &triple.org,
@@ -62,35 +61,18 @@ common::journey! {
         let workload = workload_name(&release);
         let client = &env.org.cluster.client;
         let namespace = &wamn_registry::name::env_key(&triple.org, &triple.env);
-        let deployments = runtime(
-            client,
-            namespace,
-            "WorkloadDeployment",
-            "workloaddeployments",
-        );
-        let replica_sets = runtime(
-            client,
-            namespace,
-            "WorkloadReplicaSet",
-            "workloadreplicasets",
-        );
-        let replicas = runtime(client, namespace, "Workload", "workloads");
-        let original = deployments.get(&workload).await?;
+        let daemon_sets = runtime(client, namespace, "WorkloadDaemonSet", "workloaddaemonsets");
+        let instances = runtime(client, namespace, "Workload", "workloads");
+        let original = daemon_sets.get(&workload).await?;
         let original_digest = original
             .metadata
             .annotations
             .as_ref()
             .and_then(|annotations| annotations.get("wamn.package-digest"))
             .context("original workload package digest")?;
-        let original_set = original.data["status"]["currentReplicaSet"]["name"]
-            .as_str()
-            .context("original replica set")?;
-        let original_replica_set = replica_sets.get(original_set).await?;
-        let original_uid = original_replica_set
-            .metadata
-            .uid
-            .as_deref()
-            .context("original replica set UID")?;
+        let owner = original.metadata.uid.as_deref().context("original workload UID")?;
+        let serving = owned_instances(&instances, owner).await?;
+        ensure!(!serving.is_empty(), "the original release runs no instance");
 
         let deploy = async {
             let Err(error) = env.deploy(&broken, FIXTURE).await else {
@@ -105,40 +87,20 @@ common::journey! {
         };
         let observe = until(
             FAILED_ROLLOUT_DEADLINE,
-            "a workload of the failing release is created",
+            "an instance of the failing release is created",
             || async {
-                let deployment = deployments.get(&workload).await?;
-                let Some(set) = deployment.data["status"]["currentReplicaSet"]["name"]
-                    .as_str()
-                    .filter(|name| *name != original_set)
-                else {
-                    return Ok(None);
-                };
-                let Some(set) = replica_sets.get_opt(set).await? else {
-                    return Ok(None);
-                };
-                let Some(uid) = set.metadata.uid.as_deref() else {
-                    return Ok(None);
-                };
-                let workloads = replicas.list(&ListParams::default()).await?;
-                Ok(workloads
-                    .items
+                let current = owned_instances(&instances, owner).await?;
+                Ok(current
                     .iter()
-                    .any(|workload| {
-                        workload
-                            .metadata
-                            .owner_references
-                            .as_deref()
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|owner| owner.controller == Some(true) && owner.uid == uid)
+                    .any(|(uid, template)| {
+                        serving.get(uid).is_none_or(|serving| serving != template)
                     })
                     .then_some(()))
             },
         );
         tokio::try_join!(deploy, observe)?;
 
-        let restored = deployments.get(&workload).await?;
+        let restored = daemon_sets.get(&workload).await?;
         ensure!(
             restored
                 .metadata
@@ -148,22 +110,48 @@ common::journey! {
                 == Some(original_digest),
             "the deploy did not restore the original package"
         );
+        let kept = owned_instances(&instances, owner).await?;
         ensure!(
-            restored.data["status"]["currentReplicaSet"]["name"] == original_set
-                && replica_sets
-                    .get(original_set)
-                    .await?
-                    .metadata
-                    .uid
-                    .as_deref()
-                    == Some(original_uid),
-            "the deploy did not keep the original serving replica set"
+            serving.iter().all(|(uid, template)| kept.get(uid) == Some(template)),
+            "the deploy did not keep the original serving instances"
         );
         require_version(routes, &widget, Version::One).await?;
 
         env.deploy(&next, FIXTURE).await.context("deploy the next healthy release")?;
         require_version(routes, &widget, Version::Two).await
     }
+}
+
+/// The instances that a WorkloadDaemonSet controls, by UID, with the template hash of each.
+async fn owned_instances(
+    instances: &Api<DynamicObject>,
+    owner: &str,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    Ok(instances
+        .list(&ListParams::default())
+        .await?
+        .items
+        .into_iter()
+        .filter(|instance| {
+            instance.metadata.deletion_timestamp.is_none()
+                && instance
+                    .metadata
+                    .owner_references
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|reference| reference.controller == Some(true) && reference.uid == owner)
+        })
+        .filter_map(|instance| {
+            let template = instance
+                .metadata
+                .annotations
+                .as_ref()?
+                .get("runtime.wasmcloud.dev/workload-daemonset-generation")?
+                .clone();
+            Some((instance.metadata.uid?, template))
+        })
+        .collect())
 }
 
 common::journey! {
@@ -188,8 +176,8 @@ common::journey! {
         let workloads = runtime(
             &env.org.cluster.client,
             &env.namespace(),
-            "WorkloadDeployment",
-            "workloaddeployments",
+            "WorkloadDaemonSet",
+            "workloaddaemonsets",
         );
         let (revision, original) = within(OBSERVE_DEADLINE, "read version 1 workload", async {
             let object = workloads.get(&workload).await?;
@@ -232,7 +220,7 @@ common::journey! {
         let rollout = async {
             let result = async {
                 within(COMMAND_DEADLINE, "roll back the fixture", run(command)).await?;
-                let waiting = "version 1 WorkloadDeployment becomes Ready";
+                let waiting = "version 1 WorkloadDaemonSet becomes Ready";
                 within(
                     OBSERVE_DEADLINE,
                     waiting,
@@ -427,11 +415,11 @@ fn component_digests(workload: &DynamicObject) -> anyhow::Result<BTreeMap<String
                 .iter()
                 .find_map(|component| component["localResources"]["config"]["wamn.app"].as_str())
         })
-        .context("the WorkloadDeployment has no wamn.app configuration")?;
+        .context("the WorkloadDaemonSet has no wamn.app configuration")?;
     let config: Config = serde_json::from_str(config).context("decode wamn.app configuration")?;
     ensure!(
         !config.components.is_empty(),
-        "the WorkloadDeployment has no application components"
+        "the WorkloadDaemonSet has no application components"
     );
     Ok(config
         .components

@@ -419,7 +419,7 @@ After you trust the local CA, [sign in with the CLI](#sign-in-with-the-cli) at `
 
 Call an application route through web at `/<project>/<app>/api/<route path>` on the environment host.
 Web removes the app mount and the `/api` prefix before it forwards a route declared by the app.
-Find the route paths in `wamn.http.routes` in the application's HTTP WorkloadDeployment.
+Find the route paths in `wamn.http.routes` in the application's HTTP WorkloadDaemonSet.
 This key is under `localResources.config` for the `ingress` component.
 The platform fixture declares `/widget/list` in `routes.operations`. [Platform fixture manifest](../../apps/platform_fixture/wamn.k)
 
@@ -709,22 +709,26 @@ See [Native control](../architecture/control.md) for the service and worker conf
 The registry stores applied project settings, client pins, and connection aliases.
 The shared environment owns its target, readiness budget, drain bound, project fact cache lifetime, and connection versions.
 The top package pins its base packages by OCI digest.
-Helm records the release history. A WorkloadDeployment exposes the applied package digest and Helm revision.
+Helm records the release history. A WorkloadDaemonSet exposes the applied package digest and Helm revision.
 
 Use one `env.yaml` file for each environment. Each application name must be unique in the file.
 Use 1 to 40 lowercase ASCII letters, digits, and single hyphens for application and project names.
 Put hyphens between letters or digits.
 See [Naming](../architecture/naming.md#environment-names) for the reserved project names.
 The [environment schema](../../crates/env/env.schema.json) describes the YAML fields.
+Set the optional top-level `host_pods` to a positive integer.
+It sets the number of host pods that serve the environment. The default is 1.
+Each host pod runs one instance of every application of the environment.
 Set the optional top-level `guest_pool_size` to a positive integer.
-It caps the guest SQL connections from each host replica to each project database.
-The default is 16. Each project's app login limit is the pool size times the number of host replicas.
+It caps the guest SQL connections from each host pod to each project database.
+The default is 16. Each project's app login limit is the pool size times `host_pods`.
+Each project's platform login limit is 8 connections times `host_pods`, plus 4.
 PostgreSQL `max_connections` is the sum of the project role limits plus 10, with a minimum of 100.
-If you change the pool size, apply checks the requested size against the database budget.
+If you change `host_pods` or the pool size, apply checks the requested limits against the database budget.
 For limits above 100, the budget allows one connection per 2 MiB of configured database memory.
 PostgreSQL counts workers and WAL senders against its backend limit. The chart reserves room for those processes before it sets `max_connections`.
-If a pool change would exceed a project's budget, `wamn env apply --env env.yaml` refuses before it changes the environment.
-When you change the guest pool size, include each hosted project that lacks saved sizing.
+If a change would exceed a project's budget, `wamn env apply --env env.yaml` refuses before it changes the environment.
+When you change `host_pods` or the guest pool size, include each hosted project that lacks saved sizing.
 A change to `max_connections` restarts the project database.
 Give each project its own `projects[].database` entry in the environment file.
 Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
@@ -753,7 +757,7 @@ The host reserves four seconds for final teardown. Probe cleanup gets one second
 The draining host closes idle PostgreSQL connections at once and closes each active connection when its work ends.
 
 Host pod readiness means that the host can accept workload placement.
-An app route has no endpoint while its one workload replica moves to a new host (bead wamn-0vdmr).
+With one host pod, an app route has no endpoint while that pod restarts (bead wamn-0vdmr).
 
 Save this kind example as `env.yaml` in the repository root.
 The platform registers the target named `cloud` on kind too.
@@ -893,8 +897,8 @@ If the lifecycle lock session fails, the operation stops and returns an error.
 ### Recover after a failed deploy
 
 If Helm fails or the process times out, the worker uses release history to identify a completed rollback.
-If Helm reports success, the worker waits for each WorkloadDeployment to report Ready. Its current replica set must carry the selected package digest and content revision.
-The replica set must report Ready for its own generation.
+If Helm reports success, the worker waits for each WorkloadDaemonSet to carry the selected package digest and content revision in its template.
+The WorkloadDaemonSet must report Ready for its own generation, and every desired host must have a ready instance of that template and no older instance.
 If this check fails after an upgrade, the worker rolls back to the previous Helm revision and checks readiness for that revision.
 After the restored workloads pass the check, the worker reports the deploy as failed and rolled back.
 If the check fails after a first install, the worker uninstalls the release and reports the deploy as failed.
@@ -1445,7 +1449,7 @@ The time available for rollback covers Helm and this check. The Helm process dea
 Rollback keeps installed SQL migrations.
 Choose a revision that works with the installed schema.
 
-The WorkloadDeployment annotation `wamn.release-revision` names the revision whose content is live.
+The WorkloadDaemonSet annotation `wamn.release-revision` names the revision whose content is live.
 Helm restores the saved manifest when it creates a rollback revision.
 Status reports the content revision from the restored annotation.
 If revision 3 restored revision 1, a rollback to revision 3 makes status report revision 1.

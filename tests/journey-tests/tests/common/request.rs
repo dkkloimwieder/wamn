@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use k8s_openapi::api::core::v1::Pod;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::Api;
 use kube::api::{ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams};
 use serde_json::Value;
@@ -14,7 +13,7 @@ use tokio::time::Instant;
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::Triple;
 
-use super::host::{host_pods, ready};
+use super::host::{host_object, host_pods, ready};
 use super::{CALLER_ROLE, Env, Org, PROJECT, Routes, env_document, failure, run};
 
 /// How long a host pod takes to start again, and its workloads to be placed.
@@ -174,50 +173,64 @@ pub async fn delete_host(
     Ok(uid)
 }
 
-/// Wait until a host pod other than `old` is Ready, and every WorkloadDeployment of the
-/// environment namespace reports Ready after that pod started.
+/// Wait until a host pod other than `old` is Ready, and every WorkloadDaemonSet of the
+/// environment namespace runs a Ready instance on that pod.
 pub async fn wait_host_restarted(
     client: &kube::Client,
     env: &Env,
     old: &str,
 ) -> anyhow::Result<()> {
-    let started = until(RESTART_DEADLINE, "a new host pod is Ready", || async {
+    let pod = until(RESTART_DEADLINE, "a new host pod is Ready", || async {
         Ok(host_pods(env)
             .await?
             .into_iter()
-            .find(|pod| pod.metadata.uid.as_deref() != Some(old) && ready(pod))
-            .and_then(|pod| pod.status?.start_time))
+            .find(|pod| pod.metadata.uid.as_deref() != Some(old) && ready(pod)))
     })
     .await?;
-    let resource = ApiResource::from_gvk_with_plural(
-        &GroupVersionKind::gvk("runtime.wasmcloud.dev", "v1alpha1", "WorkloadDeployment"),
-        "workloaddeployments",
-    );
-    let deployments =
-        Api::<DynamicObject>::namespaced_with(client.clone(), &env.namespace(), &resource);
+    let host = until(RESTART_DEADLINE, "the new host pod registers its Host", || async {
+        Ok(host_object(client, &pod)
+            .await?
+            .and_then(|host| Some(host.data["hostId"].as_str()?.to_owned())))
+    })
+    .await?;
+    let api = |kind, plural| {
+        let resource = ApiResource::from_gvk_with_plural(
+            &GroupVersionKind::gvk("runtime.wasmcloud.dev", "v1alpha1", kind),
+            plural,
+        );
+        Api::<DynamicObject>::namespaced_with(client.clone(), &env.namespace(), &resource)
+    };
+    let daemon_sets = api("WorkloadDaemonSet", "workloaddaemonsets");
+    let instances = api("Workload", "workloads");
     until(
         RESTART_DEADLINE,
-        "every WorkloadDeployment is Ready on the new host",
+        "every WorkloadDaemonSet runs a Ready instance on the new host",
         || async {
-            let items = deployments.list(&ListParams::default()).await?.items;
-            if items.is_empty() {
-                bail!("the environment namespace has no WorkloadDeployment");
+            let owners = daemon_sets.list(&ListParams::default()).await?.items;
+            if owners.is_empty() {
+                bail!("the environment namespace has no WorkloadDaemonSet");
             }
-            Ok(items
+            let instances = instances.list(&ListParams::default()).await?.items;
+            Ok(owners
                 .iter()
-                .all(|deployment| {
-                    deployment.data["status"]["conditions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|condition| {
-                            condition["type"] == "Ready"
-                                && condition["status"] == "True"
-                                && serde_json::from_value::<Time>(
-                                    condition["lastTransitionTime"].clone(),
-                                )
-                                .is_ok_and(|time| time >= started)
-                        })
+                .all(|owner| {
+                    instances.iter().any(|instance| {
+                        instance.data["spec"]["hostId"].as_str() == Some(host.as_str())
+                            && instance
+                                .metadata
+                                .owner_references
+                                .as_deref()
+                                .unwrap_or_default()
+                                .iter()
+                                .any(|reference| Some(&reference.uid) == owner.metadata.uid.as_ref())
+                            && instance.data["status"]["conditions"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|condition| {
+                                    condition["type"] == "Ready" && condition["status"] == "True"
+                                })
+                    })
                 })
                 .then_some(()))
         },

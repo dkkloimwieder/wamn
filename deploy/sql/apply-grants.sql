@@ -30,7 +30,7 @@ GRANT SELECT ON identity.project_authority_version TO wamn_apply;
 
 GRANT SELECT ON registry.env TO wamn_apply;
 GRANT UPDATE (disposable, target_id, readiness_budget_seconds, drain_bound_seconds, revocation_seconds,
-              applied_bundle_digest, guest_pool_size)
+              applied_bundle_digest, host_pods, guest_pool_size)
     ON registry.env TO wamn_apply;
 
 GRANT USAGE ON SCHEMA provisioning TO wamn_apply;

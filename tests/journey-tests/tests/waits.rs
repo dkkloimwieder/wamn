@@ -163,7 +163,6 @@ struct Watches {
     certificates: Watch,
     deployments: Watch,
     workloads: Watch,
-    replicas: Watch,
 }
 
 impl Watches {
@@ -176,7 +175,7 @@ impl Watches {
             );
             Api::namespaced_with(client.clone(), namespace, &resource)
         };
-        let (clusters, databases, certificates, deployments, workloads, replicas) = tokio::try_join!(
+        let (clusters, databases, certificates, deployments, workloads) = tokio::try_join!(
             Watch::start(api("postgresql.cnpg.io", "v1", "Cluster", "clusters")),
             Watch::start(api("postgresql.cnpg.io", "v1", "Database", "databases")),
             Watch::start(api("cert-manager.io", "v1", "Certificate", "certificates")),
@@ -184,14 +183,8 @@ impl Watches {
             Watch::start(host::runtime(
                 client,
                 namespace,
-                "WorkloadDeployment",
-                "workloaddeployments"
-            )),
-            Watch::start(host::runtime(
-                client,
-                namespace,
-                "WorkloadReplicaSet",
-                "workloadreplicasets"
+                "WorkloadDaemonSet",
+                "workloaddaemonsets"
             )),
         )?;
         Ok(Self {
@@ -200,7 +193,6 @@ impl Watches {
             certificates,
             deployments,
             workloads,
-            replicas,
         })
     }
 
@@ -224,7 +216,6 @@ impl Watches {
             &mut self.certificates,
             &mut self.deployments,
             &mut self.workloads,
-            &mut self.replicas,
         ] {
             watch.drain()?;
         }
@@ -291,22 +282,15 @@ impl Watches {
                     .is_some_and(|name| name == FIXTURE)
             })
             .peekable();
-        ensure!(app.peek().is_some(), "{FIXTURE} has no WorkloadDeployment");
+        ensure!(app.peek().is_some(), "{FIXTURE} has no WorkloadDaemonSet");
         for workload in app {
-            let current = current_replica_set(workload).with_context(|| {
-                format!("{} has no current WorkloadReplicaSet", workload.name_any())
-            })?;
+            // Every desired host runs a ready instance of the current template.
             self.workloads.check(workload, returned, fresh, |object| {
-                ready(object) && current_replica_set(object) == Some(current)
-            })?;
-            let replicas = self.replicas.get(current).await?;
-            // The replica set exposes the generation that reported Ready.
-            self.replicas.check(&replicas, returned, fresh, |object| {
                 ready_condition(object).is_some_and(|condition| {
                     object.metadata.generation.is_some_and(|generation| {
                         condition["observedGeneration"].as_i64() == Some(generation)
                     })
-                })
+                }) && every_host_current(object)
             })?;
         }
         Ok(())
@@ -324,10 +308,12 @@ fn ready(object: &DynamicObject) -> bool {
     ready_condition(object).is_some()
 }
 
-fn current_replica_set(workload: &DynamicObject) -> Option<&str> {
-    workload.data["status"]["currentReplicaSet"]["name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
+fn every_host_current(workload: &DynamicObject) -> bool {
+    let status = &workload.data["status"];
+    let desired = status["desiredHosts"].as_i64().unwrap_or(0);
+    desired > 0
+        && status["readyHosts"].as_i64() == Some(desired)
+        && status["updatedHosts"].as_i64() == Some(desired)
 }
 
 fn observed_generation(object: &DynamicObject) -> bool {

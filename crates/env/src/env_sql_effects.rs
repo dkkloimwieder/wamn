@@ -193,19 +193,19 @@ pub(crate) async fn host_projects(
     Ok((projects, drain_bound_seconds))
 }
 
-pub(crate) async fn guest_pool_size(
+pub(crate) async fn host_capacity(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<crate::platform_env::HostCapacity> {
     let mut client = system.client().await;
     let mut transaction =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut client).await?;
-    let size = crate::registry::deployment::guest_pool_size(&mut transaction, org, env)
+    let capacity = crate::registry::deployment::host_capacity(&mut transaction, org, env)
         .await
-        .with_context(|| format!("read guest_pool_size for {org}/{env}"))?;
+        .with_context(|| format!("read host_pods and guest_pool_size for {org}/{env}"))?;
     transaction.commit().await?;
-    Ok(size)
+    Ok(capacity)
 }
 
 /// Whether the environment's CDC is in place, judged by what it observes: the

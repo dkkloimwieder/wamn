@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use url::Url;
+pub use wamn_env::platform_env::HostCapacity;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_platform_install::provision_org::OrgLogin;
 use wamn_postgres::database::{ConnectionConfig, capture_configuration};
@@ -299,6 +300,7 @@ impl Project {
 async fn apply_project_chart(
     postgres: &Postgres,
     database: &str,
+    capacity: HostCapacity,
 ) -> Result<(ConnectionConfig, Vec<Resource>)> {
     let owner = WorkloadRoleFamily::Migration.login_name();
     let connection = ConnectionConfig {
@@ -318,8 +320,7 @@ async fn apply_project_chart(
     };
     let values = wamn_env::platform_env::database_values(
         &connection,
-        wamn_env::platform_env::HOST_REPLICAS,
-        wamn_postgres::default_guest_pool_size(),
+        capacity,
         &serde_json::from_value(json!({
             "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "1Gi",
         }))?,
@@ -339,15 +340,16 @@ async fn apply_project_chart(
 /// Apply the project database chart and return the migration login URL.
 pub async fn bootstrap_project(postgres: &Postgres, database: &str) -> Result<Url> {
     validate_database_name(database)?;
-    let (connection, _) = apply_project_chart(postgres, database).await?;
+    let (connection, _) = apply_project_chart(postgres, database, HostCapacity::default()).await?;
     postgres.database_url(database, connection.username.as_str(), PASSWORD)
 }
 
 pub(crate) async fn install_project(
     postgres: &Postgres,
     database: &str,
+    capacity: HostCapacity,
 ) -> Result<(PgConnection, ConnectionConfig, Vec<String>)> {
-    let (connection, documents) = apply_project_chart(postgres, database).await?;
+    let (connection, documents) = apply_project_chart(postgres, database, capacity).await?;
     let owner_url = postgres.database_url(database, connection.username.as_str(), PASSWORD)?;
     let mut project = wamn_postgres::connect(owner_url.as_str()).await?;
     wamn_env::env::database::configure_database(&mut project, &connection).await?;
@@ -356,6 +358,11 @@ pub(crate) async fn install_project(
 
 /// Install a project database the way an environment apply does.
 pub async fn project() -> Result<Project> {
+    project_for(HostCapacity::default()).await
+}
+
+/// Install a project database with the connection limits of `capacity`.
+pub async fn project_for(capacity: HostCapacity) -> Result<Project> {
     let postgres = start_postgres().await?;
     let (org, project_id, env, instance) = (
         "acme".parse()?,
@@ -365,7 +372,7 @@ pub async fn project() -> Result<Project> {
     );
     let database =
         wamn_registry::name::project_env_database_name(&org, &project_id, &env, &instance);
-    let (mut project, connection, extensions) = install_project(&postgres, &database).await?;
+    let (mut project, connection, extensions) = install_project(&postgres, &database, capacity).await?;
     // A package migration creates the model schema before the environment sets up capture.
     execute(
         &mut project,

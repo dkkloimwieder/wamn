@@ -16,7 +16,13 @@ pub async fn system(postgres: &Postgres) -> url::Url {
 /// Install the project schemas in a new database `name` and return its administrator URL.
 pub async fn project(postgres: &Postgres, name: &str) -> url::Url {
     validate_database_name(name).unwrap();
-    database::install_project(postgres, name).await.unwrap();
+    database::install_project(
+        postgres,
+        name,
+        wamn_env::platform_env::HostCapacity::default(),
+    )
+    .await
+    .unwrap();
     database::database_admin_url(postgres, name).unwrap()
 }
 

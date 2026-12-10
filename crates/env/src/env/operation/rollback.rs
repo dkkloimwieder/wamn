@@ -14,7 +14,7 @@ pub(super) fn read_app(
 ) -> anyhow::Result<(WorkloadRelease, AppConfig)> {
     for workload in wamn_kubernetes::helm::manifest_documents(&mut manifest) {
         let workload = workload?;
-        if workload["kind"] != "WorkloadDeployment"
+        if workload["kind"] != wamn_kubernetes_client::client::WORKLOAD_KIND
             || workload["metadata"]["namespace"] != namespace
             || workload["metadata"]["name"] != name
         {

@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 
+use crate::platform_env::{HostCapacity, default_host_pods};
 use crate::registry::configuration::EnvSettings;
 use anyhow::{Context as _, ensure};
 use schemars::JsonSchema;
@@ -39,7 +40,11 @@ pub struct EnvFile {
     pub drain_bound_seconds: i32,
     #[schemars(range(max = "wamn_app::app_config::MAX_GRANT_CACHE_SECONDS"))]
     pub revocation_seconds: u32,
-    /// Maximum guest SQL connections per host replica to each project database.
+    /// Number of host pods that serve the environment. Each pod runs every application.
+    #[serde(default = "default_host_pods")]
+    #[schemars(range(min = 1))]
+    pub host_pods: i32,
+    /// Maximum guest SQL connections per host pod to each project database.
     #[serde(default = "default_guest_pool_size")]
     #[schemars(range(min = 1))]
     pub guest_pool_size: i32,
@@ -106,6 +111,7 @@ impl EnvFile {
 
     /// Check the project, connection, and environment settings required for apply.
     pub fn require_valid(&self) -> anyhow::Result<()> {
+        ensure!(self.host_pods > 0, "host_pods must be at least 1");
         ensure!(
             self.guest_pool_size > 0,
             "guest_pool_size must be at least 1"
@@ -134,6 +140,14 @@ impl EnvFile {
             }
         }
         Ok(())
+    }
+
+    /// The host pods and guest pool that every derived connection limit uses.
+    pub fn host_capacity(&self) -> HostCapacity {
+        HostCapacity {
+            host_pods: self.host_pods,
+            guest_pool_size: self.guest_pool_size,
+        }
     }
 
     pub fn triple(&self, project: &ProjectId) -> Triple {
