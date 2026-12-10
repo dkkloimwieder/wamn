@@ -56,6 +56,15 @@ The resolve command deletes the sample and its claim.
 
 The `edge-web` image runs `wamn-web`, a separate service from the device binary.
 Its JSON settings name the web bucket, identity password listener HTTPS URL and `trusted_proxy_hops`. The service listens on port 8080 and reads the identity CA from a mounted file.
+Set `edge.upstreamConnectionRenewalSeconds` in the platform Helm values to change how long the edge can reuse an upstream connection.
+The chart writes it as `upstream_connection_renewal_seconds` in the JSON settings.
+Both the platform chart and `wamn-web` default to three seconds and accept whole seconds from one through four.
+If the field is absent from `web.json`, `wamn-web` uses three seconds.
+The environment chart requires a host drain delay of at least five seconds.
+Every environment chart version from 0.1.143 through 0.1.150 defaults to five seconds. See the [environment values](../../deploy/charts/env/values.yaml).
+The bundled runtime-operator also sets five seconds in `runtime-operator/values.yaml` inside the [chart archive](../../deploy/charts/env/charts/runtime-operator-2.13.1.tgz).
+Each edge process keeps up to 32 idle upstream connections across all origins.
+The same renewal time applies to host, control, and identity connections. A request already in progress can finish after the connection reaches that age.
 Count trusted proxies from the direct peer toward the client. Zero uses the direct peer.
 Direct requests without a forwarded header also use the peer, including Kubernetes port forwards.
 The installer selects two for GCP: its load balancer appends the client and its own address to `X-Forwarded-For`.

@@ -1,6 +1,6 @@
 //! Workload identity policy around the runtime's default OCI start.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -15,10 +15,13 @@ pub(super) struct Commands {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
+    CheckingStart,
+    CancelCheck,
     Starting,
     CancelStart,
     Resident,
     OperatorStop,
+    LocalStop,
     RetryStop,
 }
 
@@ -26,13 +29,14 @@ enum Owner {
 struct WorkloadAdmission {
     draining: bool,
     workloads: BTreeMap<Arc<str>, Owner>,
-    operator_stops: BTreeMap<Arc<str>, bool>,
+    pending_operator_stops: BTreeSet<Arc<str>>,
 }
 
 /// Owns each workload from admission through teardown.
 #[derive(Default)]
 pub(super) struct WorkloadDrain {
     state: tokio::sync::watch::Sender<WorkloadAdmission>,
+    admission_commits: tokio::sync::RwLock<()>,
 }
 
 #[derive(Debug)]
@@ -95,6 +99,13 @@ impl WorkloadCommand<'_> {
         Stop: Future<Output = anyhow::Result<v2::WorkloadStopResponse>>,
         Status: Future<Output = anyhow::Result<v2::WorkloadStatusResponse>>,
     {
+        if matches!(
+            self.drain.state.borrow().workloads.get(&self.id),
+            Some(Owner::CheckingStart | Owner::CancelCheck)
+        ) {
+            let removed = removed(status(&self.id).await);
+            self.reconcile_start(removed)?;
+        }
         let mut state = self.drain.state.subscribe();
         let result = tokio::select! {
             biased;
@@ -129,7 +140,7 @@ impl WorkloadCommand<'_> {
                     *owner = Owner::Resident;
                 } else {
                     state.workloads.remove(&self.id);
-                    state.operator_stops.remove(&self.id);
+                    state.pending_operator_stops.remove(&self.id);
                 }
                 self.active = false;
             }
@@ -152,6 +163,41 @@ impl WorkloadCommand<'_> {
         })
     }
 
+    fn reconcile_start(&mut self, removed: bool) -> Result<(), StartRefusal> {
+        let mut refusal = None;
+        self.drain.state.send_modify(|state| {
+            let owner = state
+                .workloads
+                .get_mut(&self.id)
+                .expect("start owns workload");
+            refusal = if *owner == Owner::CancelCheck {
+                Some(StartRefusalType::Stopping)
+            } else if state.draining {
+                Some(StartRefusalType::Draining)
+            } else if !removed {
+                Some(StartRefusalType::AlreadyExists)
+            } else {
+                None
+            };
+            if refusal.is_none() {
+                *owner = Owner::Starting;
+            } else {
+                if removed {
+                    state.workloads.remove(&self.id);
+                } else {
+                    *owner = Owner::RetryStop;
+                }
+                self.active = false;
+            }
+        });
+        refusal.map_or(Ok(()), |reason| {
+            Err(StartRefusal {
+                id: Arc::clone(&self.id),
+                reason,
+            })
+        })
+    }
+
     async fn stop<Stop, Status>(
         &mut self,
         stop: impl FnOnce(&str) -> Stop,
@@ -166,7 +212,6 @@ impl WorkloadCommand<'_> {
         self.drain.state.send_modify(|state| {
             if removed {
                 state.workloads.remove(&self.id);
-                state.operator_stops.remove(&self.id);
             } else {
                 *state
                     .workloads
@@ -193,11 +238,18 @@ impl WorkloadDrain {
         self.state.send_if_modified(|state| {
             refusal = if state.draining {
                 Some(StartRefusalType::Draining)
-            } else if state.workloads.contains_key(&id) {
-                Some(StartRefusalType::AlreadyExists)
             } else {
-                state.workloads.insert(Arc::clone(&id), Owner::Starting);
-                return true;
+                match state.workloads.get_mut(&id) {
+                    Some(owner @ Owner::RetryStop) => {
+                        *owner = Owner::CheckingStart;
+                        return true;
+                    }
+                    Some(_) => Some(StartRefusalType::AlreadyExists),
+                    None => {
+                        state.workloads.insert(Arc::clone(&id), Owner::Starting);
+                        return true;
+                    }
+                }
             };
             false
         });
@@ -220,16 +272,12 @@ impl WorkloadDrain {
         let mut command = None;
         let mut found = false;
         self.state.send_if_modified(|state| {
-            let mut changed = false;
-            if let Some(acknowledged) = state.operator_stops.get_mut(id) {
-                changed = !*acknowledged;
-                *acknowledged = true;
-                found = true;
-            }
+            let changed = state.pending_operator_stops.remove(id);
             if let Some((key, owner)) = state.workloads.get_key_value(id) {
                 found = true;
                 let next = match *owner {
                     Owner::Starting => Owner::CancelStart,
+                    Owner::CheckingStart => Owner::CancelCheck,
                     Owner::RetryStop | Owner::Resident
                         if !state.draining || *owner == Owner::RetryStop =>
                     {
@@ -271,30 +319,53 @@ impl WorkloadDrain {
     pub(super) fn begin_drain(&self) {
         self.state.send_modify(|state| {
             state.draining = true;
-            state.operator_stops = state
+            state.pending_operator_stops = state
                 .workloads
                 .iter()
                 .filter(|(_, owner)| matches!(owner, Owner::Resident | Owner::Starting))
-                .map(|(id, _)| (Arc::clone(id), false))
+                .map(|(id, _)| Arc::clone(id))
                 .collect();
         });
     }
 
+    pub(super) fn admit_commit(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let commit = self.admission_commits.try_read().ok()?;
+        // This decision and begin_drain read and update the same state. A
+        // successful admission retains its guard until its commit finishes.
+        (!self.is_draining()).then_some(commit)
+    }
+
+    pub(super) async fn wait_for_admitted_commits(&self) {
+        drop(self.admission_commits.write().await);
+    }
+
     pub(super) async fn stop_workloads(&self, host: &Host) -> anyhow::Result<()> {
-        self.stop_residents(async |id: Arc<str>| {
-            host.workload_stop(wash_runtime::types::WorkloadStopRequest {
-                workload_id: id.to_string(),
-            })
-            .await?;
-            Ok(())
-        })
+        self.stop_residents(
+            |id| {
+                let request = wash_runtime::types::WorkloadStopRequest {
+                    workload_id: id.to_owned(),
+                };
+                async move { host.workload_stop(request).await.map(Into::into) }
+            },
+            |id| {
+                let request = wash_runtime::types::WorkloadStatusRequest {
+                    workload_id: id.to_owned(),
+                };
+                async move { host.workload_status(request).await.map(Into::into) }
+            },
+        )
         .await
     }
 
-    async fn stop_residents(
+    async fn stop_residents<Stop, Status>(
         &self,
-        stop: impl AsyncFn(Arc<str>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        stop: impl Fn(&str) -> Stop,
+        status: impl Fn(&str) -> Status,
+    ) -> anyhow::Result<()>
+    where
+        Stop: Future<Output = anyhow::Result<v2::WorkloadStopResponse>>,
+        Status: Future<Output = anyhow::Result<v2::WorkloadStatusResponse>>,
+    {
         let mut state = self.state.subscribe();
         state
             .wait_for(|state| {
@@ -306,14 +377,22 @@ impl WorkloadDrain {
             .await?;
         let mut residents = Vec::new();
         self.state.send_modify(|state| {
-            residents.extend(
-                state
-                    .workloads
-                    .extract_if(.., |_, owner| *owner == Owner::Resident)
-                    .map(|(id, _)| id),
-            );
+            for (id, owner) in &mut state.workloads {
+                if *owner == Owner::Resident {
+                    *owner = Owner::LocalStop;
+                    residents.push(WorkloadCommand {
+                        drain: self,
+                        id: Arc::clone(id),
+                        active: true,
+                    });
+                }
+            }
         });
-        let mut stops: FuturesUnordered<_> = residents.into_iter().map(|id| stop(id)).collect();
+        let (stop, status) = (&stop, &status);
+        let mut stops: FuturesUnordered<_> = residents
+            .into_iter()
+            .map(|mut owner| async move { owner.stop(stop, status).await.map(|_| ()) })
+            .collect();
         let mut result = Ok(());
         while let Some(stopped) = stops.next().await {
             result = result.and(stopped);
@@ -332,12 +411,7 @@ impl WorkloadDrain {
     pub(super) async fn wait_for_operator_stops(&self) -> anyhow::Result<()> {
         self.state
             .subscribe()
-            .wait_for(|state| {
-                state
-                    .operator_stops
-                    .values()
-                    .all(|acknowledged| *acknowledged)
-            })
+            .wait_for(|state| state.pending_operator_stops.is_empty())
             .await?;
         Ok(())
     }
@@ -482,9 +556,10 @@ mod tests {
         ));
         assert!(futures_util::poll!(&mut stop).is_pending());
         drain.begin_drain();
-        let mut local = std::pin::pin!(
-            drain.stop_residents(async |_| { panic!("operator owns the native stop") })
-        );
+        let mut local = std::pin::pin!(drain.stop_residents(
+            |_| async { panic!("operator owns the native stop") },
+            |_| async { panic!("operator owns the native status check") },
+        ));
         assert!(futures_util::poll!(&mut local).is_pending());
         let reply = drain.stop_action("app").err().unwrap();
         assert_eq!(
@@ -514,31 +589,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_teardown_retains_ownership_and_accepts_operator_stops() {
+    async fn start_reconciles_a_recovered_native_stop_without_a_second_stop() {
+        let drain = WorkloadDrain::default();
+        drain.start_for_test("app");
+        drain
+            .stop_action("app")
+            .unwrap()
+            .stop(
+                |_| async { Ok(stop_reply(v2::WorkloadState::Stopping)) },
+                |_| async { Ok(status_reply(v2::WorkloadState::Stopping)) },
+            )
+            .await
+            .unwrap();
+
+        let recovered = tokio::sync::Notify::new();
+        let mut restart = std::pin::pin!(drain.start(Arc::from("app")).unwrap().start(
+            async {
+                Ok(v2::WorkloadStartResponse {
+                    workload_status: stop_reply(v2::WorkloadState::Running).workload_status,
+                })
+            },
+            |_| async { panic!("restart does not stop the workload") },
+            |_| async {
+                recovered.notified().await;
+                Ok(status_reply(v2::WorkloadState::NotFound))
+            },
+        ));
+        assert!(futures_util::poll!(&mut restart).is_pending());
+        assert!(drain.start(Arc::from("app")).is_err());
+        recovered.notify_one();
+        assert_eq!(
+            restart
+                .await
+                .unwrap()
+                .workload_status
+                .unwrap()
+                .workload_state(),
+            v2::WorkloadState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn local_teardown_allows_native_recovery_while_another_stop_is_pending() {
         let drain = WorkloadDrain::default();
         let starting = drain.start(Arc::from("app")).unwrap();
+        drain.start_for_test("other");
         drain.begin_drain();
         assert!(drain.start(Arc::from("new-app")).is_err());
-        let finish = tokio::sync::Notify::new();
-        let mut local = std::pin::pin!(drain.stop_residents(async |_| {
-            finish.notified().await;
-            Ok(())
-        }));
+        let failed = tokio::sync::Notify::new();
+        let finish_other = tokio::sync::Notify::new();
+        let (failed_wait, other_wait) = (&failed, &finish_other);
+        let mut local = std::pin::pin!(drain.stop_residents(
+            |id| {
+                let app_failed = id == "app";
+                async move {
+                    if app_failed {
+                        return Err(anyhow::anyhow!("unbind failed"));
+                    }
+                    other_wait.notified().await;
+                    Ok(stop_reply(v2::WorkloadState::Stopping))
+                }
+            },
+            |id| {
+                let app_failed = id == "app";
+                async move {
+                    let state = if app_failed {
+                        failed_wait.notified().await;
+                        v2::WorkloadState::Stopping
+                    } else {
+                        v2::WorkloadState::NotFound
+                    };
+                    Ok(status_reply(state))
+                }
+            },
+        ));
         assert!(futures_util::poll!(&mut local).is_pending());
         drop(starting);
         assert!(futures_util::poll!(&mut local).is_pending());
 
-        for _ in 0..2 {
-            let response = drain
-                .stop_action("app")
-                .err()
-                .expect("local drain owns the stop");
-            let status = response.workload_status.unwrap();
-            assert_eq!(status.workload_id, "app");
-            assert_eq!(status.workload_state(), v2::WorkloadState::Stopping);
-        }
+        let reply = drain
+            .stop_action("app")
+            .err()
+            .expect("local stop owns workload");
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::Stopping
+        );
+        failed.notify_one();
+        assert!(futures_util::poll!(&mut local).is_pending());
+        let mut retry = drain
+            .stop_action("app")
+            .expect("operator can retry native cleanup");
+        retry
+            .stop(
+                |_| async { Ok(stop_reply(v2::WorkloadState::Stopping)) },
+                |_| async { Ok(status_reply(v2::WorkloadState::NotFound)) },
+            )
+            .await
+            .unwrap();
+        let reply = drain
+            .stop_action("app")
+            .err()
+            .expect("native cleanup removed workload");
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::NotFound
+        );
+        let reply = drain
+            .stop_action("other")
+            .err()
+            .expect("local stop still owns workload");
+        assert_eq!(
+            reply.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::Stopping
+        );
         drain.wait_for_operator_stops().await.unwrap();
-        finish.notify_one();
-        local.await.unwrap();
+        finish_other.notify_one();
+        assert!(local.await.is_err());
     }
 }

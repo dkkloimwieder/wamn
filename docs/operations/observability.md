@@ -47,8 +47,8 @@ wash-runtime reads the headers before it starts the host HTTP span. Direct reque
 | `wamn.edge.forward` | None | Proxy processing through completion of the upstream response body | None |
 | `wamn.edge.session` | `wamn.edge.forward` | Browser session and origin rules, plus body preparation for password renewal or logout | None |
 | `wamn.edge.outbound` | `wamn.edge.forward` | One upstream HTTP exchange | `upstream` is `host`, `control`, or `identity` |
-| `wamn.edge.connect` | `wamn.edge.outbound` | Time until Hyper selects a connection, including DNS, TCP, and TLS when it opens a connection | None |
-| `wamn.edge.first_byte` | `wamn.edge.outbound` | Time from connection selection until Hyper returns the response headers | None |
+| `wamn.edge.connect` | `wamn.edge.outbound` | Time to open a connection, including DNS, TCP, and TLS. The edge emits this span only when it dials. | None |
+| `wamn.edge.first_byte` | `wamn.edge.outbound` | Time from dispatch on a ready connection until Hyper returns the response headers | None |
 | `wamn.edge.body` | `wamn.edge.outbound` | Time from response headers until the edge consumes or drops a nonempty body | None |
 | HTTP method, such as `GET` or `POST` | `wamn.edge.forward` for forwarded requests | Host ingress through response headers. wash-runtime records the final body size separately. | `http.method`, `http.uri`, `http.host`, `http.request.method`, `url.path`, `server.address`, `server.port`, `http.response.status_code`, `http.response.body.size` |
 | `invoke_component_handler` | Host HTTP method | Dispatch to the ingress component through its response headers | `workload.name`, `workload.namespace`, `workload.id`, `faas.name`, `faas.trigger` |

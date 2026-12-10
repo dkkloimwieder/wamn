@@ -77,7 +77,10 @@ data:
 {{- $stock := index .Subcharts "runtime-operator" }}
 {{- $stockValues := deepCopy $stock.Values }}
 {{- $runtime := $stockValues.runtime }}
-{{- $minimumDrain := add ($runtime.drainDelaySeconds | default 5) 10 }}
+{{- if lt (int $runtime.drainDelaySeconds) 5 }}
+{{- fail "runtime-operator.runtime.drainDelaySeconds must be at least 5 seconds for the platform edge." }}
+{{- end }}
+{{- $minimumDrain := add $runtime.drainDelaySeconds 12 }}
 {{- if lt (int64 $drain) $minimumDrain }}
 {{- fail (printf "drain_bound_seconds is %v, but its minimum is %v seconds" $drain $minimumDrain) }}
 {{- end }}

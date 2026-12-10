@@ -639,7 +639,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     .await;
     // Abort and join auxiliary tasks even when the native command task skipped Host::stop.
     probe_tasks.abort_all();
-    let probe_result = wamn_engine::lifecycle::bounded_cleanup(Duration::from_secs(1), async {
+    let probe_result = wamn_engine::lifecycle::bounded_cleanup(PROBE_CLEANUP_BUDGET, async {
         while probe_tasks.join_next().await.is_some() {}
         Ok(())
     })
@@ -815,15 +815,22 @@ async fn ingress(
     Ok((server, handler))
 }
 
-/// Reserve time for probe tasks and final process teardown.
-const EXIT_RESERVE: Duration = Duration::from_secs(2);
+const PROBE_CLEANUP_BUDGET: Duration = Duration::from_secs(1);
+const MIN_DRAIN_DELAY: Duration = Duration::from_secs(5);
 
 /// Reserve teardown time from the shutdown budget so the process can exit
 /// before the pod's `terminationGracePeriodSeconds` expires. The release chart
 /// sets that value from the drain bound.
 fn shutdown_budget(drain_bound_seconds: u64, delay: Duration) -> anyhow::Result<Duration> {
+    anyhow::ensure!(
+        delay >= MIN_DRAIN_DELAY,
+        "drain delay must be at least 5 seconds"
+    );
+    let exit_reserve = PROBE_CLEANUP_BUDGET
+        + wash_runtime::observability::FLUSH_BUDGET
+        + wamn_engine::lifecycle::RUNTIME_SHUTDOWN_BUDGET;
     // Allow four seconds for ingress and two seconds each for workloads and native cleanup.
-    let minimum = delay.saturating_add(EXIT_RESERVE + Duration::from_secs(8));
+    let minimum = delay.saturating_add(exit_reserve + Duration::from_secs(8));
     let minimum_seconds = minimum
         .as_secs()
         .saturating_add(u64::from(minimum.subsec_nanos() != 0));
@@ -831,7 +838,7 @@ fn shutdown_budget(drain_bound_seconds: u64, delay: Duration) -> anyhow::Result<
         Duration::from_secs(drain_bound_seconds) >= minimum,
         "drain_bound_seconds is {drain_bound_seconds}, but its minimum is {minimum_seconds} seconds"
     );
-    Ok(Duration::from_secs(drain_bound_seconds).saturating_sub(EXIT_RESERVE))
+    Ok(Duration::from_secs(drain_bound_seconds).saturating_sub(exit_reserve))
 }
 
 async fn drain_ingress(ingress: &Ingress<ExpectedHostRouter>) -> anyhow::Result<()> {
@@ -896,6 +903,7 @@ async fn stop_combined_after(
                 .context("ingress connections exceeded the drain bound")
                 .and_then(std::convert::identity);
             let workloads = tokio::time::timeout_at(workload_deadline, async {
+                shutdown.workload_drain.wait_for_admitted_commits().await;
                 let stopped = stop_workloads.await;
                 if !control_failed {
                     tokio::select! {
@@ -987,8 +995,9 @@ mod tests {
         let pools = test_pools();
         let started = Instant::now();
         let delay = Duration::from_secs(5);
-        assert!(shutdown_budget(14, delay).is_err());
-        let budget = shutdown_budget(15, delay).unwrap();
+        assert!(shutdown_budget(17, Duration::from_secs(4)).is_err());
+        assert!(shutdown_budget(16, delay).is_err());
+        let budget = shutdown_budget(17, delay).unwrap();
         let mut shutdown = std::pin::pin!(stop_combined_after(
             async { Ok(()) },
             std::future::pending(),
@@ -1064,16 +1073,12 @@ mod tests {
         let probes = ProbeState::default();
         let pools = test_pools();
         let delay = Duration::from_secs(5);
-        let budget = shutdown_budget(15, delay).unwrap();
-        let response_read = std::cell::Cell::new(false);
+        let budget = shutdown_budget(17, delay).unwrap();
         let mut shutdown = std::pin::pin!(stop_combined_after(
             async { Ok(()) },
             std::future::pending(),
             drain_ingress(&ingress),
-            async {
-                assert!(response_read.get());
-                Ok(())
-            },
+            async { Ok(()) },
             async |_| Ok(()),
             Shutdown {
                 stop_http,
@@ -1094,12 +1099,18 @@ mod tests {
             .map_err(|never| match never {})
             .boxed_unsync();
         job.resp_tx.send(Ok(hyper::Response::new(body))).unwrap();
-        let response = response.await.unwrap();
-        assert!(futures_util::poll!(&mut shutdown).is_pending());
-        let received = response.into_body().collect().await.unwrap().to_bytes();
+        let (shutdown_result, received) = tokio::join!(shutdown, async {
+            response
+                .await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+        });
+        shutdown_result.unwrap();
         assert!(received == payload);
-        response_read.set(true);
-        shutdown.await.unwrap();
     }
 
     #[derive(Debug)]

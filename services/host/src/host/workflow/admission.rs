@@ -150,43 +150,80 @@ impl Workload {
     }
 }
 
-enum AdmissionError {
+#[derive(Debug)]
+enum AdmissionFailure {
     Draining,
     Storage(LeaseError),
 }
 
-impl From<LeaseError> for AdmissionError {
+impl From<LeaseError> for AdmissionFailure {
     fn from(error: LeaseError) -> Self {
         Self::Storage(error)
     }
 }
 
-impl From<AdmissionError> for Refusal {
-    fn from(error: AdmissionError) -> Self {
-        match error {
-            AdmissionError::Draining => Self::Unavailable,
-            AdmissionError::Storage(error) => storage_error(&error),
+#[derive(Debug)]
+struct AdmissionError<'a> {
+    operation: &'static str,
+    project: &'a ProjectId,
+    failure: AdmissionFailure,
+}
+
+impl std::fmt::Display for AdmissionError<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} for project {}: ",
+            self.operation, self.project
+        )?;
+        match &self.failure {
+            AdmissionFailure::Draining => formatter.write_str("host is draining"),
+            AdmissionFailure::Storage(error) => error.fmt(formatter),
         }
     }
 }
 
-async fn admission_write<T>(
+impl std::error::Error for AdmissionError<'_> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.failure {
+            AdmissionFailure::Draining => None,
+            AdmissionFailure::Storage(error) => Some(error),
+        }
+    }
+}
+
+impl From<AdmissionError<'_>> for Refusal {
+    fn from(error: AdmissionError<'_>) -> Self {
+        if matches!(error.failure, AdmissionFailure::Storage(_)) {
+            tracing::warn!(%error, "workflow persistence failed");
+        }
+        Self::Unavailable
+    }
+}
+
+async fn admission_write<'a, T>(
     database: &WamnPostgres,
     drain: &WorkloadDrain,
-    project: &ProjectId,
+    project: &'a ProjectId,
+    operation: &'static str,
     write: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, LeaseError>,
-) -> Result<T, AdmissionError> {
-    executor_write(database, project, async |connection| {
+) -> Result<T, AdmissionError<'a>> {
+    let mut commit = None;
+    let result = executor_write(database, project, async |connection| {
         if drain.is_draining() {
-            return Err(AdmissionError::Draining);
+            return Err(AdmissionFailure::Draining);
         }
         let result = write(connection).await?;
-        if drain.is_draining() {
-            return Err(AdmissionError::Draining);
-        }
+        commit = Some(drain.admit_commit().ok_or(AdmissionFailure::Draining)?);
         Ok(result)
     })
-    .await
+    .await;
+    drop(commit);
+    result.map_err(|failure| AdmissionError {
+        operation,
+        project,
+        failure,
+    })
 }
 
 impl Workflow {
@@ -234,7 +271,14 @@ impl Workflow {
             }
             Ok(admitted)
         };
-        let admitted = admission_write(&self.database, &self.drain, &app.project, write).await?;
+        let admitted = admission_write(
+            &self.database,
+            &self.drain,
+            &app.project,
+            "admit schedules",
+            write,
+        )
+        .await?;
         Ok(admitted
             .into_iter()
             .map(|run| run.issue(workload))
@@ -334,7 +378,14 @@ impl Workflow {
                 .await
                 .map(Some)
         };
-        let result = admission_write(&self.database, &self.drain, &app.project, write).await?;
+        let result = admission_write(
+            &self.database,
+            &self.drain,
+            &app.project,
+            "admit data change",
+            write,
+        )
+        .await?;
         match result {
             Some(Admission::Leased(run)) => Ok(Some(run.issue(workload))),
             Some(Admission::Conflict) => Err(Refusal::IdempotencyConflict),
@@ -400,9 +451,15 @@ impl Workflow {
                 checkpoint_json,
             })))
         };
-        let result = admission_write(&self.database, &self.drain, &app.project, write)
-            .await?
-            .map_err(|error| storage_error(&error))?;
+        let result = admission_write(
+            &self.database,
+            &self.drain,
+            &app.project,
+            "recover workflow lease",
+            write,
+        )
+        .await?
+        .map_err(|error| storage_error(&error))?;
         Ok(result.map(|run| run.issue(workload)))
     }
 }
@@ -619,11 +676,10 @@ mod tests {
     use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider};
     use wamn_test_infrastructure::database;
 
-    #[tokio::test]
-    #[ignore = "requires: docker, bin:helm"]
-    async fn queued_admission_refuses_after_drain_starts() -> anyhow::Result<()> {
-        let database = database::project().await?;
-        let project: ProjectId = "billing".parse()?;
+    fn admission_pool(
+        database: &database::Project,
+        project: &ProjectId,
+    ) -> anyhow::Result<WamnPostgres> {
         let config = ProjectConfig {
             credentials: ClassCredentials::default().with_class(
                 AuthorityClass::Platform,
@@ -634,17 +690,150 @@ mod tests {
             wait_timeout_ms: 5_000,
             statement_timeout_ms: 5_000,
         };
-        let pools = WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::new(
-            [(project.clone(), config)].into(),
-        )));
+        Ok(WamnPostgres::with_provider(Arc::new(
+            StaticCredentialProvider::new([(project.clone(), config)].into()),
+        )))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn queued_admission_refuses_after_drain_starts() -> anyhow::Result<()> {
+        let database = database::project().await?;
+        let project = "billing".parse()?;
+        let pools = admission_pool(&database, &project)?;
         let (held, _) = pools.checkout_platform(&project).await?;
         let drain = WorkloadDrain::default();
-        let mut admission =
-            std::pin::pin!(admission_write(&pools, &drain, &project, async |_| Ok(())));
+        let mut admission = std::pin::pin!(admission_write(
+            &pools,
+            &drain,
+            &project,
+            "admit schedules",
+            async |_| Ok(())
+        ));
         assert!(futures_util::poll!(&mut admission).is_pending());
         drain.begin_drain();
         drop(held);
-        assert!(matches!(admission.await, Err(AdmissionError::Draining)));
+        assert!(matches!(
+            admission.await.unwrap_err().failure,
+            AdmissionFailure::Draining
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn drain_orders_commit_admission_for_real_leases() -> anyhow::Result<()> {
+        let database = database::project().await?;
+        let project = "billing".parse()?;
+        let pools = admission_pool(&database, &project)?;
+        let mut observer = database::observer(&database.postgres, &database.database).await?;
+        let principal: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM platform.\"user\" WHERE display_name = $1")
+                .bind(wamn_identity_protocol::WORKFLOW_USER_NAME)
+                .fetch_one(&mut observer)
+                .await?;
+        let run = RunAdmission {
+            app: &"fixture".parse()?,
+            env: &"dev".parse()?,
+            workflow_id: &"scheduled".parse()?,
+            workflow_version: 1,
+            graph_hash: &wamn_digest::bytes_sha256(b"fixture"),
+            execution_principal_id: &principal.into(),
+            execution_role: "fixture",
+            trigger: RunTrigger::Schedule,
+            invoked_by: "schedule",
+            invoked_by_user_id: None,
+            idempotency_key: "scheduled-tick",
+            input: &serde_json::json!({}),
+            source_run: None,
+            root_run: None,
+            depth: None,
+        };
+        let drain = WorkloadDrain::default();
+        let (written, mut write_finished) = tokio::sync::oneshot::channel();
+        let resume = tokio::sync::Notify::new();
+        let mut admission = std::pin::pin!(admission_write(
+            &pools,
+            &drain,
+            &project,
+            "admit schedules",
+            async |connection| {
+                let grant = PostgresRunStore::new(connection)
+                    .admit_run(&run, "departing", LEASE_MS)
+                    .await?;
+                let RunAdmitted::Leased { run_id, .. } = grant else {
+                    panic!("expected a new lease");
+                };
+                assert!(
+                    written.send(run_id).is_ok(),
+                    "observe the write before drain"
+                );
+                resume.notified().await;
+                Ok(())
+            }
+        ));
+        let run_id = tokio::select! {
+            id = &mut write_finished => id?,
+            _ = &mut admission => panic!("admission completed before drain"),
+        };
+        drain.begin_drain();
+        resume.notify_one();
+        assert!(matches!(
+            admission.await.unwrap_err().failure,
+            AdmissionFailure::Draining
+        ));
+        let persisted: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT FROM wamn_run.run WHERE run_id = $1)")
+                .bind(&run_id)
+                .fetch_one(&mut observer)
+                .await?;
+        assert!(!persisted);
+
+        let mut admin = database.admin().await?;
+        database::execute(&mut admin,
+            "CREATE FUNCTION wamn_run.test_pause_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM pg_advisory_xact_lock(7421); RETURN NEW; END $$;
+             CREATE CONSTRAINT TRIGGER test_pause_commit AFTER INSERT ON wamn_run.run_queue
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wamn_run.test_pause_commit();
+             SELECT pg_advisory_lock(7421)",
+        ).await?;
+        let drain = WorkloadDrain::default();
+        let mut admission = std::pin::pin!(admission_write(
+            &pools,
+            &drain,
+            &project,
+            "admit schedules",
+            async |connection| {
+                PostgresRunStore::new(connection)
+                    .admit_run(&run, "departing", LEASE_MS)
+                    .await
+            },
+        ));
+        let commit_waiting = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                       WHERE locktype = 'advisory' AND classid = 0 AND objid = 7421 AND NOT granted)",
+                ).fetch_one(&mut observer).await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            waiting = tokio::time::timeout(std::time::Duration::from_secs(3), commit_waiting) => waiting??,
+            _ = &mut admission => panic!("lease completed before drain"),
+        }
+        drain.begin_drain();
+        let mut commits = std::pin::pin!(drain.wait_for_admitted_commits());
+        assert!(futures_util::poll!(&mut commits).is_pending());
+        database::execute(&mut admin, "SELECT pg_advisory_unlock(7421)").await?;
+        let (grant, ()) = tokio::join!(admission, commits);
+        assert!(
+            matches!(grant, Ok(RunAdmitted::Leased { .. })),
+            "admitted transaction commits during drain"
+        );
         Ok(())
     }
 }

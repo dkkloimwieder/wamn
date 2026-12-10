@@ -1,12 +1,9 @@
 //! Route public hosts and application mounts to chart-owned Services.
 
 use std::convert::Infallible;
-use std::future::poll_fn;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -14,15 +11,14 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
 use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
 use hyper::service::service_fn;
-use hyper::{Method, Response, StatusCode, Uri};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper::{Method, Response, StatusCode};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tower_service::Service;
 use tracing::Instrument as _;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
@@ -32,13 +28,13 @@ use wamn_registry::{
     platform_domain::PlatformDomain,
 };
 
+use upstream::Proxy;
+
 const LISTEN_PORT: u16 = 8080;
 const MAX_CONNECTIONS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-const CONNECT_RETRIES: usize = 2;
 // Leave time for routing and for the host's 30-second execution deadline.
 const PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -46,8 +42,7 @@ const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 mod browser_session;
 mod proxy_trace;
-#[cfg(test)]
-mod rollout_tests;
+mod upstream;
 
 /// The platform chart supplies web settings in a mounted JSON file.
 #[derive(Debug, Deserialize)]
@@ -61,6 +56,29 @@ pub struct WebConfig {
     pub identity_password_url: String,
     /// Trusted proxy addresses counted from the direct peer toward the client.
     pub trusted_proxy_hops: usize,
+    /// Maximum age of a reusable upstream connection, in seconds.
+    #[serde(
+        default = "default_upstream_renewal",
+        deserialize_with = "deserialize_upstream_renewal"
+    )]
+    pub upstream_connection_renewal_seconds: u64,
+}
+
+const fn default_upstream_renewal() -> u64 {
+    3
+}
+
+fn deserialize_upstream_renewal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    const RENEWAL_EXPECTED: &str =
+        "upstream_connection_renewal_seconds must be an integer from 1 to 4 seconds";
+    let value = serde_json::Number::deserialize(deserializer)
+        .map_err(|error| serde::de::Error::custom(format_args!("{RENEWAL_EXPECTED}. {error}")))?;
+    value
+        .as_u64()
+        .filter(|seconds| (1..=4).contains(seconds))
+        .ok_or_else(|| serde::de::Error::custom(format_args!("{RENEWAL_EXPECTED}. Got {value}")))
 }
 
 const APP_BASE_MARKER: &str = "<!--wamn-app-base-->";
@@ -224,52 +242,7 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
 
 type TlsConnector = hyper_rustls::HttpsConnector<HttpConnector>;
 
-/// Hyper hands the connector only the URI. All attempts finish before it
-/// hands the upstream connection the request, including streaming bodies.
-#[derive(Clone)]
-struct Connector {
-    tls: TlsConnector,
-}
-
-impl Connector {
-    fn new(tls: TlsConnector) -> Self {
-        Self { tls }
-    }
-}
-
-impl Service<Uri> for Connector {
-    type Response = <TlsConnector as Service<Uri>>::Response;
-    type Error = <TlsConnector as Service<Uri>>::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let mut connector = self.tls.clone();
-        Box::pin(async move {
-            let mut retries = CONNECT_RETRIES;
-            loop {
-                let result = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                    poll_fn(|cx| connector.poll_ready(cx)).await?;
-                    connector.call(uri.clone()).await
-                })
-                .await
-                .unwrap_or_else(|elapsed| Err(elapsed.into()));
-                if result.is_ok() || retries == 0 {
-                    return result;
-                }
-                retries -= 1;
-            }
-        })
-    }
-}
 type ProxyBody = UnsyncBoxBody<Bytes, hyper::Error>;
-
-struct Proxy {
-    client: Client<Connector, ProxyBody>,
-}
 
 fn boxed(response: Response<Full<Bytes>>) -> Response<ProxyBody> {
     response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
@@ -481,12 +454,6 @@ async fn proxy_upstream(
     request
         .headers_mut()
         .insert("x-forwarded-for", address.to_string().parse()?);
-    // Upstream ingress does not retire pooled connections when its host drains.
-    // Select a current Service endpoint for each request, without replaying it.
-    request.headers_mut().insert(
-        hyper::header::CONNECTION,
-        hyper::header::HeaderValue::from_static("close"),
-    );
     let upstream_host = if password_request {
         request
             .uri()
@@ -541,7 +508,7 @@ fn response_headers(headers: &mut hyper::HeaderMap) {
     }
 }
 
-fn proxy(ca: &[u8]) -> anyhow::Result<Proxy> {
+fn proxy(ca: &[u8], renewal: Duration) -> anyhow::Result<Proxy> {
     let connector = HttpConnector::new();
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca) {
@@ -556,28 +523,7 @@ fn proxy(ca: &[u8]) -> anyhow::Result<Proxy> {
     .with_no_client_auth();
     let connector =
         http_transport::tls_connector(tls, connector, Schemes::HttpAndHttps, Protocols::Http1);
-    Ok(Proxy {
-        client: Client::builder(TokioExecutor::new())
-            .retry_canceled_requests(false)
-            .build(Connector::new(connector)),
-    })
-}
-
-#[cfg(test)]
-fn native_connector() -> anyhow::Result<TlsConnector> {
-    use hyper_rustls::ConfigBuilderExt as _;
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_native_roots()?
-    .with_no_client_auth();
-    Ok(http_transport::tls_connector(
-        tls,
-        HttpConnector::new(),
-        Schemes::HttpAndHttps,
-        Protocols::Http1,
-    ))
+    Ok(Proxy::new(connector, renewal))
 }
 
 fn parse_bucket(setting: &str) -> anyhow::Result<Option<(&str, &str)>> {
@@ -621,7 +567,10 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
         config.identity_password_url.starts_with("https://"),
         "identity password URL must use HTTPS"
     );
-    let proxy = Arc::new(proxy(&std::fs::read(IDENTITY_CA)?)?);
+    let proxy = Arc::new(proxy(
+        &std::fs::read(IDENTITY_CA)?,
+        Duration::from_secs(config.upstream_connection_renewal_seconds),
+    )?);
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], LISTEN_PORT))).await?;
     let identity_password_url: Arc<str> = config.identity_password_url.into();
     let trusted_proxy_hops = config.trusted_proxy_hops;
@@ -697,6 +646,38 @@ mod tests {
             assert!(parse_bucket(setting).is_err(), "accepted {setting:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn web_settings_validate_connection_renewal() {
+        let mut settings = serde_json::json!({
+            "platform_domain": "example.test",
+            "bucket": "",
+            "identity_password_url": "https://identity.example.test",
+            "trusted_proxy_hops": 0,
+        });
+        let defaults: WebConfig = serde_json::from_value(settings.clone()).unwrap();
+        assert_eq!(defaults.upstream_connection_renewal_seconds, 3);
+        for seconds in [1, 4] {
+            settings["upstream_connection_renewal_seconds"] = seconds.into();
+            let config: WebConfig = serde_json::from_value(settings.clone()).unwrap();
+            assert_eq!(config.upstream_connection_renewal_seconds, seconds);
+        }
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(5),
+            serde_json::json!(2.5),
+            serde_json::json!("5"),
+            serde_json::json!(null),
+        ] {
+            settings["upstream_connection_renewal_seconds"] = invalid;
+            assert!(
+                serde_json::from_str::<WebConfig>(&settings.to_string()).is_err(),
+                "accepted renewal value {}",
+                settings["upstream_connection_renewal_seconds"]
+            );
+        }
     }
 
     fn row(digit: char) -> LiveRelease {
@@ -860,10 +841,11 @@ mod tests {
             "example.test".parse().unwrap(),
         );
         let web = Web { store: None };
-        let proxy = Proxy {
-            client: Client::builder(TokioExecutor::new())
-                .build(Connector::new(native_connector().unwrap())),
-        };
+        let proxy = proxy(
+            include_bytes!("fixtures/rollout-ca.pem"),
+            Duration::from_secs(3),
+        )
+        .unwrap();
         let (front, back) = tokio::io::duplex(4096);
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move {

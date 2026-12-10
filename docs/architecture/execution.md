@@ -1311,6 +1311,7 @@ An absent first beat fails through the normal silence budget.
 
 On SIGTERM or SIGINT, the host goes unready and keeps serving HTTP for the drain delay.
 At drain start, the host refuses new workload starts, schedule ticks, NATS deliveries, and lease recovery.
+Queue transactions that received permission to commit can finish before workload teardown. The host rolls back all other pending queue admissions.
 NATS keeps unadmitted events for redelivery. The host defers operator stops for resident workloads.
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
@@ -1322,12 +1323,17 @@ The process bounds plugin coordination, auxiliary task cleanup, telemetry flush,
 Cleanup timeout remains an error and can leave plugin cleanup incomplete.
 Upstream ingress stop ends the accept loop without gracefully retiring existing HTTP or HTTPS connections.
 It sends no stop-triggered HTTP/1 connection close or HTTP/2 GOAWAY.
-The platform edge closes each upstream connection after its response, so the next request selects a current Service endpoint.
+The platform edge reuses connections to the host, control, and identity for up to the configured renewal time.
+The default is three seconds from the dial. At that age, the edge stops assigning new requests to the connection. Requests already in progress can finish.
+An edge that dials just before the Service withdraws a draining host can still send requests until the connection reaches its renewal age.
+Endpoint withdrawal must reach every edge node early enough that withdrawal time plus renewal time fits within the host drain delay.
+The defaults allow two seconds for withdrawal.
+If a kept connection closes, the edge retries a request only if Hyper still holds the whole unsent request.
 
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
 The host sets one deadline for the drain delay, ingress shutdown, and native cleanup.
-The budget is `drain_bound_seconds` minus two seconds. The drain bound must be at least the drain delay plus ten seconds.
+The budget is `drain_bound_seconds` minus four seconds. The drain bound must be at least the drain delay plus 12 seconds.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
 The run store refuses a transition of the old generation with `lease-lost`.

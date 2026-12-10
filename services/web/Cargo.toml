@@ -37,7 +37,7 @@ tracing-opentelemetry.workspace = true
 [dev-dependencies]
 kube = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 tracing-subscriber.workspace = true
 wamn-digest.workspace = true
 

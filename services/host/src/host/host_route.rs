@@ -260,7 +260,8 @@ impl HostRouteDelivery {
                     .await
             },
             async |attachment, caller, request_id, payload| {
-                self.handle(workflow, workload, attachment, caller, request_id, payload)
+                // Only authorized platform routes pay for the larger dispatch future.
+                Box::pin(self.handle(workflow, workload, attachment, caller, request_id, payload))
                     .await
             },
         )
