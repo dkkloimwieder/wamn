@@ -255,8 +255,7 @@ A guest that sends `COMMIT` can commit part of the operation and bind another ca
 After a guest `COMMIT`, a later failure can reach the caller as an ordinary refusal while earlier writes stay committed.
 The platform team must revisit this trust decision before it runs application code from outside the team.
 
-The host keeps the transaction ID from its identity insert. The commit and rollback batches require that ID through `wamn_authority.current_identity()`.
-A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
+The commit and rollback batches do not test which transaction they end.
 The old identity applies only to its original transaction. History triggers and row policies refuse statements with no identity.
 
 Each query returns column names, a stream of rows, and a closing result.
@@ -344,15 +343,9 @@ Serialization and deadlock errors reach the caller without an automatic transact
 ### Guest session reset
 
 The host uses one round trip to end the guest transaction and reset the session.
-If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
-For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
-The reset restores authorization, role, settings, and the statement timeout.
-It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
-
-The same batch reads PostgreSQL's prepared statement list.
-The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
-If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
-If the reset or either condition fails, the host closes the connection.
+After `COMMIT` or `ROLLBACK`, the batch runs `RESET ALL` and sets the session statement timeout again.
+If the batch succeeds, the host returns the connection to the pool.
+If the reset fails, the host closes the connection.
 
 Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
 If the cache owner changes, the host clears a populated cache before guest SQL runs.

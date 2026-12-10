@@ -9,7 +9,7 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
-use super::identity::{check_transaction_sql, finish_guest_transaction};
+use super::identity::finish_guest_transaction;
 use super::query::interrupted_sql_error;
 use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
@@ -40,20 +40,14 @@ const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::pg_catalog.
      AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text AND result IS NULL \
      RETURNING idempotency_key";
 
-/// Check identity, finish the claim, and commit in one batch.
+/// Finish the claim and commit in one batch.
 pub(super) async fn commit_transaction(
     mut connection: ConnectionGuard,
-    xid: &str,
     finish: Option<&[String; 3]>,
     statement_timeout_ms: u32,
     execution: &InvocationExecution,
 ) -> Result<(), CommitFailure> {
-    let mut batch = check_transaction_sql(xid);
-    write!(
-        batch,
-        " SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
-    )
-    .expect("writing the statement timeout to String cannot fail");
+    let mut batch = format!("SET LOCAL statement_timeout = '{statement_timeout_ms}ms';");
     if let Some([operation, key, output]) = finish {
         write!(
             batch,
@@ -67,7 +61,7 @@ pub(super) async fn commit_transaction(
         .expect("writing write log completion to String cannot fail");
     }
     batch.push_str("COMMIT;");
-    let commit_statement = 3 + usize::from(finish.is_some());
+    let commit_statement = 2 + usize::from(finish.is_some());
     let mut statements_completed = 0;
     let result = execution
         .run(finish_guest_transaction(
@@ -79,8 +73,7 @@ pub(super) async fn commit_transaction(
         ))
         .await;
     match result {
-        Some(Ok(true)) => connection.repool(),
-        Some(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
+        Some(Ok(())) => connection.repool(),
         Some(Err(_)) if statements_completed >= commit_statement => {
             tracing::warn!("guest database session reset failed");
         }
@@ -88,9 +81,9 @@ pub(super) async fn commit_transaction(
             let database = error
                 .as_database_error()
                 .and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
-            // Until the identity check passes, the guest can have committed.
+            // An error before COMMIT completes aborts the transaction.
             let refused = database.is_some_and(|error| error.severity() == PgSeverity::Error);
-            return Err(if refused && statements_completed > 0 {
+            return Err(if refused {
                 CommitFailure::RolledBack(map_pg_error(&error))
             } else {
                 CommitFailure::Uncertain(map_pg_error(&error))

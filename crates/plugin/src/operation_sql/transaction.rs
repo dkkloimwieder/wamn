@@ -33,7 +33,6 @@ pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
 pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
     pub(super) finish: Mutex<Option<[String; 3]>>,
-    xid: String,
     statement_timeout_ms: u32,
     wal_position: Option<String>,
 }
@@ -41,7 +40,6 @@ pub(crate) struct Transaction {
 impl Transaction {
     pub(super) fn new(
         connection: ConnectionGuard,
-        xid: String,
         statement_timeout_ms: u32,
         wal_position: Option<String>,
     ) -> Self {
@@ -51,7 +49,6 @@ impl Transaction {
                 finished: false,
             })),
             finish: Mutex::new(None),
-            xid,
             statement_timeout_ms,
             wal_position,
         }
@@ -280,7 +277,7 @@ impl Transaction {
     /// # Errors
     ///
     /// Returns [`CommitFailure::Uncertain`] if the host cannot confirm the
-    /// transaction identity or the outcome of `COMMIT`.
+    /// outcome of `COMMIT`.
     pub(crate) async fn commit(
         &self,
         execution: Option<InvocationExecution>,
@@ -300,7 +297,6 @@ impl Transaction {
             .take();
         super::write_log::commit_transaction(
             connection,
-            &self.xid,
             finish.as_ref(),
             self.statement_timeout_ms,
             &execution,
@@ -312,8 +308,8 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// Returns an error and destroys the connection if the identity differs
-    /// or the host cannot roll back the transaction.
+    /// Returns an error and destroys the connection if the host cannot roll
+    /// back the transaction.
     /// Returns `Ok` if the connection was lost.
     pub(crate) async fn rollback(&self) -> Result<(), SqlError> {
         struct FinishRollback<'a>(&'a Mutex<TxnState>);
@@ -343,13 +339,10 @@ impl Transaction {
             }
         };
         let _finish = FinishRollback(&self.state);
-        let result = super::identity::rollback_guest_transaction(
-            connection,
-            &self.xid,
-            self.statement_timeout_ms,
-        )
-        .await
-        .map_err(|error| map_pg_error(&error));
+        let result =
+            super::identity::rollback_guest_transaction(connection, self.statement_timeout_ms)
+                .await
+                .map_err(|error| map_pg_error(&error));
         match result {
             Err(SqlError::ConnectionUnavailable) => Ok(()),
             finished => finished,

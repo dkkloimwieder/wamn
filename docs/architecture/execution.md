@@ -473,10 +473,9 @@ The platform trusts application code. The platform team reviews it.
 A guest that sends `COMMIT` can commit part of an operation and bind another caller for its own later statements.
 The platform team must revisit this trust decision before it runs application code from outside the team.
 
-The host tests the transaction ID in the commit or rollback batch.
-If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
-The host returns the connection to the pool if the reset succeeds and the prepared statement guard passes.
-For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
+The commit or rollback batch ends the transaction and resets the session in one round trip.
+It does not test which transaction it ends.
+The host returns the connection to the pool if the reset succeeds.
 
 For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
