@@ -1064,7 +1064,10 @@ The Gateway uses class `gke-l7-global-external-managed`. It selects `wamn-edge` 
 Its `networking.gke.io/certmap` annotation selects the `wamn-edge` Certificate Manager map.
 Its only listener uses HTTPS on port 443.
 The HTTPRoute sends requests to Service `wamn-edge` on port 80.
-The HealthCheckPolicy probes `/healthz` over HTTP on port 8080.
+The HealthCheckPolicy probes `/healthz` over HTTP on port 8081, the edge health port. [Health port](edge.md#health-port-connection-limit-and-pod-count)
+The GCP values file sets `edge.replicas: 3`, one edge pod for each of the three `platform` nodes. [Node pools for node roles](#node-pools-for-node-roles)
+An existing install keeps its own copy of the values in `platform-gcp.yaml`. Add `replicas: 3` under the `edge` key in that file.
+Then run `wamn platform deploy platform-gcp.yaml --only platform`.
 
 The GKE Gateway controller creates the load balancer resources and the health-check firewall rule.
 It generates prefixes and suffixes for resource names. Read the current names from these Gateway annotations.

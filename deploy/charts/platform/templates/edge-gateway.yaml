@@ -41,7 +41,7 @@ spec:
       type: HTTP
       httpHealthCheck:
         portSpecification: USE_FIXED_PORT
-        port: {{ include "wamn-platform.edgeContainerPort" . }}
+        port: {{ include "wamn-platform.edgeHealthPort" . }}
         requestPath: {{ include "wamn-platform.edgeHealthPath" . }}
   targetRef:
     group: ""

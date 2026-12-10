@@ -296,6 +296,10 @@ identity:
       memory: 512Mi
 edge:
   image: ""
+  # Edge pods. Each pod serves any request, so any count of 1 or more is correct.
+  replicas: 1
+  # Leave maxConnections out to use the wamn-web default of 1024 connections
+  # per pod. See docs/operations/edge.md.
   trustedProxyHops: 1
   upstreamConnectionRenewalSeconds: 3
   resources:

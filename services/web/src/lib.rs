@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument as _;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
@@ -31,7 +32,17 @@ use wamn_registry::{
 use upstream::Proxy;
 
 const LISTEN_PORT: u16 = 8080;
-const MAX_CONNECTIONS: usize = 256;
+// The probes have their own listener, so that they never wait in the listen
+// queue behind request connections.
+const HEALTH_PORT: u16 = 8081;
+const LISTEN_BACKLOG: u32 = 4096;
+/// The default of [`WebConfig::max_connections`]. An idle connection measured
+/// 18 KiB, and a proxied request adds its upstream connection, so 1024
+/// connections take about 40 MiB of the 128 MiB edge memory limit. The rest
+/// holds the route table and the refused connections of a burst.
+const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(1024).expect("the limit is not zero");
+// The kubelet readiness probe and the load balancer health check read this path.
+const HEALTH_PATH: &str = "/healthz";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
@@ -62,6 +73,14 @@ pub struct WebConfig {
         deserialize_with = "deserialize_upstream_renewal"
     )]
     pub upstream_connection_renewal_seconds: u64,
+    /// The most connections that the edge serves at once. It answers a request
+    /// on a connection over the limit with 503 at once and closes it.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: NonZeroUsize,
+}
+
+const fn default_max_connections() -> NonZeroUsize {
+    MAX_CONNECTIONS
 }
 
 const fn default_upstream_renewal() -> u64 {
@@ -345,9 +364,6 @@ async fn respond(
     trusted_proxy_hops: usize,
     request: hyper::Request<hyper::body::Incoming>,
 ) -> anyhow::Result<Response<ProxyBody>> {
-    if request.uri().path() == "/healthz" {
-        return Ok(boxed(empty(StatusCode::OK)));
-    }
     let host = request
         .headers()
         .get(HOST)
@@ -558,72 +574,81 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
                 .build()?,
         )),
     };
-    let web = Arc::new(Web { store });
-    let releases = Arc::new(Releases::new(
-        KubernetesApi::in_cluster()?,
-        config.platform_domain,
-    ));
+    let web = Web { store };
+    let releases = Releases::new(KubernetesApi::in_cluster()?, config.platform_domain);
     ensure!(
         config.identity_password_url.starts_with("https://"),
         "identity password URL must use HTTPS"
     );
-    let proxy = Arc::new(proxy(
+    let proxy = proxy(
         &std::fs::read(IDENTITY_CA)?,
         Duration::from_secs(config.upstream_connection_renewal_seconds),
-    )?);
-    let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], LISTEN_PORT))).await?;
-    let identity_password_url: Arc<str> = config.identity_password_url.into();
-    let trusted_proxy_hops = config.trusted_proxy_hops;
-    let mut tasks = tokio::task::JoinSet::new();
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let routes = releases.watch();
+    )?;
+    let listener = listen(SocketAddr::from(([0, 0, 0, 0], LISTEN_PORT)))?;
+    let health = listen(SocketAddr::from(([0, 0, 0, 0], HEALTH_PORT)))?;
+    let front = Arc::new(Front {
+        web,
+        releases,
+        proxy,
+        identity_password_url: config.identity_password_url,
+        trusted_proxy_hops: config.trusted_proxy_hops,
+    });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::pin!(routes);
+    let shutdown = async move {
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal,
+            _ = terminate.recv() => Ok(()),
+        }
+    };
+    run(listener, health, front, config.max_connections, shutdown).await
+}
+
+/// The shared state of every request.
+struct Front {
+    web: Web,
+    releases: Releases,
+    proxy: Proxy,
+    identity_password_url: String,
+    trusted_proxy_hops: usize,
+}
+
+/// Listen with a queue for a burst of new connections. Tokio listens with 128,
+/// and a full queue drops new connections, health probes too. The kernel caps
+/// the queue at `net.core.somaxconn`, 4096 by default.
+fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(LISTEN_BACKLOG)
+}
+
+/// Serve the connections of `listener` and the probes of `health` until
+/// `shutdown` ends.
+async fn run(
+    listener: TcpListener,
+    health: TcpListener,
+    front: Arc<Front>,
+    max_connections: NonZeroUsize,
+    shutdown: impl Future<Output = std::io::Result<()>>,
+) -> anyhow::Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    // The probes have their own task, so that no accept error or burst of the
+    // request listener stops them.
+    tasks.spawn(serve_probes(health));
+    let permits = Arc::new(Semaphore::new(max_connections.get()));
+    let routes = front.releases.watch();
+    tokio::pin!(routes, shutdown);
     loop {
         tokio::select! {
             () = &mut routes => unreachable!("Route watches run until shutdown"),
-            signal = tokio::signal::ctrl_c() => { signal?; break; }
-            _ = terminate.recv() => break,
+            signal = &mut shutdown => { signal?; break; }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            (accepted, permit) = async {
-                let permit = Arc::clone(&permits).acquire_owned().await
-                    .expect("the connection limit stays open while the server runs");
-                (listener.accept().await, permit)
-            } => {
-                let (stream, peer) = match accepted {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not accept web connection");
-                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-                        continue;
-                    }
-                };
-                let identity_password_url = Arc::clone(&identity_password_url);
-                let (web, releases, proxy) = (Arc::clone(&web), Arc::clone(&releases), Arc::clone(&proxy));
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-                        let identity_password_url = Arc::clone(&identity_password_url);
-                        let (web, releases, proxy) = (Arc::clone(&web), Arc::clone(&releases), Arc::clone(&proxy));
-                        async move {
-                            let mut response = match respond(&web, &releases, &proxy, &identity_password_url, peer.ip(), trusted_proxy_hops, request).await {
-                                Ok(response) => response,
-                                Err(error) => {
-                                    tracing::warn!(%error, "edge request failed");
-                                    boxed(empty(StatusCode::BAD_GATEWAY))
-                                }
-                            };
-                            response_headers(response.headers_mut());
-                            Ok::<_, Infallible>(response)
-                        }
-                    });
-                    if let Err(error) = hyper::server::conn::http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
-                        .serve_connection(TokioIo::new(stream), service).await {
-                        tracing::debug!(%error, "web connection closed");
-                    }
-                });
+            accepted = listener.accept() => {
+                let Some((stream, peer)) = connection(accepted).await else { continue };
+                // Accept over the limit too, and refuse at once: a request never waits in the
+                // listen queue.
+                let permit = Arc::clone(&permits).try_acquire_owned().ok();
+                tasks.spawn(serve_connection(stream, peer.ip(), Arc::clone(&front), permit));
             }
         }
     }
@@ -631,10 +656,106 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Return an accepted connection, or wait a moment after an accept error.
+async fn connection<T>(accepted: std::io::Result<T>) -> Option<T> {
+    match accepted {
+        Ok(connection) => Some(connection),
+        Err(error) => {
+            tracing::warn!(%error, "could not accept web connection");
+            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+            None
+        }
+    }
+}
+
+/// Accept the probe connections of `listener` until the task ends.
+async fn serve_probes(listener: TcpListener) {
+    let mut probes = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = probes.join_next(), if !probes.is_empty() => {}
+            accepted = listener.accept() => {
+                if let Some((stream, _)) = connection(accepted).await {
+                    probes.spawn(serve_health(stream));
+                }
+            }
+        }
+    }
+}
+
+/// Answer the health path with 200 and every other path with 404.
+async fn serve_health(stream: tokio::net::TcpStream) {
+    let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| {
+        let status = if request.uri().path() == HEALTH_PATH {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        std::future::ready(Ok::<_, Infallible>(empty(status)))
+    });
+    if let Err(error) = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        tracing::debug!(%error, "health connection closed");
+    }
+}
+
+/// Serve one connection. Without a permit, refuse each request with 503 and
+/// close the connection.
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    peer: IpAddr,
+    front: Arc<Front>,
+    permit: Option<OwnedSemaphorePermit>,
+) {
+    let admitted = permit.is_some();
+    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+        let front = Arc::clone(&front);
+        async move {
+            let mut response = if admitted {
+                match respond(
+                    &front.web,
+                    &front.releases,
+                    &front.proxy,
+                    &front.identity_password_url,
+                    peer,
+                    front.trusted_proxy_hops,
+                    request,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        tracing::warn!(%error, "edge request failed");
+                        boxed(empty(StatusCode::BAD_GATEWAY))
+                    }
+                }
+            } else {
+                boxed(empty(StatusCode::SERVICE_UNAVAILABLE))
+            };
+            response_headers(response.headers_mut());
+            Ok::<_, Infallible>(response)
+        }
+    });
+    if let Err(error) = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .keep_alive(admitted)
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        tracing::debug!(%error, "web connection closed");
+    }
+    drop(permit);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::Empty;
     use object_store::memory::InMemory;
 
     #[test]
@@ -833,74 +954,243 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn health_stays_available_while_routes_wait_for_discovery() {
-        let releases = Releases::new(
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_answers_and_routes_refuse_while_routes_wait_for_discovery() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        // No Kubernetes API answers, so the route table never finishes loading.
+        let api =
             KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
-                .unwrap(),
-            "example.test".parse().unwrap(),
-        );
-        let web = Web { store: None };
-        let proxy = proxy(
-            include_bytes!("fixtures/rollout-ca.pem"),
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        let (front, back) = tokio::io::duplex(4096);
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move {
-            let service = service_fn(|request| async {
-                Ok::<_, Infallible>(
-                    respond(
-                        &web,
-                        &releases,
-                        &proxy,
-                        "https://localhost",
-                        std::net::Ipv4Addr::LOCALHOST.into(),
-                        0,
-                        request,
-                    )
-                    .await
-                    .unwrap(),
-                )
-            });
-            hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(back), service)
-                .await
                 .unwrap();
+        let front = Arc::new(Front {
+            web: Web { store: None },
+            releases: Releases::new(api, "example.test".parse().unwrap()),
+            proxy: proxy(
+                include_bytes!("fixtures/rollout-ca.pem"),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            identity_password_url: "https://localhost".into(),
+            trusted_proxy_hops: 0,
         });
+        let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let health = listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let (address, health_address) =
+            (listener.local_addr().unwrap(), health.local_addr().unwrap());
+        let edge = tokio::spawn(run(
+            listener,
+            health,
+            front,
+            MAX_CONNECTIONS,
+            std::future::pending(),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (mut client, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(front))
+            let probe = tokio::task::spawn_blocking(move || probe(health_address));
+            assert_eq!(probe.await.unwrap().unwrap(), 200);
+            for (host, path) in [
+                ("dev.acme.example.test", "/config.json"),
+                ("acme.example.test", "/shop/stock/api/health"),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                tokio::io::BufReader::new(stream)
+                    .read_line(&mut line)
                     .await
                     .unwrap();
-            tasks.spawn(async move { connection.await.unwrap() });
-            for (host, path, status) in [
-                ("dev.acme.example.test", "/healthz", StatusCode::OK),
-                (
-                    "dev.acme.example.test",
-                    "/config.json",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ),
-                (
-                    "acme.example.test",
-                    "/shop/stock/api/health",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ),
-            ] {
-                let request = hyper::Request::builder()
-                    .uri(path)
-                    .header(HOST, host)
-                    .body(Empty::<Bytes>::new())
-                    .unwrap();
-                let response = client.send_request(request).await.unwrap();
-                assert_eq!(response.status(), status);
-                response.into_body().collect().await.unwrap();
+                assert_eq!(line.split(' ').nth(1), Some("503"), "{path}");
             }
         })
         .await
         .expect("answer health and route requests before discovery");
-        tasks.shutdown().await;
+        edge.abort();
+    }
+
+    /// Serve empty Namespace and Service lists and hold every watch open, so
+    /// that the route table is ready and every route is missing.
+    async fn empty_cluster() -> KubernetesApi {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(
+                    |request: hyper::Request<hyper::body::Incoming>| async move {
+                        if request
+                            .uri()
+                            .query()
+                            .unwrap_or_default()
+                            .contains("watch=true")
+                        {
+                            std::future::pending::<()>().await;
+                        }
+                        let list = r#"{"metadata":{"resourceVersion":"1"},"items":[]}"#;
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                            list.as_bytes(),
+                        ))))
+                    },
+                );
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service),
+                );
+            }
+        });
+        KubernetesApi::from_config(kube::Config::new(
+            format!("http://{address}").parse().unwrap(),
+        ))
+        .unwrap()
+    }
+
+    /// Send one GET on a new connection from a blocking thread, as the kubelet
+    /// probe does, and return its status within one second.
+    fn probe(address: SocketAddr) -> std::io::Result<u16> {
+        use std::io::{BufRead as _, Write as _};
+        let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stream.write_all(format!("GET {HEALTH_PATH} HTTP/1.1\r\nHost: edge\r\n\r\n").as_bytes())?;
+        let mut line = String::new();
+        std::io::BufReader::new(stream).read_line(&mut line)?;
+        Ok(line
+            .split(' ')
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .unwrap_or_default())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_the_connection_limit_health_answers_and_requests_are_refused_at_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        const LIMIT: usize = 256;
+        const LOAD: usize = 2000;
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: dev.acme.example.test\r\n\r\n";
+
+        // Run the edge on its own runtime with the 4 workers of a platform node,
+        // as its own process does.
+        let api = empty_cluster().await;
+        let (bound, address) = std::sync::mpsc::channel();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        let edge = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let front = Arc::new(Front {
+                    web: Web { store: None },
+                    releases: Releases::new(api, "example.test".parse().unwrap()),
+                    proxy: proxy(
+                        include_bytes!("fixtures/rollout-ca.pem"),
+                        Duration::from_secs(3),
+                    )
+                    .unwrap(),
+                    identity_password_url: "https://localhost".into(),
+                    trusted_proxy_hops: 0,
+                });
+                let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+                let health = listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+                bound
+                    .send((listener.local_addr().unwrap(), health.local_addr().unwrap()))
+                    .unwrap();
+                let limit = NonZeroUsize::new(LIMIT).unwrap();
+                let shutdown = async { stopped.await.ok().map_or(Ok(()), Ok) };
+                run(listener, health, front, limit, shutdown).await
+            })
+        });
+        let (address, health) = address.recv().unwrap();
+        let status = |line: &str| line.split(' ').nth(1).map(str::to_owned);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                stream.write_all(REQUEST).await.unwrap();
+                let mut line = String::new();
+                tokio::io::BufReader::new(stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                if status(&line).as_deref() == Some("404") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("load the empty route table");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let prober = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                let mut slowest = Duration::ZERO;
+                while !stop.load(Ordering::Relaxed) {
+                    let start = std::time::Instant::now();
+                    assert_eq!(probe(health).expect("health answer"), 200);
+                    slowest = slowest.max(start.elapsed());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                slowest
+            }
+        });
+        let (answers, mut answered) = tokio::sync::mpsc::unbounded_channel();
+        let (release, held) = tokio::sync::watch::channel(());
+        let mut load = tokio::task::JoinSet::new();
+        for _ in 0..LOAD {
+            let (answers, mut held) = (answers.clone(), held.clone());
+            load.spawn(async move {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                stream.write_all(REQUEST).await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                answers.send(status(&line)).unwrap();
+                // Keep a served connection open, so that it keeps its place in the limit.
+                held.changed().await.ok();
+            });
+        }
+        let mut served = 0;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for _ in 0..LOAD {
+                match answered.recv().await.unwrap().as_deref() {
+                    Some("404") => served += 1,
+                    Some("503") => {}
+                    other => panic!("unexpected answer {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("answer every request within 30 seconds");
+        // Every served connection is still open: probe the health path at the limit.
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            assert_eq!(
+                tokio::task::spawn_blocking(move || probe(health))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                200
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "health took {:?}",
+                start.elapsed()
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        let slowest = prober.join().unwrap();
+        assert!(
+            slowest < Duration::from_millis(100),
+            "health took {slowest:?}"
+        );
+        assert!(
+            (1..=LIMIT).contains(&served),
+            "served {served} with the limit {LIMIT}"
+        );
+        release.send(()).unwrap();
+        load.join_all().await;
+        shutdown.send(()).unwrap();
+        edge.join().unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -946,12 +1236,18 @@ mod tests {
             ("/clients/other/file", StatusCode::NOT_FOUND),
         ] {
             assert_eq!(
-                web.answer(&row, path, &Method::GET, &domain).await.unwrap().status(),
+                web.answer(&row, path, &Method::GET, &domain)
+                    .await
+                    .unwrap()
+                    .status(),
                 status
             );
         }
         assert_eq!(
-            web.answer(&row, "/", &Method::POST, &domain).await.unwrap().status(),
+            web.answer(&row, "/", &Method::POST, &domain)
+                .await
+                .unwrap()
+                .status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
     }

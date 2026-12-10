@@ -7,7 +7,20 @@ metadata:
     app.kubernetes.io/name: wamn-edge
     app.kubernetes.io/instance: wamn-edge
 spec:
-  replicas: 1
+  replicas: {{ .Values.edge.replicas }}
+  # The spread allows no second pod on a node while a node has none. With more
+  # than one pod, a rollout removes a pod before it adds one, so the new pod
+  # takes the free node. One pod keeps a surge rollout without a gap.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+    {{- if gt (int .Values.edge.replicas) 1 }}
+      maxSurge: 0
+      maxUnavailable: 1
+    {{- else }}
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: wamn-edge
@@ -28,6 +41,18 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: wamn-edge
+      # Spread the edge pods evenly over the nodes that they can use, one for
+      # each node when the pod count equals the node count. Tainted database
+      # and host nodes are not counted.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: wamn-edge
+              app.kubernetes.io/instance: wamn-edge
       containers:
         - name: web
           securityContext:
@@ -62,10 +87,12 @@ spec:
           ports:
             - name: http
               containerPort: {{ include "wamn-platform.edgeContainerPort" . }}
+            - name: health
+              containerPort: {{ include "wamn-platform.edgeHealthPort" . }}
           readinessProbe:
             httpGet:
               path: {{ include "wamn-platform.edgeHealthPath" . }}
-              port: http
+              port: health
           volumeMounts:
             - name: config
               mountPath: /etc/wamn-edge/web.json
