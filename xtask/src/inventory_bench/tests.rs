@@ -55,6 +55,22 @@ fn config_uses_the_documented_defaults() {
 }
 
 #[test]
+fn every_bench_configuration_file_is_valid() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../apps/wamn_inventory/bench");
+    for entry in std::fs::read_dir(folder).expect("read the bench folder") {
+        let path = entry.expect("read a bench folder entry").path();
+        let yaml = std::fs::read_to_string(&path).expect("read a bench configuration");
+        assert!(config::parse(&yaml).is_ok(), "{} must be valid", path.display());
+    }
+}
+
+#[test]
+fn a_key_missing_from_the_mix_has_weight_zero() {
+    let (config, _) = config::parse("mix: {current_read: 7}").expect("a mix with reads only is valid");
+    assert_eq!(config::weights(&config.mix), [0, 0, 0, 7]);
+}
+
+#[test]
 fn config_counts_partial_steps_toward_the_limit_across_bursts() {
     config::parse("bursts: [4999000ms, 5000100ms]\nstep: 1s")
         .expect("10000 steps fit the limit");

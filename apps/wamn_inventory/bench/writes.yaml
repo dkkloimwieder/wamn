@@ -1,0 +1,20 @@
+bursts: [180s, 540s, 900s, 1800s]
+cooldown: 30s
+step: 30s
+workers:
+  start: 1
+  multiply: 2
+  maximum: 512
+clients: 8
+mix:
+  move: 3
+  adjust: 3
+  status: 1
+break:
+  error_share: 0.01
+  throughput_gain: 0.05
+  p95: 2s
+  consecutive_steps: 2
+  minimum_replies: 20
+adjust:
+  targets: ["1000", "1001"]

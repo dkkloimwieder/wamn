@@ -39,17 +39,18 @@ pub(super) struct Workers {
     pub maximum: usize,
 }
 
+/// A missing `mix` uses the default weights. A key missing from a given `mix` has weight zero.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Mix {
     #[serde(rename = "move")]
-    #[serde(deserialize_with = "field::move_stock")]
+    #[serde(default, deserialize_with = "field::move_stock")]
     pub move_stock: u16,
-    #[serde(deserialize_with = "field::adjust_weight")]
+    #[serde(default, deserialize_with = "field::adjust_weight")]
     pub adjust: u16,
-    #[serde(deserialize_with = "field::status")]
+    #[serde(default, deserialize_with = "field::status")]
     pub status: u16,
-    #[serde(deserialize_with = "field::current_read")]
+    #[serde(default, deserialize_with = "field::current_read")]
     pub current_read: u16,
 }
 
