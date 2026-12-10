@@ -169,7 +169,7 @@ rules:
     resourceNames: {{ . | toJson }}
     verbs: [get, patch, delete]
   # Only for the move to WorkloadDaemonSet: the first upgrade deletes the old WorkloadDeployment,
-  # and a rollback of that upgrade creates it again. Bead wamn-xo1dv follow-up removes these rules.
+  # and a rollback of that upgrade creates it again. Bead wamn-il8am removes these rules.
   - apiGroups: [runtime.wasmcloud.dev]
     resources: [workloaddeployments]
     verbs: [create, list, watch]

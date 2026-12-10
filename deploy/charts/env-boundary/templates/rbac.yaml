@@ -33,7 +33,7 @@ rules:
   - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: {{ $manage }}}
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddaemonsets], verbs: {{ $manage }}}
   # Only for the move to WorkloadDaemonSet: the first upgrade deletes the old WorkloadDeployment,
-  # and a rollback of that upgrade creates it again. Bead wamn-xo1dv follow-up removes this rule.
+  # and a rollback of that upgrade creates it again. Bead wamn-il8am removes this rule.
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: {{ $manage }}}
   - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list]}
 ---

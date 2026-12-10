@@ -12,7 +12,7 @@ spec:
     count/services: {{ $quota.services | int64 | quote }}
     count/clusters.postgresql.cnpg.io: {{ $quota.clusters | int64 | quote }}
     count/workloaddaemonsets.runtime.wasmcloud.dev: {{ $quota.workload_deployments | int64 | quote }}
-    # Only until releases move to WorkloadDaemonSet (bead wamn-xo1dv follow-up).
+    # Only until releases move to WorkloadDaemonSet (bead wamn-il8am).
     count/workloaddeployments.runtime.wasmcloud.dev: {{ $quota.workload_deployments | int64 | quote }}
     requests.storage: {{ $quota.storage_bytes | int64 | quote }}
     requests.cpu: {{ printf "%dm" (int64 $quota.cpu_millicores) | quote }}

@@ -111,7 +111,7 @@ wamn deploy --env env.yaml --app <app> --release <digest>
 
 The first deploy replaces the WorkloadDeployment with a WorkloadDaemonSet. The application can have no instance for a short time during that deploy.
 If that deploy fails, Helm rolls back to the WorkloadDeployment. So the worker and the project operation account keep their rights on WorkloadDeployments.
-The project admission policy checks WorkloadDeployments, and the environment quota counts them. These rights and checks exist only for the move. Bead wamn-xo1dv follow-up removes them.
+The project admission policy checks WorkloadDeployments, and the environment quota counts them. These rights and checks exist only for the move. Bead wamn-il8am removes them.
 If the readiness check fails after Helm reports success, the worker rolls back and Helm restores the WorkloadDeployment. The worker then reports the rollback as failed, because the restored release has no WorkloadDaemonSet to check.
 
 ## Local platform
