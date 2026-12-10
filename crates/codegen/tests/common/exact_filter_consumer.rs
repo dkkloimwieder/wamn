@@ -19,35 +19,65 @@ pub mod postgres_statements {
             sql: &str,
             params: Vec<SqlValue>,
         ) -> Result<Rows, StatementError> {
-            use crate::database_values::{PgParam, columns_of, decode_row};
-            use sqlx::{Executor as _, SqlSafeStr as _, Statement as _};
+            use crate::database_values::{columns_of, decode_row, guest_params};
+            use tokio_postgres::types::ToSql;
 
-            let url = std::env::var("DATABASE_URL").expect("read-only test database URL");
-            let mut connection = wamn_postgres::connect(&url)
-                .await
-                .expect("connect to test database");
-            let statement = connection
-                .prepare(sqlx::AssertSqlSafe(sql).into_sql_str())
-                .await
-                .expect("prepare generated query");
-            let mut query = statement.query();
-            for (index, parameter) in params.iter().enumerate() {
-                PgParam::prepared(parameter, &statement, index)
-                    .bind_to(&mut query, index)
-                    .expect("bind generated parameter");
-            }
+            let client = connect().await;
+            let statement = client.prepare(sql).await.expect("prepare generated query");
+            // The host's encoding of each guest value.
+            let params = guest_params(&params).collect::<Vec<_>>();
+            let arguments = params
+                .iter()
+                .map(|param| param as &(dyn ToSql + Sync))
+                .collect::<Vec<_>>();
             Ok(Rows {
                 columns: columns_of(&statement),
-                rows: query
-                    .fetch_all(&mut connection)
+                rows: client
+                    .query(&statement, &arguments)
                     .await
                     .expect("run generated SQL")
                     .iter()
-                    .map(decode_row)
+                    .map(|row| decode_row(row, None))
                     .collect::<Result<_, _>>()
                     .expect("decode query rows"),
             })
         }
+    }
+
+    /// Open a guest driver connection that verifies the test server.
+    async fn connect() -> tokio_postgres::Client {
+        use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+
+        let mut url =
+            url::Url::parse(&std::env::var("DATABASE_URL").expect("read-only test database URL"))
+                .expect("parse the test database URL");
+        let root = url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "sslrootcert").then(|| value.into_owned()))
+            .expect("the test database URL names its root certificate");
+        // tokio-postgres reads no root certificate parameter, and rustls verifies the host.
+        url.set_query(Some("sslmode=require"));
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(root).expect("read the root certificate") {
+            roots
+                .add(cert.expect("parse the root certificate"))
+                .expect("trust the root certificate");
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let config: tokio_postgres::Config =
+            url.as_str().parse().expect("read the test database URL");
+        let (client, connection) = config
+            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
+            .await
+            .expect("connect to test database");
+        drop(tokio::spawn(connection));
+        client
     }
 }
 

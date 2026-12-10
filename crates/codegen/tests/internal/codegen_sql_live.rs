@@ -156,11 +156,17 @@ fn compile_exact_filter_consumer(
             include_str!("../common/exact_filter_consumer.rs"),
         ),
     )?;
+    // Only the native builds of bytes, url (serde) and rustls (logging) have these features.
     let (libraries, dependencies) = super::sql_layout_tests::guest_artifacts(&[
+        ("bytes", Some("serde")),
         ("chrono", Some("serde")),
+        ("rustls", Some("logging")),
         ("serde_json", Some("alloc")),
         ("sqlx", None),
         ("tokio", Some("macros")),
+        ("tokio_postgres", Some("with-serde_json-1")),
+        ("tokio_postgres_rustls", None),
+        ("url", Some("serde")),
         ("uuid", Some("v4")),
         ("wamn_guest", None),
         ("wamn_postgres", None),

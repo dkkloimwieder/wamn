@@ -116,13 +116,14 @@ impl ProjectPools {
                 statements,
                 wait,
             } => {
-                tokio::time::timeout(*wait, async {
+                // Boxed: the budget loops would add their state to every checkout future.
+                Box::pin(tokio::time::timeout(*wait, async {
                     Ok(if guest_statement {
                         CheckedOut::Guest(budget.acquire_guest(statements).await?)
                     } else {
                         CheckedOut::Sqlx(budget.acquire_read(statements).await?)
                     })
-                })
+                }))
                 .await?
             }
         }
