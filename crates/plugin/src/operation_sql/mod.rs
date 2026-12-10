@@ -10,6 +10,8 @@ mod write_log;
 #[cfg(test)]
 mod read_position_tests;
 #[cfg(test)]
+mod setup_batch_tests;
+#[cfg(test)]
 mod test_pool;
 
 use std::fmt;
@@ -24,6 +26,7 @@ pub use native::{
     administration_transaction, executor_write, prepare_administration,
     run_administration_transaction,
 };
+use transaction::Setup;
 pub(crate) use transaction::{NumberSequenceLock, Transaction};
 use values::checkout_pg_error;
 pub(super) use wamn_engine::operation::logged::Claim;
@@ -127,12 +130,28 @@ async fn begin_on_connection(
     if let Some(run) = causation {
         bound.append_statement(identity::causation_sql(&run));
     }
-    let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
-    let (xid, wal_position, claimed) = bound
-        .bind_guest(connection.connection(), identity, claim)
-        .await?;
+    let Some((request, started)) = claim else {
+        // The first statement sends the setup batch with it.
+        let begin = bound.hold_guest(connection.connection(), identity, None);
+        return Ok((
+            Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
+            false,
+        ));
+    };
+    let begin = bound.hold_guest(
+        connection.connection(),
+        identity,
+        Some(write_log::claim_sql(request)),
+    );
+    let answer = begin.bind(connection.connection(), Some(started)).await?;
+    let claimed = answer.returned_row;
     Ok((
-        Transaction::new(connection, xid, statement_timeout_ms, wal_position),
+        Transaction::new(
+            connection,
+            Setup::Answered(answer),
+            statement_timeout_ms,
+            read,
+        ),
         claimed,
     ))
 }

@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
 use sqlx::Statement as _;
-use tokio_postgres::SimpleQueryMessage;
+use tokio_postgres::{SimpleQueryMessage, SimpleQueryStream};
 use tracing::Instrument as _;
 
 use wamn_event::Causation;
@@ -100,11 +100,33 @@ pub(super) async fn rollback_guest_transaction(
 /// Settle the transaction and return whether the reset session can be reused.
 pub(super) async fn finish_guest_transaction(
     connection: &mut GuestSession,
-    mut batch: String,
+    batch: String,
     statement_timeout_ms: u32,
     statements_completed: &mut usize,
     completion: tracing::Span,
 ) -> Result<bool, GuestFinishError> {
+    async {
+        send_finish(connection, batch, statement_timeout_ms)
+            .await?
+            .answer(statements_completed)
+            .await
+    }
+    .instrument(completion)
+    .await
+}
+
+/// A sent finish batch and the statement count that the host expects after it.
+pub(super) struct SentFinish {
+    results: SimpleQueryStream,
+    cached: usize,
+}
+
+/// Queue the finish batch with the session reset. Waits for nothing.
+pub(super) async fn send_finish(
+    connection: &GuestSession,
+    mut batch: String,
+    statement_timeout_ms: u32,
+) -> Result<SentFinish, GuestFinishError> {
     write!(
         batch,
         "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL; \
@@ -116,9 +138,19 @@ pub(super) async fn finish_guest_transaction(
         "SELECT count(*) FILTER (WHERE from_sql) = 0, count(*) FILTER (WHERE NOT from_sql) \
          FROM pg_catalog.pg_prepared_statements;",
     );
-    let cached = connection.cached_statements_size();
-    async {
-        let mut results = std::pin::pin!(connection.client().simple_query_raw(&batch).await?);
+    Ok(SentFinish {
+        results: connection.client().simple_query_raw(&batch).await?,
+        cached: connection.cached_statements_size(),
+    })
+}
+
+impl SentFinish {
+    /// Read the answer and return whether the reset session can be reused.
+    pub(super) async fn answer(
+        self,
+        statements_completed: &mut usize,
+    ) -> Result<bool, GuestFinishError> {
+        let mut results = std::pin::pin!(self.results);
         let mut guard = None;
         while let Some(result) = results.try_next().await? {
             match result {
@@ -131,10 +163,8 @@ pub(super) async fn finish_guest_transaction(
         let protocol_count = guard
             .try_get(1)?
             .and_then(|text| text.parse::<usize>().ok());
-        Ok(guard.try_get(0)? == Some("t") && protocol_count == Some(cached))
+        Ok(guard.try_get(0)? == Some("t") && protocol_count == Some(self.cached))
     }
-    .instrument(completion)
-    .await
 }
 
 #[derive(Debug)]

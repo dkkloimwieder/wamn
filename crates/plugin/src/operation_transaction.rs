@@ -37,6 +37,13 @@ impl std::fmt::Display for PgCommitFailure {
 
 impl std::error::Error for PgCommitFailure {}
 
+fn commit_failure(failure: CommitFailure) -> PgCommitFailure {
+    match failure {
+        CommitFailure::RolledBack(error) => PgCommitFailure::RolledBack(into_guest_error(error)),
+        CommitFailure::Uncertain(error) => PgCommitFailure::Uncertain(into_guest_error(error)),
+    }
+}
+
 impl OperationTransaction {
     pub(super) fn finish_opaque(&self, operation: &CanonicalName, key: &str, result: String) {
         if !self.known_result {
@@ -52,17 +59,18 @@ impl OperationTransaction {
         &self,
         execution: Option<InvocationExecution>,
     ) -> Result<(), PgCommitFailure> {
+        self.session.commit(execution).await.map_err(commit_failure)
+    }
+
+    /// Finish a read. A read-only transaction returns before the commit answer.
+    pub(super) async fn finish_read(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), PgCommitFailure> {
         self.session
-            .commit(execution)
+            .finish_read(execution)
             .await
-            .map_err(|failure| match failure {
-                CommitFailure::RolledBack(error) => {
-                    PgCommitFailure::RolledBack(into_guest_error(error))
-                }
-                CommitFailure::Uncertain(error) => {
-                    PgCommitFailure::Uncertain(into_guest_error(error))
-                }
-            })
+            .map_err(commit_failure)
     }
 
     pub async fn rollback(&self) -> Result<(), PgError> {

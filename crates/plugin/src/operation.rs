@@ -374,7 +374,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         let trace = accessor.with(|mut access| invocation_trace(&mut access.get()));
         if let Some(transaction) = open.transaction()
             && let Err(failure) = trace
-                .run(transaction.commit(open.postgres.scopes.execution(open.scope())))
+                .run(transaction.finish_read(open.postgres.scopes.execution(open.scope())))
                 .await
         {
             return Ok(Err(match failure {

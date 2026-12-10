@@ -353,10 +353,11 @@ The same batch reads PostgreSQL's prepared statement list.
 The list must contain no SQL-created statements. The protocol statement count must match the host's count.
 If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
 If the reset or either condition fails, the host closes the connection.
+For a guest read, `finish-read` sends the commit and reset batch and replies at once.
+The connection goes back to the pool only after a good answer. Otherwise the host closes it and logs a warning.
 
 Apps share the project pool. Each connection records the app and search path that own its prepared statements.
-If either value changes, the host clears the cache before it runs app SQL.
-A clear adds one round trip.
+If either value changes, `authorize` clears the cache. The close messages go ahead of the next statement, and the host waits for none of them.
 Changing `written_join_order` adds no round trip. A generic plan is a plan that PostgreSQL can reuse with different parameter values.
 A cached generic plan keeps its previous join order until PostgreSQL plans the statement again.
 
@@ -463,10 +464,15 @@ Dropping the store rolls back an unfinished transaction and clears its authority
 
 A read calls `authorize` with the caller handle and sealed operation ID.
 The host makes sure of the caller and its grant.
-It captures `pg_current_wal_lsn()::text` before the operation snapshot in the same setup batch.
+It checks out a connection, holds the setup batch, and sends nothing.
+The first guest statement sends the setup batch and the statement together, and the host waits once for both.
+A setup batch error is the result of that statement.
+The batch captures `pg_current_wal_lsn()::text` before the operation snapshot.
 It opens the read transaction and claims no write-log key.
-`wal-position` returns the saved value without a database call.
-`finish-read` commits the transaction and records its delivery outcome.
+A read that sends no statement sends nothing and opens no transaction.
+After the first statement, `wal-position` returns the saved value without a database call.
+Before it, `wal-position` sends the setup batch alone.
+`finish-read` sends the commit and records its delivery outcome. It replies before the commit answer arrives.
 A read writes no causation message.
 `invoke-write` on a read operation returns `reads-claim-nothing`.
 
@@ -1023,11 +1029,15 @@ Checkout pings a connection only after more than one second idle in the pool.
 If the ping fails, the pool replaces the connection.
 Within the idle threshold, the first statement on a dead connection fails.
 When a guest connection returns after a credential change or during a drain, it closes at once.
-The guest client differs from SQLx in three trips inside the driver. The app-visible trips and their order stay the same.
+The guest client differs from SQLx in three trips inside the driver.
 It omits the Sync after a release and the column-origin lookup on a first read.
 For a type that is not built in, it prepares and runs a type lookup per type, where SQLx used one batch. Each connection caches the result.
 
-A guest read waits for setup, sends its statements, then waits for commit and reset.
+A guest read sends nothing at `authorize`.
+The host sends its first statement right behind the setup batch, and it waits once for both answers.
+For a statement that the connection has not prepared, the prepare goes with the setup batch, and the statement takes a second trip.
+`finish-read` sends the commit and reset and replies at once. So a read by id with a cached statement waits for one trip.
+A guest transaction without a claim that is not a read uses the same setup order, and it waits for its commit.
 A logged guest write waits for setup and its claim in one batch before it sends any app statement.
 After the last statement, the host waits for a batch that commits and resets the session.
 

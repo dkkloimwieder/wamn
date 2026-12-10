@@ -38,9 +38,9 @@ pub use sql_error::{
 
 mod transaction_identity;
 pub use transaction_identity::{
-    BoundIdentity, SessionIdentity, TransactionIdentity, bind_transaction_identity,
-    grant_identity_surface_sql, prepare_identity, record_history_sql, transaction_identity_sql,
-    valid_runner, valid_schema,
+    BeginAnswer, BoundIdentity, GuestBegin, SessionIdentity, TransactionIdentity,
+    bind_transaction_identity, grant_identity_surface_sql, prepare_identity, record_history_sql,
+    transaction_identity_sql, valid_runner, valid_schema,
 };
 
 mod checkout;

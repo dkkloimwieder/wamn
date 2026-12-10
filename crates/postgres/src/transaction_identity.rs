@@ -6,7 +6,7 @@ use futures_util::TryStreamExt as _;
 use postgres_protocol::escape;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use sqlx::{PgConnection, Row as _};
-use tokio_postgres::SimpleQueryMessage;
+use tokio_postgres::{SimpleQueryMessage, SimpleQueryStream};
 use tracing::Instrument as _;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
@@ -225,32 +225,95 @@ impl BoundIdentity {
         .await
     }
 
-    /// Bind the guest transaction and reuse compatible plans.
-    /// Return the transaction ID and whether the optional last statement returned a row.
-    /// For a read, also return the WAL position from before its snapshot.
-    /// Its flag identifies errors from the last statement.
-    pub async fn bind_guest(
+    /// Set the statement cache owner of the session and hold the guest setup
+    /// batch with an optional last statement. Sends nothing.
+    pub fn hold_guest(
         mut self,
-        conn: &mut GuestSession,
+        session: &mut GuestSession,
         identity: &SessionIdentity,
-        last: Option<(sqlx::AssertSqlSafe<String>, &mut bool)>,
-    ) -> Result<(String, Option<String>, bool), SqlError> {
+        last: Option<sqlx::AssertSqlSafe<String>>,
+    ) -> GuestBegin {
+        session.set_statement_owner(
+            identity.app.as_ref().map_or("", AppName::as_str),
+            identity.schema.as_deref().unwrap_or("public"),
+        );
         if self.read {
             self.batch.insert_str(0, READ_WAL_POSITION);
         }
-        let setup_statements = (if self.read { 7 } else { 3 }) + self.appended;
-        let mut started_last = last.map(|(statement, started)| {
-            self.append_statement(statement);
-            started
-        });
         // BEGIN, identity, optional READ ONLY and session settings. The WAL
         // lookup adds BEGIN, SELECT and COMMIT. Causation adds one SELECT.
-        let (xid, wal_position, returned_row) = async {
-            let mut results = std::pin::pin!(conn.client().simple_query_raw(&self.batch).await?);
-            let mut xid = None;
-            let mut wal_position = None;
-            let mut completed = 0;
-            let mut returned_row = false;
+        let setup_statements = (if self.read { 7 } else { 3 }) + self.appended;
+        if let Some(statement) = last {
+            self.append_statement(statement);
+        }
+        GuestBegin {
+            batch: self.batch,
+            class: self.class,
+            read: self.read,
+            setup_statements,
+        }
+    }
+}
+
+/// The guest setup batch, held until it is sent.
+pub struct GuestBegin {
+    batch: String,
+    class: AuthorityClass,
+    read: bool,
+    setup_statements: usize,
+}
+
+impl fmt::Debug for GuestBegin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestBegin")
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer to a guest setup batch.
+#[derive(Debug)]
+pub struct BeginAnswer {
+    pub xid: String,
+    /// The WAL position from before the snapshot of a read.
+    pub wal_position: Option<String>,
+    /// Whether the optional last statement returned a row.
+    pub returned_row: bool,
+}
+
+impl GuestBegin {
+    /// Queue the batch on the session and return its answer stream. Waits for nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mapped driver error if the connection is closed.
+    pub async fn send(&self, session: &GuestSession) -> Result<SimpleQueryStream, SqlError> {
+        // Simple protocol permits BEGIN and setup in one message. Every value
+        // is escaped with PostgreSQL's literal rules before batching.
+        session
+            .client()
+            .simple_query_raw(&self.batch)
+            .await
+            .map_err(|error| map_guest_error(&error))
+    }
+
+    /// Read the answer of the sent batch. Pass the flag only with a last
+    /// statement: it identifies the errors of that statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of the batch, or a missing row error.
+    pub async fn answer(
+        &self,
+        results: SimpleQueryStream,
+        mut started_last: Option<&mut bool>,
+    ) -> Result<BeginAnswer, SqlError> {
+        let mut results = std::pin::pin!(results);
+        let mut xid = None;
+        let mut wal_position = None;
+        let mut completed = 0;
+        let mut returned_row = false;
+        let read = async {
             while let Some(result) = results.try_next().await? {
                 match result {
                     SimpleQueryMessage::Row(row) if completed == 1 && self.read => {
@@ -264,7 +327,7 @@ impl BoundIdentity {
                     }
                     SimpleQueryMessage::CommandComplete(_) => {
                         completed += 1;
-                        if completed == setup_statements
+                        if completed == self.setup_statements
                             && let Some(started) = started_last.as_deref_mut()
                         {
                             *started = true;
@@ -273,14 +336,9 @@ impl BoundIdentity {
                     _ => {}
                 }
             }
-            Ok::<_, tokio_postgres::Error>((xid, wal_position, returned_row))
-        }
-        .instrument(tracing::info_span!(
-            "wamn.postgres.bind_identity",
-            wamn.authority_class = self.class.as_str()
-        ))
-        .await
-        .map_err(|error| map_guest_error(&error))?;
+            Ok::<_, tokio_postgres::Error>(())
+        };
+        read.await.map_err(|error| map_guest_error(&error))?;
         if let Some(started) = started_last.as_deref_mut() {
             *started = false;
         }
@@ -291,16 +349,35 @@ impl BoundIdentity {
         } else {
             None
         };
-        conn.set_statement_owner(
-            identity.app.as_ref().map_or("", AppName::as_str),
-            identity.schema.as_deref().unwrap_or("public"),
-        )
-        .await
-        .map_err(|error| map_guest_error(&error))?;
         if let Some(started) = started_last {
             *started = true;
         }
-        Ok((xid, wal_position, returned_row))
+        Ok(BeginAnswer {
+            xid,
+            wal_position,
+            returned_row,
+        })
+    }
+
+    /// Send the batch alone and wait for its answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::send`] and [`Self::answer`].
+    pub async fn bind(
+        &self,
+        session: &GuestSession,
+        started_last: Option<&mut bool>,
+    ) -> Result<BeginAnswer, SqlError> {
+        async {
+            let results = self.send(session).await?;
+            self.answer(results, started_last).await
+        }
+        .instrument(tracing::info_span!(
+            "wamn.postgres.bind_identity",
+            wamn.authority_class = self.class.as_str()
+        ))
+        .await
     }
 }
 

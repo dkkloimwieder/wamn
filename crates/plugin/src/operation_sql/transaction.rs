@@ -7,7 +7,9 @@ use tokio_postgres::types::Type;
 use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_package::canonical_name::CanonicalName;
-use wamn_postgres::{GuestConnection, SqlError, guest_connection_lost, map_guest_error};
+use wamn_postgres::{
+    BeginAnswer, GuestBegin, GuestConnection, SqlError, guest_connection_lost, map_guest_error,
+};
 use wamn_registry::AppName;
 
 use super::query::{open_stream, stale_statement};
@@ -24,6 +26,16 @@ pub(super) struct TxnState {
     // A finished handle can keep its connection for host rollback.
     conn: Option<GuestConnection>,
     pub(super) finished: bool,
+    setup: Setup,
+}
+
+/// The setup batch of a transaction: held until the first statement, then its answer.
+#[derive(Debug)]
+pub(super) enum Setup {
+    Held(GuestBegin),
+    // The owner of the connection has taken the held batch to send it.
+    Sending,
+    Answered(BeginAnswer),
 }
 
 pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
@@ -31,9 +43,8 @@ pub(super) type SharedTxnState = Arc<Mutex<TxnState>>;
 pub(crate) struct Transaction {
     pub(super) state: SharedTxnState,
     pub(super) finish: Mutex<Option<[String; 3]>>,
-    xid: String,
     statement_timeout_ms: u32,
-    wal_position: Option<String>,
+    read: bool,
 }
 
 impl fmt::Debug for Transaction {
@@ -45,19 +56,19 @@ impl fmt::Debug for Transaction {
 impl Transaction {
     pub(super) fn new(
         connection: GuestConnection,
-        xid: String,
+        setup: Setup,
         statement_timeout_ms: u32,
-        wal_position: Option<String>,
+        read: bool,
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
                 conn: Some(connection),
                 finished: false,
+                setup,
             })),
             finish: Mutex::new(None),
-            xid,
             statement_timeout_ms,
-            wal_position,
+            read,
         }
     }
 }
@@ -88,9 +99,10 @@ impl Transaction {
         params: Vec<SqlValue>,
         statement_span: tracing::Span,
     ) -> Result<SqlRows, SqlError> {
-        let connection = take_conn(&self.state)?;
+        let (connection, held) = take_session(&self.state)?;
         open_stream(
             connection,
+            held,
             Arc::clone(&self.state),
             execution,
             sql,
@@ -105,15 +117,20 @@ impl Transaction {
     }
 
     pub(crate) async fn wal_position(&self) -> Result<String, SqlError> {
-        if let Some(position) = &self.wal_position {
-            let state = self
+        if self.read {
+            // A read takes its position in the setup batch, before its snapshot.
+            let connection = take_begun(&self.state).await?;
+            let position = match &self
                 .state
                 .lock()
-                .map_err(|_| SqlError::closed_transaction())?;
-            if state.finished || state.conn.is_none() {
-                return Err(SqlError::closed_transaction());
-            }
-            return Ok(position.to_owned());
+                .map_err(|_| SqlError::closed_transaction())?
+                .setup
+            {
+                Setup::Answered(answer) => answer.wal_position.clone(),
+                Setup::Held(_) | Setup::Sending => None,
+            };
+            restore_connection(connection, &self.state);
+            return position.ok_or_else(SqlError::closed_transaction);
         }
         with_txn_conn(&self.state, |mut connection| async move {
             let result = async {
@@ -313,12 +330,53 @@ impl Transaction {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        // A claim sends its setup batch at begin, so a held batch has no result to record.
+        let Some(xid) = take_xid(state).map_err(CommitFailure::Uncertain)? else {
+            connection.repool();
+            return Ok(());
+        };
         super::write_log::commit_transaction(
             connection,
-            &self.xid,
+            &xid,
             finish.as_ref(),
             self.statement_timeout_ms,
             &execution,
+        )
+        .await
+    }
+
+    /// Finish a read. A read-only transaction sends its commit and reset and
+    /// returns before their answer. Any other transaction commits as
+    /// [`Self::commit`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::commit`]. A read-only transaction returns
+    /// an error only if it cannot send the batch.
+    pub(crate) async fn finish_read(
+        &self,
+        execution: Option<InvocationExecution>,
+    ) -> Result<(), CommitFailure> {
+        if !self.read {
+            return self.commit(execution).await;
+        }
+        let state = &self.state;
+        let connection = take_conn(state).map_err(CommitFailure::Uncertain)?;
+        if let Ok(mut transaction) = state.lock() {
+            transaction.finished = true;
+        }
+        let execution =
+            execution.ok_or(CommitFailure::Uncertain(SqlError::ConnectionUnavailable))?;
+        // A read with no statement sent nothing and opened no transaction.
+        let Some(xid) = take_xid(state).map_err(CommitFailure::Uncertain)? else {
+            connection.repool();
+            return Ok(());
+        };
+        super::write_log::send_read_commit(
+            connection,
+            &xid,
+            self.statement_timeout_ms,
+            execution.deadline(),
         )
         .await
     }
@@ -358,9 +416,13 @@ impl Transaction {
             }
         };
         let _finish = FinishRollback(&self.state);
+        let Some(xid) = take_xid(&self.state)? else {
+            connection.repool();
+            return Ok(());
+        };
         let result = super::identity::rollback_guest_transaction(
             connection,
-            &self.xid,
+            &xid,
             self.statement_timeout_ms,
         )
         .await;
@@ -397,6 +459,57 @@ pub(super) fn take_conn(state: &SharedTxnState) -> Result<GuestConnection, SqlEr
     st.conn.take().ok_or_else(SqlError::closed_transaction)
 }
 
+/// Take the connection and the setup batch that no statement has sent yet.
+pub(super) fn take_session(
+    state: &SharedTxnState,
+) -> Result<(GuestConnection, Option<GuestBegin>), SqlError> {
+    let connection = take_conn(state)?;
+    let mut st = state.lock().map_err(|_| SqlError::closed_transaction())?;
+    let held = match std::mem::replace(&mut st.setup, Setup::Sending) {
+        Setup::Held(begin) => Some(begin),
+        sent => {
+            st.setup = sent;
+            None
+        }
+    };
+    Ok((connection, held))
+}
+
+/// Keep the answer of the setup batch.
+pub(super) fn record_setup(state: &SharedTxnState, answer: BeginAnswer) {
+    if let Ok(mut transaction) = state.lock() {
+        transaction.setup = Setup::Answered(answer);
+    }
+}
+
+/// Take the transaction ID. `None` means that the setup batch is still held,
+/// so the connection sent nothing and has no transaction.
+fn take_xid(state: &SharedTxnState) -> Result<Option<String>, SqlError> {
+    let mut st = state.lock().map_err(|_| SqlError::closed_transaction())?;
+    match std::mem::replace(&mut st.setup, Setup::Sending) {
+        Setup::Held(_) => Ok(None),
+        Setup::Answered(answer) => Ok(Some(answer.xid)),
+        Setup::Sending => Err(SqlError::closed_transaction()),
+    }
+}
+
+/// Take the connection after its setup batch has run. A held batch goes alone,
+/// and the host waits for its answer.
+pub(super) async fn take_begun(state: &SharedTxnState) -> Result<GuestConnection, SqlError> {
+    let (mut connection, held) = take_session(state)?;
+    if let Some(begin) = held {
+        match begin.bind(connection.connection(), None).await {
+            Ok(answer) => record_setup(state, answer),
+            Err(error) => {
+                // A failed setup batch leaves no transaction to roll back.
+                close_statement_access(state, None);
+                return Err(error);
+            }
+        }
+    }
+    Ok(connection)
+}
+
 /// Run `op` with the transaction's connection. Destroy a lost connection or one
 /// with a stale prepared statement. Other errors leave it for guest rollback.
 async fn with_txn_conn<T, F, Fut>(state: &SharedTxnState, op: F) -> Result<T, SqlError>
@@ -404,7 +517,7 @@ where
     F: FnOnce(GuestConnection) -> Fut,
     Fut: std::future::Future<Output = (GuestConnection, Result<T, tokio_postgres::Error>)>,
 {
-    let connection = take_conn(state)?;
+    let connection = take_begun(state).await?;
     let (connection, result) = op(connection).await;
     match result {
         Ok(v) => {

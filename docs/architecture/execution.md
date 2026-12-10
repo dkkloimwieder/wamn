@@ -284,7 +284,7 @@ A `get` tag follows `row_version`, so a row that is deleted and created again un
 The separate HTTP component owns the tags.
 
 The entry-only `wamn:operation/operation@0.1.0` interface also provides `wal-position()`.
-For a read, it returns the saved WAL position without a database call. Outside an open operation, it returns `not-begun`.
+For a read, after the first guest statement, it returns the saved WAL position without a database call. Before that statement, it sends the setup batch alone. Outside an open operation, it returns `not-begun`.
 The [operation boundary](data-access.md#the-write-log) owns its transaction lifetime.
 The separate route component computes ETags and handles conditional reads for base routes.
 The routing provider also projects the ETag inputs from the loaded release.
@@ -468,6 +468,7 @@ The [write log](data-access.md#the-write-log) retry depends on that isolation le
 For a guest read, the host captures the WAL position in a short read-only transaction and commits it.
 In the same PostgreSQL message, it starts the operation with `BEGIN ISOLATION LEVEL REPEATABLE READ` and inserts its caller.
 The insert takes the snapshot that the operation uses. The host then runs `SET TRANSACTION READ ONLY`.
+Without a write-log claim, the host holds this setup batch until the first guest statement and sends the statement right behind it.
 
 The platform trusts application code. The platform team reviews it.
 A guest that sends `COMMIT` can commit part of an operation and bind another caller for its own later statements.

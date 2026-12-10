@@ -177,7 +177,8 @@ common::journey! {
 
 fn check_list_trace(file: &Path, host: &str) -> anyhow::Result<()> {
     let mut list_traces = BTreeSet::new();
-    let mut begins = BTreeSet::new();
+    let mut statements = BTreeSet::new();
+    let mut setups = BTreeSet::new();
     let mut lookups = BTreeSet::new();
     for line in BufReader::new(File::open(file)?).lines() {
         let batch: Value = serde_json::from_str(&line?).context("decode a captured trace batch")?;
@@ -192,8 +193,11 @@ fn check_list_trace(file: &Path, host: &str) -> anyhow::Result<()> {
                 continue;
             };
             match span["name"].as_str() {
+                Some("wamn.postgres") => {
+                    statements.insert(id.to_owned());
+                }
                 Some("wamn.postgres.bind_identity") => {
-                    begins.insert(id.to_owned());
+                    setups.insert(id.to_owned());
                 }
                 Some("wamn.postgres.wal_position") => {
                     lookups.insert(id.to_owned());
@@ -226,9 +230,14 @@ fn check_list_trace(file: &Path, host: &str) -> anyhow::Result<()> {
         !list_traces.is_empty(),
         "no successful widget list trace was captured"
     );
+    // The first statement carries the setup batch of a read.
     ensure!(
-        list_traces.is_subset(&begins),
-        "a widget list trace is missing transaction setup"
+        list_traces.is_subset(&statements),
+        "a widget list trace has no statement"
+    );
+    ensure!(
+        list_traces.is_disjoint(&setups),
+        "a widget list trace waits for its setup batch alone"
     );
     ensure!(
         list_traces.is_disjoint(&lookups),

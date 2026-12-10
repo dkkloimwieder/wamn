@@ -10,9 +10,9 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{GuestConnection, SqlError, WamnPostgres, map_guest_error};
 
-use super::identity::{check_transaction_sql, finish_guest_transaction};
+use super::identity::{check_transaction_sql, finish_guest_transaction, send_finish};
 use super::query::interrupted_sql_error;
-use super::transaction::{Transaction, restore_connection, take_conn};
+use super::transaction::{Transaction, restore_connection, take_begun};
 use super::values::checkout_pg_error;
 use super::{Claim, CommitFailure, DatabaseTarget};
 
@@ -42,13 +42,7 @@ const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::pg_catalog.
      RETURNING idempotency_key";
 
 /// Check identity, finish the claim, and commit in one batch.
-pub(super) async fn commit_transaction(
-    mut connection: GuestConnection,
-    xid: &str,
-    finish: Option<&[String; 3]>,
-    statement_timeout_ms: u32,
-    execution: &InvocationExecution,
-) -> Result<(), CommitFailure> {
+fn commit_batch(xid: &str, finish: Option<&[String; 3]>, statement_timeout_ms: u32) -> String {
     let mut batch = check_transaction_sql(xid);
     write!(
         batch,
@@ -68,6 +62,18 @@ pub(super) async fn commit_transaction(
         .expect("writing write log completion to String cannot fail");
     }
     batch.push_str("COMMIT;");
+    batch
+}
+
+/// Commit and wait for the answer.
+pub(super) async fn commit_transaction(
+    mut connection: GuestConnection,
+    xid: &str,
+    finish: Option<&[String; 3]>,
+    statement_timeout_ms: u32,
+    execution: &InvocationExecution,
+) -> Result<(), CommitFailure> {
+    let batch = commit_batch(xid, finish, statement_timeout_ms);
     let commit_statement = 3 + usize::from(finish.is_some());
     let mut statements_completed = 0;
     let result = execution
@@ -101,6 +107,39 @@ pub(super) async fn commit_transaction(
             return Err(CommitFailure::Uncertain(interrupted_sql_error(execution)));
         }
     }
+    Ok(())
+}
+
+/// Send the commit and reset of a read and return before their answer.
+/// The connection goes back to the pool only after a good answer by the deadline.
+pub(super) async fn send_read_commit(
+    mut connection: GuestConnection,
+    xid: &str,
+    statement_timeout_ms: u32,
+    deadline: tokio::time::Instant,
+) -> Result<(), CommitFailure> {
+    let completion = tracing::info_span!("wamn.postgres.commit", write_log.result = false);
+    let sent = send_finish(
+        connection.connection(),
+        commit_batch(xid, None, statement_timeout_ms),
+        statement_timeout_ms,
+    )
+    .instrument(completion.clone())
+    .await
+    .map_err(|error| CommitFailure::Uncertain(error.into()))?;
+    tokio::spawn(
+        async move {
+            let mut statements_completed = 0;
+            match tokio::time::timeout_at(deadline, sent.answer(&mut statements_completed)).await {
+                Ok(Ok(true)) => connection.repool(),
+                Ok(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
+                Ok(Err(_)) | Err(_) => {
+                    tracing::warn!("guest database read commit or session reset failed");
+                }
+            }
+        }
+        .instrument(completion),
+    );
     Ok(())
 }
 
@@ -245,7 +284,7 @@ impl Transaction {
         span: LogSpan,
     ) -> Result<Vec<Row>, SqlError> {
         let state = &self.state;
-        let mut connection = take_conn(state)?;
+        let mut connection = take_begun(state).await?;
         let result = log_query(&mut connection, sql, params)
             .instrument(span())
             .await;

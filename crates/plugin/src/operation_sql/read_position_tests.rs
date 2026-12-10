@@ -56,11 +56,10 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
         .execute(&mut *lock)
         .await?;
 
-    let ((read, _), before_write) = tokio::try_join!(
-        async {
-            anyhow::Ok(begin_on_connection(connection, &identity, true, None, 5000, None).await?)
-        },
-        async {
+    let (read, _) = begin_on_connection(connection, &identity, true, None, 5000, None).await?;
+    // The first call of the read sends its setup batch.
+    let (position, before_write) =
+        tokio::try_join!(async { anyhow::Ok(read.wal_position().await?) }, async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
@@ -86,8 +85,7 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
                 .await?;
             lock.rollback().await?;
             anyhow::Ok(before_write)
-        }
-    )?;
+        })?;
 
     // A read using READ COMMITTED would miss the row after this deletion.
     let mut deletion = writer.begin().await?;
@@ -114,7 +112,6 @@ async fn read_position_precedes_the_snapshot() -> anyhow::Result<()> {
         "the operation snapshot did not retain the writer's row"
     );
 
-    let position = read.wal_position().await?;
     let precedes_write: bool = sqlx::query_scalar("SELECT $1::text::pg_lsn <= $2::text::pg_lsn")
         .bind(position)
         .bind(before_write)

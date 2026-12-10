@@ -469,30 +469,26 @@ impl GuestSession {
         self.statements.len() + self.type_queries.iter().filter(|&&present| present).count()
     }
 
-    pub(super) async fn set_statement_owner(
-        &mut self,
-        app: &str,
-        search_path: &str,
-    ) -> Result<(), tokio_postgres::Error> {
+    /// Whether the session has prepared this statement.
+    pub fn is_prepared(&self, sql: &str) -> bool {
+        self.statements.contains_key(sql)
+    }
+
+    pub(super) fn set_statement_owner(&mut self, app: &str, search_path: &str) {
         if self
             .owner
             .as_ref()
             .is_some_and(|(owner, path)| owner == app && path == search_path)
         {
-            return Ok(());
+            return;
         }
         self.owner = Some((app.to_owned(), search_path.to_owned()));
         if !self.statements.is_empty() {
-            async {
-                self.statements.clear();
-                self.client.clear_type_cache();
-                // Dropping the statement handles queues protocol closes before this request.
-                self.client.batch_execute("").await
-            }
-            .instrument(tracing::info_span!("wamn.postgres.clear_statement_cache"))
-            .await?;
+            // Dropping the statement handles queues their protocol closes
+            // ahead of the next request. Nothing waits for them.
+            self.statements.clear();
+            self.client.clear_type_cache();
         }
-        Ok(())
     }
 }
 
