@@ -484,8 +484,9 @@ The guest runs only for a new claim.
 The guest waits for its SQL result before it returns the value that the write log stores.
 The host finishes the write-log claim through `platform.finish_write_log` and commits.
 A missing finish row causes a SQL error, and the host rolls back.
-If application SQL ended the host transaction, no caller remains, so the finish refuses with SQLSTATE `WAMN3`.
+If application SQL ended the host transaction, no caller remains, so the finish refuses with SQLSTATE `WAMN3` through `platform.require_caller`.
 The host then reports `outcome-unknown` and leaves the claim open.
+A write with no claim calls `platform.require_caller` in its commit batch, and it gets the same result.
 A two-step claim stores its result through `platform.complete_write_log`.
 A cold connection also prepares its statements.
 No counter trigger, changed-relation read, or counter reset runs on the write path.

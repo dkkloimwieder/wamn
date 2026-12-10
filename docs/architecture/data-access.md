@@ -255,8 +255,8 @@ A guest that sends `COMMIT` can commit part of the operation and set another cal
 After a guest `COMMIT`, a later failure can reach the caller as an ordinary refusal while earlier writes stay committed.
 
 The commit and rollback batches do not test which transaction they end.
-A write whose application SQL ends the transaction still answers `outcome-unknown`, because `platform.finish_write_log` refuses with no caller.
-A read has no claim, so its commit succeeds.
+A write whose application SQL ends the transaction still answers `outcome-unknown`, because its commit batch calls `platform.require_caller` before `COMMIT`, and that function refuses with no caller.
+A read has no caller check, so its commit succeeds.
 The caller settings apply only to their own transaction.
 After a guest `COMMIT`, a statement sees no caller until one is set again. History triggers and row policies refuse statements with no caller.
 
@@ -353,6 +353,7 @@ These rulings of the owner (2026-12-10) decide what the platform defends against
 
 The begin batch, which sets the caller, and the write log claim stay SQL text with values escaped by PostgreSQL's literal rules.
 The owner names them as the only exception to the rule against building SQL text from values.
+The `platform.finish_write_log` call of the commit batch is part of the write log claim exception.
 The exception keeps the begin of a transaction to one simple-protocol message.
 
 ### Guest session reset
@@ -400,7 +401,8 @@ The first project migration installs it, so no application migration names it.
 It has no project column and no row policy, because the database is the project, and no record history: the rows the work writes carry the actor.
 `wamn_app` holds no privilege on it. The host claims, reads, finishes, completes and releases keys through the `SECURITY DEFINER` functions `platform.claim_write_log`, `platform.read_write_log`, `platform.finish_write_log`, `platform.complete_write_log` and `platform.release_write_log` of [project migration 0002](../../deploy/sql/project/0002_write_log_functions.sql). Each function changes or reads the table with one statement, so its waits, conflicts and errors are those of that statement.
 `platform.complete_write_log` stores the result in an open claim. A two-step claim completes through it in its own statement.
-`platform.finish_write_log` completes the claim in the commit batch. It first refuses with SQLSTATE `WAMN3` when the transaction has no caller.
+`platform.finish_write_log` completes the claim in the commit batch. It first calls `platform.require_caller`, which refuses with SQLSTATE `WAMN3` when the transaction has no caller.
+The commit batch of a write with no claim calls `platform.require_caller` itself, so the check adds no round trip.
 The begin batch always sets the caller, and the caller ends with the transaction. So no caller means that application SQL ended the host transaction, with `COMMIT` alone or with a new `BEGIN` after it.
 The host then reports `outcome-unknown`, and the claim stays open, as an [unfinished claim](#the-write-log) does.
 Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.

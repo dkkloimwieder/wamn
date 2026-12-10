@@ -36,20 +36,22 @@ const READ_SQL: &str =
 const COMPLETE_SQL: &str = "SELECT * FROM platform.complete_write_log($1::pg_catalog.text, \
      $2::pg_catalog.text, $3::pg_catalog.text)";
 
-/// The SQLSTATE of `platform.finish_write_log` when the transaction has no
+/// The SQLSTATE of `platform.require_caller` when the transaction has no
 /// caller, because application SQL ended the host transaction.
 const CALLER_REQUIRED: &str = "WAMN3";
 
-/// Finish the claim and commit in one batch.
+/// Finish the claim and commit in one batch. A write checks its caller before
+/// the commit, through the finish when it has one.
 pub(super) async fn commit_transaction(
     mut connection: ConnectionGuard,
     finish: Option<&[String; 3]>,
+    read: bool,
     statement_timeout_ms: u32,
     execution: &InvocationExecution,
 ) -> Result<(), CommitFailure> {
     let mut batch = format!("SET LOCAL statement_timeout = '{statement_timeout_ms}ms';");
-    if let Some([operation, key, output]) = finish {
-        write!(
+    match finish {
+        Some([operation, key, output]) => write!(
             batch,
             "SELECT 1 / count(*)::integer \
              FROM platform.finish_write_log({}::text, {}::text, {}::text);",
@@ -57,10 +59,12 @@ pub(super) async fn commit_transaction(
             escape::escape_literal(key),
             escape::escape_literal(output),
         )
-        .expect("writing write log completion to String cannot fail");
+        .expect("writing write log completion to String cannot fail"),
+        None if !read => batch.push_str("SELECT platform.require_caller();"),
+        None => {}
     }
     batch.push_str("COMMIT;");
-    let commit_statement = 2 + usize::from(finish.is_some());
+    let commit_statement = 2 + usize::from(finish.is_some() || !read);
     let mut statements_completed = 0;
     let result = execution
         .run(finish_guest_transaction(
@@ -81,8 +85,8 @@ pub(super) async fn commit_transaction(
                 .as_database_error()
                 .and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
             // A refusal before any statement completes leaves the outcome unknown.
-            // So does a finish with no caller: application SQL ended the host
-            // transaction, and the claim stays open.
+            // So does a write with no caller: application SQL ended the host
+            // transaction, and a claim stays open.
             let refused = database.is_some_and(|error| {
                 error.severity() == PgSeverity::Error && error.code() != CALLER_REQUIRED
             });

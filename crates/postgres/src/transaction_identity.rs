@@ -169,39 +169,23 @@ const CALLER_SETTINGS: [&str; 5] = [
     "wamn.runner",
 ];
 
-/// Render the binding statements for a simple-protocol transaction batch.
-/// `SET LOCAL` also runs inside PL/pgSQL, where a `SELECT` needs a destination.
-pub fn transaction_identity_sql(
+/// Render the set_config expressions that the begin batch selects to bind one
+/// caller, with each value escaped as a literal.
+/// An absent operation or runner is the empty string, which reads as no value.
+pub fn caller_settings_sql(
     principal: &PrincipalId,
     role: &str,
     app: &str,
     operation: Option<&str>,
     runner: Option<&str>,
 ) -> String {
-    CALLER_SETTINGS
-        .iter()
-        .zip(caller_literals(principal, role, app, operation, runner))
-        .map(|(name, value)| format!("SET LOCAL {name} = {value}"))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// Escape the caller values in the order of `CALLER_SETTINGS`.
-/// An absent operation or runner is the empty string, which reads as no value.
-fn caller_literals(
-    principal: &PrincipalId,
-    role: &str,
-    app: &str,
-    operation: Option<&str>,
-    runner: Option<&str>,
-) -> [String; 5] {
-    [
+    caller_settings_expressions([
         escape_literal(&principal.to_string()),
         escape_literal(role),
         escape_literal(app),
         escape_literal(operation.unwrap_or_default()),
         escape_literal(runner.unwrap_or_default()),
-    ]
+    ])
 }
 
 /// Set each caller setting from a SQL text expression in the order of
@@ -434,13 +418,13 @@ pub fn prepare_identity(
     validate_sql_identity(schema, runner, role)?;
     let principal = principal
         .ok_or_else(|| SqlError::QueryError(("55000".to_owned(), "actor-required".to_owned())))?;
-    let caller = caller_settings_expressions(caller_literals(
+    let caller = caller_settings_sql(
         principal,
         role.unwrap_or_default(),
         app.map_or("", AppName::as_str),
         operation.map(CanonicalName::as_str),
         runner,
-    ));
+    );
     Ok(prepare_bound_identity(
         class,
         read,

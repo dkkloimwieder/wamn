@@ -290,6 +290,28 @@ async fn ensure_replaced(guest: &GuestPool, original: i32) -> anyhow::Result<()>
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn guest_commit_allows_later_statements_but_fails_host_commit() -> anyhow::Result<()> {
+    let guest = GuestPool::new().await?;
+    let transaction = guest.begin().await?;
+    let backend = backend_pid(&transaction).await?;
+    guest_query(&transaction, "COMMIT", Vec::new()).await?;
+    ensure!(
+        backend_pid(&transaction).await? == backend,
+        "the later statement did not run on the same connection"
+    );
+
+    let result = transaction
+        .commit(Some(InvocationExecution::default()))
+        .await;
+    ensure!(
+        matches!(result, Err(CommitFailure::Uncertain(_))),
+        "the host commit did not report an uncertain outcome"
+    );
+    ensure_replaced(&guest, backend).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn guest_statement_error_allows_rollback_and_connection_reuse() -> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
     let transaction = guest.begin().await?;

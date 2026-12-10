@@ -136,7 +136,7 @@ async fn begin_on_connection(
         .bind_guest(connection.connection(), statements, claim)
         .await?;
     Ok((
-        Transaction::new(connection, statement_timeout_ms, wal_position),
+        Transaction::new(connection, statement_timeout_ms, wal_position, read),
         claimed,
     ))
 }

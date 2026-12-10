@@ -35,6 +35,7 @@ pub(crate) struct Transaction {
     pub(super) finish: Mutex<Option<[String; 3]>>,
     statement_timeout_ms: u32,
     wal_position: Option<String>,
+    read: bool,
 }
 
 impl Transaction {
@@ -42,6 +43,7 @@ impl Transaction {
         connection: ConnectionGuard,
         statement_timeout_ms: u32,
         wal_position: Option<String>,
+        read: bool,
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(TxnState {
@@ -51,6 +53,7 @@ impl Transaction {
             finish: Mutex::new(None),
             statement_timeout_ms,
             wal_position,
+            read,
         }
     }
 }
@@ -298,6 +301,7 @@ impl Transaction {
         super::write_log::commit_transaction(
             connection,
             finish.as_ref(),
+            self.read,
             self.statement_timeout_ms,
             &execution,
         )

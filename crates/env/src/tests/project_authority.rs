@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use sqlx::Connection as _;
 
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::transaction_identity_sql;
+use wamn_postgres::caller_settings_sql;
 use wamn_test_infrastructure::identity;
 
 /// The user the seeded rows belong to.
@@ -96,7 +96,7 @@ async fn author_sql_cannot_write_the_relations_that_authorize_it() {
     let app_generation = WorkloadRoleFamily::App.login_name();
     let migration_login = WorkloadRoleFamily::Migration.login_name();
     let mut script = format!("SET ROLE {migration_login};\n");
-    let bind = transaction_identity_sql(
+    let bind = caller_settings_sql(
         &U1.parse().unwrap(),
         "",
         "fixture",
@@ -121,7 +121,7 @@ BEGIN
 END $$;
 
 BEGIN;
-{bind};
+SELECT {bind};
 UPDATE platform."user" SET active = false WHERE id = '{U1}';
 SET LOCAL ROLE {app_generation};
 
@@ -191,7 +191,7 @@ async fn author_sql_reads_app_history_and_cannot_write_it_directly() -> anyhow::
     let database_name = "project_history";
     let url = identity::project(&postgres, database_name).await;
 
-    let bind = transaction_identity_sql(
+    let bind = caller_settings_sql(
         &U1.parse().unwrap(),
         "",
         "fixture",
@@ -240,7 +240,7 @@ END $$;
 
 BEGIN;
 SET LOCAL ROLE {app_login};
-{bind};
+SELECT {bind};
 DO $$
 DECLARE history text;
 BEGIN
