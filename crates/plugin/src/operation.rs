@@ -1311,3 +1311,6 @@ impl OperationHost {
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod held_claim_tests;

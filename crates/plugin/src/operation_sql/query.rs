@@ -3,7 +3,7 @@
 use std::pin::Pin;
 use std::task::Poll;
 
-use futures_util::future::{self, MaybeDone};
+use futures_util::future::{self, BoxFuture, MaybeDone};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::error::Severity;
@@ -12,8 +12,8 @@ use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{BeginAnswer, GuestBegin, GuestConnection, SqlError};
 
 use super::transaction::{
-    SharedTxnState, close_statement_access, record_setup, record_unanswered_setup,
-    restore_connection,
+    SharedTxnState, close_statement_access, record_late_claim, record_setup,
+    record_unanswered_setup, restore_connection,
 };
 use super::values::{
     PreparedCount, columns_of, decode_row, guest_params, map_query_error, refuse_extra_values,
@@ -21,6 +21,13 @@ use super::values::{
 use super::{SqlRows, SqlValue};
 
 const STREAM_BATCH_ROWS: usize = 500;
+
+/// The answer of a sent setup batch, and whether its last statement started.
+type SetupAnswer = (Result<BeginAnswer, SqlError>, bool);
+
+/// The answer of a setup batch that a statement sent. It outlives the
+/// statement, so that the host can read the answer of a held claim.
+type SentSetup = Option<MaybeDone<BoxFuture<'static, SetupAnswer>>>;
 
 pub(super) async fn open_stream(
     mut connection: GuestConnection,
@@ -34,25 +41,25 @@ pub(super) async fn open_stream(
     let (opened, started) = oneshot::channel();
     let (rows, mut batches) = mpsc::channel(1);
     let (outcome, finished) = oneshot::channel();
+    let claim = held.is_some() && state.lock().is_ok_and(|transaction| transaction.claim);
     tokio::spawn(async move {
         let mut opened = Some(opened);
         let mut can_rollback = false;
+        let mut setup: SentSetup = None;
         let result = tokio::select! {
             result = execution.run(async {
                 let conn = connection.connection();
                 async {
                     // The first statement sends the held setup batch. The
                     // statement follows it before the host waits for an answer.
-                    let sent = match held {
-                        Some(mut begin) => Some((begin.send(conn).await?, begin)),
-                        None => None,
-                    };
-                    let mut setup = std::pin::pin!(future::maybe_done(async {
-                        let (results, begin) = sent?;
-                        let mut last_started = false;
-                        let answer = begin.answer(results, Some(&mut last_started)).await;
-                        Some((answer, last_started))
-                    }));
+                    if let Some(mut begin) = held {
+                        let results = begin.send(conn).await?;
+                        setup = Some(future::maybe_done(Box::pin(async move {
+                            let mut last_started = false;
+                            let answer = begin.answer(results, Some(&mut last_started)).await;
+                            (answer, last_started)
+                        })));
+                    }
                     let prepare_span = if conn.is_prepared(&sql) {
                         tracing::Span::none()
                     } else {
@@ -60,19 +67,19 @@ pub(super) async fn open_stream(
                     };
                     let prepared = poll_alongside(
                         conn.prepare(&sql, &[]).instrument(prepare_span),
-                        setup.as_mut(),
+                        &mut setup,
                     )
                     .await;
                     let prepared = match prepared {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            keep_setup(setup.as_mut(), &state, &mut can_rollback).await?;
+                            keep_setup(&mut setup, &state, &mut can_rollback).await?;
                             return Err(statement_error(error, &mut can_rollback));
                         }
                     };
                     let columns = columns_of(&prepared);
                     if params.len() > prepared.params().len() {
-                        keep_setup(setup.as_mut(), &state, &mut can_rollback).await?;
+                        keep_setup(&mut setup, &state, &mut can_rollback).await?;
                         opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                         let refusal = refuse_extra_values(&params, &prepared)?;
                         // PostgreSQL's refusal of the Bind message leaves a transaction to roll back.
@@ -81,7 +88,7 @@ pub(super) async fn open_stream(
                     }
                     let values = PreparedCount::new(guest_params(&params), prepared.params().len());
                     let mut query = std::pin::pin!(future::maybe_done(conn.client().query_raw(&prepared, values)));
-                    send_behind_setup(setup.as_mut(), query.as_mut(), &state, &mut can_rollback).await?;
+                    send_behind_setup(&mut setup, query.as_mut(), &state, &mut can_rollback).await?;
                     opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                     query.as_mut().await;
                     let stream = query.as_mut().take_output().expect("the query answers once");
@@ -107,11 +114,26 @@ pub(super) async fn open_stream(
             }) => result.unwrap_or_else(|| Err(interrupted_sql_error(&execution))),
             () = rows.closed() => Err(SqlError::ConnectionUnavailable),
         };
+        let deadline_passed = tokio::time::Instant::now() >= execution.deadline();
+        // A statement that ended before its claim answered still reads the
+        // answer, which the statement timeout of the batch bounds.
+        let late = match setup.take() {
+            Some(mut sent) if claim => {
+                (&mut sent).await;
+                Pin::new(&mut sent).take_output()
+            }
+            _ => None,
+        };
         // Release the connection before reporting completion.
         match &result {
             Ok(()) => restore_connection(connection, &state),
             Err(error) => {
-                record_unanswered_setup(&state, error);
+                match late {
+                    Some((answer, last_started)) => {
+                        can_rollback = record_late_claim(&state, answer, last_started, deadline_passed);
+                    }
+                    None => record_unanswered_setup(&state, error),
+                }
                 close_statement_access(&state, can_rollback.then_some(connection));
             }
         }
@@ -135,15 +157,14 @@ pub(super) async fn open_stream(
     })
 }
 
-/// Poll `other` each time `work` is polled, so that an unread answer of one
-/// never holds back the answer of the other.
-async fn poll_alongside<W: Future, O: Future<Output = ()>>(
-    work: W,
-    mut other: Pin<&mut O>,
-) -> W::Output {
+/// Poll the setup answer each time `work` is polled, so that an unread answer
+/// of one never holds back the answer of the other.
+async fn poll_alongside<W: Future>(work: W, setup: &mut SentSetup) -> W::Output {
     let mut work = std::pin::pin!(work);
     std::future::poll_fn(|context| {
-        let _ = other.as_mut().poll(context);
+        if let Some(setup) = setup {
+            let _ = Pin::new(setup).poll(context);
+        }
         work.as_mut().poll(context)
     })
     .await
@@ -151,19 +172,20 @@ async fn poll_alongside<W: Future, O: Future<Output = ()>>(
 
 /// Wait for the setup answer and keep it. The first poll of the query sends
 /// it, and the host polls it only while the setup answer is pending or good.
-async fn send_behind_setup<F, Q>(
-    mut setup: Pin<&mut MaybeDone<F>>,
+async fn send_behind_setup<Q: Future>(
+    setup: &mut SentSetup,
     mut query: Pin<&mut MaybeDone<Q>>,
     state: &SharedTxnState,
     can_rollback: &mut bool,
-) -> Result<(), SqlError>
-where
-    F: Future<Output = Option<(Result<BeginAnswer, SqlError>, bool)>>,
-    Q: Future,
-{
+) -> Result<(), SqlError> {
     std::future::poll_fn(|context| {
-        let answered = setup.as_mut().poll(context).is_ready();
-        if !matches!(setup.as_mut().output_mut(), Some(Some((Err(_), _)))) {
+        let answered = setup
+            .as_mut()
+            .is_none_or(|setup| Pin::new(setup).poll(context).is_ready());
+        let failed = setup
+            .as_mut()
+            .is_some_and(|setup| matches!(Pin::new(setup).output_mut(), Some((Err(_), _))));
+        if !failed {
             let _ = query.as_mut().poll(context);
         }
         if answered {
@@ -177,16 +199,19 @@ where
 }
 
 /// Wait for the setup answer and keep it. A setup error is the statement's error.
-async fn keep_setup<F>(
-    mut setup: Pin<&mut MaybeDone<F>>,
+async fn keep_setup(
+    setup: &mut SentSetup,
     state: &SharedTxnState,
     can_rollback: &mut bool,
-) -> Result<(), SqlError>
-where
-    F: Future<Output = Option<(Result<BeginAnswer, SqlError>, bool)>>,
-{
-    setup.as_mut().await;
-    let Some(Some((answer, last_started))) = setup.take_output() else {
+) -> Result<(), SqlError> {
+    let Some(sent) = setup else {
+        return Ok(());
+    };
+    sent.await;
+    let Some((answer, last_started)) = setup
+        .take()
+        .and_then(|mut sent| Pin::new(&mut sent).take_output())
+    else {
         return Ok(());
     };
     record_setup(state, answer, last_started).map_err(|failure| {

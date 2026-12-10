@@ -6,9 +6,9 @@ use wamn_postgres::{CredentialProvider, GuestConnection, ResolvedCredential, Wam
 use wamn_registry::{ProjectEnvKey, ProjectId};
 use wamn_test_infrastructure::database::Project;
 
-pub(super) const TIMEOUT_MS: u32 = 5000;
+pub(crate) const TIMEOUT_MS: u32 = 5000;
 
-pub(super) struct LocalGuestCredential(pub ResolvedCredential);
+pub(crate) struct LocalGuestCredential(pub ResolvedCredential);
 
 #[async_trait::async_trait]
 impl CredentialProvider for LocalGuestCredential {

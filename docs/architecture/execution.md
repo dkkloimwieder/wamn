@@ -480,10 +480,15 @@ If the rollback identity test fails with `25P02`, the host sends a second batch 
 The host returns the connection to the pool if the reset succeeds and the prepared statement guard passes.
 For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
 
-For a logged update, the host opens the transaction, sets the identity, emits any causation message, and claims the key in one batch.
+For a logged update, the host holds one batch that opens the transaction, sets the identity, emits any causation message, and claims the key.
+The first guest statement sends the batch with it, so the guest runs before the host knows the claim.
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
+If the key is taken, the batch fails, and the host rolls back and discards the run of the guest.
+The host then claims the key at begin and waits for that batch.
 If the insert finds an existing key, a separate read gets the stored claim from a fresh snapshot.
-The guest runs only for a new claim.
+After that claim, the guest runs only for a new claim.
+A number set claims its key at begin.
+The [write log](data-access.md#the-write-log) describes each claim outcome.
 The guest waits for its SQL result before it returns the value that the write log stores.
 The host finishes the write-log claim and commits.
 A missing finish row causes a SQL error, and the host rolls back.

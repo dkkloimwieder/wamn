@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Notify;
 use tokio_postgres::types::Type;
 use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
@@ -27,6 +28,10 @@ pub(super) struct TxnState {
     conn: Option<GuestConnection>,
     pub(super) finished: bool,
     setup: Setup,
+    /// The held setup batch carries the write-log claim.
+    pub(super) claim: bool,
+    /// Wakes a claim confirmation that waits for the answer of a sent batch.
+    settled: Arc<Notify>,
 }
 
 /// The setup batch of a transaction: held until the first statement, then its answer.
@@ -36,9 +41,11 @@ pub(super) enum Setup {
     // The owner of the connection has taken the held batch to send it.
     Sending,
     Answered(BeginAnswer),
-    /// The write-log claim found its key taken. The transaction is aborted,
-    /// and the connection stays for its rollback.
-    Taken,
+    /// The run of the operation does not count. The write-log claim found its
+    /// key taken, or the run ended before the claim answered. The host rolls
+    /// back and claims the key again. After a taken key the transaction is
+    /// aborted, and the connection stays for its rollback.
+    Discarded,
     /// The batch failed with this error.
     Failed(SqlError),
 }
@@ -69,6 +76,7 @@ impl Transaction {
     pub(super) fn new(
         connection: GuestConnection,
         setup: Setup,
+        claim: bool,
         statement_timeout_ms: u32,
         read: bool,
     ) -> Self {
@@ -77,6 +85,8 @@ impl Transaction {
                 conn: Some(connection),
                 finished: false,
                 setup,
+                claim,
+                settled: Arc::default(),
             })),
             finish: Mutex::new(None),
             statement_timeout_ms,
@@ -136,13 +146,34 @@ impl Transaction {
     }
 
     /// Confirm the write-log claim of the setup batch after the operation ran.
-    /// A claim that no statement sent goes alone now. `false` means that a
-    /// committed claim holds the key: the transaction only rolls back.
+    /// A claim that no statement sent goes alone now. A sent claim waits for
+    /// the statement that sent it to keep its answer. `false` means that the
+    /// run does not count: the transaction only rolls back.
     ///
     /// # Errors
     ///
     /// Returns the error of the setup batch.
     pub(crate) async fn claim_held(&self) -> Result<bool, SqlError> {
+        loop {
+            let settled = {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| SqlError::closed_transaction())?;
+                let waits = match &state.setup {
+                    Setup::Held(_) | Setup::Answered(_) => false,
+                    Setup::Sending => true,
+                    // The statement that sent the batch still places its connection.
+                    Setup::Discarded | Setup::Failed(_) => state.conn.is_none() && !state.finished,
+                };
+                if !waits {
+                    break;
+                }
+                // A future made before the wake-up receives it.
+                Arc::clone(&state.settled).notified_owned()
+            };
+            settled.await;
+        }
         let held = matches!(
             self.state
                 .lock()
@@ -153,15 +184,15 @@ impl Transaction {
         if held && let Ok(connection) = take_begun(&self.state).await {
             restore_connection(connection, &self.state);
         }
-        match &self
+        match &mut self
             .state
             .lock()
             .map_err(|_| SqlError::closed_transaction())?
             .setup
         {
             Setup::Answered(_) => Ok(true),
-            Setup::Taken => Ok(false),
-            Setup::Failed(error) => Err(error.clone()),
+            Setup::Discarded => Ok(false),
+            Setup::Failed(error) => Err(std::mem::replace(error, SqlError::closed_transaction())),
             Setup::Held(_) | Setup::Sending => Err(SqlError::closed_transaction()),
         }
     }
@@ -177,7 +208,7 @@ impl Transaction {
                 .setup
             {
                 Setup::Answered(answer) => answer.wal_position.clone(),
-                Setup::Held(_) | Setup::Sending | Setup::Taken | Setup::Failed(_) => None,
+                Setup::Held(_) | Setup::Sending | Setup::Discarded | Setup::Failed(_) => None,
             };
             restore_connection(connection, &self.state);
             return position.ok_or_else(SqlError::closed_transaction);
@@ -505,6 +536,7 @@ pub(super) fn close_statement_access(state: &SharedTxnState, rollback: Option<Gu
     {
         transaction.finished = true;
         transaction.conn = rollback;
+        transaction.settled.notify_waiters();
     }
 }
 
@@ -514,6 +546,7 @@ pub(super) fn restore_connection(connection: GuestConnection, state: &SharedTxnS
     };
     if !transaction.finished {
         transaction.conn = Some(connection);
+        transaction.settled.notify_waiters();
     }
 }
 
@@ -555,7 +588,7 @@ pub(super) fn record_setup(
     let (setup, outcome) = match answer {
         Ok(answer) => (Setup::Answered(answer), Ok(())),
         Err(error) if last_started && super::write_log::claim_taken(&error) => (
-            Setup::Taken,
+            Setup::Discarded,
             Err(SetupFailure {
                 error,
                 rollback: true,
@@ -572,8 +605,32 @@ pub(super) fn record_setup(
     };
     if let Ok(mut transaction) = state.lock() {
         transaction.setup = setup;
+        transaction.settled.notify_waiters();
     }
     outcome
+}
+
+/// Keep the answer of a held claim that came after its statement ended. After
+/// the invocation deadline the run does not count, so a claim that holds
+/// discards the run as a taken key does. Returns whether the host rolls back
+/// on the connection.
+pub(super) fn record_late_claim(
+    state: &SharedTxnState,
+    answer: Result<BeginAnswer, SqlError>,
+    last_started: bool,
+    deadline_passed: bool,
+) -> bool {
+    let answer = match answer {
+        Ok(_) if deadline_passed => {
+            if let Ok(mut transaction) = state.lock() {
+                transaction.setup = Setup::Discarded;
+                transaction.settled.notify_waiters();
+            }
+            return false;
+        }
+        answer => answer,
+    };
+    record_setup(state, answer, last_started).map_or_else(|failure| failure.rollback, |()| false)
 }
 
 /// Keep the error of a setup batch that a statement sent but whose answer it did not read.
@@ -582,6 +639,25 @@ pub(super) fn record_unanswered_setup(state: &SharedTxnState, error: &SqlError) 
         && matches!(transaction.setup, Setup::Sending)
     {
         transaction.setup = Setup::Failed(error.clone());
+        transaction.settled.notify_waiters();
+    }
+}
+
+/// Discards the run of a held claim whose answer is lost with its connection.
+/// The claim again at begin finds the answer.
+struct UnansweredClaim<'a>(Option<&'a SharedTxnState>);
+
+impl Drop for UnansweredClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0
+            && let Ok(mut transaction) = state.lock()
+            && transaction.claim
+            && matches!(transaction.setup, Setup::Sending)
+        {
+            transaction.setup = Setup::Discarded;
+            transaction.finished = true;
+            transaction.settled.notify_waiters();
+        }
     }
 }
 
@@ -600,7 +676,7 @@ fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
     match std::mem::replace(&mut st.setup, Setup::Sending) {
         Setup::Held(_) => Ok(Opened::Nothing),
         Setup::Answered(answer) => Ok(Opened::Transaction(answer.xid)),
-        Setup::Taken => Ok(Opened::Aborted),
+        Setup::Discarded => Ok(Opened::Aborted),
         Setup::Sending | Setup::Failed(_) => Err(SqlError::closed_transaction()),
     }
 }
@@ -610,10 +686,13 @@ fn take_opened(state: &SharedTxnState) -> Result<Opened, SqlError> {
 pub(super) async fn take_begun(state: &SharedTxnState) -> Result<GuestConnection, SqlError> {
     let (mut connection, held) = take_session(state)?;
     if let Some(mut begin) = held {
+        // A caller that drops this future drops the connection with it.
+        let mut unanswered = UnansweredClaim(Some(state));
         let mut last_started = false;
         let answer = begin
             .bind(connection.connection(), Some(&mut last_started))
             .await;
+        unanswered.0 = None;
         if let Err(failure) = record_setup(state, answer, last_started) {
             close_statement_access(state, failure.rollback.then_some(connection));
             return Err(failure.error);

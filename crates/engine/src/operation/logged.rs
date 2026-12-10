@@ -103,7 +103,7 @@ pub trait LoggedOperation: Send {
     /// Confirm a new claim after its invocation. A backend that sends the
     /// claim with the first statement of the invocation returns `false` when
     /// another request holds the key. The backend has then rolled back the
-    /// work of the invocation, and the engine claims the key again.
+    /// work of the invocation, and the engine claims the key again once.
     fn claim_held(&mut self) -> impl Future<Output = Result<bool, Refusal>> + Send {
         std::future::ready(Ok(true))
     }
@@ -171,6 +171,7 @@ pub async fn invoke(
             continue;
         }
         let mut invoked = None;
+        let mut claimed_again = false;
         let claim = loop {
             let claim = match backend.claim(key, request_hash(element, key_field)).await {
                 Ok(claim) => claim,
@@ -186,7 +187,10 @@ pub async fn invoke(
                     break claim;
                 }
                 // The key is taken: claim it again, and discard the result of the run.
-                Ok(false) => {}
+                Ok(false) if !claimed_again => claimed_again = true,
+                // The backend rolled the second run back too. Another request
+                // took the key in between, so the caller can retry.
+                Ok(false) => return Ok(Err(Refusal::Postgres(PgError::SerializationFailure))),
                 Err(refusal) => return Ok(Err(refusal)),
             }
         };
@@ -663,9 +667,11 @@ mod tests {
         assert_eq!(backend.claims, 1);
     }
 
-    /// A backend whose first claim finds its key taken after the run.
+    /// A backend whose claims find their key taken after the run.
     struct TakenAfterRun {
         claims: usize,
+        /// The result that the second claim finds. Without one, it claims the key.
+        stored: Option<&'static str>,
     }
 
     #[expect(
@@ -675,10 +681,9 @@ mod tests {
     impl LoggedOperation for TakenAfterRun {
         async fn claim(&mut self, _: &str, _: Vec<u8>) -> Result<Claim, Refusal> {
             self.claims += 1;
-            Ok(if self.claims == 1 {
-                Claim::New
-            } else {
-                Claim::Finished(r#"{"value":"stored"}"#.into())
+            Ok(match self.stored {
+                Some(result) if self.claims > 1 => Claim::Finished(result.into()),
+                _ => Claim::New,
             })
         }
 
@@ -701,7 +706,10 @@ mod tests {
     #[tokio::test]
     async fn a_key_taken_after_the_run_answers_with_the_stored_result() {
         let operation = "shop:orders/place@1.0.0".parse().unwrap();
-        let mut backend = TakenAfterRun { claims: 0 };
+        let mut backend = TakenAfterRun {
+            claims: 0,
+            stored: Some(r#"{"value":"stored"}"#),
+        };
         let emission = invoke(
             &mut backend,
             &operation,
@@ -715,6 +723,29 @@ mod tests {
         .unwrap();
         let answers: Value = serde_json::from_str(&emission.payload).unwrap();
         assert_eq!(answers, json!([{"request_id": "first", "value": "stored"}]));
+        assert_eq!(backend.claims, 2);
+    }
+
+    #[tokio::test]
+    async fn a_key_taken_after_the_second_run_is_refused() {
+        let operation = "shop:orders/place@1.0.0".parse().unwrap();
+        let mut backend = TakenAfterRun {
+            claims: 0,
+            stored: None,
+        };
+        let outcome = invoke(
+            &mut backend,
+            &operation,
+            &json!([{"request_id": "first"}]),
+            None,
+            Entry::Workflow,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            Err(Refusal::Postgres(PgError::SerializationFailure))
+        ));
         assert_eq!(backend.claims, 2);
     }
 

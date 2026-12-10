@@ -12,7 +12,7 @@ mod read_position_tests;
 #[cfg(test)]
 mod setup_batch_tests;
 #[cfg(test)]
-mod test_pool;
+pub(crate) mod test_pool;
 
 use std::fmt;
 use std::sync::Arc;
@@ -175,9 +175,16 @@ async fn begin_with_batch(
                 }
                 _ => None,
             };
+            let claim = last.is_some();
             let begin = bound.hold_guest(connection.connection(), identity, last);
             return Ok((
-                Transaction::new(connection, Setup::Held(begin), statement_timeout_ms, read),
+                Transaction::new(
+                    connection,
+                    Setup::Held(begin),
+                    claim,
+                    statement_timeout_ms,
+                    read,
+                ),
                 false,
             ));
         }
@@ -193,6 +200,7 @@ async fn begin_with_batch(
         Transaction::new(
             connection,
             Setup::Answered(answer),
+            false,
             statement_timeout_ms,
             read,
         ),
