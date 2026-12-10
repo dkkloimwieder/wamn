@@ -582,8 +582,7 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
         )
         .await
         .unwrap();
-        let bind_second =
-            wamn_postgres::transaction_identity_sql(&second, "", "fixture", None, None);
+        let bind_second = wamn_postgres::caller_settings_sql(&second, "", "fixture", None, None);
         let stock = "00000000-0000-4000-8000-000000000003";
         let id = "00000000-0000-4000-8000-000000000004";
         seed_numbered_gadget(
@@ -648,7 +647,7 @@ async fn live_generated_inserts_and_updates_stamp_only_changed_rows() {
                 .unwrap();
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "SET ROLE wamn_app; SET search_path TO inventory, pg_catalog;
-                {bind_second}; PREPARE update_gadget AS {update}
+                SELECT {bind_second}; PREPARE update_gadget AS {update}
                 EXECUTE update_gadget('{id}', {revision}, {present}, '{value}');"
             )))
             .execute(&mut wamn_postgres::connect(database.as_str()).await.unwrap())

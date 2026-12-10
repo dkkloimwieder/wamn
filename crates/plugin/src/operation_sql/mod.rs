@@ -8,6 +8,8 @@ mod values;
 mod write_log;
 
 #[cfg(test)]
+mod read_caller_tests;
+#[cfg(test)]
 mod read_position_tests;
 
 use std::fmt;
@@ -130,11 +132,11 @@ async fn begin_on_connection(
         bound.append_statement(identity::causation_sql(&run));
     }
     let claim = claim.map(|(request, started)| (write_log::claim_sql(request), started));
-    let (xid, wal_position, claimed) = bound
+    let (wal_position, claimed) = bound
         .bind_guest(connection.connection(), statements, claim)
         .await?;
     Ok((
-        Transaction::new(connection, xid, statement_timeout_ms, wal_position),
+        Transaction::new(connection, statement_timeout_ms, wal_position, read),
         claimed,
     ))
 }

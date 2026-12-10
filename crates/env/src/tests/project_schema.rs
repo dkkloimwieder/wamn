@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use sqlx::{Row as _, postgres::types::Oid};
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{record_history_sql, transaction_identity_sql};
+use wamn_postgres::{caller_settings_sql, record_history_sql};
 use wamn_test_infrastructure::{
     containers::Postgres,
     database,
@@ -80,7 +80,7 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     let mut script = format!("SET ROLE {migration_login};\n");
     // Seed one environment with known users, roles, and permissions.
     // The fixture writes as U1, its test principal, whose row stamps itself.
-    let seed = transaction_identity_sql(
+    let seed = caller_settings_sql(
         &U1.parse().unwrap(),
         "",
         "fixture",
@@ -89,7 +89,7 @@ async fn app_schema_applies_and_enforces_isolation_on_postgres() {
     );
     writeln!(
         script,
-        "BEGIN; {seed};\n\
+        "BEGIN; SELECT {seed};\n\
          INSERT INTO platform.\"user\" (id, issuer, sub, type, email) VALUES \
            ('{U1}','https://fixture.example','{U1}','user','u1@t1'),\n\
            ('{U2}','wamn','{U2}','service','u2@t1'),\n\
@@ -216,7 +216,7 @@ async fn project_history_covers_platform_and_catalog_writes() {
     let platform_login = WorkloadRoleFamily::Platform.login_name();
     let executor = wamn_principal::PlatformComponent::Executor.principal_name();
     let pat_actor = "11111111-1111-1111-1111-111111111111".parse().unwrap();
-    let bind = transaction_identity_sql(
+    let bind = caller_settings_sql(
         &pat_actor,
         "",
         "",
@@ -239,7 +239,7 @@ BEGIN
     relation := to_regclass(format('%I.%I', source.schemaname, source.tablename));
     logs_rows := source.schemaname = 'catalog' OR (source.tablename NOT IN (
       'credential_value', 'oauth_token', 'oauth_authorization', 'number_counter_state', 'write_log',
-      'tx_identity', 'login_principal', 'connection_event', 'user_authority_version'
+      'login_principal', 'connection_event', 'user_authority_version'
     ) AND NOT EXISTS (
       SELECT FROM pg_constraint c
       JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
@@ -256,7 +256,7 @@ END $$;
 
 BEGIN;
 SET LOCAL ROLE wamn_platform;
-{bind};
+SELECT {bind};
 INSERT INTO platform."user" (id, issuer, sub, type, email)
 VALUES ('{pat_actor}', 'wamn', 'fixture', 'service', 'fixture@example.invalid');
 INSERT INTO platform.pat (user_id, prefix, hash, label, expires_at)
@@ -363,13 +363,13 @@ async fn platform_relations_log_every_row_change_on_postgres() {
     let url = test_database.as_str();
     let migration_login = WorkloadRoleFamily::Migration.login_name();
     let mut script = format!("SET ROLE {migration_login};\n");
-    let seed = transaction_identity_sql(&U1.parse().unwrap(), "", "fixture", Some(SEED), None);
-    let change = transaction_identity_sql(&U2.parse().unwrap(), "", "fixture", Some(CHANGE), None);
-    let remove = transaction_identity_sql(&U3.parse().unwrap(), "", "fixture", Some(REMOVE), None);
+    let seed = caller_settings_sql(&U1.parse().unwrap(), "", "fixture", Some(SEED), None);
+    let change = caller_settings_sql(&U2.parse().unwrap(), "", "fixture", Some(CHANGE), None);
+    let remove = caller_settings_sql(&U3.parse().unwrap(), "", "fixture", Some(REMOVE), None);
     writeln!(
         script,
         "BEGIN;\n\
-         {seed};\n\
+         SELECT {seed};\n\
          INSERT INTO platform.\"user\" (id, issuer, sub, type, email) VALUES \
            ('{U1}','https://fixture.example','{U1}','user','u1@t1'),\n\
            ('{U2}','https://fixture.example','{U2}','user','u2@t2'),\n\
@@ -381,14 +381,14 @@ async fn platform_relations_log_every_row_change_on_postgres() {
            ('auditor', 'platform-fixture:widget/get');\n\
          COMMIT;\n\
          BEGIN;\n\
-         {change};\n\
+         SELECT {change};\n\
          UPDATE platform.\"user\" SET active = false WHERE id = '{U2}';\n\
          UPDATE platform.role SET description = 'administrators' WHERE name = 'admin';\n\
          UPDATE platform.user_role SET role_name = 'auditor' WHERE user_id = '{U3}';\n\
          UPDATE platform.permission SET permission = 'platform-fixture:widget/list';\n\
          COMMIT;\n\
          BEGIN;\n\
-         {remove};\n\
+         SELECT {remove};\n\
          UPDATE platform.\"user\" SET active = false WHERE id = '{U1}';\n\
          UPDATE platform.role SET active = false WHERE name = 'auditor';\n\
          DELETE FROM platform.user_role WHERE user_id = '{U1}' OR role_name = 'auditor';\n\
@@ -584,28 +584,28 @@ async fn app_history_keeps_bound_actor_and_records_scale_changes() {
 
     let actor = HISTORY_ACTOR.parse().unwrap();
     let other = OTHER_HISTORY_ACTOR.parse().unwrap();
-    let create = transaction_identity_sql(
+    let create = caller_settings_sql(
         &actor,
         "",
         "fixture",
         Some("fixture:probe/create@1.0.0"),
         None,
     );
-    let update = transaction_identity_sql(
+    let update = caller_settings_sql(
         &other,
         "",
         "fixture",
         Some("fixture:probe/update@1.0.0"),
         None,
     );
-    let update_as_creator = transaction_identity_sql(
+    let update_as_creator = caller_settings_sql(
         &actor,
         "",
         "fixture",
         Some("fixture:probe/update@1.0.0"),
         None,
     );
-    let delete = transaction_identity_sql(
+    let delete = caller_settings_sql(
         &actor,
         "",
         "fixture",
@@ -621,7 +621,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.history_probe TO wamn_app;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
-{create};
+SELECT {create};
 SELECT set_config('app.user_id', '{OTHER_HISTORY_ACTOR}', true);
 INSERT INTO public.history_probe (id, amount, created_by, updated_by, created_at, updated_at)
 VALUES (1, 1.0, '{OTHER_HISTORY_ACTOR}', '{OTHER_HISTORY_ACTOR}', '2000-01-01', '2000-01-01');
@@ -644,7 +644,7 @@ COMMIT;
             r#"
 BEGIN;
 SET LOCAL ROLE wamn_app;
-{update};
+SELECT {update};
 INSERT INTO public.history_probe (id, amount) VALUES (1, 1.00)
 ON CONFLICT (id) DO UPDATE
 SET amount = EXCLUDED.amount, created_at = EXCLUDED.created_at, created_by = EXCLUDED.created_by;
@@ -658,7 +658,7 @@ COMMIT;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
-{update_as_creator};
+SELECT {update_as_creator};
 UPDATE public.history_probe SET amount = amount, updated_at = '2000-01-01',
     updated_by = '{HISTORY_ACTOR}' WHERE id = 1;
 COMMIT;
@@ -678,7 +678,7 @@ END $$;
 
 BEGIN;
 SET LOCAL ROLE wamn_app;
-{delete};
+SELECT {delete};
 DELETE FROM public.history_probe WHERE id = 1;
 RESET ROLE;
 DO $$ BEGIN
@@ -741,7 +741,7 @@ END $$;
     .unwrap();
     seed.commit().await.unwrap();
 
-    let without_operation = transaction_identity_sql(&actor, "", "fixture", None, None);
+    let without_operation = caller_settings_sql(&actor, "", "fixture", None, None);
     let mut script = format!(
         r"
 BEGIN;
@@ -758,7 +758,7 @@ DO $$ BEGIN
     EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
     END;
 END $$;
-{without_operation};
+SELECT {without_operation};
 DO $$ BEGIN
     BEGIN
         DELETE FROM public.history_probe WHERE id = 1;
@@ -791,12 +791,12 @@ COMMIT;
         " admin:fix-grades",
         "operator:fix-grades",
     ] {
-        let bind = transaction_identity_sql(&actor, "", "fixture", Some(proposed), None);
+        let bind = caller_settings_sql(&actor, "", "fixture", Some(proposed), None);
         writeln!(
             script,
             "DO $$ BEGIN
                 BEGIN
-                    {bind};
+                    PERFORM {bind};
                     UPDATE public.history_probe SET amount = 2 WHERE id = 1;
                     ASSERT false, 'invalid operation %', {};
                 EXCEPTION WHEN check_violation THEN NULL;

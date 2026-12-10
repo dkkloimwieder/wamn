@@ -9,7 +9,7 @@
 //! transport-neutral and takes an already-open client.
 //!
 //! Principals, project roles, memberships, and tokens carry record-history
-//! stamps. A caller that writes them binds its principal in `platform.tx_identity` in the same
+//! stamps. A caller that writes them sets its principal in the caller settings of the same
 //! transaction. Without a bound actor, the write fails with SQLSTATE `55000`.
 
 use crate::principal::{Principal, canonical_subject, require_display_name, require_email};

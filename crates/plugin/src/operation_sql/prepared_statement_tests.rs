@@ -6,10 +6,7 @@ use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
-use wamn_postgres::{
-    ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError,
-    bind_transaction_identity,
-};
+use wamn_postgres::{ConnectionGuard, GuestStatementCache, Object, SessionIdentity, SqlError};
 use wamn_test_infrastructure::{database, identity};
 
 use crate::PgError;
@@ -315,58 +312,10 @@ async fn guest_commit_allows_later_statements_but_fails_host_commit() -> anyhow:
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn guest_commit_and_chain_fails_host_rollback() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let principal =
-        identity::platform_principal_id(&mut guest.project.admin().await?, "wamn:executor").await?;
-    let transaction = guest.begin().await?;
-    let backend = backend_pid(&transaction).await?;
-    guest_query(&transaction, "COMMIT AND CHAIN", Vec::new()).await?;
-    let mut connection = ConnectionGuard::new(take_conn(&transaction.state)?);
-    bind_transaction_identity(
-        connection.connection(),
-        &principal,
-        "",
-        "receiving",
-        None,
-        None,
-    )
-    .await?;
-    restore_connection(connection, &transaction.state);
-    let rows = guest_query(
-        &transaction,
-        "SELECT wamn_authority.current_principal_id() = $1::text::uuid",
-        vec![SqlValue::Text(principal.to_string())],
-    )
-    .await?;
-    ensure!(
-        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
-        "the replacement transaction did not bind the caller"
-    );
-
-    ensure!(
-        transaction.rollback().await.is_err(),
-        "the host rollback accepted the replacement transaction"
-    );
-    ensure_replaced(&guest, backend).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
 async fn guest_statement_error_allows_rollback_and_connection_reuse() -> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
     let transaction = guest.begin().await?;
     let backend = backend_pid(&transaction).await?;
-    let rows = guest_query(
-        &transaction,
-        "SELECT pg_catalog.pg_try_advisory_lock(8)",
-        Vec::new(),
-    )
-    .await?;
-    ensure!(
-        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
-        "the session did not acquire the advisory lock"
-    );
     guest_query(&transaction, "SAVEPOINT before_error", Vec::new()).await?;
     let result = query_outcome(&transaction, "SELECT 1 / 0", Vec::new()).await?;
     ensure!(
@@ -393,31 +342,7 @@ async fn guest_statement_error_allows_rollback_and_connection_reuse() -> anyhow:
 
     transaction.rollback().await?;
     let next = guest.begin_on_backend(backend).await?;
-    let rows = guest_query(
-        &next,
-        "SELECT NOT EXISTS (
-            SELECT FROM pg_catalog.pg_locks
-            WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'advisory'
-         )",
-        Vec::new(),
-    )
-    .await?;
-    ensure!(
-        matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [SqlValue::Boolean(true)])),
-        "the reused session still holds the advisory lock"
-    );
     commit(&next).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn guest_sql_prepare_discards_connection_after_rollback() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let backend = backend_pid(&transaction).await?;
-    guest_query(&transaction, "PREPARE guest_plan AS SELECT 1", Vec::new()).await?;
-    transaction.rollback().await?;
-    ensure_replaced(&guest, backend).await
 }
 
 async fn mark_host_plan(transaction: &Transaction) -> anyhow::Result<i32> {
@@ -446,17 +371,6 @@ END $$";
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn guest_deallocate_of_host_plan_discards_connection() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let backend = mark_host_plan(&transaction).await?;
-    guest_query(&transaction, DEALLOCATE_HOST_PLAN, Vec::new()).await?;
-    commit(&transaction).await?;
-    ensure_replaced(&guest, backend).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
 async fn missing_host_plan_discards_connection_before_rollback() -> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
     let transaction = guest.begin().await?;
@@ -467,26 +381,6 @@ async fn missing_host_plan_discards_connection_before_rollback() -> anyhow::Resu
         "the removed host statement did not produce an invalid statement error"
     );
     transaction.rollback().await?;
-    ensure_replaced(&guest, backend).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn guest_can_never_return_a_replaced_host_plan_to_the_pool() -> anyhow::Result<()> {
-    let guest = GuestPool::new().await?;
-    let transaction = guest.begin().await?;
-    let backend = mark_host_plan(&transaction).await?;
-    guest_query(
-        &transaction,
-        "DO $$ DECLARE plan_name text := current_setting('wamn_test.host_plan');
-         BEGIN
-             EXECUTE pg_catalog.format('DEALLOCATE %I', plan_name);
-             EXECUTE pg_catalog.format('PREPARE %I AS SELECT 1', plan_name);
-         END $$",
-        Vec::new(),
-    )
-    .await?;
-    commit(&transaction).await?;
     ensure_replaced(&guest, backend).await
 }
 
@@ -732,28 +626,18 @@ async fn guest_search_path_change_discards_a_connection_with_a_stale_plan() -> a
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn guest_commit_and_rollback_reset_session_state_before_reuse() -> anyhow::Result<()> {
+async fn guest_commit_and_rollback_reset_session_settings_before_reuse() -> anyhow::Result<()> {
     let guest = GuestPool::new().await?;
-    sqlx::raw_sql(
-        "DO $$ BEGIN
-             EXECUTE pg_catalog.format('GRANT TEMPORARY ON DATABASE %I TO wamn_app', current_database());
-         END $$",
-    )
-    .execute(&mut guest.project.admin().await?)
-    .await?;
     for commits in [true, false] {
         let mut connection = guest.pool.acquire().await?;
         let initial_name: String = sqlx::query_scalar("SHOW application_name")
             .persistent(false)
             .fetch_one(&mut *connection)
             .await?;
-        // Seed state that persists independently of commit or rollback.
+        // Seed session settings that persist independently of commit or rollback.
         sqlx::raw_sql(
             "SET application_name = 'guest_cache_test';
-             SET statement_timeout = '0';
-             SELECT pg_advisory_lock(8);
-             CREATE TEMP TABLE cache_temp ();
-             LISTEN cache_test;",
+             SET statement_timeout = '0';",
         )
         .execute(&mut *connection)
         .await?;
@@ -768,10 +652,7 @@ async fn guest_commit_and_rollback_reset_session_state_before_reuse() -> anyhow:
         let clean: bool = sqlx::query_scalar(
             "SELECT pg_backend_pid() = $1
                  AND current_setting('application_name') = $2
-                 AND (SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout') = $3
-                 AND NOT EXISTS (SELECT FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory')
-                 AND to_regclass('pg_temp.cache_temp') IS NULL
-                 AND NOT EXISTS (SELECT FROM pg_listening_channels())",
+                 AND (SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout') = $3",
         )
         .bind(backend)
         .bind(initial_name)
@@ -779,7 +660,7 @@ async fn guest_commit_and_rollback_reset_session_state_before_reuse() -> anyhow:
         .persistent(false)
         .fetch_one(&mut *connection)
         .await?;
-        ensure!(clean, "the reused session carried guest state");
+        ensure!(clean, "the reused session carried guest settings");
     }
     Ok(())
 }

@@ -381,7 +381,7 @@ pub async fn assert_no_grant_options(admin: &mut PgConnection, role: &str) -> Re
     Ok(())
 }
 
-/// The relations that `role` can write, other than its own transaction identity, outside `schema`.
+/// The relations that `role` can write outside `schema`.
 pub async fn writes_outside(
     admin: &mut PgConnection,
     role: &str,
@@ -392,9 +392,8 @@ pub async fn writes_outside(
           WHERE {USER_SCHEMA} AND n.nspname IS DISTINCT FROM $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
             AND (has_table_privilege($1::name, c.oid, 'UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
                  OR has_any_column_privilege($1::name, c.oid, 'UPDATE, REFERENCES')
-                 OR (c.oid <> 'platform.tx_identity'::regclass
-                     AND (has_table_privilege($1::name, c.oid, 'INSERT')
-                          OR has_any_column_privilege($1::name, c.oid, 'INSERT'))))"
+                 OR has_table_privilege($1::name, c.oid, 'INSERT')
+                 OR has_any_column_privilege($1::name, c.oid, 'INSERT'))"
     )))
     .bind(role)
     .bind(schema)

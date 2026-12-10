@@ -402,36 +402,3 @@ impl Issuer<'_> {
         Ok(Some((tx, actor)))
     }
 }
-
-/// Context for a failed stage in issuer maintenance.
-#[derive(Debug)]
-pub struct MaintenanceError {
-    pub context: &'static str,
-    pub source: sqlx::Error,
-}
-
-/// Prune old transaction identities with the issuer's fixed statement deadline.
-pub async fn prune_tx_identity(client: &mut PgConnection) -> Result<(), MaintenanceError> {
-    let mut tx = client.begin().await.map_err(|source| MaintenanceError {
-        context: "begin transaction identity cleanup failed",
-        source,
-    })?;
-    sqlx::raw_sql("SET LOCAL statement_timeout = '5s'")
-        .execute(&mut *tx)
-        .await
-        .map_err(|source| MaintenanceError {
-            context: "set transaction identity cleanup timeout failed",
-            source,
-        })?;
-    sqlx::query("SELECT platform.prune_tx_identity()")
-        .execute(&mut *tx)
-        .await
-        .map_err(|source| MaintenanceError {
-            context: "prune system transaction identities failed",
-            source,
-        })?;
-    tx.commit().await.map_err(|source| MaintenanceError {
-        context: "commit transaction identity cleanup failed",
-        source,
-    })
-}

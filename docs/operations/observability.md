@@ -82,8 +82,8 @@ PostgreSQL executes some transaction steps in a single protocol message. The com
 | `wamn.postgres.write_log.record_result` | `wamn.operation.http` | Store a result when its update uses its own round trip | None |
 | `wamn.postgres.write_log.release` | `wamn.operation.http` | Delete a refused claim | None |
 | `wamn.postgres.prepare_commit` | `wamn.operation.http` | Prepare an administration commit | None |
-| `wamn.postgres.commit` | `wamn.operation.http` | Commit, including identity validation and session reset in a guest transaction | Guest batch only, `write_log.result` says whether it includes the write-log update |
-| `wamn.postgres.rollback` | `wamn.operation.http` | Roll back, including the transaction identity test and session reset in a guest transaction | None |
+| `wamn.postgres.commit` | `wamn.operation.http` | Commit, including session reset in a guest transaction | Guest batch only, `write_log.result` says whether it includes the write-log update |
+| `wamn.postgres.rollback` | `wamn.operation.http` | Roll back, including session reset in a guest transaction | None |
 | `wamn.postgres.clear_statement_cache` | `wamn.operation.http` | Clear SQLx's prepared statements before guest SQL runs when the session's cache cannot be reused | None |
 | `wamn.postgres` | `wamn.operation.http` | One guest statement through result streaming | `db.system`, `db.operation`, and the effect fields below |
 | `wamn.postgres.prepare_statement` | `wamn.postgres` | Prepare the guest statement and read its column types | None |

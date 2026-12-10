@@ -41,13 +41,8 @@ async fn app_mutations_require_row_security_in_each_database() {
         for row in rows {
             let relation: String = row.get(0);
             let forced_row_security: bool = row.get(2);
-            // The write log has no project column and no row policy: the database is
-            // the project (docs/architecture/data-access.md#the-write-log). Its
-            // grant is the claim insert and the result column alone.
             assert!(
-                forced_row_security
-                    || relation == "platform.write_log"
-                    || relation == "platform.tx_identity",
+                forced_row_security,
                 "{relation} grants author SQL mutation without forced row security"
             );
         }

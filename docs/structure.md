@@ -61,14 +61,13 @@ Use a direct call in other cases. Before you remove a trait, name the location o
 - Bind and read plain values, such as `String`, `Uuid`, or arrays. Use the constructor to make the domain value.
 - If you map a record often or the mapping can fail, use a private row struct in the crate that owns the SQL.
 - Keep `project_env_key` in shared stores and resource names. A project database holds data for one project environment and needs no column, row policy, or function for that key.
-- Bind the transaction identity with the first insert into unlogged `platform.tx_identity`, which uses an `xid8` key. `wamn_authority.current_identity()` reads that row. Migration and platform logins can resolve their identity through `platform.login_principal`.
+- Bind the caller of a transaction with five transaction-local settings, `wamn.principal_id`, `wamn.role`, `wamn.app`, `wamn.operation` and `wamn.runner`. `wamn_authority.current_identity()` reads them. A login with no caller can resolve its principal through `platform.login_principal`.
 - Follow the [guest transaction rules](architecture/data-access.md#operation-references) when you end a guest transaction.
 - The database owner owns its `SECURITY DEFINER` functions. Set `search_path` to `pg_catalog`. Grant execute only to the named roles that need each function. Give no grant option.
 - `platform."user"` uses a UUID `id` for its primary key, foreign keys, and audit stamps. The issuer and subject pair is unique. Seed the platform and workflow service principals with the schema.
 - The host caches a principal's grants for `revocation_seconds` when it authenticates a route call. When the value is zero, each call reads grants from the project database. Inactive roles grant nothing and keep their assignments and permissions. Store inherited administration in the project database. Only inherited grants give users the reserved `admin` role, which user lists indicate with `admin_covered`.
 - Keep roles and access lists in runtime data. Derive the permissions from the schema and operations. Applications ship with only the reserved `admin` role.
 - Guest SQL logins have no access to the credential metadata, encrypted credential values, or OAuth tables. Use refusal tests and derive grant checks from the role model.
-- Identity prunes transaction identities in the system database every 60 seconds. Org control prunes them in the project databases.
 - Control copies current system authority to all project databases in its org on a regular interval. One failed target cannot stop the other copies. Keep authored grants while access lasts. When access ends, disable the retained user row and remove its role assignments. A write reports any incomplete projection. If both services are available, the next copy applies the revoke and the next grant read sees it.
 - Reconcile authority from current system state. Do not add a queue, retry record, or status route for these copies.
 - Use boolean columns for activity flags. Deactivate orgs, environments, projects, project deployments, applications, roles, and connections. Keep their identity rows.

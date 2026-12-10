@@ -249,15 +249,16 @@ Its handle exposes `query` on the `wamn_app` login.
 The guest handle exposes no transaction completion methods.
 Every composed member borrows the same operation transaction.
 
-The platform trusts application code. The platform team reviews it.
+The [trust rulings](#application-sql-trust) govern application SQL.
 Leave transaction completion to the host.
-A guest that sends `COMMIT` can commit part of the operation and bind another caller for its own later statements.
+A guest that sends `COMMIT` can commit part of the operation and set another caller for its own later statements.
 After a guest `COMMIT`, a later failure can reach the caller as an ordinary refusal while earlier writes stay committed.
-The platform team must revisit this trust decision before it runs application code from outside the team.
 
-The host keeps the transaction ID from its identity insert. The commit and rollback batches require that ID through `wamn_authority.current_identity()`.
-A claim that an early commit stores stays open and becomes `outcome-unknown` under R3.
-The old identity applies only to its original transaction. History triggers and row policies refuse statements with no identity.
+The commit and rollback batches do not test which transaction they end.
+A write whose application SQL ends the transaction still answers `outcome-unknown`, because its commit batch calls `platform.require_caller` before `COMMIT`, and that function refuses with no caller.
+A read has no caller check, so its commit succeeds.
+The caller settings apply only to their own transaction.
+After a guest `COMMIT`, a statement sees no caller until one is set again. History triggers and row policies refuse statements with no caller.
 
 Each query returns column names, a stream of rows, and a closing result.
 The caller consumes the rows, then awaits the closing result to learn whether the query succeeded.
@@ -341,18 +342,26 @@ Shutdown cancellation destroys that connection, so the pool cannot retain its op
 OAuth refresh and the authorization callback commit a lease in the project token row and release the database connection before network I/O. A separate transaction verifies the claim and commits the token and event together.
 Serialization and deadlock errors reach the caller without an automatic transaction retry.
 
+### Application SQL trust
+
+These rulings of the owner (2026-12-10) decide what the platform defends against.
+
+1. Application SQL is trusted inside its own project database. Installing an application into a project accepts that risk. The platform still defends against users, and it keeps orgs, environments and projects apart by database.
+2. History and stamp columns can carry a caller that application SQL set.
+3. An application reads platform tables directly. It writes platform data only through functions that the platform defines.
+4. No reply goes out before the commit of a read answers. A read stays three database trips and a write four.
+
+The begin batch, which sets the caller, and the write log claim stay SQL text with values escaped by PostgreSQL's literal rules.
+The owner names them as the only exception to the rule against building SQL text from values.
+The `platform.finish_write_log` call of the commit batch is part of the write log claim exception.
+The exception keeps the begin of a transaction to one simple-protocol message.
+
 ### Guest session reset
 
 The host uses one round trip to end the guest transaction and reset the session.
-If the rollback identity test fails with `25P02`, the host sends a second batch with rollback and reset only.
-For any other identity test failure, the host destroys the connection. If the transaction IDs differ, the call fails.
-The reset restores authorization, role, settings, and the statement timeout.
-It releases session advisory locks, closes cursors, removes notification subscriptions, and discards temporary objects.
-
-The same batch reads PostgreSQL's prepared statement list.
-The list must contain no SQL-created statements. Its protocol statement count must match SQLx's cache count.
-If the reset succeeds and the list meets both conditions, the host returns the connection to the pool.
-If the reset or either condition fails, the host closes the connection.
+After `COMMIT` or `ROLLBACK`, the batch runs `RESET ALL` and sets the session statement timeout again.
+If the batch succeeds, the host returns the connection to the pool.
+If the reset fails, the host closes the connection.
 
 Apps share the project pool. Reuse of prepared statements requires the same PostgreSQL session, app, and bound search path.
 If the cache owner changes, the host clears a populated cache before guest SQL runs.
@@ -390,7 +399,12 @@ The original audit is in Git history at `a55ac92e4:docs/plan/audit.md`.
 `platform.write_log` holds the idempotency record of every create, update, delete and command in one project database.
 The first project migration installs it, so no application migration names it.
 It has no project column and no row policy, because the database is the project, and no record history: the rows the work writes carry the actor.
-`wamn_app` holds `INSERT`, `SELECT`, `UPDATE (result)` and `DELETE` on it.
+`wamn_app` holds no privilege on it. The host claims, reads, finishes, completes and releases keys through the `SECURITY DEFINER` functions `platform.claim_write_log`, `platform.read_write_log`, `platform.finish_write_log`, `platform.complete_write_log` and `platform.release_write_log` of [project migration 0002](../../deploy/sql/project/0002_write_log_functions.sql). Each function changes or reads the table with one statement, so its waits, conflicts and errors are those of that statement.
+`platform.complete_write_log` stores the result in an open claim. A two-step claim completes through it in its own statement.
+`platform.finish_write_log` completes the claim in the commit batch. It first calls `platform.require_caller`, which refuses with SQLSTATE `WAMN3` when the transaction has no caller.
+The commit batch of a write with no claim calls `platform.require_caller` itself, so the check adds no round trip.
+The begin batch always sets the caller, and the caller ends with the transaction. So no caller means that application SQL ended the host transaction, with `COMMIT` alone or with a new `BEGIN` after it.
+The host then reports `outcome-unknown`, and the claim stays open, as an [unfinished claim](#the-write-log) does.
 Its key is the claim operation without its `@version`, for example `platform-fixture:widget/create`, and the idempotency key.
 The key is the input field that the route's `idempotency` names: `idempotency_key` for a create, and `value.idempotency_key` for a command item.
 An update, a delete, and any other route without a key field key each item by its `request_id`.
@@ -401,9 +415,9 @@ Generated application exports contain no claim implementation.
 The operation boundary invokes each new item alone and returns stored results for completed keys.
 For an operation with SQL, the host opens one transaction per item.
 
-1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
+1. The host sends `BEGIN ISOLATION LEVEL READ COMMITTED`, caller identity, session configuration, any causation message, and the claim insert through `platform.claim_write_log` in one batch. If another transaction holds the key, the insert waits. If that transaction commits, the insert claims nothing.
 2. If the insert claimed nothing, the operation owner reads the conflicting claim in a separate statement. If the claim disappeared, the owner retries the insert. A matching request gets the stored result if one exists. A different request gets `idempotency_conflict` with the detail `{field, intent}`. If the owner reads a claim, the host rolls back and the retry runs no work.
-3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim, and it commits with the work. A refusal rolls back, and the claim goes with it.
+3. If the insert claimed the key, the component does the work in the same transaction. The operation owner stores the result in the claim through `platform.finish_write_log`, and it commits with the work. A refusal rolls back, and the claim goes with it.
 
 The begin batch carries the key and request hash as escaped literals, just as the commit batch carries the result.
 The host runs both batches and the work on the same connection.
@@ -687,7 +701,7 @@ The route refuses a `per=` counter, whose values never change.
 The route declares `invalid_input`, `sequence_not_found`, `counter_not_found`, `counter_assigned_per_key`, `idempotency_conflict`, and `permission_denied`.
 The host uses HTTP 403 `permission-denied` when it refuses the route grant. [Host-run routes](execution.md#host-run-routes)
 
-Guest numbering SQL resolves the sequence through the protected transaction identity.
+Guest numbering SQL resolves the sequence through the caller settings of the transaction.
 The counter-set host route validates the requested application against the release and resolves its sequence id.
 `platform.set_counter` requires a transaction bound to the sequence's application and the registered name for `number_counter.set`.
 The function compares the part of the operation name before `@`.
@@ -974,7 +988,7 @@ In the same statement, it raises the row of the history table in `wamn_history.p
 A changes request uses that watermark to detect an expired cursor.
 
 `wamn_platform` has schema `USAGE` and `SELECT` and `DELETE` on history tables.
-The role can update the pruning watermark and bind a transaction identity.
+The role can update the pruning watermark and set a transaction caller.
 Separate transactions delete expired [write log](#the-write-log) claims in batches, oldest first.
 They use the same advisory lock before they look up the table.
 They also delete expired claims with an unknown outcome.
@@ -992,14 +1006,15 @@ Only the consumer schema requires CDC capture.
 
 ### Actors
 
-The host inserts one caller row into `platform.tx_identity` immediately after `BEGIN`.
-The primary key is `pg_current_xact_id()`. A trigger refuses another transaction id.
-The application login has only INSERT privileges on `platform.tx_identity`. The first insert fixes the caller until the transaction ends.
-The SECURITY DEFINER function `wamn_authority.current_identity()` reads that transaction's row.
-The row carries a required `principal_id`. It can name a user, a service, a platform component, or a workflow run's principal.
-Its accessors expose the principal, role, and application. Policies call them through `(SELECT ...)` and refuse a missing identity.
-A read operation uses `REPEATABLE READ` and takes its snapshot for the insert.
-After the insert, the host sets the transaction to `READ ONLY`.
+The caller of a transaction is five settings: `wamn.principal_id`, `wamn.role`, `wamn.app`, `wamn.operation` and `wamn.runner`.
+Every service sets them with `set_config(name, value, true)` in the system database and in every project database. PostgreSQL drops them when the transaction ends.
+The host sets them in the begin batch, right after `BEGIN`. The batch writes no row and takes no transaction id.
+A setting that was never set and a setting whose transaction ended both mean no caller.
+The SECURITY DEFINER function `wamn_authority.current_identity()` returns the settings as the composite type `platform.tx_identity`, which keeps the name of the caller table it replaces.
+An absent operation or runner is an empty setting, which the function reads as NULL.
+The principal can name a user, a service, a platform component, or a workflow run's principal.
+Its accessors expose the principal, role, and application. Policies call them through `(SELECT ...)` and refuse a missing caller.
+A read operation uses `REPEATABLE READ`, and the host sets the transaction to `READ ONLY` before the statement that sets the caller takes its snapshot.
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 The host sets `client_connection_check_interval` to one second for guest transactions.
 When the deployed component enables `written_join_order`, the same setup statement sets `join_collapse_limit` and `from_collapse_limit` to one.
@@ -1014,15 +1029,15 @@ If a dead connection is still within the one-second idle time, checkout returns 
 
 The actor is the `platform."user"` id of the executing principal, never the credential.
 The [execution page](execution.md#native-dispatch) lists the principal that the host binds for each type of delivery.
-A writer outside the host inserts its caller into `platform.tx_identity` in its own transaction.
-Migrations insert no identity row. Their platform login uses the protected `platform.login_principal` lookup.
+A writer outside the host sets its caller in its own transaction.
+Migrations set no caller. A login with no caller uses the protected `platform.login_principal` lookup. With no caller and no lookup row, the row rules refuse.
 The migration and build verification logins map to `ApplyPackage`. The system database owner `wamn_system` maps to `Provisioning`.
 An arbitrary installer login receives no fallback identity.
 The platform owner owns this lookup. Application logins have no privileges on it.
 Provisioning binds `wamn:provisioning`.
 apply-package binds `wamn:apply-package` for package writes and operation grants.
 The retention task binds `wamn:audit-retention`.
-The identity row of a platform component also sets `operation` to the same `wamn:<component>` name.
+The caller of a platform component also sets `operation` to the same `wamn:<component>` name.
 Administrative SQL must bind the operator's user row, and test fixtures must bind a provisioned test principal.
 Administrative SQL and test fixtures also bind `(wamn_authority.current_identity()).operation` as `admin:<kebab-purpose>`, including a transaction that only deletes rows.
 
@@ -1066,7 +1081,7 @@ The `ingress` component's workload configuration carries `wamn.project_env_key`.
 The event subject keeps its separate organization, project, and short environment tokens.
 Auth cache keys include the environment key, so separate environments keep separate cached facts.
 `wamn_app` can use the `platform` schema and read `user`, `role`, `user_role`, `permission`, `env`, and the platform configuration tables.
-It can run the number functions and `platform.set_pattern` and use the write log. The role has no grant on `platform.pat`.
+It can run the number functions, `platform.set_pattern` and the [write log](#the-write-log) functions. It has no privilege on `platform.write_log` and no grant on `platform.pat`.
 `platform.bump_counter(sequence, counter, key)` is `SECURITY DEFINER`.
 It refuses a sequence outside the bound application with `undefined_object`.
 It advances a PostgreSQL sequence or updates a row-backed counter. [Counters](#counters)
@@ -1074,7 +1089,7 @@ It advances a PostgreSQL sequence or updates a row-backed counter. [Counters](#c
 `platform.assign_counter(sequence, counter, key)` is `SECURITY DEFINER` and requires a sequence from the bound application.
 It gives a `per=` counter one value for each key under a transaction advisory lock.
 It refuses the `''` key with `invalid_parameter_value`.
-`platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and checks the application and operation in the bound transaction identity.
+`platform.set_counter(sequence, counter, key, value)` is `SECURITY DEFINER` and checks the application and operation in the caller settings of the transaction.
 It refuses a value below 1 with `invalid_parameter_value`.
 `platform.set_pattern` is `SECURITY DEFINER` and stores the parts and counter names from the host's parsed pattern.
 It checks the application and operation in the same order.
@@ -1183,7 +1198,7 @@ SQLx creates a history table that records installed versions and checksums in ea
 Each installer holds a session advisory lock across these steps. A session advisory lock starts and ends on one database connection.
 
 1. For the system database, `postgres` makes sure that the required roles exist. Setup then switches to `wamn_system` to install the history helpers, apply the migrations, and apply the system grants. It restores `postgres` to revoke `CONNECT` from `PUBLIC` on other databases. For a project database, setup uses `wamn_migration` for all four steps.
-2. Run `record-history.sql` and its transaction identity grants. Run `record-history-app-grants.sql` next.
+2. Run `record-history.sql` and its caller function grants. Run `record-history-app-grants.sql` next.
 3. Apply the pending numbered files for the database.
 4. For a project, the installer updates counter storage and applies `project-grants.sql` in one transaction. [Project grants](../../deploy/sql/project-grants.sql)
    For both databases, run `definer-privileges.sql` and apply the grants and revokes for that database as the migration owner.
@@ -1348,7 +1363,6 @@ The bootstrap invitation writes system membership. The environment lifecycle pro
 A session requires an active `platform."user"` row in the project environment.
 The caller sees `permission-denied`.
 The host reads the user row and active roles when it resolves the session's grants. [Auth memory](execution.md#auth-memory)
-A second identity insert in the host transaction fails. Application logins have only INSERT privileges on the identity table.
 Administrative SQL still controls its own attribution.
 
 A very large `"P<n>D"` day count ends the current pruning pass.

@@ -32,8 +32,8 @@ The [generated CRUD test](../../crates/codegen/tests/statement_admission_live.rs
 
 ## Record history
 
-Record-history tests insert a row into `platform.tx_identity` before the writes in each transaction.
-The row names the test principal and, for log tests, the operation.
+Record-history tests set the caller settings before the writes in each transaction.
+The settings name the test principal and, for log tests, the operation.
 They compare stamp times by order and by equality inside one transaction, not by exact value.
 Stamp writes run as the production `wamn_app` guest role where the role is the subject.
 The [stamp rules](../architecture/data-access.md#record-history) define the expected results.

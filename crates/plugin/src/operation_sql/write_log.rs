@@ -9,65 +9,62 @@ use tracing::Instrument as _;
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
-use super::identity::{check_transaction_sql, finish_guest_transaction};
+use super::identity::finish_guest_transaction;
 use super::query::interrupted_sql_error;
 use super::transaction::{Transaction, restore_connection, take_conn};
 use super::values::checkout_pg_error;
 use super::{Claim, CommitFailure, DatabaseTarget};
 
 // Autocommit can borrow any guest connection. These statements qualify all
-// relations, casts, operators and functions whose names use the search path.
+// functions and casts whose names use the search path.
+// The app role reaches `platform.write_log` only through the platform functions
+// of `deploy/sql/project/0002_write_log_functions.sql`.
 
 /// Insert the claim of one key, or nothing when a committed row holds the key.
 ///
 /// An uncommitted row of another transaction makes this insert wait until that
 /// transaction ends. A commit makes it return no row, and a rollback lets it
 /// insert.
-const CLAIM_SQL: &str = "INSERT INTO platform.write_log (operation, idempotency_key, request) \
-     VALUES ($1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.bytea) \
-     ON CONFLICT (operation, idempotency_key) DO NOTHING \
-     RETURNING idempotency_key";
+const CLAIM_SQL: &str = "SELECT * FROM platform.claim_write_log($1::pg_catalog.text, \
+     $2::pg_catalog.text, $3::pg_catalog.bytea)";
 
-/// Read the request and the result that a committed claim of one key holds.
-const READ_SQL: &str = "SELECT request, result, \
-     EXTRACT(EPOCH FROM (pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) created_at))::pg_catalog.float8 \
-     FROM platform.write_log WHERE operation OPERATOR(pg_catalog.=) $1::pg_catalog.text \
-     AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text";
+/// Read the request, the result and the age that a committed claim of one key holds.
+const READ_SQL: &str =
+    "SELECT * FROM platform.read_write_log($1::pg_catalog.text, $2::pg_catalog.text)";
 
-/// Store the result in a claim that has none.
-const FINISH_SQL: &str = "UPDATE platform.write_log SET result = $3::pg_catalog.text \
-     WHERE operation OPERATOR(pg_catalog.=) $1::pg_catalog.text \
-     AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text AND result IS NULL \
-     RETURNING idempotency_key";
+/// Store the result in a committed claim that has none.
+const COMPLETE_SQL: &str = "SELECT * FROM platform.complete_write_log($1::pg_catalog.text, \
+     $2::pg_catalog.text, $3::pg_catalog.text)";
 
-/// Check identity, finish the claim, and commit in one batch.
+/// The SQLSTATE of `platform.require_caller` when the transaction has no
+/// caller, because application SQL ended the host transaction.
+const CALLER_REQUIRED: &str = "WAMN3";
+
+/// Finish the claim and commit in one batch. A write checks its caller before
+/// the commit, through the finish when it has one.
 pub(super) async fn commit_transaction(
     mut connection: ConnectionGuard,
-    xid: &str,
     finish: Option<&[String; 3]>,
+    read: bool,
     statement_timeout_ms: u32,
     execution: &InvocationExecution,
 ) -> Result<(), CommitFailure> {
-    let mut batch = check_transaction_sql(xid);
-    write!(
-        batch,
-        " SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
-    )
-    .expect("writing the statement timeout to String cannot fail");
-    if let Some([operation, key, output]) = finish {
-        write!(
+    let mut batch = format!("SET LOCAL statement_timeout = '{statement_timeout_ms}ms';");
+    match finish {
+        Some([operation, key, output]) => write!(
             batch,
-            "WITH finished AS (UPDATE platform.write_log SET result = {}::text \
-             WHERE operation = {}::text AND idempotency_key = {}::text AND result IS NULL \
-             RETURNING idempotency_key) SELECT 1 / count(*)::integer FROM finished;",
-            escape::escape_literal(output),
+            "SELECT 1 / count(*)::integer \
+             FROM platform.finish_write_log({}::text, {}::text, {}::text);",
             escape::escape_literal(operation),
             escape::escape_literal(key),
+            escape::escape_literal(output),
         )
-        .expect("writing write log completion to String cannot fail");
+        .expect("writing write log completion to String cannot fail"),
+        None if !read => batch.push_str("SELECT platform.require_caller();"),
+        None => {}
     }
     batch.push_str("COMMIT;");
-    let commit_statement = 3 + usize::from(finish.is_some());
+    let commit_statement = 2 + usize::from(finish.is_some() || !read);
     let mut statements_completed = 0;
     let result = execution
         .run(finish_guest_transaction(
@@ -79,8 +76,7 @@ pub(super) async fn commit_transaction(
         ))
         .await;
     match result {
-        Some(Ok(true)) => connection.repool(),
-        Some(Ok(false)) => tracing::warn!("guest database prepared statements changed"),
+        Some(Ok(())) => connection.repool(),
         Some(Err(_)) if statements_completed >= commit_statement => {
             tracing::warn!("guest database session reset failed");
         }
@@ -88,8 +84,12 @@ pub(super) async fn commit_transaction(
             let database = error
                 .as_database_error()
                 .and_then(|error| error.try_downcast_ref::<PgDatabaseError>());
-            // Until the identity check passes, the guest can have committed.
-            let refused = database.is_some_and(|error| error.severity() == PgSeverity::Error);
+            // A refusal before any statement completes leaves the outcome unknown.
+            // So does a write with no caller: application SQL ended the host
+            // transaction, and a claim stays open.
+            let refused = database.is_some_and(|error| {
+                error.severity() == PgSeverity::Error && error.code() != CALLER_REQUIRED
+            });
             return Err(if refused && statements_completed > 0 {
                 CommitFailure::RolledBack(map_pg_error(&error))
             } else {
@@ -105,10 +105,8 @@ pub(super) async fn commit_transaction(
 }
 
 /// Free the key of a two-step claim whose request element was refused.
-const RELEASE_SQL: &str = "DELETE FROM platform.write_log \
-     WHERE operation OPERATOR(pg_catalog.=) $1::pg_catalog.text \
-     AND idempotency_key OPERATOR(pg_catalog.=) $2::pg_catalog.text AND result IS NULL \
-     RETURNING idempotency_key";
+const RELEASE_SQL: &str =
+    "SELECT * FROM platform.release_write_log($1::pg_catalog.text, $2::pg_catalog.text)";
 
 /// The write log operation of one operation: the operation without its
 /// `@version`.
@@ -121,9 +119,8 @@ fn log_operation(operation: &wamn_package::canonical_name::CanonicalName) -> &st
 
 pub(super) fn claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(format!(
-        "INSERT INTO platform.write_log (operation, idempotency_key, request) \
-         VALUES ({}::pg_catalog.text, {}::pg_catalog.text, pg_catalog.decode({}, 'hex')) \
-         ON CONFLICT (operation, idempotency_key) DO NOTHING RETURNING idempotency_key",
+        "SELECT * FROM platform.claim_write_log({}::pg_catalog.text, {}::pg_catalog.text, \
+         pg_catalog.decode({}, 'hex'))",
         escape::escape_literal(log_operation(request.operation)),
         escape::escape_literal(request.key),
         escape::escape_literal(&hex::encode(request.bytes)),
@@ -209,7 +206,7 @@ where
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
     let rows = run(
-        sqlx::query(FINISH_SQL)
+        sqlx::query(COMPLETE_SQL)
             .bind(log_operation(operation))
             .bind(key)
             .bind(result),
@@ -378,12 +375,14 @@ impl WriteLog<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error as _, sync::Arc};
+    use std::{error::Error as _, sync::Arc, time::Duration};
 
     use anyhow::Context as _;
     use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
     use wamn_authentication::authorization::Authorization;
+    use wamn_engine::invocation_scope::InvocationExecution;
     use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_package::canonical_name::CanonicalName;
     use wamn_postgres::{
         CredentialProvider, GuestStatementCache, ResolvedCredential, SessionIdentity, WamnPostgres,
     };
@@ -395,8 +394,8 @@ mod tests {
     use crate::number_counter::{NumberSet, NumberSetErrorType, set_number};
     use crate::{OperationHost, PgError};
 
-    use super::super::{ClaimRequest, begin_on_connection};
-    use super::{Claim, ClaimStep, ConnectionGuard, claim_with};
+    use super::super::{ClaimRequest, CommitFailure, DatabaseTarget, begin_on_connection};
+    use super::{Claim, ClaimStep, ConnectionGuard, WriteLog, claim_with};
 
     // The test database listens on a local port instead of the project service address.
     struct LocalGuestCredential(ResolvedCredential);
@@ -515,6 +514,238 @@ mod tests {
             "unexpected number set error: {error}"
         );
         holder.rollback().await?;
+        Ok(())
+    }
+
+    /// Host connections of the app login to the test project database.
+    struct GuestDatabase {
+        postgres: WamnPostgres,
+        project: ProjectId,
+        project_env: ProjectEnvKey,
+    }
+
+    impl GuestDatabase {
+        fn new(login: &url::Url, database: &str) -> anyhow::Result<Self> {
+            let credential = LocalGuestCredential(ResolvedCredential {
+                database_url: login.clone().into(),
+                guest_pool_max_size: 2,
+                platform_pool_max_size: 1,
+                wait_timeout_ms: 5000,
+                statement_timeout_ms: 5000,
+            });
+            let project_env = wamn_registry::name::project_database_key(database)
+                .context("the test database name includes its project coordinates")?;
+            Ok(Self {
+                postgres: WamnPostgres::with_provider(Arc::new(credential)),
+                project: project_env.triple().project,
+                project_env,
+            })
+        }
+
+        fn write_log(&self) -> WriteLog<'_> {
+            WriteLog {
+                postgres: &self.postgres,
+                target: DatabaseTarget {
+                    project: &self.project,
+                    env: &self.project_env,
+                },
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_committed_key_answers_its_claim() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let guest = GuestDatabase::new(&login, &project.database)?;
+        let log = guest.write_log();
+        let operation: CanonicalName = "fixture:widget/create@1.0.0".parse()?;
+        let request = vec![0, 0xff];
+
+        let claim = log.claim(&operation, "first", request.clone()).await?;
+        assert!(matches!(claim, Claim::New), "{claim:?}");
+        let claim = log.claim(&operation, "first", request.clone()).await?;
+        assert!(matches!(claim, Claim::InProgress), "{claim:?}");
+        let claim = log.claim(&operation, "first", vec![1]).await?;
+        assert!(matches!(claim, Claim::Conflict), "{claim:?}");
+        log.complete(&operation, "first", "done".to_owned()).await?;
+        let claim = log.claim(&operation, "first", request.clone()).await?;
+        assert!(
+            matches!(&claim, Claim::Finished(result) if result == "done"),
+            "{claim:?}"
+        );
+
+        log.claim(&operation, "second", request.clone()).await?;
+        log.release_claim(&operation, "second").await?;
+        let claim = log.claim(&operation, "second", request).await?;
+        assert!(matches!(claim, Claim::New), "{claim:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_key_of_an_open_transaction_waits_for_its_end() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let principal =
+            identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
+                .await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let guest = GuestDatabase::new(&login, &project.database)?;
+        let holders =
+            sqlx::PgPool::connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+                .await?;
+        let mut observer = database::observer(&project.postgres, &project.database).await?;
+        let identity = SessionIdentity {
+            user_id: Some(principal),
+            app: Some("widget".parse()?),
+            ..SessionIdentity::default()
+        };
+        let statements = GuestStatementCache::new(1);
+        let operation: CanonicalName = "fixture:widget/create@1.0.0".parse()?;
+        let bytes = [0, 0xff];
+
+        for commit in [true, false] {
+            let key = if commit { "committed" } else { "rolled-back" };
+            let request = ClaimRequest {
+                operation: &operation,
+                key,
+                bytes: &bytes,
+            };
+            let mut started = false;
+            let (holder, claimed) = begin_on_connection(
+                ConnectionGuard::new(holders.acquire().await?),
+                &identity,
+                false,
+                None,
+                5000,
+                &statements,
+                Some((&request, &mut started)),
+            )
+            .await?;
+            assert!(claimed);
+            holder.stage_finish(&operation, key, "done".to_owned());
+
+            let (claim, ()) = tokio::try_join!(
+                async {
+                    anyhow::Ok(
+                        guest
+                            .write_log()
+                            .claim(&operation, key, bytes.to_vec())
+                            .await?,
+                    )
+                },
+                async {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while !sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks \
+                             WHERE locktype = 'transactionid' AND NOT granted)",
+                        )
+                        .fetch_one(&mut observer)
+                        .await?
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        anyhow::Ok(())
+                    })
+                    .await
+                    .context("the second claim did not wait for the open transaction")??;
+                    if commit {
+                        holder
+                            .commit(Some(InvocationExecution::default()))
+                            .await
+                            .map_err(|failure| anyhow::anyhow!("{failure:?}"))?;
+                    } else {
+                        holder.rollback().await?;
+                    }
+                    anyhow::Ok(())
+                }
+            )?;
+            if commit {
+                assert!(
+                    matches!(&claim, Claim::Finished(result) if result == "done"),
+                    "{claim:?}"
+                );
+            } else {
+                assert!(matches!(claim, Claim::New), "{claim:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn a_write_whose_sql_ends_its_transaction_leaves_the_claim_open() -> anyhow::Result<()> {
+        let project = database::project().await?;
+        let principal =
+            identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning")
+                .await?;
+        let login = project.login_url(WorkloadRoleFamily::App.login_name())?;
+        let holders =
+            sqlx::PgPool::connect_with(wamn_postgres::connect_options(login.as_str()).await?)
+                .await?;
+        let mut observer = database::observer(&project.postgres, &project.database).await?;
+        let identity = SessionIdentity {
+            user_id: Some(principal),
+            app: Some("widget".parse()?),
+            ..SessionIdentity::default()
+        };
+        let statements = GuestStatementCache::new(1);
+        let operation: CanonicalName = "fixture:widget/create@1.0.0".parse()?;
+        let bytes = [0, 0xff];
+
+        for (key, guest_sql) in [
+            ("normal", &[][..]),
+            ("commit", &["COMMIT"][..]),
+            ("commit-and-begin", &["COMMIT", "BEGIN"][..]),
+        ] {
+            let request = ClaimRequest {
+                operation: &operation,
+                key,
+                bytes: &bytes,
+            };
+            let mut started = false;
+            let (transaction, claimed) = begin_on_connection(
+                ConnectionGuard::new(holders.acquire().await?),
+                &identity,
+                false,
+                None,
+                5000,
+                &statements,
+                Some((&request, &mut started)),
+            )
+            .await?;
+            assert!(claimed, "{key}");
+            for sql in guest_sql {
+                let rows = transaction
+                    .query(
+                        InvocationExecution::default(),
+                        (*sql).to_owned(),
+                        Vec::new(),
+                        tracing::Span::none(),
+                    )
+                    .await?;
+                rows.finished.await??;
+            }
+            transaction.stage_finish(&operation, key, "done".to_owned());
+            let outcome = transaction
+                .commit(Some(InvocationExecution::default()))
+                .await;
+            let open: bool = sqlx::query_scalar(
+                "SELECT result IS NULL FROM platform.write_log WHERE idempotency_key = $1",
+            )
+            .bind(key)
+            .fetch_one(&mut observer)
+            .await?;
+            if guest_sql.is_empty() {
+                assert!(outcome.is_ok() && !open, "{key}: {outcome:?}");
+            } else {
+                assert!(
+                    matches!(outcome, Err(CommitFailure::Uncertain(_))) && open,
+                    "{key}: {outcome:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

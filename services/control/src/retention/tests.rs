@@ -172,7 +172,7 @@ async fn retention_deletes_only_values_with_a_successor_at_least_five_minutes_ol
 
     let login = database.login_url(wamn_role::PLATFORM_LOGIN)?;
     let mut platform = wamn_postgres::connect(login.as_str()).await?;
-    super::prune_identities(&mut platform).await?;
+    super::prune_credentials(&mut platform).await?;
 
     assert!(
         read_encrypted_credential(&mut platform, expired)

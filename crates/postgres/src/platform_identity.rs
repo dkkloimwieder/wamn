@@ -4,6 +4,8 @@ use postgres_protocol::escape::escape_literal;
 use sqlx::PgConnection;
 use wamn_identity_protocol::PlatformComponent;
 
+use crate::transaction_identity::caller_settings_expressions;
+
 /// Bind a component as the caller and operation in the open transaction.
 pub async fn bind_platform_principal(
     connection: &mut PgConnection,
@@ -23,29 +25,38 @@ pub async fn bind_platform_identity(
     app: &str,
     operation: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO platform.tx_identity (principal_id, role, app, operation) \
-         VALUES (wamn_authority.platform_principal($1), '', $2, $3)",
-    )
-    .bind(component.principal_name())
-    .bind(app)
-    .bind(operation)
-    .execute(connection)
-    .await?;
+    let statement = format!(
+        "SELECT {}",
+        caller_settings_expressions([
+            "wamn_authority.platform_principal($1)::text",
+            "''",
+            "$2",
+            "COALESCE($3, '')",
+            "''",
+        ])
+    );
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .bind(component.principal_name())
+        .bind(app)
+        .bind(operation)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 
 /// Render a component binding for a transaction batch.
 pub fn bind_platform_principal_sql(component: PlatformComponent) -> String {
-    let mut statement = platform_identity_sql(component);
-    statement.push_str(";\n");
-    statement
+    format!("SELECT {};\n", platform_caller_sql(component))
 }
 
-pub(crate) fn platform_identity_sql(component: PlatformComponent) -> String {
+/// Render the caller settings of a component that is also the operation.
+pub(crate) fn platform_caller_sql(component: PlatformComponent) -> String {
     let name = escape_literal(&component.principal_name());
-    format!(
-        "INSERT INTO platform.tx_identity (principal_id, role, app, operation) \
-         VALUES (wamn_authority.platform_principal({name}), '', '', {name})"
-    )
+    caller_settings_expressions([
+        format!("wamn_authority.platform_principal({name})::text"),
+        "''".to_owned(),
+        "''".to_owned(),
+        name,
+        "''".to_owned(),
+    ])
 }

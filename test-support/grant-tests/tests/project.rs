@@ -256,15 +256,11 @@ async fn app_login_refusals() -> anyhow::Result<()> {
         "{login} reaches mapped platform logins: {reached:?}"
     );
 
-    // Identity storage: no read, no login mapping, no change to a bound identity.
+    // Login mapping: no read and no change.
     let mut contract: Vec<String> = [
-        "SELECT FROM platform.tx_identity",
         "SELECT FROM platform.login_principal",
         "INSERT INTO platform.login_principal (login, principal_id) \
          VALUES (current_user, uuidv7())",
-        "UPDATE platform.tx_identity SET role = role",
-        "DELETE FROM platform.tx_identity",
-        "TRUNCATE platform.tx_identity",
     ]
     .map(String::from)
     .to_vec();
@@ -296,46 +292,11 @@ async fn app_login_refusals() -> anyhow::Result<()> {
         .execute(&mut actor)
         .await?;
 
-    // A bound identity is not replaced, and no identity binds another transaction.
     let principal = wamn_test_infrastructure::identity::platform_principal_id(
         &mut admin,
         &wamn_principal::PlatformComponent::Executor.principal_name(),
     )
     .await?;
-    let mut transaction = actor.begin().await?;
-    wamn_postgres::bind_transaction_identity(
-        &mut transaction,
-        &principal,
-        "viewer",
-        "fixture",
-        None,
-        None,
-    )
-    .await?;
-    let replaced = wamn_postgres::bind_transaction_identity(
-        &mut transaction,
-        &principal,
-        "admin",
-        "fixture",
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(common::sqlstate(&replaced).as_deref(), Some("23505"));
-    transaction.rollback().await?;
-    let mut transaction = actor.begin().await?;
-    let other = sqlx::query(
-        "INSERT INTO platform.tx_identity (xid, principal_id, role, app) \
-         VALUES ('1'::xid8, $1, 'viewer', 'fixture')",
-    )
-    .bind(sqlx::types::Uuid::from(principal))
-    .execute(&mut *transaction)
-    .await
-    .unwrap_err();
-    assert_eq!(common::sqlstate(&other).as_deref(), Some("42501"));
-    transaction.rollback().await?;
-
     // Catalog rows stay hidden from a transaction without a bound identity.
     let mut seed = admin.begin().await?;
     wamn_postgres::bind_platform_identity(
@@ -370,6 +331,43 @@ async fn app_login_refusals() -> anyhow::Result<()> {
     assert_eq!(visible, 1);
     transaction.rollback().await?;
     println!("{login}: {checked} refused actions");
+    Ok(())
+}
+
+/// The app login writes platform data only through platform functions.
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn app_login_writes_no_platform_table() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let login = WorkloadRoleFamily::App.login_name();
+    let mut admin = project.admin().await?;
+    // A column privilege check also counts the privilege on the table.
+    let tables: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT format('%I.%I', n.nspname, c.relname),
+                has_table_privilege($1::name, c.oid, 'DELETE')
+                    OR has_any_column_privilege($1::name, c.oid, 'INSERT, UPDATE'),
+                has_any_column_privilege($1::name, c.oid, 'SELECT')
+         FROM pg_catalog.pg_class AS c
+         JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'platform' AND c.relkind IN ('r', 'p')
+         ORDER BY 1",
+    )
+    .bind(login)
+    .fetch_all(&mut admin)
+    .await?;
+    let writable: Vec<&str> = tables
+        .iter()
+        .filter_map(|(table, writes, _)| writes.then_some(table.as_str()))
+        .collect();
+    let readable: Vec<&str> = tables
+        .iter()
+        .filter_map(|(table, _, reads)| reads.then_some(table.as_str()))
+        .collect();
+    println!("{login} reads {readable:?}");
+    assert!(
+        writable.is_empty(),
+        "{login} can insert, update or delete in {writable:?}"
+    );
     Ok(())
 }
 
