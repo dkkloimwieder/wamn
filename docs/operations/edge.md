@@ -77,7 +77,7 @@ wamn-web --settings <path>
 
 Web watches Services with the `wamn.dev/web-release=true` label and Namespaces with the `wamn.dev/org-name` label.
 It keeps its route table in memory.
-It serves HTTP 503 for routes until both initial lists finish. The `/healthz` endpoint stays available.
+It serves HTTP 503 for routes until both initial lists finish. The health port answers during that time.
 If a watch ends, web keeps its routes while it requests a fresh list.
 
 ### Health port, connection limit and pod count
@@ -93,7 +93,8 @@ The reason for the default is memory. One idle connection measured 18 KiB, and a
 If you raise the limit, raise `edge.resources.limits.memory` by about 40 KiB for each added connection.
 
 Set `edge.replicas` in the platform Helm values to change the edge pod count. The default is 1.
-The chart asks the scheduler to put each edge pod on its own node. A pod count of one per platform node spreads the load across the nodes.
+The chart spreads the edge pods evenly over the nodes that they can use, with a skew of at most one pod. The spread does not count tainted database and host nodes. When the pod count equals the node count, each node holds one edge pod.
+With more than one pod, a rollout removes one old pod before it adds a new pod, so the new pod goes to the free node. With one pod, a rollout adds the new pod first.
 Any count of 1 or more is correct:
 
 - Each pod watches the routes and keeps its own route table. A new pod serves HTTP 503 for routes until its own lists finish.

@@ -364,9 +364,6 @@ async fn respond(
     trusted_proxy_hops: usize,
     request: hyper::Request<hyper::body::Incoming>,
 ) -> anyhow::Result<Response<ProxyBody>> {
-    if request.uri().path() == HEALTH_PATH {
-        return Ok(boxed(empty(StatusCode::OK)));
-    }
     let host = request
         .headers()
         .get(HOST)
@@ -635,6 +632,9 @@ async fn run(
     shutdown: impl Future<Output = std::io::Result<()>>,
 ) -> anyhow::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
+    // The probes have their own task, so that no accept error or burst of the
+    // request listener stops them.
+    tasks.spawn(serve_probes(health));
     let permits = Arc::new(Semaphore::new(max_connections.get()));
     let routes = front.releases.watch();
     tokio::pin!(routes, shutdown);
@@ -650,10 +650,6 @@ async fn run(
                 let permit = Arc::clone(&permits).try_acquire_owned().ok();
                 tasks.spawn(serve_connection(stream, peer.ip(), Arc::clone(&front), permit));
             }
-            accepted = health.accept() => {
-                let Some((stream, _)) = connection(accepted).await else { continue };
-                tasks.spawn(serve_health(stream));
-            }
         }
     }
     tasks.shutdown().await;
@@ -668,6 +664,21 @@ async fn connection<T>(accepted: std::io::Result<T>) -> Option<T> {
             tracing::warn!(%error, "could not accept web connection");
             tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
             None
+        }
+    }
+}
+
+/// Accept the probe connections of `listener` until the task ends.
+async fn serve_probes(listener: TcpListener) {
+    let mut probes = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = probes.join_next(), if !probes.is_empty() => {}
+            accepted = listener.accept() => {
+                if let Some((stream, _)) = connection(accepted).await {
+                    probes.spawn(serve_health(stream));
+                }
+            }
         }
     }
 }
@@ -745,7 +756,6 @@ async fn serve_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::Empty;
     use object_store::memory::InMemory;
 
     #[test]
@@ -944,74 +954,56 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn health_stays_available_while_routes_wait_for_discovery() {
-        let releases = Releases::new(
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_answers_and_routes_refuse_while_routes_wait_for_discovery() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        // No Kubernetes API answers, so the route table never finishes loading.
+        let api =
             KubernetesApi::from_config(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
-                .unwrap(),
-            "example.test".parse().unwrap(),
-        );
-        let web = Web { store: None };
-        let proxy = proxy(
-            include_bytes!("fixtures/rollout-ca.pem"),
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        let (front, back) = tokio::io::duplex(4096);
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move {
-            let service = service_fn(|request| async {
-                Ok::<_, Infallible>(
-                    respond(
-                        &web,
-                        &releases,
-                        &proxy,
-                        "https://localhost",
-                        std::net::Ipv4Addr::LOCALHOST.into(),
-                        0,
-                        request,
-                    )
-                    .await
-                    .unwrap(),
-                )
-            });
-            hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(back), service)
-                .await
                 .unwrap();
+        let front = Arc::new(Front {
+            web: Web { store: None },
+            releases: Releases::new(api, "example.test".parse().unwrap()),
+            proxy: proxy(
+                include_bytes!("fixtures/rollout-ca.pem"),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            identity_password_url: "https://localhost".into(),
+            trusted_proxy_hops: 0,
         });
+        let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let health = listen(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let (address, health_address) =
+            (listener.local_addr().unwrap(), health.local_addr().unwrap());
+        let edge = tokio::spawn(run(
+            listener,
+            health,
+            front,
+            MAX_CONNECTIONS,
+            std::future::pending(),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (mut client, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(front))
+            let probe = tokio::task::spawn_blocking(move || probe(health_address));
+            assert_eq!(probe.await.unwrap().unwrap(), 200);
+            for (host, path) in [
+                ("dev.acme.example.test", "/config.json"),
+                ("acme.example.test", "/shop/stock/api/health"),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                tokio::io::BufReader::new(stream)
+                    .read_line(&mut line)
                     .await
                     .unwrap();
-            tasks.spawn(async move { connection.await.unwrap() });
-            for (host, path, status) in [
-                ("dev.acme.example.test", "/healthz", StatusCode::OK),
-                (
-                    "dev.acme.example.test",
-                    "/config.json",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ),
-                (
-                    "acme.example.test",
-                    "/shop/stock/api/health",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ),
-            ] {
-                let request = hyper::Request::builder()
-                    .uri(path)
-                    .header(HOST, host)
-                    .body(Empty::<Bytes>::new())
-                    .unwrap();
-                let response = client.send_request(request).await.unwrap();
-                assert_eq!(response.status(), status);
-                response.into_body().collect().await.unwrap();
+                assert_eq!(line.split(' ').nth(1), Some("503"), "{path}");
             }
         })
         .await
         .expect("answer health and route requests before discovery");
-        tasks.shutdown().await;
+        edge.abort();
     }
 
     /// Serve empty Namespace and Service lists and hold every watch open, so

@@ -130,11 +130,27 @@ fn edge_pod_count_connection_limit_and_health_port_render() -> anyhow::Result<()
         policy["spec"]["default"]["config"]["httpHealthCheck"]["port"],
         health["containerPort"]
     );
+    // GCP runs one edge pod on each platform node, and a rollout frees a node first.
+    let deployment = find(&objects, "Deployment")?;
+    assert_eq!(deployment["spec"]["replicas"], 3);
+    let spread = &deployment["spec"]["template"]["spec"]["topologySpreadConstraints"][0];
+    assert_eq!(spread["whenUnsatisfiable"], "DoNotSchedule");
+    assert_eq!(spread["nodeTaintsPolicy"], "Honor");
+    assert_eq!(
+        deployment["spec"]["strategy"]["rollingUpdate"]["maxSurge"],
+        0
+    );
 
-    values["edge"]["replicas"] = json!(3);
+    // One pod, as on kind, keeps a surge rollout.
+    values["edge"]["replicas"] = json!(1);
     values["edge"]["maxConnections"] = json!(2048);
     let objects = render_platform_with(values, &templates)?;
-    assert_eq!(find(&objects, "Deployment")?["spec"]["replicas"], 3);
+    let deployment = find(&objects, "Deployment")?;
+    assert_eq!(deployment["spec"]["replicas"], 1);
+    assert_eq!(
+        deployment["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"],
+        0
+    );
     assert_eq!(web_settings(&objects)?["max_connections"], 2048);
     Ok(())
 }

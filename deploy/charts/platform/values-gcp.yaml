@@ -18,6 +18,8 @@ edge:
   gateway:
     address: wamn-edge
     certificateMap: wamn-edge
+  # One edge pod for each of the three platform nodes.
+  replicas: 3
   trustedProxyHops: 2
 opentelemetry-collector:
   useGOMEMLIMIT: true
