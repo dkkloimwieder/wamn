@@ -1,7 +1,7 @@
 apiVersion: v2
 name: wamn-env
 type: application
-version: 0.1.154
+version: 0.1.155
 dependencies:
 - name: runtime-operator
   version: 2.13.1
