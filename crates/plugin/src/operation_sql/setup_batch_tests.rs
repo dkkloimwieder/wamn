@@ -1,30 +1,30 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use futures_util::StreamExt as _;
-use tracing_subscriber::layer::SubscriberExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use wamn_engine::invocation_scope::InvocationExecution;
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
-use wamn_postgres::{SessionIdentity, SqlError, prepare_identity};
+use wamn_postgres::{GuestConnection, SessionIdentity, SqlError, prepare_identity};
 use wamn_test_infrastructure::database::{self, Project};
 use wamn_test_infrastructure::identity;
 
 use super::test_pool::{TIMEOUT_MS, TestGuestPool};
-use super::transaction::Setup;
-use super::{Claim, ClaimRequest, ClaimSend, SqlValue, Transaction, begin_on_connection};
+use super::{
+    Claim, ClaimRequest, ClaimSend, SqlValue, Transaction, begin_on_connection, begin_with_batch,
+};
 
-async fn guest(project: &Project) -> anyhow::Result<(TestGuestPool, SessionIdentity)> {
+async fn caller(project: &Project) -> anyhow::Result<SessionIdentity> {
     let principal =
         identity::platform_principal_id(&mut project.admin().await?, "wamn:provisioning").await?;
-    let identity = SessionIdentity {
+    Ok(SessionIdentity {
         user_id: Some(principal),
         app: Some("receiving".parse()?),
         ..SessionIdentity::default()
-    };
-    Ok((TestGuestPool::new(project)?, identity))
+    })
 }
 
 async fn admin_sql(project: &Project, sql: &'static str) -> anyhow::Result<()> {
@@ -34,7 +34,7 @@ async fn admin_sql(project: &Project, sql: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn row_count(project: &Project, sql: &'static str) -> anyhow::Result<i64> {
+async fn scalar(project: &Project, sql: &'static str) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(sql)
         .fetch_one(&mut project.admin().await?)
         .await?)
@@ -44,14 +44,13 @@ async fn query(
     transaction: &Transaction,
     sql: &str,
     parameters: Vec<SqlValue>,
-    statement_span: tracing::Span,
 ) -> anyhow::Result<Result<Vec<Vec<SqlValue>>, SqlError>> {
     let mut rows = match transaction
         .query(
             InvocationExecution::default(),
             sql.to_owned(),
             parameters,
-            statement_span,
+            tracing::Span::none(),
         )
         .await
     {
@@ -65,68 +64,107 @@ async fn query(
     Ok(rows.finished.await?.map(|()| result))
 }
 
+async fn begin(
+    connection: GuestConnection,
+    identity: &SessionIdentity,
+    read: bool,
+) -> anyhow::Result<Transaction> {
+    let (transaction, _) =
+        begin_on_connection(connection, identity, read, None, TIMEOUT_MS, None).await?;
+    Ok(transaction)
+}
+
+/// Run `statement` once and roll back, so that the pooled connection keeps it prepared.
+async fn prepare_on_pool(
+    pool: &TestGuestPool,
+    identity: &SessionIdentity,
+    statement: &str,
+) -> anyhow::Result<()> {
+    let transaction = begin(pool.acquire().await?, identity, false).await?;
+    query(&transaction, statement, Vec::new())
+        .await?
+        .map_err(|_| anyhow::anyhow!("the statement failed in a good transaction"))?;
+    transaction.rollback().await?;
+    Ok(())
+}
+
+const LOGGED_INSERT: &str = "INSERT INTO public.setup_example \
+     VALUES (pg_catalog.nextval('public.setup_sequence')) RETURNING id";
+
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn a_failed_setup_batch_returns_its_error_and_the_statement_changes_nothing()
 -> anyhow::Result<()> {
     let project = database::project().await?;
-    let (pool, identity) = guest(&project).await?;
-    // The caller insert of the setup batch fails after its BEGIN.
+    let identity = caller(&project).await?;
+    let pool = TestGuestPool::new(&project)?;
     admin_sql(
         &project,
-        "CREATE TABLE public.setup_example (id integer);
-         GRANT INSERT, SELECT ON public.setup_example TO wamn_app;
-         REVOKE INSERT ON platform.tx_identity FROM wamn_app;",
+        "CREATE SEQUENCE public.setup_sequence;
+         CREATE TABLE public.setup_example (id bigint);
+         GRANT USAGE ON SEQUENCE public.setup_sequence TO wamn_app;
+         GRANT INSERT, SELECT ON public.setup_example TO wamn_app;",
     )
     .await?;
-    let (transaction, _) = begin_on_connection(
-        pool.acquire().await?,
-        &identity,
-        false,
-        None,
-        TIMEOUT_MS,
-        None,
+    // A cached statement leaves with the setup batch.
+    prepare_on_pool(&pool, &identity, LOGGED_INSERT).await?;
+    // The caller insert of the setup batch now fails after its BEGIN.
+    admin_sql(
+        &project,
+        "REVOKE INSERT ON platform.tx_identity FROM wamn_app",
     )
     .await?;
-    let outcome = query(
-        &transaction,
-        "INSERT INTO public.setup_example VALUES (1) RETURNING id",
-        Vec::new(),
-        tracing::Span::none(),
-    )
-    .await?;
+    let position = "SELECT last_value FROM public.setup_sequence";
+    let before = scalar(&project, position).await?;
+    let transaction = begin(pool.acquire().await?, &identity, false).await?;
+    let outcome = query(&transaction, LOGGED_INSERT, Vec::new()).await?;
     ensure!(
         matches!(outcome, Err(SqlError::PermissionDenied)),
         "the statement did not return the error of its setup batch"
     );
     transaction.rollback().await?;
     ensure!(
-        row_count(&project, "SELECT count(*) FROM public.setup_example").await? == 0,
+        scalar(&project, position).await? == before,
+        "the statement behind the failed setup batch ran"
+    );
+    ensure!(
+        scalar(&project, "SELECT count(*) FROM public.setup_example").await? == 0,
         "the statement behind the failed setup batch changed the table"
     );
     Ok(())
 }
+
+const STAMPED_INSERT: &str = "INSERT INTO public.stamped_example (id) \
+     VALUES (pg_catalog.nextval('public.stamped_sequence'))";
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn a_statement_sent_when_begin_did_not_run_is_refused_by_the_row_rules() -> anyhow::Result<()>
 {
     let project = database::project().await?;
-    let (pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
+    let pool = TestGuestPool::new(&project)?;
     admin_sql(
         &project,
-        "CREATE TABLE public.stamped_example (
-             id integer PRIMARY KEY,
+        "CREATE SEQUENCE public.stamped_sequence;
+         CREATE TABLE public.stamped_example (
+             id bigint PRIMARY KEY,
              created_at timestamptz, created_by uuid,
              updated_at timestamptz, updated_by uuid);
          CREATE TRIGGER stamp BEFORE INSERT OR UPDATE ON public.stamped_example
              FOR EACH ROW EXECUTE FUNCTION
              wamn_history.stamp_row('created_at','created_by','updated_at','updated_by');
+         GRANT USAGE ON SEQUENCE public.stamped_sequence TO wamn_app;
          GRANT INSERT, SELECT ON public.stamped_example TO wamn_app;",
     )
     .await?;
-    // PostgreSQL parses a whole simple query before it runs any part of it,
-    // so a syntax error keeps BEGIN and the caller insert from running.
+    // A cached statement leaves with the setup batch.
+    prepare_on_pool(&pool, &identity, STAMPED_INSERT).await?;
+    let position = "SELECT last_value FROM public.stamped_sequence";
+    let before = scalar(&project, position).await?;
+    // Every value of a setup batch is escaped, so no caller input keeps BEGIN
+    // from running. PostgreSQL parses a whole simple query before it runs any
+    // part of it, so a syntax error appended to the batch does.
     let mut bound = prepare_identity(
         AuthorityClass::GuestSql,
         false,
@@ -134,42 +172,127 @@ async fn a_statement_sent_when_begin_did_not_run_is_refused_by_the_row_rules() -
         TIMEOUT_MS,
     )?;
     bound.append_statement(sqlx::AssertSqlSafe("SELECT ("));
-    let mut connection = pool.acquire().await?;
-    let begin = bound.hold_guest(connection.connection(), &identity, None);
-    let transaction = Transaction::new(connection, Setup::Held(begin), TIMEOUT_MS, false);
-    let outcome = query(
-        &transaction,
-        "INSERT INTO public.stamped_example (id) VALUES (1)",
-        Vec::new(),
-        tracing::Span::none(),
+    let (transaction, _) = begin_with_batch(
+        pool.acquire().await?,
+        bound,
+        &identity,
+        false,
+        TIMEOUT_MS,
+        None,
     )
     .await?;
+    let outcome = query(&transaction, STAMPED_INSERT, Vec::new()).await?;
     ensure!(
         matches!(&outcome, Err(SqlError::QueryError((code, _))) if code == "42601"),
         "the statement did not return the error of its setup batch"
     );
     transaction.rollback().await?;
     ensure!(
-        row_count(&project, "SELECT count(*) FROM public.stamped_example").await? == 0,
+        scalar(&project, position).await? > before,
+        "the statement did not run without its BEGIN"
+    );
+    ensure!(
+        scalar(&project, "SELECT count(*) FROM public.stamped_example").await? == 0,
         "a statement with no caller row wrote a row"
     );
     Ok(())
 }
 
-/// Count the spans that close.
-struct ClosedSpans(Arc<AtomicUsize>);
+/// A TCP relay in front of the test database. It counts answer rounds: each
+/// time the server answers after the client sent data.
+struct Relay {
+    port: u16,
+    rounds: Arc<Mutex<Rounds>>,
+}
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ClosedSpans {
-    fn on_close(&self, _id: tracing::Id, _context: tracing_subscriber::layer::Context<'_, S>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+#[derive(Default)]
+struct Rounds {
+    client_sent: bool,
+    count: usize,
+}
+
+impl Relay {
+    async fn start(target: (String, u16)) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let rounds = Arc::new(Mutex::new(Rounds::default()));
+        let counted = Arc::clone(&rounds);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) = TcpStream::connect((target.0.as_str(), target.1)).await else {
+                    continue;
+                };
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                tokio::spawn(forward(
+                    client_read,
+                    server_write,
+                    Arc::clone(&counted),
+                    true,
+                ));
+                tokio::spawn(forward(
+                    server_read,
+                    client_write,
+                    Arc::clone(&counted),
+                    false,
+                ));
+            }
+        });
+        Ok(Self { port, rounds })
     }
+
+    fn rounds(&self) -> usize {
+        self.rounds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count
+    }
+}
+
+async fn forward(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    rounds: Arc<Mutex<Rounds>>,
+    from_client: bool,
+) {
+    let mut buffer = vec![0; 64 * 1024];
+    while let Ok(read) = from.read(&mut buffer).await
+        && read > 0
+    {
+        {
+            let mut rounds = rounds.lock().unwrap_or_else(PoisonError::into_inner);
+            if from_client {
+                rounds.client_sent = true;
+            } else if rounds.client_sent {
+                rounds.client_sent = false;
+                rounds.count += 1;
+            }
+        }
+        if to.write_all(&buffer[..read]).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// A pool of the app login whose connections go through a new relay.
+async fn relayed_pool(project: &Project) -> anyhow::Result<(Relay, TestGuestPool)> {
+    let mut url = project.login_url(wamn_role::APP_LOGIN)?;
+    let target = (
+        url.host_str().context("the login has a host")?.to_owned(),
+        url.port().context("the login has a port")?,
+    );
+    let relay = Relay::start(target).await?;
+    url.set_port(Some(relay.port))
+        .map_err(|()| anyhow::anyhow!("set the relay port"))?;
+    let pool = TestGuestPool::with_url(project, url)?;
+    Ok((relay, pool))
 }
 
 const READ_BY_ID: &str =
     "SELECT value, pg_catalog.pg_backend_pid() FROM public.read_by_id_example WHERE id = $1";
 
-async fn read_by_id(transaction: &Transaction, span: tracing::Span) -> anyhow::Result<i32> {
-    let rows = query(transaction, READ_BY_ID, vec![SqlValue::Int32(1)], span)
+async fn read_by_id(transaction: &Transaction) -> anyhow::Result<i32> {
+    let rows = query(transaction, READ_BY_ID, vec![SqlValue::Int32(1)])
         .await?
         .map_err(|_| anyhow::anyhow!("the read by id failed"))?;
     let [row] = rows.as_slice() else {
@@ -182,14 +305,28 @@ async fn read_by_id(transaction: &Transaction, span: tracing::Span) -> anyhow::R
     Ok(*pid)
 }
 
-/// Every wait of a guest transaction on the database has its own span, and
-/// the first statement carries the setup batch. A read by id that waits once
-/// closes one span, its statement span, before it finishes.
+/// Run one read by id from `authorize` to `finish-read` and return the
+/// answer rounds that it waited for and its backend.
+async fn counted_read(
+    pool: &TestGuestPool,
+    identity: &SessionIdentity,
+    relay: &Relay,
+) -> anyhow::Result<(usize, i32)> {
+    let connection = pool.acquire().await?;
+    let before = relay.rounds();
+    let read = begin(connection, identity, true).await?;
+    let backend = read_by_id(&read).await?;
+    read.finish_read(Some(InvocationExecution::default()))
+        .await
+        .map_err(|_| anyhow::anyhow!("the read did not finish"))?;
+    Ok((relay.rounds() - before, backend))
+}
+
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn a_read_by_id_waits_for_one_trip() -> anyhow::Result<()> {
     let project = database::project().await?;
-    let (pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
     admin_sql(
         &project,
         "CREATE TABLE public.read_by_id_example (id integer PRIMARY KEY, value text);
@@ -197,36 +334,50 @@ async fn a_read_by_id_waits_for_one_trip() -> anyhow::Result<()> {
          GRANT SELECT ON public.read_by_id_example TO wamn_app;",
     )
     .await?;
-    // The first read prepares the statement on the one pooled connection.
-    let (warm, _) = begin_on_connection(
-        pool.acquire().await?,
-        &identity,
-        true,
-        None,
-        TIMEOUT_MS,
-        None,
-    )
-    .await?;
-    read_by_id(&warm, tracing::Span::none()).await?;
-    warm.finish_read(Some(InvocationExecution::default()))
-        .await
-        .map_err(|_| anyhow::anyhow!("the first read did not finish"))?;
-    let connection = pool.acquire().await?;
+    let (relay, pool) = relayed_pool(&project).await?;
 
-    let closed = Arc::new(AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(ClosedSpans(Arc::clone(&closed)));
-    let trace = tracing::subscriber::set_default(subscriber);
-    let (read, _) =
-        begin_on_connection(connection, &identity, true, None, TIMEOUT_MS, None).await?;
-    let backend = read_by_id(&read, tracing::info_span!("wamn.postgres")).await?;
-    read.finish_read(Some(InvocationExecution::default()))
-        .await
-        .map_err(|_| anyhow::anyhow!("the read did not finish"))?;
-    let trips = closed.load(Ordering::Relaxed);
-    drop(trace);
-    ensure!(trips == 1, "the read by id waited for {trips} trips");
+    let (rounds, backend) = counted_read(&pool, &identity, &relay).await?;
+    ensure!(
+        rounds == 2,
+        "a read by id with a new statement waited for {rounds} rounds"
+    );
+    let (rounds, cached_backend) = counted_read(&pool, &identity, &relay).await?;
+    ensure!(
+        cached_backend == backend,
+        "the pool did not reuse the connection"
+    );
+    ensure!(
+        rounds == 1,
+        "a read by id with a cached statement waited for {rounds} rounds"
+    );
+    Ok(())
+}
 
-    // The connection returns to the pool after the commit and reset answer.
+/// Finish a read after `statement` and return whether its connection went
+/// back to the pool.
+async fn read_returns_its_connection(
+    statement: &str,
+    execution: InvocationExecution,
+) -> anyhow::Result<bool> {
+    let project = database::project().await?;
+    let identity = caller(&project).await?;
+    let pool = TestGuestPool::new(&project)?;
+    let read = begin(pool.acquire().await?, &identity, true).await?;
+    let backend = query(&read, "SELECT pg_catalog.pg_backend_pid()", Vec::new())
+        .await?
+        .map_err(|_| anyhow::anyhow!("the backend query failed"))?;
+    let [row] = backend.as_slice() else {
+        anyhow::bail!("the backend query did not return one row");
+    };
+    let [SqlValue::Int32(backend)] = row.as_slice() else {
+        anyhow::bail!("the backend query returned an unexpected type");
+    };
+    query(&read, statement, Vec::new())
+        .await?
+        .map_err(|_| anyhow::anyhow!("the guest statement failed"))?;
+    read.finish_read(Some(execution))
+        .await
+        .map_err(|_| anyhow::anyhow!("the read did not send its commit"))?;
     let mut connection = pool.acquire().await?;
     let pid: i32 = connection
         .connection()
@@ -234,11 +385,49 @@ async fn a_read_by_id_waits_for_one_trip() -> anyhow::Result<()> {
         .query_typed_one("SELECT pg_catalog.pg_backend_pid()", &[])
         .await?
         .try_get(0)?;
-    ensure!(
-        pid == backend,
-        "the finished read did not return its connection"
-    );
     connection.repool();
+    Ok(pid == *backend)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_read_that_fails_the_reset_check_closes_its_connection() -> anyhow::Result<()> {
+    let reused = read_returns_its_connection(
+        "PREPARE guest_plan AS SELECT 1",
+        InvocationExecution::default(),
+    )
+    .await?;
+    ensure!(
+        !reused,
+        "the pool reused a connection with a guest statement"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_read_whose_commit_fails_closes_its_connection() -> anyhow::Result<()> {
+    // The guest commit ends the transaction, so the host identity check fails.
+    let reused = read_returns_its_connection("COMMIT", InvocationExecution::default()).await?;
+    ensure!(
+        !reused,
+        "the pool reused a connection after a failed commit"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_read_commit_past_its_deadline_closes_its_connection() -> anyhow::Result<()> {
+    let reused = read_returns_its_connection(
+        "SELECT 1",
+        InvocationExecution::new(tokio::time::Instant::now()),
+    )
+    .await?;
+    ensure!(
+        !reused,
+        "the pool reused a connection with an unread answer"
+    );
     Ok(())
 }
 
@@ -263,13 +452,11 @@ fn claim_request(operation: &CanonicalName) -> ClaimRequest<'_> {
     }
 }
 
-/// Begin a write that holds its claim, and send its first statement.
-async fn held_write(
+async fn begin_held_claim(
     pool: &TestGuestPool,
     identity: &SessionIdentity,
     request: &ClaimRequest<'_>,
-    id: i32,
-) -> anyhow::Result<(Transaction, Result<Vec<Vec<SqlValue>>, SqlError>)> {
+) -> anyhow::Result<Transaction> {
     let (transaction, _) = begin_on_connection(
         pool.acquire().await?,
         identity,
@@ -279,13 +466,18 @@ async fn held_write(
         Some(ClaimSend::WithFirstStatement(request)),
     )
     .await?;
-    let outcome = query(
-        &transaction,
-        CLAIMED_INSERT,
-        vec![SqlValue::Int32(id)],
-        tracing::Span::none(),
-    )
-    .await?;
+    Ok(transaction)
+}
+
+/// Begin a write that holds its claim, and send its first statement.
+async fn held_write(
+    pool: &TestGuestPool,
+    identity: &SessionIdentity,
+    request: &ClaimRequest<'_>,
+    id: i32,
+) -> anyhow::Result<(Transaction, Result<Vec<Vec<SqlValue>>, SqlError>)> {
+    let transaction = begin_held_claim(pool, identity, request).await?;
+    let outcome = query(&transaction, CLAIMED_INSERT, vec![SqlValue::Int32(id)]).await?;
     Ok((transaction, outcome))
 }
 
@@ -362,7 +554,8 @@ async fn lock_wait(project: &Project) -> anyhow::Result<()> {
 #[ignore = "requires: docker, bin:helm"]
 async fn a_held_claim_of_a_new_key_commits_the_write_and_its_result() -> anyhow::Result<()> {
     let project = database::project().await?;
-    let (pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
+    let pool = TestGuestPool::new(&project)?;
     admin_sql(&project, CLAIMED_TABLE).await?;
     let operation = claim_operation()?;
     let request = claim_request(&operation);
@@ -391,7 +584,8 @@ async fn a_held_claim_of_a_new_key_commits_the_write_and_its_result() -> anyhow:
 async fn a_held_claim_of_a_committed_key_discards_the_run_and_finds_the_stored_result()
 -> anyhow::Result<()> {
     let project = database::project().await?;
-    let (pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
+    let pool = TestGuestPool::new(&project)?;
     admin_sql(&project, CLAIMED_TABLE).await?;
     let operation = claim_operation()?;
     let request = claim_request(&operation);
@@ -429,7 +623,8 @@ async fn a_held_claim_of_a_committed_key_discards_the_run_and_finds_the_stored_r
 async fn a_held_claim_waits_for_an_open_claim_of_its_key_and_finds_its_result() -> anyhow::Result<()>
 {
     let project = database::project().await?;
-    let (first_pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
+    let first_pool = TestGuestPool::new(&project)?;
     let second_pool = TestGuestPool::new(&project)?;
     admin_sql(&project, CLAIMED_TABLE).await?;
     let operation = claim_operation()?;
@@ -470,7 +665,8 @@ async fn a_held_claim_waits_for_an_open_claim_of_its_key_and_finds_its_result() 
 #[ignore = "requires: docker, bin:helm"]
 async fn a_held_claim_after_a_rolled_back_claim_of_its_key_commits() -> anyhow::Result<()> {
     let project = database::project().await?;
-    let (first_pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
+    let first_pool = TestGuestPool::new(&project)?;
     let second_pool = TestGuestPool::new(&project)?;
     admin_sql(&project, CLAIMED_TABLE).await?;
     let operation = claim_operation()?;
@@ -503,60 +699,106 @@ async fn a_held_claim_after_a_rolled_back_claim_of_its_key_commits() -> anyhow::
     Ok(())
 }
 
-/// The claim of a write goes with its first statement. A write with two
-/// cached statements closes one span for each statement and one for its
-/// commit.
+/// A claim at begin that waits past its time returns `StatementTimeout`. A
+/// held claim returns the same refusal when the invocation deadline ends its
+/// wait first.
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_held_claim_that_waits_past_the_invocation_deadline_returns_statement_timeout()
+-> anyhow::Result<()> {
+    let project = database::project().await?;
+    let identity = caller(&project).await?;
+    let first_pool = TestGuestPool::new(&project)?;
+    let second_pool = TestGuestPool::new(&project)?;
+    admin_sql(&project, CLAIMED_TABLE).await?;
+    let operation = claim_operation()?;
+    let request = claim_request(&operation);
+    let (first, _) = held_write(&first_pool, &identity, &request, 1).await?;
+
+    let repeat = begin_held_claim(&second_pool, &identity, &request).await?;
+    // The deadline ends the wait before the statement timeout does.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let outcome = repeat
+        .query(
+            InvocationExecution::new(deadline),
+            CLAIMED_INSERT.to_owned(),
+            vec![SqlValue::Int32(2)],
+            tracing::Span::none(),
+        )
+        .await;
+    ensure!(
+        matches!(outcome, Err(SqlError::StatementTimeout)),
+        "the statement behind the waiting claim did not time out"
+    );
+    ensure!(
+        matches!(repeat.claim_held().await, Err(SqlError::StatementTimeout)),
+        "the held claim did not return the statement timeout of a claim at begin"
+    );
+    repeat.rollback().await?;
+
+    ensure!(first.claim_held().await?, "the first claim did not hold");
+    commit_with_result(&first, &request, "first").await?;
+    ensure!(
+        claimed_ids(&project).await? == [1],
+        "the timed out write changed the table"
+    );
+    Ok(())
+}
+
+/// Run one write with two statements from its claim to its commit and return
+/// the answer rounds that it waited for.
+async fn counted_write(
+    pool: &TestGuestPool,
+    identity: &SessionIdentity,
+    relay: &Relay,
+    request: &ClaimRequest<'_>,
+    id: i32,
+) -> anyhow::Result<usize> {
+    let connection = pool.acquire().await?;
+    let before = relay.rounds();
+    let (write, _) = begin_on_connection(
+        connection,
+        identity,
+        false,
+        None,
+        TIMEOUT_MS,
+        Some(ClaimSend::WithFirstStatement(request)),
+    )
+    .await?;
+    for (statement, parameters) in [
+        (CLAIMED_INSERT, vec![SqlValue::Int32(id)]),
+        (CLAIMED_COUNT, Vec::new()),
+    ] {
+        query(&write, statement, parameters)
+            .await?
+            .map_err(|_| anyhow::anyhow!("a statement of the write failed"))?;
+    }
+    ensure!(write.claim_held().await?, "the claim did not hold");
+    commit_with_result(&write, request, "result").await?;
+    Ok(relay.rounds() - before)
+}
+
+/// A move sends two statements. Its claim goes with the first statement, so
+/// with cached statements it waits for the two statements and its commit.
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn a_write_with_two_statements_waits_for_three_trips() -> anyhow::Result<()> {
     let project = database::project().await?;
-    let (pool, identity) = guest(&project).await?;
+    let identity = caller(&project).await?;
     admin_sql(&project, CLAIMED_TABLE).await?;
+    let (relay, pool) = relayed_pool(&project).await?;
     let operation = claim_operation()?;
     // The first write prepares both statements on the one pooled connection.
-    let warm_request = ClaimRequest {
+    let first = ClaimRequest {
         operation: &operation,
-        key: "warm",
-        bytes: b"warm",
+        key: "first",
+        bytes: b"first",
     };
-    let (warm, _) = held_write(&pool, &identity, &warm_request, 1).await?;
-    query(&warm, CLAIMED_COUNT, Vec::new(), tracing::Span::none())
-        .await?
-        .map_err(|_| anyhow::anyhow!("the first count failed"))?;
-    ensure!(warm.claim_held().await?, "the first claim did not hold");
-    commit_with_result(&warm, &warm_request, "warm").await?;
-    let connection = pool.acquire().await?;
-
-    let closed = Arc::new(AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(ClosedSpans(Arc::clone(&closed)));
-    let trace = tracing::subscriber::set_default(subscriber);
-    let request = claim_request(&operation);
-    let (write, _) = begin_on_connection(
-        connection,
-        &identity,
-        false,
-        None,
-        TIMEOUT_MS,
-        Some(ClaimSend::WithFirstStatement(&request)),
-    )
-    .await?;
-    for (sql, parameters) in [
-        (CLAIMED_INSERT, vec![SqlValue::Int32(2)]),
-        (CLAIMED_COUNT, Vec::new()),
-    ] {
-        query(
-            &write,
-            sql,
-            parameters,
-            tracing::info_span!("wamn.postgres"),
-        )
-        .await?
-        .map_err(|_| anyhow::anyhow!("a statement of the write failed"))?;
-    }
-    ensure!(write.claim_held().await?, "the claim did not hold");
-    commit_with_result(&write, &request, "second").await?;
-    let trips = closed.load(Ordering::Relaxed);
-    drop(trace);
-    ensure!(trips == 3, "the write waited for {trips} trips");
+    counted_write(&pool, &identity, &relay, &first, 1).await?;
+    let rounds = counted_write(&pool, &identity, &relay, &claim_request(&operation), 2).await?;
+    ensure!(
+        rounds == 3,
+        "a write with two cached statements waited for {rounds} rounds"
+    );
     Ok(())
 }

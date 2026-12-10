@@ -357,7 +357,7 @@ For a guest read, `finish-read` sends the commit and reset batch and replies at 
 The connection goes back to the pool only after a good answer. Otherwise the host closes it and logs a warning.
 
 Apps share the project pool. Each connection records the app and search path that own its prepared statements.
-If either value changes, `authorize` clears the cache. The close messages go ahead of the next statement, and the host waits for none of them.
+If either value changes, the host clears the cache when it sends the setup batch. The close messages go just before the batch, and the host waits for none of them.
 Changing `written_join_order` adds no round trip. A generic plan is a plan that PostgreSQL can reuse with different parameter values.
 A cached generic plan keeps its previous join order until PostgreSQL plans the statement again.
 
@@ -1038,10 +1038,14 @@ For a type that is not built in, it prepares and runs a type lookup per type, wh
 
 A guest read sends nothing at `authorize`.
 The host sends its first statement right behind the setup batch, and it waits once for both answers.
+On a multi-thread runtime, the two messages can leave in two writes. The host still waits only once.
+If the setup answer is an error, the host does not send a statement that has not left yet.
 For a statement that the connection has not prepared, the prepare goes with the setup batch, and the statement takes a second trip.
 `finish-read` sends the commit and reset and replies at once. So a read by id with a cached statement waits for one trip.
-A guest transaction without a claim that is not a read uses the same setup order, and it waits for its commit.
-A logged guest write holds its setup and claim batch in the same way. Its first statement sends the batch, and the host waits once for both answers.
+Any other transaction that `authorize` opens uses the same setup order, and it waits for its commit.
+When a workflow node transaction begins, it waits for its setup batch, as before.
+For a read, the `wamn.postgres.bind_identity` span is gone, `wamn.postgres.clear_statement_cache` no longer exists, and `wamn.postgres.prepare_statement` appears only for a statement that the connection has not prepared.
+A logged guest write, from HTTP or a workflow node, holds its setup and claim batch in the same way. Its first statement sends the batch, and the host waits once for both answers.
 After the last statement, the host waits for a batch that commits and resets the session. So a write with two cached statements waits for three trips.
 The setup batch of a number set carries its claim and goes alone at begin, because the set needs the claim before its work.
 

@@ -468,7 +468,7 @@ The [write log](data-access.md#the-write-log) retry depends on that isolation le
 For a guest read, the host captures the WAL position in a short read-only transaction and commits it.
 In the same PostgreSQL message, it starts the operation with `BEGIN ISOLATION LEVEL REPEATABLE READ` and inserts its caller.
 The insert takes the snapshot that the operation uses. The host then runs `SET TRANSACTION READ ONLY`.
-The host holds the setup batch of a guest read or write until the first guest statement, and it sends the statement right behind it.
+For a transaction that `authorize` opens and for a logged write, the host holds this setup batch until the first guest statement and sends the statement right behind it.
 The batch of a logged write includes its [write-log](data-access.md#the-write-log) claim.
 
 The platform trusts application code. The platform team reviews it.

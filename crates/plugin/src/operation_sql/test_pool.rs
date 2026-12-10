@@ -29,7 +29,11 @@ pub(super) struct TestGuestPool {
 
 impl TestGuestPool {
     pub(super) fn new(project: &Project) -> anyhow::Result<Self> {
-        let url = project.login_url(wamn_role::APP_LOGIN)?;
+        Self::with_url(project, project.login_url(wamn_role::APP_LOGIN)?)
+    }
+
+    /// A pool of the app login that connects to `url`.
+    pub(super) fn with_url(project: &Project, url: url::Url) -> anyhow::Result<Self> {
         let config = ResolvedCredential {
             database_url: url.into(),
             guest_pool_max_size: 1,

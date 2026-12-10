@@ -1,6 +1,7 @@
 //! Stream query results with bounded buffering and a separate completion result.
 
 use std::pin::Pin;
+use std::task::Poll;
 
 use futures_util::future::{self, MaybeDone};
 use futures_util::{StreamExt as _, TryStreamExt as _};
@@ -79,9 +80,8 @@ pub(super) async fn open_stream(
                         return Err(refusal);
                     }
                     let values = PreparedCount::new(guest_params(&params), prepared.params().len());
-                    // The first poll of the query sends it.
                     let mut query = std::pin::pin!(future::maybe_done(conn.client().query_raw(&prepared, values)));
-                    poll_alongside(keep_setup(setup.as_mut(), &state, &mut can_rollback), query.as_mut()).await?;
+                    send_behind_setup(setup.as_mut(), query.as_mut(), &state, &mut can_rollback).await?;
                     opened.take().expect("a query opens once").send(Ok(columns)).map_err(|_| SqlError::ConnectionUnavailable)?;
                     query.as_mut().await;
                     let stream = query.as_mut().take_output().expect("the query answers once");
@@ -147,6 +147,33 @@ async fn poll_alongside<W: Future, O: Future<Output = ()>>(
         work.as_mut().poll(context)
     })
     .await
+}
+
+/// Wait for the setup answer and keep it. The first poll of the query sends
+/// it, and the host polls it only while the setup answer is pending or good.
+async fn send_behind_setup<F, Q>(
+    mut setup: Pin<&mut MaybeDone<F>>,
+    mut query: Pin<&mut MaybeDone<Q>>,
+    state: &SharedTxnState,
+    can_rollback: &mut bool,
+) -> Result<(), SqlError>
+where
+    F: Future<Output = Option<(Result<BeginAnswer, SqlError>, bool)>>,
+    Q: Future,
+{
+    std::future::poll_fn(|context| {
+        let answered = setup.as_mut().poll(context).is_ready();
+        if !matches!(setup.as_mut().output_mut(), Some(Some((Err(_), _)))) {
+            let _ = query.as_mut().poll(context);
+        }
+        if answered {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    keep_setup(setup, state, can_rollback).await
 }
 
 /// Wait for the setup answer and keep it. A setup error is the statement's error.

@@ -444,7 +444,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
                     false,
                 )?;
                 let transaction = postgres
-                    .begin_operation_transaction(open.scope())
+                    .hold_operation_transaction(open.scope())
                     .await
                     .map_err(Refusal::Postgres)?;
                 scope_registry::bind_operation_transaction(

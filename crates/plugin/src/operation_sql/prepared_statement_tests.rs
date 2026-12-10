@@ -568,6 +568,8 @@ async fn guest_cache_clears_on_an_app_switch_with_the_same_schema() -> anyhow::R
     let second = guest
         .begin_with(guest.pool.acquire().await?, &second_identity)
         .await?;
+    // The first statement sends the setup batch, which clears the cache.
+    guest_query(&second, "SELECT 1", Vec::new()).await?;
     let (current, prepared) = cache_state(&second).await?;
     ensure!(current == backend, "the pool did not reuse the connection");
     ensure!(

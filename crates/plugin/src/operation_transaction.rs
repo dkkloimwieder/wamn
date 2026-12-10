@@ -96,7 +96,23 @@ impl OperationTransaction {
 }
 
 impl OperationHost {
+    /// Begin a transaction and wait for its setup batch.
     pub async fn begin_operation_transaction(
+        &self,
+        scope: &str,
+    ) -> Result<OperationTransaction, PgError> {
+        let transaction = self.hold_operation_transaction(scope).await?;
+        transaction
+            .session
+            .send_setup()
+            .await
+            .map_err(into_guest_error)?;
+        Ok(transaction)
+    }
+
+    /// Check out a connection and hold the setup batch for the first guest
+    /// statement. Sends nothing.
+    pub(super) async fn hold_operation_transaction(
         &self,
         scope: &str,
     ) -> Result<OperationTransaction, PgError> {
