@@ -858,9 +858,9 @@ mod tests {
         let drain = WorkloadDrain::default();
         let failed = |error: AdmissionError<'_>| anyhow::anyhow!("{error}");
 
-        for (trigger, key) in [
-            (RunTrigger::Schedule, "2026-12-10T00:00:00Z"),
-            (RunTrigger::DataChange, "source-event"),
+        for (trigger, invoked_by, key) in [
+            (RunTrigger::Schedule, "schedule", "2026-12-10T00:00:00Z"),
+            (RunTrigger::DataChange, "event:source-event", "source-event"),
         ] {
             let run = RunAdmission {
                 app: &app,
@@ -871,7 +871,7 @@ mod tests {
                 execution_principal_id: &principal.into(),
                 execution_role: "fixture",
                 trigger,
-                invoked_by: "fixture",
+                invoked_by,
                 invoked_by_user_id: None,
                 idempotency_key: key,
                 input: &serde_json::json!({}),
@@ -882,11 +882,14 @@ mod tests {
             let mut admitted = Vec::new();
             for (runner, pool) in &pods {
                 // The first lease expires at once, so that both pods compete for the run.
-                let admission = admission_write(pool, &drain, &project, "admit", async |connection| {
-                    PostgresRunStore::new(connection).admit_run(&run, runner, 1).await
-                })
-                .await
-                .map_err(failed)?;
+                let admission =
+                    admission_write(pool, &drain, &project, "admit", async |connection| {
+                        PostgresRunStore::new(connection)
+                            .admit_run(&run, runner, 1)
+                            .await
+                    })
+                    .await
+                    .map_err(failed)?;
                 admitted.push(admission);
             }
             let [

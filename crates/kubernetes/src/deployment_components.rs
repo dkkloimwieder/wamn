@@ -161,9 +161,8 @@ fn app_workload_pending(
         hosts("readyHosts"),
         hosts("updatedHosts"),
     );
-    Ok((desired == 0 || ready != desired || updated != desired).then(|| {
-        format!("{ready} ready and {updated} updated of {desired} desired hosts")
-    }))
+    Ok((desired == 0 || ready != desired || updated != desired)
+        .then(|| format!("{ready} ready and {updated} updated of {desired} desired hosts")))
 }
 
 fn app_workloads(target: &Target, mut manifest: &[u8]) -> anyhow::Result<Vec<Value>> {

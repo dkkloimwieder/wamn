@@ -26,7 +26,18 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
     let settings_name = format!("{host}-settings");
 
     for object_store in [None, Some(&object_store)] {
-        let objects = template(&host_render(&org, &env, object_store, HostCapacity::default())?, &[])?;
+        let objects = template(
+            &host_render(
+                &org,
+                &env,
+                object_store,
+                HostCapacity {
+                    host_pods: 1,
+                    guest_pool_size: 32,
+                },
+            )?,
+            &[],
+        )?;
         let settings = objects
             .iter()
             .find(|object| {
@@ -103,7 +114,12 @@ fn object_store_adds_only_its_host_setting_and_egress_policy() -> anyhow::Result
 #[test]
 #[ignore = "requires: bin:helm"]
 fn fractional_drain_delay_rounds_the_minimum_bound_up() -> anyhow::Result<()> {
-    let mut render = host_render(&"sample".parse()?, &"dev".parse()?, None, HostCapacity::default())?;
+    let mut render = host_render(
+        &"sample".parse()?,
+        &"dev".parse()?,
+        None,
+        HostCapacity::default(),
+    )?;
     render["values"]["runtime-operator"]["runtime"]["drainDelaySeconds"] = json!(5.5);
     render["values"]["drainBoundSeconds"] = json!(17);
     assert!(template(&render, &[]).is_err());

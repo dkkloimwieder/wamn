@@ -235,8 +235,8 @@ projects:
 ";
 
     #[test]
-    fn host_pods_and_guest_pool_size_set_role_and_database_connection_limits()
-    -> anyhow::Result<()> {
+    fn host_pods_and_guest_pool_size_set_role_and_database_connection_limits() -> anyhow::Result<()>
+    {
         for (setting, expected_role, expected_database) in [
             ("", 48, 100),
             ("guest_pool_size: 32\n", 96, 142),

@@ -92,15 +92,7 @@ pub(super) async fn read_host_values(
     let (projects, drain_bound_seconds) =
         read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
     let capacity = env_sql_effects::host_capacity(system, org, env).await?;
-    render_host_values(
-        platform,
-        org,
-        env,
-        &projects,
-        drain_bound_seconds,
-        capacity,
-    )
-    .await
+    render_host_values(platform, org, env, &projects, drain_bound_seconds, capacity).await
 }
 
 pub(super) async fn read_host_projects(

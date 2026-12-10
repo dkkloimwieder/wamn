@@ -72,7 +72,10 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
     reader.commit().await?;
     assert!(empty.projects.is_empty());
     assert_eq!(empty.target, declared.target);
-    assert_eq!(empty.host_capacity(), crate::platform_env::HostCapacity::default());
+    assert_eq!(
+        empty.host_capacity(),
+        crate::platform_env::HostCapacity::default()
+    );
 
     let mut provision = provisioning_transaction(&mut worker).await?;
     for (project, instance) in [(&applied_project.name, "abcd1234"), (&recorded, "wxyz5678")] {

@@ -127,11 +127,7 @@ pub(super) async fn validate_project_sizing(
         return Ok(());
     }
     let check = |project: &ProjectId, memory: &str| {
-        crate::platform_env::require_guest_capacity(
-            project,
-            memory,
-            sizing.requested,
-        )
+        crate::platform_env::require_guest_capacity(project, memory, sizing.requested)
     };
     for document in selected {
         let database = document

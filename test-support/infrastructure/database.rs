@@ -372,7 +372,8 @@ pub async fn project_for(capacity: HostCapacity) -> Result<Project> {
     );
     let database =
         wamn_registry::name::project_env_database_name(&org, &project_id, &env, &instance);
-    let (mut project, connection, extensions) = install_project(&postgres, &database, capacity).await?;
+    let (mut project, connection, extensions) =
+        install_project(&postgres, &database, capacity).await?;
     // A package migration creates the model schema before the environment sets up capture.
     execute(
         &mut project,

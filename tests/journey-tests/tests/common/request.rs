@@ -187,11 +187,15 @@ pub async fn wait_host_restarted(
             .find(|pod| pod.metadata.uid.as_deref() != Some(old) && ready(pod)))
     })
     .await?;
-    let host = until(RESTART_DEADLINE, "the new host pod registers its Host", || async {
-        Ok(host_object(client, &pod)
-            .await?
-            .and_then(|host| Some(host.data["hostId"].as_str()?.to_owned())))
-    })
+    let host = until(
+        RESTART_DEADLINE,
+        "the new host pod registers its Host",
+        || async {
+            Ok(host_object(client, &pod)
+                .await?
+                .and_then(|host| Some(host.data["hostId"].as_str()?.to_owned())))
+        },
+    )
     .await?;
     let api = |kind, plural| {
         let resource = ApiResource::from_gvk_with_plural(
@@ -222,7 +226,9 @@ pub async fn wait_host_restarted(
                                 .as_deref()
                                 .unwrap_or_default()
                                 .iter()
-                                .any(|reference| Some(&reference.uid) == owner.metadata.uid.as_ref())
+                                .any(|reference| {
+                                    Some(&reference.uid) == owner.metadata.uid.as_ref()
+                                })
                             && instance.data["status"]["conditions"]
                                 .as_array()
                                 .into_iter()

@@ -246,14 +246,8 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
     let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
     let selected = &documents[..documents.len() - 1];
     let stored = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
-    lifecycle::validate_project_sizing(
-        &lock,
-        org,
-        env,
-        selected,
-        HostSizing::deployed(stored),
-    )
-    .await?;
+    lifecycle::validate_project_sizing(&lock, org, env, selected, HostSizing::deployed(stored))
+        .await?;
     let changed_pool = HostSizing {
         requested: HostCapacity {
             guest_pool_size: 48,
