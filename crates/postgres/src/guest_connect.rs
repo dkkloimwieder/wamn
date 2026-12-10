@@ -164,21 +164,42 @@ impl std::error::Error for GuestLoginError {
     }
 }
 
+/// A guest credential before its mounted secret is read.
+enum Input {
+    Mounted(ConnectionConfig),
+    Url(GuestLogin),
+}
+
 impl GuestLogin {
     /// Resolve a mounted configuration, a file that holds one, or a URL.
     pub(super) async fn resolve(input: &str) -> Result<Self, GuestLoginError> {
+        match Self::parse(input).await? {
+            Input::Mounted(config) => Self::mounted(&config).await,
+            Input::Url(login) => Ok(login),
+        }
+    }
+
+    /// The login that a guest credential names, without reading its secret.
+    pub(super) async fn login_name(input: &str) -> Result<wamn_role::LoginName, GuestLoginError> {
+        Ok(match Self::parse(input).await? {
+            Input::Mounted(config) => config.username,
+            Input::Url(login) => login.username,
+        })
+    }
+
+    async fn parse(input: &str) -> Result<Input, GuestLoginError> {
         use GuestLoginErrorType as T;
         let input = configuration(input)
             .await
             .map_err(|error| GuestLoginError::source(T::Configuration, error))?;
         if input.trim_start().starts_with('{') {
-            let config: ConnectionConfig = serde_json::from_str(&input)
+            let config = serde_json::from_str(&input)
                 .map_err(|error| GuestLoginError::source(T::Configuration, error))?;
-            return Self::mounted(&config).await;
+            return Ok(Input::Mounted(config));
         }
         let url =
             url::Url::parse(&input).map_err(|error| GuestLoginError::source(T::Url, error))?;
-        Self::from_url(&url)
+        Self::from_url(&url).map(Input::Url)
     }
 
     /// The `PG*` environment values that SQLx reads before any explicit input.

@@ -161,7 +161,8 @@ fn quote_identifier(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// The PostgreSQL 18 keywords that are not unreserved (`kwlist.h`).
+/// The PostgreSQL 18 keywords that are not unreserved (`kwlist.h`). The list
+/// matches the server only while the server runs PostgreSQL 18.
 const QUOTED_KEYWORDS: &str = "\
     all analyse analyze and any array as asc asymmetric authorization between bigint binary \
     bit boolean both case cast char character check coalesce collate collation column \

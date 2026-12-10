@@ -398,9 +398,17 @@ impl WamnPostgres {
                 return Err(failure(CheckoutErrorType::CredentialResolution, Some(e)));
             }
         };
-        let (login, _) = crate::identity(&cfg.database_url)
-            .await
-            .map_err(|error| failure(CheckoutErrorType::CredentialIdentity, Some(error)))?;
+        // A guest credential never reaches SQLx's URL parser, which reads and logs a password file.
+        let login = if class == AuthorityClass::GuestSql {
+            GuestLogin::login_name(&cfg.database_url)
+                .await
+                .map_err(anyhow::Error::from)
+        } else {
+            crate::identity(&cfg.database_url)
+                .await
+                .map(|(login, _)| login)
+        }
+        .map_err(|error| failure(CheckoutErrorType::CredentialIdentity, Some(error)))?;
         let key = PoolKey::new(project, login);
         // One login keeps one client type: the guest path never receives a SQLx pool.
         let conflict = || {

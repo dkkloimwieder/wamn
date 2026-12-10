@@ -191,12 +191,9 @@ impl LoginBudget {
                 let _place = ReadPlace(self, step);
                 return Ok(self.reads.acquire().await?);
             }
-            if close_one_idle(statements) {
-                // One close frees one place: its socket task releases the place and wakes this wait.
-                released.await;
-            } else {
-                Self::wait(released).await;
-            }
+            // A closed session's socket task releases its place and wakes this wait.
+            close_one_idle(statements);
+            Self::wait(released).await;
         }
     }
 }
@@ -267,14 +264,13 @@ impl fmt::Debug for GuestManager {
 }
 
 /// Close one idle guest session. Its socket task releases the budget place.
-fn close_one_idle(pool: &GuestPool) -> bool {
+fn close_one_idle(pool: &GuestPool) {
     let mut removed = false;
-    let idle = pool.retain(|_, _| {
+    drop(pool.retain(|_, _| {
         let keep = removed;
         removed = true;
         keep
-    });
-    !idle.removed.is_empty()
+    }));
 }
 
 impl GuestManager {
