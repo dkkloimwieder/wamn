@@ -300,12 +300,14 @@ fn next_action<'a>(
     work: &'a Work<'_>,
     mix_index: &mut usize,
 ) -> Option<Action<'a>> {
+    // A row with an unknown state is read first in every mix, so a mix without reads keeps the row.
+    if owned.read_before_post {
+        return Some(Action::Read);
+    }
     let row = &owned.row;
     let state = &row.state;
     let can_post = work.catalog.statuses.get(&state.status_id)
-        .filter(|status| {
-            !owned.read_before_post && status.code != "closed" && decimal_parts(&state.quantity) != ("", "")
-        });
+        .filter(|status| status.code != "closed" && decimal_parts(&state.quantity) != ("", ""));
     let mut actions = [None, None, None, work.mix.enables(Operation::CurrentRead).then_some(Action::Read)];
     if let Some(status) = can_post {
         if work.mix.enables(Operation::Move) && status.move_stock
@@ -512,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_needs_a_read_only_uses_current_reads_from_the_mix() {
+    fn a_row_that_needs_a_read_reads_first_in_every_mix() {
         let catalog = Catalog {
             statuses: BTreeMap::from([(1, Status {
                 id: 1, code: "active".into(), active: true, usable: true,
@@ -543,22 +545,24 @@ mod tests {
             },
             read_before_post: true,
         };
-        assert!(next_action(&owned, &work, &mut 0).is_none());
+        for order in [&adjust, &adjust_and_read] {
+            work.mix = order;
+            owned.read_before_post = true;
+            let last = order.sequence.len() - 1;
+            let mut mix_index = last;
+            assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Read)));
+            assert!(matches!(apply_value(&mut owned, Operation::CurrentRead, Value::Null), Outcome::Unknown));
+            assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Read)));
+            assert_eq!(mix_index, last, "a read of an unknown row keeps the place in the mix");
 
-        work.mix = &adjust_and_read;
-        let mut mix_index = 0;
-        assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Read)));
-        assert_eq!(mix_index, 0);
-        assert!(matches!(apply_value(&mut owned, Operation::CurrentRead, Value::Null), Outcome::Unknown));
-        assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Read)));
-
-        let value = json!({"rows": [{
-            "id": "sample", "facility_id": "a", "cursor": "sample", "row_version": 2,
-            "location_id": "a", "status_id": 1, "quantity": "1",
-        }]});
-        assert!(matches!(apply_value(&mut owned, Operation::CurrentRead, value), Outcome::Completed));
-        assert!(matches!(next_action(&owned, &work, &mut mix_index), Some(Action::Adjust(_))));
-        assert_eq!(owned.row.state.row_version, 2);
+            let value = json!({"rows": [{
+                "id": "sample", "facility_id": "a", "cursor": "sample", "row_version": 2,
+                "location_id": "a", "status_id": 1, "quantity": "1",
+            }]});
+            assert!(matches!(apply_value(&mut owned, Operation::CurrentRead, value), Outcome::Completed));
+            assert!(matches!(next_action(&owned, &work, &mut 0), Some(Action::Adjust(_))));
+            assert_eq!(owned.row.state.row_version, 2);
+        }
     }
 
     #[test]
