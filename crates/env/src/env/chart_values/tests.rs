@@ -389,7 +389,10 @@ fn core_instances_reach_the_host_command() -> anyhow::Result<()> {
             &namespace,
             &format!("registry.example/host:test@sha256:{}", "a".repeat(64)),
             30,
-            32,
+            HostCapacity {
+                host_pods: 1,
+                guest_pool_size: 32,
+            },
             projects.as_object().unwrap(),
             "tls://nats.example",
             "https://identity.example",
