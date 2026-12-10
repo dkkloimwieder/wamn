@@ -6586,7 +6586,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "boon",
- "bytes",
  "fallible-iterator",
  "oas3",
  "pg_query",
