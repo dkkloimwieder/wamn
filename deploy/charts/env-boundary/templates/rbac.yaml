@@ -32,6 +32,8 @@ rules:
   - {apiGroups: [cert-manager.io], resources: [certificates, issuers], verbs: {{ $manage }}}
   - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: {{ $manage }}}
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddaemonsets], verbs: {{ $manage }}}
+  # The project operation Role lists Workloads, so this account must hold that right to grant it.
+  - {apiGroups: [runtime.wasmcloud.dev], resources: [workloads], verbs: [list]}
   # Only for the move to WorkloadDaemonSet: the first upgrade deletes the old WorkloadDeployment,
   # and a rollback of that upgrade creates it again. Bead wamn-il8am removes this rule.
   - {apiGroups: [runtime.wasmcloud.dev], resources: [workloaddeployments], verbs: {{ $manage }}}
