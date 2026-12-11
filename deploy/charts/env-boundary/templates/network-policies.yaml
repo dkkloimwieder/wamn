@@ -2,7 +2,6 @@
 {{- $platform := .Values.platformNamespace }}
 {{- $worker := dict "matchLabels" (dict "app.kubernetes.io/component" "wamn-worker") }}
 {{- $host := dict "matchLabels" (dict "wasmcloud.com/name" "hostgroup") }}
-{{- $cdc := dict "matchLabels" (dict "app.kubernetes.io/name" "wamn-cdc-reader") }}
 {{- $postgres := dict "matchExpressions" (list (dict "key" "cnpg.io/cluster" "operator" "Exists")) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -71,7 +70,6 @@ spec:
     {{- end }}
 {{- $policies := list
   (dict "name" "allow-worker-to-api-server" "selector" $worker "destinations" .Values.networkPolicy.apiServer)
-  (dict "name" "allow-cdc-to-api-server" "selector" $cdc "destinations" .Values.networkPolicy.apiServer)
   (dict "name" "allow-postgres-to-api-server" "selector" $postgres "destinations" .Values.networkPolicy.apiServer)
   (dict "name" "allow-worker-to-registry" "selector" $worker "destinations" .Values.networkPolicy.registry)
   (dict "name" "allow-host-to-registry" "selector" $host "destinations" .Values.networkPolicy.registry) }}

@@ -316,6 +316,15 @@ pub fn event_subject(
 ) -> String {
     format!("{}{tail}", event_prefix(org, project, env))
 }
+
+/// The project stream subject for change reader ownership and recovery.
+pub fn capture_writer_subject(
+    org: &crate::OrgId,
+    project: &crate::ProjectId,
+    env: &crate::EnvName,
+) -> String {
+    event_subject(org, project, env, "cdc-writer")
+}
 /// The ServiceAccount used for environment-wide Jobs.
 pub const ENV_WORKER_ACCOUNT: &str = "wamn-env";
 

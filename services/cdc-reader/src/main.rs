@@ -13,8 +13,6 @@ use wamn_broker::nats::{CA_FILE, PlatformNats};
 use wamn_broker::publisher::JetStreamPublisher;
 use wamn_cdc_reader::replication::ReplicationSource;
 use wamn_event::reader::ReaderConfig;
-use wamn_kubernetes::capture_state::CaptureState;
-use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::Triple;
 
 #[derive(Parser)]
@@ -105,13 +103,7 @@ async fn capture(
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),
     };
-    let capture = wamn_registry::name::cdc_reader_name(
-        &config.target.org,
-        &config.target.project,
-        &config.target.env,
-    );
-    let state = CaptureState::new(&KubernetesApi::in_cluster()?, &capture);
-    wamn_cdc_reader::run(&source, &config, &publisher, token, session_open, &state).await
+    wamn_cdc_reader::run(&source, &config, &publisher, token, session_open).await
 }
 
 #[cfg(all(test, target_os = "linux"))]

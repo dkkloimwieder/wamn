@@ -19,7 +19,7 @@ clap = { workspace = true, features = ["derive"] }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros", "net", "signal"] }
+tokio = { workspace = true, features = ["time", "rt-multi-thread", "macros", "net", "signal", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -30,14 +30,10 @@ rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 # The event records and source identity contract.
 wamn-event = { workspace = true }
 wamn-registry.workspace = true
-wamn-kubernetes.workspace = true
-wamn-kubernetes-client.workspace = true
-futures-util.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-kube.workspace = true
 wamn-test-infrastructure.workspace = true
 
 [lints]

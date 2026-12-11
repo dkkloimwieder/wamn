@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use futures_util::future::BoxFuture;
 use pg_walstream::{
     CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream,
     RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData,
@@ -17,6 +16,7 @@ use postgres_protocol::escape::escape_identifier;
 use sqlx::{
     ConnectOptions as _, Connection as _, PgConnection, Row as _, postgres::PgConnectOptions,
 };
+use tokio::{sync::mpsc, task::JoinHandle};
 use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
@@ -27,6 +27,7 @@ use wamn_postgres::ConnectionInput;
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
 const STATUS_INTERVAL: Duration = Duration::from_secs(5);
+const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A verified connection and progress shared by one reader's sessions.
@@ -128,23 +129,15 @@ impl ReplicationSource {
 /// An open replication session with its source identity and timeline history.
 pub struct ReplicationSession<'a> {
     source: &'a ReplicationSource,
-    stream: WalStream,
+    events: mpsc::Receiver<ChangeEvent>,
+    connection: Option<JoinHandle<Result<(), ReplicationError>>>,
+    disconnected: CancellationToken,
     token: CancellationToken,
     feedback: Arc<SharedLsnFeedback>,
+    confirmation: Option<PgConnection>,
     identity: pg_walstream::ServerIdentity,
     history: Vec<pg_walstream::TimelineSwitch>,
     relations: HashMap<u32, Relation>,
-}
-
-type WalRead = (
-    Box<LogicalReplicationStream>,
-    Result<ChangeEvent, ReplicationError>,
-);
-
-enum WalStream {
-    Ready(Box<LogicalReplicationStream>),
-    Reading(BoxFuture<'static, WalRead>),
-    Closed,
 }
 
 struct Relation {
@@ -184,49 +177,36 @@ impl fmt::Debug for ReplicationSession<'_> {
 }
 
 impl ReplicationSession<'_> {
+    pub(crate) fn disconnected(&self) -> CancellationToken {
+        self.disconnected.clone()
+    }
+
     async fn next_event(&mut self) -> Result<ChangeEvent, ReplicationError> {
-        if matches!(self.stream, WalStream::Ready(_)) {
-            let WalStream::Ready(mut stream) =
-                std::mem::replace(&mut self.stream, WalStream::Closed)
-            else {
-                unreachable!();
-            };
-            let token = self.token.clone();
-            // Retain reads that are interrupted by broker replies. Use one
-            // connection per session so every acquisition checks the stop marker.
-            self.stream = WalStream::Reading(Box::pin(async move {
-                let event = stream.next_event(&token).await;
-                (stream, event)
-            }));
+        if let Some(event) = self.events.recv().await {
+            return Ok(event);
         }
-        let WalStream::Reading(read) = &mut self.stream else {
+        let Some(task) = self.connection.take() else {
             return Err(ReplicationError::Cancelled(
-                "replication session closed".into(),
+                "replication connection closed".into(),
             ));
         };
-        let (stream, event) = read.as_mut().await;
-        self.stream = WalStream::Ready(stream);
-        event
-    }
-
-    /// Drive PostgreSQL feedback without advancing the confirmed position.
-    pub(crate) async fn hold_position(&mut self) {
-        // The stream replies to keepalives with the last flushed and applied
-        // positions. Discard received frames after capture has stopped.
-        while self.next_event().await.is_ok() {
-            tokio::task::consume_budget().await;
+        match task.await {
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(())) => Err(ReplicationError::Cancelled(
+                "replication connection closed".into(),
+            )),
+            Err(error) => Err(ReplicationError::ReplicationConnection(error.to_string())),
         }
     }
 
-    /// Stop reading and release the replication connection.
+    /// Stop reading and send the final confirmed position.
     pub async fn shutdown(&mut self) {
         self.token.cancel();
-        let mut stream = match std::mem::replace(&mut self.stream, WalStream::Closed) {
-            WalStream::Ready(stream) => stream,
-            WalStream::Reading(read) => read.await.0,
-            WalStream::Closed => return,
-        };
-        let _ = stream.stop().await;
+        if let Some(task) = self.connection.take()
+            && let Err(error) = task.await
+        {
+            tracing::warn!(%error, "CDC replication task ended");
+        }
     }
 
     fn row(
@@ -432,6 +412,30 @@ impl ReplicationInput for ReplicationSession<'_> {
         self.feedback.update_flushed_lsn(position);
         self.feedback.update_applied_lsn(position);
         self.source.note_progress();
+    }
+
+    async fn server_confirmed_position(&mut self) -> Result<u64, SessionFailure> {
+        let result = tokio::time::timeout(QUERY_TIMEOUT, async {
+            if self.confirmation.is_none() {
+                self.confirmation = Some(self.source.connect().await?);
+            }
+            let connection = self.confirmation.as_mut().expect("confirmation connection");
+            let position: Option<String> = sqlx::query_scalar(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            )
+            .bind(self.source.name())
+            .fetch_one(connection)
+            .await?;
+            let position = position.context("replication slot is missing a confirmed position")?;
+            Ok::<_, anyhow::Error>(pg_walstream::parse_lsn(&position)?)
+        })
+        .await
+        .context("read CDC confirmed position deadline")
+        .and_then(|result| result.context("read CDC confirmed position"));
+        result.map_err(|source| SessionFailure {
+            fate: SessionFate::Reopen,
+            source,
+        })
     }
 }
 
@@ -692,15 +696,85 @@ async fn open_session(
         .map_err(session_failure)?;
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
+    let (sender, events) = mpsc::channel(1);
+    let disconnected = CancellationToken::new();
+    let disconnected_guard = disconnected.clone().drop_guard();
+    let pump_token = token.clone();
+    let connection = tokio::spawn(async move {
+        let _signal = disconnected_guard;
+        let result = pump(&mut stream, &sender, &pump_token).await;
+        if pump_token.is_cancelled() {
+            let _ = tokio::time::timeout(QUERY_TIMEOUT, stream.stop()).await;
+        }
+        if let Err(error) = &result {
+            tracing::warn!(%error, "CDC replication connection ended");
+        }
+        result
+    });
     Ok(ReplicationSession {
         source,
-        stream: WalStream::Ready(Box::new(stream)),
+        events,
+        connection: Some(connection),
+        disconnected,
         token,
         feedback,
+        confirmation: None,
         identity,
         history,
         relations: HashMap::new(),
     })
+}
+
+async fn pump(
+    stream: &mut LogicalReplicationStream,
+    sender: &mpsc::Sender<ChangeEvent>,
+    token: &CancellationToken,
+) -> Result<(), ReplicationError> {
+    let mut reported = stream.shared_lsn_feedback.get_flushed_lsn();
+    loop {
+        let confirmed = stream
+            .shared_lsn_feedback
+            .get_flushed_lsn()
+            .min(stream.current_lsn());
+        if confirmed > reported {
+            send_feedback(stream).await?;
+            reported = confirmed;
+        }
+        let event = match stream.next_event(token).await {
+            Err(ReplicationError::Cancelled(_)) => return Ok(()),
+            result => result?,
+        };
+        // A broker wait can fill the channel. Keep reporting the confirmed
+        // position without buffering more WAL in that case.
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return Ok(()),
+                permit = sender.reserve() => {
+                    let Ok(permit) = permit else { return Ok(()) };
+                    permit.send(event);
+                    break;
+                }
+                () = tokio::time::sleep(PAUSED_FEEDBACK_INTERVAL) => {
+                    let confirmed = stream.shared_lsn_feedback.get_flushed_lsn().min(stream.current_lsn());
+                    send_feedback(stream).await?;
+                    reported = confirmed;
+                }
+            }
+        }
+    }
+}
+
+async fn send_feedback(stream: &mut LogicalReplicationStream) -> Result<(), ReplicationError> {
+    tokio::time::timeout(QUERY_TIMEOUT, stream.send_feedback())
+        .await
+        .map_err(|_| ReplicationError::Timeout("send CDC feedback".into()))?
+}
+
+impl Drop for ReplicationSession<'_> {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
 }
 
 /// WAL retention health from `pg_replication_slots`.

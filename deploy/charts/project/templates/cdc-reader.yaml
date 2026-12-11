@@ -1,11 +1,4 @@
-{{- with and (not .Values.deleteData) .Values.cdcReader }}
-apiVersion: v1
-kind: ConfigMap
-metadata: {name: {{ required "operations.captureState is required for CDC state" $.Values.operations.captureState | quote }}, namespace: {{ include "project.namespace" $ | quote }}}
----
-{{- end }}
 {{- with and (not .Values.deleteData) .Values.publication .Values.publication.schemas .Values.cdcReader }}
-{{- $operations := required "operations is required for the CDC reader" $.Values.operations }}
 {{- $database := deepCopy (required "cdcReader.database is required for the CDC reader" .database) }}
 {{- $databaseRoot := "/etc/wamn/db" }}
 {{- $_ := set $database "credential_root" $databaseRoot }}
@@ -13,22 +6,6 @@ metadata: {name: {{ required "operations.captureState is required for CDC state"
 {{- $publication := $.Values.publication }}
 {{- $probePort := 8081 }}
 {{- $settings := dict "org" $publication.org "project" $publication.project "env" $publication.env "database" $database "cdc_name" $publication.name "nats_url" (required "cdcReader.natsUrl is required" .natsUrl) "nats_creds" "/etc/wamn/nats/user.creds" | toJson }}
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata: {name: {{ .name | quote }}, namespace: {{ include "project.namespace" $ | quote }}}
-rules:
-  - apiGroups: [""]
-    resources: [configmaps]
-    resourceNames: [{{ required "operations.captureState is required for CDC state" $.Values.operations.captureState | quote }}]
-    verbs: [get, patch]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata: {name: {{ .name | quote }}, namespace: {{ include "project.namespace" $ | quote }}}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ .name | quote }}}
-subjects:
-  - {kind: ServiceAccount, name: {{ $operations.capture | quote }}, namespace: {{ include "project.namespace" $ | quote }}}
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -70,8 +47,7 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      automountServiceAccountToken: true
-      serviceAccountName: {{ required "operations.capture is required for the CDC reader" $operations.capture | quote }}
+      automountServiceAccountToken: false
       {{- with .registrySecret }}
       imagePullSecrets: [{name: {{ . | quote }}}]
       {{- end }}

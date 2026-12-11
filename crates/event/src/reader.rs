@@ -171,6 +171,11 @@ pub trait ReplicationInput {
 
     fn confirmed_position(&self) -> u64;
     fn confirm(&mut self, position: u64);
+
+    /// Read the confirmed position from PostgreSQL after submitting feedback.
+    fn server_confirmed_position(
+        &mut self,
+    ) -> impl Future<Output = Result<u64, SessionFailure>> + Send;
 }
 
 /// The broker's position and duplicate status for one published event.
@@ -198,6 +203,32 @@ pub trait EventPublisher: Sync {
 
     /// Whether the broker is still processing the same message ID.
     fn is_duplicate_in_process(&self, error: &anyhow::Error) -> bool;
+
+    /// Maximum body size with the headers of an atomic batch.
+    fn batch_payload_limit(&self, id: &str) -> usize {
+        self.payload_limit(id, u64::MAX, None)
+    }
+
+    /// Append events and a final control record at the expected stream position.
+    fn publish_batch(
+        &self,
+        _events: &[PreparedEvent],
+        _expected_last: u64,
+    ) -> impl Future<Output = anyhow::Result<u64>> + Send {
+        std::future::ready(Err(anyhow::anyhow!(
+            "publisher does not support atomic batches"
+        )))
+    }
+
+    /// Whether the broker explicitly rejected the entire atomic batch.
+    fn is_batch_refusal(&self, _: &anyhow::Error) -> bool {
+        false
+    }
+
+    /// Whether the broker no longer accepts publishes from this session.
+    fn is_revoked(&self, _: &anyhow::Error) -> bool {
+        false
+    }
 
     /// Read the last sequence reported by the stream.
     fn last_sequence(&self) -> impl Future<Output = anyhow::Result<u64>> + Send;
@@ -253,6 +284,7 @@ struct Txn {
     timeline: u32,
     causation: Option<Causation>,
     next_ordinal: u64,
+    captured: usize,
     excluded_by_relation: BTreeMap<String, u64>,
 }
 
@@ -302,8 +334,78 @@ pub async fn drain(
     wait_to_retry: &impl AsyncFn(Duration) -> bool,
     wait_for_stop: impl Future<Output = ()>,
 ) -> DrainOutcome {
-    let mut summary = DrainSummary::default();
+    drain_session(
+        input,
+        args,
+        publisher,
+        is_stopping,
+        wait_to_retry,
+        wait_for_stop,
+        PublishState::new(),
+    )
+    .await
+}
+
+/// The captured row already present in the broker before the current writer claimed it.
+#[derive(Debug)]
+pub struct ReplayEvent {
+    pub identity: CdcIdentity,
+    pub subject: String,
+}
+
+/// Events to verify and the last commit position of each unconfirmed batch.
+#[derive(Debug, Default)]
+pub struct ReplayPrefix {
+    pub events: VecDeque<ReplayEvent>,
+    pub batch_ends: VecDeque<u64>,
+}
+
+/// Match the retained stream suffix before sending any new row.
+#[derive(Debug)]
+pub struct ReplayCheck<'a> {
+    pub writer_sequence: u64,
+    pub prefix: ReplayPrefix,
+    pub deadline: tokio::time::Instant,
+    pub verified: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Drain a replication session with stream ownership and a retained replay check.
+pub async fn drain_checked(
+    input: &mut impl ReplicationInput,
+    args: &ReaderConfig,
+    publisher: &impl EventPublisher,
+    is_stopping: &impl Fn() -> bool,
+    wait_to_retry: &impl AsyncFn(Duration) -> bool,
+    wait_for_stop: impl Future<Output = ()>,
+    mut check: ReplayCheck<'_>,
+) -> DrainOutcome {
     let mut publish = PublishState::new();
+    publish.sequence = Some(check.writer_sequence);
+    publish.unconfirmed_batches = std::mem::take(&mut check.prefix.batch_ends);
+    publish.check = Some(check);
+    publish.batch = Some(EventBatch::default());
+    drain_session(
+        input,
+        args,
+        publisher,
+        is_stopping,
+        wait_to_retry,
+        wait_for_stop,
+        publish,
+    )
+    .await
+}
+
+async fn drain_session<'a>(
+    input: &mut impl ReplicationInput,
+    args: &ReaderConfig,
+    publisher: &'a impl EventPublisher,
+    is_stopping: &impl Fn() -> bool,
+    wait_to_retry: &impl AsyncFn(Duration) -> bool,
+    wait_for_stop: impl Future<Output = ()>,
+    mut publish: PublishState<'a>,
+) -> DrainOutcome {
+    let mut summary = DrainSummary::default();
     let mut retry = Retry {
         is_stopping,
         wait: wait_to_retry,
@@ -320,6 +422,14 @@ pub async fn drain(
         &mut publish,
     )
     .await;
+    let result = result.map_err(|error| {
+        if publish.check.is_some() && matches!(error.fate, SessionFate::Fatal | SessionFate::Reopen)
+        {
+            SessionFailure::publish_order_gap(error.source)
+        } else {
+            error
+        }
+    });
     let result = match result {
         Ok(()) => Ok(()),
         Err(error) => inspect_shutdown_replies(
@@ -364,13 +474,57 @@ async fn drain_frames<'a, I: ReplicationInput>(
     let mut last_begin_lsn = None;
     let mut keepalive = None;
     loop {
+        if publish
+            .check
+            .as_ref()
+            .is_some_and(|check| check.prefix.events.is_empty())
+        {
+            let check = publish.check.take().expect("completed replay check");
+            publish.confirm_commits(input, summary);
+            check
+                .verified
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let check_deadline = publish.check.as_ref().map(|check| check.deadline);
         if retry.shutdown_deadline.is_none() && (retry.is_stopping)() {
             retry.shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
         }
+        if let Some(batch) = &publish.batch {
+            let count = if retry.shutdown_deadline.is_some() {
+                batch.ready
+            } else if batch.events.len() == MAX_BATCH_EVENTS {
+                if batch.ready == 0 {
+                    MAX_BATCH_EVENTS
+                } else {
+                    batch.ready
+                }
+            } else {
+                0
+            };
+            if count > 0 {
+                let flush = flush_batch(input, publisher, publish, retry, summary, count);
+                let sent = match retry.shutdown_deadline {
+                    Some(until) => tokio::time::timeout_at(until, flush)
+                        .await
+                        .unwrap_or(Ok(false)),
+                    None => flush.await,
+                }?;
+                if !sent {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+        let batch_deadline = publish.batch.as_ref().and_then(|batch| batch.deadline);
         if let Some(wal_end) = keepalive
             && publish.pending.is_empty()
         {
             if retry.shutdown_deadline.is_none()
+                && publish.check.is_none()
+                && publish
+                    .batch
+                    .as_ref()
+                    .is_none_or(|batch| batch.events.is_empty())
                 && txn.is_none()
                 && wal_end > input.confirmed_position()
             {
@@ -422,6 +576,14 @@ async fn drain_frames<'a, I: ReplicationInput>(
                     retry.shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
                     continue;
                 }
+                () = wait_for_deadline(check_deadline) => return Err(incomplete_replay()),
+                () = wait_for_deadline(batch_deadline) => {
+                    let count = publish.batch.as_ref().expect("batch deadline").ready;
+                    if !flush_batch(input, publisher, publish, retry, summary, count).await? {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 frame = input.next_frame(), if publish.can_read() && keepalive.is_none() => frame,
                 received = next_reply(&mut publish.pending), if !publish.pending.is_empty() => {
                     if settle_pending(publisher, publish, input, retry, summary, received).await? {
@@ -432,6 +594,12 @@ async fn drain_frames<'a, I: ReplicationInput>(
             }
         };
         let Some(frame) = frame? else {
+            if publish.check.is_some()
+                && retry.shutdown_deadline.is_none()
+                && !(retry.is_stopping)()
+            {
+                return Err(incomplete_replay());
+            }
             txn = None;
             retry
                 .shutdown_deadline
@@ -470,6 +638,7 @@ async fn drain_frames<'a, I: ReplicationInput>(
                     timeline,
                     causation: None,
                     next_ordinal: 0,
+                    captured: 0,
                     excluded_by_relation: BTreeMap::new(),
                 });
                 continue;
@@ -488,8 +657,18 @@ async fn drain_frames<'a, I: ReplicationInput>(
                         "Protocol parsing error: Begin and Commit disagree on the commit position"
                     )));
                 }
+                if publish
+                    .check
+                    .as_ref()
+                    .and_then(|check| check.prefix.events.front())
+                    .is_some_and(|expected| expected.identity.commit_lsn <= commit_lsn)
+                {
+                    return Err(incomplete_replay());
+                }
                 publish.queue_commit(end_lsn, transaction);
-                publish.confirm_commits(input, summary);
+                if publish.check.is_none() {
+                    publish.confirm_commits(input, summary);
+                }
                 continue;
             }
             ReplicationFrame::Message {
@@ -569,13 +748,27 @@ async fn drain_frames<'a, I: ReplicationInput>(
             &schema,
             relation_oid,
             &table,
-        )
-        .await?;
+        );
+        let classification = if let Some(deadline) = check_deadline {
+            tokio::time::timeout_at(deadline, classification)
+                .await
+                .map_err(|_| incomplete_replay())??
+        } else {
+            classification.await?
+        };
         match classification {
             RelationClassification::Entity {
                 package_id,
                 entity_id,
             } => {
+                if publish.batch.is_some() {
+                    frame.captured += 1;
+                    if frame.captured > MAX_UNCONFIRMED_EVENTS {
+                        return Err(SessionFailure::publish_order_gap(anyhow::anyhow!(
+                            "CDC transaction exceeds {MAX_UNCONFIRMED_EVENTS} captured events"
+                        )));
+                    }
+                }
                 let identity = CdcIdentity {
                     system_id: frame.system_id,
                     timeline: frame.timeline,
@@ -589,6 +782,17 @@ async fn drain_frames<'a, I: ReplicationInput>(
                     entity_id,
                     op,
                 );
+                if let Some(check) = &mut publish.check {
+                    let expected = check
+                        .prefix
+                        .events
+                        .pop_front()
+                        .expect("pending replay event");
+                    if expected.identity != identity || expected.subject != subject {
+                        return Err(incomplete_replay());
+                    }
+                    continue;
+                }
                 let id = msg_id(&args.target.project, &args.target.env, &identity);
                 if let Some(tail) = publish.replay_tail {
                     if (retry.is_stopping)() {
@@ -599,10 +803,11 @@ async fn drain_frames<'a, I: ReplicationInput>(
                         last: publish.next_expected_last(),
                         order: AckOrder::ReplayThrough(tail),
                     };
-                    let message = PreparedMsg {
+                    let message = PreparedEvent {
                         subject,
                         id,
                         payload: Bytes::new(),
+                        identity,
                     };
                     let sent = send_duplicate_probe(publisher, &message, tail).await;
                     publish.queue_publish(publisher, message, expected, sent);
@@ -622,7 +827,27 @@ async fn drain_frames<'a, I: ReplicationInput>(
                     causation: frame.causation.clone(),
                 };
                 let event = SourceEvent::Cdc(envelope);
-                let mut message = PreparedMsg::new(&event, subject, id)?;
+                let mut message = PreparedEvent::new(&event, subject, id)?;
+                if let Some(batch) = &mut publish.batch {
+                    let limit = publisher.batch_payload_limit(&message.id);
+                    if message.payload.len() > limit {
+                        trim_message(
+                            input,
+                            relation_oid,
+                            event,
+                            &mut message,
+                            limit,
+                            &replica_key,
+                        )
+                        .await?;
+                    }
+                    if (retry.is_stopping)() {
+                        txn = None;
+                    } else {
+                        batch.events.push(message);
+                    }
+                    continue;
+                }
                 let first_publish = publish.sequence.is_none();
                 if first_publish {
                     publish.sequence = initial_sequence(publisher, retry, &message).await;
@@ -721,6 +946,19 @@ async fn drain_frames<'a, I: ReplicationInput>(
     }
 }
 
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn incomplete_replay() -> SessionFailure {
+    SessionFailure::publish_order_gap(anyhow::anyhow!(
+        "stored CDC events do not match the available WAL prefix"
+    ))
+}
+
 async fn classify_relation<'a>(
     input: &mut impl ReplicationInput,
     cache: &'a mut HashMap<u32, RelationClassification>,
@@ -768,24 +1006,44 @@ const SHUTDOWN_ACK_WAIT: Duration = Duration::from_secs(15);
 /// At Run 13's 10,320 to 14,700 events/s, 256 events represent 17 to 25 ms.
 /// JetStream deduplicates by message age. This bound does not cover downtime,
 /// delayed PostgreSQL feedback, or a transaction that takes over 120 s to publish.
-const MAX_IN_FLIGHT: usize = 256;
+pub const MAX_BATCH_EVENTS: usize = 256;
 
-/// One row event's wire form, prepared once and re-published as-is on a retry
-/// (the `Nats-Msg-Id` in `id` is what the JetStream duplicate window keys on).
-struct PreparedMsg {
-    subject: String,
-    id: String,
-    payload: Bytes,
+/// Stop publication at two batches until PostgreSQL reports a newer position.
+pub const MAX_UNCONFIRMED_BATCHES: usize = 2;
+
+/// Maximum captured events in the unconfirmed suffix or in one transaction.
+pub const MAX_UNCONFIRMED_EVENTS: usize = MAX_UNCONFIRMED_BATCHES * MAX_BATCH_EVENTS;
+const CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+const BATCH_WAIT: Duration = Duration::from_millis(1);
+
+/// One row event prepared for publication.
+pub struct PreparedEvent {
+    pub subject: String,
+    pub id: String,
+    pub payload: Bytes,
+    pub identity: CdcIdentity,
 }
 
-impl PreparedMsg {
+impl fmt::Debug for PreparedEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedEvent")
+            .field("subject", &self.subject)
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedEvent {
     fn new(event: &SourceEvent, subject: String, id: String) -> Result<Self, SessionFailure> {
         let mut payload = Vec::new();
         encode(&mut payload, event)?;
+        let SourceEvent::Cdc(envelope) = event;
         Ok(Self {
             subject,
             id,
             payload: payload.into(),
+            identity: envelope.identity,
         })
     }
 }
@@ -794,14 +1052,15 @@ async fn trim_message(
     input: &mut impl ReplicationInput,
     relation_oid: u32,
     mut event: SourceEvent,
-    message: &mut PreparedMsg,
+    message: &mut PreparedEvent,
     limit: usize,
     replica_key: &[Arc<str>],
 ) -> Result<(), SessionFailure> {
-    let PreparedMsg {
+    let PreparedEvent {
         subject,
         id,
         payload,
+        ..
     } = message;
     let original_size = payload.len();
     *payload = Bytes::new();
@@ -886,16 +1145,27 @@ type Reply = anyhow::Result<Published>;
 type PendingAck<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
 
 struct PendingPublish<'a> {
-    msg: PreparedMsg,
+    msg: PreparedEvent,
     expected: ExpectedAck,
     ack: PendingAck<'a>,
 }
 
 struct PublishState<'a> {
+    check: Option<ReplayCheck<'a>>,
+    batch: Option<EventBatch>,
     sequence: Option<u64>,
     pending: VecDeque<PendingPublish<'a>>,
     commits: VecDeque<PendingCommit>,
+    unconfirmed_batches: VecDeque<u64>,
     replay_tail: Option<u64>,
+}
+
+#[derive(Default)]
+struct EventBatch {
+    events: Vec<PreparedEvent>,
+    // Only a full batch from a single transaction can pass this boundary.
+    ready: usize,
+    deadline: Option<tokio::time::Instant>,
 }
 
 struct PendingCommit {
@@ -908,19 +1178,27 @@ struct PendingCommit {
 impl<'a> PublishState<'a> {
     fn new() -> Self {
         Self {
+            check: None,
+            batch: None,
             sequence: None,
-            pending: VecDeque::with_capacity(MAX_IN_FLIGHT),
+            pending: VecDeque::with_capacity(MAX_BATCH_EVENTS),
             commits: VecDeque::new(),
+            unconfirmed_batches: VecDeque::new(),
             replay_tail: None,
         }
     }
 
     fn next_expected_last(&self) -> u64 {
-        self.sequence.unwrap_or_default() + self.pending.len() as u64
+        self.sequence.unwrap_or_default()
+            + self.pending.len() as u64
+            + self
+                .batch
+                .as_ref()
+                .map_or(0, |batch| batch.events.len() as u64)
     }
 
     fn can_read(&self) -> bool {
-        self.pending.len() < MAX_IN_FLIGHT
+        self.pending.len() < MAX_BATCH_EVENTS
             && self
                 .replay_tail
                 .is_none_or(|tail| self.next_expected_last() < tail)
@@ -929,7 +1207,7 @@ impl<'a> PublishState<'a> {
     fn queue_publish<P: EventPublisher>(
         &mut self,
         publisher: &'a P,
-        msg: PreparedMsg,
+        msg: PreparedEvent,
         expected: ExpectedAck,
         sent: anyhow::Result<P::Ack>,
     ) {
@@ -941,6 +1219,14 @@ impl<'a> PublishState<'a> {
     }
 
     fn queue_commit(&mut self, end_lsn: u64, txn: Txn) {
+        if let Some(batch) = &mut self.batch
+            && !batch.events.is_empty()
+        {
+            batch.ready = batch.events.len();
+            batch
+                .deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + BATCH_WAIT);
+        }
         let sequence = self.next_expected_last();
         // Transactions without captured rows share the same acknowledgement.
         if let Some(last) = self.commits.back_mut()
@@ -963,7 +1249,7 @@ impl<'a> PublishState<'a> {
         &mut self,
         input: &mut impl ReplicationInput,
         summary: &mut DrainSummary,
-        msg: &PreparedMsg,
+        msg: &PreparedEvent,
         ack: &Published,
     ) {
         self.sequence = Some(ack.sequence);
@@ -998,7 +1284,104 @@ impl<'a> PublishState<'a> {
     }
 }
 
-fn record_ack(summary: &mut DrainSummary, msg: &PreparedMsg, ack: &Published) {
+async fn flush_batch(
+    input: &mut impl ReplicationInput,
+    publisher: &impl EventPublisher,
+    state: &mut PublishState<'_>,
+    retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
+    summary: &mut DrainSummary,
+    count: usize,
+) -> Result<bool, SessionFailure> {
+    while state.unconfirmed_batches.len() >= MAX_UNCONFIRMED_BATCHES {
+        let oldest = state.unconfirmed_batches[0];
+        if oldest >= input.confirmed_position() {
+            return Err(SessionFailure::publish_order_gap(anyhow::anyhow!(
+                "CDC transaction cannot finish within the unconfirmed batch limit"
+            )));
+        }
+        let confirmed = input.server_confirmed_position().await?;
+        while state
+            .unconfirmed_batches
+            .front()
+            .is_some_and(|&end| end < confirmed)
+        {
+            state.unconfirmed_batches.pop_front();
+        }
+        if state.unconfirmed_batches.len() >= MAX_UNCONFIRMED_BATCHES
+            && ((retry.is_stopping)() || (retry.wait)(CONFIRMATION_POLL_INTERVAL).await)
+        {
+            return Ok(false);
+        }
+    }
+    let batch = state.batch.as_mut().expect("batch publishing");
+    let events = &batch.events[..count];
+    let base = state.sequence.expect("writer sequence");
+    let last = base + count as u64 + 1;
+    let first = &events[0];
+    let mut stall = PublishStall::default();
+    let mut delay = Duration::from_millis(500);
+    let mut duplicate_conflicts = 0;
+    loop {
+        let error = match publisher.publish_batch(events, base).await {
+            Ok(sequence) if sequence == last => break,
+            Ok(sequence) => {
+                return Err(SessionFailure::publish_order_gap(anyhow::anyhow!(
+                    "CDC batch ends at sequence {sequence}, expected {last}"
+                )));
+            }
+            Err(error) if publisher.is_payload_error(&error) => {
+                return Err(payload_refusal(first, error));
+            }
+            Err(error) => error,
+        };
+        if publisher.is_duplicate_in_process(&error) {
+            log_duplicate_in_process(&mut summary.duplicate_in_process);
+            duplicate_conflicts += 1;
+            if duplicate_conflicts > DUPLICATE_IN_PROCESS_RETRIES {
+                return Err(SessionFailure::reopen(error));
+            }
+        }
+        stall.report(&first.subject, &first.id, &error, retry.stall_threshold);
+        if (retry.is_stopping)() || (retry.wait)(delay).await {
+            return Ok(false);
+        }
+        if !publisher.is_batch_refusal(&error) {
+            // A replacement compares retained events with WAL after an
+            // uncertain reply. This writer issues no second batch.
+            return Err(SessionFailure::reopen(
+                error.context("resolve uncertain CDC batch commit"),
+            ));
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
+        match publisher.last_sequence().await {
+            Ok(tail) if tail != base => {
+                return Err(SessionFailure::reopen(
+                    error.context("the CDC stream advanced"),
+                ));
+            }
+            Err(error) if publisher.is_revoked(&error) => {
+                return Err(SessionFailure::reopen(error));
+            }
+            _ => {}
+        }
+        // Retrying uses the same expected position. Only one commit can win.
+    }
+    stall.recovered();
+    state
+        .unconfirmed_batches
+        .push_back(events[count - 1].identity.commit_lsn);
+    batch.events.drain(..count);
+    batch.ready = batch.ready.saturating_sub(count);
+    if batch.ready == 0 {
+        batch.deadline = None;
+    }
+    state.sequence = Some(last);
+    summary.published += count as u64;
+    state.confirm_commits(input, summary);
+    Ok(true)
+}
+
+fn record_ack(summary: &mut DrainSummary, msg: &PreparedEvent, ack: &Published) {
     summary.published += 1;
     if ack.duplicate {
         summary.deduped += 1;
@@ -1018,6 +1401,7 @@ struct PublishStall {
     first_failure: Option<Instant>,
     retries: u64,
     reported: bool,
+    checked_tail: Option<u64>,
 }
 
 impl PublishStall {
@@ -1049,7 +1433,7 @@ const DUPLICATE_IN_PROCESS_RETRIES: u64 = 5;
 
 async fn send<P: EventPublisher>(
     publisher: &P,
-    msg: &PreparedMsg,
+    msg: &PreparedEvent,
     expected_last: u64,
     previous_id: Option<&str>,
 ) -> anyhow::Result<P::Ack> {
@@ -1145,7 +1529,7 @@ fn log_duplicate_in_process(duplicates: &mut u64) {
     );
 }
 
-fn payload_refusal(msg: &PreparedMsg, error: anyhow::Error) -> SessionFailure {
+fn payload_refusal(msg: &PreparedEvent, error: anyhow::Error) -> SessionFailure {
     SessionFailure {
         fate: SessionFate::Fatal,
         source: error.context(format!(
@@ -1158,7 +1542,7 @@ fn payload_refusal(msg: &PreparedMsg, error: anyhow::Error) -> SessionFailure {
 async fn initial_sequence(
     publisher: &impl EventPublisher,
     retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
-    msg: &PreparedMsg,
+    msg: &PreparedEvent,
 ) -> Option<u64> {
     let mut delay = Duration::from_millis(500);
     let mut stall = PublishStall::default();
@@ -1221,7 +1605,7 @@ async fn find_replay_start(
     state: &mut PublishState<'_>,
     input: &mut impl ReplicationInput,
     retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
-    msg: &PreparedMsg,
+    msg: &PreparedEvent,
     summary: &mut DrainSummary,
     order: AckOrder,
 ) -> Result<Settlement, SessionFailure> {
@@ -1260,7 +1644,7 @@ async fn find_replay_start(
 
 async fn send_duplicate_probe<P: EventPublisher>(
     publisher: &P,
-    msg: &PreparedMsg,
+    msg: &PreparedEvent,
     tail: u64,
 ) -> anyhow::Result<P::Ack> {
     // A single replica checks sequence before duplicate IDs. The current tail
@@ -1322,13 +1706,14 @@ async fn settle_pending(
     }
 
     let mut stall = PublishStall::default();
-    for (index, (pending, mut reply)) in replies.into_iter().enumerate() {
+    let mut first = true;
+    while let Some((pending, mut reply)) = replies.pop_front() {
         if (retry.is_stopping)() {
             return Ok(false);
         }
         // The recovered predecessor now occupies its expected sequence.
         // Retry a refused successor without waiting for the same failure again.
-        if index != 0
+        if !first
             && matches!(pending.expected.order, AckOrder::Next)
             && reply.as_ref().is_err_and(|error| {
                 publisher.is_sequence_error(error) || publisher.is_predecessor_error(error)
@@ -1357,9 +1742,45 @@ async fn settle_pending(
             return Ok(false);
         };
         state.acknowledge(input, summary, &pending.msg, &ack);
+        if first && let Some(tail) = stall.checked_tail {
+            probe_stored_prefix(publisher, &mut replies, tail, summary).await;
+        }
+        first = false;
     }
     stall.recovered();
     Ok(true)
+}
+
+async fn probe_stored_prefix(
+    publisher: &impl EventPublisher,
+    replies: &mut VecDeque<(PendingPublish<'_>, Reply)>,
+    tail: u64,
+    summary: &mut DrainSummary,
+) {
+    futures_util::future::join_all(
+        replies
+            .iter_mut()
+            .take_while(|(message, _)| message.expected.last < tail)
+            .filter(|(_, reply)| reply.is_err())
+            .map(|(message, reply)| async {
+                message.expected.order = AckOrder::ReplayThrough(tail);
+                let sent = send_duplicate_probe(publisher, &message.msg, tail).await;
+                *reply = receive(publisher, sent).await;
+            }),
+    )
+    .await;
+    for (message, reply) in replies
+        .iter()
+        .take_while(|(message, _)| message.expected.last < tail)
+    {
+        if matches!(message.expected.order, AckOrder::ReplayThrough(_))
+            && reply
+                .as_ref()
+                .is_err_and(|error| publisher.is_duplicate_in_process(error))
+        {
+            log_duplicate_in_process(&mut summary.duplicate_in_process);
+        }
+    }
 }
 
 async fn receive<P: EventPublisher>(
@@ -1371,7 +1792,7 @@ async fn receive<P: EventPublisher>(
 
 async fn settle_message<P: EventPublisher>(
     publisher: &P,
-    msg: &PreparedMsg,
+    msg: &PreparedEvent,
     mut received: anyhow::Result<Published>,
     expected: ExpectedAck,
     retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
@@ -1397,6 +1818,9 @@ async fn settle_message<P: EventPublisher>(
             }
             Err(error) => error,
         };
+        if publisher.is_revoked(&error) {
+            return Err(SessionFailure::reopen(error));
+        }
         if publisher.is_payload_error(&error) {
             return Err(payload_refusal(msg, error));
         }
@@ -1434,7 +1858,11 @@ async fn settle_message<P: EventPublisher>(
             AckOrder::ReplayThrough(tail) => tail,
             _ => expected.last,
         };
-        received = match publisher.last_sequence().await {
+        let observed_tail = publisher.last_sequence().await;
+        if let Ok(tail) = &observed_tail {
+            stall.checked_tail = Some(*tail);
+        }
+        received = match observed_tail {
             Ok(last) if last < minimum => {
                 return Err(SessionFailure::publish_order_gap(error.context(format!(
                     "stream reports last sequence {last}, expected at least {minimum}"
@@ -1501,6 +1929,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     const UNAVAILABLE_RELATION: u32 = u32::MAX;
+    const UNMAPPED_RELATION: u32 = u32::MAX - 1;
 
     struct Input<'a> {
         frames: VecDeque<ReplicationFrame<RowImage>>,
@@ -1537,7 +1966,12 @@ mod tests {
             _: &str,
             oid: u32,
         ) -> impl Future<Output = Result<RelationClassification, SessionFailure>> + Send {
-            ready(if oid == UNAVAILABLE_RELATION {
+            ready(if oid == UNMAPPED_RELATION {
+                Err(SessionFailure {
+                    fate: SessionFate::Fatal,
+                    source: anyhow::anyhow!("relation mapping is missing"),
+                })
+            } else if oid == UNAVAILABLE_RELATION {
                 Err(SessionFailure::reopen(anyhow::anyhow!(
                     "relation lookup failed"
                 )))
@@ -1571,6 +2005,12 @@ mod tests {
         fn confirm(&mut self, position: u64) {
             self.confirmed.store(position, Relaxed);
         }
+
+        fn server_confirmed_position(
+            &mut self,
+        ) -> impl Future<Output = Result<u64, SessionFailure>> + Send {
+            ready(Ok(self.confirmed_position()))
+        }
     }
 
     async fn drain(
@@ -1594,9 +2034,11 @@ mod tests {
     #[derive(Default)]
     struct Publisher {
         sent: Mutex<Vec<SentRow>>,
+        batches: Mutex<Vec<(u64, usize)>>,
         ack_through: Option<AtomicU64>,
         delayed_ack: Option<(u64, Duration)>,
         reply_delay: Option<Duration>,
+        probe_delay: Option<Duration>,
         ack_script: Mutex<VecDeque<(u64, anyhow::Result<Published>)>>,
         stream_tail: AtomicU64,
         info_reads: AtomicUsize,
@@ -1617,7 +2059,7 @@ mod tests {
     const WRONG_LAST: &str = "wrong last sequence";
 
     impl EventPublisher for Publisher {
-        type Ack = (u64, Option<tokio::time::Instant>);
+        type Ack = (u64, Option<tokio::time::Instant>, bool);
 
         fn payload_limit(&self, _: &str, last: u64, previous: Option<&str>) -> usize {
             if let Some(limit) = self.single_digit_payload_limit {
@@ -1679,11 +2121,36 @@ mod tests {
                     sequence,
                     self.reply_delay
                         .map(|delay| tokio::time::Instant::now() + delay),
+                    payload.is_empty(),
                 ))
             })
         }
 
-        async fn settle(&self, (sequence, arrival): Self::Ack) -> anyhow::Result<Published> {
+        async fn publish_batch(
+            &self,
+            events: &[PreparedEvent],
+            expected_last: u64,
+        ) -> anyhow::Result<u64> {
+            let last = expected_last + events.len() as u64 + 1;
+            self.batches
+                .lock()
+                .unwrap()
+                .push((expected_last, events.len()));
+            poll_fn(|_| {
+                if self
+                    .ack_through
+                    .as_ref()
+                    .is_some_and(|ack| last > ack.load(Relaxed))
+                {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(last))
+                }
+            })
+            .await
+        }
+
+        async fn settle(&self, (sequence, arrival, probe): Self::Ack) -> anyhow::Result<Published> {
             if let Some(arrival) = arrival {
                 tokio::time::sleep_until(arrival).await;
             }
@@ -1704,18 +2171,26 @@ mod tests {
             {
                 tokio::time::sleep(delay).await;
             }
-            let mut script = self.ack_script.lock().unwrap();
-            if script
-                .front()
-                .is_some_and(|(expected, _)| sequence == *expected)
-            {
-                return script.pop_front().unwrap().1;
+            let reply = {
+                let mut script = self.ack_script.lock().unwrap();
+                if script
+                    .front()
+                    .is_some_and(|(expected, _)| sequence == *expected)
+                {
+                    script.pop_front().unwrap().1
+                } else {
+                    self.stream_tail.fetch_max(sequence, Relaxed);
+                    Ok(Published {
+                        sequence,
+                        duplicate: false,
+                    })
+                }
+            };
+            // The broker chooses the reply before the network delays delivery.
+            if let Some(delay) = self.probe_delay.filter(|_| probe) {
+                tokio::time::sleep(delay).await;
             }
-            self.stream_tail.fetch_max(sequence, Relaxed);
-            Ok(Published {
-                sequence,
-                duplicate: false,
-            })
+            reply
         }
     }
 
@@ -1763,6 +2238,70 @@ mod tests {
             let lsn = 41 + index * 2;
             [begin(lsn), row(), commit(lsn)]
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn atomic_batches_confirm_complete_transactions_only() {
+        let confirmed = AtomicU64::new(1);
+        let mut frames = VecDeque::new();
+        let transactions = [
+            (41, MAX_BATCH_EVENTS - 1),
+            (43, 2),
+            (45, MAX_BATCH_EVENTS + 1),
+        ];
+        for (lsn, rows) in transactions {
+            frames.push_back(begin(lsn));
+            frames.extend(std::iter::repeat_with(row).take(rows));
+            frames.push_back(commit(lsn));
+        }
+        let mut input = Input {
+            frames,
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_through: Some(AtomicU64::new(0)),
+            ..Publisher::default()
+        };
+        let config = reader_config();
+        let verified = std::sync::atomic::AtomicBool::new(false);
+        let writer_sequence = 1;
+        let check = ReplayCheck {
+            writer_sequence,
+            prefix: ReplayPrefix::default(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            verified: &verified,
+        };
+        let mut reader = pin!(drain_checked(
+            &mut input,
+            &config,
+            &publisher,
+            &|| false,
+            &async |_| panic!("all batches are accepted"),
+            std::future::pending(),
+            check
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        let mut base = writer_sequence;
+        let expected = [
+            (transactions[0].1, 1),
+            (transactions[1].1, transactions[0].0 + 1),
+            (MAX_BATCH_EVENTS, transactions[1].0 + 1),
+            (transactions[2].1 - MAX_BATCH_EVENTS, transactions[1].0 + 1),
+        ];
+        for (index, (count, position)) in expected.into_iter().enumerate() {
+            assert!(reader.as_mut().poll(&mut context).is_pending());
+            assert_eq!(publisher.batches.lock().unwrap()[index], (base, count));
+            assert_eq!(confirmed.load(Relaxed), position);
+            base += count as u64 + 1;
+            publisher.ack_through.as_ref().unwrap().store(base, Relaxed);
+        }
+        let Poll::Ready(result) = reader.poll(&mut context) else {
+            panic!("the final batch must complete");
+        };
+        result.result.unwrap();
+        assert_eq!(confirmed.load(Relaxed), transactions[2].0 + 1);
     }
 
     #[tokio::test]
@@ -1814,9 +2353,9 @@ mod tests {
     async fn unacknowledged_events_limit_reads_across_transactions() {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
-            frames: transactions(MAX_IN_FLIGHT as u64 + 1)
+            frames: transactions(MAX_BATCH_EVENTS as u64 + 1)
                 .chain([ReplicationFrame::Keepalive {
-                    wal_end: 42 + MAX_IN_FLIGHT as u64 * 2,
+                    wal_end: 42 + MAX_BATCH_EVENTS as u64 * 2,
                 }])
                 .collect(),
             confirmed: &confirmed,
@@ -1832,7 +2371,7 @@ mod tests {
         let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
         let mut context = Context::from_waker(Waker::noop());
         assert!(reader.as_mut().poll(&mut context).is_pending());
-        assert_eq!(publisher.sent.lock().unwrap().len(), MAX_IN_FLIGHT);
+        assert_eq!(publisher.sent.lock().unwrap().len(), MAX_BATCH_EVENTS);
         assert_eq!(confirmed.load(Relaxed), 1);
 
         publisher
@@ -1844,7 +2383,7 @@ mod tests {
             panic!("confirmation must resume when acknowledgements arrive");
         };
         outcome.result.unwrap();
-        assert_eq!(outcome.commits, MAX_IN_FLIGHT as u64 + 1);
+        assert_eq!(outcome.commits, MAX_BATCH_EVENTS as u64 + 1);
     }
 
     #[tokio::test]
@@ -1906,7 +2445,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_full_batch_of_successor_refusals_retries_within_the_duplicate_window() {
         let confirmed = AtomicU64::new(1);
-        let count = MAX_IN_FLIGHT as u64;
+        let count = MAX_BATCH_EVENTS as u64;
         let mut input = Input {
             frames: transactions(count).collect(),
             confirmed: &confirmed,
@@ -1988,10 +2527,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_full_batch_of_lost_acks_is_probed_in_order_before_expiry() {
         let confirmed = AtomicU64::new(1);
-        let count = MAX_IN_FLIGHT as u64;
+        let count = MAX_BATCH_EVENTS as u64;
         let mut input = Input {
             frames: std::iter::once(begin(41))
-                .chain(std::iter::repeat_with(row).take(MAX_IN_FLIGHT))
+                .chain(std::iter::repeat_with(row).take(MAX_BATCH_EVENTS))
                 .chain([commit(41)])
                 .collect(),
             confirmed: &confirmed,
@@ -1999,6 +2538,7 @@ mod tests {
             late_frame: None,
         };
         let publisher = Publisher {
+            probe_delay: Some(Duration::from_millis(600)),
             ack_script: Mutex::new(
                 (1..=count)
                     .map(|sequence| (sequence, Err(anyhow::anyhow!("ack lost"))))
@@ -2468,7 +3008,7 @@ mod tests {
         assert!(later_row.causation.is_none());
     }
 
-    fn prepare_test_message(envelope: Envelope, replica_key: &[Arc<str>]) -> PreparedMsg {
+    fn prepare_test_message(envelope: Envelope, replica_key: &[Arc<str>]) -> PreparedEvent {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: VecDeque::new(),
@@ -2477,7 +3017,7 @@ mod tests {
             late_frame: None,
         };
         let event = SourceEvent::Cdc(envelope);
-        let mut message = PreparedMsg::new(&event, "subject".into(), "id".into()).unwrap();
+        let mut message = PreparedEvent::new(&event, "subject".into(), "id".into()).unwrap();
         if message.payload.len() > PAYLOAD_LIMIT {
             let mut prepared = pin!(trim_message(
                 &mut input,
@@ -2709,6 +3249,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_missing_relation_during_replay_holds_the_position() {
+        let confirmed = AtomicU64::new(40);
+        let mut unmapped = row();
+        let ReplicationFrame::Row { relation_oid, .. } = &mut unmapped else {
+            unreachable!()
+        };
+        *relation_oid = UNMAPPED_RELATION;
+        let mut input = Input {
+            frames: [begin(41), unmapped, commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher::default();
+        let verified = std::sync::atomic::AtomicBool::new(false);
+        let outcome = drain_checked(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("the reader cannot publish before it verifies replay"),
+            std::future::pending(),
+            ReplayCheck {
+                writer_sequence: 2,
+                prefix: ReplayPrefix {
+                    events: [ReplayEvent {
+                        identity: CdcIdentity {
+                            system_id: 1,
+                            timeline: 1,
+                            commit_lsn: 41,
+                            row_ordinal: 0,
+                        },
+                        subject: "evt.acme.dev.orders.order.insert".into(),
+                    }]
+                    .into(),
+                    batch_ends: VecDeque::new(),
+                },
+                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+                verified: &verified,
+            },
+        )
+        .await;
+        assert_eq!(outcome.result.unwrap_err().fate, SessionFate::CaptureGap);
+        assert_eq!(confirmed.load(Relaxed), 40);
+        assert!(!verified.load(Relaxed));
+        assert!(publisher.batches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_relation_lookup_failure_does_not_hide_a_late_wrong_ack() {
         let confirmed = AtomicU64::new(1);
         let mut unavailable = row();
@@ -2751,7 +3340,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn restart_pipelines_delayed_probes_across_unconfirmed_transactions() {
         let confirmed = AtomicU64::new(1);
-        let replay_count = MAX_IN_FLIGHT + 17;
+        let replay_count = MAX_BATCH_EVENTS + 17;
         let tail = replay_count as u64;
         let mut input = Input {
             frames: transactions(tail + 1).collect(),
@@ -2782,7 +3371,7 @@ mod tests {
         let retry = async |_| panic!("all IDs in the replayed prefix are still available");
         let check_in_flight = async {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            assert_eq!(publisher.sent.lock().unwrap().len(), MAX_IN_FLIGHT + 1);
+            assert_eq!(publisher.sent.lock().unwrap().len(), MAX_BATCH_EVENTS + 1);
             assert_eq!(confirmed.load(Relaxed), 42);
         };
         let (outcome, ()) = tokio::join!(

@@ -4,11 +4,16 @@ pub mod readiness;
 pub mod replication;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use anyhow::Context as _;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
-use wamn_event::reader::{EventPublisher, ReaderConfig, SessionFate, drain};
-use wamn_kubernetes::capture_state::CaptureState;
+use wamn_broker::publisher::{CAPTURE_CHECK_TIMEOUT, JetStreamPublisher};
+use wamn_event::reader::{
+    EventPublisher as _, ReaderConfig, ReplayCheck, ReplicationInput, SessionFate, drain_checked,
+};
 
 use crate::{readiness::SessionReadiness, replication::ReplicationSource};
 
@@ -18,119 +23,166 @@ const CAPTURE_GAP_EVENT: &str = "CDC_CAPTURE_GAP";
 ///
 /// # Errors
 ///
-/// Return the first failure from opening or draining the session so Kubernetes
-/// can restart the pod. A publish order gap holds the pod unready for recovery.
+/// Return a connection or publishing failure to the process supervisor.
 pub async fn run(
     source: &Arc<ReplicationSource>,
     config: &ReaderConfig,
-    publisher: &impl EventPublisher,
+    publisher: &JetStreamPublisher,
     token: &CancellationToken,
     session_open: &AtomicBool,
-    state: &CaptureState,
 ) -> anyhow::Result<()> {
     let monitor = token.child_token();
     source.start_monitor(monitor.clone());
     let _monitor_shutdown = monitor.drop_guard();
-    if token.is_cancelled() {
-        return Ok(());
-    }
-
-    let is_stopping = || token.is_cancelled();
-    let wait_to_retry = async |delay| {
-        tokio::select! {
-            () = token.cancelled() => true,
-            () = tokio::time::sleep(delay) => false,
-        }
+    let deadline = Instant::now() + CAPTURE_CHECK_TIMEOUT;
+    let candidate = tokio::select! {
+        biased;
+        () = token.cancelled() => return Ok(()),
+        candidate = timeout_at(deadline, publisher.writer_candidate(&config.target)) => candidate??,
     };
-
-    if state.snapshot().await?.is_stopped(source.name())? {
-        wait_for_recovery(source.name(), token).await;
-        return Ok(());
-    }
-
-    // The shutdown signal stops new sends. Keep the WAL connection open
-    // until the drain can read the current Commit and flush confirmed progress.
     let opened = tokio::select! {
         biased;
         () = token.cancelled() => return Ok(()),
-        result = source.open(CancellationToken::new()) => result,
+        result = timeout_at(deadline, source.open(CancellationToken::new())) => result?,
     };
     let mut session = match opened {
         Ok(session) => session,
-        Err(error) => match error.fate {
-            SessionFate::Cancelled => return Ok(()),
-            SessionFate::CaptureGap => return Err(capture_failure(source.name(), error.source)),
-            SessionFate::Fatal | SessionFate::Reopen => {
-                return Err(error.source.context("open session"));
-            }
-        },
+        Err(error) => {
+            return match error.fate {
+                SessionFate::Cancelled => Ok(()),
+                SessionFate::CaptureGap => Err(capture_failure(source.name(), error.source)),
+                SessionFate::Fatal | SessionFate::Reopen => {
+                    Err(error.source.context("open session"))
+                }
+            };
+        }
     };
-    // A prior session can record a stop between the first read and acquisition.
-    let snapshot = state.snapshot().await?;
-    if snapshot.is_stopped(source.name())? {
+    let _readiness = SessionReadiness(session_open);
+    if candidate.has_gap() {
+        token.cancelled().await;
         session.shutdown().await;
-        drop(session);
-        wait_for_recovery(source.name(), token).await;
         return Ok(());
     }
-    let readiness = SessionReadiness::open(session_open);
-    tracing::info!("walsender session open; draining");
-
-    let outcome = drain(
-        &mut session,
-        config,
-        publisher,
-        &is_stopping,
-        &wait_to_retry,
-        token.cancelled(),
-    )
-    .await;
-    // Record the caller's cancellation before closing the session.
-    let cancellation_requested = token.is_cancelled();
-    drop(readiness);
-    let result = match outcome.result {
-        Err(error) if error.is_publish_order_gap() => {
-            let _ = capture_failure(source.name(), error.source);
-            let mut persist_stop = std::pin::pin!(async {
-                while let Err(error) = state.stop(&snapshot, source.name()).await {
-                    tracing::error!(%error, "persist CDC publish order stop");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-            });
-            // Answer PostgreSQL keepalives until another reader can see the stop.
-            tokio::select! {
-                biased;
-                () = &mut persist_stop => {}
-                () = session.hold_position() => {
-                    tracing::error!("replication ended before the CDC publish order stop was saved");
-                    persist_stop.await;
-                }
-            }
+    let disconnected = session.disconnected();
+    let writer = tokio::select! {
+        biased;
+        () = token.cancelled() => {
             session.shutdown().await;
-            drop(session);
-            token.cancelled().await;
             return Ok(());
         }
-        result => result,
+        () = disconnected.cancelled() => anyhow::bail!("CDC replication connection ended during acquisition"),
+        result = timeout_at(deadline, publisher.claim_writer(&config.target, candidate)) => result??,
     };
-    session.shutdown().await;
-    match result {
+    let events = tokio::select! {
+        biased;
+        () = token.cancelled() => {
+            session.shutdown().await;
+            return Ok(());
+        }
+        () = disconnected.cancelled() => Err(anyhow::anyhow!("CDC replication connection ended during startup check")),
+        result = timeout_at(deadline, writer.replay_prefix(
+            &config.target, session.confirmed_position(), |position| session.origin(position),
+        )) => result.context("CDC stored replay check expired").and_then(|result| result),
+    };
+    let outcome = match events {
+        Ok(prefix) => {
+            let check = ReplayCheck {
+                writer_sequence: writer.writer_sequence(),
+                prefix,
+                deadline,
+                verified: session_open,
+            };
+            let is_stopping = || token.is_cancelled();
+            let wait = async |delay| {
+                tokio::select! {
+                    () = token.cancelled() => true,
+                    () = tokio::time::sleep(delay) => false,
+                }
+            };
+            let run = drain_checked(
+                &mut session,
+                config,
+                &writer,
+                &is_stopping,
+                &wait,
+                token.cancelled(),
+                check,
+            );
+            tokio::select! {
+                biased;
+                () = disconnected.cancelled() => {
+                    if token.is_cancelled() {
+                        return Ok(());
+                    }
+                    if !session_open.load(Ordering::Relaxed) {
+                        let error = anyhow::anyhow!("CDC replication connection ended during WAL verification");
+                        wait_for_recovery(source.name(), &writer, error, token).await;
+                        session.shutdown().await;
+                        return Ok(());
+                    }
+                    anyhow::bail!("CDC replication connection ended");
+                }
+                outcome = run => outcome,
+            }
+        }
+        Err(error) => {
+            wait_for_recovery(source.name(), &writer, error, token).await;
+            session.shutdown().await;
+            return Ok(());
+        }
+    };
+    session_open.store(false, Ordering::Relaxed);
+    let result = match outcome.result {
         Ok(()) => {
             tracing::info!(commits = outcome.commits, "CDC reader shutdown");
             Ok(())
         }
         Err(error) => match error.fate {
-            SessionFate::Reopen => Err(error.source.context("drain")),
-            _ if cancellation_requested => Ok(()),
+            SessionFate::CaptureGap => {
+                wait_for_recovery(source.name(), &writer, error.source, token).await;
+                Ok(())
+            }
             SessionFate::Cancelled => Ok(()),
-            SessionFate::CaptureGap => Err(capture_failure(source.name(), error.source)),
-            SessionFate::Fatal => Err(error.source.context("drain")),
+            SessionFate::Reopen | SessionFate::Fatal => Err(error.source.context("drain")),
         },
-    }
+    };
+    session.shutdown().await;
+    result
 }
 
-async fn wait_for_recovery(name: &str, token: &CancellationToken) {
-    let _ = capture_failure(name, anyhow::anyhow!("previous CDC publish order stop"));
+async fn wait_for_recovery(
+    name: &str,
+    writer: &JetStreamPublisher,
+    cause: anyhow::Error,
+    token: &CancellationToken,
+) {
+    let _ = capture_failure(name, cause);
+    let report = async {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let result = tokio::time::timeout(Duration::from_secs(10), writer.report_gap())
+                .await
+                .context("CDC capture gap report expired")
+                .and_then(|result| result);
+            match result {
+                Ok(()) => break,
+                Err(error) => tracing::warn!(%error, "record CDC capture gap on the source stream"),
+            }
+            if writer
+                .last_sequence()
+                .await
+                .is_err_and(|error| writer.is_revoked(&error))
+            {
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+    };
+    tokio::select! {
+        () = token.cancelled() => return,
+        () = report => {}
+    }
     token.cancelled().await;
 }
 

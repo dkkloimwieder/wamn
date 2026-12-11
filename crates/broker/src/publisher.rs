@@ -8,7 +8,12 @@ use async_nats::header::{
 use async_nats::jetstream;
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
 use bytes::Bytes;
-use wamn_event::reader::{EventPublisher, Published};
+use wamn_event::reader::{EventPublisher, PreparedEvent, Published};
+
+mod batch;
+mod ownership;
+pub use ownership::{CAPTURE_CHECK_TIMEOUT, WriterCandidate};
+use ownership::{Writer, WriterRevoked};
 
 /// Publish captured rows to an expected JetStream stream.
 #[derive(Debug)]
@@ -16,6 +21,7 @@ pub struct JetStreamPublisher {
     js: jetstream::Context,
     stream: String,
     max_payload: usize,
+    writer: Option<Writer>,
 }
 
 impl JetStreamPublisher {
@@ -25,6 +31,7 @@ impl JetStreamPublisher {
             js: jetstream::new(client),
             stream,
             max_payload,
+            writer: None,
         }
     }
 }
@@ -37,6 +44,18 @@ impl EventPublisher for JetStreamPublisher {
             .saturating_sub(header_size(&self.stream, id, expected_last, previous_id))
     }
 
+    fn batch_payload_limit(&self, id: &str) -> usize {
+        self.atomic_payload_limit(id)
+    }
+
+    async fn publish_batch(
+        &self,
+        events: &[PreparedEvent],
+        expected_last: u64,
+    ) -> anyhow::Result<u64> {
+        self.publish_atomic(events, expected_last).await
+    }
+
     fn is_payload_error(&self, error: &anyhow::Error) -> bool {
         error.chain().any(|source| {
             source
@@ -47,6 +66,10 @@ impl EventPublisher for JetStreamPublisher {
 
     fn is_sequence_error(&self, error: &anyhow::Error) -> bool {
         has_error_code(error, jetstream::ErrorCode::STREAM_WRONG_LAST_SEQUENCE)
+            || has_error_code(
+                error,
+                jetstream::ErrorCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT,
+            )
     }
 
     fn is_predecessor_error(&self, error: &anyhow::Error) -> bool {
@@ -60,7 +83,16 @@ impl EventPublisher for JetStreamPublisher {
         )
     }
 
+    fn is_batch_refusal(&self, error: &anyhow::Error) -> bool {
+        error.is::<jetstream::Error>()
+    }
+
+    fn is_revoked(&self, error: &anyhow::Error) -> bool {
+        error.is::<WriterRevoked>()
+    }
+
     async fn last_sequence(&self) -> anyhow::Result<u64> {
+        self.check_writer().await?;
         let stream = self
             .js
             .get_stream(&self.stream)
@@ -81,6 +113,10 @@ impl EventPublisher for JetStreamPublisher {
         headers.insert(NATS_MESSAGE_ID, id);
         headers.insert(NATS_EXPECTED_STREAM, self.stream.as_str());
         headers.insert(NATS_EXPECTED_LAST_SEQUENCE, expected_last.to_string());
+        anyhow::ensure!(
+            self.writer.is_none(),
+            "a claimed CDC writer must publish an atomic batch"
+        );
         // A clustered proposal can pass its sequence check before the
         // previous publish reaches storage. This check runs at apply time.
         if let Some(previous_id) = previous_id {
