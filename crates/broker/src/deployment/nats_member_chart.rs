@@ -1,4 +1,4 @@
-//! Compare the environment worker's NATS member addresses with the platform chart.
+//! Compare NATS member addresses and store configuration with the platform chart.
 
 use std::{fs, num::NonZeroU32};
 
@@ -12,6 +12,11 @@ use super::member_addresses;
 #[test]
 #[ignore = "requires: bin:helm"]
 fn member_addresses_match_platform_chart() -> anyhow::Result<()> {
+    const STORE_CLASS: &str = "/nats/config/jetstream/fileStore/pvc/storageClassName";
+    let base_values: Value = serde_saphyr::from_slice(&fs::read(
+        std::path::Path::new(PLATFORM_CHART).join("values.yaml"),
+    )?)
+    .context("read the base platform values")?;
     let mut found_provider = false;
     for entry in fs::read_dir(PLATFORM_CHART)? {
         let entry = entry?;
@@ -24,16 +29,28 @@ fn member_addresses_match_platform_chart() -> anyhow::Result<()> {
         let path = entry.path();
         let values: Value = serde_saphyr::from_slice(&fs::read(&path)?)
             .with_context(|| format!("read platform values from {}", path.display()))?;
+        let provider_store_class = values.pointer(STORE_CLASS);
+        let store_class = if name == "values-gcp.yaml" {
+            provider_store_class
+        } else {
+            provider_store_class.or_else(|| base_values.pointer(STORE_CLASS))
+        }
+        .and_then(Value::as_str)
+        .with_context(|| format!("read the NATS file store class for {name}"))?
+        .to_owned();
         let objects = render_platform_with(values, &[])
             .with_context(|| format!("render the platform with {name}"))?;
-        assert_member_addresses(&objects)
+        assert_nats_configuration(&objects, &store_class)
             .with_context(|| format!("read NATS objects from the platform with {name}"))?;
     }
-    ensure!(found_provider, "no platform provider values files in {PLATFORM_CHART}");
+    ensure!(
+        found_provider,
+        "no platform provider values files in {PLATFORM_CHART}"
+    );
     Ok(())
 }
 
-fn assert_member_addresses(objects: &[Value]) -> anyhow::Result<()> {
+fn assert_nats_configuration(objects: &[Value], store_class: &str) -> anyhow::Result<()> {
     let inputs = &rendered(objects, "ConfigMap", "wamn-org-inputs")?["data"];
     let url = inputs["natsUrl"].as_str().context("scheduler NATS URL")?;
     let scheduler: ServerAddr = url.parse()?;
@@ -85,6 +102,26 @@ fn assert_member_addresses(objects: &[Value]) -> anyhow::Result<()> {
 
     let pod = &spec["template"]["spec"];
     let nats = named(&pod["containers"], "nats")?;
+    let store_mount = nats["volumeMounts"]
+        .as_array()
+        .context("NATS volume mounts")?
+        .iter()
+        .find(|mount| mount["mountPath"] == "/data")
+        .context("NATS JetStream file store mount")?;
+    let claim_name = store_mount["name"]
+        .as_str()
+        .context("NATS file store mount name")?;
+    let store_claim = spec["volumeClaimTemplates"]
+        .as_array()
+        .context("NATS claim templates")?
+        .iter()
+        .find(|claim| claim["metadata"]["name"] == claim_name)
+        .context("NATS file store claim template")?;
+    ensure!(
+        store_claim["spec"]["storageClassName"] == store_class,
+        "NATS file store claim {claim_name} uses {}, expected {store_class}",
+        store_claim["spec"]["storageClassName"]
+    );
     let port = named(&nats["ports"], "nats")?["containerPort"]
         .as_u64()
         .context("NATS client port")?;
@@ -131,7 +168,8 @@ fn assert_member_addresses(objects: &[Value]) -> anyhow::Result<()> {
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find_map(|(key, value)| {
-            (key.trim().trim_matches('"') == "server_name").then(|| value.trim().trim_end_matches(','))
+            (key.trim().trim_matches('"') == "server_name")
+                .then(|| value.trim().trim_end_matches(','))
         })
         .and_then(|value| value.strip_prefix('$'))
         .context("NATS server name environment variable")?;

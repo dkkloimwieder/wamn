@@ -76,19 +76,10 @@ The owner supplies these external cloud inputs.
 1. The agent identity. `CLOUDSDK_CONFIG` holds the login of `wamn-agent@wamn-dev.iam.gserviceaccount.com`.
    `wamn web upload` reads the credentials file that `GOOGLE_APPLICATION_CREDENTIALS` names.
    `KUBECONFIG` names the agent's dedicated file for cluster access.
-2. The SSD quota. The quota preference `wamn-ssd-us-central1` sets `SSD_TOTAL_GB` in `us-central1` to 200.
-   The platform chart sets `standard` for the NATS JetStream data volumes and the GCP collector queue.
-   Other volumes use the cluster default, `standard-rwo` (`pd-balanced`). The `wamn-pg-1` volume uses that default.
-   A teardown keeps the project quota preference.
-   If the preference is missing, the owner sets it again.
-
-   ```bash
-   gcloud beta quotas preferences create --preference-id=wamn-ssd-us-central1 --project wamn-dev \
-     --service compute.googleapis.com --quota-id SSD-TOTAL-GB-per-project-region \
-     --dimensions region=us-central1 --preferred-value 200 --allow-high-percentage-quota-decrease
-   ```
-
-   The last flag allows a decrease of more than 10 percent in the effective quota.
+2. The disk quotas. The NATS JetStream file stores use `standard-rwo` (`pd-balanced`).
+   The collector queue uses `standard` (`pd-standard`).
+   The `wamn-pg-1` volume uses the cluster default, `standard-rwo`.
+   A teardown keeps the project quota preferences. [Compute quotas](#compute-quotas)
 
 3. Read access for the agent on the Secret Manager secret `identity-resend`, which holds the Resend key. A teardown keeps the secret and the Secret Manager API because they belong to the project. The owner enables the API, creates the secret, and grants the agent read access to it.
 
@@ -352,23 +343,65 @@ gcloud services enable --project wamn-dev \
   dns.googleapis.com certificatemanager.googleapis.com cloudresourcemanager.googleapis.com
 ```
 
-Set the quota caps. Google refuses a decrease of more than 10 percent without `--allow-high-percentage-quota-decrease`. Owner input 2 sets the SSD quota:
+### Compute quotas
+
+The table lists the effective `us-central1` limits on 2026-12-11.
+
+| Quota | Limit |
+| --- | ---: |
+| `CPUS` | 48 vCPUs |
+| `E2_CPUS` | 72 vCPUs |
+| `SSD_TOTAL_GB` | 500 GiB |
+| `DISKS_TOTAL_GB` | 200 GiB |
+
+E2 uses the shared regional `CPUS` quota. Read the global `CPUS_ALL_REGIONS` limit as well.
+The three role pools need 28 vCPUs and 300 GiB of balanced boot disks.
+The three JetStream stores add 60 GiB. With three default nodes still running, these disks alone need 510 GiB.
+On a fresh cluster, [resize the default pool to zero](#node-pools-for-node-roles) before platform deployment.
+Allow quota for the database, resolver claims, and other attached disks. Allow extra quota when old and new pools coexist.
+Balanced disks count against `SSD_TOTAL_GB`. Standard disks count against `DISKS_TOTAL_GB`. [Compute Engine quotas](https://docs.cloud.google.com/compute/resource-usage)
+
+Read the current limits and usage before you create or change pools.
+
+```bash
+gcloud compute regions describe us-central1 --project=wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --format=json |
+  jq '.quotas[] | select(.metric | IN("CPUS", "E2_CPUS", "SSD_TOTAL_GB", "DISKS_TOTAL_GB"))'
+gcloud compute project-info describe --project=wamn-dev \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --format=json |
+  jq '.quotas[] | select(.metric == "CPUS_ALL_REGIONS")'
+```
+
+If a quota preference is missing, the owner can create it with the limits below.
+Set `OWNER_ACCOUNT` and `OWNER_EMAIL` to the owner's login and email.
+Google requires `--allow-high-percentage-quota-decrease` for a decrease of more than 10 percent.
 
 ```bash
 lower() {
-  gcloud beta quotas preferences create --project=wamn-dev \
+  gcloud beta quotas preferences create --project=wamn-dev --account="$OWNER_ACCOUNT" \
     --service=compute.googleapis.com --quota-id="$1" --preferred-value="$2" \
-    --preference-id="$3" $4 --justification="wamn-dev test deployment cost cap" \
-    --email=<owner email> --allow-high-percentage-quota-decrease
+    --preference-id="$3" --email="$OWNER_EMAIL" \
+    --justification="wamn-dev test deployment cost cap" --allow-high-percentage-quota-decrease \
+    "${@:4}"
 }
-lower CPUS-ALL-REGIONS-per-project 8 wamn-cpus-all-regions ""
-lower CPUS-per-project-region 8 wamn-cpus-us-central1 --dimensions=region=us-central1
-lower STATIC-ADDRESSES-per-project 1 wamn-global-static-addresses ""
+lower CPUS-per-project-region 48 wamn-cpus-us-central1 --dimensions=region=us-central1
+lower STATIC-ADDRESSES-per-project 1 wamn-global-static-addresses
 lower DISKS-TOTAL-GB-per-project-region 200 wamn-disks-us-central1 --dimensions=region=us-central1
-gcloud beta quotas preferences list --project wamn-dev --format="value(quotaId,quotaConfig.grantedValue)"
+lower SSD-TOTAL-GB-per-project-region 500 wamn-ssd-us-central1 --dimensions=region=us-central1
+gcloud beta quotas preferences list --project=wamn-dev --account="$OWNER_ACCOUNT" \
+  --format='value(quotaId,quotaConfig.grantedValue)'
 ```
 
-To change a cap, run `gcloud beta quotas preferences update` with the same preference id.
+For an existing balanced disk cap, set `SSD_CAP_GIB` to the required limit. [Quota update reference](https://docs.cloud.google.com/sdk/gcloud/reference/beta/quotas/preferences/update)
+
+```bash
+gcloud beta quotas preferences update wamn-ssd-us-central1 --project=wamn-dev --account="$OWNER_ACCOUNT" \
+  --service=compute.googleapis.com --quota-id=SSD-TOTAL-GB-per-project-region --dimensions=region=us-central1 \
+  --preferred-value="${SSD_CAP_GIB:?set the desired cap in GiB}" --email="$OWNER_EMAIL" \
+  --justification="wamn-dev balanced disk capacity"
+```
+
+### Network and node service account
 
 Make the network and the node service account.
 GKE uses `wamn-nodes` to [pull container images](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), including Job images.
@@ -765,32 +798,111 @@ On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measu
 
 ### Node pools for node roles
 
-Owner block V approved three node pools, one for each node role. [Node roles](deployment.md#node-roles)
+Use one E2 node pool for each node role. [Node roles](deployment.md#node-roles)
 
 | Pool | Nodes | Machine type | Label | Taint |
 | --- | --- | --- | --- | --- |
-| `database` | 1 | `t2d-standard-8` | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
-| `host` | 2 | `t2d-standard-4` | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
-| `platform` | 3 | `t2d-standard-4` | `wamn.dev/role=platform` | None |
+| `database` | 1 | `e2-standard-8` | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
+| `host` | 2 | `e2-standard-4` | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
+| `platform` | 3 | `e2-standard-4` | `wamn.dev/role=platform` | None |
 
-Each pool uses the service account, workload metadata, disk type, and disk size of `default-pool`. Autoscaling stays off.
-If the zone refuses `t2d`, use the `n2-standard` type with the same core count. If it also refuses `n2`, use `e2-standard`.
-The example creates the `database` pool. For the other pools, change the name, node count, machine type, label, and taint.
-The `platform` pool has no `--node-taints` flag.
+Each pool uses a 50 GB `pd-balanced` boot disk per node. Autoscaling stays off.
+On a new cluster, use the following command for `database`.
+For `host` and `platform`, use the name, node count, machine type, and label from the table.
+For `host`, set its taint from the table. For `platform`, omit `--node-taints`.
 
 ```bash
 gcloud container node-pools create database --cluster=wamn --project wamn-dev --zone=us-central1-a \
   --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-  --machine-type=t2d-standard-8 --num-nodes=1 --no-enable-autoscaling \
+  --machine-type=e2-standard-8 --num-nodes=1 --no-enable-autoscaling \
   --service-account=wamn-nodes@wamn-dev.iam.gserviceaccount.com --workload-metadata=GKE_METADATA \
   --disk-type=pd-balanced --disk-size=50 \
   --node-labels=wamn.dev/role=database --node-taints=wamn.dev/role=database:NoSchedule
 ```
 
-Create the pools before you set `nodeRoles: true` in `platform-gcp.yaml`.
-Then deploy the platform and run the rollout. [Node roles](deployment.md#node-roles)
-To move the other pods off `default-pool`, drain its nodes one at a time. Keep two of the three NATS members ready.
-Then resize `default-pool` to zero nodes. Do not delete it.
+On a fresh cluster, create the role pools and wait for their nodes to be Ready.
+Set `OLD_POOL=default-pool` and [drain and resize the pool](#drain-and-resize-a-pool) before creating platform claims.
+Wait for the system pods to recover on the platform nodes.
+Set `nodeRoles: true` in `platform-gcp.yaml`. Then deploy the platform and run the rollout. [Node roles](deployment.md#node-roles)
+
+#### Move existing workloads to E2 pools
+
+Use a maintenance window outside the daily guard.
+Move one role at a time. For each role, create a new pool with the size, machine type, label, and taint from the table.
+Use the create command above with the `-e2` suffix, for example `platform-e2`.
+Before creating it, make sure that the quota covers both pools and all attached volumes.
+If the zone or quota refuses the E2 type, stop and report the error to the owner.
+
+Wait until all nodes in the new pool are Ready. Set `OLD_POOL` to the old pool name.
+Before the first drain, [measure the store usage on all three NATS members](#jetstream-store-usage).
+Drain and resize the old pool before moving the next role.
+Keep the existing claims when you move nodes. Finish the pool migration before the JetStream disk move.
+
+#### Drain and resize a pool
+
+Before cordoning the old pool, find the single-instance CloudNativePG clusters that have a pod on its nodes. If discovery fails, stop.
+Match each database's primary pod to the node list. A single-instance database can be unavailable during the drain.
+
+```bash
+(
+  set -e
+  k=(kubectl --context=gke_wamn-dev_us-central1-a_wamn)
+  "${k[@]}" get nodes -l "cloud.google.com/gke-nodepool=$OLD_POOL"
+  resources=$("${k[@]}" api-resources --api-group=postgresql.cnpg.io -o name)
+  if grep -Fxq clusters.postgresql.cnpg.io <<< "$resources"; then
+    "${k[@]}" get clusters.postgresql.cnpg.io -A \
+      -o custom-columns='NAMESPACE:.metadata.namespace,CLUSTER:.metadata.name,INSTANCES:.spec.instances,PRIMARY:.status.currentPrimary,PDB:.spec.enablePDB'
+    "${k[@]}" get pods -A -l cnpg.io/cluster -o wide
+  fi
+)
+```
+
+For each affected database, schedule downtime before you cordon the pool.
+Pause database traffic. Record its bound data claims, any separate WAL claim, and their volume names.
+Make sure that the new nodes can attach those volumes in the same zone.
+
+Mark all nodes in the old pool unschedulable so that replacement pods can move to the new pool.
+
+```bash
+kubectl --context=gke_wamn-dev_us-central1-a_wamn cordon -l "cloud.google.com/gke-nodepool=$OLD_POOL"
+kubectl --context=gke_wamn-dev_us-central1-a_wamn get nodes -l "cloud.google.com/gke-nodepool=$OLD_POOL"
+```
+
+Choose one old node and set `NODE` to its name. Use the eviction API through `kubectl drain`.
+For each single-instance database on that node, set `DB_NAMESPACE` and `DB_CLUSTER` to its namespace and cluster name.
+If its disruption budget is enabled, record the original `enablePDB` value and disable the budget for that database.
+Wait until CloudNativePG removes the budget. Keep the database and its claims in place. [CloudNativePG maintenance](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/docs/src/kubernetes_upgrade.md#postgresql-clusters-used-for-development-or-testing)
+
+```bash
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n "$DB_NAMESPACE" patch cluster.postgresql.cnpg.io "$DB_CLUSTER" \
+  --type=merge -p '{"spec":{"enablePDB":false}}'
+```
+
+If the node runs NATS, run [replica status](#jetstream-replica-status) and the [detailed check for every stream](#jetstream-lost-messages) before the drain.
+Repeat the [store usage test](#jetstream-store-usage) before each drain that moves a NATS member.
+Use the [pod watch](#move-existing-jetstream-stores-to-balanced-disks) to make sure that two members stay Ready. [GKE pool migration](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/node-pools#understand_how_to_migrate_pods_to_a_new_node_pool)
+
+```bash
+kubectl --context=gke_wamn-dev_us-central1-a_wamn drain "$NODE" \
+  --ignore-daemonsets --delete-emptydir-data --timeout=10m
+```
+
+Wait for the evicted workloads to recover before draining the next node.
+For each moved database, make sure that its primary is Ready on a new node and uses the same claims and volumes.
+Restore `enablePDB` to its original value. If the field was absent, use `null` in the merge patch to remove it.
+If the budget was enabled, wait for CloudNativePG to restore it before you resume database traffic.
+If a NATS member moved, repeat replica status and the detailed stream check before you continue.
+If the drain times out or recovery fails, stop on that node. Restore every budget that you changed and keep the claims.
+
+After all nodes in the old pool are drained, make sure that no workload pods remain on them.
+Resize the old pool to zero and keep its configuration.
+
+```bash
+gcloud container clusters resize wamn --project wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --node-pool="$OLD_POOL" --num-nodes=0
+```
+
+Wait for the pool to reach zero and the workloads to be Ready.
 
 ### Owner cleanup
 
@@ -875,6 +987,7 @@ Loopback registries use HTTP.
 The 2026-12-06 run reached control through the public Gateway. The collector wrote a trace object.
 Production policies outside this run still need cloud testing.
 Use the prepared chart bundle and the cloud credentials described above.
+For a fresh cluster, finish [node pool setup](#node-pools-for-node-roles) before deploying the platform.
 
 Follow the deployment steps to set `registryEgress` and install the prepared bundle. [Google Cloud platform](deployment.md#google-cloud-platform)
 The infrastructure chart installs cert-manager.
@@ -1135,8 +1248,16 @@ The cert-manager and trust-manager webhooks run in `cert-manager`. That namespac
 ### Restore node pools after the daily guard
 
 The guard scales each pool to zero at 03:00 New York time.
-Restore the approved node pool sizes in GKE. `default-pool` has 3 nodes.
-With node roles, `database` has 1 node, `host` has 2, `platform` has 3, and `default-pool` stays at zero. [Node pools for node roles](#node-pools-for-node-roles)
+With node roles, restore the [role pool sizes](#node-pools-for-node-roles) on the pools that serve each role.
+During an E2 move, restore the sizes from before the guard ran, including any old pool that still serves workloads.
+Without node roles, restore `default-pool` to three nodes.
+Set `POOL` and `NODE_COUNT` for the pool to restore.
+
+```bash
+gcloud container clusters resize wamn --project=wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --node-pool="$POOL" --num-nodes="$NODE_COUNT"
+```
+
 After the pools resume, wait for `wamn-pg-1` and `wamn-nats` to be ready.
 After pod replacement, reopen port-forwards.
 
@@ -1156,6 +1277,351 @@ The base values only prefer separate nodes. On 2026-12-07, that preference let a
 With the rule, a member stays Pending until a node without a member is ready. Its volume is zonal, so it can start on any node in the zone.
 The platform deploy that added the rule replaced one member at a time. Two members moved to the free nodes, and the third stayed on its node.
 From the first Pending sample to the first Ready sample, the three steps took 42 s, 51 s, and 27 s. Every 5 s sample showed a metadata leader.
+
+### Move existing JetStream stores to balanced disks
+
+On a first install, copy the GCP values as usual. [GKE platform values](deployment.md#gke-platform-values)
+For an existing cluster, use its active `platform-gcp.yaml`.
+Set `nats.config.jetstream.fileStore.pvc.storageClassName` to `standard-rwo`.
+Kubernetes cannot change the claim template on an existing StatefulSet.
+Recreate the StatefulSet and replace one file store at a time. Each replacement disk starts empty.
+One operator runs the move from one shell.
+
+Use a maintenance window outside the daily guard. Finish any other rollout or node work before this move.
+Pause stream writes, consumer activity, and changes to streams and accounts until the final comparison.
+Message age limits still apply while traffic is paused. The project event stream removes messages after seven days.
+Set `MOVE_END_UTC` to the UTC end time for the entire move. Allow time for recovery and the final comparison.
+If the initial expiry test fails, resume normal traffic and choose a later window.
+
+```bash
+MOVE_END_EPOCH=$(date -u -d "${MOVE_END_UTC:?set the UTC end of the move}" +%s)
+```
+
+Keep at least two NATS members Ready throughout the move. Watch the members from a second terminal.
+Count a member only when it reports Ready and has no termination timestamp.
+
+```bash
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pods --watch \
+  -l app.kubernetes.io/instance=wamn,app.kubernetes.io/component=nats \
+  -o custom-columns='NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,TERMINATING:.metadata.deletionTimestamp'
+```
+
+1. Make sure that [all members are Ready and current](#jetstream-replica-status).
+   Run the [detailed stream check](#jetstream-lost-messages) for every stream.
+   Run the status and replacement commands in the shell that set `MOVE_END_EPOCH`.
+   Save the stream state as one baseline for the entire move.
+   Record the original pod UIDs with the pod command in step 3.
+2. Set `nats.statefulSet.merge.spec.updateStrategy.type` to `OnDelete` in `platform-gcp.yaml` for this move.
+   This disables automatic rolling updates. [Kubernetes update strategies](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies)
+   Make sure that the candidate release keeps the same NATS pod template, selector, member names, configuration, and disruption budget.
+   Keep the same kubeconfig for both commands. `wamn` deploys to its current context.
+   If that context differs from the GKE context below, stop before you delete the StatefulSet.
+   Define `check_jetstream_usage` from the [store usage test](#jetstream-store-usage) in this shell.
+   Save a recovery manifest with the old claim templates and the `OnDelete` strategy.
+   Delete the StatefulSet with `--cascade=orphan` to keep its pods and claims.
+   Deploy with the updated values and the [platform release configuration](deployment.md#gke-platform-values).
+
+   ```bash
+   (
+     set -e -o pipefail
+     TARGET_CONTEXT=gke_wamn-dev_us-central1-a_wamn
+     if [[ $(kubectl config current-context) != "$TARGET_CONTEXT" ]]; then
+       printf 'Stop: select the GKE context in the deployment kubeconfig\n' >&2
+       exit 1
+     fi
+     k=(kubectl --context="$TARGET_CONTEXT" -n platform)
+     RESTORE_STS=$(mktemp)
+     "${k[@]}" get sts wamn-nats -o json | jq -e '
+       del(.status) | .metadata |= {name, namespace, labels, annotations, ownerReferences}
+       | .spec.updateStrategy = {type: "OnDelete"}' > "$RESTORE_STS"
+     printf 'StatefulSet recovery manifest: %s\n' "$RESTORE_STS"
+     check_jetstream_usage
+     "${k[@]}" delete statefulset wamn-nats --cascade=orphan
+     wamn platform deploy platform-gcp.yaml --only platform
+   )
+   ```
+
+   If deployment fails or stops early, restore the controller if it is absent. Set `RESTORE_STS` to the printed path.
+   Use the UID commands in step 3 to make sure that the controller owns all three original pods. Stop the disk move.
+
+   ```bash
+   kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform create -f "${RESTORE_STS:?set the recovery manifest path}"
+   ```
+
+3. Make sure that the new StatefulSet owns all three original pods. The pod owner UIDs must match the StatefulSet UID.
+   Make sure that the file store template shows `standard-rwo` and the strategy shows `OnDelete`.
+
+   ```bash
+   kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get sts wamn-nats \
+     -o jsonpath='{.metadata.uid}{"\n"}{.spec.volumeClaimTemplates[?(@.metadata.name=="wamn-nats-js")].spec.storageClassName}{"\n"}{.spec.updateStrategy.type}{"\n"}'
+   kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pods wamn-nats-0 wamn-nats-1 wamn-nats-2 \
+     -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,OWNER:.metadata.ownerReferences[0].uid'
+   ```
+
+4. Use the claim command in step 6. If a claim has a deletion timestamp, resume that member first.
+   Otherwise, choose one pod whose file store still uses `standard`. Set `POD` to the chosen pod's name.
+   Make sure that [all members are Ready and current](#jetstream-replica-status) and match the original stream state.
+   Repeat the [detailed stream check](#jetstream-lost-messages).
+   Repeat the expiry test with the same deadline before each replacement.
+
+5. Record the old volume name and backing disk. Keep the old disks until the move passes the final comparison. [Disk identifiers](#3-teardown)
+   Run the following commands to replace the selected member's disk.
+   The commands require enough free `SSD_TOTAL_GB` quota for all remaining replacements.
+   With three 20 GiB stores left, the move needs 60 GiB free. [Compute quotas](#compute-quotas)
+   The [store usage test](#jetstream-store-usage) stops claim deletion above 80% or if a measurement fails.
+   They set the old volume's reclaim policy to `Retain` so the disk stays available for recovery.
+   Kubernetes protects the claim until the pod stops. The disruption budget applies to the eviction request. [Kubernetes eviction](https://kubernetes.io/docs/concepts/scheduling-eviction/api-eviction/)
+
+   ```bash
+   (
+     set -e -o pipefail
+     k=(kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform)
+     CLAIM="wamn-nats-js-${POD:?set POD to the member to move}"
+     REPLACEMENT_GIB=$("${k[@]}" get sts wamn-nats -o json | jq -er '
+       select(.spec.updateStrategy.type == "OnDelete") | .spec.volumeClaimTemplates[]
+       | select(.metadata.name == "wamn-nats-js" and .spec.storageClassName == "standard-rwo")
+       | .spec.resources.requests.storage | capture("^(?<gib>[1-9][0-9]*)Gi$").gib')
+     REMAINING=$("${k[@]}" get pvc wamn-nats-js-wamn-nats-{0,1,2} -o json | jq -er --arg claim "$CLAIM" '
+       select((.items | length) == 3 and all(.items[]; .status.phase == "Bound"
+         and (.metadata.deletionTimestamp == null or .metadata.name == $claim)
+         and (.spec.storageClassName | IN("standard", "standard-rwo"))))
+       | [.items[] | select(.spec.storageClassName == "standard")] | length | select(. > 0)')
+     gcloud compute regions describe us-central1 --project=wamn-dev \
+       --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --format=json |
+       jq -e --argjson required "$((REMAINING * REPLACEMENT_GIB))" '
+         [.quotas[] | select(.metric == "SSD_TOTAL_GB")] as $quota
+         | if ($quota | length) != 1 or ($quota[0].limit | type) != "number"
+             or ($quota[0].usage | type) != "number" then error("missing SSD_TOTAL_GB quota")
+           elif $quota[0].limit - $quota[0].usage < $required then error("insufficient SSD_TOTAL_GB quota")
+           else {required_gib: $required, free_gib: ($quota[0].limit - $quota[0].usage)} end'
+     check_jetstream_usage
+     CLAIM_STATE=$("${k[@]}" get pvc "$CLAIM" -o json)
+     PV=$(jq -er '
+       select(.spec.storageClassName == "standard" and .status.phase == "Bound"
+         and (.metadata.finalizers | index("kubernetes.io/pvc-protection")))
+       | .spec.volumeName' <<< "$CLAIM_STATE")
+     "${k[@]}" patch pv "$PV" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+     "${k[@]}" get pods wamn-nats-0 wamn-nats-1 wamn-nats-2 -o json | jq -e '
+       (.items | length) == 3 and ([.items[].spec.nodeName] | unique | length) == 3
+       and all(.items[];
+         .metadata.deletionTimestamp == null and any(.status.conditions[];
+           .type == "Ready" and .status == "True"))'
+     "${k[@]}" get pdb wamn-nats -o json | jq -e '
+       .status.currentHealthy == 3 and .status.desiredHealthy == 2 and .status.disruptionsAllowed == 1'
+     POD_UID=$("${k[@]}" get pod "$POD" -o jsonpath='{.metadata.uid}')
+     if (( $(date +%s) >= ${MOVE_END_EPOCH:?set the move deadline in Unix seconds} )); then
+       printf 'Stop: the JetStream move deadline passed\n' >&2
+       exit 1
+     fi
+     if jq -e '.metadata.deletionTimestamp == null' <<< "$CLAIM_STATE" >/dev/null; then
+       "${k[@]}" delete pvc "$CLAIM" --wait=false
+     fi
+     jq -n --arg pod "$POD" --arg uid "$POD_UID" '{
+       apiVersion: "policy/v1", kind: "Eviction",
+       metadata: {name: $pod, namespace: "platform"},
+       deleteOptions: {preconditions: {uid: $uid}}
+     }' | "${k[@]}" create --raw "/api/v1/namespaces/platform/pods/$POD/eviction" -f -
+   )
+   ```
+
+   If the eviction fails or fewer than two members are Ready, stop on this member. Leave the other claims alone.
+   Keep the existing NATS server name for the replacement. Leave its JetStream peer registered so the other members can restore its data.
+   If the eviction is refused, the original pod can keep using its claim while claim deletion is pending.
+   After recovery, [make sure that all three members are Ready and current](#jetstream-replica-status).
+   If the original pod still mounts the old claim, repeat steps 4 and 5 for that member.
+
+6. Wait for the replacement claim to be Bound with `standard-rwo` and no deletion timestamp.
+   Make sure that the replacement pod has a new UID and is Ready.
+   Make sure that [all replicas are current](#jetstream-replica-status) and that stream state matches the original baseline.
+   Repeat the [detailed stream check](#jetstream-lost-messages).
+   If any claim, pod, or replica fails to recover, or stream state differs, stop before deleting another claim.
+   Repeat steps 4 through 6 for each remaining file store.
+
+   ```bash
+   kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pvc wamn-nats-js-wamn-nats-{0,1,2} \
+     -o custom-columns='NAME:.metadata.name,CLASS:.spec.storageClassName,PHASE:.status.phase,DELETING:.metadata.deletionTimestamp'
+   kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pod "$POD" \
+     -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,READY:.status.conditions[?(@.type=="Ready")].status'
+   ```
+
+7. After the final comparison, make sure that every pod's `controller-revision-hash` matches the StatefulSet's `status.updateRevision`.
+   Restore the original update strategy in `platform-gcp.yaml` and deploy to the same context. Keep the NATS pod template unchanged.
+   Once all three members are Ready and current, resume normal traffic.
+
+#### JetStream replica status
+
+Make sure that each of the three pods is Ready on a separate node and that no pod is terminating.
+Make sure that `platform/wamn-nats` has a PodDisruptionBudget with `maxUnavailable: 1` and a selector that matches those pods.
+A disruption budget limits how many Ready pods a voluntary eviction can remove. A separate node failure can still reduce readiness below two.
+Make sure that its status shows three healthy pods and one allowed disruption before you evict a member.
+
+Read local JetStream status from each member during a quiet period. The negative limit requests every account.
+If a request fails or reports fewer accounts than its total, stop. [NATS monitoring source](https://github.com/nats-io/nats-server/blob/v2.12.15/server/monitor.go#L3042-L3187)
+
+For the disk move, run this with `MOVE_END_EPOCH` in the same shell.
+It adds each stream's age limit to the timestamp of its oldest stored message.
+If a message can expire by the deadline, or the stream permits per-message expiry, stop before replacing a disk.
+The calculation drops fractional timestamp seconds so that the test treats expiry as slightly earlier. [NATS stream age limits](https://docs.nats.io/learn/jetstream/shaping-the-stream#the-limit)
+
+```bash
+(
+  set -e -o pipefail
+  for MEMBER in wamn-nats-0 wamn-nats-1 wamn-nats-2; do
+    printf '%s\n' "$MEMBER"
+    kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform exec "$MEMBER" -c nats -- \
+      wget -q -T 5 -O- 'http://127.0.0.1:8222/jsz?accounts=true&streams=true&consumers=true&config=true&limit=-1' |
+      jq -e --arg deadline "${MOVE_END_EPOCH:-}" '
+        def safe_retention($end):
+          all(.account_details[]?.stream_detail[]?;
+            (.config.max_age | type) == "number" and .config.max_age >= 0
+            and (.state.messages | type) == "number" and .state.messages >= 0
+            and (.state.messages == 0 or (
+              .config.allow_msg_ttl == false and (.config.subject_delete_marker_ttl // 0) == 0
+              and (.config.max_age == 0 or
+                ((.state.first_ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)
+                  + .config.max_age / 1000000000 > $end)))));
+        if ((.account_details // []) | length) != .total then error("incomplete JetStream account list")
+        elif $deadline != "" and (($deadline | tonumber) as $end |
+            now >= $end or (safe_retention($end) | not))
+          then error("deadline passed or message expiry can occur before the move ends")
+        else {
+          metadata: (.meta_cluster | {leader, cluster_size, replicas}),
+          streams: [
+            .account_details[]? | .id as $account | .stream_detail[]? |
+            {account: $account, name, storage: .config.storage, replicas: .config.num_replicas,
+             cluster: (.cluster | {leader, replicas}),
+             state: (.state | {messages, bytes, first_seq, first_ts, last_seq, last_ts, num_deleted}),
+             consumers: [
+               .consumer_detail[]? | select(.config.durable_name != null and .config.durable_name != "") |
+               {name, cluster: (.cluster | {leader, replicas})}
+             ] | sort_by(.name)}
+          ] | sort_by(.account, .name)
+        } end'
+  done
+)
+```
+
+Make sure that all members agree on the metadata leader and show `cluster_size: 3`.
+Make sure that they list the same streams and durable consumers.
+A durable consumer keeps its delivery position across client restarts. [NATS consumer replication](https://docs.nats.io/learn/topologies/jetstream-in-a-cluster)
+Make sure that each stream uses file storage, has three replicas, and has the same state on all three members.
+For metadata, each stream, and each durable consumer, read the output from its own leader.
+Require both other members as followers with `current: true` and `offline` absent or false.
+If the leader is missing, any follower is behind, or a durable consumer lacks two followers, stop. [JetStream monitoring](https://docs.nats.io/learn/monitoring/jetstream-health)
+
+#### JetStream lost messages
+
+For each stream in the replica status, set `STREAM` to its name.
+Set `NATS_CONTEXT` to the NATS CLI context for that account on GKE.
+The context needs TLS trust and permission to request stream information and receive replies.
+For WAMN-issued credentials, set `NATS_INBOX_PREFIX` to `_INBOX_wamn.<user-public-key>`. [Private NATS inboxes](https://examples.nats.io/examples/auth/private-inbox/cli)
+The stream leader reports lost messages and follower status, including background catch-up. [NATS stream info API](https://github.com/nats-io/nats-server/blob/v2.12.15/server/jetstream_api.go#L2310-L2313)
+If the command fails, stop the move.
+
+```bash
+(
+  set -o pipefail
+  nats --context="${NATS_CONTEXT:?set the account context}" ${NATS_INBOX_PREFIX:+--inbox-prefix="$NATS_INBOX_PREFIX"} request --raw \
+    "\$JS.API.STREAM.INFO.${STREAM:?set the stream name}" '{"deleted_details":true}' |
+    jq -e --arg stream "$STREAM" '
+      .error == null and .config.name == $stream and (.state.messages | type) == "number"
+      and .state.lost == null
+      and ([.cluster.leader, .cluster.replicas[].name] | sort) == ["wamn-nats-0", "wamn-nats-1", "wamn-nats-2"]
+      and all(.cluster.replicas[]; .current == true and (.offline == null or .offline == false))'
+)
+```
+
+#### JetStream store usage
+
+Define and run this function in the maintenance shell.
+If any member exceeds 80% of its configured file store limit or a measurement fails, stop before any drain or disk change.
+
+```bash
+check_jetstream_usage() (
+  set -e -o pipefail
+  for MEMBER in wamn-nats-0 wamn-nats-1 wamn-nats-2; do
+    kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform exec "$MEMBER" -c nats -- \
+      wget -q -T 5 -O- http://127.0.0.1:8222/jsz |
+      jq -e --arg member "$MEMBER" '
+        if (.storage | type) != "number" or .storage < 0
+            or (.config.max_storage | type) != "number" or .config.max_storage <= 0
+          then error("missing JetStream store usage or limit on " + $member)
+        elif .storage * 5 > .config.max_storage * 4
+          then error("JetStream store exceeds 80% on " + $member)
+        else {member: $member, used_bytes: .storage, limit_bytes: .config.max_storage} end'
+  done
+)
+check_jetstream_usage
+```
+
+### Measure JetStream disk writes
+
+Set `POD` to a NATS pod and find its node, machine type, mounted store device, and claim size.
+
+```bash
+NODE=$(kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pod "$POD" -o jsonpath='{.spec.nodeName}')
+kubectl --context=gke_wamn-dev_us-central1-a_wamn get node "$NODE" -L node.kubernetes.io/instance-type
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform exec "$POD" -c nats -- df -P /data
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pvc "wamn-nats-js-$POD"
+```
+
+Take timestamped samples of the kubelet's cAdvisor counters at the start and end of each benchmark step.
+cAdvisor reports resource usage for containers and nodes. Repeat for each NATS pod.
+
+```bash
+date -u +%FT%TZ
+kubectl --context=gke_wamn-dev_us-central1-a_wamn get --raw "/api/v1/nodes/$NODE/proxy/metrics/cadvisor" |
+  awk '/^container_fs_(writes_total|write_seconds_total|io_time_seconds_total|writes_bytes_total)\{/ &&
+       index($0, "pod=\"" pod "\"") &&
+       index($0, "namespace=\"platform\"") && index($0, "container=\"nats\"")' pod="$POD"
+```
+
+Select the `device` label that matches the file store mount. If the labels differ, match the mounted device by its Linux major and minor numbers.
+If the pod has no series for that device, filter on `id="/"` instead of the pod, namespace, and container labels.
+Those node counters show total activity on the device.
+If either time counter is missing, use `/proc/diskstats` for that store at both boundaries of every step.
+Match the major and minor device numbers from the `/data` mount. Repeat for each NATS pod.
+
+```bash
+(
+  set -e
+  k=(kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform)
+  DEVICE=$("${k[@]}" exec "$POD" -c nats -- awk '$5 == "/data" {print $3; exit}' /proc/self/mountinfo)
+  test -n "$DEVICE"
+  date -u +%FT%TZ
+  "${k[@]}" exec "$POD" -c nats -- awk -v device="$DEVICE" '
+    $1 ":" $2 == device && NF >= 14 {
+      printf "device=%s name=%s writes=%s sectors_written=%s write_ms=%s busy_ms=%s\n",
+        device, $3, $8, $10, $11, $13
+      found = 1
+    }
+    END { if (!found) exit 1 }
+  ' /proc/diskstats
+)
+```
+
+Subtract the start counters from the end counters. Divide milliseconds by 1,000 for seconds.
+For write bytes, multiply the change in sectors written by 512. [Linux disk statistics](https://www.kernel.org/doc/html/latest/admin-guide/iostats.html)
+If a pod, device, or its counters reset during a step, repeat the step to get two samples from the same series.
+If either boundary sample is missing, repeat the step with the fallback.
+
+| Counter | Calculation between samples |
+| --- | --- |
+| `container_fs_writes_total` | Divide the change by elapsed seconds for write operations per second (IOPS). |
+| `container_fs_writes_bytes_total` | Divide the change by elapsed seconds and by 1,048,576 for MiB/s. |
+| `container_fs_write_seconds_total` or `write_ms` | Report the change in seconds. Divide by completed writes for mean write time, if there were writes. |
+| `container_fs_io_time_seconds_total` or `busy_ms` | Report the change in seconds. Divide by elapsed seconds for the share of time the device was busy. |
+
+Use the lower of the disk-size limit and the machine-type limit for each rate.
+For zonal `pd-balanced`, Google adds 6 IOPS and 0.28 MiB/s per GiB to a baseline of 3,000 IOPS and 140 MiB/s.
+Use the total size of all attached `pd-balanced` disks because they share this budget.
+For example, a 20 GiB JetStream store and a 50 GiB boot disk share up to 3,420 IOPS and 159.6 MiB/s.
+The `e2-standard-4` node caps zonal `pd-balanced` writes at 15,000 IOPS and 240 MiB/s. [Persistent Disk limits](https://docs.cloud.google.com/compute/docs/disks/performance)
+
+Log the rates, total write time, mean write time, and busy time for each disk and benchmark step.
+If rates approach the shared limit and write times rise, compare the same workload with the `pd-ssd` limits for that disk size and node type.
+An SSD upgrade gives more write capacity only if its effective limit is higher.
+Include reads and activity from other disks on the node when you assess the shared limit. [cAdvisor counters](https://github.com/google/cadvisor/blob/master/docs/storage/prometheus.md)
 
 ### Pause
 

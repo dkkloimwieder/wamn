@@ -154,8 +154,13 @@ opentelemetry-collector:
       resources:
         requests:
           storage: 1Gi
-# GCP members never share a node, so a node failure leaves a quorum.
 nats:
+  config:
+    jetstream:
+      fileStore:
+        pvc:
+          storageClassName: standard-rwo
+  # GCP members never share a node, so a node failure leaves a quorum.
   podTemplate:
     merge:
       spec:
