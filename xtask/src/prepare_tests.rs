@@ -152,7 +152,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             ..fixture_version.clone()
         };
         let prepared = fixture_variant(
-            &root.join("target").join(directory),
+            &root.join(directory),
             root,
             &fixture,
             &fixture_version,
