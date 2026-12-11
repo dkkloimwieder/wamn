@@ -15,14 +15,7 @@ use tokio::net::TcpListener;
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-pub(super) struct SessionReadiness<'a>(&'a AtomicBool);
-
-impl<'a> SessionReadiness<'a> {
-    pub(super) fn open(session_open: &'a AtomicBool) -> Self {
-        session_open.store(true, Ordering::Relaxed);
-        Self(session_open)
-    }
-}
+pub(super) struct SessionReadiness<'a>(pub(super) &'a AtomicBool);
 
 impl Drop for SessionReadiness<'_> {
     fn drop(&mut self) {
@@ -80,7 +73,8 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         {
-            let _readiness = SessionReadiness::open(&session_open);
+            let _readiness = SessionReadiness(&session_open);
+            session_open.store(true, Ordering::Relaxed);
             assert_eq!(status(&request, &session_open), StatusCode::OK);
         }
         assert_eq!(

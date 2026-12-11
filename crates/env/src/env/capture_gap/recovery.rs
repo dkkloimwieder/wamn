@@ -9,8 +9,7 @@ use crate::registry::lifecycle_lock::LifecycleLock;
 
 use chrono::{DateTime, Utc};
 
-use wamn_kubernetes::capture_state::CaptureState;
-use wamn_registry::name::{cdc_reader_name, validate_project_env_cdc};
+use wamn_registry::name::validate_project_env_cdc;
 use wamn_registry::{
     Triple,
     name::{cdc_object_name, project_env_database_name},
@@ -52,30 +51,43 @@ pub(super) async fn recover_capture_gap(
 
     let registered_at = env_sql_effects::capture_registration(system, triple).await?;
     let pending = env_sql_effects::pending_capture_gap(system, triple).await?;
-    let state = CaptureState::new(
-        &platform.cluster.client,
-        &cdc_reader_name(&triple.org, &triple.project, &triple.env),
-    );
-    let initial = state.snapshot().await?;
-    // Preflight refuses an active or healthy slot before scaling the reader down.
-    let (preflight, _) = env_sql_effects::inspect_capture(
-        admin_database_url,
-        &database,
-        &replication_name,
-        pending.clone(),
-        initial.is_stopped(&replication_name)?,
+    let credentials = super::super::broker::job_user(
+        platform,
+        &triple.org,
+        &triple.env,
+        wamn_identity_protocol::nats::UserPurpose::Recovery {
+            project: triple.project.clone(),
+        },
     )
     .await?;
-    anyhow::ensure!(
-        !matches!(preflight, CaptureStatus::Healthy),
-        "slot {replication_name} is healthy: {triple} has no capture gap"
-    );
+    let stream = wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
+    let broker = wamn_broker::deployment::CaptureRecovery::connect(
+        &platform.nats_url,
+        &credentials,
+        stream.clone(),
+    )
+    .await?;
+    let initial_gap = broker.gap_sequence(triple).await?;
+    // A reader with a reported gap still holds its replication position.
+    if initial_gap.is_none() {
+        let (preflight, _) = env_sql_effects::inspect_capture(
+            admin_database_url,
+            &database,
+            &replication_name,
+            pending.clone(),
+            false,
+        )
+        .await?;
+        anyhow::ensure!(
+            !matches!(preflight, CaptureStatus::Healthy),
+            "slot {replication_name} is healthy: {triple} has no capture gap"
+        );
+    }
 
     super::set_paused(platform, system, triple, instance, true).await?;
     platform.cluster.wait_reader_stopped(triple).await?;
 
-    let stopped = state.snapshot().await?;
-    let publish_stopped = stopped.is_stopped(&replication_name)?;
+    let publish_stopped = broker.gap_sequence(triple).await?.is_some();
     let (status, mut admin) = env_sql_effects::inspect_capture(
         admin_database_url,
         &database,
@@ -97,17 +109,6 @@ pub(super) async fn recover_capture_gap(
             let last = if publish_stopped || reason == PUBLISH_ORDER_CAPTURE_REASON {
                 None
             } else {
-                let credentials = super::super::broker::job_user(
-                    platform,
-                    &triple.org,
-                    &triple.env,
-                    wamn_identity_protocol::nats::UserPurpose::Recovery {
-                        project: triple.project.clone(),
-                    },
-                )
-                .await?;
-                let stream =
-                    wamn_registry::name::stream_name(&triple.org, &triple.project, &triple.env);
                 wamn_broker::deployment::last_capture_event(
                     &platform.nats_url,
                     &credentials,
@@ -147,7 +148,7 @@ pub(super) async fn recover_capture_gap(
         Some(end_lsn) => end_lsn,
         None => env_sql_effects::repair_capture(&mut admin, &replication_name).await?,
     };
-    state.clear(&stopped).await?;
+    broker.recovered(triple, &end_lsn).await?;
     env_sql_effects::finish_capture_gap(system, triple, gap.created_at, &end_lsn).await?;
 
     Ok(RecoveredCaptureGap {

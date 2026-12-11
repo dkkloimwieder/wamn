@@ -1,6 +1,5 @@
 //! Kubernetes deployment resources, Helm releases, and Job execution.
 
-pub mod capture_state;
 pub mod deployment_components;
 pub mod env_resources;
 pub mod helm;

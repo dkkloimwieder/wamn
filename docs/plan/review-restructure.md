@@ -217,6 +217,8 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
 
 In scope: the host, control, identity, the web proxy, the CDC reader, the six charts, and NATS and Postgres as wamn configures them. Out of scope: the edge device, `wamn dev`, and wasmCloud's own sandbox.
 
+See [change capture permissions](../architecture/platform-services.md#change-capture-permissions) for the reader and recovery credentials.
+
 ### Trust decisions
 
 | Question | Answer |

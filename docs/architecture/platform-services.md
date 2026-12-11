@@ -357,16 +357,70 @@ The account contains all the environment's project streams. Accounts exchange no
 The environment boundary chart owns the shared host Secrets and one CDC Secret for the environment.
 The worker writes each project's credential to `<project>.creds` before it starts the reader. Each reader mounts its project's key as `user.creds`.
 During environment apply, the worker stores the latest signed CDC JWT with the existing key before it applies the project chart.
-A CDC credential can publish to its own project's event subjects.
-It can read stream information through `$JS.API.STREAM.INFO.<its-project-stream>`.
-The reader uses the last sequence from that reply to set the expected sequence on each publish.
-If the previous publish is unacknowledged, the reader also supplies its message ID. NATS checks that ID when it applies the new publish.
-In Kubernetes, the reader ServiceAccount can read and patch its own capture state ConfigMap.
-The reader writes a stop marker there when it cannot establish publish order.
+### Change capture permissions
+
+For stream `S`, the reader can publish to `evt.<org>.<env>.<project>.>`.
+That prefix includes the reader control subject `evt.<org>.<env>.<project>.cdc-writer`.
+A reader uses that subject to claim publication and report capture gaps.
+The reader can publish requests to `$JS.API.STREAM.INFO.S` and `$JS.API.STREAM.MSG.GET.S`.
+It reads stream position through the first API and stored records through the second API.
+Both APIs resolve the stream name within the credential's environment account.
+The reader subscribes only to replies under its own `_INBOX_<key>.>` prefix.
+It has no Kubernetes API permissions.
+
+The reader sends up to 256 events and one control record in an atomic batch.
+The first event requires the reader's claim sequence on the control subject.
+JetStream checks that sequence before it proposes the batch and refuses the whole batch if the sequence differs.
+After a replacement claims the stream, JetStream refuses older readers' batches.
+The last record renews the claim and records the identity of the last event.
+Control records have no age limit and still count toward the 256 MiB limit.
+New events expire after seven days through a per-message limit.
+Stream-wide expiry on broker restart would also remove control records.
+Existing events without a per-message limit remain subject to the byte limit.
+The current claim stays at the end of the stream, where newer data cannot displace it without renewing it.
+A gap record stays current until the recovery Job replaces it.
+The reader sends the events in order and waits for one commit reply.
+A full batch gives 256 events per commit round trip, including on a replicated stream.
+The reader ends a batch at a transaction boundary when possible.
+The reader supports up to 512 captured events in one transaction.
+It confirms a split transaction only after its final batch commits.
+If a transaction exceeds 512 captured events, the reader reports a gap and holds its confirmed position.
+Only two batches can await PostgreSQL confirmation.
+Before it sends a third, the reader makes sure that PostgreSQL reports a position beyond the oldest batch end.
+Submitting feedback alone does not release a batch.
+A replacement compares the retained event identities and their subjects with PostgreSQL before it sends a new event.
+An event at the confirmed PostgreSQL position still needs verification.
+The reader needs a trusted boundary before the unconfirmed records.
+It can use the start of the stream, a recovery record, or a batch end strictly before the confirmed position.
+If it cannot make sure that the order is correct, it reports a capture gap and keeps the replication position.
+
+One startup check reads stream information once and the last control record once.
+If there is an open gap, the reader waits for recovery.
+Otherwise, the reader writes one claim and reads up to 531 records, with up to 16 reads in parallel.
+The limit covers 512 events, two batch ends, 16 intervening claims, and one trusted boundary.
+That gives at most 534 broker requests, including the two initial reads and the claim.
+The encoded headers and bodies from the scan use at most 342 MiB in base64, plus JSON and transport overhead.
+The reader allows 30 seconds for acquiring ownership and verifying replay against PostgreSQL.
+A retention gap or an exhausted read budget requires capture recovery.
+The reader allows 10 seconds to send up to 257 messages and receive the commit reply.
+If the commit reply is uncertain, a replacement checks the stored records before it sends another batch.
+
 Stream administration and recovery Jobs keep their keys and credentials in memory.
 Identity limits each Job JWT to the verified Job deadline.
-A recovery JWT grants stream information and message reads for the Job's project.
+Stream administration uses `$JS.API.STREAM.UPDATE.*` to enable atomic publish and replace stream-wide expiry with per-message expiry.
+The reader uses its existing event subjects for batch messages and its own inbox for the commit reply.
+A recovery JWT grants the two read APIs for its own project and publishes only to that project's control subject.
+The recovery Job uses the control subject to record the new replication position after it repairs a gap.
 Each JWT authorizes its own reply inbox.
+
+| Reader state | Where | Stored item | Writer → reader |
+| --- | --- | --- | --- |
+| Starting or verifying | PostgreSQL, JetStream, reader memory | Confirmed position, claim, retained event identities | PostgreSQL and CDC reader → replacement reader |
+| Collecting or committing | Reader memory, JetStream | One pending batch and transaction positions that await confirmation | CDC reader → JetStream |
+| Published | JetStream project stream | Events and control record with the last event identity | CDC reader → event consumers and replacement reader |
+| Waiting for retry or replacement | PostgreSQL and JetStream | Confirmed position and retained events | PostgreSQL and CDC reader → current or replacement reader |
+| Waiting for recovery | JetStream control subject | Open gap | CDC reader → replacement reader and recovery Job |
+| Recovered | PostgreSQL and JetStream control subject | Repaired position and recovery record | Recovery Job → replacement reader |
 
 Identity records the public keys of shared host users and project users in `identity.nats_user`.
 Project deactivation revokes its project user keys. The Secret keeps the revoked credential until the next apply for that project replaces it.

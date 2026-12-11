@@ -12,7 +12,7 @@ use wamn_event::{SourceEvent, verified_source_event_id};
 use wamn_registry::Triple;
 
 use crate::{
-    events::source_stream_config,
+    events::{SOURCE_EVENT_LIFETIME, source_stream_config},
     nats::{CA_FILE, InitialConnect},
     streams,
 };
@@ -34,14 +34,39 @@ pub async fn provision(
     let config = source_stream_config(triple, nats_members);
     let existing = timeout_at(deadline, async {
         let broker = admin(url, credentials).await?;
-        streams::lookup(&broker, &config.name).await
+        let Some(source) = streams::lookup(&broker, &config.name).await? else {
+            return Ok::<_, anyhow::Error>(false);
+        };
+        let current = &source.cached_info().config;
+        if current.allow_atomic_publish && current.allow_message_ttl && current.max_age.is_zero() {
+            streams::validate(&config, current)?;
+        } else {
+            // Upgrade only the settings needed by the reader. First refuse any
+            // other difference from the stream declaration.
+            let mut upgraded = current.clone();
+            if upgraded.max_age == SOURCE_EVENT_LIFETIME {
+                upgraded.max_age = Duration::ZERO;
+            }
+            upgraded.allow_atomic_publish = true;
+            upgraded.allow_message_ttl = true;
+            streams::validate(&config, &upgraded)?;
+            let updated = broker
+                .update_stream(upgraded)
+                .await
+                .context("enable CDC atomic publish and per-event lifetime")?;
+            streams::validate(&config, &updated.config)?;
+        }
+        Ok(true)
     })
     .await
     .with_context(|| {
-        format!("NATS deadline elapsed looking up source stream {}", config.name)
+        format!(
+            "NATS deadline elapsed looking up source stream {}",
+            config.name
+        )
     })??;
-    if let Some(source) = existing {
-        return streams::validate(&config, &source.cached_info().config);
+    if existing {
+        return Ok(());
     }
 
     let service = url.parse().context("parse the platform NATS URL")?;
@@ -70,7 +95,12 @@ pub async fn provision(
     // account in memory with JetStream enabled.
     let source = timeout_at(deadline, broker.get_or_create_stream(&config))
         .await
-        .with_context(|| format!("NATS deadline elapsed provisioning source stream {}", config.name))?
+        .with_context(|| {
+            format!(
+                "NATS deadline elapsed provisioning source stream {}",
+                config.name
+            )
+        })?
         .with_context(|| format!("provision source stream {}", config.name))?;
     drop(clients);
     streams::validate(&config, &source.cached_info().config)
@@ -125,8 +155,50 @@ pub async fn last_capture_event(
     last_cdc_event(&broker, stream, &triple.project, &triple.env).await
 }
 
+/// Read and complete reader recovery on one project stream.
+#[derive(Debug)]
+pub struct CaptureRecovery {
+    publisher: crate::publisher::JetStreamPublisher,
+}
+
+impl CaptureRecovery {
+    pub async fn connect(url: &str, credentials: &str, stream: String) -> anyhow::Result<Self> {
+        let client = timeout(
+            DEPLOYMENT_TIMEOUT,
+            crate::nats::connect(admin_options(credentials)?, url, InitialConnect::Once),
+        )
+        .await
+        .context("NATS deadline elapsed connecting the capture recovery client")??;
+        Ok(Self {
+            publisher: crate::publisher::JetStreamPublisher::new(client, stream),
+        })
+    }
+
+    pub async fn gap_sequence(&self, triple: &Triple) -> anyhow::Result<Option<u64>> {
+        timeout(DEPLOYMENT_TIMEOUT, self.publisher.gap_sequence(triple))
+            .await
+            .context("NATS deadline elapsed reading the capture gap")?
+    }
+
+    pub async fn recovered(&self, triple: &Triple, position: &str) -> anyhow::Result<()> {
+        let (high, low) = position
+            .split_once('/')
+            .context("invalid PostgreSQL WAL position")?;
+        let high = u32::from_str_radix(high, 16)?;
+        let low = u32::from_str_radix(low, 16)?;
+        let position = (u64::from(high) << 32) | u64::from(low);
+        timeout(
+            DEPLOYMENT_TIMEOUT,
+            self.publisher.recovered(triple, position),
+        )
+        .await
+        .context("NATS deadline elapsed recording the repaired position")?
+    }
+}
+
 async fn admin(url: &str, credentials: &str) -> anyhow::Result<async_nats::jetstream::Context> {
-    let client = crate::nats::connect(admin_options(credentials)?, url, InitialConnect::Once).await?;
+    let client =
+        crate::nats::connect(admin_options(credentials)?, url, InitialConnect::Once).await?;
     Ok(async_nats::jetstream::new(client))
 }
 

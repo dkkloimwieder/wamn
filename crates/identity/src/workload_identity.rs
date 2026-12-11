@@ -133,6 +133,10 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
                     "$JS.API.STREAM.INFO.{}",
                     name::stream_name(&request.org, project, &request.env)
                 ),
+                format!(
+                    "$JS.API.STREAM.MSG.GET.{}",
+                    name::stream_name(&request.org, project, &request.env)
+                ),
             ],
         ),
         UserPurpose::Recovery { project } => {
@@ -142,6 +146,7 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
                 vec![
                     format!("$JS.API.STREAM.INFO.{stream}"),
                     format!("$JS.API.STREAM.MSG.GET.{stream}"),
+                    name::capture_writer_subject(&request.org, project, &request.env),
                 ],
             )
         }
@@ -150,6 +155,7 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
             [
                 "$JS.API.STREAM.INFO.*",
                 "$JS.API.STREAM.CREATE.*",
+                "$JS.API.STREAM.UPDATE.*",
                 "$JS.API.STREAM.DELETE.*",
                 "$JS.API.STREAM.PURGE.*",
                 "$JS.API.CONSUMER.INFO.>",
@@ -262,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn cdc_permissions_allow_only_project_event_publish_stream_info_and_own_replies() {
+    fn cdc_permissions_allow_only_project_event_publish_stream_reads_and_own_replies() {
         let mapping = mapping();
         let project = "billing".parse().unwrap();
         let subjects = name::stream_subjects(&mapping.org, &project, &mapping.env);
@@ -276,7 +282,11 @@ mod tests {
         let (_, permissions) = env_permissions(&request, "_INBOX_cdc-test");
         assert_eq!(
             permissions.pub_.allow,
-            [subjects, format!("$JS.API.STREAM.INFO.{stream}")]
+            [
+                subjects,
+                format!("$JS.API.STREAM.INFO.{stream}"),
+                format!("$JS.API.STREAM.MSG.GET.{stream}")
+            ]
         );
         assert_eq!(permissions.sub.allow, ["_INBOX_cdc-test.>"]);
     }

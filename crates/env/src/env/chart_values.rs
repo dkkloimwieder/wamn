@@ -134,7 +134,6 @@ pub fn set_operation_values<'a>(
     values["operations"] = json!({
         "name":name,"cluster":cluster,
         "capture":capture,
-        "captureState":wamn_kubernetes::capture_state::CaptureState::name(&capture),
         "hostGroup":wamn_registry::name::env_host_name(&triple.org, &triple.env),
         "hostAccount":name::env_service_account(&triple.org, &triple.env),
         "workflowSecret":name::env_nats_secret(&triple.org, &triple.env, "workflow"),
