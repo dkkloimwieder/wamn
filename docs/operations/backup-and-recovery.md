@@ -81,7 +81,7 @@ Allow access to object storage.
 Allow access from the CloudNativePG operator.
 If the recovery Cluster has multiple instances, allow replication between its pods.
 
-Review the instance count and storage size in `restore-values.json`.
+Review the instance count, storage size, and optional storage class in `restore-values.json`.
 Set `recovery.targetTime` to the recovery time in UTC.
 Wait for the recovery Cluster to report Ready.
 

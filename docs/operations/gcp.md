@@ -351,15 +351,15 @@ The table lists the effective `us-central1` limits on 2026-12-11.
 | --- | ---: |
 | `CPUS` | 48 vCPUs |
 | `E2_CPUS` | 72 vCPUs |
-| `SSD_TOTAL_GB` | 500 GiB |
+| `SSD_TOTAL_GB` | 500 GB |
 | `DISKS_TOTAL_GB` | 200 GiB |
 
 E2 uses the shared regional `CPUS` quota. Read the global `CPUS_ALL_REGIONS` limit as well.
-The three role pools need 28 vCPUs and 300 GiB of balanced boot disks.
-The three JetStream stores add 60 GiB. With three default nodes still running, these disks alone need 510 GiB.
+The [three role pools](#node-pools-for-node-roles) need 44 of the 48 regional `CPUS` and 300 GB of boot disks.
+The three JetStream stores add 60 GB to the quota usage. With three default nodes still active, these disks use 510 GB.
 On a fresh cluster, [resize the default pool to zero](#node-pools-for-node-roles) before platform deployment.
-Allow quota for the database, resolver claims, and other attached disks. Allow extra quota when old and new pools coexist.
-Balanced disks count against `SSD_TOTAL_GB`. Standard disks count against `DISKS_TOTAL_GB`. [Compute Engine quotas](https://docs.cloud.google.com/compute/resource-usage)
+Allow quota for the database, resolver claims, and other attached disks.
+Both `pd-balanced` and `pd-ssd` count against `SSD_TOTAL_GB`. Standard disks count against `DISKS_TOTAL_GB`. [Compute Engine quotas](https://docs.cloud.google.com/compute/resource-usage)
 
 Read the current limits and usage before you create or change pools.
 
@@ -784,10 +784,9 @@ gcloud container clusters get-credentials wamn --project wamn-dev --zone=us-cent
 ```
 
 All workload telemetry must pass through the WAMN OpenTelemetry collector because it removes URL queries.
-For an existing cluster, the owner runs three updates, one per flag.
+For an existing cluster, the owner sets system monitoring and disables managed Prometheus.
 
 ```bash
-gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --logging=SYSTEM
 gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --monitoring=SYSTEM
 gcloud container clusters update wamn --project wamn-dev --zone=us-central1-a --disable-managed-prometheus
 ```
@@ -796,17 +795,30 @@ After GKE creates the cluster, the owner grants access to identity, the collecto
 
 On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measurements](deployment.md#google-cloud-platform)
 
+### Cluster logging
+
+The `wamn` cluster uses `SYSTEM` and `WORKLOAD` logging as of 2026-12-11.
+Cloud Logging stores every container log. The `wamn-agent` account lacks `logging.sinks.update`, so the project has no exclusion for these logs (`wamn-aug53`).
+After the run 14 report is published, turn off workload logging and keep system logging.
+
+```bash
+gcloud container clusters update wamn --project=wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --logging=SYSTEM
+```
+
 ### Node pools for node roles
 
 Use one E2 node pool for each node role. [Node roles](deployment.md#node-roles)
 
 | Pool | Nodes | Machine type | Label | Taint |
 | --- | --- | --- | --- | --- |
-| `database` | 1 | `e2-standard-8` | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
-| `host` | 2 | `e2-standard-4` | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
+| `database` | 1 | `e2-standard-16` | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
+| `host` | 2 | `e2-standard-8` | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
 | `platform` | 3 | `e2-standard-4` | `wamn.dev/role=platform` | None |
 
 Each pool uses a 50 GB `pd-balanced` boot disk per node. Autoscaling stays off.
+The environment sets `host_pods: 4`. Two host pods run on each host node.
+The host Deployment has no pod anti-affinity, topology spread constraints, or host ports.
 On a new cluster, use the following command for `database`.
 For `host` and `platform`, use the name, node count, machine type, and label from the table.
 For `host`, set its taint from the table. For `platform`, omit `--node-taints`.
@@ -814,95 +826,52 @@ For `host`, set its taint from the table. For `platform`, omit `--node-taints`.
 ```bash
 gcloud container node-pools create database --cluster=wamn --project wamn-dev --zone=us-central1-a \
   --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-  --machine-type=e2-standard-8 --num-nodes=1 --no-enable-autoscaling \
+  --machine-type=e2-standard-16 --num-nodes=1 --no-enable-autoscaling \
   --service-account=wamn-nodes@wamn-dev.iam.gserviceaccount.com --workload-metadata=GKE_METADATA \
   --disk-type=pd-balanced --disk-size=50 \
   --node-labels=wamn.dev/role=database --node-taints=wamn.dev/role=database:NoSchedule
 ```
 
 On a fresh cluster, create the role pools and wait for their nodes to be Ready.
-Set `OLD_POOL=default-pool` and [drain and resize the pool](#drain-and-resize-a-pool) before creating platform claims.
+Before creating platform claims, resize `default-pool` to zero.
+
+```bash
+gcloud container clusters resize wamn --project=wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --node-pool=default-pool --num-nodes=0
+```
+
 Wait for the system pods to recover on the platform nodes.
 Set `nodeRoles: true` in `platform-gcp.yaml`. Then deploy the platform and run the rollout. [Node roles](deployment.md#node-roles)
 
-#### Move existing workloads to E2 pools
+#### Change a pool's machine type
 
-Use a maintenance window outside the daily guard.
-Move one role at a time. For each role, create a new pool with the size, machine type, label, and taint from the table.
-Use the create command above with the `-e2` suffix, for example `platform-e2`.
-Before creating it, make sure that the quota covers both pools and all attached volumes.
-If the zone or quota refuses the E2 type, stop and report the error to the owner.
-
-Wait until all nodes in the new pool are Ready. Set `OLD_POOL` to the old pool name.
-Before the first drain, [measure the store usage on all three NATS members](#jetstream-store-usage).
-Drain and resize the old pool before moving the next role.
-Keep the existing claims when you move nodes. Finish the pool migration before the JetStream disk move.
-
-#### Drain and resize a pool
-
-Before cordoning the old pool, find the single-instance CloudNativePG clusters that have a pod on its nodes. If discovery fails, stop.
-Match each database's primary pod to the node list. A single-instance database can be unavailable during the drain.
+Use a maintenance window outside the daily guard. Change one pool at a time.
+If a pool hosts the project database, hibernate the database first.
+The CloudNativePG PodDisruptionBudget blocks a drain while the database runs.
+Set `DB_NAMESPACE` and `DB_CLUSTER` to the database namespace and Cluster name.
 
 ```bash
-(
-  set -e
-  k=(kubectl --context=gke_wamn-dev_us-central1-a_wamn)
-  "${k[@]}" get nodes -l "cloud.google.com/gke-nodepool=$OLD_POOL"
-  resources=$("${k[@]}" api-resources --api-group=postgresql.cnpg.io -o name)
-  if grep -Fxq clusters.postgresql.cnpg.io <<< "$resources"; then
-    "${k[@]}" get clusters.postgresql.cnpg.io -A \
-      -o custom-columns='NAMESPACE:.metadata.namespace,CLUSTER:.metadata.name,INSTANCES:.spec.instances,PRIMARY:.status.currentPrimary,PDB:.spec.enablePDB'
-    "${k[@]}" get pods -A -l cnpg.io/cluster -o wide
-  fi
-)
+kubectl --context=gke_wamn-dev_us-central1-a_wamn -n "$DB_NAMESPACE" \
+  annotate cluster.postgresql.cnpg.io "$DB_CLUSTER" cnpg.io/hibernation=on --overwrite
 ```
 
-For each affected database, schedule downtime before you cordon the pool.
-Pause database traffic. Record its bound data claims, any separate WAL claim, and their volume names.
-Make sure that the new nodes can attach those volumes in the same zone.
-
-Mark all nodes in the old pool unschedulable so that replacement pods can move to the new pool.
+Wait for CloudNativePG to stop the database pods before you resize the pool.
+Set `POOL`, `MACHINE_TYPE`, and `NODE_COUNT` from the pool table.
+Run each command in order. Wait for the pool to reach zero before you change its machine type.
+This replaces the nodes without a spare node.
 
 ```bash
-kubectl --context=gke_wamn-dev_us-central1-a_wamn cordon -l "cloud.google.com/gke-nodepool=$OLD_POOL"
-kubectl --context=gke_wamn-dev_us-central1-a_wamn get nodes -l "cloud.google.com/gke-nodepool=$OLD_POOL"
+gcloud container clusters resize wamn --project=wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --node-pool="$POOL" --num-nodes=0
+gcloud container node-pools update "$POOL" --cluster=wamn --project=wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --machine-type="$MACHINE_TYPE"
+gcloud container clusters resize wamn --project=wamn-dev --zone=us-central1-a \
+  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --node-pool="$POOL" --num-nodes="$NODE_COUNT"
 ```
 
-Choose one old node and set `NODE` to its name. Use the eviction API through `kubectl drain`.
-For each single-instance database on that node, set `DB_NAMESPACE` and `DB_CLUSTER` to its namespace and cluster name.
-If its disruption budget is enabled, record the original `enablePDB` value and disable the budget for that database.
-Wait until CloudNativePG removes the budget. Keep the database and its claims in place. [CloudNativePG maintenance](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.2/docs/src/kubernetes_upgrade.md#postgresql-clusters-used-for-development-or-testing)
-
-```bash
-kubectl --context=gke_wamn-dev_us-central1-a_wamn -n "$DB_NAMESPACE" patch cluster.postgresql.cnpg.io "$DB_CLUSTER" \
-  --type=merge -p '{"spec":{"enablePDB":false}}'
-```
-
-If the node runs NATS, run [replica status](#jetstream-replica-status) and the [detailed check for every stream](#jetstream-lost-messages) before the drain.
-Repeat the [store usage test](#jetstream-store-usage) before each drain that moves a NATS member.
-Use the [pod watch](#move-existing-jetstream-stores-to-balanced-disks) to make sure that two members stay Ready. [GKE pool migration](https://docs.cloud.google.com/kubernetes-engine/docs/troubleshooting/node-pools#understand_how_to_migrate_pods_to_a_new_node_pool)
-
-```bash
-kubectl --context=gke_wamn-dev_us-central1-a_wamn drain "$NODE" \
-  --ignore-daemonsets --delete-emptydir-data --timeout=10m
-```
-
-Wait for the evicted workloads to recover before draining the next node.
-For each moved database, make sure that its primary is Ready on a new node and uses the same claims and volumes.
-Restore `enablePDB` to its original value. If the field was absent, use `null` in the merge patch to remove it.
-If the budget was enabled, wait for CloudNativePG to restore it before you resume database traffic.
-If a NATS member moved, repeat replica status and the detailed stream check before you continue.
-If the drain times out or recovery fails, stop on that node. Restore every budget that you changed and keep the claims.
-
-After all nodes in the old pool are drained, make sure that no workload pods remain on them.
-Resize the old pool to zero and keep its configuration.
-
-```bash
-gcloud container clusters resize wamn --project wamn-dev --zone=us-central1-a \
-  --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --node-pool="$OLD_POOL" --num-nodes=0
-```
-
-Wait for the pool to reach zero and the workloads to be Ready.
+Wait for the replacement nodes to be Ready.
+If you are [moving the project database disk](#move-the-project-database-to-ssd), keep the database hibernated until the claim is ready.
+Otherwise, if you hibernated the database, set `cnpg.io/hibernation=off` and wait for its primary to be Ready.
 
 ### Owner cleanup
 
@@ -1097,6 +1066,7 @@ The owner runs step 1. The agent runs steps 2 through 7.
    `wamn env create` decodes the whole file, then uses `org`, `env`, and `prod`.
    Keep all other required fields in the file. The command accepts `projects: []`.
    `wamn env apply` needs at least one project. Each project needs its own `database` entry.
+   To select an SSD for a project database disk, set `storage_class: premium-rwo` in its `database` entry.
 
    ```yaml
    org: dkk
@@ -1249,7 +1219,7 @@ The cert-manager and trust-manager webhooks run in `cert-manager`. That namespac
 
 The guard scales each pool to zero at 03:00 New York time.
 With node roles, restore the [role pool sizes](#node-pools-for-node-roles) on the pools that serve each role.
-During an E2 move, restore the sizes from before the guard ran, including any old pool that still serves workloads.
+During database disk work, [keep the host pool at zero until you remove the old disk](#move-the-project-database-to-ssd).
 Without node roles, restore `default-pool` to three nodes.
 Set `POOL` and `NODE_COUNT` for the pool to restore.
 
@@ -1277,6 +1247,32 @@ The base values only prefer separate nodes. On 2026-12-07, that preference let a
 With the rule, a member stays Pending until a node without a member is ready. Its volume is zonal, so it can start on any node in the zone.
 The platform deploy that added the rule replaced one member at a time. Two members moved to the free nodes, and the third stayed on its node.
 From the first Pending sample to the first Ready sample, the three steps took 42 s, 51 s, and 27 s. Every 5 s sample showed a metadata leader.
+
+### Move the project database to SSD
+
+The project database uses a 100 GiB `premium-rwo` claim backed by a `pd-ssd` disk.
+To move from the 50 GiB `standard-rwo` claim, use this procedure during a maintenance window.
+
+1. Pause writes and record row counts for each table. Save the instance claim name, CNPG labels, `cnpg.io` annotations, and owner reference.
+2. [Hibernate the CloudNativePG Cluster](#change-a-pools-machine-type). Wait for its database pods to stop. Resize the host pool to zero before you create the SSD claim.
+3. Create a 100 GiB `premium-rwo` claim. Mount both claims in a pod on the database node. Run the pod as UID 26. Use `tar` to copy the top-level data directory. Compare the SHA-256 digest of every file. Compare the type, mode, and size of every entry.
+4. Remove the copy pod. Set both persistent volumes to `Retain`, then delete both claims. Remove `claimRef` from the new volume. Recreate the instance claim with its original name, labels, annotations, and owner reference. Set `spec.volumeName` on the claim to bind it to the new volume.
+5. Set the Cluster storage class to `premium-rwo` and its storage size to `100Gi`. Set `storage_class` and `storage` to the same values in the project's `database` entry in the environment file. Set `cnpg.io/hibernation=off`. Wait for the primary to be Ready.
+6. Compare the row counts for every table with the counts from before the move. After the counts match, delete the old persistent volume and its disk. Restore the host pool to its [normal size](#node-pools-for-node-roles).
+
+The move used this regional `SSD_TOTAL_GB` budget. The owner set a 490 GB limit during the copy.
+
+| Step | Change in quota usage | Total usage |
+| --- | ---: | ---: |
+| Before the move | | 423 GB |
+| Host pool at zero and database node replaced | −100 GB − 50 GB + 50 GB | 323 GB |
+| New SSD attached during the copy | +100 GB | 423 GB |
+| Old database disk removed | −50 GB | 373 GB |
+| Host pool restored | +100 GB | 473 GB |
+
+On 2026-12-11, all 24,505 file digests matched. One directory differed only in the setgid bit, which controls inherited group ownership.
+The new volume group setting gave that directory mode `2700`. The old mode was `0700`.
+Row counts matched for all 71 tables. The replication slot stayed reserved.
 
 ### Move existing JetStream stores to balanced disks
 
@@ -1445,7 +1441,7 @@ kubectl --context=gke_wamn-dev_us-central1-a_wamn -n platform get pods --watch \
    ```
 
 7. After the final comparison, make sure that every pod's `controller-revision-hash` matches the StatefulSet's `status.updateRevision`.
-   Restore the original update strategy in `platform-gcp.yaml` and deploy to the same context. Keep the NATS pod template unchanged.
+   Set `nats.statefulSet.merge.spec.updateStrategy.type` to `RollingUpdate` in `platform-gcp.yaml` for the next platform deploy. Keep the NATS pod template unchanged.
    Once all three members are Ready and current, resume normal traffic.
 
 #### JetStream replica status
