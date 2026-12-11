@@ -93,6 +93,10 @@ fn the_env_worker_holds_every_project_grant() -> anyhow::Result<()> {
         &cluster,
         &publication,
         &["public".parse()?],
+        &[wamn_package::package_schema::PublicationTable {
+            schema: "public".parse()?,
+            name: "record".parse()?,
+        }],
     )["publication"]
         .take();
     values["databaseConfig"] =

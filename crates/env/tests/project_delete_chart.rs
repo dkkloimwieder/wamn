@@ -49,6 +49,10 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
         &cluster,
         &publication,
         &["public".parse()?],
+        &[wamn_package::package_schema::PublicationTable {
+            schema: "public".parse()?,
+            name: "record".parse()?,
+        }],
     )["publication"]
         .take();
     let capture = capture_configuration(owner)?;

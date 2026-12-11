@@ -483,6 +483,7 @@ async fn render(
         &cluster,
         &publication,
         &[],
+        &[],
     )["publication"]
         .take();
     project_values["databaseConfig"] =
@@ -534,6 +535,7 @@ async fn render(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    let tables: Vec<_> = wamn_package::package_schema::captured_tables(&manifest).collect();
     let manifests = BTreeMap::from([(package, manifest)]);
     let platform_registry = wamn_platform_install::org::field(control, "platform_registry")?;
     let integration_base = wamn_registry::integration_artifact_base(platform_registry);
@@ -566,13 +568,14 @@ async fn render(
         .await?,
     );
 
-    // Deployment renders the project values with the publication schemas.
+    // Deployment renders the project values with the selected publication tables.
     project_values["publication"] = wamn_env::env::chart_values::publication_values(
         &triple,
         &instance,
         &cluster,
         &publication,
         &schemas,
+        &tables,
     )["publication"]
         .take();
     let deployed_file = write_json(directory, "project-deployed-values.json", &project_values)?;

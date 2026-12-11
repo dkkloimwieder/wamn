@@ -219,9 +219,15 @@ pub fn project_login_certificate(database: &str, login: &str) -> String {
 
 /// Read a project coordinate only from a valid, generation-qualified database name.
 pub fn project_database_key(database: &str) -> Option<crate::ProjectEnvKey> {
-    let (key, generation) = database.strip_prefix(DB_PREFIX)?.rsplit_once("--")?;
-    generation.parse::<InstanceSuffix>().ok()?;
-    key.parse().ok()
+    project_database_identity(database).map(|(key, _)| key)
+}
+
+/// Read the coordinate and instance from a valid project database name.
+pub fn project_database_identity(database: &str) -> Option<(crate::ProjectEnvKey, InstanceSuffix)> {
+    let (key, generation) = database
+        .strip_prefix(DB_PREFIX)?
+        .rsplit_once(INSTANCE_SUFFIX_SEPARATOR)?;
+    Some((key.parse().ok()?, generation.parse().ok()?))
 }
 
 pub fn project_env_database_stem(

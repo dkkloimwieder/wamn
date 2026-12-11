@@ -12,6 +12,7 @@ use wamn_package::canonical_name::CanonicalName;
 use wamn_plugin::operation_sql::{
     administration_transaction, prepare_administration, run_administration_transaction,
 };
+use wamn_plugin::run_store::PostgresRunStore;
 use wamn_plugin::workflow::{self, WorkflowTrigger};
 use wamn_postgres::{BoundIdentity, WamnPostgres, advisory_lock};
 use wamn_routes::HostAttachment;
@@ -186,6 +187,7 @@ async fn author(
     let version = i32::try_from(graph.version).map_err(invalid_graph)?;
     let role = request.execution_role.as_deref();
     let checked = check_authored_workflow(app, &graph, role).map_err(invalid_graph)?;
+    require_published_source(connection, app, checked.entry).await?;
     if let GraphTrigger::Request { path } = checked.entry {
         check_path(connection, app, &graph.graph_id, path).await?;
     }
@@ -220,6 +222,26 @@ async fn check_path(
     } else {
         Ok(())
     }
+}
+
+async fn require_published_source(
+    connection: &mut PgConnection,
+    app: &AppConfig,
+    trigger: &GraphTrigger,
+) -> Result<(), Refusal> {
+    if let GraphTrigger::DataChange {
+        package, entity, ..
+    } = trigger
+        && !PostgresRunStore::new(connection)
+            .source_published(app, package, entity)
+            .await
+            .map_err(anyhow::Error::from)?
+    {
+        return Err(invalid_graph(format!(
+            "data-change source {package}/{entity} is missing from the capture publication"
+        )));
+    }
+    Ok(())
 }
 
 enum EnableChange {
@@ -342,6 +364,7 @@ async fn prepare_enable(
     }
     let role = row.role().map_err(anyhow::Error::from)?;
     let checked = check_authored_workflow(app, &graph, role).map_err(invalid_graph)?;
+    require_published_source(connection, app, checked.entry).await?;
     if let GraphTrigger::Request { path } = checked.entry {
         check_path(connection, app, &version.workflow_id, path).await?;
     }

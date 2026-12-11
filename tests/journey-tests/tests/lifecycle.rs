@@ -22,7 +22,9 @@ use hyper::StatusCode;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
 use kube::Api;
-use kube::api::{ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams};
+use kube::api::{
+    ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
+};
 use kube::core::Selector;
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,6 +42,115 @@ const COMMAND_DEADLINE: Duration = Duration::from_mins(17);
 const FAILED_ROLLOUT_DEADLINE: Duration = Duration::from_mins(20);
 const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
+
+common::journey! {
+    "requires: cluster, bin:helm, env:WAMN_CAPTURE_FILTERED_SOURCE, env:WAMN_CAPTURE_DISABLED_SOURCE",
+    async fn package_capture_and_recovery_follow_published_changes() -> anyhow::Result<()> {
+        let filtered = rollback_source("WAMN_CAPTURE_FILTERED_SOURCE")?;
+        let disabled = rollback_source("WAMN_CAPTURE_DISABLED_SOURCE")?;
+        let app = App::prepare(&fixture(), FIXTURE).await?;
+        let env = &app.env;
+        let triple = &env.triple;
+        let mut system = env.org.cluster.observe_system().await?;
+        let instance = wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
+            .await?.context("active project instance")?;
+        let capture = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+
+        apply_capture_fixture(env, &filtered).await?;
+        // Simulate the membership lost when PostgreSQL drops and recreates a table.
+        let quoted = postgres_protocol::escape::escape_identifier(&capture);
+        common::inject_project_fault(env, &format!("ALTER PUBLICATION {quoted} DROP TABLE inventory.widget")).await?;
+        apply_capture_fixture(env, &filtered).await?;
+
+        let (_forward, mut messages) = capture_messages(env).await?;
+        let first = create_widget(&app.routes).await?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let excluded = app.routes.post("/small_counter/create", serde_json::json!({
+            "request_id": id, "idempotency_key": id, "label": "capture fixture"
+        })).await?;
+        assert_eq!(excluded["value"]["label"], "capture fixture");
+        let last = uuid::Uuid::now_v7().to_string();
+        let created = app.routes.create(&last, &last, &last, "priority").await?;
+        assert_eq!(created["value"]["id"], last);
+        let next_event = async |messages: &mut pull::Stream| -> anyhow::Result<wamn_event::Envelope> {
+            let message = timeout(OBSERVE_DEADLINE, messages.next()).await?.context("source stream ended")??;
+            let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+            Ok(event)
+        };
+        let older = next_event(&mut messages).await?;
+        let newest = next_event(&mut messages).await?;
+        assert_eq!(older.entity, "widget");
+        assert_eq!(older.new.as_ref().context("widget insert image")?["id"], first);
+        assert_eq!(newest.entity, "widget");
+        assert_eq!(newest.new.as_ref().context("widget insert image")?["id"], last);
+        let commit = newest.identity.commit_lsn;
+        let lsn = format!("{:X}/{:X}", commit >> 32, commit & 0xFFFF_FFFF);
+
+        let deployments = Api::<Deployment>::namespaced(env.org.cluster.client.clone(), &env.namespace());
+        let reader = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+        deployments.patch_scale(&reader, &PatchParams::default(), &Patch::Merge(serde_json::json!({"spec": {"replicas": 0}}))).await?;
+        let mut project = env.observe().await?;
+        until(OBSERVE_DEADLINE, "the capture login disconnects", async || {
+            let inactive: bool = sqlx::query_scalar("SELECT NOT active FROM pg_replication_slots WHERE slot_name = $1")
+                .bind(&capture).fetch_one(&mut project.connection).await?;
+            Ok(inactive.then_some(()))
+        }).await?;
+        let slot = postgres_protocol::escape::escape_literal(&capture);
+        common::inject_project_fault(env, &format!("SELECT pg_replication_slot_advance({slot}, pg_current_wal_lsn())")).await?;
+        common::inject_project_fault(env, "ALTER SYSTEM SET idle_replication_slot_timeout = '1s'").await?;
+        common::inject_project_fault(env, "SELECT pg_reload_conf()").await?;
+        until(OBSERVE_DEADLINE, "the newer slot position is invalidated", async || {
+            common::inject_project_fault(env, "CHECKPOINT").await?;
+            let invalid: bool = sqlx::query_scalar("SELECT invalidation_reason IS NOT NULL AND confirmed_flush_lsn > $2::text::pg_lsn
+                FROM pg_replication_slots WHERE slot_name = $1")
+                .bind(&capture).bind(&lsn).fetch_one(&mut project.connection).await?;
+            Ok(invalid.then_some(()))
+        }).await?;
+        common::inject_project_fault(env, "ALTER SYSTEM RESET idle_replication_slot_timeout").await?;
+        common::inject_project_fault(env, "SELECT pg_reload_conf()").await?;
+
+        let mut recover = env.org.command().await?;
+        recover.args(["recover-capture-gap", "--project", triple.project.as_str(), "--env"]).arg(&env.file);
+        run(recover).await?;
+        let gap: (bool, bool, bool) = sqlx::query_as("SELECT start_lsn = $2::text::pg_lsn,
+                 start_at = $3::text::timestamptz, end_lsn > start_lsn
+             FROM registry.capture_gap WHERE slot = $1 AND resync_at IS NULL")
+            .bind(&capture).bind(&lsn).bind(newest.commit_ts.to_rfc3339())
+            .fetch_one(&mut system.connection).await?;
+        assert_eq!(gap, (true, true, true));
+
+        let mut close = env.org.command().await?;
+        close.args(["close-capture-gap", "--project", triple.project.as_str(), "--env"]).arg(&env.file);
+        run(close).await?;
+        apply_capture_fixture(env, &disabled).await?;
+        assert!(deployments.get_opt(&reader).await?.is_none());
+        let mut project = env.observe().await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1)")
+            .bind(&capture).fetch_one(&mut project.connection).await?;
+        assert!(!exists);
+        Ok(())
+    }
+}
+
+async fn apply_capture_fixture(env: &Env, source: &std::path::Path) -> anyhow::Result<()> {
+    let output = wamn_build_output::output_root(source);
+    wamn_build_output::fingerprint::read(&output).context("read the prepared capture fixture")?;
+    let mut publish = env.org.command().await?;
+    publish.arg("publish").arg(output);
+    let digest = run(publish).await?;
+    let mut apply = env.org.command().await?;
+    apply
+        .args([
+            "schema",
+            "apply",
+            FIXTURE,
+            "--release",
+            digest.trim(),
+            "--env",
+        ])
+        .arg(&env.file);
+    run(apply).await.map(drop)
+}
 
 common::journey! {
     async fn failed_rollout_keeps_the_serving_instances() -> anyhow::Result<()> {
@@ -651,6 +762,28 @@ async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<(
     )
     .await?;
 
+    let (_forward, mut messages) = capture_messages(env).await?;
+    let widget = create_widget(routes).await?;
+    while let Some(message) = messages.next().await {
+        let SourceEvent::Cdc(event) = SourceEvent::decode(&message?.payload)?;
+        if event.op == Op::Insert
+            && event
+                .new
+                .as_ref()
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str)
+                == Some(widget.as_str())
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the stream ended before the CDC reader published widget {widget}")
+}
+
+async fn capture_messages(env: &Env) -> anyhow::Result<(Forward, pull::Stream)> {
+    let triple = &env.triple;
+    let client = &env.org.cluster.client;
+    let namespace = env.namespace();
     let ca = Api::<ConfigMap>::namespaced(client.clone(), &namespace)
         .get("nats-ca")
         .await?
@@ -686,22 +819,7 @@ async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<(
             &stream,
         )
         .await?;
-    let mut messages = consumer.messages().await?;
-    let widget = create_widget(routes).await?;
-    while let Some(message) = messages.next().await {
-        let SourceEvent::Cdc(event) = SourceEvent::decode(&message?.payload)?;
-        if event.op == Op::Insert
-            && event
-                .new
-                .as_ref()
-                .and_then(|row| row.get("id"))
-                .and_then(Value::as_str)
-                == Some(widget.as_str())
-        {
-            return Ok(());
-        }
-    }
-    anyhow::bail!("the stream ended before the CDC reader published widget {widget}")
+    Ok((forward, consumer.messages().await?))
 }
 
 async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyhow::Result<()> {

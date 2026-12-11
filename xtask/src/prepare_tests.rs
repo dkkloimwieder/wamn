@@ -139,6 +139,48 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     )
     .await
     .context("prepare the second installed-digest fixture build")?;
+    let mut capture_fixtures = Vec::new();
+    for (directory, export, all) in [
+        (".capture-filtered", "WAMN_CAPTURE_FILTERED_SOURCE", false),
+        (".capture-disabled", "WAMN_CAPTURE_DISABLED_SOURCE", true),
+    ] {
+        let version = Version {
+            pre: Prerelease::new(&format!(
+                "capture-{timestamp}-{}",
+                if all { "disabled" } else { "filtered" }
+            ))?,
+            ..fixture_version.clone()
+        };
+        let prepared = fixture_variant(
+            &root.join("target").join(directory),
+            root,
+            &fixture,
+            &fixture_version,
+            &version,
+            describe,
+            |staged| {
+                let manifest = staged.join("wamn.k");
+                let source = fs::read_to_string(&manifest)?;
+                let marker = if all {
+                    "            owner = \"platform_fixture\""
+                } else {
+                    "        small_counter = manifest.Model(\"small_counter\", _schema) {"
+                };
+                ensure!(
+                    source.contains(marker),
+                    "capture fixture has no matching model"
+                );
+                fs::write(
+                    manifest,
+                    source.replace(marker, &format!("{marker}\n            cdc = \"excluded\"")),
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .with_context(|| format!("prepare {export}"))?;
+        capture_fixtures.push((export, prepared));
+    }
     let workflow = wamn_build::build_guest(
         root,
         &root.join("apps/Cargo.toml"),
@@ -165,7 +207,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         ("WAMN_INVENTORY_PREVIOUS_SOURCE", previous_inventory),
     ];
     let mut lines = Vec::new();
-    for (name, path) in exports {
+    for (name, path) in exports.into_iter().chain(capture_fixtures) {
         let value = path.to_str().context("prepared path is not valid UTF-8")?;
         lines.push(format!("export {name}='{}'", value.replace('\'', "'\\''")));
     }

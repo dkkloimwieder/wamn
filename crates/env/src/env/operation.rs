@@ -113,7 +113,7 @@ impl Packages {
         })
     }
 
-    fn order(&self) -> anyhow::Result<Vec<&OpenedPackage>> {
+    fn order(&self) -> anyhow::Result<Vec<(&PackageName, &OpenedPackage)>> {
         let bases = self
             .manifests
             .iter()
@@ -130,7 +130,7 @@ impl Packages {
             .collect::<Vec<_>>();
         Ok(stage::apply_order(&bases)?
             .into_iter()
-            .map(|index| &self.artifacts[bases[index].0])
+            .map(|index| (bases[index].0, &self.artifacts[bases[index].0]))
             .collect())
     }
 }
@@ -304,7 +304,7 @@ pub(super) async fn app(
             let candidates = packages
                 .order()?
                 .into_iter()
-                .map(|artifact| sql::schema::Candidate::source(artifact.package_root()))
+                .map(|(_, artifact)| sql::schema::Candidate::source(artifact.package_root()))
                 .collect::<Result<Vec<_>, _>>()?;
             let key = wamn_registry::project_env_key(&triple.org, &triple.project, &triple.env);
             let state = sql::schema::database_state(&owner, &key).await?;
@@ -385,9 +385,20 @@ async fn apply_sql(
     packages: &Packages,
 ) -> anyhow::Result<()> {
     let order = packages.order()?;
-    let schemas = publication_schemas(platform, owner, &packages.manifests).await?;
+    let installed = stage::open(
+        platform,
+        env_sql_effects::installed_packages_in_database(owner).await?,
+    )
+    .await?;
+    let mut current: BTreeMap<_, _> = installed
+        .iter()
+        .map(|(id, _, manifest)| (id, manifest))
+        .collect();
+    env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
-    for artifact in order {
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
+    for (id, artifact) in order {
         apply_package(ApplyPackageRequest {
             package: artifact.package_root(),
             database_url: owner.into(),
@@ -397,70 +408,68 @@ async fn apply_sql(
             env: triple.env.clone(),
         })
         .await?;
-    }
-    let instance = env_sql_effects::instance(system, triple).await?;
-    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
-    super::release::update_capture(
-        platform,
-        system,
-        triple,
-        &instance,
-        connection,
-        Some(&schemas),
-        paused,
-    )
-    .await?;
-    if !schemas.is_empty() {
-        let publication = wamn_registry::name::cdc_object_name(
-            &triple.org,
-            &triple.project,
-            &triple.env,
+        current.insert(id, &packages.manifests[id]);
+        let publication = PublicationSelection::from_manifests(current.values().copied());
+        super::release::update_capture(
+            platform,
+            system,
+            triple,
             &instance,
-        );
-        let capture = wamn_postgres::database::capture_configuration(connection.clone())?;
-        platform.prepare_database(&capture).await?;
-        env_sql_effects::prepare_cdc(
-            owner,
-            &capture.to_json()?,
-            &connection.database,
-            &publication,
-            &schemas,
+            connection,
+            Some(&publication),
+            paused,
         )
         .await?;
-        if !paused {
+        super::release::prepare_capture(
+            platform,
+            triple,
+            &instance,
+            connection,
+            &publication.schemas,
+            &publication.tables,
+        )
+        .await?;
+        if !paused && !publication.tables.is_empty() {
             platform.cluster.wait_reader_ready(triple).await?;
         }
     }
     Ok(())
 }
 
-async fn publication_schemas(
+pub(super) struct PublicationSelection {
+    pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
+    pub tables: Vec<wamn_package::package_schema::PublicationTable>,
+}
+
+impl PublicationSelection {
+    fn from_manifests<'a>(manifests: impl IntoIterator<Item = &'a PackageManifest>) -> Self {
+        let mut schemas = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        for manifest in manifests {
+            schemas.extend(
+                manifest
+                    .models
+                    .values()
+                    .map(|model| model.schema.clone().into()),
+            );
+            tables.extend(wamn_package::package_schema::captured_tables(manifest));
+        }
+        Self {
+            schemas: schemas.into_iter().collect(),
+            tables: tables.into_iter().collect(),
+        }
+    }
+}
+
+pub(super) async fn publication_selection(
     platform: &Platform,
     owner: &str,
-    selected: &BTreeMap<PackageName, PackageManifest>,
-) -> anyhow::Result<Vec<wamn_package::canonical_name::CanonicalName>> {
-    let mut schemas = selected
-        .values()
-        .flat_map(|package| {
-            package
-                .models
-                .values()
-                .map(|model| model.schema.clone().into())
-        })
-        .collect::<BTreeSet<_>>();
-    let installed = env_sql_effects::installed_packages_in_database(owner)
-        .await?
-        .into_iter()
-        .filter(|(id, _)| !selected.contains_key(id));
-    for (_, _, manifest) in stage::open(platform, installed).await? {
-        schemas.extend(
-            manifest
-                .models
-                .into_values()
-                .map(|model| model.schema.into()),
-        );
-    }
-    Ok(schemas.into_iter().collect())
+) -> anyhow::Result<PublicationSelection> {
+    let installed = env_sql_effects::installed_packages_in_database(owner).await?;
+    let installed = stage::open(platform, installed).await?;
+    Ok(PublicationSelection::from_manifests(
+        installed.iter().map(|(_, _, manifest)| manifest),
+    ))
 }
 
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.

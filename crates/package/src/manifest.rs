@@ -932,6 +932,15 @@ pub fn validate_operation_vocabulary(
     for (model_name, model) in &manifest.models {
         validate_audit_log(manifest, model_name, model)?;
         validate_delete_mode(manifest, model_name, model)?;
+        if model.cdc.is_some() && model.owner != manifest.package.id {
+            return Err(ManifestError::new(
+                ManifestErrorType::InvalidModel,
+                format!(
+                    "only the relation owner {} can exclude {model_name} from CDC",
+                    model.owner
+                ),
+            ));
+        }
         artifact_owners.insert(model_name.to_string(), format!("model {model_name}"));
         for (action, operation) in &model.operations {
             let identity = LocalOperation::try_from(format!("{model_name}.{}", action.as_str()))?;
@@ -2448,6 +2457,9 @@ pub struct ModelDeclaration {
     /// an overlay model inherits the declaration of the relation owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<AuditLogDeclaration>,
+    /// Omit this model from the PostgreSQL publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdc: Option<CdcDisposition>,
     /// How a declared `delete` removes a row. Only a relation-owning model
     /// that declares the action declares the mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2601,7 +2613,7 @@ pub struct InternalRelationDeclaration {
     pub cdc: CdcDisposition,
 }
 
-/// Closed CDC disposition for a package-owned internal relation.
+/// An explicit exception to model change capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CdcDisposition {

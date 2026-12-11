@@ -1,4 +1,4 @@
-//! Environment apply preserves the deployed publication schemas after a package tag moves.
+//! Environment apply preserves the deployed publication tables after a package tag moves.
 
 mod common;
 
@@ -12,21 +12,52 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 use wamn_kubernetes::helm;
+use wamn_package::{
+    manifest::PackageManifest,
+    package_schema::{PublicationTable, captured_tables},
+};
 
 use common::host::{FIXTURE as APP, FIXTURE_PACKAGE as PACKAGE};
 use common::{Env, Org, run};
 
 common::journey! {
+    async fn a_failed_overlay_leaves_the_installed_base_publication() -> anyhow::Result<()> {
+        let overlay = "platform-fixture-overlay";
+        let env = Org::create().await?.apply(overlay).await?;
+        common::inject_project_fault(&env,
+            "CREATE FUNCTION public.refuse_overlay() RETURNS event_trigger LANGUAGE plpgsql
+              AS $$ BEGIN IF strpos(current_query(), 'ADD COLUMN overlay_note') > 0 THEN
+                    RAISE EXCEPTION 'overlay migration fault'; END IF; END $$;
+             CREATE EVENT TRIGGER refuse_overlay ON ddl_command_start
+              WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.refuse_overlay()"
+        ).await?;
+        let result = env.deploy(&common::request::fixture("platform_fixture_overlay"), overlay).await;
+        ensure!(result.is_err(), "the fault must stop the overlay migration");
+
+        let mut project = env.observe().await?;
+        let base = installed_digest(&mut project.connection).await?;
+        let overlay_installed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM catalog.package WHERE package_id = $1)",
+        ).bind("platform_fixture_overlay").fetch_one(&mut project.connection).await?;
+        assert!(!overlay_installed);
+        let expected = tables(&inspect(&env, &base).await?)?;
+        assert!(!expected.is_empty());
+        assert_eq!(publication_tables(&env, &mut project.connection).await?, expected);
+        Ok(())
+    }
+}
+
+common::journey! {
     "requires: cluster, bin:helm, env:WAMN_INSTALLED_DIGEST_A_SOURCE, env:WAMN_INSTALLED_DIGEST_B_SOURCE",
-    async fn env_apply_preserves_publication_schemas_after_a_package_tag_moves() -> anyhow::Result<()> {
+    async fn env_apply_preserves_publication_tables_after_a_package_tag_moves() -> anyhow::Result<()> {
         let output_a = prepared_output("WAMN_INSTALLED_DIGEST_A_SOURCE")?;
         let output_b = prepared_output("WAMN_INSTALLED_DIGEST_B_SOURCE")?;
         let env = Org::create().await?.apply(APP).await?;
         let a = publish(&env, &output_a).await?;
         let manifest_a = inspect(&env, &a).await?;
         let version = manifest_a["package"]["version"].as_str().context("fixture version")?;
-        let schemas_a = schemas(&manifest_a)?;
-        assert!(!schemas_a.is_empty(), "A must declare a publication schema");
+        let tables_a = tables(&manifest_a)?;
+        assert!(!tables_a.is_empty(), "A must declare a published table");
 
         let mut deploy = env.org.command().await?;
         deploy
@@ -37,10 +68,10 @@ common::journey! {
         let b = publish(&env, &output_b).await?;
         let manifest_b = inspect(&env, &b).await?;
         assert_eq!(manifest_b["package"], manifest_a["package"]);
-        let schemas_b = schemas(&manifest_b)?;
+        let tables_b = tables(&manifest_b)?;
         assert!(
-            schemas_a.is_subset(&schemas_b) && schemas_a != schemas_b,
-            "B must add a publication schema"
+            tables_a.is_subset(&tables_b) && tables_a != tables_b,
+            "B must add a published table"
         );
         let outputs = &env.org.cluster.outputs;
         let (package_base, _) = wamn_registry::org_artifact_bases(&outputs.registry);
@@ -103,32 +134,43 @@ common::journey! {
         .with_context(|| format!("timed out reading Helm values for {helm_namespace}/{release}"))??;
         ensure!(values.status.success(), "read Helm values for {release}: {}", values.status);
         let mut values: Value = serde_json::from_slice(&values.stdout)?;
-        let applied_schemas: BTreeSet<String> =
-            serde_json::from_value(values["publication"]["schemas"].take())
-                .context("read publication.schemas from the applied Helm values")?;
-        assert_eq!(applied_schemas, schemas_a);
+        let applied_tables: BTreeSet<PublicationTable> =
+            serde_json::from_value(values["publication"]["tables"].take())
+                .context("read publication.tables from the applied Helm values")?;
+        assert_eq!(applied_tables, tables_a);
 
         let mut project = env.observe().await?;
         assert_eq!(installed_digest(&mut project.connection).await?, a);
-        let mut system = env.org.cluster.observe_system().await?;
-        let instance =
-            wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
-                .await?
-                .context("the project has no active deployment")?;
-        let publication =
-            wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
-        let published: Vec<String> = sqlx::query_scalar(
-            "SELECT n.nspname::text FROM pg_publication p
-             JOIN pg_publication_namespace pn ON pn.pnpubid = p.oid
-             JOIN pg_namespace n ON n.oid = pn.pnnspid
-             WHERE p.pubname = $1",
-        )
-        .bind(&publication)
-        .fetch_all(&mut project.connection)
-        .await?;
-        assert_eq!(published.into_iter().collect::<BTreeSet<_>>(), schemas_a);
+        assert_eq!(publication_tables(&env, &mut project.connection).await?, tables_a);
         Ok(())
     }
+}
+
+async fn publication_tables(
+    env: &Env,
+    project: &mut sqlx::PgConnection,
+) -> anyhow::Result<BTreeSet<PublicationTable>> {
+    let triple = &env.triple;
+    let mut system = env.org.cluster.observe_system().await?;
+    let instance = wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
+        .await?
+        .context("the project has no active deployment")?;
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT schemaname::text, tablename::text FROM pg_publication_tables WHERE pubname = $1",
+    )
+    .bind(&publication)
+    .fetch_all(project)
+    .await?
+    .into_iter()
+    .map(|(schema, name)| {
+        Ok(PublicationTable {
+            schema: schema.parse()?,
+            name: name.parse()?,
+        })
+    })
+    .collect()
 }
 
 fn prepared_output(export: &str) -> anyhow::Result<PathBuf> {
@@ -155,13 +197,9 @@ async fn inspect(env: &Env, digest: &str) -> anyhow::Result<Value> {
     Ok(serde_json::from_str(&run(inspect).await?)?)
 }
 
-fn schemas(manifest: &Value) -> anyhow::Result<BTreeSet<String>> {
-    manifest["models"]
-        .as_object()
-        .context("package models")?
-        .values()
-        .map(|model| Ok(model["schema"].as_str().context("model schema")?.to_owned()))
-        .collect()
+fn tables(manifest: &Value) -> anyhow::Result<BTreeSet<PublicationTable>> {
+    let manifest: PackageManifest<Value> = serde_json::from_value(manifest.clone())?;
+    Ok(captured_tables(&manifest).collect())
 }
 
 async fn installed_digest(connection: &mut sqlx::PgConnection) -> anyhow::Result<String> {

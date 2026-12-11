@@ -185,10 +185,12 @@ pub(super) async fn read_project<'a>(
     ProjectApply<'a>,
     impl Iterator<Item = &'a AppName> + use<'a>,
 )> {
-    let schemas = env_sql_effects::read_project_applied(lock, triple)
+    let (schemas, tables) = env_sql_effects::read_project_applied(lock, triple)
         .await?
         .filter(|(recorded, _)| recorded == instance)
-        .map_or_default(|(_, applied)| applied.schemas);
+        .map_or((Vec::new(), Some(Vec::new())), |(_, applied)| {
+            (applied.schemas, applied.tables)
+        });
     Ok((
         ProjectApply {
             database: document
@@ -197,6 +199,7 @@ pub(super) async fn read_project<'a>(
                 .context("project database sizing is absent")?,
             postgres: settings,
             schemas,
+            tables,
             sizing,
         },
         document.apps.keys(),

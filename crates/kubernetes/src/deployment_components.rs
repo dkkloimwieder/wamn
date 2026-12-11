@@ -417,15 +417,50 @@ impl Target {
     }
 
     pub async fn publication_exists(&self, database: &str) -> anyhow::Result<bool> {
-        let publications = resource(
+        Ok(request(self.publications().get_opt(database))
+            .await?
+            .is_some())
+    }
+
+    /// Remove a Publication with the expected PostgreSQL reclaim policy.
+    pub async fn remove_publication(&self, database: &str, reclaim: &str) -> anyhow::Result<()> {
+        let publications = self.publications();
+        if let Some(object) = request(publications.get_opt(database)).await? {
+            ensure!(
+                object.data["spec"]["publicationReclaimPolicy"] == reclaim,
+                "publication {database} must use reclaim policy {reclaim} before removal"
+            );
+            let options = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: object.metadata.uid,
+                    resource_version: None,
+                }),
+                ..DeleteParams::foreground()
+            };
+            match request(publications.delete(database, &options)).await {
+                Ok(_) => {}
+                Err(error) if status_matches(&error, 404, "NotFound") => {}
+                Err(error) => return Err(error).context("remove the capture Publication"),
+            }
+        }
+        wait_named(
+            &publications,
+            database,
+            Duration::from_secs(120),
+            |object| Ok(object.is_none().then_some(())),
+        )
+        .await
+    }
+
+    fn publications(&self) -> Api<DynamicObject> {
+        resource(
             self.client.client(),
             &self.namespace,
             "postgresql.cnpg.io",
             "v1",
             "Publication",
             "publications",
-        );
-        Ok(request(publications.get_opt(database)).await?.is_some())
+        )
     }
 
     /// Read credentials if the Secret and its data key exist.
