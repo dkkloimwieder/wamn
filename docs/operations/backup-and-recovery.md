@@ -341,8 +341,7 @@ JetStream retains duplicate message IDs for 120 seconds after each publish.
 After restart, the reader reads up to 531 retained records to find a trusted boundary.
 It reads up to 16 records at a time and allows 30 seconds to acquire ownership and verify replay.
 It compares the stored identities with PostgreSQL and confirms each transaction in order.
-If records are missing or out of order, the reader reports a capture gap and holds its confirmed position.
-If one transaction produces more than 512 captured events, the reader also reports a capture gap and holds its confirmed position.
+If the reader cannot establish order within these limits, it reports a capture gap and holds its confirmed position.
 During shutdown, the reader waits up to 15 seconds for the open commit and outstanding acknowledgements.
 During an outage, the reader keeps retrying while it can establish safe publish order.
 The restart check reads retained records directly. It can find them after their message IDs expire from the duplicate cache.

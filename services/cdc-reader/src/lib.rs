@@ -38,12 +38,16 @@ pub async fn run(
     let candidate = tokio::select! {
         biased;
         () = token.cancelled() => return Ok(()),
-        candidate = timeout_at(deadline, publisher.writer_candidate(&config.target)) => candidate??,
+        candidate = timeout_at(deadline, publisher.writer_candidate(&config.target)) => {
+            candidate.context("read the CDC writer candidate before the deadline")??
+        },
     };
     let opened = tokio::select! {
         biased;
         () = token.cancelled() => return Ok(()),
-        result = timeout_at(deadline, source.open(CancellationToken::new())) => result?,
+        result = timeout_at(deadline, source.open(CancellationToken::new())) => {
+            result.context("open the CDC replication session before the deadline")?
+        },
     };
     let mut session = match opened {
         Ok(session) => session,
@@ -71,7 +75,9 @@ pub async fn run(
             return Ok(());
         }
         () = disconnected.cancelled() => anyhow::bail!("CDC replication connection ended during acquisition"),
-        result = timeout_at(deadline, publisher.claim_writer(&config.target, candidate)) => result??,
+        result = timeout_at(deadline, publisher.claim_writer(&config.target, candidate)) => {
+            result.context("claim the CDC writer before the deadline")??
+        },
     };
     let events = tokio::select! {
         biased;
@@ -157,37 +163,77 @@ async fn wait_for_recovery(
     token: &CancellationToken,
 ) {
     let _ = capture_failure(name, cause);
-    let report = async {
-        let mut delay = Duration::from_secs(1);
-        loop {
-            let result = tokio::time::timeout(Duration::from_secs(10), writer.report_gap())
-                .await
-                .context("CDC capture gap report expired")
-                .and_then(|result| result);
-            match result {
-                Ok(()) => break,
-                Err(error) => tracing::warn!(%error, "record CDC capture gap on the source stream"),
-            }
-            if writer
-                .last_sequence()
-                .await
-                .is_err_and(|error| writer.is_revoked(&error))
-            {
-                break;
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(10));
+    retry_gap_report(token, async || {
+        let result = tokio::time::timeout(Duration::from_secs(10), writer.report_gap())
+            .await
+            .context("CDC capture gap report expired")
+            .and_then(|result| result);
+        match result {
+            Ok(()) => return true,
+            Err(error) => tracing::debug!(%error, "record CDC capture gap on the source stream"),
         }
-    };
-    tokio::select! {
-        () = token.cancelled() => return,
-        () = report => {}
-    }
+        tokio::time::timeout(Duration::from_secs(10), writer.last_sequence())
+            .await
+            .is_ok_and(|result| result.is_err_and(|error| writer.is_revoked(&error)))
+    })
+    .await;
     token.cancelled().await;
+}
+
+// Each attempt ends on its own deadline. Keep trying while this reader owns
+// the stream so that recovery can find the gap after a broker outage.
+async fn retry_gap_report(token: &CancellationToken, attempt: impl AsyncFn() -> bool) {
+    let mut warning = std::pin::pin!(tokio::time::sleep(Duration::from_secs(30)));
+    let mut warned = false;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let backoff = delay;
+        let retry = async {
+            if attempt().await {
+                return true;
+            }
+            tokio::time::sleep(backoff).await;
+            false
+        };
+        let mut retry = std::pin::pin!(retry);
+        let complete = loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return,
+                () = &mut warning, if !warned => {
+                    warned = true;
+                    tracing::warn!("CDC reader still waits to record the capture gap after 30 seconds");
+                }
+                complete = &mut retry => break complete,
+            }
+        };
+        if complete {
+            return;
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
 }
 
 fn capture_failure(name: &str, error: anyhow::Error) -> anyhow::Error {
     tracing::error!(target: "wamn::event_reader", event = CAPTURE_GAP_EVENT, "slot" = name,
         %error, "Capture stopped. Follow CDC capture gap recovery.");
     error.context("CDC capture gap")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn gap_reporting_survives_a_broker_outage_past_two_minutes() {
+        let token = CancellationToken::new();
+        let restored = Instant::now() + Duration::from_secs(150);
+        timeout_at(
+            restored + Duration::from_secs(10),
+            retry_gap_report(&token, async || Instant::now() >= restored),
+        )
+        .await
+        .unwrap();
+        assert!(Instant::now() >= restored);
+    }
 }

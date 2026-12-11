@@ -382,12 +382,8 @@ A gap record stays current until the recovery Job replaces it.
 The reader sends the events in order and waits for one commit reply.
 A full batch gives 256 events per commit round trip, including on a replicated stream.
 The reader ends a batch at a transaction boundary when possible.
-The reader supports up to 512 captured events in one transaction.
 It confirms a split transaction only after its final batch commits.
-If a transaction exceeds 512 captured events, the reader reports a gap and holds its confirmed position.
-Only two batches can await PostgreSQL confirmation.
-Before it sends a third, the reader makes sure that PostgreSQL reports a position beyond the oldest batch end.
-Submitting feedback alone does not release a batch.
+The reader continues to read and publish while PostgreSQL processes feedback.
 A replacement compares the retained event identities and their subjects with PostgreSQL before it sends a new event.
 An event at the confirmed PostgreSQL position still needs verification.
 The reader needs a trusted boundary before the unconfirmed records.
@@ -397,7 +393,7 @@ If it cannot make sure that the order is correct, it reports a capture gap and k
 One startup check reads stream information once and the last control record once.
 If there is an open gap, the reader waits for recovery.
 Otherwise, the reader writes one claim and reads up to 531 records, with up to 16 reads in parallel.
-The limit covers 512 events, two batch ends, 16 intervening claims, and one trusted boundary.
+The limit counts events, control records, and the trusted boundary together.
 That gives at most 534 broker requests, including the two initial reads and the claim.
 The encoded headers and bodies from the scan use at most 342 MiB in base64, plus JSON and transport overhead.
 The reader allows 30 seconds for acquiring ownership and verifying replay against PostgreSQL.

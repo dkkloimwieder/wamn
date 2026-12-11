@@ -13,10 +13,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 use wamn_event::{
     CdcIdentity, SourceEvent,
-    reader::{
-        MAX_BATCH_EVENTS, MAX_UNCONFIRMED_BATCHES, MAX_UNCONFIRMED_EVENTS, ReplayEvent,
-        ReplayPrefix,
-    },
+    reader::{ReplayEvent, ReplayPrefix},
     verified_source_event_id,
 };
 use wamn_registry::{Triple, name};
@@ -30,8 +27,8 @@ const GAP: &[u8] = b"gap";
 const RECOVERED: &str = "recovered:";
 pub(super) const BATCH_END: &[u8] = b"batch-end:1:";
 
-// Each batch adds one control record. Allow 16 intervening claims and one boundary.
-const READ_LIMIT: u64 = (MAX_UNCONFIRMED_EVENTS + MAX_UNCONFIRMED_BATCHES + 17) as u64;
+// The restart budget counts events, control records and the verified boundary.
+const READ_LIMIT: u64 = 531;
 const PARALLEL_READS: usize = 16;
 /// Time allowed to acquire ownership and verify the retained suffix.
 pub const CAPTURE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -156,8 +153,6 @@ impl JetStreamPublisher {
         let mut prefix = ReplayPrefix::default();
         let mut next = None;
         let mut batch_end = None;
-        let mut batch_id = None;
-        let mut legacy_rows = 0_usize;
         while let Some(message) = replies.next().await {
             let message = message?;
             if message.subject.as_str() == writer.subject {
@@ -178,16 +173,14 @@ impl JetStreamPublisher {
                     if identity.commit_lsn < confirmed {
                         return Ok(prefix);
                     }
-                    record_batch_end(&mut prefix, identity.commit_lsn)?;
-                    batch_end = Some(identity);
-                    batch_id = Some(
+                    batch_end = Some((
+                        identity,
                         message
                             .headers
                             .get(BATCH_ID)
                             .context("CDC batch ID is missing")?
                             .clone(),
-                    );
-                    legacy_rows = 0;
+                    ));
                     continue;
                 }
                 let reset = std::str::from_utf8(&message.payload)?
@@ -224,28 +217,14 @@ impl JetStreamPublisher {
                 "stored CDC subject disagrees with its envelope"
             );
             check_order(identity, next, &origin)?;
-            let in_batch = batch_id
-                .as_ref()
-                .is_some_and(|id| message.headers.get(BATCH_ID) == Some(id));
             ensure!(
-                batch_end
-                    .take()
-                    .is_none_or(|end| end == identity && in_batch),
+                batch_end.take().is_none_or(|(end, id)| {
+                    end == identity && message.headers.get(BATCH_ID) == Some(&id)
+                }),
                 "CDC batch end disagrees with its last event"
             );
             next = Some(identity);
             if identity.commit_lsn >= confirmed {
-                ensure!(
-                    prefix.events.len() < MAX_UNCONFIRMED_EVENTS,
-                    "retained CDC events exceed the unconfirmed event limit"
-                );
-                if !in_batch {
-                    // Older writers did not record batch ends.
-                    if legacy_rows.is_multiple_of(MAX_BATCH_EVENTS) {
-                        record_batch_end(&mut prefix, identity.commit_lsn)?;
-                    }
-                    legacy_rows += 1;
-                }
                 prefix.events.push_front(ReplayEvent {
                     identity,
                     subject: message.subject.to_string(),
@@ -254,7 +233,7 @@ impl JetStreamPublisher {
         }
         ensure!(
             first == 1 && batch_end.is_none(),
-            "retained CDC records do not reach the confirmed position"
+            "no confirmed CDC boundary within the {READ_LIMIT}-record restart scan"
         );
         Ok(prefix)
     }
@@ -338,15 +317,6 @@ impl JetStreamPublisher {
             .context("acknowledge CDC writer update")?;
         Ok(ack.sequence)
     }
-}
-
-fn record_batch_end(prefix: &mut ReplayPrefix, commit_lsn: u64) -> anyhow::Result<()> {
-    ensure!(
-        prefix.batch_ends.len() < MAX_UNCONFIRMED_BATCHES,
-        "retained CDC records exceed the unconfirmed batch limit"
-    );
-    prefix.batch_ends.push_front(commit_lsn);
-    Ok(())
 }
 
 pub(super) fn keep_control(headers: &mut HeaderMap) {

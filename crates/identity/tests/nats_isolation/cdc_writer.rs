@@ -8,8 +8,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use wamn_event::reader::{
-    MAX_BATCH_EVENTS, MAX_UNCONFIRMED_EVENTS, ReplayCheck, ReplayPrefix, ReplicationFrame,
-    ReplicationInput as _, drain_checked,
+    MAX_BATCH_EVENTS, ReplayCheck, ReplayPrefix, ReplicationFrame, ReplicationInput as _,
+    drain_checked,
 };
 use wamn_event::{CdcIdentity, Envelope as Event, msg_id, subject};
 
@@ -277,17 +277,19 @@ async fn an_older_legacy_event_cannot_hide_an_unconfirmed_event() -> Result<()> 
 pub(super) async fn cdc_drain_preserves_order(cluster: bool) -> Result<()> {
     let mut capture = Box::pin(Capture::new(cluster)).await?;
     let publisher = capture.publisher(&capture.url).await?;
-    let rows = MAX_UNCONFIRMED_EVENTS;
+    let batches = [MAX_BATCH_EVENTS, MAX_BATCH_EVENTS, 1];
+    let rows = batches.iter().sum::<usize>();
     capture.insert(rows.try_into()?).await?;
     let before = confirmed(&mut capture.observer).await?;
     let (mut input, writer) = capture.writer(&publisher).await?;
     let claim = writer.writer_sequence();
-    let batch_size = MAX_BATCH_EVENTS as u64 + 1;
+    let interrupted_tail = claim + (rows + batches.len()) as u64;
+    let final_batch_base = interrupted_tail - (batches[2] as u64 + 1);
     let stored = tokio::sync::Notify::new();
     let faults = PublishFaults {
         broker: &writer,
         refuse_once: AtomicBool::new(true),
-        crash_after_sequence: Some((claim + batch_size, &stored)),
+        crash_after_sequence: Some((final_batch_base, &stored)),
     };
     let verified = AtomicBool::new(false);
     timeout(WAIT, async {
@@ -304,7 +306,7 @@ pub(super) async fn cdc_drain_preserves_order(cluster: bool) -> Result<()> {
                 },
             ) => {
                 outcome.result.map_err(|error| error.source)?;
-                anyhow::bail!("reader ended before JetStream stored the second batch");
+                anyhow::bail!("reader ended before JetStream stored the final batch");
             }
         }
     })
@@ -313,7 +315,6 @@ pub(super) async fn cdc_drain_preserves_order(cluster: bool) -> Result<()> {
     drop(input);
 
     assert!(!faults.refuse_once.load(Ordering::Relaxed));
-    let interrupted_tail = claim + 2 * batch_size;
     assert_eq!(publisher.last_sequence().await?, interrupted_tail);
     assert_eq!(confirmed(&mut capture.observer).await?, before);
     let commit = commit_position(&capture.stream, interrupted_tail - 1).await?;
@@ -345,8 +346,12 @@ pub(super) async fn cdc_drain_preserves_order(cluster: bool) -> Result<()> {
         while !commit_confirmed(&mut capture.observer, &follow_up).await? {
             sleep(Duration::from_millis(20)).await;
         }
-        let sequences =
-            (claim + 1..claim + batch_size).chain(claim + batch_size + 1..interrupted_tail);
+        let mut base = claim;
+        let sequences = batches.into_iter().flat_map(|count| {
+            let start = base + 1;
+            base = start + count as u64;
+            start..base
+        });
         for (ordinal, sequence) in sequences.enumerate() {
             let message = capture.stream.get_raw_message(sequence).await?;
             let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
@@ -364,12 +369,48 @@ pub(super) async fn cdc_drain_preserves_order(cluster: bool) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn oversized_transaction_reports_gap_without_confirming() -> Result<()> {
+async fn oversized_retained_replay_reports_gap_without_confirming() -> Result<()> {
     let mut capture = Box::pin(Capture::new(false)).await?;
     let publisher = capture.publisher(&capture.url).await?;
     let before = confirmed(&mut capture.observer).await?;
-    let limit = MAX_UNCONFIRMED_EVENTS;
-    capture.insert(i32::try_from(limit + 1)?).await?;
+    // Three full batches exceed the restart scan even without control records.
+    let batches = 3;
+    capture
+        .insert(i32::try_from(batches * MAX_BATCH_EVENTS)?)
+        .await?;
+    let (mut input, writer) = capture.writer(&publisher).await?;
+    let claim = writer.writer_sequence();
+    let batch_size = MAX_BATCH_EVENTS as u64 + 1;
+    let stored = tokio::sync::Notify::new();
+    let interrupted = PublishFaults {
+        broker: &writer,
+        refuse_once: AtomicBool::new(false),
+        crash_after_sequence: Some((claim + (batches as u64 - 1) * batch_size, &stored)),
+    };
+    let verified = AtomicBool::new(false);
+    let check = ReplayCheck {
+        writer_sequence: claim,
+        prefix: ReplayPrefix::default(),
+        deadline: tokio::time::Instant::now() + WAIT,
+        verified: &verified,
+    };
+    timeout(WAIT, async {
+        tokio::select! {
+            () = stored.notified() => Ok(()),
+            outcome = drain_checked(
+                &mut input, &capture.config, &interrupted, &|| false,
+                &async |delay| { sleep(delay).await; false }, std::future::pending(), check,
+            ) => {
+                outcome.result.map_err(|error| error.source)?;
+                anyhow::bail!("reader ended before JetStream stored the replay");
+            }
+        }
+    })
+    .await??;
+    input.shutdown().await;
+    drop(input);
+    let interrupted_tail = publisher.last_sequence().await?;
+    assert_eq!(confirmed(&mut capture.observer).await?, before);
     let stop = CancellationToken::new();
     let reading = AtomicBool::new(false);
     let run = Box::pin(wamn_cdc_reader::run(
@@ -390,17 +431,9 @@ async fn oversized_transaction_reports_gap_without_confirming() -> Result<()> {
                 &target.env,
             ))
             .await?;
-        let event = capture.stream.get_raw_message(gap.sequence - 2).await?;
-        let SourceEvent::Cdc(event) = SourceEvent::decode(&event.payload)?;
-        assert_eq!(event.identity.row_ordinal + 1, u64::try_from(limit)?);
-        let (active, position): (bool, String) = sqlx::query_as(
-            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
-        )
-        .bind(RETRY_CAPTURE)
-        .fetch_one(&mut capture.observer)
-        .await?;
-        assert!(active);
-        assert_eq!(position, before);
+        // The replacement can append its claim and gap record only.
+        assert_eq!(gap.sequence, interrupted_tail + 2);
+        assert_eq!(confirmed(&mut capture.observer).await?, before);
         assert!(!reading.load(Ordering::Relaxed));
         stop.cancel();
         Ok::<(), anyhow::Error>(())
