@@ -61,6 +61,9 @@ pub struct Database {
     pub instances: u32,
     #[schemars(regex(pattern = r"\S"))]
     pub storage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"\S"))]
+    pub storage_class: Option<String>,
     #[schemars(regex(pattern = r"\S"))]
     pub cpu: String,
     #[schemars(regex(pattern = r"\S"))]
@@ -243,6 +246,12 @@ impl Database {
                     .into_iter()
                     .all(|quantity| !quantity.trim().is_empty()),
             "project {project}: database requires instances, storage, cpu, and memory"
+        );
+        ensure!(
+            self.storage_class
+                .as_deref()
+                .is_none_or(|name| !name.trim().is_empty()),
+            "project {project}: database storage_class must name a storage class"
         );
         if let Some(backup) = &self.backup {
             let valid_retention =

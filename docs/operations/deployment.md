@@ -762,6 +762,8 @@ When you change `host_pods` or the guest pool size, include each hosted project 
 A change to `max_connections` restarts the project database.
 Give each project its own `projects[].database` entry in the environment file.
 Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
+Set `storage_class` in the same entry to select a Kubernetes StorageClass for the database disk.
+If you omit `storage_class`, Kubernetes uses the default storage class for the disk.
 To enable backups for a project, set `backup.cadence` and `backup.retention` in its `database` entry.
 Each app uses the path `/<project>/<app>/`.
 If the environment file sets `prod: true`, web serves that app on `<org>.<domain>`.

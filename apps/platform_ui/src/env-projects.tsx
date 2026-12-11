@@ -86,6 +86,7 @@ function ProjectForm(props: {
         database: {
           instances: input.instances!,
           storage: input.storage.trim(),
+          ...(entry?.database.storage_class ? { storage_class: entry.database.storage_class } : {}),
           cpu: input.cpu.trim(),
           memory: input.memory.trim(),
           ...(cadence ? { backup: { cadence, retention: input.retention.trim() } } : {}),

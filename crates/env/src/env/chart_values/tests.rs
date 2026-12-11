@@ -494,6 +494,51 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires: bin:helm"]
+fn project_storage_uses_the_authored_size_and_optional_class() -> anyhow::Result<()> {
+    let settings = PostgresSettings {
+        image: "registry.example/postgres:current".into(),
+        backup: None,
+    };
+    for (database, expected_class) in [
+        (
+            "{instances: 1, storage: 100Gi, cpu: 100m, memory: 256Mi}",
+            None,
+        ),
+        (
+            "{instances: 1, storage: 100Gi, storage_class: premium-rwo, cpu: 100m, memory: 256Mi}",
+            Some(json!("premium-rwo")),
+        ),
+    ] {
+        let file: EnvFile = serde_saphyr::from_str(&format!(
+            "org: acme\nenv: preview\ntarget: cloud\nrevocation_seconds: 30\nprojects:\n  - name: billing\n    database: {database}\n    apps: {{}}\n"
+        ))?;
+        file.require_valid()?;
+        let project = &file.projects[0];
+        let triple = file.triple(&project.name);
+        let namespace = name::env_key(&triple.org, &triple.env);
+        let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
+        let connection = connection_for(&triple, &"abcd1234".parse()?, &namespace);
+        let values = crate::platform_env::database_values(
+            &connection,
+            file.host_capacity(),
+            &project.database,
+            &settings,
+            false,
+        )?;
+        let objects = template_chart("project", &release, &namespace, &values)?;
+        let cluster = objects
+            .iter()
+            .find(|object| object["kind"] == "Cluster")
+            .expect("the project chart renders a Cluster");
+        let storage = &cluster["spec"]["storage"];
+        assert_eq!(storage["size"], project.database.storage);
+        assert_eq!(storage.get("storageClass"), expected_class.as_ref());
+    }
+    Ok(())
+}
+
 /// Render a chart of this repository at its own version.
 fn template_chart(
     chart: &str,

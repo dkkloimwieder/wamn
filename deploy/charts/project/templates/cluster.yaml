@@ -35,6 +35,9 @@ spec:
       memory: {{ .memory | quote }}
   storage:
     size: {{ .storage | quote }}
+    {{- with .storage_class }}
+    storageClass: {{ . | quote }}
+    {{- end }}
   {{- if not $recovery }}
   certificates:
     serverCASecret: {{ include "project.serverCertificate" $name }}
