@@ -98,7 +98,10 @@ async fn capture(
         nats_tls_ca: CA_FILE.into(),
         creds: settings.nats_creds,
     };
-    let publisher = JetStreamPublisher::new(broker.connect().await?, stream);
+    let client = tokio::time::timeout(Duration::from_secs(30), broker.connect())
+        .await
+        .context("connect to the CDC broker before the deadline")??;
+    let publisher = JetStreamPublisher::new(client, stream);
     let config = ReaderConfig {
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),

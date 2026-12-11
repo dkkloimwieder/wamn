@@ -11,7 +11,7 @@ use async_nats::jetstream::response::Response;
 use serde::Deserialize;
 use wamn_event::reader::{MAX_BATCH_EVENTS, PreparedEvent};
 
-use super::{JetStreamPublisher, header_size};
+use super::{JetStreamPublisher, Writer, header_size};
 use crate::events::SOURCE_EVENT_LIFETIME;
 use crate::publisher::ownership::{BATCH_END, EXPECTED_WRITER_SUBJECT, keep_control};
 
@@ -28,6 +28,25 @@ struct BatchAck {
     seq: u64,
     batch: String,
     count: usize,
+}
+
+impl BatchAck {
+    fn accept(
+        self,
+        stream: &str,
+        batch_id: &str,
+        count: usize,
+        writer: &Writer,
+    ) -> anyhow::Result<u64> {
+        ensure!(
+            self.stream == stream && self.batch == batch_id && self.count == count,
+            "JetStream acknowledged a different CDC batch",
+        );
+        // The batch committed the writer record at this sequence. Use it to
+        // report a gap even if the reader rejects the sequence for publication.
+        writer.sequence.store(self.seq, Ordering::Relaxed);
+        Ok(self.seq)
+    }
 }
 
 impl JetStreamPublisher {
@@ -75,7 +94,6 @@ impl JetStreamPublisher {
             (1..=MAX_BATCH_EVENTS).contains(&events.len()),
             "invalid CDC batch size"
         );
-        let end = expected_last + events.len() as u64 + 1;
         let count = events.len() + 1;
         let client = self.js.client();
         let inbox = client.new_inbox();
@@ -128,14 +146,29 @@ impl JetStreamPublisher {
             Response::Ok(ack) => ack,
             Response::Err { error } => return Err(error).context("commit CDC batch"),
         };
-        ensure!(
-            ack.stream == self.stream
-                && ack.batch == batch_id
-                && ack.count == count
-                && ack.seq == end,
-            "JetStream acknowledged a different CDC batch",
-        );
-        writer.sequence.store(ack.seq, Ordering::Relaxed);
-        Ok(ack.seq)
+        ack.accept(&self.stream, batch_id, count, writer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn a_batch_ack_updates_ownership_even_when_publication_checks_fail() {
+        let writer = Writer {
+            subject: String::new(),
+            sequence: AtomicU64::new(10),
+        };
+        let ack = BatchAck {
+            stream: "source".into(),
+            seq: 13,
+            batch: "batch".into(),
+            count: 2,
+        };
+        // One event and the writer record were expected at 11 and 12.
+        assert_eq!(ack.accept("source", "batch", 2, &writer).unwrap(), 13);
+        assert_eq!(writer.sequence(), 13);
     }
 }
