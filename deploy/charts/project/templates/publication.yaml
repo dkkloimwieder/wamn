@@ -1,5 +1,5 @@
 {{- with and (not .Values.deleteData) .Values.publication }}
-{{- if .schemas }}
+{{- if or .tables (eq (default "retain" .reclaimPolicy) "delete") }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Publication
 metadata:
@@ -14,9 +14,16 @@ spec:
   cluster: {name: {{ .cluster }}}
   dbname: {{ .database }}
   target:
+    {{- if .tables }}
     objects:
-    {{- range .schemas }}
-      - tablesInSchema: {{ . | quote }}
+    {{- range .tables }}
+      - table:
+          schema: {{ .schema | quote }}
+          name: {{ .name | quote }}
+          only: true
+    {{- end }}
+    {{- else }}
+    objects: []
     {{- end }}
   parameters:
     publish: {{ .publish | quote }}

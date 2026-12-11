@@ -219,6 +219,7 @@ manifest.Package {
         }
         inv_trx = manifest.Model("inv_trx", "inv") {
             table = "inv_trx"
+            cdc = "excluded"
             owner = _package_id
             default_sort = {field = "created_at", direction = "ascending"}
             audit_log = {columns = _stamp_columns, retention = "none"}
@@ -227,6 +228,7 @@ manifest.Package {
         }
         inv_trx_line = manifest.Model("inv_trx_line", "inv") {
             table = "inv_trx_line"
+            cdc = "excluded"
             owner = _package_id
             default_sort = {field = "created_at", direction = "ascending"}
             audit_log = {columns = _stamp_columns, retention = "none"}

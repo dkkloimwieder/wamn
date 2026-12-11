@@ -33,6 +33,9 @@ use wamn_registry::{
 use wamn_routes::HostOperation;
 use wamn_workflow_graph::WorkflowGraph;
 
+#[cfg(test)]
+mod capture_tests;
+
 use crate::{
     configuration::SequenceDefault,
     env::{
@@ -209,29 +212,35 @@ pub(crate) async fn host_capacity(
 }
 
 /// Whether the environment's CDC is in place, judged by what it observes: the
-/// publication `cdc_name` captures exactly `schemas` in database `project`, the
+/// publication `cdc_name` captures exactly `tables` in database `project`, the
 /// connection the probe runs on.
 ///
 /// # Errors
 ///
 /// When the probe fails.
-async fn cdc_in_place(
+pub(crate) async fn cdc_in_place(
     project: &mut sqlx::PgConnection,
     cdc_name: &str,
-    schemas: &[wamn_package::canonical_name::CanonicalName],
+    tables: &[wamn_package::package_schema::PublicationTable],
 ) -> anyhow::Result<bool> {
-    let schemas: Vec<_> = schemas
-        .iter()
-        .map(wamn_package::canonical_name::CanonicalName::as_str)
-        .collect();
-    Ok(sqlx::query("SELECT EXISTS (SELECT FROM pg_publication p WHERE p.pubname = $1 \
-         AND NOT p.puballtables \
-         AND coalesce((SELECT array_agg(n.nspname::text ORDER BY n.nspname) \
-              FROM pg_publication_namespace pn JOIN pg_namespace n ON n.oid = pn.pnnspid \
-              WHERE pn.pnpubid = p.oid), ARRAY[]::text[]) = ARRAY(SELECT DISTINCT unnest($2::text[]) ORDER BY 1))").bind(cdc_name).bind(schemas).fetch_one(&mut *project)
-        .await
-        .context("probe the CDC publication schema")?
-        .get(0))
+    sqlx::query_scalar(
+        "WITH expected AS (SELECT schema, name FROM jsonb_to_recordset($2) AS t(schema text, name text)),
+              published AS (SELECT schemaname::text, tablename::text FROM pg_publication_tables WHERE pubname = $1)
+         SELECT EXISTS (
+             SELECT FROM pg_publication p WHERE p.pubname = $1 AND NOT p.puballtables
+             AND NOT EXISTS (SELECT FROM pg_publication_namespace n WHERE n.pnpubid = p.oid)
+             AND NOT EXISTS (
+                 (SELECT * FROM published EXCEPT SELECT * FROM expected)
+                 UNION ALL
+                 (SELECT * FROM expected EXCEPT SELECT * FROM published)
+             )
+         )",
+    )
+    .bind(cdc_name)
+    .bind(sqlx::types::Json(tables))
+    .fetch_one(&mut *project)
+    .await
+    .context("probe the CDC publication tables")
 }
 
 /// Wait for the chart's publication before creating the failover capture position.
@@ -241,10 +250,11 @@ pub(crate) async fn prepare_cdc(
     database: &str,
     publication: &str,
     schemas: &[wamn_package::canonical_name::CanonicalName],
+    tables: &[wamn_package::package_schema::PublicationTable],
 ) -> anyhow::Result<()> {
     let mut project = connect(owner).await?;
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        while !cdc_in_place(&mut project, publication, schemas).await? {
+        while !cdc_in_place(&mut project, publication, tables).await? {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         Ok::<_, anyhow::Error>(())
@@ -536,6 +546,37 @@ pub(crate) async fn check_workflows(
         let graph = WorkflowGraph::parse(&value)?;
         wamn_app::app_config::check_workflow_references(app, &graph)
             .with_context(|| format!("enabled workflow {name}"))?;
+    }
+    Ok(())
+}
+
+/// Refuse a package apply if it removes capture for an enabled workflow source.
+pub(crate) async fn check_capture_workflows(
+    owner: &str,
+    env: &wamn_registry::EnvName,
+    manifests: &BTreeMap<PackageName, PackageManifest>,
+) -> anyhow::Result<()> {
+    if manifests.is_empty() {
+        return Ok(());
+    }
+    let packages: Vec<_> = manifests.keys().map(PackageName::as_str).collect();
+    let sources = sqlx::query_as::<_, (String, String)>(
+        "SELECT source_package, entity FROM catalog.workflow
+         WHERE env = $1 AND enabled AND trigger = 'data_change'
+           AND source_package = ANY($2::text[])
+         ORDER BY source_package, entity",
+    )
+    .bind(env.as_str())
+    .bind(packages)
+    .fetch_all(&mut connect(owner).await?)
+    .await
+    .context("check enabled data-change workflows before package apply")?;
+    for (package, entity) in sources {
+        ensure!(
+            wamn_package::package_schema::captured_models(&manifests[package.as_str()])
+                .any(|(model, _)| model.as_str() == entity),
+            "enabled workflow uses data-change source {package}/{entity}, which the package will no longer capture"
+        );
     }
     Ok(())
 }

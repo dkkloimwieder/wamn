@@ -222,6 +222,7 @@ schema Model[name: str, schema_name: str]:
     field_text?: {str:TextOfField}
     fields?: {str:ModelField}
     audit_log?: AuditLog
+    cdc?: "excluded"
     delete_mode?: "hard" | "tombstone"
     operations: Operations
 

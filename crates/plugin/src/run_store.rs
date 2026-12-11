@@ -55,6 +55,12 @@ const EXISTING_SQL: &str = "
        AND execution_principal_id = $8 AND execution_role = $9
        AND invoked_by_user_id IS NOT DISTINCT FROM $10";
 
+struct EventRelation {
+    schema: String,
+    table: String,
+    oid: sqlx::postgres::types::Oid,
+}
+
 impl PostgresRunStore<'_> {
     /// Insert and lease the run atomically on an authorized transaction.
     pub async fn admit_run(
@@ -114,6 +120,97 @@ impl PostgresRunStore<'_> {
         &mut self,
         envelope: &wamn_event::Envelope,
     ) -> Result<Option<wamn_identity_protocol::PrincipalId>, LeaseError> {
+        let Some(EventRelation { schema, table, oid }) = self
+            .event_relation(&envelope.package_id, &envelope.entity)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let connection = &mut *self.connection;
+        let quoted_schema = postgres_protocol::escape::escape_identifier(&schema);
+        let history = format!(
+            "{quoted_schema}.{}",
+            postgres_protocol::escape::escape_identifier(&format!("{table}_history"))
+        );
+        let present: bool = sqlx::query("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&history)
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|error| postgres_error("locate event history", &error))?
+            .get(0);
+        if !present {
+            return Ok(None);
+        }
+        let image = match envelope.op {
+            wamn_package::RowOperation::Delete => &envelope.old,
+            _ => &envelope.new,
+        }
+        .as_ref()
+        .ok_or_else(|| {
+            LeaseError::new(
+                LeaseErrorType::Contract,
+                "read event row key",
+                "event image is absent",
+            )
+        })?;
+        let image = serde_json::to_string(image)
+            .map_err(|error| LeaseError::invalid("encode event row key", error))?;
+        // History stores a full xid8. CDC carries its low 32 bits. Build the
+        // primary key from the same columns and timestamp spelling as history.
+        let table = format!(
+            "{quoted_schema}.{}",
+            postgres_protocol::escape::escape_identifier(&table)
+        );
+        let sql = format!(
+            "WITH image AS (SELECT to_jsonb(jsonb_populate_record(NULL::{table}, $3::text::jsonb)) AS value) SELECT h.changed_by FROM {history} h WHERE h.transaction_id % 4294967296 = $1 AND h.type = $2 AND h.row_key = (SELECT jsonb_object_agg(a.attname, CASE WHEN a.atttypid = 'timestamptz'::regtype AND isfinite((image.value ->> a.attname)::timestamptz) THEN to_jsonb(to_char((image.value ->> a.attname)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')) ELSE image.value -> a.attname END) FROM image, pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = $4 AND i.indisprimary) ORDER BY h.position DESC LIMIT 1"
+        );
+        sqlx::query_scalar::<_, Option<sqlx::types::Uuid>>(sqlx::AssertSqlSafe(sql))
+            .bind(i64::from(envelope.txid))
+            .bind(envelope.op.as_str())
+            .bind(&image)
+            .bind(oid)
+            .fetch_optional(&mut *connection)
+            .await
+            .map(|row| row.flatten().map(wamn_identity_protocol::PrincipalId::from))
+            .map_err(|error| postgres_error("read event history actor", &error))
+    }
+
+    /// A known model can source a new workflow only while its table is published.
+    pub async fn source_published(
+        &mut self,
+        app: &wamn_app::app_config::AppConfig,
+        package: &wamn_package::PackageName,
+        entity: &CanonicalName,
+    ) -> Result<bool, LeaseError> {
+        let Some(relation) = self.event_relation(package, entity.as_str()).await? else {
+            return Ok(false);
+        };
+        let database: String = sqlx::query_scalar("SELECT current_database()::text")
+            .fetch_one(&mut *self.connection)
+            .await
+            .map_err(|error| postgres_error("read the project database name", &error))?;
+        let Some((_, instance)) = wamn_registry::name::project_database_identity(&database) else {
+            return Ok(false);
+        };
+        let publication =
+            wamn_registry::name::cdc_object_name(&app.org, &app.project, &app.env, &instance);
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_publication_tables
+                            WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)",
+        )
+        .bind(publication)
+        .bind(relation.schema)
+        .bind(relation.table)
+        .fetch_one(&mut *self.connection)
+        .await
+        .map_err(|error| postgres_error("read data-change publication membership", &error))
+    }
+
+    async fn event_relation(
+        &mut self,
+        package: &wamn_package::PackageName,
+        entity: &str,
+    ) -> Result<Option<EventRelation>, LeaseError> {
         let connection = &mut *self.connection;
         let schemas = sqlx::query(
             "SELECT n.nspname::text FROM pg_namespace n \
@@ -131,62 +228,20 @@ impl PostgresRunStore<'_> {
                 "SELECT c.oid, c.relname::text FROM {quoted_schema}.{ENTITY_TABLE} m JOIN pg_class c ON c.oid = m.relation_oid WHERE m.package_id = $1 AND m.entity_id = $2 AND c.relname = m.table_name AND c.relnamespace = $3::text::regnamespace"
             );
             let Some(model) = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(envelope.package_id.as_str())
-                .bind(&envelope.entity)
+                .bind(package.as_str())
+                .bind(entity)
                 .bind(&schema)
                 .fetch_optional(&mut *connection)
                 .await
-                .map_err(|error| postgres_error("resolve event history model", &error))?
+                .map_err(|error| postgres_error("resolve data-change model", &error))?
             else {
                 continue;
             };
-            let oid: sqlx::postgres::types::Oid = model.get(0);
-            let table: String = model.get(1);
-            let history = format!(
-                "{quoted_schema}.{}",
-                postgres_protocol::escape::escape_identifier(&format!("{table}_history"))
-            );
-            let present: bool = sqlx::query("SELECT to_regclass($1) IS NOT NULL")
-                .bind(&history)
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(|error| postgres_error("locate event history", &error))?
-                .get(0);
-            if !present {
-                return Ok(None);
-            }
-            let image = match envelope.op {
-                wamn_package::RowOperation::Delete => &envelope.old,
-                _ => &envelope.new,
-            }
-            .as_ref()
-            .ok_or_else(|| {
-                LeaseError::new(
-                    LeaseErrorType::Contract,
-                    "read event row key",
-                    "event image is absent",
-                )
-            })?;
-            let image = serde_json::to_string(image)
-                .map_err(|error| LeaseError::invalid("encode event row key", error))?;
-            // History stores a full xid8. CDC carries its low 32 bits. Build the
-            // primary key from the same columns and timestamp spelling as history.
-            let table = format!(
-                "{quoted_schema}.{}",
-                postgres_protocol::escape::escape_identifier(&table)
-            );
-            let sql = format!(
-                "WITH image AS (SELECT to_jsonb(jsonb_populate_record(NULL::{table}, $3::text::jsonb)) AS value) SELECT h.changed_by FROM {history} h WHERE h.transaction_id % 4294967296 = $1 AND h.type = $2 AND h.row_key = (SELECT jsonb_object_agg(a.attname, CASE WHEN a.atttypid = 'timestamptz'::regtype AND isfinite((image.value ->> a.attname)::timestamptz) THEN to_jsonb(to_char((image.value ->> a.attname)::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')) ELSE image.value -> a.attname END) FROM image, pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = $4 AND i.indisprimary) ORDER BY h.position DESC LIMIT 1"
-            );
-            return sqlx::query_scalar::<_, Option<sqlx::types::Uuid>>(sqlx::AssertSqlSafe(sql))
-                .bind(i64::from(envelope.txid))
-                .bind(envelope.op.as_str())
-                .bind(&image)
-                .bind(oid)
-                .fetch_optional(&mut *connection)
-                .await
-                .map(|row| row.flatten().map(wamn_identity_protocol::PrincipalId::from))
-                .map_err(|error| postgres_error("read event history actor", &error));
+            return Ok(Some(EventRelation {
+                schema,
+                table: model.get(1),
+                oid: model.get(0),
+            }));
         }
         Ok(None)
     }

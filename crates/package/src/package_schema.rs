@@ -1,8 +1,38 @@
 //! Package inputs and the physical relation declarations used by CDC.
 
-use crate::manifest::PackageManifest;
+use crate::manifest::{ModelDeclaration, PackageManifest, source_name::SourceName};
 use crate::record_history::history_table_name;
 use crate::{PackageCoordinate, canonical_name::CanonicalName};
+use serde::{Deserialize, Serialize};
+
+/// An explicit table in a project's PostgreSQL publication.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationTable {
+    pub schema: SourceName,
+    pub name: SourceName,
+}
+
+/// The owning package declares capture. History tables and internal relations
+/// never enter the publication because they have no owning model declaration.
+pub fn captured_tables<D>(
+    manifest: &PackageManifest<D>,
+) -> impl Iterator<Item = PublicationTable> + '_ {
+    captured_models(manifest).map(|(_, model)| PublicationTable {
+        schema: model.schema.clone(),
+        name: model.table.clone(),
+    })
+}
+
+/// Models whose owning package enables capture for their physical tables.
+pub fn captured_models<D>(
+    manifest: &PackageManifest<D>,
+) -> impl Iterator<Item = (&SourceName, &ModelDeclaration)> {
+    manifest
+        .models
+        .iter()
+        .filter(|(_, model)| model.owner == manifest.package.id && model.cdc.is_none())
+}
 
 /// An immutable authored or compiler-generated migration.
 #[derive(Debug, Clone, PartialEq, Eq)]

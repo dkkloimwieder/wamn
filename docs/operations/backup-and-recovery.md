@@ -289,7 +289,7 @@ The key contains the org, project, environment, and recovery time (`created_at`)
 | Field | Value |
 | --- | --- |
 | `slot` | Name of the lost slot. |
-| `start_lsn` | The slot's `confirmed_flush_lsn`, when available. If the slot is missing after a publish-order gap, this field is null. For other missing slots, recovery uses the last valid CDC message ID when available. |
+| `start_lsn` | For ordinary slot loss, the newest valid CDC event's commit position. For a publish-order gap, the slot's `confirmed_flush_lsn`. If the applicable position is unavailable, this field is null. |
 | `start_at` | Reader registration time if publish order is unconfirmed. For other gaps, recovery uses the last valid CDC commit time when available. |
 | `reason` | `publish order unconfirmed` when the reader reports a publish-order gap for a valid slot or the slot disappears after that report. For other lost capture, recovery records `missing`, the invalidation reason, or `wal_status lost`. |
 | `end_lsn` | First position of the new slot. This field stays null until recovery records that position. |

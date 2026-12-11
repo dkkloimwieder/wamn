@@ -8,10 +8,9 @@ use wamn_kubernetes::{
     Target,
     helm::{self, Install, Wait},
 };
-use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
     connection_readiness::connect_with_retry,
-    database::{ConnectionConfig, connection_for},
+    database::{ConnectionConfig, capture_configuration, connection_for},
 };
 use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSuffix, name};
 
@@ -331,14 +330,20 @@ pub(super) async fn update_capture(
     triple: &Triple,
     instance: &InstanceSuffix,
     connection: &ConnectionConfig,
-    publication: Option<&[CanonicalName]>,
+    publication: Option<&super::operation::PublicationSelection>,
     paused: bool,
 ) -> anyhow::Result<()> {
     let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let apps = env_sql_effects::app_names(system, triple).await?;
     let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
-    if let Some(schemas) = publication {
-        applied.schemas = schemas.to_vec();
+    if let Some(selection) = publication {
+        applied.schemas.clone_from(&selection.schemas);
+        applied.tables = Some(selection.tables.clone());
+    } else if applied.tables.is_none() && !applied.schemas.is_empty() {
+        let owner = connection.to_json()?;
+        let selection = super::operation::publication_selection(platform, &owner).await?;
+        applied.schemas = selection.schemas;
+        applied.tables = Some(selection.tables);
     }
     let mut values = project_values(
         platform,
@@ -353,11 +358,93 @@ pub(super) async fn update_capture(
     let release = ProjectRelease::new(platform, triple, connection, capacity)?;
     release.recover(None).await?;
     release.require_installed().await?;
-    if publication.is_some() {
+    release.require_current_runs_finished(None).await?;
+    reconcile_publication(platform, system, triple, instance, connection, &applied).await?;
+    if applied.tables.is_some() {
         env_sql_effects::save_project_applied(system, triple, &applied).await?;
     }
-    release.require_current_runs_finished(None).await?;
     release.submit(&values).await
+}
+
+/// Compare the real tables before submitting the chart. CloudNativePG skips an
+/// unchanged Publication generation, even when a migration replaces a table.
+pub(super) async fn reconcile_publication(
+    platform: &Platform,
+    system: &LifecycleLock,
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    connection: &ConnectionConfig,
+    applied: &AppliedProjectSettings,
+) -> anyhow::Result<()> {
+    if !platform
+        .cluster
+        .publication_exists(&connection.database)
+        .await?
+    {
+        return Ok(());
+    }
+    let tables = applied.tables.as_deref().unwrap_or_default();
+    if tables.is_empty() {
+        delete_reader(platform, system, triple, instance, Some(applied)).await?;
+        let capture = capture_configuration(connection.clone())?;
+        let name = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+        drop_capture_if_present(platform, connection, &capture, &name).await?;
+        return platform
+            .cluster
+            .remove_publication(&connection.database, "delete")
+            .await;
+    }
+    platform.prepare_database(connection).await?;
+    let mut database = wamn_postgres::connect(&connection.to_json()?).await?;
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    if !env_sql_effects::cdc_in_place(&mut database, &publication, tables).await? {
+        // The chart recreates the controller object, which reconciles the
+        // retained PostgreSQL publication even when the chart did not change.
+        platform
+            .cluster
+            .remove_publication(&connection.database, "retain")
+            .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn prepare_capture(
+    platform: &Platform,
+    triple: &Triple,
+    instance: &InstanceSuffix,
+    owner: &ConnectionConfig,
+    schemas: &[wamn_package::canonical_name::CanonicalName],
+    tables: &[wamn_package::package_schema::PublicationTable],
+) -> anyhow::Result<()> {
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    let capture = capture_configuration(owner.clone())?;
+    if tables.is_empty() {
+        platform.cluster.wait_reader_stopped(triple).await?;
+        return drop_capture_if_present(platform, owner, &capture, &publication).await;
+    }
+    platform.prepare_database(&capture).await?;
+    env_sql_effects::prepare_cdc(
+        &owner.to_json()?,
+        &capture.to_json()?,
+        &owner.database,
+        &publication,
+        schemas,
+        tables,
+    )
+    .await
+}
+
+async fn drop_capture_if_present(
+    platform: &Platform,
+    owner: &ConnectionConfig,
+    capture: &ConnectionConfig,
+    publication: &str,
+) -> anyhow::Result<()> {
+    if env_sql_effects::capture_exists(owner, publication, false).await? {
+        platform.prepare_database(capture).await?;
+        env_sql_effects::drop_capture(capture, publication, false).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn wait_database(
@@ -403,7 +490,9 @@ pub(super) async fn delete_reader(
                 .flat_map(|configuration| configuration.apps.keys()),
         )?;
         values["cdcReader"]["pause"] = true.into();
-        values["publication"]["reclaimPolicy"] = "delete".into();
+        if target.publication_exists(&connection.database).await? {
+            values["publication"]["reclaimPolicy"] = "delete".into();
+        }
         let release = ProjectRelease::new(platform, triple, &connection, capacity)?;
         release.recover(None).await?;
         release.require_installed().await?;

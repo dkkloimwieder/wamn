@@ -12,7 +12,7 @@ use wamn_postgres::{
     database::{capture_configuration, connection_for},
     provisioning_transaction::provisioning_transaction,
 };
-use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSuffix, name};
+use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSuffix};
 
 use super::{
     Platform, broker, chart_values, database,
@@ -271,6 +271,7 @@ pub(super) async fn read_projects<'a>(
                 database: applied.database,
                 postgres: settings,
                 schemas: applied.schemas,
+                tables: applied.tables,
                 sizing,
             },
             apps,
@@ -308,6 +309,7 @@ pub(super) struct ProjectApply<'a> {
     pub database: Database,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
+    pub tables: Option<Vec<wamn_package::package_schema::PublicationTable>>,
     pub sizing: HostSizing,
 }
 
@@ -318,6 +320,7 @@ impl ProjectApply<'_> {
             postgres: self.postgres.clone(),
             nats_public_key,
             schemas: self.schemas,
+            tables: self.tables,
         }
     }
 }
@@ -326,7 +329,7 @@ pub(super) async fn apply_project<'a>(
     release: &ProjectRelease<'_>,
     lock: &LifecycleLock,
     instance: &InstanceSuffix,
-    project: ProjectApply<'_>,
+    mut project: ProjectApply<'_>,
     apps: impl Iterator<Item = &'a AppName>,
     configure: Option<(&EnvDocument, Option<&AppName>)>,
 ) -> anyhow::Result<()> {
@@ -334,6 +337,12 @@ pub(super) async fn apply_project<'a>(
     let triple = release.triple;
     let connection = release.connection;
     let owner = connection.to_json()?;
+    if project.tables.is_none() && !project.schemas.is_empty() {
+        platform.prepare_database(connection).await?;
+        let selection = super::operation::publication_selection(platform, &owner).await?;
+        project.schemas = selection.schemas;
+        project.tables = Some(selection.tables);
+    }
 
     let sizing = project.sizing;
     let selected = configure.map(|(_, app)| app);
@@ -351,8 +360,10 @@ pub(super) async fn apply_project<'a>(
         apps,
     )?;
     values["cdcReader"]["pause"] = paused.into();
-    env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.require_current_runs_finished(None).await?;
+    super::release::reconcile_publication(platform, lock, triple, instance, connection, &applied)
+        .await?;
+    env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
@@ -380,21 +391,18 @@ pub(super) async fn apply_project<'a>(
                 &platform.identity_issuer,
             )
             .await?;
-            if !applied.schemas.is_empty() {
-                let publication =
-                    name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-                platform.prepare_database(&capture).await?;
-                env_sql_effects::prepare_cdc(
-                    &owner,
-                    &capture.to_json()?,
-                    &connection.database,
-                    &publication,
-                    &applied.schemas,
-                )
-                .await?;
-            }
+            let tables = applied.tables.as_deref().unwrap_or_default();
+            super::release::prepare_capture(
+                platform,
+                triple,
+                instance,
+                connection,
+                &applied.schemas,
+                tables,
+            )
+            .await?;
             resources::ensure_stream(platform, triple).await?;
-            if !applied.schemas.is_empty() && !paused {
+            if !tables.is_empty() && !paused {
                 platform.cluster.wait_reader_ready(triple).await?;
             }
             if let Some((document, _)) = configure {

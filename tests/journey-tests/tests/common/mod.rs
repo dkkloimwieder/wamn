@@ -560,6 +560,36 @@ pub async fn active_project_cluster(cluster: &Cluster, triple: &Triple) -> anyho
     Ok(name::project_cluster(&database))
 }
 
+/// Inject a database fault over the primary's local socket.
+pub(super) async fn inject_project_fault(env: &Env, sql: &str) -> anyhow::Result<()> {
+    let client = &env.org.cluster.client;
+    let namespace = env.namespace();
+    let database = active_project_database(&env.org.cluster, &env.triple).await?;
+    let cluster = postgres_clusters(client, &namespace)
+        .get(&name::project_cluster(&database))
+        .await?;
+    let primary = cluster.data["status"]["currentPrimary"]
+        .as_str()
+        .context("project database primary")?;
+    exec(
+        &Api::namespaced(client.clone(), &namespace),
+        primary,
+        &kube::api::AttachParams::default().container("postgres"),
+        [
+            "psql",
+            "--no-psqlrc",
+            "--set=ON_ERROR_STOP=1",
+            "--username=postgres",
+            "--dbname",
+            &database,
+            "--command",
+            sql,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn active_project_database(
     cluster: &Cluster,
     triple: &Triple,

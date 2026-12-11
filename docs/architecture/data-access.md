@@ -109,6 +109,7 @@ The generator compares those choices with the schema and SQL. It does not replac
 | `enum_fields` | The KCL model schema rejects this member in `wamn.k`. The compiler derives allowed text values from PostgreSQL constraints of the form `CHECK (column IN ('a', ...))`. If a parsed model carries a list for a column with a CHECK, the list can match or narrow the CHECK set. The generator refuses wider sets. |
 | `min_lengths` | Application value policy: the fewest characters that a text column holds after a trim. The generated typed export refuses a shorter value with `invalid_input` on its field. The author writes `CHECK (char_length(btrim(<column>)) >= <n>)` in a migration, and generation refuses the model without it. That CHECK is the database guard and never the answer, so no operation contract lists it. Retain. |
 | `audit_log.columns`, `.retention` | Application history policy. Retain. |
+| `models.*.cdc` | The relation owner can set `excluded` to omit the table from [event capture](#event-capture). |
 | `operations` keys, `permission`, `writable_fields`, `revision_field`, `result` | Application operation, authority, revision, and result choices. Retain. |
 | Create `values` | Application value policy for a new record: the subset of an `enum_fields` list that a create accepts. The generated input contract states it, and states the model list for every other enum field, so a client and the generated route schema offer only those values. Retain. |
 | CRUD `error_details` | Generator-owned error vocabulary and details, derived from operation type and applicable database constraints. Remove from authored input. |
@@ -1374,11 +1375,13 @@ Runtime privileges remain the database's responsibility.
 
 ## Event capture
 
-Change data capture (CDC) uses the model schemas in package manifests.
-When WAMN applies package SQL, it uses the selected manifests and the installed manifests for packages outside that selection.
-During environment apply, `configure_project` reads publication schemas from `applied.schemas` in the registry when the saved instance matches the project database instance.
-It uses an empty list if no saved settings match.
-These rules include model schemas with no event registrations.
+The project publication lists the captured tables from the installed package manifests.
+After each package install, WAMN compares the actual publication with those manifests and repairs any difference.
+The package that owns a model can set `cdc = "excluded"` to omit its table.
+The publication also omits record-history tables and internal relations.
+A Data change workflow cannot use a model that its source package excludes.
+Project apply and refresh reuse the table list recorded for the current database instance.
+When no captured tables remain, WAMN removes the reader, the publication, and the replication slot.
 
 ## Model versions
 

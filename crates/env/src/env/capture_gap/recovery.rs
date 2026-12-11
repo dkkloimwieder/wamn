@@ -1,9 +1,7 @@
 //! Repair lost capture positions and record operator resynchronization.
 //! Recovery keeps the reader stopped. Control restarts it after closing the gap.
 
-use crate::env::database::{
-    CaptureStatus, MISSING_CAPTURE_REASON, PUBLISH_ORDER_CAPTURE_REASON, PendingCaptureGap,
-};
+use crate::env::database::{CaptureStatus, PUBLISH_ORDER_CAPTURE_REASON, PendingCaptureGap};
 use crate::env_sql_effects;
 use crate::registry::lifecycle_lock::LifecycleLock;
 
@@ -117,10 +115,10 @@ pub(super) async fn recover_capture_gap(
                 )
                 .await?
             };
-            let start_lsn = if reason == MISSING_CAPTURE_REASON {
-                last.map(|(lsn, _)| format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF))
-            } else {
+            let start_lsn = if publish_stopped || reason == PUBLISH_ORDER_CAPTURE_REASON {
                 confirmed
+            } else {
+                last.map(|(lsn, _)| format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF))
             };
             let start_at = last.map_or(registered_at, |(_, at)| at);
             let created_at = env_sql_effects::record_capture_gap(

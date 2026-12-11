@@ -80,6 +80,7 @@ fn render_project_values<'a>(
         &cluster,
         &publication,
         &applied.schemas,
+        applied.tables.as_deref().unwrap_or_default(),
     )["publication"]
         .take();
     values["databaseConfig"] =
@@ -160,8 +161,9 @@ pub fn publication_values(
     cluster: &str,
     name: &str,
     schemas: &[wamn_package::canonical_name::CanonicalName],
+    tables: &[wamn_package::package_schema::PublicationTable],
 ) -> Value {
     json!({"publication":{"name":name,"cluster":cluster,"org":triple.org,"project":triple.project,"env":triple.env,
         "database":name::project_env_database_name(&triple.org,&triple.project,&triple.env,instance),
-        "schemas":schemas,"publish":CDC_PUBLISH}})
+        "schemas":schemas,"tables":tables,"publish":CDC_PUBLISH}})
 }
