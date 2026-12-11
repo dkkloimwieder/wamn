@@ -1,0 +1,7 @@
+               Credentialed Accounts
+ACTIVE  ACCOUNT
+*       wamn-agent@wamn-dev.iam.gserviceaccount.com
+
+To set the active account, run:
+    $ gcloud config set account `ACCOUNT`
+

@@ -1,0 +1,42 @@
+captured 2026-12-11T20:38:45Z
+== process
+Name:	wamn-cdc-reader
+State:	S (sleeping)
+VmHWM:	   20720 kB
+VmRSS:	   20720 kB
+Threads:	5
+voluntary_ctxt_switches:	6372632
+nonvoluntary_ctxt_switches:	790158
+== threads: tid name state wchan syscall(number only) ctx switches
+1 wamn-cdc-reader S (sleeping) wchan=futex_wait_queue syscall=unreadable ctxt=6372636/790158/
+10 tokio-rt-worker S (sleeping) wchan=futex_wait_queue syscall=unreadable ctxt=2608594/450122/
+7 tokio-rt-worker S (sleeping) wchan=do_epoll_wait syscall=unreadable ctxt=3022899/495024/
+8 tokio-rt-worker S (sleeping) wchan=futex_wait_queue syscall=unreadable ctxt=3041190/438478/
+9 tokio-rt-worker S (sleeping) wchan=futex_wait_queue syscall=unreadable ctxt=2654304/472223/
+== open file descriptors (type only)
+0 /dev/null
+1 pipe:[1557051]
+10 socket:[1558737]
+11 socket:[1557477]
+12 socket:[1558740]
+2 pipe:[1557052]
+3 anon_inode:[eventpoll]
+4 anon_inode:[eventfd]
+5 anon_inode:[eventpoll]
+6 socket:[1559644]
+7 socket:[1559645]
+8 socket:[1559644]
+9 socket:[1559646]
+== /proc/1/net/tcp (hex addresses; tx_queue:rx_queue is bytes not yet sent:not yet read)
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     
+   0: 00000000:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65532        0 1559646 1 0000000000000000 100 0 0 10 0                   
+   1: 1805140A:1F91 0604FEA9:994C 06 00000000:00000000 03:00000258 00000000     0        0 0 3 0000000000000000                                      
+   2: 1805140A:1F91 0604FEA9:BD9C 06 00000000:00000000 03:00000E10 00000000     0        0 0 3 0000000000000000                                      
+   3: 1805140A:C8FA EB0B1E0A:1538 01 00000000:0054B5C2 02:00000621 00000000 65532        0 1558740 2 0000000000000000 20 4 1 3 7                     
+   4: 1805140A:1F91 0604FEA9:CE36 06 00000000:00000000 03:000015E0 00000000     0        0 0 3 0000000000000000                                      
+   5: 1805140A:E5CA EB0B1E0A:1538 01 00000000:00000000 00:00000000 00000000 65532        0 1557477 3 0000000000000000 20 4 1 3 7                     
+   6: 1805140A:1F91 0604FEA9:DAD4 06 00000000:00000000 03:00000640 00000000     0        0 0 3 0000000000000000                                      
+   7: 1805140A:86AA BC0A1E0A:107E 01 00000000:00000000 00:00000000 00000000 65532        0 1558737 1 0000000000000000 20 4 30 10 79                  
+   8: 1805140A:1F91 0604FEA9:A95E 06 00000000:00000000 03:00000A28 00000000     0        0 0 3 0000000000000000                                      
+== /proc/1/net/tcp6
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode

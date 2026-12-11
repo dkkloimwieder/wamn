@@ -1,0 +1,2 @@
+sh: 1: wget: not found
+command terminated with exit code 127

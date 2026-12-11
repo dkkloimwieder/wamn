@@ -1,0 +1,5 @@
+counts of repeated lines (kept in full in reader-log-since-1900Z.txt.gz)
+standby status updates: 284890
+CDC_SLOT_WAL_UNRESERVED: 198
+first line: 2026-12-11T19:00:00.350984Z  INFO pg_walstream::connection::native::connection: Sent standby status update: received=30/
+last line: 2026-12-11T20:48:18.447445Z  INFO pg_walstream::connection::native::connection: Sent standby status update: received=33/

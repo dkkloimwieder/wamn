@@ -1,0 +1,9 @@
+sampled_at
+2026-12-11 20:40:10.936982+00
+(1 row)
+pid	application_name	state	wait_event_type	wait_event	sent_lsn	write_lsn	flush_lsn	replay_lsn	write_lag	flush_lag	replay_lag	reply_time	backend_start
+634		streaming	Client	ClientWrite	33/2BF1C080	33/26176FC8	33/261753E8	33/261753E8	00:00:15.79659	00:00:15.798616	00:00:15.798616	2026-12-11 19:34:40.875394+00	2026-12-11 18:54:41.994272+00
+(1 row)
+slot_name	active	active_pid	wal_status	invalidation_reason	restart_lsn	confirmed_flush_lsn	current_lsn	lag_bytes	safe_wal_size
+wamn_cdc_dkk__prod__inventory__jeh5byeb	t	634	unreserved		33/24D751F8	33/261753E8	37/CC45880	16755000472	-15699564672
+(1 row)
