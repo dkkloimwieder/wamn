@@ -1,7 +1,12 @@
 //! NATS isolation on the platform NATS server, with accounts and users signed
 //! by the identity authority.
 
-use std::{io::Write as _, num::NonZeroU32, time::Duration};
+use std::{
+    io::Write as _,
+    num::NonZeroU32,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, ensure};
 use async_nats::{Client, ConnectErrorKind, Event, ServerError, Subscriber, jetstream};
@@ -14,11 +19,19 @@ use sqlx::PgConnection;
 use tempfile::NamedTempFile;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+use wamn_broker::{events::source_stream_config, publisher::JetStreamPublisher};
+use wamn_cdc_reader::replication::{ReplicationSession, ReplicationSource};
 use wamn_envelope::encryption::Envelope;
+use wamn_event::{
+    SourceEvent,
+    reader::{EventPublisher, Published, ReaderConfig, drain},
+};
 use wamn_identity::identity::nats as key_store;
 use wamn_identity::nats::{self, Bootstrap, Permissions, SubjectPermission};
+use wamn_identity::workload_identity::env_permissions;
 use wamn_identity_protocol::nats::{SignUser, UserPurpose};
-use wamn_registry::name;
+use wamn_registry::{Triple, name};
 use wamn_test_infrastructure::{
     containers::{self, Nats},
     database::{self, System},
@@ -60,8 +73,12 @@ struct Platform {
 }
 
 async fn platform() -> Result<Platform> {
+    platform_with_nats(false).await
+}
+
+async fn platform_with_nats(cluster: bool) -> Result<Platform> {
     let rendered = containers::render_platform_with(
-        json!({"nats": {"config": {"cluster": {"enabled": false}}}}),
+        json!({"nats": {"config": {"cluster": {"enabled": cluster}}}}),
         &[],
     )?;
     let settings = identity_settings(&rendered)?;
@@ -424,7 +441,11 @@ async fn partial_acknowledgment_keeps_the_committed_limits() -> Result<()> {
     let issuer = settings.issuer.as_str();
     let members = settings.nats.nats_members;
     let authority = key_store::bootstrap(
-        &mut db, issuer, &envelope, settings.nats.file_store_bytes, members,
+        &mut db,
+        issuer,
+        &envelope,
+        settings.nats.file_store_bytes,
+        members,
     )
     .await?
     .authority;
@@ -481,7 +502,8 @@ async fn partial_acknowledgment_keeps_the_committed_limits() -> Result<()> {
         async |_, _, jwt| {
             partial_jwt = jwt;
             Err(std::io::Error::other(format!(
-                "{} of {members} NATS members acknowledged the account claim", members.get() - 1
+                "{} of {members} NATS members acknowledged the account claim",
+                members.get() - 1
             )))
         },
     )
@@ -900,6 +922,392 @@ fn recovery(env: &str, project: &str) -> Result<SignUser> {
         },
         public_key: String::new(),
     })
+}
+
+struct PublishFaults<'a> {
+    broker: &'a JetStreamPublisher,
+    wrong_stream: &'a JetStreamPublisher,
+    lose_first_ack: AtomicBool,
+    refuse_middle: AtomicBool,
+    crash_after_sequence: Option<(u64, &'a tokio::sync::Notify)>,
+}
+
+impl EventPublisher for PublishFaults<'_> {
+    type Ack = <JetStreamPublisher as EventPublisher>::Ack;
+
+    fn payload_limit(&self, id: &str, sequence: u64, previous_id: Option<&str>) -> usize {
+        self.broker.payload_limit(id, sequence, previous_id)
+    }
+
+    fn is_payload_error(&self, e: &anyhow::Error) -> bool {
+        self.broker.is_payload_error(e)
+    }
+
+    fn is_sequence_error(&self, e: &anyhow::Error) -> bool {
+        self.broker.is_sequence_error(e)
+    }
+
+    fn is_predecessor_error(&self, e: &anyhow::Error) -> bool {
+        self.broker.is_predecessor_error(e)
+    }
+
+    fn is_duplicate_in_process(&self, e: &anyhow::Error) -> bool {
+        self.broker.is_duplicate_in_process(e)
+    }
+
+    async fn last_sequence(&self) -> Result<u64> {
+        self.broker.last_sequence().await
+    }
+
+    async fn send(
+        &self,
+        subject: &str,
+        id: &str,
+        payload: &bytes::Bytes,
+        sequence: u64,
+        previous_id: Option<&str>,
+    ) -> Result<Self::Ack> {
+        let publisher = if sequence == 1 && self.refuse_middle.swap(false, Ordering::Relaxed) {
+            self.wrong_stream
+        } else {
+            self.broker
+        };
+        let ack = publisher
+            .send(subject, id, payload, sequence, previous_id)
+            .await?;
+        if let Some((last, stored)) = self.crash_after_sequence
+            && sequence == last
+        {
+            publisher.settle(ack).await?;
+            stored.notify_one();
+            return std::future::pending().await;
+        }
+        Ok(ack)
+    }
+
+    async fn settle(&self, ack: Self::Ack) -> Result<Published> {
+        let stored = self.broker.settle(ack).await?;
+        ensure!(
+            stored.sequence != 1 || !self.lose_first_ack.swap(false, Ordering::Relaxed),
+            "lost acknowledgement"
+        );
+        Ok(stored)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn cdc_publisher_sequence_refusals_preserve_the_stream_order() -> Result<()> {
+    Box::pin(cdc_drain_preserves_order(false)).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn clustered_cdc_publisher_sequence_refusals_preserve_the_stream_order() -> Result<()> {
+    Box::pin(cdc_drain_preserves_order(true)).await
+}
+
+const RETRY_CAPTURE: &str = "cdc_retry_test";
+
+async fn cdc_drain_preserves_order(cluster: bool) -> Result<()> {
+    let platform = platform_with_nats(cluster).await?;
+    register_projects(&platform).await?;
+    platform.publish("dev", Some(2)).await?;
+    let target = Triple::new(ORG.parse()?, "dev".parse()?, "billing".parse()?);
+    let (_, admin) = platform.env_user("dev").await?;
+    let js = jetstream::new(platform.connect(&admin).await?);
+    let config = source_stream_config(&target, platform.bootstrap.authority.nats_members());
+    let stream = timeout(WAIT * 3, async {
+        loop {
+            match js.get_or_create_stream(config.clone()).await {
+                Ok(stream) => return Ok(stream),
+                Err(error) if cluster => {
+                    use jetstream::context::CreateStreamErrorKind;
+                    match error.kind() {
+                        CreateStreamErrorKind::JetStream(server)
+                            if matches!(
+                                server.error_code(),
+                                jetstream::ErrorCode::INSUFFICIENT_RESOURCES
+                                    | jetstream::ErrorCode::CLUSTER_NOT_AVAILABLE
+                                    | jetstream::ErrorCode::CLUSTER_NOT_ASSIGNED
+                            ) => {}
+                        CreateStreamErrorKind::TimedOut
+                        | CreateStreamErrorKind::JetStreamUnavailable => {}
+                        _ => return Err(error),
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??;
+
+    let request = SignUser {
+        purpose: UserPurpose::Cdc {
+            project: target.project.clone(),
+        },
+        ..recovery("dev", "billing")?
+    };
+    let inbox = "_INBOX_cdc-sequence-test";
+    let (_, permissions) = env_permissions(&request, inbox);
+    let (_, creds) = platform
+        .sign_user("dev", name::ENV_WORKER_ACCOUNT, request, &permissions, None)
+        .await?;
+    let connect = || async {
+        Ok::<Client, anyhow::Error>(
+            platform
+                .nats
+                .connect_options()
+                .credentials(&creds)?
+                .custom_inbox_prefix(inbox)
+                .connect(platform.nats.url())
+                .await?,
+        )
+    };
+    let client = connect().await?;
+    let stream_name = stream.cached_info().config.name.as_str();
+    let reader = JetStreamPublisher::new(client.clone(), stream_name.into());
+    let bad_target = JetStreamPublisher::new(client, "OTHER".into());
+    let stale_reader = JetStreamPublisher::new(connect().await?, stream_name.into());
+    let stale_sequence = stale_reader.last_sequence().await?;
+    let publisher = PublishFaults {
+        broker: &reader,
+        wrong_stream: &bad_target,
+        lose_first_ack: AtomicBool::new(true),
+        refuse_middle: AtomicBool::new(true),
+        crash_after_sequence: None,
+    };
+
+    let postgres = &platform.system.postgres;
+    let mut admin = wamn_postgres::connect(postgres.admin_url()).await?;
+    database::execute(
+        &mut admin,
+        "CREATE TABLE retry_source (id integer PRIMARY KEY);
+        CREATE TABLE wamn_entity (relation_oid oid PRIMARY KEY, package_id text, entity_id text);
+        CREATE TABLE wamn_cdc_exclusion (relation_oid oid PRIMARY KEY, package_id text, relation_id text);
+        INSERT INTO wamn_entity VALUES ('retry_source'::regclass, 'billing', 'invoice');
+        CREATE PUBLICATION cdc_retry_test FOR TABLE retry_source;",
+    )
+    .await?;
+    sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
+        .bind(RETRY_CAPTURE)
+        .execute(&mut admin)
+        .await?;
+    let source = ReplicationSource::prepare(postgres.admin_url(), RETRY_CAPTURE.into()).await?;
+    let mut observer = database::observer(postgres, "postgres").await?;
+    let mut input = source
+        .open(CancellationToken::new())
+        .await
+        .map_err(|error| error.source)?;
+
+    // Separate backoffs for all refused successors would exceed WAIT.
+    let rows = sqlx::query("INSERT INTO retry_source SELECT generate_series(1, 32)")
+        .execute(&mut admin)
+        .await?
+        .rows_affected();
+    let config = ReaderConfig {
+        target,
+        stall_threshold: WAIT,
+    };
+    confirm_published_commit(
+        &mut input,
+        &config,
+        &publisher,
+        &mut observer,
+        &stream,
+        stale_sequence + rows,
+    )
+    .await?;
+    input.shutdown().await;
+    drop(input);
+
+    assert!(!publisher.lose_first_ack.load(Ordering::Relaxed));
+    assert!(!publisher.refuse_middle.load(Ordering::Relaxed));
+    assert_eq!(reader.last_sequence().await?, stale_sequence + rows);
+    for ordinal in 0..rows {
+        let message = stream.get_raw_message(stale_sequence + ordinal + 1).await?;
+        let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+        assert_eq!(event.identity.row_ordinal, ordinal);
+    }
+
+    // Interrupt the next transaction after NATS stores two rows, before
+    // the reader can receive the second acknowledgement or read the Commit.
+    let mut input = source
+        .open(CancellationToken::new())
+        .await
+        .map_err(|error| error.source)?;
+    let replay_rows = sqlx::query("INSERT INTO retry_source SELECT generate_series(33, 35)")
+        .execute(&mut admin)
+        .await?
+        .rows_affected();
+    let stored = tokio::sync::Notify::new();
+    let interrupted = PublishFaults {
+        broker: &reader,
+        crash_after_sequence: Some((stale_sequence + rows + 1, &stored)),
+        ..publisher
+    };
+    timeout(WAIT, async {
+        let read = drain(
+            &mut input,
+            &config,
+            &interrupted,
+            &|| false,
+            &async |delay| {
+                sleep(delay).await;
+                false
+            },
+            std::future::pending(),
+        );
+        tokio::select! {
+            () = stored.notified() => Ok(()),
+            outcome = read => {
+                outcome.result.map_err(|error| error.source)?;
+                anyhow::bail!("reader ended before the interruption");
+            }
+        }
+    })
+    .await??;
+    drop(input);
+    timeout(WAIT, async {
+        loop {
+            let inactive: bool = sqlx::query_scalar(
+                "SELECT NOT active FROM pg_replication_slots WHERE slot_name = $1",
+            )
+            .bind(RETRY_CAPTURE)
+            .fetch_one(&mut observer)
+            .await?;
+            if inactive {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("interrupted replication connection remained active")??;
+    let interrupted_commit = commit_position(&stream, stale_sequence + rows + 2).await?;
+    assert!(!commit_confirmed(&mut observer, &interrupted_commit).await?);
+
+    let mut replacement = source
+        .open(CancellationToken::new())
+        .await
+        .map_err(|error| error.source)?;
+    confirm_published_commit(
+        &mut replacement,
+        &config,
+        &reader,
+        &mut observer,
+        &stream,
+        stale_sequence + rows + replay_rows,
+    )
+    .await?;
+    replacement.shutdown().await;
+    let last = reader.last_sequence().await?;
+    assert_eq!(last, stale_sequence + rows + replay_rows);
+    let message = stream.get_raw_message(last).await?;
+    let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+    assert_eq!(event.identity.row_ordinal, replay_rows - 1);
+
+    let subject = name::event_subject(
+        &config.target.org,
+        &config.target.project,
+        &config.target.env,
+        "sequence",
+    );
+    let stale = stale_reader
+        .send(
+            &subject,
+            "stale",
+            &bytes::Bytes::new(),
+            stale_sequence,
+            None,
+        )
+        .await?;
+    assert!(stale_reader.is_sequence_error(&stale_reader.settle(stale).await.unwrap_err()));
+    Ok(())
+}
+
+async fn confirm_published_commit(
+    input: &mut ReplicationSession<'_>,
+    config: &ReaderConfig,
+    publisher: &impl EventPublisher,
+    observer: &mut PgConnection,
+    stream: &jetstream::stream::Stream,
+    last: u64,
+) -> Result<()> {
+    let wal_sender_timeout: i64 = sqlx::query_scalar(
+        "SELECT setting::bigint FROM pg_settings WHERE name = 'wal_sender_timeout'",
+    )
+    .fetch_one(&mut *observer)
+    .await?;
+    // An idle walsender asks for feedback halfway through its timeout.
+    let feedback_wait = Duration::from_millis(wal_sender_timeout.try_into()?) / 2 + WAIT;
+    let stop = CancellationToken::new();
+    let stopping = || stop.is_cancelled();
+    let retry = async |delay| {
+        tokio::select! {
+            () = stop.cancelled() => true,
+            () = sleep(delay) => false,
+        }
+    };
+    let mut read = std::pin::pin!(drain(
+        input,
+        config,
+        publisher,
+        &stopping,
+        &retry,
+        stop.cancelled(),
+    ));
+    let confirmed = async {
+        timeout(WAIT * 2, async {
+            while publisher.last_sequence().await? < last {
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("NATS did not reach the expected stream sequence")??;
+        let commit = commit_position(stream, last).await?;
+        timeout(feedback_wait, async {
+            while !commit_confirmed(observer, &commit).await? {
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("NATS stored the commit but PostgreSQL did not confirm it")?
+    };
+    tokio::select! {
+        result = confirmed => result?,
+        outcome = &mut read => {
+            outcome.result.map_err(|error| error.source)?;
+            anyhow::bail!("reader ended before PostgreSQL confirmed the published commit");
+        }
+    }
+    stop.cancel();
+    timeout(WAIT * 2, read)
+        .await
+        .context("reader did not finish shutdown")?
+        .result
+        .map_err(|error| error.source)
+}
+
+async fn commit_position(stream: &jetstream::stream::Stream, sequence: u64) -> Result<String> {
+    let message = stream.get_raw_message(sequence).await?;
+    let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+    let lsn = event.identity.commit_lsn;
+    Ok(format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF))
+}
+
+async fn commit_confirmed(observer: &mut PgConnection, commit: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT confirmed_flush_lsn > $2::text::pg_lsn
+         FROM pg_replication_slots WHERE slot_name = $1",
+    )
+    .bind(RETRY_CAPTURE)
+    .bind(commit)
+    .fetch_one(observer)
+    .await?)
 }
 
 #[tokio::test]

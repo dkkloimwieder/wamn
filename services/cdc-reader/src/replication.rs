@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use futures_util::future::BoxFuture;
 use pg_walstream::{
-    CancellationToken, ColumnValue, EventStream, EventType, LogicalReplicationStream,
-    RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData, StreamingMode,
+    CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream,
+    RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData,
+    SharedLsnFeedback, StreamingMode,
 };
 use postgres_protocol::escape::escape_identifier;
 use sqlx::{
@@ -20,9 +22,7 @@ use wamn_event::reader::{
 };
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
-use wamn_postgres::{ConnectionInput, database::ConnectionConfig};
-
-use crate::readiness::SessionReadiness;
+use wamn_postgres::ConnectionInput;
 
 const RETENTION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_WARNING_MINIMUM_BYTES: i64 = 256 << 20;
@@ -47,8 +47,11 @@ impl fmt::Debug for ReplicationSource {
 
 impl ReplicationSource {
     /// Wait for the provisioned replication position and prepare its connection.
-    pub async fn prepare(config: &ConnectionConfig, name: String) -> anyhow::Result<Self> {
-        let options = wait_for_replication(config, &name).await?;
+    pub async fn prepare<'a>(
+        input: impl Into<ConnectionInput<'a>>,
+        name: String,
+    ) -> anyhow::Result<Self> {
+        let options = wait_for_replication(input.into(), &name).await?;
         let mut input = options.to_url_lossy();
         // SQLx adds a certificate-file prefix and a statement-cache setting.
         // The replication client expects libpq connection options.
@@ -114,25 +117,34 @@ impl ReplicationSource {
     }
 
     /// Open a session on the existing publication and replication position.
-    pub async fn open<'a>(
-        &'a self,
+    pub async fn open(
+        &self,
         token: CancellationToken,
-        session_open: &'a AtomicBool,
-    ) -> Result<ReplicationSession<'a>, SessionFailure> {
-        open_session(self, token, session_open)
-            .await
-            .map_err(session_failure)
+    ) -> Result<ReplicationSession<'_>, SessionFailure> {
+        open_session(self, token).await
     }
 }
 
 /// An open replication session with its source identity and timeline history.
 pub struct ReplicationSession<'a> {
     source: &'a ReplicationSource,
-    readiness: Option<SessionReadiness<'a>>,
-    stream: EventStream,
+    stream: WalStream,
+    token: CancellationToken,
+    feedback: Arc<SharedLsnFeedback>,
     identity: pg_walstream::ServerIdentity,
     history: Vec<pg_walstream::TimelineSwitch>,
     relations: HashMap<u32, Relation>,
+}
+
+type WalRead = (
+    Box<LogicalReplicationStream>,
+    Result<ChangeEvent, ReplicationError>,
+);
+
+enum WalStream {
+    Ready(Box<LogicalReplicationStream>),
+    Reading(BoxFuture<'static, WalRead>),
+    Closed,
 }
 
 struct Relation {
@@ -172,10 +184,49 @@ impl fmt::Debug for ReplicationSession<'_> {
 }
 
 impl ReplicationSession<'_> {
+    async fn next_event(&mut self) -> Result<ChangeEvent, ReplicationError> {
+        if matches!(self.stream, WalStream::Ready(_)) {
+            let WalStream::Ready(mut stream) =
+                std::mem::replace(&mut self.stream, WalStream::Closed)
+            else {
+                unreachable!();
+            };
+            let token = self.token.clone();
+            // Retain reads that are interrupted by broker replies. Use one
+            // connection per session so every acquisition checks the stop marker.
+            self.stream = WalStream::Reading(Box::pin(async move {
+                let event = stream.next_event(&token).await;
+                (stream, event)
+            }));
+        }
+        let WalStream::Reading(read) = &mut self.stream else {
+            return Err(ReplicationError::Cancelled(
+                "replication session closed".into(),
+            ));
+        };
+        let (stream, event) = read.as_mut().await;
+        self.stream = WalStream::Ready(stream);
+        event
+    }
+
+    /// Drive PostgreSQL feedback without advancing the confirmed position.
+    pub(crate) async fn hold_position(&mut self) {
+        // The stream replies to keepalives with the last flushed and applied
+        // positions. Discard received frames after capture has stopped.
+        while self.next_event().await.is_ok() {
+            tokio::task::consume_budget().await;
+        }
+    }
+
     /// Stop reading and release the replication connection.
     pub async fn shutdown(&mut self) {
-        self.readiness = None;
-        let _ = self.stream.shutdown().await;
+        self.token.cancel();
+        let mut stream = match std::mem::replace(&mut self.stream, WalStream::Closed) {
+            WalStream::Ready(stream) => stream,
+            WalStream::Reading(read) => read.await.0,
+            WalStream::Closed => return,
+        };
+        let _ = stream.stop().await;
     }
 
     fn row(
@@ -210,7 +261,7 @@ impl ReplicationInput for ReplicationSession<'_> {
 
     async fn next_frame(&mut self) -> Result<Option<ReplicationFrame<Self::Row>>, SessionFailure> {
         loop {
-            let event = match self.stream.next_event().await {
+            let event = match self.next_event().await {
                 Ok(event) => event,
                 Err(ReplicationError::Cancelled(_)) => return Ok(None),
                 Err(error) => return Err(session_failure(error)),
@@ -374,12 +425,12 @@ impl ReplicationInput for ReplicationSession<'_> {
     }
 
     fn confirmed_position(&self) -> u64 {
-        self.stream.get_feedback_lsn().0
+        self.feedback.get_feedback_lsn().0
     }
 
     fn confirm(&mut self, position: u64) {
-        self.stream.update_flushed_lsn(position);
-        self.stream.update_applied_lsn(position);
+        self.feedback.update_flushed_lsn(position);
+        self.feedback.update_applied_lsn(position);
         self.source.note_progress();
     }
 }
@@ -562,12 +613,12 @@ fn row_to_map(
 }
 
 async fn wait_for_replication(
-    config: &ConnectionConfig,
+    input: ConnectionInput<'_>,
     name: &str,
 ) -> anyhow::Result<PgConnectOptions> {
     let timeout = Duration::from_secs(120);
     let wait = async {
-        let options = wamn_postgres::connect_options(config).await?;
+        let options = wamn_postgres::connect_options(input).await?;
         let mut client = PgConnection::connect_with(&options).await?;
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
@@ -591,13 +642,12 @@ async fn wait_for_replication(
         .with_context(|| format!("read replication slot {name} during startup"))
 }
 
-async fn open_session<'a>(
-    source: &'a ReplicationSource,
+async fn open_session(
+    source: &ReplicationSource,
     token: CancellationToken,
-    session_open: &'a AtomicBool,
-) -> Result<ReplicationSession<'a>, ReplicationError> {
+) -> Result<ReplicationSession<'_>, SessionFailure> {
     let url = replication_url(&source.replication_url)
-        .map_err(|e| ReplicationError::Config(e.to_string()))?;
+        .map_err(|e| session_failure(ReplicationError::Config(e.to_string())))?;
     let cfg = ReplicationStreamConfig::new(
         source.name.clone(),
         source.name.clone(),
@@ -620,15 +670,33 @@ async fn open_session<'a>(
     // Deliver the `wamn.causation` message that the plugin emits before rows.
     .with_messages(true)
     .with_existing_slot_required(true);
-    let mut stream = LogicalReplicationStream::new(&url, cfg).await?;
+    let mut stream = LogicalReplicationStream::new(&url, cfg)
+        .await
+        .map_err(session_failure)?;
     let identity = *stream.server_identity();
-    let history = stream.timeline_history().await?;
-    // Provisioning alone creates the replication position. Its absence stops capture.
-    stream.start(None).await?;
+    let history = stream.timeline_history().await.map_err(session_failure)?;
+    // Read the position on the connection that will start replication.
+    let confirmed = stream
+        .slot_confirmed_flush_lsn()
+        .await
+        .map_err(session_failure)?
+        .context("replication slot is missing a confirmed position")
+        .map_err(|source| SessionFailure {
+            fate: SessionFate::CaptureGap,
+            source,
+        })?
+        .value();
+    stream
+        .start(Some(confirmed))
+        .await
+        .map_err(session_failure)?;
+    let feedback = Arc::clone(&stream.shared_lsn_feedback);
+    feedback.update_flushed_lsn(confirmed);
     Ok(ReplicationSession {
         source,
-        readiness: Some(SessionReadiness::open(session_open)),
-        stream: stream.into_stream(token),
+        stream: WalStream::Ready(Box::new(stream)),
+        token,
+        feedback,
         identity,
         history,
         relations: HashMap::new(),

@@ -126,10 +126,11 @@ The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
 The single-server NATS fixture calls `render_platform_with` with clustering off.
 This function supplies the fixed Rust values and runs `helm template`.
-`start_nats` gives the container the rendered mounts, arguments and environment of the NATS server.
+`start_nats` gives each container the rendered mounts, arguments and environment of the NATS server.
 The operator Secret holds `operator_include`, the file that identity bootstrap returns.
-The fixture uses one NATS certificate Secret with a new self-signed certificate.
-`Nats::connect_options()` requires TLS and trusts only that certificate.
+The containers share a new self-signed certificate.
+For a cluster, the fixture uses Docker DNS in place of the headless Service named in the NATS routes.
+`Nats::connect_options()` requires TLS and trusts only the test certificate.
 `crates/identity/tests/nats_isolation.rs` holds the NATS isolation tests. Each has the marker `requires: docker, bin:helm`.
 
 The CloudNativePG image has no entrypoint that creates a database.

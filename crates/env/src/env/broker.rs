@@ -97,20 +97,59 @@ async fn ensure_user(
     (secret, entry): (&str, &str),
     purpose: UserPurpose,
 ) -> anyhow::Result<String> {
-    let mut request = SignUser {
+    let stored = read_user(platform, secret, entry).await?;
+    let request = SignUser {
         org: org.clone(),
         env: env.clone(),
         purpose,
         public_key: String::new(),
     };
-    if let Some(creds) = read_user(platform, secret, entry).await? {
-        let inbox = credentials_inbox(&creds)?;
+    let (public_key, replacement) = issue_user(
+        request,
+        stored.as_deref().map(String::as_str),
+        async |request| identity.sign_user(request).await,
+    )
+    .await?;
+    if let Some(creds) = replacement {
+        platform
+            .cluster
+            .client
+            .patch_namespaced_secret_data(
+                &platform.cluster.namespace,
+                secret,
+                entry,
+                creds.as_bytes(),
+            )
+            .await?;
+    }
+    Ok(public_key)
+}
+
+async fn issue_user(
+    mut request: SignUser,
+    stored: Option<&str>,
+    sign: impl AsyncFn(&SignUser) -> anyhow::Result<wamn_identity_protocol::nats::SignedUser>,
+) -> anyhow::Result<(String, Option<Zeroizing<String>>)> {
+    if let Some(creds) = stored {
+        let inbox = credentials_inbox(creds)?;
         let (_, public_key) = inbox
             .rsplit_once('.')
             .context("credentials have no NATS user key")?;
         request.public_key.push_str(public_key);
-        match identity.sign_user(&request).await {
-            Ok(_) => return Ok(request.public_key),
+        match sign(&request).await {
+            Ok(signed) => {
+                let replacement = if matches!(request.purpose, UserPurpose::Cdc { .. }) {
+                    let key = credential_key(creds)?;
+                    anyhow::ensure!(
+                        key.public_key() == request.public_key,
+                        "NATS user key does not match its JWT"
+                    );
+                    Some(credentials(&key, &signed)?)
+                } else {
+                    None
+                };
+                return Ok((request.public_key, replacement));
+            }
             Err(error) if error.downcast_ref::<UserRefusal>() == Some(&UserRefusal::Scope) => {
                 // The previous key stays revoked after reactivation.
             }
@@ -119,14 +158,17 @@ async fn ensure_user(
     }
     let key = nkeys::KeyPair::new_user();
     request.public_key = key.public_key();
-    let signed = identity.sign_user(&request).await?;
-    let creds = credentials(&key, &signed)?;
-    platform
-        .cluster
-        .client
-        .patch_namespaced_secret_data(&platform.cluster.namespace, secret, entry, creds.as_bytes())
-        .await?;
-    Ok(request.public_key)
+    let signed = sign(&request).await?;
+    Ok((request.public_key, Some(credentials(&key, &signed)?)))
+}
+
+fn credential_key(creds: &str) -> anyhow::Result<nkeys::KeyPair> {
+    let seed = creds
+        .lines()
+        .skip_while(|line| line.trim() != "-----BEGIN USER NKEY SEED-----")
+        .nth(1)
+        .context("NATS credentials have no user seed")?;
+    nkeys::KeyPair::from_seed(seed.trim()).context("decode NATS user key")
 }
 
 fn credentials(
@@ -184,4 +226,78 @@ pub(super) async fn job_user(
         })
         .await?;
     credentials(&key, &signed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wamn_identity_protocol::nats::SignedUser;
+
+    #[tokio::test]
+    async fn renewing_cdc_credentials_replaces_the_signed_claim_and_keeps_the_key()
+    -> anyhow::Result<()> {
+        use nkeys::KeyPair;
+        use std::num::NonZeroU32;
+        use wamn_identity::nats::{self, BootstrapKeys, Key, Permissions, SubjectPermission, User};
+
+        let at = |pair| Key { pair, issued_at: 1 };
+        let bootstrap = nats::bootstrap(
+            BootstrapKeys {
+                root: at(KeyPair::new_operator()),
+                system: at(KeyPair::new_account()),
+                platform: at(KeyPair::new_account()),
+                runtime_operator: at(KeyPair::new_user()),
+            },
+            1 << 20,
+            NonZeroU32::MIN,
+        )?;
+        let key = KeyPair::new_user();
+        let public_key = key.public_key();
+        let inbox_prefix = name::nats_user_inbox(&public_key);
+        let sign = |publish| {
+            bootstrap.authority.platform_user(&User {
+                public_key: &public_key,
+                name: "test-reader",
+                permissions: &Permissions {
+                    pub_: SubjectPermission {
+                        allow: publish,
+                        deny: Vec::new(),
+                    },
+                    sub: SubjectPermission {
+                        allow: vec![format!("{inbox_prefix}.>")],
+                        deny: Vec::new(),
+                    },
+                    resp: None,
+                },
+                expires_at: None,
+            })
+        };
+        let old = sign(vec!["events.>".into()])?;
+        let new = sign(vec!["events.>".into(), "$JS.API.STREAM.INFO.test".into()])?;
+        let creds = nats::credentials(&old, &key)?;
+        let (reused, refreshed) = issue_user(
+            SignUser {
+                org: "acme".parse()?,
+                env: "dev".parse()?,
+                purpose: UserPurpose::Cdc {
+                    project: "billing".parse()?,
+                },
+                public_key: String::new(),
+            },
+            Some(creds.as_str()),
+            async |request| {
+                assert_eq!(request.public_key, public_key);
+                Ok(SignedUser {
+                    jwt: new.clone(),
+                    inbox_prefix: inbox_prefix.clone(),
+                })
+            },
+        )
+        .await?;
+        assert_eq!(reused, public_key);
+        let refreshed = refreshed.context("return the new CDC credential for storage")?;
+        assert_eq!(credential_key(&refreshed)?.public_key(), public_key);
+        assert!(refreshed.lines().any(|line| line.trim() == new));
+        Ok(())
+    }
 }

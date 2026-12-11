@@ -264,11 +264,11 @@ Start recovery through authenticated control. This example uses the `fixture` pr
 wamn recover-capture-gap --project fixture --env env.yaml
 ```
 
-The recovery Job records the gap and stops the reader Deployment before it repairs the slot.
+The recovery Job stops the reader Deployment and records the gap before it repairs the slot.
 It creates a failover slot of the same name and records its position.
 If the Job stops before it records that position, run recovery again to finish the same gap.
 The retry keeps an already repaired slot.
-The Job refuses an active slot, a connection or slot for a different database, or a plugin other than `pgoutput`.
+The Job accepts a missing or invalidated slot, or an inactive slot with a recorded publish-order stop. An existing slot must use `pgoutput` in the project database.
 
 The new slot starts at the current WAL position. Changes in the gap produce no events.
 Keep the reader stopped while you resynchronize the affected application data.
@@ -289,19 +289,66 @@ The key contains the org, project, environment, and recovery time (`created_at`)
 | Field | Value |
 | --- | --- |
 | `slot` | Name of the lost slot. |
-| `start_lsn` | The invalidated slot's `confirmed_flush_lsn`. For a missing slot, recovery uses the commit position in the last valid CDC event's `Nats-Msg-Id`. If the stream has no CDC event, this field is null. |
-| `start_at` | Commit time of the last valid CDC event. If the stream has no CDC event, recovery uses the reader registration time. |
-| `reason` | `missing` for a missing slot, or the slot's `invalidation_reason`. If `wal_status` is `lost` and `invalidation_reason` is null, recovery records `wal_status lost`. |
+| `start_lsn` | The slot's `confirmed_flush_lsn`, when available. If the slot is missing after a publish-order stop, this field is null. For other missing slots, recovery uses the last valid CDC message ID when available. |
+| `start_at` | Reader registration time if publish order is unconfirmed. For other gaps, recovery uses the last valid CDC commit time when available. |
+| `reason` | `publish order unconfirmed` when the stop marker blocks a valid slot or remains after the slot disappears. For other lost capture, recovery records `missing`, the invalidation reason, or `wal_status lost`. |
 | `end_lsn` | First position of the new slot. This field stays null until recovery records that position. |
 | `resync_at` | Time that the operator closes the gap. This field stays null while the gap is open. |
 
-Recovery reads the source stream with a NATS JWT from identity. The JWT expires at the Job deadline.
+For ordinary slot loss, the Job reads the source stream with a NATS JWT from identity. The JWT expires at the Job deadline.
 Recovery checks the envelope against its message ID and skips invalid CDC events.
 The reader can advance its confirmed position past the last commit when it has no unacknowledged changes.
 Use `start_at` as the earliest time for the resync, because it can precede the start of the gap.
 
 The reader loads its publication and slot names from its JSON configuration file.
 It has no system database login. Environment provisioning creates its initial slot.
+
+## Recover after a CDC stream sequence error
+
+The reader reports `CDC_CAPTURE_GAP` when it cannot establish publish order.
+It records `wamn.dev/capture-stopped` on the reader's state ConfigMap.
+A replacement reader waits for recovery when it finds that annotation.
+An ordinary restart resumes from the position that PostgreSQL confirmed.
+
+Collect the reader logs before you scale the Deployment to zero.
+Record the slot's `confirmed_flush_lsn` and the ConfigMap's `wamn.dev/capture-stopped` annotation.
+Record the expected and observed stream sequences if the reader logged them.
+
+Inspect the stream from the NATS pod with your authorized platform Kubernetes access.
+Set `nats_pod` to a NATS pod in the `platform` namespace.
+Set `org`, `env`, and `project` to the affected deployment's IDs.
+The NATS loopback monitor returns the stream's sequence range and message count without a NATS credential.
+
+```bash
+stream="EVT_${#org}_${org}_${#env}_${env}_${#project}_${project}"
+kubectl -n platform exec "$nats_pod" -c nats -- wget -qO- \
+  'http://127.0.0.1:8222/jsz?accounts=true&streams=true&stream-leader-only=true&limit=2147483647' |
+  jq -e --arg stream "$stream" '
+    .account_details[]?.stream_detail[]? | select(.name == $stream) |
+    .state | {first_seq, last_seq, messages}'
+```
+
+If the command returns no stream, try the other NATS members to locate the stream leader.
+Compare the reported range with the reader logs and the application's resync records.
+For a valid slot, get the owner's approval before you run `wamn recover-capture-gap`.
+The command reads the stop marker and slot again after the reader stops.
+It records the recovery start before it replaces the slot.
+Resynchronize from the recorded position or an earlier known good point.
+If the position is null, resynchronize from the recorded reader registration time.
+Close the gap after resynchronization. Control restarts the reader.
+
+JetStream retains duplicate message IDs for 120 seconds after each publish.
+The reader allows 256 unacknowledged events across transactions to bound memory.
+At 10,320 to 14,700 events per second, 256 events represent 17 to 25 milliseconds of traffic.
+After restart, the reader checks up to 256 replayed IDs at once and confirms each transaction in order.
+If JetStream cannot find an ID in the known replayed range, the reader records a capture gap and holds its confirmed position.
+During shutdown, the reader waits up to 15 seconds for the open commit and outstanding acknowledgements.
+During an outage, the reader keeps retrying while it can establish safe publish order.
+The reader receives only committed transactions, and publishing one for more than 120 seconds can let its first message IDs expire before replay.
+An outage can also delay replay past the duplicate window.
+
+Count `CDC_PUBLISH_DUPLICATE_IN_PROCESS` entries in the reader log to measure NATS error 10158.
+The reader allows five retries for that error. For consecutive replies from the first attempt, the waits total 15.5 seconds, plus NATS request time.
 
 ## Remove the recovery Cluster
 

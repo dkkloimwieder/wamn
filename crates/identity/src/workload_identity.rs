@@ -127,7 +127,13 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
         UserPurpose::WorkflowNative => ("workflow-native".into(), workload()),
         UserPurpose::Cdc { project } => (
             format!("cdc-{project}"),
-            vec![name::stream_subjects(&request.org, project, &request.env)],
+            vec![
+                name::stream_subjects(&request.org, project, &request.env),
+                format!(
+                    "$JS.API.STREAM.INFO.{}",
+                    name::stream_name(&request.org, project, &request.env)
+                ),
+            ],
         ),
         UserPurpose::Recovery { project } => {
             let stream = name::stream_name(&request.org, project, &request.env);
@@ -253,6 +259,26 @@ mod tests {
         request.purpose = UserPurpose::StreamAdmin;
         assert!(user_allowed(&mapping, worker, &request, false));
         assert!(!user_allowed(&mapping, &project_account, &request, false));
+    }
+
+    #[test]
+    fn cdc_permissions_allow_only_project_event_publish_stream_info_and_own_replies() {
+        let mapping = mapping();
+        let project = "billing".parse().unwrap();
+        let subjects = name::stream_subjects(&mapping.org, &project, &mapping.env);
+        let stream = name::stream_name(&mapping.org, &project, &mapping.env);
+        let request = SignUser {
+            org: mapping.org,
+            env: mapping.env,
+            purpose: UserPurpose::Cdc { project },
+            public_key: String::new(),
+        };
+        let (_, permissions) = env_permissions(&request, "_INBOX_cdc-test");
+        assert_eq!(
+            permissions.pub_.allow,
+            [subjects, format!("$JS.API.STREAM.INFO.{stream}")]
+        );
+        assert_eq!(permissions.sub.allow, ["_INBOX_cdc-test.>"]);
     }
 
     #[test]

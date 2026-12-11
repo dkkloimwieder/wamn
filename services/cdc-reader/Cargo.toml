@@ -30,10 +30,15 @@ rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 # The event records and source identity contract.
 wamn-event = { workspace = true }
 wamn-registry.workspace = true
+wamn-kubernetes.workspace = true
+wamn-kubernetes-client.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+kube.workspace = true
+wamn-test-infrastructure.workspace = true
 
 [lints]
 workspace = true

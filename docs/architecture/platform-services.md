@@ -356,7 +356,13 @@ The account contains all the environment's project streams. Accounts exchange no
 
 The environment boundary chart owns the shared host Secrets and one CDC Secret for the environment.
 The worker writes each project's credential to `<project>.creds` before it starts the reader. Each reader mounts its project's key as `user.creds`.
+During environment apply, the worker stores the latest signed CDC JWT with the existing key before it applies the project chart.
 A CDC credential can publish to its own project's event subjects.
+It can read stream information through `$JS.API.STREAM.INFO.<its-project-stream>`.
+The reader uses the last sequence from that reply to set the expected sequence on each publish.
+If the previous publish is unacknowledged, the reader also supplies its message ID. NATS checks that ID when it applies the new publish.
+In Kubernetes, the reader ServiceAccount can read and patch its own capture state ConfigMap.
+The reader writes a stop marker there when it cannot establish publish order.
 Stream administration and recovery Jobs keep their keys and credentials in memory.
 Identity limits each Job JWT to the verified Job deadline.
 A recovery JWT grants stream information and message reads for the Job's project.

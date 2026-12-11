@@ -51,6 +51,10 @@ rules:
     resources: [roles, rolebindings]
     resourceNames: [{{ $name | quote }}]
     verbs: [get, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    resourceNames: [{{ $operation.capture | quote }}]
+    verbs: [get, create, patch, delete]
   {{- with $.Values.controlLogin }}
   - apiGroups: [""]
     resources: [secrets]
@@ -117,7 +121,7 @@ rules:
     verbs: [list, watch]
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: {{ list $operation.capture (printf "%s-settings" $host) (printf "%s-host-config" $hostDeployment) | toJson }}
+    resourceNames: {{ list $operation.capture $operation.captureState (printf "%s-settings" $host) (printf "%s-host-config" $hostDeployment) | toJson }}
     verbs: [get, create, patch, delete]
   - apiGroups: [""]
     resources: [serviceaccounts]

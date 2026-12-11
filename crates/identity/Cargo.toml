@@ -31,10 +31,15 @@ wamn-role.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 futures-util.workspace = true
 async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio-util.workspace = true
+wamn-broker.workspace = true
+wamn-cdc-reader = { path = "../../services/cdc-reader" }
+wamn-event.workspace = true
 wamn-key.workspace = true
 wamn-test-infrastructure.workspace = true
 

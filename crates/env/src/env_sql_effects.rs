@@ -39,7 +39,7 @@ use crate::{
         capture_gap::ClosedCaptureGap,
         database::{
             CaptureStatus, ConnectionBinding, IntegrationBinding, MISSING_CAPTURE_REASON,
-            PendingCaptureGap,
+            PUBLISH_ORDER_CAPTURE_REASON, PendingCaptureGap,
         },
         document::EnvDocument,
         drain::UnfinishedRun,
@@ -1016,8 +1016,8 @@ pub(crate) async fn inspect_capture(
     url: &str,
     database: &str,
     replication_name: &str,
-    triple: &Triple,
     pending: Option<PendingCaptureGap>,
+    publish_stopped: bool,
 ) -> anyhow::Result<(CaptureStatus, Client)> {
     let mut admin = wamn_postgres::connect(url)
         .await
@@ -1033,14 +1033,17 @@ pub(crate) async fn inspect_capture(
     );
     let state = sqlx::query(
         "SELECT active, confirmed_flush_lsn::text, wal_status::text, \
-                    invalidation_reason::text, database::text, plugin::text, failover \
+                    invalidation_reason::text, database::text, plugin::text, failover, \
+                    confirmed_flush_lsn > $2::text::pg_lsn \
              FROM pg_replication_slots WHERE slot_name = $1",
     )
     .bind(replication_name)
+    .bind(pending.as_ref().and_then(|gap| gap.start_lsn.as_deref()))
     .fetch_optional(&mut admin)
     .await
     .context("read the slot")?;
     let (reason, confirmed) = match state {
+        None if publish_stopped => (PUBLISH_ORDER_CAPTURE_REASON.to_owned(), None),
         None => (MISSING_CAPTURE_REASON.to_owned(), None),
         Some(row) => {
             ensure!(
@@ -1056,21 +1059,27 @@ pub(crate) async fn inspect_capture(
                 bail!("slot {replication_name} is active: a reader still streams from it");
             }
             if invalidation.is_none() && wal_status.as_deref() != Some("lost") {
-                let gap = pending.with_context(|| {
-                    format!("slot {replication_name} is healthy: {triple} has no capture gap")
-                })?;
                 ensure!(
                     row.get::<bool, _>(6),
                     "slot {replication_name} does not have failover enabled"
                 );
-                let end_lsn = confirmed.context("read the repaired slot position")?;
-                return Ok((
-                    CaptureStatus::PendingGap {
-                        gap,
-                        repaired_position: Some(end_lsn),
+                let position = confirmed.context("read the slot position")?;
+                let status = match pending {
+                    Some(gap) => {
+                        let original_position = gap.reason == PUBLISH_ORDER_CAPTURE_REASON
+                            && row.get::<Option<bool>, _>(7) == Some(false);
+                        CaptureStatus::PendingGap {
+                            gap,
+                            repaired_position: (!original_position).then_some(position),
+                        }
+                    }
+                    None if publish_stopped => CaptureStatus::NewGap {
+                        reason: PUBLISH_ORDER_CAPTURE_REASON.to_owned(),
+                        confirmed: Some(position),
                     },
-                    admin,
-                ));
+                    None => CaptureStatus::Healthy,
+                };
+                return Ok((status, admin));
             }
             (
                 invalidation.unwrap_or_else(|| "wal_status lost".to_owned()),
@@ -1099,7 +1108,7 @@ pub(crate) async fn repair_capture(
     .execute(&mut *admin)
     .await
     .map(drop)
-    .context("drop the lost slot")?;
+    .context("drop the recorded capture position")?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         crate::capture_sql::create_failover_capture_sql(replication_name),
     ))

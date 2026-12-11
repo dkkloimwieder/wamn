@@ -1,11 +1,14 @@
 //! JetStream publishing for the change reader.
 
 use anyhow::Context as _;
-use async_nats::header::{HeaderMap, NATS_EXPECTED_STREAM, NATS_MESSAGE_ID};
+use async_nats::header::{
+    HeaderMap, NATS_EXPECTED_LAST_MESSAGE_ID, NATS_EXPECTED_LAST_SEQUENCE, NATS_EXPECTED_STREAM,
+    NATS_MESSAGE_ID,
+};
 use async_nats::jetstream;
 use async_nats::jetstream::context::{PublishError, PublishErrorKind};
 use bytes::Bytes;
-use wamn_event::reader::EventPublisher;
+use wamn_event::reader::{EventPublisher, Published};
 
 /// Publish captured rows to an expected JetStream stream.
 #[derive(Debug)]
@@ -29,15 +32,9 @@ impl JetStreamPublisher {
 impl EventPublisher for JetStreamPublisher {
     type Ack = jetstream::context::PublishAckFuture;
 
-    fn payload_limit(&self, id: &str) -> usize {
-        // HPUB counts the protocol header block as part of max_payload.
-        let headers = b"NATS/1.0\r\n\r\n".len()
-            + AsRef::<str>::as_ref(&NATS_MESSAGE_ID).len()
-            + AsRef::<str>::as_ref(&NATS_EXPECTED_STREAM).len()
-            + 2 * b": \r\n".len()
-            + id.len()
-            + self.stream.len();
-        self.max_payload.saturating_sub(headers)
+    fn payload_limit(&self, id: &str, expected_last: u64, previous_id: Option<&str>) -> usize {
+        self.max_payload
+            .saturating_sub(header_size(&self.stream, id, expected_last, previous_id))
     }
 
     fn is_payload_error(&self, error: &anyhow::Error) -> bool {
@@ -45,26 +42,102 @@ impl EventPublisher for JetStreamPublisher {
             source
                 .downcast_ref::<PublishError>()
                 .is_some_and(|error| error.kind() == PublishErrorKind::MaxPayloadExceeded)
-                || source
-                    .downcast_ref::<jetstream::Error>()
-                    .is_some_and(|error| {
-                        error.error_code() == jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM
-                    })
-        })
+        }) || has_error_code(error, jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
     }
 
-    async fn send(&self, subject: &str, id: &str, payload: &Bytes) -> anyhow::Result<Self::Ack> {
+    fn is_sequence_error(&self, error: &anyhow::Error) -> bool {
+        has_error_code(error, jetstream::ErrorCode::STREAM_WRONG_LAST_SEQUENCE)
+    }
+
+    fn is_predecessor_error(&self, error: &anyhow::Error) -> bool {
+        has_error_code(error, jetstream::ErrorCode::STREAM_WRONG_LAST_MESSAGE_ID)
+    }
+
+    fn is_duplicate_in_process(&self, error: &anyhow::Error) -> bool {
+        has_error_code(
+            error,
+            jetstream::ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT,
+        )
+    }
+
+    async fn last_sequence(&self) -> anyhow::Result<u64> {
+        let stream = self
+            .js
+            .get_stream(&self.stream)
+            .await
+            .context("stream info")?;
+        Ok(stream.cached_info().state.last_sequence)
+    }
+
+    async fn send(
+        &self,
+        subject: &str,
+        id: &str,
+        payload: &Bytes,
+        expected_last: u64,
+        previous_id: Option<&str>,
+    ) -> anyhow::Result<Self::Ack> {
         let mut headers = HeaderMap::new();
         headers.insert(NATS_MESSAGE_ID, id);
         headers.insert(NATS_EXPECTED_STREAM, self.stream.as_str());
+        headers.insert(NATS_EXPECTED_LAST_SEQUENCE, expected_last.to_string());
+        // A clustered proposal can pass its sequence check before the
+        // previous publish reaches storage. This check runs at apply time.
+        if let Some(previous_id) = previous_id {
+            headers.insert(NATS_EXPECTED_LAST_MESSAGE_ID, previous_id);
+        }
         self.js
             .publish_with_headers(subject.to_owned(), headers, payload.clone())
             .await
             .context("publish")
     }
 
-    async fn settle(&self, ack: Self::Ack) -> anyhow::Result<bool> {
+    async fn settle(&self, ack: Self::Ack) -> anyhow::Result<Published> {
         let ack = ack.await.context("ack")?;
-        Ok(ack.duplicate)
+        Ok(Published {
+            sequence: ack.sequence,
+            duplicate: ack.duplicate,
+        })
+    }
+}
+
+fn has_error_code(error: &anyhow::Error, code: jetstream::ErrorCode) -> bool {
+    error.chain().any(|source| {
+        source
+            .downcast_ref::<jetstream::Error>()
+            .is_some_and(|error| error.error_code() == code)
+    })
+}
+
+// HPUB counts the protocol header block as part of max_payload.
+fn header_size(stream: &str, id: &str, expected_last: u64, previous_id: Option<&str>) -> usize {
+    let headers = b"NATS/1.0\r\n\r\n".len()
+        + AsRef::<str>::as_ref(&NATS_MESSAGE_ID).len()
+        + AsRef::<str>::as_ref(&NATS_EXPECTED_STREAM).len()
+        + AsRef::<str>::as_ref(&NATS_EXPECTED_LAST_SEQUENCE).len()
+        + 3 * b": \r\n".len()
+        + expected_last.checked_ilog10().unwrap_or(0) as usize
+        + 1
+        + id.len()
+        + stream.len();
+    let previous_header = previous_id.map_or(0, |id| {
+        AsRef::<str>::as_ref(&NATS_EXPECTED_LAST_MESSAGE_ID).len() + b": \r\n".len() + id.len()
+    });
+    headers + previous_header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header_size;
+
+    #[test]
+    fn payload_budget_includes_the_decimal_sequence_and_optional_predecessor() {
+        let small = b"NATS/1.0\r\nNats-Msg-Id: id\r\nNats-Expected-Stream: CDC\r\nNats-Expected-Last-Sequence: 0\r\n\r\n";
+        assert_eq!(header_size("CDC", "id", 0, None), small.len());
+        let large = b"NATS/1.0\r\nNats-Msg-Id: id\r\nNats-Expected-Stream: CDC\r\nNats-Expected-Last-Sequence: 18446744073709551615\r\nNats-Expected-Last-Msg-Id: previous\r\n\r\n";
+        assert_eq!(
+            header_size("CDC", "id", u64::MAX, Some("previous")),
+            large.len()
+        );
     }
 }

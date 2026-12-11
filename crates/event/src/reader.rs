@@ -2,12 +2,14 @@
 //! A transaction advances only after every broker acknowledgement settles.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
-use std::ops::ControlFlow;
+use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
+use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use wamn_package::{PackageName, manifest::CONTROL_OWNED_RELATION_TABLES};
 use wamn_registry::Triple;
 
@@ -17,6 +19,9 @@ use crate::{
 
 /// The changes captured by every CDC publication.
 pub const CDC_PUBLISH: &str = "insert, update, delete";
+
+/// How long JetStream retains CDC message IDs for deduplication.
+pub const CDC_DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
 /// The event target and publish stall threshold for one reader.
 #[derive(Debug)]
@@ -47,6 +52,40 @@ impl SessionFailure {
             fate: SessionFate::Reopen,
             source,
         }
+    }
+
+    /// Stop capture when the reader cannot establish safe publish order.
+    pub fn publish_order_gap(source: anyhow::Error) -> Self {
+        Self {
+            fate: SessionFate::CaptureGap,
+            source: PublishOrderError { source }.into(),
+        }
+    }
+
+    /// Whether retrying this session could publish past a gap in stream order.
+    pub fn is_publish_order_gap(&self) -> bool {
+        self.source.is::<PublishOrderError>()
+    }
+}
+
+#[derive(Debug)]
+struct PublishOrderError {
+    source: anyhow::Error,
+}
+
+impl fmt::Display for PublishOrderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "CDC stream order could not be confirmed: {}",
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PublishOrderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
     }
 }
 
@@ -134,15 +173,34 @@ pub trait ReplicationInput {
     fn confirm(&mut self, position: u64);
 }
 
+/// The broker's position and duplicate status for one published event.
+#[derive(Debug)]
+pub struct Published {
+    pub sequence: u64,
+    pub duplicate: bool,
+}
+
 /// Send events and settle their broker acknowledgements separately.
-pub trait EventPublisher {
+pub trait EventPublisher: Sync {
     type Ack: Send;
 
     /// Maximum encoded body size after allowing for this message's headers.
-    fn payload_limit(&self, id: &str) -> usize;
+    fn payload_limit(&self, id: &str, expected_last: u64, previous_id: Option<&str>) -> usize;
 
     /// Whether the broker refused the size of this message.
     fn is_payload_error(&self, error: &anyhow::Error) -> bool;
+
+    /// Whether the broker refused the expected stream sequence.
+    fn is_sequence_error(&self, error: &anyhow::Error) -> bool;
+
+    /// Whether a duplicate-only publish was refused because the message ID was absent.
+    fn is_predecessor_error(&self, error: &anyhow::Error) -> bool;
+
+    /// Whether the broker is still processing the same message ID.
+    fn is_duplicate_in_process(&self, error: &anyhow::Error) -> bool;
+
+    /// Read the last sequence reported by the stream.
+    fn last_sequence(&self) -> impl Future<Output = anyhow::Result<u64>> + Send;
 
     /// Submit one message without waiting for its server acknowledgement.
     fn send(
@@ -150,10 +208,12 @@ pub trait EventPublisher {
         subject: &str,
         id: &str,
         payload: &Bytes,
+        expected_last: u64,
+        previous_id: Option<&str>,
     ) -> impl Future<Output = anyhow::Result<Self::Ack>> + Send;
 
-    /// Settle one acknowledgement. True means the message was a duplicate.
-    fn settle(&self, ack: Self::Ack) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// Settle one acknowledgement.
+    fn settle(&self, ack: Self::Ack) -> impl Future<Output = anyhow::Result<Published>> + Send;
 }
 
 fn merge_relation_counts(committed: &mut BTreeMap<String, u64>, pending: BTreeMap<String, u64>) {
@@ -181,19 +241,17 @@ fn parse_causation(flags: u8, prefix: &str, content: &[u8]) -> Option<Causation>
 /// A received TRUNCATE is reported and skipped.
 const TRUNCATE_INCIDENT_EVENT: &str = "CDC_TRUNCATE_RECEIVED";
 
-/// Metadata and the current publish batch for one committed transaction.
+/// Metadata for one transaction in the replication stream.
 ///
 /// PostgreSQL sends the commit position in `Begin` and the plugin emits
-/// causation before any captured row. The reader confirms progress at
-/// `Commit`, after the broker settles every batch.
-struct Txn<Ack> {
+/// causation before any captured row.
+struct Txn {
     txid: u32,
     commit_ts: chrono::DateTime<chrono::Utc>,
     commit_lsn: u64,
     system_id: u64,
     timeline: u32,
     causation: Option<Causation>,
-    publish: PublishState<Ack>,
     next_ordinal: u64,
     excluded_by_relation: BTreeMap<String, u64>,
 }
@@ -204,6 +262,7 @@ struct DrainSummary {
     commits: u64,
     published: u64,
     deduped: u64,
+    duplicate_in_process: u64,
     /// TRUNCATE frames received this session. The declared publication carries
     /// none, so any count above zero is an operational incident.
     truncates: u64,
@@ -216,6 +275,7 @@ fn log_drain_summary(summary: &DrainSummary, ending: &str) {
         commits = summary.commits,
         events_published = summary.published,
         deduped = summary.deduped,
+        duplicate_in_process = summary.duplicate_in_process,
         truncates = summary.truncates,
         excluded_by_relation = ?summary.excluded_by_relation,
         ending,
@@ -227,10 +287,12 @@ fn log_drain_summary(summary: &DrainSummary, ending: &str) {
 #[derive(Debug)]
 pub struct DrainOutcome {
     pub commits: u64,
+    /// NATS replies that reported the message ID was already in process.
+    pub duplicate_in_process: u64,
     pub result: Result<(), SessionFailure>,
 }
 
-/// Drain a session, settling every acknowledgement before confirming a commit.
+/// Drain a session and confirm commits in order as their publishes settle.
 /// The caller supplies the stop check and the interruptible retry timer.
 pub async fn drain(
     input: &mut impl ReplicationInput,
@@ -238,17 +300,39 @@ pub async fn drain(
     publisher: &impl EventPublisher,
     is_stopping: &impl Fn() -> bool,
     wait_to_retry: &impl AsyncFn(Duration) -> bool,
+    wait_for_stop: impl Future<Output = ()>,
 ) -> DrainOutcome {
     let mut summary = DrainSummary::default();
+    let mut publish = PublishState::new();
+    let mut retry = Retry {
+        is_stopping,
+        wait: wait_to_retry,
+        stall_threshold: args.stall_threshold,
+        shutdown_deadline: None,
+    };
     let result = drain_frames(
         input,
         args,
         publisher,
-        is_stopping,
-        wait_to_retry,
+        &mut retry,
+        wait_for_stop,
         &mut summary,
+        &mut publish,
     )
     .await;
+    let result = match result {
+        Ok(()) => Ok(()),
+        Err(error) => inspect_shutdown_replies(
+            publisher,
+            &mut publish.pending,
+            &mut summary.duplicate_in_process,
+            retry
+                .shutdown_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT),
+        )
+        .await
+        .and(Err(error)),
+    };
     log_drain_summary(
         &summary,
         if result.is_ok() {
@@ -259,28 +343,124 @@ pub async fn drain(
     );
     DrainOutcome {
         commits: summary.commits,
+        duplicate_in_process: summary.duplicate_in_process,
         result,
     }
 }
 
-async fn drain_frames<I: ReplicationInput>(
+async fn drain_frames<'a, I: ReplicationInput>(
     input: &mut I,
     args: &ReaderConfig,
-    publisher: &impl EventPublisher,
-    is_stopping: &impl Fn() -> bool,
-    wait_to_retry: &impl AsyncFn(Duration) -> bool,
+    publisher: &'a impl EventPublisher,
+    retry: &mut Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
+    wait_for_stop: impl Future<Output = ()>,
     summary: &mut DrainSummary,
+    publish: &mut PublishState<'a>,
 ) -> Result<(), SessionFailure> {
     let mut txn = None;
+    let mut wait_for_stop = std::pin::pin!(wait_for_stop);
     // OIDs survive renames, so a resolution stays correct for this session.
     let mut relation_classifications: HashMap<u32, RelationClassification> = HashMap::new();
-    while let Some(frame) = input.next_frame().await? {
+    let mut last_begin_lsn = None;
+    let mut keepalive = None;
+    loop {
+        if retry.shutdown_deadline.is_none() && (retry.is_stopping)() {
+            retry.shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
+        }
+        if let Some(wal_end) = keepalive
+            && publish.pending.is_empty()
+        {
+            if retry.shutdown_deadline.is_none()
+                && txn.is_none()
+                && wal_end > input.confirmed_position()
+            {
+                input.confirm(wal_end);
+            }
+            keepalive = None;
+        }
+        let frame = if let Some(until) = retry.shutdown_deadline {
+            if txn.is_none() && publish.pending.is_empty() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(until) => {
+                    return inspect_shutdown_replies(
+                        publisher,
+                        &mut publish.pending,
+                        &mut summary.duplicate_in_process,
+                        until,
+                    ).await;
+                },
+                frame = input.next_frame(), if txn.is_some() => frame,
+                received = next_reply(&mut publish.pending), if !publish.pending.is_empty() => {
+                    let message = publish.pending.pop_front().expect("reply has a message");
+                    let checked = check_original_reply(
+                        publisher, &received, message.expected, &mut summary.duplicate_in_process,
+                    );
+                    match (checked, received) {
+                        (Ok(()), Ok(ack)) => publish.acknowledge(input, summary, &message.msg, &ack),
+                        (checked, received) => {
+                            checked?;
+                            if let Err(error) = received
+                                && publisher.is_payload_error(&error)
+                            {
+                                return Err(payload_refusal(&message.msg, error));
+                            }
+                            return inspect_shutdown_replies(
+                                publisher, &mut publish.pending, &mut summary.duplicate_in_process, until,
+                            ).await;
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut wait_for_stop => {
+                    retry.shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
+                    continue;
+                }
+                frame = input.next_frame(), if publish.can_read() && keepalive.is_none() => frame,
+                received = next_reply(&mut publish.pending), if !publish.pending.is_empty() => {
+                    if settle_pending(publisher, publish, input, retry, summary, received).await? {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        let Some(frame) = frame? else {
+            txn = None;
+            retry
+                .shutdown_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
+            continue;
+        };
+        if (retry.shutdown_deadline.is_some() || (retry.is_stopping)())
+            && !matches!(
+                frame,
+                ReplicationFrame::Commit { .. } | ReplicationFrame::Keepalive { .. }
+            )
+        {
+            // An unread row belongs to the next session. Only finish a commit
+            // whose rows were already submitted.
+            txn = None;
+            continue;
+        }
         let (op, old, new, schema, table, relation_oid, replica_key, unavailable) = match frame {
             ReplicationFrame::Begin {
                 txid,
                 commit_ts,
                 commit_lsn,
             } => {
+                if txn.is_some() || last_begin_lsn.is_some_and(|previous| commit_lsn <= previous) {
+                    return Err(SessionFailure::reopen(anyhow::anyhow!(
+                        "CDC stream repeated or interrupted a transaction"
+                    )));
+                }
+                last_begin_lsn = Some(commit_lsn);
                 let (system_id, timeline) = input.origin(commit_lsn);
                 txn = Some(Txn {
                     txid,
@@ -289,16 +469,6 @@ async fn drain_frames<I: ReplicationInput>(
                     system_id,
                     timeline,
                     causation: None,
-                    publish: PublishState {
-                        messages: Vec::new(),
-                        acks: Vec::new(),
-                        tally: PublishTally::default(),
-                        first_failure: None,
-                        retries: 0,
-                        retry_delay: Duration::from_millis(500),
-                        batch_stalled: false,
-                        settled_stall_time: None,
-                    },
                     next_ordinal: 0,
                     excluded_by_relation: BTreeMap::new(),
                 });
@@ -318,20 +488,8 @@ async fn drain_frames<I: ReplicationInput>(
                         "Protocol parsing error: Begin and Commit disagree on the commit position"
                     )));
                 }
-                if commit_transaction(
-                    input,
-                    args,
-                    publisher,
-                    transaction,
-                    end_lsn,
-                    (is_stopping, wait_to_retry),
-                    summary,
-                )
-                .await?
-                .is_break()
-                {
-                    return Ok(());
-                }
+                publish.queue_commit(end_lsn, transaction);
+                publish.confirm_commits(input, summary);
                 continue;
             }
             ReplicationFrame::Message {
@@ -390,11 +548,8 @@ async fn drain_frames<I: ReplicationInput>(
                 );
                 continue;
             }
-            // With no transaction open, all earlier changes are acknowledged.
             ReplicationFrame::Keepalive { wal_end } => {
-                if txn.is_none() && wal_end > input.confirmed_position() {
-                    input.confirm(wal_end);
-                }
+                keepalive = Some(wal_end);
                 continue;
             }
         };
@@ -421,6 +576,38 @@ async fn drain_frames<I: ReplicationInput>(
                 package_id,
                 entity_id,
             } => {
+                let identity = CdcIdentity {
+                    system_id: frame.system_id,
+                    timeline: frame.timeline,
+                    commit_lsn: frame.commit_lsn,
+                    row_ordinal: ordinal,
+                };
+                let subject = subject(
+                    &args.target.org,
+                    &args.target.project,
+                    &args.target.env,
+                    entity_id,
+                    op,
+                );
+                let id = msg_id(&args.target.project, &args.target.env, &identity);
+                if let Some(tail) = publish.replay_tail {
+                    if (retry.is_stopping)() {
+                        txn = None;
+                        continue;
+                    }
+                    let expected = ExpectedAck {
+                        last: publish.next_expected_last(),
+                        order: AckOrder::ReplayThrough(tail),
+                    };
+                    let message = PreparedMsg {
+                        subject,
+                        id,
+                        payload: Bytes::new(),
+                    };
+                    let sent = send_duplicate_probe(publisher, &message, tail).await;
+                    publish.queue_publish(publisher, message, expected, sent);
+                    continue;
+                }
                 let envelope = Envelope {
                     op,
                     old: old.map(|row| I::decode_row(&row)).transpose()?,
@@ -429,48 +616,99 @@ async fn drain_frames<I: ReplicationInput>(
                     package_id: package_id.clone(),
                     entity: entity_id.clone(),
                     table: table.to_string(),
-                    identity: CdcIdentity {
-                        system_id: frame.system_id,
-                        timeline: frame.timeline,
-                        commit_lsn: frame.commit_lsn,
-                        row_ordinal: ordinal,
-                    },
+                    identity,
                     txid: frame.txid,
                     commit_ts: frame.commit_ts,
                     causation: frame.causation.clone(),
                 };
-                let subject = subject(
-                    &args.target.org,
-                    &args.target.project,
-                    &args.target.env,
-                    &envelope.entity,
-                    op,
-                );
-                let id = msg_id(&args.target.project, &args.target.env, &envelope.identity);
-                let limit = publisher.payload_limit(&id);
-                let message = prepare_message(
-                    input,
-                    relation_oid,
-                    envelope,
-                    subject,
-                    id,
-                    limit,
-                    &replica_key,
-                )
-                .await?;
-                if publish_rows(
-                    publisher,
-                    is_stopping,
-                    wait_to_retry,
-                    &mut frame.publish,
-                    Some(message),
-                    args.stall_threshold,
-                )
-                .await?
-                .is_break()
-                {
-                    return Ok(());
+                let event = SourceEvent::Cdc(envelope);
+                let mut message = PreparedMsg::new(&event, subject, id)?;
+                let first_publish = publish.sequence.is_none();
+                if first_publish {
+                    publish.sequence = initial_sequence(publisher, retry, &message).await;
+                    if publish.sequence.is_none() {
+                        return Ok(());
+                    }
                 }
+                let (expected_last, limit) = loop {
+                    let expected_last = publish.next_expected_last();
+                    let previous_id = publish
+                        .pending
+                        .back()
+                        .map(|pending| pending.msg.id.as_str());
+                    let limit = publisher.payload_limit(&message.id, expected_last, previous_id);
+                    if message.payload.len() <= limit || previous_id.is_none() {
+                        break (expected_last, limit);
+                    }
+                    // Settle the predecessors before making an irreversible size decision.
+                    let received = next_reply(&mut publish.pending).await;
+                    if !settle_pending(publisher, publish, input, retry, summary, received).await? {
+                        return Ok(());
+                    }
+                };
+                let size_refusal = if message.payload.len() > limit {
+                    match trim_message(
+                        input,
+                        relation_oid,
+                        event,
+                        &mut message,
+                        limit,
+                        &replica_key,
+                    )
+                    .await
+                    {
+                        Ok(()) => None,
+                        Err(error) if error.fate == SessionFate::Fatal => Some(error),
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                if first_publish && expected_last != 0 {
+                    if (retry.is_stopping)() {
+                        return Ok(());
+                    }
+                    let order = if size_refusal.is_some() {
+                        AckOrder::ProbeReplayStart
+                    } else {
+                        AckOrder::FindReplayStart
+                    };
+                    match find_replay_start(
+                        publisher, publish, input, retry, &message, summary, order,
+                    )
+                    .await?
+                    {
+                        Settlement::Acknowledged(_) => continue,
+                        Settlement::Stopped => return Ok(()),
+                        Settlement::Absent => {}
+                    }
+                }
+                if let Some(error) = size_refusal {
+                    return Err(error);
+                }
+                if (retry.is_stopping)() {
+                    txn = None;
+                    continue;
+                }
+                let sent = send(
+                    publisher,
+                    &message,
+                    expected_last,
+                    publish
+                        .pending
+                        .back()
+                        .map(|pending| pending.msg.id.as_str()),
+                )
+                .await;
+                publish.queue_publish(
+                    publisher,
+                    message,
+                    ExpectedAck {
+                        last: expected_last,
+                        order: AckOrder::Next,
+                    },
+                    sent,
+                );
             }
             RelationClassification::Excluded {
                 package_id,
@@ -481,54 +719,6 @@ async fn drain_frames<I: ReplicationInput>(
             }
         }
     }
-    Ok(())
-}
-
-async fn commit_transaction<P: EventPublisher>(
-    input: &mut impl ReplicationInput,
-    args: &ReaderConfig,
-    publisher: &P,
-    mut txn: Txn<P::Ack>,
-    end_lsn: u64,
-    (is_stopping, wait_to_retry): (&impl Fn() -> bool, &impl AsyncFn(Duration) -> bool),
-    summary: &mut DrainSummary,
-) -> Result<ControlFlow<()>, SessionFailure> {
-    if publish_rows(
-        publisher,
-        is_stopping,
-        wait_to_retry,
-        &mut txn.publish,
-        None,
-        args.stall_threshold,
-    )
-    .await?
-    .is_break()
-    {
-        return Ok(ControlFlow::Break(()));
-    }
-    summary.published += txn.publish.tally.published;
-    summary.deduped += txn.publish.tally.deduped;
-    let has_exclusions = !txn.excluded_by_relation.is_empty();
-    merge_relation_counts(&mut summary.excluded_by_relation, txn.excluded_by_relation);
-    input.confirm(end_lsn);
-    summary.commits += 1;
-    if let Some(stall_time) = txn.publish.settled_stall_time {
-        tracing::info!(
-            target: "wamn::event_reader",
-            event = "CDC_PUBLISH_RECOVERED",
-            publish_retries = txn.publish.retries,
-            publish_stall_seconds = stall_time.as_secs(),
-            "JetStream publish recovered"
-        );
-    }
-    if has_exclusions {
-        tracing::info!(
-            target: "wamn::event_reader",
-            excluded_by_relation = ?summary.excluded_by_relation,
-            "CDC exclusions committed"
-        );
-    }
-    Ok(ControlFlow::Continue(()))
 }
 
 async fn classify_relation<'a>(
@@ -572,7 +762,12 @@ async fn classify_relation<'a>(
     Ok(classification)
 }
 
-/// Maximum number of encoded events in one batch awaiting acknowledgement.
+const SHUTDOWN_ACK_WAIT: Duration = Duration::from_secs(15);
+
+/// Bound retained payloads and outstanding publishes across transactions.
+/// At Run 13's 10,320 to 14,700 events/s, 256 events represent 17 to 25 ms.
+/// JetStream deduplicates by message age. This bound does not cover downtime,
+/// delayed PostgreSQL feedback, or a transaction that takes over 120 s to publish.
 const MAX_IN_FLIGHT: usize = 256;
 
 /// One row event's wire form, prepared once and re-published as-is on a retry
@@ -583,27 +778,34 @@ struct PreparedMsg {
     payload: Bytes,
 }
 
-async fn prepare_message(
-    input: &mut impl ReplicationInput,
-    relation_oid: u32,
-    envelope: Envelope,
-    subject: String,
-    id: String,
-    limit: usize,
-    replica_key: &[Arc<str>],
-) -> Result<PreparedMsg, SessionFailure> {
-    let mut event = SourceEvent::Cdc(envelope);
-    let mut payload = Vec::new();
-    encode(&mut payload, &event)?;
-    if payload.len() <= limit {
-        return Ok(PreparedMsg {
+impl PreparedMsg {
+    fn new(event: &SourceEvent, subject: String, id: String) -> Result<Self, SessionFailure> {
+        let mut payload = Vec::new();
+        encode(&mut payload, event)?;
+        Ok(Self {
             subject,
             id,
             payload: payload.into(),
-        });
+        })
     }
+}
 
+async fn trim_message(
+    input: &mut impl ReplicationInput,
+    relation_oid: u32,
+    mut event: SourceEvent,
+    message: &mut PreparedMsg,
+    limit: usize,
+    replica_key: &[Arc<str>],
+) -> Result<(), SessionFailure> {
+    let PreparedMsg {
+        subject,
+        id,
+        payload,
+    } = message;
     let original_size = payload.len();
+    *payload = Bytes::new();
+    let mut trimmed = Vec::new();
     let key_columns = input.key_columns(relation_oid).await?;
     let SourceEvent::Cdc(envelope) = &mut event;
     let unavailable_before = envelope.unavailable.len();
@@ -618,8 +820,8 @@ async fn prepare_message(
             {
                 continue;
             }
-            encode(&mut payload, value)?;
-            candidates.push((Reverse(payload.len()), column.clone(), image));
+            encode(&mut trimmed, value)?;
+            candidates.push((Reverse(trimmed.len()), column.clone(), image));
         }
         candidates[start..].sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     }
@@ -637,8 +839,8 @@ async fn prepare_message(
         envelope
             .unavailable
             .push(UnavailableColumn { image, column });
-        encode(&mut payload, &event)?;
-        if payload.len() <= limit {
+        encode(&mut trimmed, &event)?;
+        if trimmed.len() <= limit {
             let SourceEvent::Cdc(envelope) = &event;
             tracing::warn!(
                 target: "wamn::event_reader",
@@ -649,12 +851,9 @@ async fn prepare_message(
                 original_size,
                 "CDC event trimmed to fit the broker payload limit"
             );
-            payload.shrink_to_fit();
-            return Ok(PreparedMsg {
-                subject,
-                id,
-                payload: payload.into(),
-            });
+            trimmed.shrink_to_fit();
+            *payload = trimmed.into();
+            return Ok(());
         }
     }
 
@@ -664,7 +863,11 @@ async fn prepare_message(
         source: anyhow::anyhow!(
             "CDC event {id} on {subject} for table {} needs {} bytes with only protected columns and envelope metadata. The body limit is {limit} bytes.",
             envelope.table,
-            payload.len()
+            if trimmed.is_empty() {
+                original_size
+            } else {
+                trimmed.len()
+            }
         ),
     })
 }
@@ -678,188 +881,632 @@ fn encode(payload: &mut Vec<u8>, value: &impl serde::Serialize) -> Result<(), Se
     })
 }
 
-/// Pending events and stall tracking for one transaction.
-struct PublishState<Ack> {
-    messages: Vec<PreparedMsg>,
-    acks: Vec<Ack>,
-    tally: PublishTally,
-    first_failure: Option<Instant>,
-    retries: u64,
-    retry_delay: Duration,
-    batch_stalled: bool,
-    settled_stall_time: Option<Duration>,
+/// Ordered publishing state shared across all transactions in a session.
+type Reply = anyhow::Result<Published>;
+type PendingAck<'a> = Pin<Box<dyn Future<Output = Reply> + Send + 'a>>;
+
+struct PendingPublish<'a> {
+    msg: PreparedMsg,
+    expected: ExpectedAck,
+    ack: PendingAck<'a>,
 }
 
-/// Counts folded into the session summary after the transaction settles.
-#[derive(Default)]
-struct PublishTally {
-    published: u64,
-    deduped: u64,
+struct PublishState<'a> {
+    sequence: Option<u64>,
+    pending: VecDeque<PendingPublish<'a>>,
+    commits: VecDeque<PendingCommit>,
+    replay_tail: Option<u64>,
 }
 
-/// Publish retry states based on the configured stall threshold.
-#[derive(Debug, PartialEq, Eq)]
-enum StallLevel {
-    /// Log a retry warning below the threshold.
-    Retrying,
-    /// Emit `CDC_PUBLISH_STALLED` at or above the threshold.
-    Stalled,
+struct PendingCommit {
+    sequence: u64,
+    end_lsn: u64,
+    count: u64,
+    excluded: BTreeMap<String, u64>,
 }
 
-/// Classify a retry by the time since publishing first failed for this batch.
-fn stall_level(stall: Duration, threshold: Duration) -> StallLevel {
-    if stall >= threshold {
-        StallLevel::Stalled
-    } else {
-        StallLevel::Retrying
+impl<'a> PublishState<'a> {
+    fn new() -> Self {
+        Self {
+            sequence: None,
+            pending: VecDeque::with_capacity(MAX_IN_FLIGHT),
+            commits: VecDeque::new(),
+            replay_tail: None,
+        }
     }
-}
 
-/// Send each row as it arrives. Settle acknowledgements at the limit or commit.
-async fn publish_rows<P: EventPublisher>(
-    publisher: &P,
-    is_stopping: &impl Fn() -> bool,
-    wait_to_retry: &impl AsyncFn(Duration) -> bool,
-    state: &mut PublishState<P::Ack>,
-    message: Option<PreparedMsg>,
-    stall_threshold: Duration,
-) -> Result<ControlFlow<()>, SessionFailure> {
-    let settle = if let Some(message) = message {
-        state.messages.push(message);
-        state.messages.len() == MAX_IN_FLIGHT
-    } else {
-        true
-    };
-    if is_stopping() {
-        return Ok(ControlFlow::Break(()));
+    fn next_expected_last(&self) -> u64 {
+        self.sequence.unwrap_or_default() + self.pending.len() as u64
     }
-    if state.messages.is_empty() {
-        return Ok(ControlFlow::Continue(()));
+
+    fn can_read(&self) -> bool {
+        self.pending.len() < MAX_IN_FLIGHT
+            && self
+                .replay_tail
+                .is_none_or(|tail| self.next_expected_last() < tail)
     }
-    let mut first_unacked = 0;
-    loop {
-        match publish_pass(publisher, is_stopping, state, &mut first_unacked, settle).await {
-            PassOutcome::Complete => return Ok(ControlFlow::Continue(())),
-            PassOutcome::Cancelled => return Ok(ControlFlow::Break(())),
-            PassOutcome::Failed { index, source: e } => {
-                state.acks.clear();
-                if publisher.is_payload_error(&e) {
-                    let msg = &state.messages[index];
-                    return Err(SessionFailure {
-                        fate: SessionFate::Fatal,
-                        source: e.context(format!(
-                            "broker refused CDC event {} on {} due to its size",
-                            msg.id, msg.subject
-                        )),
-                    });
-                }
-                state.retries += 1;
-                let first_failure = state.first_failure.get_or_insert_with(Instant::now);
-                let stall = first_failure.elapsed();
-                let subject = state.messages[first_unacked].subject.as_str();
-                let id = state.messages[first_unacked].id.as_str();
-                match stall_level(stall, stall_threshold) {
-                    StallLevel::Retrying => tracing::warn!(
-                        target: "wamn::event_reader",
-                        subject,
-                        id,
-                        publish_retries = state.retries,
-                        publish_stall_seconds = stall.as_secs(),
-                        error = %format_args!("{e:#}"),
-                        "publish unacked — holding the LSN; retrying from the first unacked row"
-                    ),
-                    StallLevel::Stalled => {
-                        state.batch_stalled = true;
-                        tracing::error!(
-                            target: "wamn::event_reader",
-                            event = "CDC_PUBLISH_STALLED",
-                            subject,
-                            id,
-                            publish_retries = state.retries,
-                            publish_stall_seconds = stall.as_secs(),
-                            error = %format_args!("{e:#}"),
-                            "JetStream publish stalled. The reader holds the replication position and PostgreSQL retains WAL. \
-                             Restore JetStream publishing and preserve the slot."
-                        );
-                    }
-                }
-                if wait_to_retry(state.retry_delay).await || is_stopping() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                state.retry_delay = (state.retry_delay * 2).min(Duration::from_secs(10));
+
+    fn queue_publish<P: EventPublisher>(
+        &mut self,
+        publisher: &'a P,
+        msg: PreparedMsg,
+        expected: ExpectedAck,
+        sent: anyhow::Result<P::Ack>,
+    ) {
+        self.pending.push_back(PendingPublish {
+            msg,
+            expected,
+            ack: Box::pin(receive(publisher, sent)),
+        });
+    }
+
+    fn queue_commit(&mut self, end_lsn: u64, txn: Txn) {
+        let sequence = self.next_expected_last();
+        // Transactions without captured rows share the same acknowledgement.
+        if let Some(last) = self.commits.back_mut()
+            && last.sequence == sequence
+        {
+            last.end_lsn = end_lsn;
+            last.count += 1;
+            merge_relation_counts(&mut last.excluded, txn.excluded_by_relation);
+        } else {
+            self.commits.push_back(PendingCommit {
+                sequence,
+                end_lsn,
+                count: 1,
+                excluded: txn.excluded_by_relation,
+            });
+        }
+    }
+
+    fn acknowledge(
+        &mut self,
+        input: &mut impl ReplicationInput,
+        summary: &mut DrainSummary,
+        msg: &PreparedMsg,
+        ack: &Published,
+    ) {
+        self.sequence = Some(ack.sequence);
+        if self.replay_tail == Some(ack.sequence) {
+            self.replay_tail = None;
+        }
+        record_ack(summary, msg, ack);
+        self.confirm_commits(input, summary);
+    }
+
+    fn confirm_commits(&mut self, input: &mut impl ReplicationInput, summary: &mut DrainSummary) {
+        while self
+            .commits
+            .front()
+            .is_some_and(|commit| commit.sequence <= self.sequence.unwrap_or_default())
+        {
+            let Some(commit) = self.commits.pop_front() else {
+                break;
+            };
+            let has_exclusions = !commit.excluded.is_empty();
+            merge_relation_counts(&mut summary.excluded_by_relation, commit.excluded);
+            input.confirm(commit.end_lsn);
+            summary.commits += commit.count;
+            if has_exclusions {
+                tracing::info!(
+                    target: "wamn::event_reader",
+                    excluded_by_relation = ?summary.excluded_by_relation,
+                    "CDC exclusions committed"
+                );
             }
         }
     }
 }
 
-enum PassOutcome {
-    Complete,
-    Cancelled,
-    Failed { index: usize, source: anyhow::Error },
+fn record_ack(summary: &mut DrainSummary, msg: &PreparedMsg, ack: &Published) {
+    summary.published += 1;
+    if ack.duplicate {
+        summary.deduped += 1;
+        tracing::debug!(target: "wamn_cdc_reader", id = msg.id, "redelivery deduped by the stream");
+    }
 }
 
-async fn publish_pass<P: EventPublisher>(
-    publisher: &P,
-    is_stopping: &impl Fn() -> bool,
-    state: &mut PublishState<P::Ack>,
-    first_unacked: &mut usize,
-    settle: bool,
-) -> PassOutcome {
-    let first_unsent = *first_unacked + state.acks.len();
-    for (idx, msg) in state.messages.iter().enumerate().skip(first_unsent) {
-        if is_stopping() {
-            return PassOutcome::Cancelled;
-        }
-        match publisher.send(&msg.subject, &msg.id, &msg.payload).await {
-            Ok(ack) => state.acks.push(ack),
-            Err(source) => return PassOutcome::Failed { index: idx, source },
-        }
-    }
-    if !settle {
-        return PassOutcome::Complete;
+struct Retry<'a, Stop, Wait> {
+    is_stopping: &'a Stop,
+    wait: &'a Wait,
+    stall_threshold: Duration,
+    shutdown_deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Default)]
+struct PublishStall {
+    first_failure: Option<Instant>,
+    retries: u64,
+    reported: bool,
+}
+
+impl PublishStall {
+    fn report(&mut self, subject: &str, id: &str, error: &anyhow::Error, threshold: Duration) {
+        self.retries += 1;
+        let elapsed = self
+            .first_failure
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        report_retry(subject, id, error, self.retries, elapsed, threshold);
+        self.reported |= elapsed >= threshold;
     }
 
-    for ack in state.acks.drain(..) {
-        let idx = *first_unacked;
-        let duplicate = match publisher.settle(ack).await {
-            Ok(duplicate) => duplicate,
-            Err(source) => return PassOutcome::Failed { index: idx, source },
-        };
-        *first_unacked += 1;
-        state.tally.published += 1;
-        if duplicate {
-            state.tally.deduped += 1;
-            tracing::debug!(
-                target: "wamn_cdc_reader",
-                id = state.messages[idx].id,
-                "redelivery deduped by the stream"
+    fn recovered(&self) {
+        if let Some(first_failure) = self.first_failure.filter(|_| self.reported) {
+            tracing::info!(
+                target: "wamn::event_reader",
+                event = "CDC_PUBLISH_RECOVERED",
+                publish_retries = self.retries,
+                publish_stall_seconds = first_failure.elapsed().as_secs(),
+                "JetStream publish recovered"
             );
         }
     }
-    state.messages.clear();
-    if let Some(first_failure) = state.first_failure.take()
-        && std::mem::take(&mut state.batch_stalled)
-    {
-        state.settled_stall_time =
-            Some(state.settled_stall_time.unwrap_or_default() + first_failure.elapsed());
+}
+
+/// Five waits at the existing 500 ms exponential backoff total 15.5 seconds.
+const DUPLICATE_IN_PROCESS_RETRIES: u64 = 5;
+
+async fn send<P: EventPublisher>(
+    publisher: &P,
+    msg: &PreparedMsg,
+    expected_last: u64,
+    previous_id: Option<&str>,
+) -> anyhow::Result<P::Ack> {
+    publisher
+        .send(
+            &msg.subject,
+            &msg.id,
+            &msg.payload,
+            expected_last,
+            previous_id,
+        )
+        .await
+}
+
+// An ID outside the CDC message ID format. This header prevents a probe from
+// appending even if NATS has already expired the requested duplicate ID.
+const DUPLICATE_PROBE_PREDECESSOR: &str = "wamn-cdc-duplicate-probe";
+
+async fn next_reply(pending: &mut VecDeque<PendingPublish<'_>>) -> Reply {
+    pending
+        .front_mut()
+        .expect("pending publish")
+        .ack
+        .as_mut()
+        .await
+}
+
+async fn inspect_shutdown_replies(
+    publisher: &impl EventPublisher,
+    pending: &mut VecDeque<PendingPublish<'_>>,
+    duplicates: &mut u64,
+    until: tokio::time::Instant,
+) -> Result<(), SessionFailure> {
+    let mut replies: FuturesUnordered<_> = pending
+        .drain(..)
+        .map(|message| async move { (message.expected, message.ack.await) })
+        .collect();
+    let mut gap = None;
+    loop {
+        let reply = tokio::select! {
+            biased;
+            reply = replies.next() => reply,
+            () = tokio::time::sleep_until(until) => None,
+        };
+        let Some((expected, reply)) = reply else {
+            break;
+        };
+        if let Err(error) = check_original_reply(publisher, &reply, expected, duplicates) {
+            gap.get_or_insert(error);
+        }
     }
-    PassOutcome::Complete
+    gap.map_or(Ok(()), Err)
+}
+
+fn check_original_reply(
+    publisher: &impl EventPublisher,
+    reply: &Reply,
+    expected: ExpectedAck,
+    duplicates: &mut u64,
+) -> Result<(), SessionFailure> {
+    match reply {
+        Ok(ack) if !expected.accepts(ack) => {
+            Err(SessionFailure::publish_order_gap(anyhow::anyhow!(
+                "unexpected publish acknowledgement after sequence {}: sequence {}, duplicate {}",
+                expected.last,
+                ack.sequence,
+                ack.duplicate
+            )))
+        }
+        Err(error) if publisher.is_duplicate_in_process(error) => {
+            log_duplicate_in_process(duplicates);
+            Ok(())
+        }
+        Err(error)
+            if matches!(expected.order, AckOrder::ReplayThrough(_))
+                && publisher.is_predecessor_error(error) =>
+        {
+            Err(SessionFailure::publish_order_gap(anyhow::anyhow!(
+                "stream advanced without the expected CDC message ID at sequence {}: {error:#}",
+                expected.last + 1
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn log_duplicate_in_process(duplicates: &mut u64) {
+    *duplicates += 1;
+    tracing::warn!(
+        target: "wamn::event_reader",
+        event = "CDC_PUBLISH_DUPLICATE_IN_PROCESS",
+        "JetStream returned error 10158"
+    );
+}
+
+fn payload_refusal(msg: &PreparedMsg, error: anyhow::Error) -> SessionFailure {
+    SessionFailure {
+        fate: SessionFate::Fatal,
+        source: error.context(format!(
+            "broker refused CDC event {} on {} due to its size",
+            msg.id, msg.subject
+        )),
+    }
+}
+
+async fn initial_sequence(
+    publisher: &impl EventPublisher,
+    retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
+    msg: &PreparedMsg,
+) -> Option<u64> {
+    let mut delay = Duration::from_millis(500);
+    let mut stall = PublishStall::default();
+    while !(retry.is_stopping)() {
+        match publisher.last_sequence().await {
+            Ok(tail) => {
+                stall.recovered();
+                return Some(tail);
+            }
+            Err(error) => stall.report(
+                &msg.subject,
+                &msg.id,
+                &error.context("read CDC stream position"),
+                retry.stall_threshold,
+            ),
+        }
+        if (retry.wait)(delay).await {
+            break;
+        }
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum AckOrder {
+    Next,
+    FindReplayStart,
+    ProbeReplayStart,
+    ReplayThrough(u64),
+}
+
+enum Settlement {
+    Acknowledged(Published),
+    Absent,
+    Stopped,
+}
+
+#[derive(Clone, Copy)]
+struct ExpectedAck {
+    last: u64,
+    order: AckOrder,
+}
+
+impl ExpectedAck {
+    fn accepts(self, ack: &Published) -> bool {
+        match self.order {
+            AckOrder::FindReplayStart | AckOrder::ProbeReplayStart if ack.duplicate => {
+                (1..=self.last + 1).contains(&ack.sequence)
+            }
+            AckOrder::ProbeReplayStart => false,
+            AckOrder::ReplayThrough(_) => ack.duplicate && ack.sequence == self.last + 1,
+            _ => ack.sequence == self.last + 1,
+        }
+    }
+}
+
+async fn find_replay_start(
+    publisher: &impl EventPublisher,
+    state: &mut PublishState<'_>,
+    input: &mut impl ReplicationInput,
+    retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
+    msg: &PreparedMsg,
+    summary: &mut DrainSummary,
+    order: AckOrder,
+) -> Result<Settlement, SessionFailure> {
+    let last = state.sequence.expect("initialized sequence");
+    let sent = if matches!(order, AckOrder::ProbeReplayStart) {
+        send_duplicate_probe(publisher, msg, last).await
+    } else {
+        // A duplicate identifies where replay starts. A new event can append to the tail.
+        send(publisher, msg, last, None).await
+    };
+    let reply = receive(publisher, sent).await;
+    if reply
+        .as_ref()
+        .is_err_and(|error| publisher.is_duplicate_in_process(error))
+    {
+        log_duplicate_in_process(&mut summary.duplicate_in_process);
+    }
+    let mut stall = PublishStall::default();
+    let settled = settle_message(
+        publisher,
+        msg,
+        reply,
+        ExpectedAck { last, order },
+        retry,
+        &mut stall,
+        &mut summary.duplicate_in_process,
+    )
+    .await?;
+    if let Settlement::Acknowledged(ack) = &settled {
+        state.replay_tail = (ack.sequence < last).then_some(last);
+        state.acknowledge(input, summary, msg, ack);
+        stall.recovered();
+    }
+    Ok(settled)
+}
+
+async fn send_duplicate_probe<P: EventPublisher>(
+    publisher: &P,
+    msg: &PreparedMsg,
+    tail: u64,
+) -> anyhow::Result<P::Ack> {
+    // A single replica checks sequence before duplicate IDs. The current tail
+    // allows a duplicate ack, and an impossible predecessor prevents a write.
+    publisher
+        .send(
+            &msg.subject,
+            &msg.id,
+            &Bytes::new(),
+            tail,
+            Some(DUPLICATE_PROBE_PREDECESSOR),
+        )
+        .await
+}
+
+async fn settle_pending(
+    publisher: &impl EventPublisher,
+    state: &mut PublishState<'_>,
+    input: &mut impl ReplicationInput,
+    retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
+    summary: &mut DrainSummary,
+    received: Reply,
+) -> Result<bool, SessionFailure> {
+    let first = state.pending.pop_front().expect("reply has a message");
+    let mut gap = check_original_reply(
+        publisher,
+        &received,
+        first.expected,
+        &mut summary.duplicate_in_process,
+    )
+    .err();
+    if gap.is_none()
+        && let Ok(ack) = received
+    {
+        state.acknowledge(input, summary, &first.msg, &ack);
+        return Ok(true);
+    }
+    // Check the old replies before making new sends. A later accepted
+    // publish can reveal a gap even if the first failure is retryable.
+    let original_replies = futures_util::future::join_all(
+        state.pending.iter_mut().map(|pending| pending.ack.as_mut()),
+    )
+    .await;
+    let mut replies = VecDeque::with_capacity(state.pending.len() + 1);
+    replies.push_back((first, received));
+    for (pending, reply) in state.pending.drain(..).zip(original_replies) {
+        if let Err(error) = check_original_reply(
+            publisher,
+            &reply,
+            pending.expected,
+            &mut summary.duplicate_in_process,
+        ) {
+            gap.get_or_insert(error);
+        }
+        replies.push_back((pending, reply));
+    }
+    if let Some(gap) = gap {
+        return Err(gap);
+    }
+
+    let mut stall = PublishStall::default();
+    for (index, (pending, mut reply)) in replies.into_iter().enumerate() {
+        if (retry.is_stopping)() {
+            return Ok(false);
+        }
+        // The recovered predecessor now occupies its expected sequence.
+        // Retry a refused successor without waiting for the same failure again.
+        if index != 0
+            && matches!(pending.expected.order, AckOrder::Next)
+            && reply.as_ref().is_err_and(|error| {
+                publisher.is_sequence_error(error) || publisher.is_predecessor_error(error)
+            })
+        {
+            let sent = send(publisher, &pending.msg, pending.expected.last, None).await;
+            reply = receive(publisher, sent).await;
+            if reply
+                .as_ref()
+                .is_err_and(|error| publisher.is_duplicate_in_process(error))
+            {
+                log_duplicate_in_process(&mut summary.duplicate_in_process);
+            }
+        }
+        let Settlement::Acknowledged(ack) = settle_message(
+            publisher,
+            &pending.msg,
+            reply,
+            pending.expected,
+            retry,
+            &mut stall,
+            &mut summary.duplicate_in_process,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        state.acknowledge(input, summary, &pending.msg, &ack);
+    }
+    stall.recovered();
+    Ok(true)
+}
+
+async fn receive<P: EventPublisher>(
+    publisher: &P,
+    sent: anyhow::Result<P::Ack>,
+) -> anyhow::Result<Published> {
+    publisher.settle(sent?).await
+}
+
+async fn settle_message<P: EventPublisher>(
+    publisher: &P,
+    msg: &PreparedMsg,
+    mut received: anyhow::Result<Published>,
+    expected: ExpectedAck,
+    retry: &Retry<'_, impl Fn() -> bool, impl AsyncFn(Duration) -> bool>,
+    stall: &mut PublishStall,
+    duplicates: &mut u64,
+) -> Result<Settlement, SessionFailure> {
+    let mut duplicate_in_process = 0;
+    let mut delay = Duration::from_millis(500);
+    let probe_start = matches!(expected.order, AckOrder::ProbeReplayStart);
+    let mut probing = probe_start || matches!(expected.order, AckOrder::ReplayThrough(_));
+    let mut original = true;
+    loop {
+        let error = match received {
+            Ok(ack) => {
+                if !expected.accepts(&ack) {
+                    return Err(SessionFailure::publish_order_gap(anyhow::anyhow!(
+                        "expected publish acknowledgement after sequence {}, got {}",
+                        expected.last,
+                        ack.sequence
+                    )));
+                }
+                return Ok(Settlement::Acknowledged(ack));
+            }
+            Err(error) => error,
+        };
+        if publisher.is_payload_error(&error) {
+            return Err(payload_refusal(msg, error));
+        }
+        let in_process = publisher.is_duplicate_in_process(&error);
+        if in_process {
+            duplicate_in_process += 1;
+            if !original {
+                log_duplicate_in_process(duplicates);
+            }
+            if duplicate_in_process > DUPLICATE_IN_PROCESS_RETRIES {
+                return Err(SessionFailure::publish_order_gap(error));
+            }
+        }
+
+        if probing && publisher.is_predecessor_error(&error) {
+            if probe_start {
+                return Ok(Settlement::Absent);
+            }
+            return Err(SessionFailure::publish_order_gap(
+                error.context("stream advanced without the expected CDC message ID"),
+            ));
+        }
+        // The first retry in this batch already waited for the original failures.
+        let shared_wait = original && stall.first_failure.is_some() && !in_process;
+        original = false;
+        stall.report(&msg.subject, &msg.id, &error, retry.stall_threshold);
+        if (!shared_wait && (retry.wait)(delay).await) || (retry.is_stopping)() {
+            return Ok(Settlement::Stopped);
+        }
+        if !shared_wait {
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+
+        let minimum = match expected.order {
+            AckOrder::ReplayThrough(tail) => tail,
+            _ => expected.last,
+        };
+        received = match publisher.last_sequence().await {
+            Ok(last) if last < minimum => {
+                return Err(SessionFailure::publish_order_gap(error.context(format!(
+                    "stream reports last sequence {last}, expected at least {minimum}"
+                ))));
+            }
+            Ok(last) if probe_start || last > expected.last => {
+                probing = true;
+                let sent = send_duplicate_probe(publisher, msg, last).await;
+                receive(publisher, sent).await
+            }
+            Ok(_) => {
+                probing = false;
+                let sent = send(publisher, msg, expected.last, None).await;
+                receive(publisher, sent).await
+            }
+            Err(error) => {
+                probing = false;
+                Err(error)
+            }
+        };
+    }
+}
+
+fn report_retry(
+    subject: &str,
+    id: &str,
+    error: &anyhow::Error,
+    retries: u64,
+    stall: Duration,
+    threshold: Duration,
+) {
+    if stall < threshold {
+        tracing::warn!(
+            target: "wamn::event_reader",
+            subject,
+            id,
+            publish_retries = retries,
+            publish_stall_seconds = stall.as_secs(),
+            error = %format_args!("{error:#}"),
+            "Publish unacknowledged. The reader holds the LSN and retries from the first unacknowledged row."
+        );
+    } else {
+        tracing::error!(
+            target: "wamn::event_reader",
+            event = "CDC_PUBLISH_STALLED",
+            subject,
+            id,
+            publish_retries = retries,
+            publish_stall_seconds = stall.as_secs(),
+            error = %format_args!("{error:#}"),
+            "JetStream publish stalled. The reader holds the replication position and PostgreSQL retains WAL. \
+             Restore JetStream publishing and preserve the slot."
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::future::{poll_fn, ready};
     use std::pin::pin;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::task::{Context, Poll, Waker};
+
+    const UNAVAILABLE_RELATION: u32 = u32::MAX;
 
     struct Input<'a> {
         frames: VecDeque<ReplicationFrame<RowImage>>,
         confirmed: &'a AtomicU64,
-        commit_ready: Option<&'a AtomicBool>,
+        hold_open: bool,
+        late_frame: Option<&'a mut tokio::sync::oneshot::Receiver<ReplicationFrame<RowImage>>>,
     }
 
     impl ReplicationInput for Input<'_> {
@@ -869,25 +1516,37 @@ mod tests {
             &mut self,
         ) -> impl Future<Output = Result<Option<ReplicationFrame<Self::Row>>, SessionFailure>> + Send
         {
-            poll_fn(|_| {
-                if matches!(self.frames.front(), Some(ReplicationFrame::Commit { .. }))
-                    && self.commit_ready.is_some_and(|ready| !ready.load(Relaxed))
-                {
-                    return Poll::Pending;
+            poll_fn(|cx| match self.frames.pop_front() {
+                None if self.late_frame.is_some() => {
+                    let result =
+                        std::task::ready!(Pin::new(self.late_frame.as_mut().unwrap()).poll(cx));
+                    self.late_frame = None;
+                    Poll::Ready(
+                        result
+                            .map(Some)
+                            .map_err(|error| SessionFailure::reopen(error.into())),
+                    )
                 }
-                Poll::Ready(Ok(self.frames.pop_front()))
+                None if self.hold_open => Poll::Pending,
+                frame => Poll::Ready(Ok(frame)),
             })
         }
 
         fn relation_classification(
             &mut self,
             _: &str,
-            _: u32,
+            oid: u32,
         ) -> impl Future<Output = Result<RelationClassification, SessionFailure>> + Send {
-            ready(Ok(RelationClassification::Entity {
-                package_id: "orders".parse().unwrap(),
-                entity_id: "order".into(),
-            }))
+            ready(if oid == UNAVAILABLE_RELATION {
+                Err(SessionFailure::reopen(anyhow::anyhow!(
+                    "relation lookup failed"
+                )))
+            } else {
+                Ok(RelationClassification::Entity {
+                    package_id: "orders".parse().unwrap(),
+                    entity_id: "order".into(),
+                })
+            })
         }
 
         fn key_columns(
@@ -914,32 +1573,80 @@ mod tests {
         }
     }
 
+    async fn drain(
+        input: &mut impl ReplicationInput,
+        config: &ReaderConfig,
+        publisher: &impl EventPublisher,
+        is_stopping: &impl Fn() -> bool,
+        wait: &impl AsyncFn(Duration) -> bool,
+    ) -> DrainOutcome {
+        super::drain(
+            input,
+            config,
+            publisher,
+            is_stopping,
+            wait,
+            std::future::pending(),
+        )
+        .await
+    }
+
     #[derive(Default)]
     struct Publisher {
         sent: Mutex<Vec<SentRow>>,
-        settled: AtomicUsize,
-        retry_ordinal: Option<u64>,
-        last_failed: AtomicBool,
-        last_ready: AtomicBool,
+        ack_through: Option<AtomicU64>,
+        delayed_ack: Option<(u64, Duration)>,
+        reply_delay: Option<Duration>,
+        ack_script: Mutex<VecDeque<(u64, anyhow::Result<Published>)>>,
+        stream_tail: AtomicU64,
+        info_reads: AtomicUsize,
         refuse_payload: bool,
+        pipelined_payload_limit: Option<usize>,
+        single_digit_payload_limit: Option<usize>,
     }
 
     struct SentRow {
         ordinal: u64,
+        sequence: u64,
         causation: Option<Causation>,
+        payload_len: usize,
     }
 
     const PAYLOAD_LIMIT: usize = 1024 * 1024;
+    const IN_PROCESS: &str = "duplicate message ID in process";
+    const WRONG_LAST: &str = "wrong last sequence";
 
     impl EventPublisher for Publisher {
-        type Ack = u64;
+        type Ack = (u64, Option<tokio::time::Instant>);
 
-        fn payload_limit(&self, _: &str) -> usize {
-            PAYLOAD_LIMIT
+        fn payload_limit(&self, _: &str, last: u64, previous: Option<&str>) -> usize {
+            if let Some(limit) = self.single_digit_payload_limit {
+                return limit - usize::from(last >= 10);
+            }
+            previous
+                .and(self.pipelined_payload_limit)
+                .unwrap_or(PAYLOAD_LIMIT)
         }
 
         fn is_payload_error(&self, _: &anyhow::Error) -> bool {
             self.refuse_payload
+        }
+
+        fn is_sequence_error(&self, error: &anyhow::Error) -> bool {
+            error.to_string() == WRONG_LAST
+        }
+
+        fn is_predecessor_error(&self, error: &anyhow::Error) -> bool {
+            error.to_string() == WRONG_LAST
+        }
+
+        fn is_duplicate_in_process(&self, error: &anyhow::Error) -> bool {
+            error.to_string() == IN_PROCESS
+        }
+
+        fn last_sequence(&self) -> impl Future<Output = anyhow::Result<u64>> + Send {
+            self.info_reads.fetch_add(1, Relaxed);
+            ready(Ok(self.stream_tail.load(Relaxed)))
         }
 
         fn send(
@@ -947,35 +1654,68 @@ mod tests {
             _: &str,
             id: &str,
             payload: &Bytes,
+            expected_last: u64,
+            previous: Option<&str>,
         ) -> impl Future<Output = anyhow::Result<Self::Ack>> + Send {
+            assert!(payload.len() <= self.payload_limit(id, expected_last, previous));
             let (_, ordinal) = id.rsplit_once(':').unwrap();
-            let ordinal = ordinal.parse().unwrap();
-            let SourceEvent::Cdc(event) = SourceEvent::decode(payload).unwrap();
+            let causation = if payload.is_empty() {
+                None
+            } else {
+                let SourceEvent::Cdc(event) = SourceEvent::decode(payload).unwrap();
+                event.causation
+            };
+            let sequence = expected_last + 1;
             self.sent.lock().unwrap().push(SentRow {
-                ordinal,
-                causation: event.causation,
+                ordinal: ordinal.parse().unwrap(),
+                sequence,
+                causation,
+                payload_len: payload.len(),
             });
             ready(if self.refuse_payload {
                 Err(anyhow::anyhow!("payload refused"))
             } else {
-                Ok(ordinal)
+                Ok((
+                    sequence,
+                    self.reply_delay
+                        .map(|delay| tokio::time::Instant::now() + delay),
+                ))
             })
         }
 
-        async fn settle(&self, ack: Self::Ack) -> anyhow::Result<bool> {
-            if self.retry_ordinal == Some(ack) {
-                anyhow::ensure!(self.last_failed.swap(true, Relaxed), "ack unavailable");
-                poll_fn(|_| {
-                    if self.last_ready.load(Relaxed) {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
+        async fn settle(&self, (sequence, arrival): Self::Ack) -> anyhow::Result<Published> {
+            if let Some(arrival) = arrival {
+                tokio::time::sleep_until(arrival).await;
             }
-            self.settled.fetch_add(1, Relaxed);
-            Ok(false)
+            poll_fn(|_| {
+                if self
+                    .ack_through
+                    .as_ref()
+                    .is_some_and(|last| sequence > last.load(Relaxed))
+                {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            if let Some((delayed, delay)) = self.delayed_ack
+                && sequence == delayed
+            {
+                tokio::time::sleep(delay).await;
+            }
+            let mut script = self.ack_script.lock().unwrap();
+            if script
+                .front()
+                .is_some_and(|(expected, _)| sequence == *expected)
+            {
+                return script.pop_front().unwrap().1;
+            }
+            self.stream_tail.fetch_max(sequence, Relaxed);
+            Ok(Published {
+                sequence,
+                duplicate: false,
+            })
         }
     }
 
@@ -1011,80 +1751,660 @@ mod tests {
         }
     }
 
-    #[test]
-    fn confirmation_waits_for_every_ack_and_retry_resumes_at_first_unacked_row() {
-        assert_confirmation_after_retry(2, 0);
-        assert_confirmation_after_retry(MAX_IN_FLIGHT + 1, MAX_IN_FLIGHT);
+    fn commit(commit_lsn: u64) -> ReplicationFrame<RowImage> {
+        ReplicationFrame::Commit {
+            commit_lsn,
+            end_lsn: commit_lsn + 1,
+        }
     }
 
-    fn assert_confirmation_after_retry(row_count: usize, settled_before_commit: usize) {
+    fn transactions(count: u64) -> impl Iterator<Item = ReplicationFrame<RowImage>> {
+        (0..count).flat_map(|index| {
+            let lsn = 41 + index * 2;
+            [begin(lsn), row(), commit(lsn)]
+        })
+    }
+
+    #[tokio::test]
+    async fn later_transactions_publish_before_the_first_ack_and_confirm_in_order() {
         let confirmed = AtomicU64::new(1);
-        let commit_ready = AtomicBool::new(false);
-        let commit_end = 42;
-        let last_ordinal = (row_count - 1) as u64;
+        let mut input = Input {
+            frames: transactions(3)
+                .chain([ReplicationFrame::Keepalive { wal_end: 47 }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher {
+            ack_through: Some(AtomicU64::new(0)),
+            ..Publisher::default()
+        };
+        let retry = async |_| panic!("all publishes are accepted");
+        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.sequence)
+                .eq(1..=3)
+        );
+        assert_eq!(confirmed.load(Relaxed), 1);
+
+        let ack_through = publisher.ack_through.as_ref().unwrap();
+        ack_through.store(2, Relaxed);
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert_eq!(confirmed.load(Relaxed), 44);
+
+        ack_through.store(3, Relaxed);
+        let Poll::Ready(outcome) = reader.poll(&mut context) else {
+            panic!("all acknowledgements are ready");
+        };
+        outcome.result.unwrap();
+        assert_eq!(outcome.commits, 3);
+        assert_eq!(confirmed.load(Relaxed), 47);
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_events_limit_reads_across_transactions() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(MAX_IN_FLIGHT as u64 + 1)
+                .chain([ReplicationFrame::Keepalive {
+                    wal_end: 42 + MAX_IN_FLIGHT as u64 * 2,
+                }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher {
+            ack_through: Some(AtomicU64::new(0)),
+            ..Publisher::default()
+        };
+        let retry = async |_| panic!("all publishes are accepted");
+        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert_eq!(publisher.sent.lock().unwrap().len(), MAX_IN_FLIGHT);
+        assert_eq!(confirmed.load(Relaxed), 1);
+
+        publisher
+            .ack_through
+            .as_ref()
+            .unwrap()
+            .store(u64::MAX, Relaxed);
+        let Poll::Ready(outcome) = reader.poll(&mut context) else {
+            panic!("confirmation must resume when acknowledgements arrive");
+        };
+        outcome.result.unwrap();
+        assert_eq!(outcome.commits, MAX_IN_FLIGHT as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn a_middle_publish_failure_retries_the_unsettled_rows_in_order() {
+        let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: [
                 begin(41),
                 row(),
-                ReplicationFrame::Keepalive { wal_end: 35 },
+                row(),
+                row(),
+                ReplicationFrame::Keepalive { wal_end: 41 },
+                commit(41),
+                ReplicationFrame::Keepalive { wal_end: 42 },
             ]
-            .into_iter()
-            .chain((1..row_count).map(|_| row()))
-            .chain([ReplicationFrame::Commit {
-                commit_lsn: 41,
-                end_lsn: commit_end,
-            }])
-            .collect(),
+            .into(),
             confirmed: &confirmed,
-            commit_ready: Some(&commit_ready),
+            hold_open: false,
+            late_frame: None,
         };
         let config = reader_config();
         let publisher = Publisher {
-            retry_ordinal: Some(last_ordinal),
+            ack_script: Mutex::new(
+                [
+                    (2, Err(anyhow::anyhow!("first refusal"))),
+                    (3, Err(anyhow::anyhow!(WRONG_LAST))),
+                ]
+                .into(),
+            ),
             ..Publisher::default()
         };
         let retry = async |_| {
             assert_eq!(confirmed.load(Relaxed), 1);
             false
         };
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
         let mut context = Context::from_waker(Waker::noop());
-        assert!(reader.as_mut().poll(&mut context).is_pending());
-        assert_eq!(publisher.settled.load(Relaxed), settled_before_commit);
-        assert!(
-            publisher
-                .sent
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|row| row.ordinal)
-                .eq(0..=last_ordinal)
-        );
-        assert_eq!(confirmed.load(Relaxed), 1);
-
-        commit_ready.store(true, Relaxed);
-        assert!(reader.as_mut().poll(&mut context).is_pending());
-        assert!(
-            publisher
-                .sent
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|row| row.ordinal)
-                .eq((0..=last_ordinal).chain([last_ordinal]))
-        );
-        assert_eq!(confirmed.load(Relaxed), 1);
-
-        publisher.last_ready.store(true, Relaxed);
         let Poll::Ready(outcome) = reader.poll(&mut context) else {
-            panic!("reader still pending after all acknowledgements settled");
+            panic!("the retries must settle");
         };
         outcome.result.unwrap();
-        assert_eq!(confirmed.load(Relaxed), commit_end);
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.sequence)
+                .eq([1, 2, 3, 2, 3])
+        );
+        assert_eq!(
+            publisher.info_reads.load(Relaxed),
+            2,
+            "read the tail again for the first failure"
+        );
+        assert_eq!(confirmed.load(Relaxed), 42);
     }
 
-    #[test]
-    fn mismatched_commit_reopens_without_confirmation() {
+    #[tokio::test(start_paused = true)]
+    async fn a_full_batch_of_successor_refusals_retries_within_the_duplicate_window() {
+        let confirmed = AtomicU64::new(1);
+        let count = MAX_IN_FLIGHT as u64;
+        let mut input = Input {
+            frames: transactions(count).collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_script: Mutex::new(
+                (1..=count)
+                    .map(|sequence| (sequence, Err(anyhow::anyhow!(WRONG_LAST))))
+                    .collect(),
+            ),
+            ..Publisher::default()
+        };
+        let config = reader_config();
+        let started = tokio::time::Instant::now();
+        let outcome = drain(&mut input, &config, &publisher, &|| false, &async |delay| {
+            tokio::time::sleep(delay).await;
+            false
+        })
+        .await;
+        outcome.result.unwrap();
+        assert!(started.elapsed() < CDC_DUPLICATE_WINDOW);
+        assert_eq!(publisher.stream_tail.load(Relaxed), count);
+        assert_eq!(confirmed.load(Relaxed), 42 + (count - 1) * 2);
+    }
+
+    #[tokio::test]
+    async fn a_lost_ack_checks_the_original_sequence_after_the_tail_advances() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(2)
+                .chain([ReplicationFrame::Keepalive { wal_end: 44 }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher {
+            ack_script: Mutex::new(
+                [
+                    (1, Err(anyhow::anyhow!("ack lost"))),
+                    (
+                        3,
+                        Ok(Published {
+                            sequence: 1,
+                            duplicate: true,
+                        }),
+                    ),
+                ]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        let retry = async |_| {
+            assert_eq!(confirmed.load(Relaxed), 1);
+            publisher.stream_tail.store(2, Relaxed);
+            false
+        };
+        let reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.poll(&mut context) else {
+            panic!("matching duplicate acknowledgement must settle");
+        };
+        outcome.result.unwrap();
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.sequence)
+                .eq([1, 2, 3])
+        );
+        assert_eq!(confirmed.load(Relaxed), 44);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_batch_of_lost_acks_is_probed_in_order_before_expiry() {
+        let confirmed = AtomicU64::new(1);
+        let count = MAX_IN_FLIGHT as u64;
+        let mut input = Input {
+            frames: std::iter::once(begin(41))
+                .chain(std::iter::repeat_with(row).take(MAX_IN_FLIGHT))
+                .chain([commit(41)])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_script: Mutex::new(
+                (1..=count)
+                    .map(|sequence| (sequence, Err(anyhow::anyhow!("ack lost"))))
+                    .chain((1..=count).map(|sequence| {
+                        (
+                            count + 1,
+                            Ok(Published {
+                                sequence,
+                                duplicate: true,
+                            }),
+                        )
+                    }))
+                    .collect(),
+            ),
+            ..Publisher::default()
+        };
+        let started = tokio::time::Instant::now();
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |delay| {
+                publisher.stream_tail.store(count, Relaxed);
+                tokio::time::sleep(delay).await;
+                false
+            },
+        )
+        .await;
+        outcome.result.unwrap();
+        assert!(started.elapsed() < CDC_DUPLICATE_WINDOW);
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.ordinal)
+                .eq((0..count).chain(0..count))
+        );
+        assert_eq!(confirmed.load(Relaxed), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_longer_than_the_duplicate_window_recovers_if_nothing_was_stored() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(1)
+                .chain([ReplicationFrame::Keepalive { wal_end: 42 }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_script: Mutex::new([(1, Err(anyhow::anyhow!("NATS unavailable")))].into()),
+            ..Publisher::default()
+        };
+        let started = tokio::time::Instant::now();
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |delay| {
+                assert_eq!(confirmed.load(Relaxed), 1);
+                assert_eq!(publisher.stream_tail.load(Relaxed), 0);
+                tokio::time::sleep(delay).await;
+                if started.elapsed() <= CDC_DUPLICATE_WINDOW {
+                    publisher
+                        .ack_script
+                        .lock()
+                        .unwrap()
+                        .push_back((1, Err(anyhow::anyhow!("NATS unavailable"))));
+                }
+                false
+            },
+        )
+        .await;
+        outcome.result.unwrap();
+        assert!(started.elapsed() > CDC_DUPLICATE_WINDOW);
+        assert_eq!(publisher.stream_tail.load(Relaxed), 1);
+        assert_eq!(confirmed.load(Relaxed), 42);
+    }
+
+    #[tokio::test]
+    async fn a_second_reader_with_a_stale_sequence_cannot_rebase_its_failed_message() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(2)
+                .chain([ReplicationFrame::Keepalive { wal_end: 44 }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher {
+            ack_script: Mutex::new(
+                [1, 3]
+                    .into_iter()
+                    .map(|sequence| (sequence, Err(anyhow::anyhow!(WRONG_LAST))))
+                    .collect(),
+            ),
+            ..Publisher::default()
+        };
+        let retry = async |_| {
+            publisher.stream_tail.store(2, Relaxed);
+            false
+        };
+        let reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.poll(&mut context) else {
+            panic!("a stale reader must stop");
+        };
+        assert!(outcome.result.unwrap_err().is_publish_order_gap());
+        assert!(
+            publisher
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| row.sequence)
+                .eq([1, 2, 3])
+        );
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_in_process_retries_the_same_message_or_stops_at_the_limit() {
+        for (conflicts, stops) in [(1, false), (DUPLICATE_IN_PROCESS_RETRIES + 1, true)] {
+            let confirmed = AtomicU64::new(1);
+            let mut input = Input {
+                frames: transactions(1)
+                    .chain([ReplicationFrame::Keepalive { wal_end: 42 }])
+                    .collect(),
+                confirmed: &confirmed,
+                hold_open: false,
+                late_frame: None,
+            };
+            let config = reader_config();
+            let publisher = Publisher {
+                ack_script: Mutex::new(
+                    (0..conflicts)
+                        .map(|_| (1, Err(anyhow::anyhow!(IN_PROCESS))))
+                        .collect(),
+                ),
+                ..Publisher::default()
+            };
+            let waits = AtomicUsize::new(0);
+            let retry = async |delay: Duration| {
+                assert!(!delay.is_zero());
+                assert_eq!(confirmed.load(Relaxed), 1);
+                waits.fetch_add(1, Relaxed);
+                false
+            };
+            let reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(outcome) = reader.poll(&mut context) else {
+                panic!("the scripted conflicts must run to completion");
+            };
+            if stops {
+                assert!(outcome.result.unwrap_err().is_publish_order_gap());
+                assert_eq!(confirmed.load(Relaxed), 1);
+            } else {
+                outcome.result.unwrap();
+                assert_eq!(confirmed.load(Relaxed), 42);
+            }
+            assert_eq!(
+                waits.load(Relaxed) as u64,
+                conflicts.min(DUPLICATE_IN_PROCESS_RETRIES)
+            );
+            assert!(
+                publisher
+                    .sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.sequence == 1)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_ack_sequence_stops_with_a_capture_gap_even_for_a_nonduplicate() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(3)
+                .chain([ReplicationFrame::Keepalive { wal_end: 46 }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let config = reader_config();
+        let publisher = Publisher {
+            ack_script: Mutex::new(
+                [(
+                    2,
+                    Ok(Published {
+                        sequence: 3,
+                        duplicate: false,
+                    }),
+                )]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        let retry = async |_| panic!("a sequence mismatch must stop without retry");
+        let reader = pin!(drain(&mut input, &config, &publisher, &|| false, &retry));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(outcome) = reader.poll(&mut context) else {
+            panic!("the reader must stop immediately");
+        };
+        let failure = outcome.result.unwrap_err();
+        assert_eq!(failure.fate, SessionFate::CaptureGap);
+        assert!(failure.is_publish_order_gap());
+        assert_eq!(confirmed.load(Relaxed), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_the_open_commit_and_its_ack() {
+        let confirmed = AtomicU64::new(1);
+        let (send_commit, mut commit_frame) = tokio::sync::oneshot::channel();
+        let mut input = Input {
+            frames: [begin(41), row()].into(),
+            confirmed: &confirmed,
+            hold_open: true,
+            late_frame: Some(&mut commit_frame),
+        };
+        let publisher = Publisher {
+            ack_through: Some(AtomicU64::new(0)),
+            ..Publisher::default()
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let config = reader_config();
+        let mut reader = pin!(super::drain(
+            &mut input,
+            &config,
+            &publisher,
+            &|| false,
+            &async |_| false,
+            async { stopped.await.unwrap() },
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert_eq!(publisher.sent.lock().unwrap().len(), 1);
+        stop.send(()).unwrap();
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        send_commit.send(commit(41)).unwrap();
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        assert_eq!(confirmed.load(Relaxed), 1);
+        publisher.ack_through.as_ref().unwrap().store(1, Relaxed);
+        let Poll::Ready(outcome) = reader.poll(&mut context) else {
+            panic!("shutdown must finish the delayed commit");
+        };
+        outcome.result.unwrap();
+        assert_eq!(confirmed.load(Relaxed), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_holds_the_position_if_the_ack_never_arrives() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(1).collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_through: Some(AtomicU64::new(0)),
+            ..Publisher::default()
+        };
+        let outcome = tokio::time::timeout(
+            SHUTDOWN_ACK_WAIT + Duration::from_secs(1),
+            drain(
+                &mut input,
+                &reader_config(),
+                &publisher,
+                &|| false,
+                &async |_| false,
+            ),
+        )
+        .await
+        .unwrap();
+        outcome.result.unwrap();
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_detects_a_late_wrong_ack_after_a_retryable_failure() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(2).collect(),
+            confirmed: &confirmed,
+            hold_open: true,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_through: Some(AtomicU64::new(0)),
+            delayed_ack: Some((2, Duration::from_millis(1))),
+            ack_script: Mutex::new(
+                [
+                    (1, Err(anyhow::anyhow!("lost acknowledgement"))),
+                    (
+                        2,
+                        Ok(Published {
+                            sequence: 1,
+                            duplicate: false,
+                        }),
+                    ),
+                ]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let config = reader_config();
+        let mut reader = pin!(super::drain(
+            &mut input,
+            &config,
+            &publisher,
+            &|| false,
+            &async |_| panic!("shutdown must not retry"),
+            async { stopped.await.unwrap() },
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+        stop.send(()).unwrap();
+        publisher.ack_through.as_ref().unwrap().store(2, Relaxed);
+        assert!(reader.as_mut().poll(&mut context).is_pending());
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("the wrong acknowledgement arrives before shutdown expires");
+        assert!(outcome.result.unwrap_err().is_publish_order_gap());
+        assert_eq!(confirmed.load(Relaxed), 1);
+        assert_eq!(publisher.sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_publish_does_not_hide_a_later_wrong_ack() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(3).collect(),
+            confirmed: &confirmed,
+            hold_open: true,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            ack_script: Mutex::new(
+                [
+                    (1, Err(anyhow::anyhow!(WRONG_LAST))),
+                    (
+                        2,
+                        Ok(Published {
+                            sequence: 1,
+                            duplicate: false,
+                        }),
+                    ),
+                    (3, Err(anyhow::anyhow!(IN_PROCESS))),
+                ]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("a queued wrong ack must stop the reader before any retry"),
+        )
+        .await;
+        assert!(outcome.result.unwrap_err().is_publish_order_gap());
+        assert_eq!(confirmed.load(Relaxed), 1);
+        assert_eq!(outcome.duplicate_in_process, 1);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_begin_does_not_publish_the_open_transaction_again() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: [begin(41), row(), begin(41), row(), commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher::default();
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("a repeated Begin must not retry a publish"),
+        )
+        .await;
+        assert_eq!(outcome.result.unwrap_err().fate, SessionFate::Reopen);
+        assert_eq!(publisher.sent.lock().unwrap().len(), 1);
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatched_commit_reopens_without_confirmation() {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: [
@@ -1096,7 +2416,8 @@ mod tests {
             ]
             .into(),
             confirmed: &confirmed,
-            commit_ready: None,
+            hold_open: false,
+            late_frame: None,
         };
         let config = reader_config();
         let publisher = Publisher::default();
@@ -1110,8 +2431,8 @@ mod tests {
         assert_eq!(confirmed.load(Relaxed), 1);
     }
 
-    #[test]
-    fn late_causation_does_not_stamp_later_rows() {
+    #[tokio::test]
+    async fn late_causation_does_not_stamp_later_rows() {
         let confirmed = AtomicU64::new(1);
         let mut input = Input {
             frames: [
@@ -1130,7 +2451,8 @@ mod tests {
             ]
             .into(),
             confirmed: &confirmed,
-            commit_ready: None,
+            hold_open: false,
+            late_frame: None,
         };
         let config = reader_config();
         let publisher = Publisher::default();
@@ -1151,22 +2473,27 @@ mod tests {
         let mut input = Input {
             frames: VecDeque::new(),
             confirmed: &confirmed,
-            commit_ready: None,
+            hold_open: false,
+            late_frame: None,
         };
-        let mut prepared = pin!(prepare_message(
-            &mut input,
-            1,
-            envelope,
-            "subject".into(),
-            "id".into(),
-            PAYLOAD_LIMIT,
-            replica_key,
-        ));
-        let mut context = Context::from_waker(Waker::noop());
-        let Poll::Ready(result) = prepared.as_mut().poll(&mut context) else {
-            panic!("preparing an event with a ready source must settle");
-        };
-        result.unwrap()
+        let event = SourceEvent::Cdc(envelope);
+        let mut message = PreparedMsg::new(&event, "subject".into(), "id".into()).unwrap();
+        if message.payload.len() > PAYLOAD_LIMIT {
+            let mut prepared = pin!(trim_message(
+                &mut input,
+                1,
+                event,
+                &mut message,
+                PAYLOAD_LIMIT,
+                replica_key,
+            ));
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(result) = prepared.as_mut().poll(&mut context) else {
+                panic!("preparing an event with a ready source must settle");
+            };
+            result.unwrap();
+        }
+        message
     }
 
     #[test]
@@ -1246,8 +2573,48 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn a_large_key_or_a_broker_size_refusal_stops_without_retry_or_confirmation() {
+    #[tokio::test]
+    async fn a_protected_row_that_fits_only_without_a_predecessor_is_published() {
+        let confirmed = AtomicU64::new(1);
+        let large_key = ReplicationFrame::Row {
+            op: Op::Insert,
+            schema: "orders".into(),
+            table: "orders".into(),
+            relation_oid: 1,
+            old: None,
+            new: Some(
+                [("id".into(), "k".repeat(2_048).into())]
+                    .into_iter()
+                    .collect(),
+            ),
+            replica_key: ["id".into()].into(),
+            unavailable: Vec::new(),
+        };
+        let mut input = Input {
+            frames: [begin(41), row(), large_key, commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            pipelined_payload_limit: Some(1_024),
+            ..Publisher::default()
+        };
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("a payload that fits without the predecessor does not need a retry"),
+        )
+        .await;
+        outcome.result.unwrap();
+        assert_eq!(publisher.stream_tail.load(Relaxed), 2);
+        assert_eq!(confirmed.load(Relaxed), 42);
+    }
+
+    #[tokio::test]
+    async fn a_large_key_or_a_broker_size_refusal_stops_without_retry_or_confirmation() {
         for (size, refuse_payload) in [(PAYLOAD_LIMIT, false), (1, true)] {
             let confirmed = AtomicU64::new(1);
             let mut input = Input {
@@ -1278,7 +2645,8 @@ mod tests {
                 ]
                 .into(),
                 confirmed: &confirmed,
-                commit_ready: None,
+                hold_open: false,
+                late_frame: None,
             };
             let config = reader_config();
             let publisher = Publisher {
@@ -1300,6 +2668,279 @@ mod tests {
                 assert!(sent.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_input_error_waits_for_a_wrong_ack_without_confirming() {
+        let confirmed = AtomicU64::new(1);
+        let (send_frame, mut receive_frame) = tokio::sync::oneshot::channel();
+        drop(send_frame);
+        let mut input = Input {
+            frames: [begin(41), row(), commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: Some(&mut receive_frame),
+        };
+        let publisher = Publisher {
+            delayed_ack: Some((1, Duration::from_millis(1))),
+            ack_script: Mutex::new(
+                [(
+                    1,
+                    Ok(Published {
+                        sequence: 2,
+                        duplicate: false,
+                    }),
+                )]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        tokio::time::pause();
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("the reader cannot retry once input fails"),
+        )
+        .await;
+        assert!(outcome.result.unwrap_err().is_publish_order_gap());
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relation_lookup_failure_does_not_hide_a_late_wrong_ack() {
+        let confirmed = AtomicU64::new(1);
+        let mut unavailable = row();
+        let ReplicationFrame::Row { relation_oid, .. } = &mut unavailable else {
+            unreachable!()
+        };
+        *relation_oid = UNAVAILABLE_RELATION;
+        let mut input = Input {
+            frames: [begin(41), row(), unavailable, commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            reply_delay: Some(Duration::from_millis(1)),
+            ack_script: Mutex::new(
+                [(
+                    1,
+                    Ok(Published {
+                        sequence: 2,
+                        duplicate: false,
+                    }),
+                )]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("the reader cannot retry after the lookup fails"),
+        )
+        .await;
+        assert!(outcome.result.unwrap_err().is_publish_order_gap());
+        assert_eq!(confirmed.load(Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_pipelines_delayed_probes_across_unconfirmed_transactions() {
+        let confirmed = AtomicU64::new(1);
+        let replay_count = MAX_IN_FLIGHT + 17;
+        let tail = replay_count as u64;
+        let mut input = Input {
+            frames: transactions(tail + 1).collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            reply_delay: Some(Duration::from_secs(1)),
+            stream_tail: AtomicU64::new(tail),
+            ack_script: Mutex::new(
+                (1..=tail)
+                    .map(|sequence| {
+                        (
+                            tail + 1,
+                            Ok(Published {
+                                sequence,
+                                duplicate: true,
+                            }),
+                        )
+                    })
+                    .collect(),
+            ),
+            ..Publisher::default()
+        };
+        let started = tokio::time::Instant::now();
+        let config = reader_config();
+        let retry = async |_| panic!("all IDs in the replayed prefix are still available");
+        let check_in_flight = async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(publisher.sent.lock().unwrap().len(), MAX_IN_FLIGHT + 1);
+            assert_eq!(confirmed.load(Relaxed), 42);
+        };
+        let (outcome, ()) = tokio::join!(
+            drain(&mut input, &config, &publisher, &|| false, &retry,),
+            check_in_flight
+        );
+        outcome.result.unwrap();
+        assert!(started.elapsed() < CDC_DUPLICATE_WINDOW);
+        assert_eq!(confirmed.load(Relaxed), 42 + tail * 2);
+        assert_eq!(publisher.stream_tail.load(Relaxed), tail + 1);
+        let sent = publisher.sent.lock().unwrap();
+        assert!(sent[0].payload_len > 0);
+        assert!(sent[1..replay_count].iter().all(|msg| msg.payload_len == 0));
+        assert!(sent[replay_count].payload_len > 0);
+    }
+
+    #[tokio::test]
+    async fn restart_holds_confirmation_if_a_known_replay_id_is_missing() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(4).collect(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            stream_tail: AtomicU64::new(3),
+            ack_script: Mutex::new(
+                [
+                    (
+                        4,
+                        Ok(Published {
+                            sequence: 1,
+                            duplicate: true,
+                        }),
+                    ),
+                    (4, Err(anyhow::anyhow!(WRONG_LAST))),
+                    (
+                        4,
+                        Ok(Published {
+                            sequence: 3,
+                            duplicate: true,
+                        }),
+                    ),
+                ]
+                .into(),
+            ),
+            ..Publisher::default()
+        };
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("the broker reported that the required ID is missing"),
+        )
+        .await;
+        assert!(outcome.result.unwrap_err().is_publish_order_gap());
+        assert_eq!(confirmed.load(Relaxed), 42);
+        assert_eq!(publisher.stream_tail.load(Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn restart_probes_before_refusing_an_oversized_protected_event() {
+        let protected_row = || ReplicationFrame::Row {
+            op: Op::Insert,
+            schema: "orders".into(),
+            table: "orders".into(),
+            relation_oid: 1,
+            old: None,
+            new: Some([("id".into(), "key".into())].into_iter().collect()),
+            replica_key: ["id".into()].into(),
+            unavailable: Vec::new(),
+        };
+        let confirmed = AtomicU64::new(1);
+        let run_input = || Input {
+            frames: [begin(41), protected_row(), commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let config = reader_config();
+        let original = Publisher {
+            stream_tail: AtomicU64::new(9),
+            ..Publisher::default()
+        };
+        let retry = async |_| panic!("the broker replies without a retry");
+        drain(&mut run_input(), &config, &original, &|| false, &retry)
+            .await
+            .result
+            .unwrap();
+        let limit = original.sent.lock().unwrap()[0].payload_len;
+        let tail = original.stream_tail.load(Relaxed);
+        assert_eq!(tail, 10);
+
+        for reply in [
+            Ok(Published {
+                sequence: tail,
+                duplicate: true,
+            }),
+            Err(anyhow::anyhow!(WRONG_LAST)),
+        ] {
+            let duplicate = reply.is_ok();
+            confirmed.store(1, Relaxed);
+            let replay = Publisher {
+                single_digit_payload_limit: Some(limit),
+                stream_tail: AtomicU64::new(tail),
+                ack_script: Mutex::new([(tail + 1, reply)].into()),
+                ..Publisher::default()
+            };
+            let outcome = drain(&mut run_input(), &config, &replay, &|| false, &retry).await;
+            if duplicate {
+                outcome.result.unwrap();
+                assert_eq!(confirmed.load(Relaxed), 42);
+            } else {
+                assert_eq!(outcome.result.unwrap_err().fate, SessionFate::Fatal);
+                assert_eq!(confirmed.load(Relaxed), 1);
+            }
+            assert_eq!(replay.stream_tail.load(Relaxed), tail);
+            let sent = replay.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].payload_len, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_publishes_a_trimmed_event_without_sending_a_probe() {
+        let confirmed = AtomicU64::new(1);
+        let mut large_row = row();
+        let ReplicationFrame::Row { new: Some(new), .. } = &mut large_row else {
+            unreachable!()
+        };
+        new.insert("body".into(), "x".repeat(2_048).into());
+        let mut input = Input {
+            frames: [begin(41), large_row, commit(41)].into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            stream_tail: AtomicU64::new(10),
+            single_digit_payload_limit: Some(1_024),
+            ..Publisher::default()
+        };
+        drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &|| false,
+            &async |_| panic!("the trimmed event needs no retry"),
+        )
+        .await
+        .result
+        .unwrap();
+        let sent = publisher.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].payload_len > 0);
+        assert_eq!(confirmed.load(Relaxed), 42);
     }
 
     #[test]

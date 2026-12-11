@@ -1,6 +1,5 @@
 //! Private Postgres, NATS, and object store servers using the platform images.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -275,6 +274,7 @@ pub fn render_platform_with(values: Value, show_only: &[&str]) -> Result<Vec<Val
 /// A private NATS server with the rendered platform configuration, removed on drop.
 pub struct Nats {
     container: ContainerAsync<GenericImage>,
+    _peers: Vec<ContainerAsync<GenericImage>>,
     _cert_directory: TempDir,
     ca_file: PathBuf,
     url: Url,
@@ -305,23 +305,68 @@ impl Nats {
     }
 }
 
-/// Start the NATS server of the rendered platform chart.
+/// Start the NATS members of the rendered platform chart.
 ///
-/// The container gets the server's rendered mounts, arguments and environment.
-/// The operator Secret holds `operator_include`, the file that identity bootstrap
-/// returns. Each Certificate Secret holds a new self-signed certificate for the
-/// names of the rendered Certificate.
+/// Each container uses the server's rendered mounts, arguments and environment.
+/// The operator Secret holds `operator_include`. The containers share a test
+/// certificate and use Docker DNS in place of the Kubernetes headless Service.
 pub async fn start_nats(platform: &[Value], operator_include: &str) -> Result<Nats> {
     let values: PlatformValues<'_> = serde_saphyr::from_str(PLATFORM_VALUES)?;
     let image_reference = values.nats.container.image.full_image_name;
     let statefulset = values.nats.fullname_override;
-    let pod = &rendered(platform, "StatefulSet", statefulset)?["spec"]["template"]["spec"];
+    let spec = &rendered(platform, "StatefulSet", statefulset)?["spec"];
+    let replicas = spec["replicas"]
+        .as_u64()
+        .context("read rendered NATS replica count")?;
+    let pod = &spec["template"]["spec"];
     let container = items(pod, "containers")
         .find(|container| container["image"] == image_reference)
         .context("the NATS pod has no container of the platform NATS image")?;
 
-    let mut secrets = BTreeMap::new();
-    let mut server_ca = None;
+    let cert_directory = tempfile::Builder::new()
+        .prefix("wamn-nats-test-")
+        .tempdir()
+        .context("create NATS certificate directory")?;
+    let network = cert_directory
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("derive NATS test network name")?;
+    let members: Vec<_> = (0..replicas)
+        .map(|index| format!("{network}-{index}"))
+        .collect();
+    let mut names = members.clone();
+    let mut route_domain = None;
+    for certificate in platform
+        .iter()
+        .filter(|object| object["kind"] == "Certificate")
+    {
+        let spec = &certificate["spec"];
+        let Some(secret) = spec["secretName"].as_str() else {
+            continue;
+        };
+        if !items(pod, "volumes").any(|volume| volume["secret"]["secretName"] == secret) {
+            continue;
+        }
+        for name in ["dnsNames", "ipAddresses"]
+            .into_iter()
+            .flat_map(|key| items(spec, key))
+        {
+            let name = name.as_str().context("Certificate names must be text")?;
+            if items(spec, "usages").any(|usage| usage == "client auth")
+                && let Some(domain) = name.strip_prefix("*.")
+            {
+                route_domain = Some(domain);
+            }
+            names.push(name.to_owned());
+        }
+    }
+    let certificate = rcgen::generate_simple_self_signed(names)?;
+    let pem = certificate.cert.pem().into_bytes();
+    let key = certificate.signing_key.serialize_pem().into_bytes();
+    let ca_file = cert_directory.path().join("ca.crt");
+    std::fs::write(&ca_file, &pem).context("write NATS trust certificate")?;
+
     let mut files = Vec::new();
     let mut directories = Vec::new();
     for mount in items(container, "volumeMounts") {
@@ -330,23 +375,34 @@ pub async fn start_nats(platform: &[Value], operator_include: &str) -> Result<Na
         if let Some(name) = volume.and_then(|volume| volume["configMap"]["name"].as_str()) {
             let config = rendered(platform, "ConfigMap", name)?;
             for (key, data) in config["data"].as_object().into_iter().flatten() {
-                let data = data.as_str().context("ConfigMap data must be text")?;
-                files.push((format!("{path}/{key}"), data.as_bytes().to_vec()));
+                let mut data = data
+                    .as_str()
+                    .context("ConfigMap data must be text")?
+                    .to_owned();
+                if replicas > 1 && key == "nats.conf" {
+                    let domain = route_domain.context("read the NATS route certificate domain")?;
+                    for (index, member) in members.iter().enumerate() {
+                        let route = format!("{statefulset}-{index}.{domain}:");
+                        ensure!(
+                            data.contains(&route),
+                            "rendered NATS route for member {index} is missing"
+                        );
+                        data = data.replace(&route, &format!("{member}:"));
+                    }
+                }
+                files.push((format!("{path}/{key}"), data.into_bytes()));
             }
         } else if let Some(name) = volume.and_then(|volume| volume["secret"]["secretName"].as_str())
         {
-            if !secrets.contains_key(name) {
-                let data = secret_data(platform, name, operator_include)?;
-                if let Some((_, ca)) = data.iter().find(|(key, _)| *key == "ca.crt") {
-                    ensure!(
-                        server_ca.replace(ca.clone()).is_none(),
-                        "the NATS pod mounts more than one certificate Secret"
-                    );
+            if name == OPERATOR_SECRET.0 {
+                files.push((
+                    format!("{path}/{}", OPERATOR_SECRET.1),
+                    operator_include.as_bytes().to_vec(),
+                ));
+            } else {
+                for (file, data) in [("ca.crt", &pem), ("tls.crt", &pem), ("tls.key", &key)] {
+                    files.push((format!("{path}/{file}"), data.clone()));
                 }
-                secrets.insert(name, data);
-            }
-            for (key, data) in &secrets[name] {
-                files.push((format!("{path}/{key}"), data.clone()));
             }
         } else {
             // emptyDir and volume claim mounts start empty.
@@ -354,21 +410,6 @@ pub async fn start_nats(platform: &[Value], operator_include: &str) -> Result<Na
         }
     }
 
-    let mut environment: Vec<(&str, String)> = Vec::new();
-    for variable in items(container, "env") {
-        let name = text(variable, "name")?;
-        let value = if variable["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.name" {
-            format!("{statefulset}-0")
-        } else {
-            let value = text(variable, "value")?;
-            environment
-                .iter()
-                .fold(value.to_owned(), |value, (name, known)| {
-                    value.replace(&format!("$({name})"), known)
-                })
-        };
-        environment.push((name, value));
-    }
     let port = items(container, "ports")
         .find(|port| port["name"] == "nats")
         .and_then(|port| port["containerPort"].as_u64())
@@ -382,77 +423,61 @@ pub async fn start_nats(platform: &[Value], operator_include: &str) -> Result<Na
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let cert_directory = tempfile::tempdir().context("create NATS certificate directory")?;
-    let ca_file = cert_directory.path().join("ca.crt");
-    std::fs::write(
-        &ca_file,
-        server_ca.context("the NATS pod mounts no certificate Secret")?,
-    )
-    .context("write NATS trust certificate")?;
-
     let image = pinned_image(image_reference)?
         .with_entrypoint("/bin/sh")
         .with_wait_for(WaitFor::message_on_stderr("Server is ready"));
-    let mut request = publish_on_loopback(image, port).with_cmd(
-        ["-ec", START_NATS, "sh"]
-            .into_iter()
-            .chain(directories)
-            .chain(["--"])
-            .chain(arguments),
-    );
-    for (path, data) in files {
-        request = request.with_copy_to(path, data);
+    let mut peers = Vec::with_capacity(members.len());
+    for (index, member) in members.into_iter().enumerate() {
+        let mut request = publish_on_loopback(image.clone(), port).with_cmd(
+            ["-ec", START_NATS, "sh"]
+                .into_iter()
+                .chain(directories.iter().copied())
+                .chain(["--"])
+                .chain(arguments.iter().copied()),
+        );
+        if replicas > 1 {
+            request = request.with_network(network).with_container_name(member);
+        }
+        for (path, data) in &files {
+            request = request.with_copy_to(path, data.clone());
+        }
+        let mut environment: Vec<(&str, String)> = Vec::new();
+        for variable in items(container, "env") {
+            let name = text(variable, "name")?;
+            let value = if variable["valueFrom"]["fieldRef"]["fieldPath"] == "metadata.name" {
+                format!("{statefulset}-{index}")
+            } else {
+                let value = text(variable, "value")?;
+                environment
+                    .iter()
+                    .fold(value.to_owned(), |value, (name, known)| {
+                        value.replace(&format!("$({name})"), known)
+                    })
+            };
+            environment.push((name, value));
+        }
+        for (name, value) in environment {
+            request = request.with_env_var(name, value);
+        }
+        peers.push(
+            request
+                .with_startup_timeout(Duration::from_secs(120))
+                .start()
+                .await
+                .context("start the NATS test container")?,
+        );
     }
-    for (name, value) in environment {
-        request = request.with_env_var(name, value);
-    }
-    let container = request
-        .with_startup_timeout(Duration::from_secs(120))
-        .start()
-        .await
-        .context("start the NATS test container")?;
+    let container = peers
+        .pop()
+        .context("the rendered NATS StatefulSet has no members")?;
     let host_port = container.get_host_port_ipv4(port).await?;
     Ok(Nats {
         container,
+        _peers: peers,
         _cert_directory: cert_directory,
         ca_file,
         url: Url::parse(&format!("nats://127.0.0.1:{host_port}"))?,
     })
-}
-
-/// The data that the platform's producer writes to a Secret the NATS pod mounts.
-fn secret_data(
-    platform: &[Value],
-    name: &str,
-    operator_include: &str,
-) -> Result<Vec<(&'static str, Vec<u8>)>> {
-    if name == OPERATOR_SECRET.0 {
-        return Ok(vec![(
-            OPERATOR_SECRET.1,
-            operator_include.as_bytes().to_vec(),
-        )]);
-    }
-    let certificate = platform
-        .iter()
-        .find(|object| object["kind"] == "Certificate" && object["spec"]["secretName"] == name)
-        .with_context(|| format!("no rendered producer of the Secret {name}"))?;
-    let names = ["dnsNames", "ipAddresses"]
-        .into_iter()
-        .flat_map(|key| items(&certificate["spec"], key))
-        .map(|name| name.as_str().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()
-        .context("Certificate names must be text")?;
-    let certificate = rcgen::generate_simple_self_signed(names)?;
-    let certificate_pem = certificate.cert.pem().into_bytes();
-    // The self-signed certificate is its own CA, as for the Postgres helper.
-    Ok(vec![
-        ("ca.crt", certificate_pem.clone()),
-        ("tls.crt", certificate_pem),
-        (
-            "tls.key",
-            certificate.signing_key.serialize_pem().into_bytes(),
-        ),
-    ])
 }
 
 fn rendered<'a>(platform: &'a [Value], type_: &str, name: &str) -> Result<&'a Value> {
