@@ -3,7 +3,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -11,6 +10,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use wamn_broker::nats::{CA_FILE, PlatformNats};
 use wamn_broker::publisher::JetStreamPublisher;
+use wamn_cdc_reader::readiness::Probes;
 use wamn_cdc_reader::replication::ReplicationSource;
 use wamn_event::reader::ReaderConfig;
 use wamn_registry::Triple;
@@ -21,7 +21,7 @@ struct Cli {
     /// Mounted reader settings as JSON.
     #[arg(long)]
     settings: PathBuf,
-    /// HTTP readiness port.
+    /// HTTP probe port.
     #[arg(long)]
     probe_port: u16,
 }
@@ -40,12 +40,18 @@ struct Settings {
 
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| default_log_filter());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .log_internal_errors(false)
         .init();
+}
+
+fn default_log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(
+        "info,pg_walstream::connection::native::connection=warn,pg_walstream::connection::libpq=warn",
+    )
 }
 
 #[tokio::main]
@@ -74,18 +80,18 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cli.probe_port)))
         .await
-        .context("bind the CDC readiness port")?;
-    let session_open = Arc::new(AtomicBool::new(false));
+        .context("bind the CDC probe port")?;
+    let probes = Arc::new(Probes::default());
     tokio::select! {
-        result = wamn_cdc_reader::readiness::serve(listener, Arc::clone(&session_open)) => match result {},
-        result = capture(settings, &token, &session_open) => result,
+        result = wamn_cdc_reader::readiness::serve(listener, Arc::clone(&probes)) => match result {},
+        result = capture(settings, &token, &probes) => result,
     }
 }
 
 async fn capture(
     settings: Settings,
     token: &CancellationToken,
-    session_open: &AtomicBool,
+    probes: &Probes,
 ) -> anyhow::Result<()> {
     let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
     let source = tokio::select! {
@@ -93,6 +99,7 @@ async fn capture(
         () = token.cancelled() => return Ok(()),
         result = ReplicationSource::prepare(&settings.database, settings.cdc_name) => Arc::new(result?),
     };
+    probes.track(&source);
     let broker = PlatformNats {
         nats_url: settings.nats_url,
         nats_tls_ca: CA_FILE.into(),
@@ -106,16 +113,38 @@ async fn capture(
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),
     };
-    wamn_cdc_reader::run(&source, &config, &publisher, token, session_open).await
+    wamn_cdc_reader::run(&source, &config, &publisher, token, &probes.session_open).await
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use std::fs::OpenOptions;
-    use std::process::Command;
+    use tracing::Level;
+    use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
 
     #[test]
+    fn default_log_filter_suppresses_standby_status_at_info() {
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_filter(super::default_log_filter()));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                !tracing::event_enabled!(target: "pg_walstream::connection::native::connection", Level::INFO)
+            );
+            assert!(
+                !tracing::event_enabled!(target: "pg_walstream::connection::libpq", Level::INFO)
+            );
+            assert!(
+                tracing::event_enabled!(target: "pg_walstream::connection::native::connection", Level::WARN)
+            );
+            assert!(tracing::event_enabled!(target: "wamn::event_reader", Level::INFO));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn logging_survives_output_failure() {
+        use std::fs::OpenOptions;
+        use std::process::Command;
+
         const CHILD: &str = "WAMN_CDC_READER_LOG_FAILURE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             super::init_tracing();

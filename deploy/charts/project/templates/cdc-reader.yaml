@@ -64,6 +64,11 @@ spec:
           ports: [{name: readiness, containerPort: {{ $probePort }}}]
           readinessProbe:
             httpGet: {path: /readyz, port: readiness}
+            periodSeconds: 5
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: {path: /livez, port: readiness}
+            periodSeconds: 5
           volumeMounts:
             - {name: cdc, mountPath: /etc/wamn/cdc, readOnly: true}
             - {name: database, mountPath: {{ $databaseRoot | quote }}, readOnly: true}
