@@ -505,6 +505,77 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires: bin:helm"]
+fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
+    let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let instance = "abcd1234".parse()?;
+    let app = triple.project.as_str().parse()?;
+    let applied = AppliedProjectSettings {
+        database: serde_json::from_value(
+            json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
+        )?,
+        postgres: PostgresSettings {
+            image: "registry.example/postgres:current".into(),
+            backup: None,
+        },
+        nats_public_key: "reader-key".into(),
+        schemas: vec![triple.project.as_str().parse()?],
+        tables: Some(vec![wamn_package::package_schema::PublicationTable {
+            schema: triple.project.as_str().parse()?,
+            name: "record".parse()?,
+        }]),
+    };
+    let values = render_project_values(
+        &triple,
+        &instance,
+        &connection_for(&triple, &instance, &namespace),
+        &applied,
+        HostCapacity::default(),
+        std::iter::once(&app),
+        &ReaderChart {
+            image: "registry.example/host:current",
+            nats_url: "tls://nats.example",
+            registry_token_metadata: false,
+        },
+        false,
+    )?;
+    let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
+    let objects = template_chart("project", &release, &namespace, &values)?;
+    let reader_name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+    let deployment = objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment" && object["metadata"]["name"] == reader_name)
+        .expect("the chart renders the reader Deployment");
+    let containers = deployment["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .expect("the reader Deployment has containers");
+    let reader = containers
+        .iter()
+        .find(|container| container.get("readinessProbe").is_some())
+        .expect("the reader container has a readiness probe");
+    let liveness = &reader["livenessProbe"]["httpGet"];
+    assert_eq!(liveness["path"], "/livez");
+    assert_eq!(
+        liveness["port"],
+        reader["readinessProbe"]["httpGet"]["port"]
+    );
+    assert_eq!(reader["readinessProbe"]["failureThreshold"], 1);
+    assert_eq!(
+        reader["readinessProbe"]["periodSeconds"],
+        reader["livenessProbe"]["periodSeconds"]
+    );
+    assert!(
+        reader["ports"]
+            .as_array()
+            .expect("the reader exposes its probe port")
+            .iter()
+            .any(|port| port["name"] == liveness["port"])
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
 fn project_storage_uses_the_authored_size_and_optional_class() -> anyhow::Result<()> {
     let settings = PostgresSettings {
         image: "registry.example/postgres:current".into(),

@@ -2,8 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -16,7 +15,7 @@ use postgres_protocol::escape::escape_identifier;
 use sqlx::{
     ConnectOptions as _, Connection as _, PgConnection, Row as _, postgres::PgConnectOptions,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
@@ -30,12 +29,66 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug)]
+pub(crate) struct Progress(Mutex<Positions>);
+
+#[derive(Debug)]
+struct Positions {
+    received: u64,
+    confirmed: u64,
+    last_advance: Instant,
+    waiting_since: Option<Instant>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self(Mutex::new(Positions {
+            received: 0,
+            confirmed: 0,
+            last_advance: Instant::now(),
+            waiting_since: None,
+        }))
+    }
+}
+
+impl Progress {
+    pub(crate) fn receive(&self, position: u64) {
+        let mut positions = self.0.lock().expect("CDC progress lock poisoned");
+        positions.received = positions.received.max(position);
+        if positions.received > positions.confirmed {
+            positions.waiting_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub(crate) fn confirm(&self, position: u64) {
+        let mut positions = self.0.lock().expect("CDC progress lock poisoned");
+        if position > positions.confirmed {
+            let now = Instant::now();
+            positions.confirmed = position;
+            positions.last_advance = now;
+            positions.waiting_since = (position < positions.received).then_some(now);
+        }
+    }
+
+    pub(crate) fn confirmed_age(&self) -> Duration {
+        let positions = self.0.lock().expect("CDC progress lock poisoned");
+        positions.last_advance.elapsed()
+    }
+
+    pub(crate) fn stalled(&self, timeout: Duration) -> bool {
+        let positions = self.0.lock().expect("CDC progress lock poisoned");
+        positions
+            .waiting_since
+            .is_some_and(|since| since.elapsed() >= timeout)
+    }
+}
+
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
     options: PgConnectOptions,
     replication_url: String,
     name: String,
-    last_advance_ms: AtomicI64,
+    progress: Arc<Progress>,
 }
 
 impl fmt::Debug for ReplicationSource {
@@ -79,7 +132,7 @@ impl ReplicationSource {
             options,
             replication_url: input.into(),
             name,
-            last_advance_ms: AtomicI64::new(0),
+            progress: Arc::new(Progress::default()),
         })
     }
 
@@ -93,7 +146,6 @@ impl ReplicationSource {
 
     /// Monitor WAL retention on a separate query connection until cancelled.
     pub fn start_monitor(self: &Arc<Self>, token: CancellationToken) {
-        self.note_progress();
         let source = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -112,9 +164,8 @@ impl ReplicationSource {
         });
     }
 
-    fn note_progress(&self) {
-        self.last_advance_ms
-            .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+    pub(crate) fn progress(&self) -> &Arc<Progress> {
+        &self.progress
     }
 
     /// Open a session on the existing publication and replication position.
@@ -411,7 +462,7 @@ impl ReplicationInput for ReplicationSession<'_> {
     fn confirm(&mut self, position: u64) {
         self.feedback.update_flushed_lsn(position);
         self.feedback.update_applied_lsn(position);
-        self.source.note_progress();
+        self.source.progress.confirm(position);
     }
 
     async fn server_confirmed_position(&mut self) -> Result<u64, SessionFailure> {
@@ -696,13 +747,15 @@ async fn open_session(
         .map_err(session_failure)?;
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
+    source.progress.confirm(confirmed);
+    let progress = Arc::clone(&source.progress);
     let (sender, events) = mpsc::channel(1);
     let disconnected = CancellationToken::new();
     let disconnected_guard = disconnected.clone().drop_guard();
     let pump_token = token.clone();
     let connection = tokio::spawn(async move {
         let _signal = disconnected_guard;
-        let result = pump(&mut stream, &sender, &pump_token).await;
+        let result = pump(&mut stream, &sender, &pump_token, &progress).await;
         if pump_token.is_cancelled() {
             let _ = tokio::time::timeout(QUERY_TIMEOUT, stream.stop()).await;
         }
@@ -729,6 +782,7 @@ async fn pump(
     stream: &mut LogicalReplicationStream,
     sender: &mpsc::Sender<ChangeEvent>,
     token: &CancellationToken,
+    progress: &Progress,
 ) -> Result<(), ReplicationError> {
     let mut reported = stream.shared_lsn_feedback.get_flushed_lsn();
     loop {
@@ -744,6 +798,13 @@ async fn pump(
             Err(ReplicationError::Cancelled(_)) => return Ok(()),
             result => result?,
         };
+        // Record pending input before a full channel can pause this task.
+        match &event.event_type {
+            EventType::Begin { final_lsn, .. } => progress.receive(final_lsn.value()),
+            EventType::Commit { end_lsn, .. } => progress.receive(end_lsn.value()),
+            EventType::Keepalive { wal_end } => progress.receive(wal_end.value()),
+            _ => {}
+        }
         // A broker wait can fill the channel. Keep reporting the confirmed
         // position without buffering more WAL in that case.
         loop {
@@ -808,13 +869,6 @@ fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> Retention
     }
 }
 
-/// Report whole seconds since the last confirmed position advance.
-/// Before the first confirmation, measure from monitor startup. The minimum is zero.
-fn confirmed_lsn_age_seconds(last_lsn_advance_ms: &AtomicI64) -> i64 {
-    let last = last_lsn_advance_ms.load(Ordering::Relaxed);
-    (chrono::Utc::now().timestamp_millis() - last).max(0) / 1000
-}
-
 /// Poll WAL retention over a query connection and emit its health and progress.
 async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let lookup = async {
@@ -832,7 +886,7 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let row = tokio::time::timeout(QUERY_TIMEOUT, lookup)
         .await
         .context("WAL retention poll timed out")??;
-    let confirmed_lsn_age_seconds = confirmed_lsn_age_seconds(&source.last_advance_ms);
+    let confirmed_lsn_age_seconds = source.progress.confirmed_age().as_secs();
     let Some(row) = row else {
         tracing::error!(
             target: "wamn::event_reader",
