@@ -8,6 +8,7 @@ use wamn_kubernetes::{
     Target,
     helm::{self, Install, Wait},
 };
+use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
     connection_readiness::connect_with_retry,
     database::{ConnectionConfig, capture_configuration, connection_for},
@@ -324,13 +325,13 @@ impl ConnectionLimits {
     }
 }
 
-/// Change capture only after all package and application work succeeds.
+/// Activate before migrations or remove after the worker records success.
 pub(super) async fn apply_capture(
     platform: &Platform,
     system: &LifecycleLock,
     triple: &Triple,
     connection: &ConnectionConfig,
-    schemas: Vec<wamn_package::canonical_name::CanonicalName>,
+    schemas: Vec<CanonicalName>,
 ) -> anyhow::Result<()> {
     let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let instance = env_sql_effects::instance(system, triple).await?;
@@ -352,6 +353,15 @@ pub(super) async fn apply_capture(
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
     let capture = capture_configuration(connection.clone())?;
     platform.prepare_database(&capture).await?;
+    if requested {
+        // The operator needs the target schemas before the first migration.
+        crate::apply_package::ensure_model_schemas(
+            &mut wamn_postgres::connect(&owner).await?,
+            &schemas.iter().map(CanonicalName::as_str).collect(),
+            &wamn_postgres::database::project_migration_login(),
+        )
+        .await?;
+    }
     applied.schemas = schemas;
     update_capture(
         platform, system, triple, &instance, connection, &applied, paused,

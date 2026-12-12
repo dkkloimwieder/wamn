@@ -45,21 +45,29 @@ common::journey! {
             "SELECT EXISTS (SELECT FROM catalog.package WHERE package_id = $1)",
         ).bind("platform_fixture_overlay").fetch_one(&mut project.connection).await?;
         assert!(!overlay_installed);
-        let (_forward, mut messages) = capture_messages(env).await?;
-        let id = uuid::Uuid::now_v7().to_string();
-        app.routes.create(&id, &id, &id, "standard").await?;
-        tokio::time::timeout(Duration::from_mins(2), async {
-            loop {
-                let message = messages.next().await.context("source stream ended")??;
-                let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
-                if event.entity == "widget" && event.op == Op::Insert &&
-                    event.new.is_some_and(|row| row["id"] == id) {
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        }).await??;
-        Ok(())
+        expect_widget_event(&app).await
     }
+}
+
+async fn expect_widget_event(app: &common::App) -> anyhow::Result<()> {
+    let env = &app.env;
+    let (_forward, mut messages) = capture_messages(env).await?;
+    let id = uuid::Uuid::now_v7().to_string();
+    app.routes.create(&id, &id, &id, "standard").await?;
+    tokio::time::timeout(Duration::from_mins(2), async {
+        loop {
+            let message = messages.next().await.context("source stream ended")??;
+            let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+            if event.entity == "widget"
+                && event.op == Op::Insert
+                && event.new.is_some_and(|row| row["id"] == id)
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    Ok(())
 }
 
 common::journey! {
@@ -210,7 +218,7 @@ common::journey! {
                AND confirmed_flush_lsn >= $3::text::pg_lsn AND invalidation_reason IS NULL)",
         ).bind(name).bind(pid).bind(confirmed).fetch_one(&mut project.connection).await?;
         assert!(retained);
-        Ok(())
+        expect_widget_event(&app).await
     }
 }
 
@@ -219,20 +227,56 @@ common::journey! {
     async fn a_new_table_publishes_rows_written_by_its_migration() -> anyhow::Result<()> {
         let env = Org::create().await?.apply(APP).await?;
         env.deploy(&common::host::fixture(), APP).await?;
-        let digest = publish(&env, &prepared_output("WAMN_INSTALLED_DIGEST_B_SOURCE")?).await?;
-        let (_forward, mut messages) = capture_messages(&env).await?;
-        let mut deploy = env.org.command().await?;
-        deploy.args(["deploy", "--release", &digest, "--app", APP, "--env"]).arg(&env.file);
-        run(deploy).await?;
-        tokio::time::timeout(Duration::from_mins(2), async {
-            loop {
-                let message = messages.next().await.context("source stream ended")??;
-                let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
-                if event.entity == "migration_entry" && event.op == Op::Insert {
-                    return Ok::<_, anyhow::Error>(());
-                }
+        expect_migration_event(&env).await
+    }
+}
+
+common::journey! {
+    "requires: cluster, bin:helm, env:WAMN_INSTALLED_DIGEST_B_SOURCE",
+    async fn first_activation_publishes_migration_inserts() -> anyhow::Result<()> {
+        let env = Org::create().await?.apply(APP).await?;
+        expect_migration_event(&env).await
+    }
+}
+
+async fn expect_migration_event(env: &Env) -> anyhow::Result<()> {
+    let digest = publish(env, &prepared_output("WAMN_INSTALLED_DIGEST_B_SOURCE")?).await?;
+    let (_forward, mut messages) = capture_messages(env).await?;
+    let mut deploy = env.org.command().await?;
+    deploy
+        .args(["deploy", "--release", &digest, "--app", APP, "--env"])
+        .arg(&env.file);
+    run(deploy).await?;
+    tokio::time::timeout(Duration::from_mins(2), async {
+        loop {
+            let message = messages.next().await.context("source stream ended")??;
+            let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+            if event.entity == "migration_entry" && event.op == Op::Insert {
+                return Ok::<_, anyhow::Error>(());
             }
-        }).await?
+        }
+    })
+    .await?
+}
+
+common::journey! {
+    async fn schema_reset_restores_reader_access() -> anyhow::Result<()> {
+        let env = Org::create().await?.prepare_env(APP).await?;
+        env.org.create_env(&env.file).await?;
+        common::host::reapply(&env, |file| file["disposable"] = true.into()).await?;
+        env.deploy(&common::host::fixture(), APP).await?;
+        let mut reset = env.org.command().await?;
+        let project = env.triple.project.as_str();
+        reset.args(["schema", "reset", "--project", project, "--confirm", project, "--env"]).arg(&env.file);
+        run(reset).await?;
+        let mut observed = env.observe().await?;
+        let readable: bool = sqlx::query_scalar(
+            "SELECT has_schema_privilege('wamn_cdc', 'inventory', 'USAGE')
+                AND has_table_privilege('wamn_cdc', 'inventory.wamn_entity', 'SELECT')
+                AND has_table_privilege('wamn_cdc', 'inventory.wamn_cdc_exclusion', 'SELECT')"
+        ).fetch_one(&mut observed.connection).await?;
+        assert!(readable);
+        Ok(())
     }
 }
 

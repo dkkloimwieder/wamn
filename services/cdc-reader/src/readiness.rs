@@ -100,6 +100,7 @@ mod tests {
     struct Transaction {
         frame: usize,
         missing: bool,
+        replay: usize,
         confirmed: Option<u64>,
         after_rows: Option<tokio::sync::mpsc::Receiver<ReplicationFrame<()>>>,
     }
@@ -108,6 +109,21 @@ mod tests {
         type Row = ();
 
         async fn next_frame(&mut self) -> Result<Option<ReplicationFrame<()>>, SessionFailure> {
+            if self.replay > 0 {
+                self.replay -= 1;
+                return Ok(Some(if self.replay == 1 {
+                    ReplicationFrame::Begin {
+                        txid: 0,
+                        commit_ts: std::time::SystemTime::UNIX_EPOCH.into(),
+                        commit_lsn: 5,
+                    }
+                } else {
+                    ReplicationFrame::Commit {
+                        commit_lsn: 5,
+                        end_lsn: 6,
+                    }
+                }));
+            }
             if self.frame >= 4
                 && let Some(receiver) = &mut self.after_rows
             {
@@ -279,6 +295,7 @@ mod tests {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let mut input = Transaction {
             frame: 0,
+            replay: 0,
             missing: false,
             confirmed: None,
             after_rows: Some(receiver),
@@ -449,6 +466,9 @@ mod tests {
             ..Default::default()
         };
         for expected in [1, 1, 1, 2] {
+            // Lost feedback makes the server replay the preceding commit.
+            input.confirmed = Some(0);
+            input.replay = 2;
             input.frame = 0;
             reader
                 .capture(
@@ -469,7 +489,7 @@ mod tests {
                 StatusCode::OK
             );
             assert_eq!(broker.attempts.load(Ordering::Relaxed), 0);
-            assert_eq!(input.confirmed_position(), 0);
+            assert_eq!(input.confirmed_position(), 6);
             assert_eq!(reports.mappings.load(Ordering::Relaxed), expected);
             tokio::time::sleep(crate::RETRY_DELAY).await;
         }

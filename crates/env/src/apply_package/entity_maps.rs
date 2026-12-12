@@ -5,12 +5,68 @@ use anyhow::{Context as _, bail, ensure};
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
+pub(crate) struct PendingExclusion {
+    schema: String,
+    oid: sqlx::postgres::types::Oid,
+    owner: wamn_package::PackageName,
+    id: String,
+    table: String,
+}
+
+/// Move existing entities only after the worker records success.
+pub(crate) async fn apply_exclusions(
+    client: &mut sqlx::PgConnection,
+    changes: &[PendingExclusion],
+) -> anyhow::Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut tx = super::migration::begin(client).await?;
+    for change in changes {
+        set_schema(&mut tx, &change.schema).await?;
+        let moved = sqlx::query(
+            "WITH previous AS (
+                DELETE FROM wamn_entity WHERE relation_oid=$1 AND package_id=$2 AND entity_id=$3
+                RETURNING relation_oid, package_id, entity_id
+             )
+             INSERT INTO wamn_cdc_exclusion (relation_oid, package_id, relation_id, table_name)
+             SELECT relation_oid, package_id, entity_id, $4 FROM previous",
+        )
+        .bind(change.oid)
+        .bind(change.owner.as_str())
+        .bind(&change.id)
+        .bind(&change.table)
+        .execute(&mut *tx)
+        .await?;
+        ensure!(
+            moved.rows_affected() == 1,
+            "capture mapping changed during deployment"
+        );
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn set_schema(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schema: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "SELECT set_config('search_path', 'pg_catalog,' || quote_ident($1) || ',pg_temp', true)",
+    )
+    .bind(schema)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn reconcile_entity_maps(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schemas: &BTreeSet<&str>,
     plan: &wamn_package::package_schema::PackageMetadata,
     manifest: &PackageManifest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<PendingExclusion>> {
+    let mut pending = Vec::new();
     for schema in schemas {
         sqlx::raw_sql(sqlx::AssertSqlSafe(
             crate::capture_sql::ensure_entity_map_sql(schema),
@@ -41,7 +97,7 @@ pub(super) async fn reconcile_entity_maps(
         } else {
             RelationMap::Entity
         };
-        reconcile_map(
+        if let Some(change) = reconcile_map(
             tx,
             map,
             model.schema.as_str(),
@@ -49,7 +105,10 @@ pub(super) async fn reconcile_entity_maps(
             model.model_id.as_str(),
             &declaration.owner,
         )
-        .await?;
+        .await?
+        {
+            pending.push(change);
+        }
     }
     for excluded in &plan.cdc_excluded_relations {
         reconcile_map(
@@ -62,7 +121,7 @@ pub(super) async fn reconcile_entity_maps(
         )
         .await?;
     }
-    Ok(())
+    Ok(pending)
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +138,7 @@ async fn reconcile_map(
     table: &str,
     id: &str,
     owner: &wamn_package::PackageName,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<PendingExclusion>> {
     let (map_table, id_column, other_table, label, schema_context) = match map {
         RelationMap::Entity => (
             ENTITY_TABLE,
@@ -127,12 +186,12 @@ async fn reconcile_map(
 
     if let Some(oid) = mapping.try_get::<Option<sqlx::postgres::types::Oid>, _>(3)? {
         // Only the same owning model can change its capture setting.
-        let remove = match map {
+        let statement = match map {
             RelationMap::Entity => {
                 "DELETE FROM wamn_cdc_exclusion WHERE relation_oid=$1 AND package_id=$2 AND relation_id=$3"
             }
             RelationMap::ExcludedModel => {
-                "DELETE FROM wamn_entity WHERE relation_oid=$1 AND package_id=$2 AND entity_id=$3"
+                "SELECT 1 FROM wamn_entity WHERE relation_oid=$1 AND package_id=$2 AND entity_id=$3"
             }
             RelationMap::CdcExclusion => bail!(
                 "package-relation-classification-conflict: {schema}.{table} is already entity-mapped"
@@ -141,22 +200,30 @@ async fn reconcile_map(
         let previous: String = sqlx::query_scalar("SELECT current_setting('search_path')")
             .fetch_one(&mut **tx)
             .await?;
-        sqlx::query("SELECT set_config('search_path', 'pg_catalog,' || quote_ident($1) || ',pg_temp', true)")
-            .bind(schema).execute(&mut **tx).await?;
-        let removed = sqlx::query(remove)
+        set_schema(tx, schema).await?;
+        let matched = sqlx::query(statement)
             .bind(oid)
             .bind(owner.as_str())
             .bind(id)
             .execute(&mut **tx)
             .await?;
         ensure!(
-            removed.rows_affected() == 1,
+            matched.rows_affected() == 1,
             "package-relation-classification-conflict: {schema}.{table} belongs to another relation"
         );
         sqlx::query("SELECT set_config('search_path', $1, true)")
             .bind(previous)
             .execute(&mut **tx)
             .await?;
+        if matches!(map, RelationMap::ExcludedModel) {
+            return Ok(Some(PendingExclusion {
+                schema: schema.to_owned(),
+                oid,
+                owner: owner.clone(),
+                id: id.to_owned(),
+                table: table.to_owned(),
+            }));
+        }
     }
     let mapped_package = mapping
         .try_get::<Option<String>, _>(0)?
@@ -178,7 +245,7 @@ async fn reconcile_map(
             );
         }
         if mapped_table == Some(table) {
-            return Ok(());
+            return Ok(None);
         }
     }
     let (upsert_sql, label, refusal) = match map {
@@ -202,5 +269,5 @@ async fn reconcile_map(
         .map(|result| result.rows_affected())
         .with_context(|| format!("upsert {label} {schema}.{table} ({id})"))?;
     ensure!(affected == 1, "{refusal}");
-    Ok(())
+    Ok(None)
 }

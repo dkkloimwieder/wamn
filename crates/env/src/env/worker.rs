@@ -95,7 +95,7 @@ async fn execute(
         DatabaseConnection::Direct(&database),
         &triple,
         async |system| {
-            let mut release = None;
+            let mut outcome = operation::Outcome::default();
             let result = async {
                 if matches!(
                     operation,
@@ -121,7 +121,7 @@ async fn execute(
                     }
                     Operation::Reset => {
                         EnvDocument::read(system, &triple).await?;
-                        operation::reset(platform, system, &triple).await
+                        operation::reset(platform, system, &triple, &mut outcome).await
                     }
                     _ => {
                         let app = app.context("application is required")?;
@@ -156,18 +156,54 @@ async fn execute(
                                     unreachable!("handled project operation")
                                 }
                             },
-                            &mut release,
+                            &mut outcome,
                         )
                         .await
                     }
                 }
             }
             .await;
-            complete(&result, release).await?;
-            result
+            record_then_finish(result, outcome.release, &mut complete, async {
+                if let Some(change) = outcome.capture {
+                    change.finish(platform, system, &triple).await?;
+                }
+                Ok(())
+            }).await
         },
     ))
     .await
+}
+
+async fn record_then_finish(
+    result: anyhow::Result<Value>,
+    release: Option<WorkloadRelease>,
+    complete: &mut impl AsyncFnMut(
+        &anyhow::Result<Value>,
+        Option<WorkloadRelease>,
+    ) -> anyhow::Result<()>,
+    finish: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<Value> {
+    complete(&result, release).await?;
+    let value = result?;
+    finish.await?;
+    Ok(value)
+}
+
+#[tokio::test]
+async fn failure_to_record_success_preserves_capture() {
+    let mut removed = false;
+    let result = record_then_finish(
+        Ok(Value::Null),
+        None,
+        &mut async |_, _| anyhow::bail!("journal unavailable"),
+        async {
+            removed = true;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(!removed);
 }
 
 /// Environment operations that a worker can execute.

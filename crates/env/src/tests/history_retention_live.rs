@@ -104,6 +104,7 @@ async fn apply(url: &str, migration: &str, package: &Path) -> anyhow::Result<()>
         env: "dev".parse().unwrap(),
     })
     .await
+    .map(drop)
 }
 
 /// One fixture write: a statement in its own transaction as the fixture

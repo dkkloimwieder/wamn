@@ -229,6 +229,44 @@ pub(crate) async fn capture_available(owner: &str, publication: &str) -> anyhow:
     Ok(usable.is_some())
 }
 
+/// Keep prior mappings until the reader confirms all writes through the recorded outcome.
+pub(crate) async fn finish_exclusions(
+    project: &mut Client,
+    publication: Option<&str>,
+    changes: &[crate::apply_package::PendingExclusion],
+) -> anyhow::Result<()> {
+    if let Some(publication) = publication {
+        wait_for_capture(project, publication).await?;
+    }
+    crate::apply_package::apply_exclusions(project, changes).await
+}
+
+async fn wait_for_capture(project: &mut Client, publication: &str) -> anyhow::Result<()> {
+    let through: String = sqlx::query_scalar("SELECT pg_current_wal_insert_lsn()::text")
+        .fetch_one(&mut *project)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let caught_up: bool = sqlx::query_scalar(
+                "SELECT confirmed_flush_lsn >= $2::text::pg_lsn FROM pg_replication_slots
+                 WHERE slot_name=$1 AND database=current_database() AND plugin='pgoutput'
+                   AND failover AND invalidation_reason IS NULL AND wal_status IS DISTINCT FROM 'lost'"
+            )
+            .bind(publication)
+            .bind(&through)
+            .fetch_optional(&mut *project)
+            .await?
+            .context("missing or unusable capture position, recover the capture gap")?;
+            if caught_up {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("wait for earlier changes before disabling capture")?
+}
+
 async fn cdc_in_place(
     project: &mut sqlx::PgConnection,
     cdc_name: &str,

@@ -138,10 +138,7 @@ impl Reader {
             () = disconnected.cancelled() => None,
             outcome = run => Some(outcome),
         };
-        if outcome.as_ref().is_some_and(|outcome| outcome.commits > 0) {
-            self.processing_failed = false;
-            self.mapping_report = None;
-        }
+        let progressed = outcome.as_ref().is_some_and(|outcome| outcome.commits > 0);
         let fate = match outcome {
             Some(outcome) => match outcome.result {
                 Ok(()) => {
@@ -153,6 +150,11 @@ impl Reader {
             None if token.is_cancelled() => return,
             None => SessionFate::Reopen,
         };
+        // A replayed commit can precede the same stalled row on every retry.
+        if progressed && !matches!(fate, SessionFate::Mapping { .. }) {
+            self.processing_failed = false;
+            self.mapping_report = None;
+        }
         match fate {
             SessionFate::Mapping { schema, table } => {
                 self.processing_failed = true;

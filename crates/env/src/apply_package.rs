@@ -12,6 +12,7 @@ use wamn_postgres::{bind_platform_principal, package_lock_key};
 use wamn_principal::PlatformComponent;
 
 mod entity_maps;
+pub(crate) use entity_maps::{PendingExclusion, apply_exclusions};
 mod error;
 mod migration;
 mod operation_grants;
@@ -50,7 +51,9 @@ async fn prepare_package(
 }
 
 /// Apply an absent package or advance its installed SQL with append-only migrations.
-pub(crate) async fn apply_package(request: ApplyPackageRequest) -> anyhow::Result<()> {
+pub(crate) async fn apply_package(
+    request: ApplyPackageRequest,
+) -> anyhow::Result<Vec<PendingExclusion>> {
     let directory = wamn_release::package_source::read_package_root(&request.package)?;
     let migration_root = wamn_release::package_source::migration_root(&request.package.path);
     let package = prepare_package(directory, &migration_root).await?;
@@ -83,7 +86,7 @@ async fn apply(
     catalog_input: &str,
     project_env_key: &wamn_registry::ProjectEnvKey,
     package: PreparedPackage,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<PendingExclusion>> {
     let plan = package_metadata::<wamn_component_policy::ComponentDescriptor>(&package.directory)?;
     let schemas = plan
         .models
@@ -168,14 +171,15 @@ async fn apply(
     tx.commit().await?;
     wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;
     let mut tx = migration::begin(client).await?;
-    entity_maps::reconcile_entity_maps(&mut tx, &schemas, &plan, &package.manifest).await?;
+    let pending =
+        entity_maps::reconcile_entity_maps(&mut tx, &schemas, &plan, &package.manifest).await?;
     package_version::record_package_schema(&mut tx, &plan.coordinate, artifact_digest).await?;
     if applied.is_none() {
         operation_grants::ensure_admin_role(&mut tx, project_env_key).await?;
     }
     tx.commit().await?;
     drop(executor);
-    Ok(())
+    Ok(pending)
 }
 
 fn validate_append(
@@ -218,7 +222,7 @@ pub(crate) async fn bind_apply_package_principal(
         .context("bind wamn:apply-package as the transaction actor and operation")
 }
 
-async fn ensure_model_schemas(
+pub(crate) async fn ensure_model_schemas(
     connection: &mut sqlx::PgConnection,
     schemas: &BTreeSet<&str>,
     login: &wamn_role::LoginName,

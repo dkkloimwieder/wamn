@@ -1379,9 +1379,10 @@ CloudNativePG publishes all tables in the application schemas, including tables 
 The reader counts and skips history tables, internal relations and models whose owner sets `cdc = "excluded"`.
 A Data change workflow cannot use a model that its source package excludes.
 Package migrations commit before the package records its maps and digest. The [reader](platform-services.md#events) waits for missing maps.
-A successful deployment starts capture if any installed package needs it.
+If the target packages need capture, the worker starts it before migrations so that migration writes produce events.
+A failed or interrupted deployment keeps the replication position and the previous capture setting for models marked for exclusion.
+After the worker records success, it waits for the reader to confirm earlier writes before it applies those exclusions.
 Only a successful deployment with no captured models removes the reader, publication and replication slot.
-A failed or interrupted deployment keeps the replication position.
 
 ## Model versions
 

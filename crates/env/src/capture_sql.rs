@@ -149,6 +149,22 @@ pub async fn apply_cdc_sql(
     cdc_name: &str,
     database: &str,
 ) -> anyhow::Result<()> {
+    restore_reader_access(admin_database_url, schemas, database).await?;
+    let mut capture = wamn_postgres::connect(capture_database_url).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        crate::capture_sql::create_failover_capture_sql(cdc_name),
+    ))
+    .execute(&mut capture)
+    .await
+    .map(drop)
+    .context("restore the capture slot")
+}
+
+pub(crate) async fn restore_reader_access(
+    admin_database_url: &str,
+    schemas: &[wamn_package::canonical_name::CanonicalName],
+    database: &str,
+) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(admin_database_url).await?;
     let connected: String = sqlx::query("SELECT current_database()")
         .fetch_one(&mut client)
@@ -166,32 +182,15 @@ pub async fn apply_cdc_sql(
     .execute(&mut client)
     .await
     .map(drop)
-    .context("restore CDC maps and grants")?;
-    let mut capture = wamn_postgres::connect(capture_database_url).await?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        crate::capture_sql::create_failover_capture_sql(cdc_name),
-    ))
-    .execute(&mut capture)
-    .await
-    .map(drop)
-    .context("restore the capture slot")
+    .context("restore CDC maps and grants")
 }
 
-/// The capture maps and grants of each model schema, or the database grant alone.
+/// The capture maps and grants of each model schema.
 pub(crate) fn cdc_schema_sql_bundle(
     schemas: &[wamn_package::canonical_name::CanonicalName],
     db_name: &str,
 ) -> String {
     let mut bundle = String::new();
-    if schemas.is_empty() {
-        writeln!(
-            bundle,
-            "\nGRANT CONNECT ON DATABASE {} TO {};",
-            postgres_protocol::escape::escape_identifier(db_name),
-            postgres_protocol::escape::escape_identifier(wamn_role::CDC_LOGIN)
-        )
-        .expect("write the empty capture grant");
-    }
     for schema in schemas {
         writeln!(
             bundle,
@@ -203,4 +202,9 @@ pub(crate) fn cdc_schema_sql_bundle(
         .expect("write CDC SQL into a string");
     }
     bundle
+}
+
+#[test]
+fn no_model_schemas_grant_no_reader_access() {
+    assert!(cdc_schema_sql_bundle(&[], "project").is_empty());
 }

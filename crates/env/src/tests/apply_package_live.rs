@@ -102,6 +102,7 @@ async fn a_model_can_leave_and_rejoin_capture_on_the_same_table() -> anyhow::Res
     let migration = project.login_url(wamn_role::MIGRATION_ROLE)?;
     let scratch = tempfile::tempdir()?;
     let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let mut admin = project.admin().await?;
     let mut original = None;
     for (version, excluded) in [("1.0.0", false), ("1.0.1", true), ("1.0.2", false)] {
         let package = write_package(
@@ -117,7 +118,7 @@ async fn a_model_can_leave_and_rejoin_capture_on_the_same_table() -> anyhow::Res
             manifest["models"]["item"]["cdc"] = "excluded".into();
             std::fs::write(path, serde_json::to_vec(&manifest)?)?;
         }
-        apply_package::apply_package(ApplyPackageRequest {
+        let changes = apply_package::apply_package(ApplyPackageRequest {
             package,
             database_url: owner.to_string(),
             migration_database_url: migration.to_string(),
@@ -126,6 +127,26 @@ async fn a_model_can_leave_and_rejoin_capture_on_the_same_table() -> anyhow::Res
             env: "dev".parse()?,
         })
         .await?;
+        if excluded {
+            // The fixture has no running reader. Pending WAL must block exclusion.
+            let publication: String = sqlx::query_scalar(
+                "SELECT slot_name::text FROM pg_replication_slots
+                 WHERE database=current_database() AND plugin='pgoutput'",
+            )
+            .fetch_one(&mut observer)
+            .await?;
+            tokio::time::pause();
+            let waiting =
+                crate::env_sql_effects::finish_exclusions(&mut admin, Some(&publication), &changes)
+                    .await;
+            tokio::time::resume();
+            assert!(waiting.is_err());
+            let still_captured: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM fixture_app.wamn_entity WHERE relation_oid='fixture_app.item'::regclass)"
+            ).fetch_one(&mut observer).await?;
+            assert!(still_captured);
+        }
+        crate::env_sql_effects::finish_exclusions(&mut admin, None, &changes).await?;
         let (oid, entity, exclusion): (sqlx::postgres::types::Oid, bool, bool) = sqlx::query_as(
             "SELECT oid,
                 EXISTS (SELECT FROM fixture_app.wamn_entity WHERE relation_oid=c.oid AND package_id='first' AND entity_id='item'),
