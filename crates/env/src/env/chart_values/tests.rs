@@ -732,6 +732,35 @@ fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires: bin:helm"]
+fn disabling_capture_keeps_the_publication_target_until_deletion() -> anyhow::Result<()> {
+    let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let mut values = super::publication_values(
+        &triple,
+        &"abcd1234".parse()?,
+        "billing",
+        "billing_cdc",
+        &[],
+        &[],
+    );
+    values["namespace"] = json!(namespace);
+    values["publication"]["reclaimPolicy"] = json!("delete");
+    values["publication"]["previousTarget"] =
+        json!({"objects": [{"table": {"schema": "billing", "name": "invoice", "only": true}}]});
+    let objects = template_chart("project", "billing", &namespace, &values)?;
+    let publication = objects
+        .iter()
+        .find(|object| object["kind"] == "Publication")
+        .unwrap();
+    assert_eq!(
+        publication["spec"]["target"],
+        values["publication"]["previousTarget"]
+    );
+    Ok(())
+}
+
 /// Render a chart of this repository at its own version.
 fn template_chart(
     chart: &str,

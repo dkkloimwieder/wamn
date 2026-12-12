@@ -22,8 +22,10 @@ spec:
           name: {{ .name | quote }}
           only: true
     {{- end }}
+    {{- else if and .previousTarget .previousTarget.objects }}
+    {{- toYaml .previousTarget | nindent 4 }}
     {{- else }}
-    objects: []
+    {{- fail "Deleting a Publication requires its previous tables" }}
     {{- end }}
   parameters:
     publish: {{ .publish | quote }}
