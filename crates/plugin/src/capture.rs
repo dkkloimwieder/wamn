@@ -39,8 +39,10 @@ impl Settings {
     }
 
     fn share(self, status: Option<&str>, safe: Option<i64>, allowance: i64) -> u32 {
-        if !matches!(status, Some("reserved" | "extended")) {
-            return ALL;
+        match status {
+            Some("lost") => return 0,
+            Some("reserved" | "extended") => {}
+            _ => return ALL,
         }
         if allowance < 0 {
             return 0;
@@ -295,7 +297,7 @@ mod tests {
         }
         assert_eq!(settings.share(Some("extended"), Some(40), 100), ALL / 2);
         assert_eq!(settings.share(Some("reserved"), None, -1), 0);
-        assert_eq!(settings.share(Some("lost"), None, 100), ALL);
+        assert_eq!(settings.share(Some("lost"), None, 100), 0);
         assert_eq!(settings.share(Some("unreserved"), Some(90), 100), ALL);
     }
 

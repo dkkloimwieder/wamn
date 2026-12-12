@@ -180,7 +180,11 @@ This leaves a quarter of the allowance for sampling delay, work in progress and 
 Set `hostCaptureThrottle` in the platform chart with `startPercent`, `stopPercent` and `intervalMs` to change these defaults.
 
 A missing slot or an unlimited allowance on a healthy slot permits writes.
-An unreserved or lost slot stops new writes in scope.
+When `wal_status` is `unreserved`, the throttle refuses every write in scope.
+When `wal_status` is `lost`, the throttle refuses no writes because PostgreSQL already lost the replication position.
+The reader stops advancing and reports the capture gap.
+An operator must start [recovery through control](../operations/backup-and-recovery.md#recover-a-lost-cdc-slot).
+
 The host allows two seconds for each sample, including connection acquisition, even at a one-millisecond interval.
 The last value expires after three intervals or two seconds, whichever is longer.
 This tolerates two missed samples and gives a slow query time to finish at short intervals.
