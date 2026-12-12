@@ -58,7 +58,7 @@ The catalog skips `validate_authored_name` for `NOT NULL` constraints and exclus
 
 **Identifiers.** The database generates UUIDv7 IDs for master data, transaction headers and lines.
 
-- Every UUID key uses `id uuid CONSTRAINT <table>_id_pkey PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18). The build preserves the default expression text from PostgreSQL.
+- Every UUID key uses `id uuid CONSTRAINT <table>_id_pkey PRIMARY KEY DEFAULT uuidv7()` (PostgreSQL 18 and later). The build preserves the default expression text from PostgreSQL.
 - Command SQL and seed rows leave `id` out and take the default.
 - A generated create accepts any valid UUID from the caller (`crates/codegen/src/sql.rs::create` binds it as `id`).
 
