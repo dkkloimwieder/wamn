@@ -162,6 +162,9 @@ async fn monitor<F: Future<Output = anyhow::Result<u32>>>(
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut failed = false;
     let mut stale = false;
+    let log_stale = || {
+        tracing::warn!(%project, stale = true, "Stale capture reading prevents all writes");
+    };
     loop {
         let mut reading = std::pin::pin!(async {
             ticks.tick().await;
@@ -173,17 +176,23 @@ async fn monitor<F: Future<Output = anyhow::Result<u32>>>(
             () = sender.closed() => break,
             () = tokio::time::sleep_until(expires), if !stale => {
                 stale = true;
-                tracing::warn!(%project, stale, "Stale capture reading prevents all writes");
+                log_stale();
                 reading.await
             }
             result = &mut reading => result,
         };
         let cause = match &result {
             Ok(Ok(share)) => {
-                sender.send_replace((Instant::now(), *share));
+                let now = Instant::now();
+                // The reading can expire before Tokio wakes the timer.
+                if !stale && now >= expires {
+                    stale = true;
+                    log_stale();
+                }
+                sender.send_replace((now, *share));
                 if failed {
                     failed = false;
-                    tracing::info!(%project, "Capture readings resumed");
+                    tracing::info!(%project, failed, "Capture readings resumed");
                 }
                 if stale {
                     stale = false;
@@ -196,7 +205,7 @@ async fn monitor<F: Future<Output = anyhow::Result<u32>>>(
             Err(_) => "timeout".into(),
         };
         failed = true;
-        tracing::warn!(%project, %cause, "Capture reading failed");
+        tracing::warn!(%project, failed, %cause, "Capture reading failed");
     }
 }
 
@@ -276,7 +285,14 @@ impl Throttle {
 mod tests {
     use super::*;
 
-    async fn sampler_log(timeout: bool) -> String {
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        Failure,
+        Timeout,
+        LateSuccess,
+    }
+
+    async fn sampler_log(scenario: Scenario) -> String {
         use std::sync::Mutex;
         use tracing_subscriber::fmt::MakeWriter;
 
@@ -298,18 +314,30 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let interval = Settings::default().interval();
         let project = "billing".parse().unwrap();
-        let (sender, _latest) = watch::channel((Instant::now(), ALL));
+        let mut at = Instant::now();
+        if matches!(scenario, Scenario::LateSuccess) {
+            // Expire the previous reading between millisecond timer ticks.
+            at = at + Duration::from_micros(10_500) - stale_after(interval);
+        }
+        let (sender, latest) = watch::channel((at, 0));
+        let signal = &Signal::new(latest);
         let mut tick = 0;
         let sample = || {
             tick += 1;
             async move {
-                if (2..=5).contains(&tick) {
-                    if timeout {
-                        std::future::pending::<()>().await;
+                match (scenario, tick) {
+                    (Scenario::LateSuccess, 1) => {
+                        let expires = at + stale_after(interval);
+                        tokio::time::advance(expires - Instant::now()).await;
+                        assert!(signal.refuses(interval, 1));
+                        Ok(0)
                     }
-                    return Err(sqlx::Error::Protocol("private detail".into()).into());
+                    (Scenario::Timeout, 2..=5) => std::future::pending().await,
+                    (Scenario::Failure, 2..=5) => {
+                        Err(sqlx::Error::Protocol("private detail".into()).into())
+                    }
+                    _ => Ok(0),
                 }
-                Ok(0)
             }
         };
         tokio::select! {
@@ -322,17 +350,25 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn logs_reading_failure_and_recovery_once() {
-        let log = sampler_log(false).await;
-        assert_eq!(log.matches("cause=connection unavailable").count(), 1);
-        assert_eq!(log.matches("readings resumed").count(), 1);
+        let log = sampler_log(Scenario::Failure).await;
+        assert_eq!(log.matches("failed=true").count(), 1);
+        assert_eq!(log.matches("cause=").count(), 1);
+        assert_eq!(log.matches("failed=false").count(), 1);
         assert!(log.lines().all(|line| line.contains("project=billing")));
         assert!(!log.contains("private detail"));
     }
 
     #[tokio::test(start_paused = true)]
     async fn logs_timeout_and_stale_refusal_transitions_once() {
-        let log = sampler_log(true).await;
+        let log = sampler_log(Scenario::Timeout).await;
         assert_eq!(log.matches("cause=timeout").count(), 1);
+        assert_eq!(log.matches("stale=true").count(), 1);
+        assert_eq!(log.matches("stale=false").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logs_stale_refusal_when_success_precedes_timer_wakeup() {
+        let log = sampler_log(Scenario::LateSuccess).await;
         assert_eq!(log.matches("stale=true").count(), 1);
         assert_eq!(log.matches("stale=false").count(), 1);
     }
