@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 chrono = { workspace = true, features = ["std", "serde"] }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "test-util"] }
 
 [lints]
