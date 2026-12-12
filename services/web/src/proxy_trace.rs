@@ -11,14 +11,14 @@ use opentelemetry::propagation::Injector;
 use tracing::{Instrument as _, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-use crate::upstream::Lease;
+use crate::upstream::{Destination, Lease};
 use crate::{Proxy, ProxyBody};
 
 impl Proxy {
     pub(super) async fn send(
         &self,
         mut request: Request<ProxyBody>,
-        upstream: &'static str,
+        destination: Destination,
     ) -> anyhow::Result<Response<ResponseBody>> {
         let forward = Span::current();
         let context = forward.context();
@@ -29,10 +29,11 @@ impl Proxy {
             propagator.inject_context(&context, &mut TraceHeaders(headers));
         });
 
+        let (upstream, retries) = destination.policy();
         let outbound = tracing::info_span!("wamn.edge.outbound", upstream);
         let trace_body = !outbound.is_disabled();
         async {
-            let (response, lease) = self.request(request).await?;
+            let (response, lease) = self.request(request, retries).await?;
             Ok(response.map(|body| {
                 let transfer = (!body.is_end_stream() && trace_body).then(|| BodyTrace {
                     forward,
@@ -185,7 +186,10 @@ mod tests {
                 )?;
             let edge = tracing::info_span!("wamn.edge.forward");
             let context = edge.context();
-            let response = proxy.send(request, "host").instrument(edge).await?;
+            let response = proxy
+                .send(request, crate::Destination::Host)
+                .instrument(edge)
+                .await?;
             let headers = HashMap::from([(
                 "traceparent".to_owned(),
                 response.headers()["traceparent"].to_str()?.to_owned(),

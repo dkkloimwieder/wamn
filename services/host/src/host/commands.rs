@@ -23,6 +23,7 @@ enum Owner {
     Starting,
     CancelStart,
     Resident,
+    AwaitingDrainReport,
     OperatorStop,
     LocalStop,
     RetryStop,
@@ -287,6 +288,7 @@ impl WorkloadDrain {
                 found = true;
                 let next = match *owner {
                     Owner::Starting => Owner::CancelStart,
+                    Owner::AwaitingDrainReport => Owner::Resident,
                     Owner::CheckingStart => Owner::CancelCheck,
                     Owner::RetryStop | Owner::Resident
                         if !state.draining || *owner == Owner::RetryStop =>
@@ -335,7 +337,51 @@ impl WorkloadDrain {
                 .filter(|(_, owner)| matches!(owner, Owner::Resident | Owner::Starting))
                 .map(|(id, _)| Arc::clone(id))
                 .collect();
+            for owner in state.workloads.values_mut() {
+                if *owner == Owner::Resident {
+                    *owner = Owner::AwaitingDrainReport;
+                }
+            }
         });
+    }
+
+    // The operator builds Service endpoints from workload status, not /readyz.
+    fn report_status(&self, response: &mut v2::WorkloadStatusResponse) {
+        let Some(status) = response.workload_status.as_mut() else {
+            return;
+        };
+        if !self.is_draining() {
+            return;
+        }
+        if matches!(
+            status.workload_state(),
+            v2::WorkloadState::Running | v2::WorkloadState::Completed
+        ) {
+            status.workload_state = v2::WorkloadState::Stopping.into();
+            status.message.clear();
+        }
+        self.state.send_if_modified(|state| {
+            let Some(owner @ Owner::AwaitingDrainReport) =
+                state.workloads.get_mut(status.workload_id.as_str())
+            else {
+                return false;
+            };
+            *owner = Owner::Resident;
+            true
+        });
+    }
+
+    pub(super) async fn wait_for_drain_reports(&self) {
+        self.state
+            .subscribe()
+            .wait_for(|state| {
+                !state
+                    .workloads
+                    .values()
+                    .any(|owner| *owner == Owner::AwaitingDrainReport)
+            })
+            .await
+            .expect("drain owns the sender");
     }
 
     pub(super) fn admit_commit(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
@@ -388,7 +434,7 @@ impl WorkloadDrain {
         let mut residents = Vec::new();
         self.state.send_modify(|state| {
             for (id, owner) in &mut state.workloads {
-                if *owner == Owner::Resident {
+                if matches!(*owner, Owner::Resident | Owner::AwaitingDrainReport) {
                     *owner = Owner::LocalStop;
                     residents.push(WorkloadCommand {
                         drain: self,
@@ -458,6 +504,16 @@ impl HostCommandHandler for Commands {
                 },
             )
             .await
+    }
+
+    async fn status(
+        &self,
+        defaults: &HostControlDefaults,
+        request: v2::WorkloadStatusRequest,
+    ) -> anyhow::Result<v2::WorkloadStatusResponse> {
+        let mut response = defaults.status(request).await?;
+        self.drain.report_status(&mut response);
+        Ok(response)
     }
 
     async fn stop(
@@ -696,6 +752,51 @@ mod tests {
             StartRefusalType::Stopping
         ));
         assert_eq!(status.get(), v2::WorkloadState::NotFound);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_stays_open_until_the_operator_learns_of_drain_and_routes_expire() {
+        let (stop_http, stopping) = tokio::sync::watch::channel(false);
+        let probes = ProbeState::default();
+        let drain = WorkloadDrain::default();
+        let pools = test_pools();
+        let delay = Duration::from_secs(5);
+        drain.start_for_test("app");
+        let mut shutdown = std::pin::pin!(stop_combined_after(
+            async { Ok(()) },
+            std::future::pending(),
+            std::future::pending(),
+            async { Ok(()) },
+            async { Ok(()) },
+            async { Ok(()) },
+            Shutdown {
+                stop_http,
+                probes: &probes,
+                workload_drain: &drain,
+                pools: &pools,
+                delay,
+                budget: shutdown_budget(300, delay).unwrap(),
+            },
+        ));
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        tokio::time::advance(delay).await;
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(!*stopping.borrow());
+        let mut response = status_reply(v2::WorkloadState::Running);
+        drain.report_status(&mut response);
+        assert_eq!(
+            response.workload_status.unwrap().workload_state(),
+            v2::WorkloadState::Stopping
+        );
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        tokio::time::advance(delay - Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(!*stopping.borrow());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(*stopping.borrow());
+        assert!(drain.stop_action("app").is_err());
+        shutdown.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

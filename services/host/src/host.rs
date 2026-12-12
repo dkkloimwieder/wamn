@@ -827,6 +827,7 @@ async fn ingress(
 }
 
 const PROBE_CLEANUP_BUDGET: Duration = Duration::from_secs(1);
+const MIN_INGRESS_DRAIN: Duration = Duration::from_secs(4);
 const MIN_DRAIN_DELAY: Duration = Duration::from_secs(5);
 
 /// Reserve teardown time from the shutdown budget so the process can exit
@@ -841,7 +842,7 @@ fn shutdown_budget(drain_bound_seconds: u64, delay: Duration) -> anyhow::Result<
         + wash_runtime::observability::FLUSH_BUDGET
         + wamn_engine::lifecycle::RUNTIME_SHUTDOWN_BUDGET;
     // Allow four seconds for ingress and two seconds each for workloads and native cleanup.
-    let minimum = delay.saturating_add(exit_reserve + Duration::from_secs(8));
+    let minimum = delay.saturating_add(exit_reserve + MIN_INGRESS_DRAIN * 2);
     let minimum_seconds = minimum
         .as_secs()
         .saturating_add(u64::from(minimum.subsec_nanos() != 0));
@@ -929,7 +930,16 @@ async fn stop_combined_after(
                         control_failed = true;
                     }
                     error = &mut listener_gone => result = error,
-                    () = tokio::time::sleep_until(started + delay) => {},
+                    () = async {
+                        // Keep the full routing delay after the last workload report.
+                        // Reserve time for open connections even if the operator is absent.
+                        let report_deadline = http_deadline - MIN_INGRESS_DRAIN - delay;
+                        let reports = shutdown.workload_drain.wait_for_drain_reports();
+                        if tokio::time::timeout_at(report_deadline, reports).await.is_err() {
+                            tracing::warn!("operator did not request all workload statuses before the drain deadline");
+                        }
+                        tokio::time::sleep(delay).await;
+                    } => {},
                 }
             }
             shutdown.stop_http.send_replace(true);

@@ -29,7 +29,7 @@ use wamn_registry::{
     platform_domain::PlatformDomain,
 };
 
-use upstream::Proxy;
+use upstream::{Destination, Proxy};
 
 const LISTEN_PORT: u16 = 8080;
 // The probes have their own listener, so that they never wait in the listen
@@ -484,11 +484,11 @@ async fn proxy_upstream(
     let upstream_host = upstream_host.parse()?;
     request.headers_mut().insert(HOST, upstream_host);
     let upstream = if password_request {
-        "identity"
+        Destination::Identity
     } else if route.mount.is_some() {
-        "host"
+        Destination::Host
     } else {
-        "control"
+        Destination::Control
     };
     let mut response =
         match tokio::time::timeout(PROXY_TIMEOUT, proxy.send(request, upstream)).await {

@@ -24,6 +24,23 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
 const MAX_IDLE_CONNECTIONS: usize = 32;
 
+pub(super) enum Destination {
+    Host,
+    Control,
+    Identity,
+}
+
+impl Destination {
+    pub(super) fn policy(self) -> (&'static str, usize) {
+        let label = match self {
+            Self::Host => "host",
+            Self::Control => "control",
+            Self::Identity => "identity",
+        };
+        (label, CONNECT_RETRIES)
+    }
+}
+
 type Origin = (Scheme, Authority);
 type IdleConnections = Mutex<Vec<IdleConnection>>;
 
@@ -74,6 +91,7 @@ impl Proxy {
     pub(super) async fn request(
         &self,
         mut request: Request<ProxyBody>,
+        retries: usize,
     ) -> anyhow::Result<(Response<Incoming>, Lease)> {
         let connect = request.method() == Method::CONNECT;
         if connect && request.version() == Version::HTTP_10 {
@@ -97,7 +115,7 @@ impl Proxy {
             let reused = idle.is_some();
             let mut connection = match idle {
                 Some(connection) => connection,
-                None => self.dial(&origin).await?,
+                None => self.dial(&origin, retries).await?,
             };
             match timeout_at(connection.expires_at, connection.sender.ready()).await {
                 Ok(Ok(())) => {}
@@ -141,7 +159,11 @@ impl Proxy {
         Some(idle.swap_remove(index).connection)
     }
 
-    async fn dial(&self, (scheme, authority): &Origin) -> anyhow::Result<UpstreamConnection> {
+    async fn dial(
+        &self,
+        (scheme, authority): &Origin,
+        mut retries: usize,
+    ) -> anyhow::Result<UpstreamConnection> {
         let uri = Uri::builder()
             .scheme(scheme.clone())
             .authority(authority.clone())
@@ -150,7 +172,6 @@ impl Proxy {
             .context("build upstream origin URI")?;
         let mut connector = self.connector.clone();
         let (io, expires_at) = async {
-            let mut retries = CONNECT_RETRIES;
             loop {
                 let result = timeout(CONNECT_TIMEOUT, async {
                     poll_fn(|cx| connector.poll_ready(cx)).await?;
@@ -158,18 +179,31 @@ impl Proxy {
                     connector.call(uri.clone()).await.map(|io| (io, expires_at))
                 })
                 .await
-                .unwrap_or_else(|elapsed| Err(elapsed.into()));
-                if result.is_ok() || retries == 0 {
-                    break result;
+                .unwrap_or_else(|elapsed| Err(std::io::Error::from(elapsed).into()))
+                .map_err(anyhow::Error::from_boxed);
+                let error = match result {
+                    Ok(connection) => break Ok(connection),
+                    Err(error) => error,
+                };
+                let error_type = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+                tracing::warn!(
+                    address = authority.host(),
+                    port = authority.port_u16(),
+                    ?error_type,
+                    "upstream connection failed"
+                );
+                if retries == 0 {
+                    break Err(error);
                 }
                 retries -= 1;
-                // Give Service routing time to drop a stopped endpoint.
                 tokio::time::sleep(CONNECT_RETRY_DELAY).await;
             }
         }
         .instrument(tracing::info_span!("wamn.edge.connect"))
         .await
-        .map_err(anyhow::Error::from_boxed)
         .context("connect to upstream")?;
         let (sender, connection) = http1::handshake(io).await.context("upstream handshake")?;
         tokio::spawn(connection.with_upgrades());
