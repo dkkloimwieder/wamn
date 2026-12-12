@@ -664,6 +664,7 @@ fn response(status: u16, body: &str) -> HttpResponse {
     HttpResponse {
         status,
         body: body.as_bytes().to_vec(),
+        retry_after_ms: None,
         read: None,
     }
 }

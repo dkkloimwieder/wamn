@@ -15,6 +15,8 @@ fn a_large_host_core_instance_limit_reaches_the_control_settings() -> anyhow::Re
         Path::new(PLATFORM_CHART).join("values-kind.yaml"),
     )?)?;
     values["hostCoreInstances"] = count.into();
+    let throttle = serde_json::json!({"startPercent": 35, "stopPercent": 65, "intervalMs": 250});
+    values["hostCaptureThrottle"].clone_from(&throttle);
     values["registryEgress"] = serde_json::json!([{"cidr": "172.18.0.2/32", "port": 5000}]);
     values["appChart"] =
         format!("oci://registry.example/wamn/app@sha256:{}", "a".repeat(64)).into();
@@ -31,6 +33,10 @@ fn a_large_host_core_instance_limit_reaches_the_control_settings() -> anyhow::Re
 
     let values = org_values(inputs, Provider::Kind, &database, &triple.org, &[])?;
 
+    assert_eq!(
+        values["control"]["configuration"]["host_capture_throttle"],
+        throttle
+    );
     assert_eq!(
         values["control"]["configuration"]["host_core_instances"],
         count

@@ -441,6 +441,7 @@ async fn render(
         boundary["workerSettings"].get("object_store"),
         node_roles,
         Option::<std::num::NonZeroU32>::deserialize(&control["host_core_instances"])?,
+        control.get("host_capture_throttle"),
     );
     let host_file = write_json(directory, "env-values.json", &host_values)?;
     rendered.push(

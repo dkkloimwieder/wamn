@@ -38,6 +38,7 @@ struct OperationRequest<Caller> {
 /// A bounded HTTP response produced by the adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpResponse {
+    retry_after_ms: Option<u64>,
     status: u16,
     body: Vec<u8>,
     /// The cache facts of a read that responded or was not modified. None is
@@ -71,6 +72,9 @@ impl HttpResponse {
             ],
             None => vec![("cache-control", "no-store".to_string())],
         };
+        if let Some(ms) = self.retry_after_ms {
+            headers.push(("retry-after", ms.div_ceil(1000).to_string()));
+        }
         if let Some(etag) = read.and_then(|read| read.etag.as_ref()) {
             headers.push(("etag", etag.clone()));
         }
@@ -249,6 +253,7 @@ async fn try_handle(
         return Ok(HttpResponse {
             status: 204,
             body: Vec::new(),
+            retry_after_ms: None,
             read: None,
         });
     }
@@ -420,6 +425,7 @@ fn detailed_error_response(
         error.insert("data".to_string(), data);
     }
     HttpResponse {
+        retry_after_ms: None,
         read: None,
         status,
         body: serde_json::to_vec(&ErrorEnvelope {

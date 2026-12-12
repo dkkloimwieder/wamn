@@ -31,6 +31,16 @@
       "type": "boolean",
       "description": "Run project database instances and environment hosts on the nodes of their role. See docs/operations/deployment.md#node-roles."
     },
+    "hostCaptureThrottle": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["startPercent", "stopPercent", "intervalMs"],
+      "properties": {
+        "startPercent": {"type": "integer", "minimum": 0, "maximum": 99},
+        "stopPercent": {"type": "integer", "minimum": 1, "maximum": 100},
+        "intervalMs": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+      }
+    },
     "hostCoreInstances": {
       "type": ["integer", "null"],
       "minimum": 1,

@@ -80,6 +80,8 @@ pub struct Configuration {
     pub node_roles: bool,
     /// Core instances that each environment host pod admits at once. None keeps the host default.
     pub host_core_instances: Option<NonZeroU32>,
+    /// WAL thresholds and sampling interval for each host.
+    pub host_capture_throttle: Option<serde_json::Value>,
     /// Platform object store settings for environment host releases.
     pub object_store: Option<serde_json::Value>,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
@@ -161,6 +163,7 @@ impl Configuration {
             workload_network: self.workload_network.clone(),
             node_roles: self.node_roles,
             host_core_instances: self.host_core_instances,
+            host_capture_throttle: self.host_capture_throttle.clone(),
             object_store: self.object_store.clone(),
             host_tracing: tracing,
             oauth_encryption: self.oauth_encryption.clone(),
@@ -502,10 +505,12 @@ mod tests {
             &"abcd1234".parse()?,
             "acme--prod",
         );
+        let throttle = serde_json::json!({"startPercent":35,"stopPercent":65,"intervalMs":250});
         for expected in [None, super::NonZeroU32::new(768)] {
             let mut inputs = platform_inputs();
             if let Some(count) = expected {
                 inputs["hostCoreInstances"] = count.to_string().into();
+                inputs["hostCaptureThrottle"] = throttle.to_string().into();
             }
             let control = org_values(&inputs, Provider::Gcp, &database, &org, &[])?;
             let mut worker = chart_inputs(&org, &env, &inputs, &database, &[])?;
@@ -514,6 +519,10 @@ mod tests {
             worker["apply_database"]["username"] = "wamn_apply".into();
             let configuration: super::Configuration = serde_json::from_value(worker.take())?;
             assert_eq!(configuration.host_core_instances, expected);
+            assert_eq!(
+                configuration.host_capture_throttle.as_ref(),
+                expected.map(|_| &throttle)
+            );
             assert_eq!(
                 control["control"]["configuration"]
                     .get("host_core_instances")

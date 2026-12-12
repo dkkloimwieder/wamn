@@ -621,11 +621,12 @@ impl FileRoutes {
         &self,
         routing: &IngressRouting,
         request: hyper::Request<WasiBody>,
+        retry_ms: impl FnOnce() -> Option<u64>,
     ) -> std::ops::ControlFlow<hyper::Response<WasiBody>, hyper::Request<WasiBody>> {
         let Some(route) = native_route(request.uri().path()) else {
             return std::ops::ControlFlow::Continue(request);
         };
-        let result = self.http_request(routing, request, route).await;
+        let result = self.http_request(routing, request, route, retry_ms).await;
         std::ops::ControlFlow::Break(match result {
             Ok(response) => response,
             Err(error) => file_error_response(&error),
@@ -637,6 +638,7 @@ impl FileRoutes {
         routing: &IngressRouting,
         request: hyper::Request<WasiBody>,
         route: NativeRoute,
+        retry_ms: impl FnOnce() -> Option<u64>,
     ) -> Result<hyper::Response<WasiBody>, FileError> {
         let operation = match route {
             NativeRoute::Upload { .. } => HostOperation::FilePut,
@@ -684,6 +686,9 @@ impl FileRoutes {
                     .await
             }
             NativeRoute::Upload { app } => {
+                if let Some(ms) = retry_ms() {
+                    return Ok(wamn_http::native_routes::retry_response(ms));
+                }
                 let query = request
                     .uri()
                     .query()

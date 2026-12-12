@@ -312,6 +312,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
             None,
             false,
             None,
+            None,
         )
     };
     let configure = render_host(configured_drain, capacity, &configured_projects);
@@ -365,6 +366,7 @@ fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
             None,
             node_roles,
             None,
+            None,
         );
         let release = name::env_host_name(&org, &env);
         let objects = template_chart("env", &release, &namespace, &values)?;
@@ -387,6 +389,7 @@ fn core_instances_reach_the_host_command() -> anyhow::Result<()> {
     let namespace = name::env_key(&org, &env);
     let projects =
         json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}});
+    let throttle = json!({"startPercent": 35, "stopPercent": 65, "intervalMs": 250});
     for core_instances in [None, std::num::NonZeroU32::new(768)] {
         let values = host_values(
             &org,
@@ -415,9 +418,20 @@ fn core_instances_reach_the_host_command() -> anyhow::Result<()> {
             None,
             false,
             core_instances,
+            core_instances.map(|_| &throttle),
         );
         let release = name::env_host_name(&org, &env);
         let objects = template_chart("env", &release, &namespace, &values)?;
+        let settings: Value = serde_json::from_str(
+            objects
+                .iter()
+                .find_map(|object| object["data"]["settings.json"].as_str())
+                .unwrap(),
+        )?;
+        assert_eq!(
+            settings.get("capture_throttle"),
+            core_instances.map(|_| &throttle)
+        );
         let flags: Vec<&str> = objects
             .iter()
             .filter(|object| object["kind"] == "Deployment")

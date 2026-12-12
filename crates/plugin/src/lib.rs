@@ -18,6 +18,7 @@ use wash_runtime::wit::{WitInterface, WitWorld};
 
 pub mod blobstore;
 pub mod bound_http;
+pub mod capture;
 mod file_catalog;
 mod host;
 pub mod host_policy;
@@ -237,6 +238,7 @@ impl HostPlugin for OperationHost {
         if let Some(app) = &app {
             let key = wamn_registry::name::project_env_key(&app.org, &app.project, &app.env);
             self.store.bind_host_project(&app.project, &key).await?;
+            self.monitor_capture(&app.project).await;
             self.authorization.configure_app(app)?;
         }
         if interfaces.contains("wamn", "operation", &["operation"]) {

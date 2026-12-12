@@ -114,8 +114,23 @@ where
         Some(Err(error)) => Err(error),
         None => Err(DeliveryError::SourceNotFound),
     };
+    if let Err(DeliveryError::Retry { after_ms }) = outcome {
+        return retry_response(after_ms);
+    }
     let (status, body) = http_result(attachment, outcome);
     json_response(status, &body)
+}
+
+/// The native HTTP equivalent of the operation's rate-limited result.
+pub fn retry_response<E>(ms: u64) -> Response<UnsyncBoxBody<Bytes, E>> {
+    let mut response = json_response(
+        503,
+        &serde_json::json!({"error":{"code":"retry","data":{"retry_after_ms":ms}}}),
+    );
+    response
+        .headers_mut()
+        .insert(hyper::header::RETRY_AFTER, ms.div_ceil(1000).into());
+    response
 }
 
 /// Send a JSON response that clients and intermediaries must not cache.
