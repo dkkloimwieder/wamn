@@ -1,9 +1,154 @@
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
 use super::config::{self, Config};
-use super::metrics::{Operation::*, Outcome, Reply};
+use super::metrics::{
+    BenchLoad, CapturedStep, InFlight, Operation::*, Outcome, Replies, Reply, StepWindow,
+};
 use super::stock::{assign, classify_error, client_index, mix};
-use super::{next_count, step_lengths};
+use super::{
+    BenchRun, FinishedStep, Report, finish_report, next_count, publish_report, step_lengths,
+    write_reports,
+};
+
+fn empty_report(config: &Config) -> Report<'_> {
+    Report {
+        config,
+        app_url: "https://example.test/wamn-inventory/api",
+        protocol: "http/1.1",
+        stream_limit: None,
+        session_resends_note: super::SESSION_NOTE,
+        status_latency_note: super::STATUS_LATENCY_NOTE,
+        start: DateTime::<Utc>::UNIX_EPOCH,
+        end: None,
+        worker_reduction: None,
+        bench: BenchRun {
+            clients: config.clients,
+            ..BenchRun::default()
+        },
+        bursts: Vec::new(),
+    }
+}
+
+#[test]
+fn saves_finished_steps_before_the_run_ends() {
+    let folder = tempfile::tempdir().expect("create report folder");
+    let path = folder.path().join("report.json");
+    let config = Config::default();
+    let mut report = empty_report(&config);
+    let start = report.start;
+    let bursts = [[1, 2].as_slice(), &[3, 4, 5]];
+    for (burst, workers) in bursts.into_iter().enumerate() {
+        let burst_start = start + Duration::from_secs(10 * burst as u64);
+        for (index, &count) in workers.iter().enumerate() {
+            let window = StepWindow {
+                offset: Duration::from_secs(index as u64),
+                send: Duration::from_secs(1),
+                drain: Duration::ZERO,
+            };
+            let captured = CapturedStep::new(
+                window, count, &InFlight::default(), BenchLoad::default(),
+                false, Replies::default(), false,
+            );
+            report
+                .save_step(FinishedStep { burst_start, first: index == 0, hold: None, captured }, &path)
+                .expect("save finished step");
+
+            let file = std::fs::File::open(&path).expect("read partial report");
+            let saved: Value = serde_json::from_reader(file).expect("parse partial report");
+            assert!(saved.get("end").is_some_and(Value::is_null));
+            let observed: Vec<Vec<usize>> = saved["bursts"].as_array().unwrap().iter().map(|burst| {
+                burst["steps"].as_array().unwrap().iter()
+                    .map(|step| serde::Deserialize::deserialize(&step["workers"]).unwrap()).collect()
+            }).collect();
+            let expected: Vec<_> = bursts[..burst].iter().map(|steps| steps.to_vec())
+                .chain(std::iter::once(workers[..=index].to_vec())).collect();
+            assert_eq!(observed, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn step_waits_for_the_writer_and_fails_if_the_save_fails() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("report.json");
+    std::fs::create_dir(&path)?;
+    let (reports, updates) = mpsc::channel(1);
+    let step = FinishedStep {
+        burst_start: DateTime::<Utc>::UNIX_EPOCH,
+        first: true,
+        hold: None,
+        captured: CapturedStep::new(
+            StepWindow {
+                offset: Duration::ZERO,
+                send: Duration::from_secs(1),
+                drain: Duration::ZERO,
+            },
+            1,
+            &InFlight::default(),
+            BenchLoad::default(),
+            false,
+            Replies::default(),
+            false,
+        ),
+    };
+    let publish = publish_report(&reports, Some(step));
+    tokio::pin!(publish);
+    assert!(futures_util::poll!(&mut publish).is_pending());
+
+    let writer = tokio::task::spawn_blocking(move || {
+        write_reports(empty_report(&Config::default()), &path, updates, |_, _| {
+            Ok(())
+        })
+    });
+    assert!(writer.await?.is_err());
+    assert!(publish.await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn final_report_is_saved_and_interruptible_during_output() -> anyhow::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("report.json");
+    let writer_path = path.clone();
+    let (reports, updates) = mpsc::channel(1);
+    let (printing, started) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let writer = tokio::task::spawn_blocking(move || {
+        write_reports(
+            empty_report(&Config::default()),
+            &writer_path,
+            updates,
+            |_, _| {
+                printing
+                    .send(())
+                    .expect("notify test that printing started");
+                blocked.recv()?;
+                Ok(())
+            },
+        )
+    });
+    let (interrupt, interrupted) = oneshot::channel();
+    let finish = finish_report(reports, writer, async { interrupted.await.ok() });
+    tokio::pin!(finish);
+    tokio::select! {
+        result = &mut finish => panic!("finished with output blocked: {result:?}"),
+        result = started => result?,
+    }
+
+    let saved: Value = serde_json::from_reader(std::fs::File::open(&path)?)?;
+    assert!(saved.get("end").is_some_and(Value::is_string));
+    interrupt.send(()).expect("interrupt blocked output");
+    assert!(matches!(
+        futures_util::poll!(&mut finish),
+        std::task::Poll::Ready(Ok(false))
+    ));
+    release.send(())?;
+    Ok(())
+}
 
 #[test]
 fn schedules_each_burst_in_steps_with_a_short_final_step() {

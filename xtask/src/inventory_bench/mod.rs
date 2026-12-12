@@ -6,9 +6,10 @@ mod cpu;
 mod metrics;
 mod stock;
 
-use std::io::{ErrorKind, Write as _};
+use std::io::{BufWriter, ErrorKind, Write as _};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -16,6 +17,9 @@ use chrono::{DateTime, Utc};
 use clap::ValueEnum;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde::Serialize;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use self::config::{Config, Timings};
@@ -79,8 +83,20 @@ struct Burst {
     steps: Vec<Step>,
 }
 
+struct FinishedStep {
+    burst_start: DateTime<Utc>,
+    first: bool,
+    hold: Option<Hold>,
+    captured: CapturedStep,
+}
+
+struct ReportUpdate {
+    step: Option<FinishedStep>,
+    saved: oneshot::Sender<()>,
+}
+
 /// The highest load on the bench in any step of the run.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct BenchRun {
     clients: usize,
     highest_connections: usize,
@@ -98,7 +114,7 @@ struct Report<'a> {
     session_resends_note: &'static str,
     status_latency_note: &'static str,
     start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
     worker_reduction: Option<WorkerReduction>,
     bench: BenchRun,
     bursts: Vec<Burst>,
@@ -124,7 +140,7 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("inspect report.json destination"),
     }
-    let mut file = tempfile::NamedTempFile::new_in(&args.out).context("create report file")?;
+    drop(tempfile::NamedTempFile::new_in(&args.out).context("create report file")?);
 
     let start = Utc::now();
     let run_start = start.to_rfc3339();
@@ -136,6 +152,7 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
         config.workers.start = config.workers.start.min(available_rows);
         WorkerReduction { requested_maximum, available_rows, effective_maximum: available_rows }
     });
+    let config = Arc::new(config);
     let mut workers = stock::workers(rows, config.workers.maximum);
     let mix = stock::mix(config::weights(&config.mix));
     let work = Work {
@@ -147,39 +164,110 @@ pub(super) async fn run(args: &Args) -> anyhow::Result<()> {
         url: url.as_str().trim_end_matches('/'),
     };
     let h2_limit = args.stream_limit.filter(|_| args.protocol == Protocol::Http2);
-    let mut bursts = Vec::with_capacity(timings.bursts.len());
-    for &duration in &timings.bursts {
-        bursts.push(run_burst(&mut workers, &work, &config, &timings, duration, h2_limit).await?);
-        sleep(timings.cooldown).await;
+    let mut interrupt = signal(SignalKind::interrupt()).context("listen for SIGINT")?;
+    let (reports, updates) = mpsc::channel(1);
+    let report_config = Arc::clone(&config);
+    let app_url = work.url.to_owned();
+    let protocol = args.protocol.name();
+    let stream_limit = args.stream_limit;
+    let burst_count = timings.bursts.len();
+    let writer = tokio::task::spawn_blocking(move || {
+        let report = Report {
+            config: &report_config,
+            app_url: &app_url,
+            protocol,
+            stream_limit,
+            session_resends_note: SESSION_NOTE,
+            status_latency_note: STATUS_LATENCY_NOTE,
+            start,
+            end: None,
+            worker_reduction,
+            bench: BenchRun {
+                clients: report_config.clients,
+                ..BenchRun::default()
+            },
+            bursts: Vec::with_capacity(burst_count),
+        };
+        write_reports(report, &report_path, updates, Report::print)
+    });
+    let result = tokio::select! {
+        biased;
+        _ = interrupt.recv() => None,
+        result = async {
+            for &duration in &timings.bursts {
+                run_burst(&mut workers, &work, &config, &timings, duration, h2_limit, &reports).await?;
+                sleep(timings.cooldown).await;
+            }
+            Ok(())
+        } => Some(result),
+    };
+    // Only a successful run sends the final update.
+    if matches!(result, Some(Ok(()))) {
+        if finish_report(reports, writer, interrupt.recv()).await? {
+            return Ok(());
+        }
+        std::process::exit(130);
     }
-    let steps = || bursts.iter().flat_map(|burst| &burst.steps).map(|step| &step.bench);
-    let bench = BenchRun {
-        clients: config.clients,
-        highest_connections: steps().map(|load| load.connections).max().unwrap_or(0),
-        highest_in_flight_per_connection: steps()
-            .map(|load| load.highest_in_flight_per_connection).max().unwrap_or(0),
-        highest_cpu: steps().map(|load| load.bench_cpu).fold(CpuUse::default(), CpuUse::max),
-        steps_near_limit: steps().filter(|load| load.bench_near_limit).count(),
-    };
-    let report = Report {
-        config: &config,
-        app_url: work.url,
-        protocol: args.protocol.name(),
-        stream_limit: args.stream_limit,
-        session_resends_note: SESSION_NOTE,
-        status_latency_note: STATUS_LATENCY_NOTE,
-        start,
-        end: Utc::now(),
-        worker_reduction,
-        bench,
-        bursts,
-    };
-    let printed = report.print();
-    serde_json::to_writer_pretty(&mut file, &report).context("write report.json")?;
-    writeln!(file).context("finish report.json")?;
-    file.persist(&report_path)
-        .map_err(|error| error.error).context("save report.json")?;
-    printed
+    // If SIGINT arrived during a save, let that save finish before exiting.
+    drop(reports);
+    writer.await.context("join benchmark report writer")??;
+    match result {
+        Some(result) => result,
+        None => std::process::exit(130),
+    }
+}
+
+async fn publish_report(
+    reports: &mpsc::Sender<ReportUpdate>,
+    step: Option<FinishedStep>,
+) -> anyhow::Result<()> {
+    let (saved, result) = oneshot::channel();
+    reports
+        .try_send(ReportUpdate { step, saved })
+        .context("send report update")?;
+    result.await.context("wait for report save")
+}
+
+fn write_reports<'a>(
+    mut report: Report<'a>,
+    path: &Path,
+    mut updates: mpsc::Receiver<ReportUpdate>,
+    print: impl FnOnce(&Report<'a>, DateTime<Utc>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    while let Some(ReportUpdate { step, saved }) = updates.blocking_recv() {
+        if let Some(step) = step {
+            report.save_step(step, path)?;
+            let _ = saved.send(());
+        } else {
+            let end = Utc::now();
+            report.end = Some(end);
+            report.save(path)?;
+            let _ = saved.send(());
+            return print(&report, end);
+        }
+    }
+    Ok(())
+}
+
+async fn finish_report(
+    reports: mpsc::Sender<ReportUpdate>,
+    writer: JoinHandle<anyhow::Result<()>>,
+    interrupt: impl Future<Output = Option<()>>,
+) -> anyhow::Result<bool> {
+    let saved = publish_report(&reports, None).await;
+    drop(reports);
+    if let Err(error) = saved {
+        writer.await.context("join benchmark report writer")??;
+        return Err(error);
+    }
+    tokio::select! {
+        biased;
+        _ = interrupt => Ok(false),
+        result = writer => {
+            result.context("join benchmark report writer")??;
+            Ok(true)
+        }
+    }
 }
 
 fn step_lengths(mut remaining: Duration, step: Duration) -> impl Iterator<Item = Duration> {
@@ -201,21 +289,21 @@ async fn run_burst(
     timings: &Timings,
     duration: Duration,
     h2_limit: Option<NonZeroUsize>,
-) -> anyhow::Result<Burst> {
+    reports: &mpsc::Sender<ReportUpdate>,
+) -> anyhow::Result<()> {
     let mut cpu_sample = cpu::Sample::read()?;
     let clock_start = Instant::now();
     let burst_start = Utc::now();
     let in_flight = InFlight::default();
     let mut pending = FuturesUnordered::new();
-    let mut step_reports = Vec::new();
-    let mut hold = None;
+    let mut ramping = true;
     let mut count = config.workers.start;
     let mut tracker = BreakTracker::new(count);
-    let mut schedule = step_lengths(duration, timings.step).peekable();
+    let mut schedule = step_lengths(duration, timings.step).enumerate().peekable();
     let mut offset = Duration::ZERO;
     let mut carry: Option<(Instant, Measurement)> = None;
     let mut drain = Duration::ZERO;
-    while let Some(length) = schedule.next() {
+    while let Some((index, length)) = schedule.next() {
         let deadline = clock_start + (offset + length);
         let timer = sleep_until(deadline);
         tokio::pin!(timer);
@@ -285,27 +373,71 @@ async fn run_burst(
             bench_near_limit: bench_cpu.near_limit(),
         };
         let step = CapturedStep::new(window, count, &in_flight, bench, above_stream_limit, replies, carry.is_some());
-        if hold.is_none() {
-            hold = tracker.evaluate(&config.stop, step_reports.len() + 1, &step);
-            count = hold.as_ref().map_or_else(|| next_count(count, &config.workers), |hold| hold.workers_held);
+        let mut hold = None;
+        if ramping {
+            hold = tracker.evaluate(&config.stop, index + 1, &step);
+            count = hold.as_ref().map_or_else(
+                || next_count(count, &config.workers),
+                |hold| hold.workers_held,
+            );
+            ramping = hold.is_none();
         }
-        step_reports.push(tokio::task::spawn_blocking(move || step.report(burst_start)));
+        publish_report(
+            reports,
+            Some(FinishedStep {
+                burst_start,
+                first: index == 0,
+                hold,
+                captured: step,
+            }),
+        )
+        .await?;
         offset += length;
     }
-    let mut steps = Vec::with_capacity(step_reports.len());
-    for report in step_reports {
-        steps.push(report.await.context("calculate inventory bench step percentiles")?);
-    }
-    Ok(Burst {
-        start: burst_start,
-        end: burst_start + (duration + drain),
-        hold,
-        steps,
-    })
+    Ok(())
 }
 
 impl Report<'_> {
-    fn print(&self) -> anyhow::Result<()> {
+    fn save_step(&mut self, finished: FinishedStep, path: &Path) -> anyhow::Result<()> {
+        let FinishedStep { burst_start, first, hold, captured } = finished;
+        let step = captured.report(burst_start);
+        let load = step.bench;
+        self.bench.highest_connections = self.bench.highest_connections.max(load.connections);
+        self.bench.highest_in_flight_per_connection =
+            self.bench.highest_in_flight_per_connection.max(load.highest_in_flight_per_connection);
+        self.bench.highest_cpu = self.bench.highest_cpu.max(load.bench_cpu);
+        self.bench.steps_near_limit += usize::from(load.bench_near_limit);
+        if first {
+            self.bursts.push(Burst {
+                start: burst_start,
+                end: step.end,
+                hold: None,
+                steps: Vec::new(),
+            });
+        }
+        let burst = self.bursts.last_mut().expect("a burst starts with its first step");
+        if hold.is_some() {
+            burst.hold = hold;
+        }
+        burst.end = step.end;
+        burst.steps.push(step);
+        self.save(path)
+    }
+
+    fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let folder = path.parent().context("find report folder")?;
+        let mut file = tempfile::NamedTempFile::new_in(folder).context("create report file")?;
+        {
+            let mut output = BufWriter::new(file.as_file_mut());
+            serde_json::to_writer_pretty(&mut output, self).context("write report.json")?;
+            writeln!(output).context("finish report.json")?;
+            output.flush().context("flush report.json")?;
+        }
+        file.persist(path).map_err(|error| error.error).context("save report.json")?;
+        Ok(())
+    }
+
+    fn print(&self, end: DateTime<Utc>) -> anyhow::Result<()> {
         let stdout = std::io::stdout();
         let mut output = stdout.lock();
         if let Some(reduction) = &self.worker_reduction {
@@ -313,7 +445,7 @@ impl Report<'_> {
                 reduction.requested_maximum, reduction.effective_maximum, reduction.available_rows)?;
         }
         writeln!(output, "Inventory benchmark for {} from {} to {}",
-            self.app_url, self.start.to_rfc3339(), self.end.to_rfc3339())?;
+            self.app_url, self.start.to_rfc3339(), end.to_rfc3339())?;
         let stream_limit = self.stream_limit.map_or_else(|| "not recorded".into(), |limit| limit.to_string());
         writeln!(output, "Protocol {} | stream limit {} | {}", self.protocol, stream_limit, self.session_resends_note)?;
         writeln!(output, "{}", self.status_latency_note)?;
