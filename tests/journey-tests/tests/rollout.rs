@@ -6,13 +6,20 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::{Org, cluster::run_with_deadline, host::FIXTURE, request::OtherEnv};
+use common::{
+    AdditionalProject, Org,
+    cluster::run_with_deadline,
+    host::{FIXTURE, control, reapply},
+    project_input,
+    request::OtherEnv,
+};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{Api, api::ListParams};
+use serde_json::json;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_kubernetes::job::WORKER_JOB_DEADLINE;
 use wamn_platform_install::release_chart::oci_chart_digest;
-use wamn_registry::name;
+use wamn_registry::{Triple, name};
 
 // Allow time for the org install and the environment create steps before refresh.
 const ROLLOUT_SETUP_TIME: Duration = Duration::from_mins(20);
@@ -22,6 +29,36 @@ common::journey! {
     async fn rollout_refreshes_active_environments() -> anyhow::Result<()> {
         let prod = Org::create().await?.apply(FIXTURE).await?;
         let org = &prod.org;
+        let sibling = AdditionalProject::track(
+            org,
+            Triple::new(org.name.clone(), prod.triple.env.clone(), "beta".parse()?),
+        );
+        control(org, "project.create", json!({"project": sibling.triple.project})).await?;
+        reapply(&prod, |file| {
+            file["projects"].as_array_mut().unwrap()
+                .push(project_input(sibling.triple.project.as_str(), json!({})));
+        }).await?;
+        let project_release = |triple: &Triple| (
+            org_release_namespace(&prod.namespace()),
+            name::project_env_resource_name(&org.name, &triple.project, &triple.env),
+        );
+        let selected = project_release(&prod.triple);
+        let projects = BTreeSet::from([selected.clone(), project_release(&sibling.triple)]);
+        let before = release_revisions(org, &projects).await?;
+        reapply(&prod, |file| {
+            file["projects"].as_array_mut().unwrap().pop();
+        }).await?;
+        let ordinary = release_revisions(org, &projects).await?;
+        for ((release, previous), revision) in projects.iter().zip(before).zip(&ordinary) {
+            assert_eq!(*revision, previous + u32::from(release == &selected));
+        }
+        let capacity = wamn_env::env::document::EnvFile::compile(&prod.file)?.guest_pool_size;
+        reapply(&prod, |file| file["guest_pool_size"] = json!(capacity + 1)).await?;
+        let resized = release_revisions(org, &projects).await?;
+        for (previous, revision) in ordinary.into_iter().zip(resized) {
+            assert_eq!(revision, previous + 1);
+        }
+
         let preview = OtherEnv::apply(org, "preview", FIXTURE).await?;
         let environments = [&prod.triple.env, &preview.triple.env];
         let rollout_deadline = WORKER_JOB_DEADLINE * u32::try_from(environments.len())?
