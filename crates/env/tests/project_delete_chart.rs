@@ -1,4 +1,4 @@
-//! Render the project chart for deactivation with and without kept objects.
+//! Render project upgrades, recovery and deactivation.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -19,23 +19,7 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
     let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
     let image = "example.invalid/wamn-host:test";
-    let mut values = wamn_env::platform_env::database_values(
-        &owner,
-        wamn_env::platform_env::HostCapacity::default(),
-        &serde_json::from_value(json!({
-            "instances": 1, "cpu": "1", "memory": "1Gi", "storage": "10Gi",
-            "backup": {"cadence": "0 0 0 * * *", "retention": "1d"},
-        }))?,
-        &PostgresSettings {
-            image: "example.invalid/postgres:test".into(),
-            backup: Some(PostgresBackupSettings {
-                endpoint: "https://storage.example.invalid".into(),
-                bucket: "backups".into(),
-                secret: "backup-login".into(),
-            }),
-        },
-        false,
-    )?;
+    let mut values = database_values(&owner, "10Gi")?;
     chart_values::set_operation_values(
         &mut values,
         &triple,
@@ -98,26 +82,7 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
         "deletion must render only existing kept objects"
     );
 
-    let fixture = tempfile::tempdir()?;
-    let templates = fixture.path().join("templates");
-    fs::create_dir(&templates)?;
-    fs::copy(chart.join("Chart.yaml"), fixture.path().join("Chart.yaml"))?;
-    fs::copy(
-        chart.join("values.yaml"),
-        fixture.path().join("values.yaml"),
-    )?;
-    for entry in fs::read_dir(chart.join("templates"))? {
-        let entry = entry?;
-        fs::copy(entry.path(), templates.join(entry.file_name()))?;
-    }
-    fs::write(
-        templates.join("_lookup.tpl"),
-        r#"{{- define "project.lookup" -}}
-            {{- $key := printf "%s/%s/%s" (index . 1) (index . 2) (index . 4) -}}
-            {{- get (index . 0).Values.fixture $key | default (dict) | toJson -}}
-            {{- end -}}"#,
-    )?;
-
+    let fixture = lookup_chart(&chart)?;
     let mut lookup = BTreeMap::new();
     let mut expected = BTreeMap::new();
     let mut certificates = Vec::new();
@@ -203,4 +168,110 @@ fn object_key(object: &Value) -> String {
         object["kind"].as_str().expect("object type"),
         object["metadata"]["name"].as_str().expect("object name"),
     )
+}
+
+fn lookup_chart(chart: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let fixture = tempfile::tempdir()?;
+    let templates = fixture.path().join("templates");
+    fs::create_dir(&templates)?;
+    fs::copy(chart.join("Chart.yaml"), fixture.path().join("Chart.yaml"))?;
+    fs::copy(
+        chart.join("values.yaml"),
+        fixture.path().join("values.yaml"),
+    )?;
+    for entry in fs::read_dir(chart.join("templates"))? {
+        let entry = entry?;
+        fs::copy(entry.path(), templates.join(entry.file_name()))?;
+    }
+    fs::write(
+        templates.join("_lookup.tpl"),
+        r#"{{- define "project.lookup" -}}
+            {{- $key := printf "%s/%s/%s" (index . 1) (index . 2) (index . 4) -}}
+            {{- get (index . 0).Values.fixture $key | default (dict) | toJson -}}
+            {{- end -}}"#,
+    )?;
+
+    Ok(fixture)
+}
+
+fn database_values(
+    owner: &wamn_postgres::database::ConnectionConfig,
+    storage: &str,
+) -> anyhow::Result<Value> {
+    wamn_env::platform_env::database_values(
+        owner,
+        wamn_env::platform_env::HostCapacity::default(),
+        &serde_json::from_value(json!({
+            "instances": 1, "cpu": "1", "memory": "1Gi", "storage": storage,
+            "backup": {"cadence": "0 0 0 * * *", "retention": "1d"},
+        }))?,
+        &PostgresSettings {
+            image: "example.invalid/postgres:test".into(),
+            backup: Some(PostgresBackupSettings {
+                endpoint: "https://storage.example.invalid".into(),
+                bucket: "backups".into(),
+                secret: "backup-login".into(),
+            }),
+        },
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn small_volume_upgrade_keeps_one_gib_for_replication() -> anyhow::Result<()> {
+    let triple = Triple::new("sample".parse()?, "dev".parse()?, "reports".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let owner = connection_for(&triple, &"abcdefgh".parse()?, &namespace);
+    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/project");
+    let fixture = lookup_chart(&chart)?;
+    let metadata: Value = serde_saphyr::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
+    let mut render = json!({
+        "chart": fixture.path(), "version": metadata["version"], "name": "reports",
+        "namespace": wamn_kubernetes::helm::org_release_namespace(&namespace),
+    });
+    let key = format!(
+        "postgresql.cnpg.io/v1/Cluster/{}",
+        name::project_cluster(&owner.database)
+    );
+    render["values"] = database_values(&owner, "10Gi")?;
+    render["values"]["fixture"][&key] =
+        json!({"spec":{"postgresql":{"parameters":{"max_slot_wal_keep_size":"1GB"}}}});
+    let objects = wamn_test_infrastructure::helm::template(&render, &[])?;
+    let upgraded = objects
+        .iter()
+        .find(|object| object["kind"] == "Cluster")
+        .unwrap();
+    assert_eq!(
+        upgraded["spec"]["postgresql"]["parameters"]["max_slot_wal_keep_size"],
+        "1024MB"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn recovery_accepts_saved_cluster_values_without_wal_parameters() -> anyhow::Result<()> {
+    let triple = Triple::new("sample".parse()?, "dev".parse()?, "reports".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let owner = connection_for(&triple, &"abcdefgh".parse()?, &namespace);
+    let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/project");
+    let metadata: Value = serde_saphyr::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
+    let mut cluster = database_values(&owner, "10Gi")?["cluster"].take();
+    cluster.as_object_mut().unwrap().remove("walParameters");
+    let render = json!({
+        "chart": chart, "version": metadata["version"], "name": "restore",
+        "namespace": wamn_kubernetes::helm::org_release_namespace(&namespace),
+        "values": {"namespace":namespace, "cluster":cluster, "recovery":{"targetTime":"2026-11-18T12:00:00Z"}}
+    });
+    let objects = wamn_test_infrastructure::helm::template(&render, &[])?;
+    let restored = objects
+        .iter()
+        .find(|object| object["kind"] == "Cluster")
+        .unwrap();
+    assert_eq!(
+        restored["spec"]["postgresql"]["parameters"]["max_slot_wal_keep_size"],
+        "1GB"
+    );
+    Ok(())
 }

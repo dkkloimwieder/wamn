@@ -576,23 +576,20 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires: bin:helm"]
-fn project_storage_uses_the_authored_size_and_optional_class() -> anyhow::Result<()> {
+fn project_storage_sets_the_volume_and_wal_limits() -> anyhow::Result<()> {
     let settings = PostgresSettings {
         image: "registry.example/postgres:current".into(),
         backup: None,
     };
-    for (database, expected_class) in [
-        (
-            "{instances: 1, storage: 100Gi, cpu: 100m, memory: 256Mi}",
-            None,
-        ),
-        (
-            "{instances: 1, storage: 100Gi, storage_class: premium-rwo, cpu: 100m, memory: 256Mi}",
-            Some(json!("premium-rwo")),
-        ),
+    for (size, class, checkpoint, allowance) in [
+        ("1Gi", None, "128MB", "1024MB"),
+        ("10Gi", None, "1024MB", "1024MB"),
+        ("100Gi", Some("premium-rwo"), "1024MB", "6400MB"),
+        ("500Gi", None, "1024MB", "32000MB"),
     ] {
+        let storage_class = class.unwrap_or("null");
         let file: EnvFile = serde_saphyr::from_str(&format!(
-            "org: acme\nenv: preview\ntarget: cloud\nrevocation_seconds: 30\nprojects:\n  - name: billing\n    database: {database}\n    apps: {{}}\n"
+            "org: acme\nenv: preview\ntarget: cloud\nrevocation_seconds: 30\nprojects:\n  - name: billing\n    database: {{instances: 1, storage: {size}, storage_class: {storage_class}, cpu: 100m, memory: 256Mi}}\n    apps: {{}}\n"
         ))?;
         file.require_valid()?;
         let project = &file.projects[0];
@@ -614,7 +611,11 @@ fn project_storage_uses_the_authored_size_and_optional_class() -> anyhow::Result
             .expect("the project chart renders a Cluster");
         let storage = &cluster["spec"]["storage"];
         assert_eq!(storage["size"], project.database.storage);
-        assert_eq!(storage.get("storageClass"), expected_class.as_ref());
+        assert_eq!(storage.get("storageClass"), class.map(Value::from).as_ref());
+        let parameters = &cluster["spec"]["postgresql"]["parameters"];
+        assert_eq!(parameters["max_slot_wal_keep_size"], allowance);
+        assert_eq!(parameters["max_wal_size"], checkpoint);
+        assert_eq!(parameters["wal_keep_size"], "512MB");
     }
     Ok(())
 }

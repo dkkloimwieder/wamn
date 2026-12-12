@@ -85,7 +85,7 @@ pub(crate) fn require_guest_capacity(
     capacity: HostCapacity,
 ) -> anyhow::Result<()> {
     let required = max_connections(capacity);
-    let memory_bytes = memory_bytes(memory).with_context(|| {
+    let memory_bytes = quantity_bytes(memory).with_context(|| {
         format!("project {project}: database memory must be a positive Kubernetes quantity")
     })?;
     #[expect(
@@ -118,7 +118,7 @@ pub(crate) fn require_guest_capacity(
     Ok(())
 }
 
-fn memory_bytes(quantity: &str) -> Option<f64> {
+fn quantity_bytes(quantity: &str) -> Option<f64> {
     let (number, multiplier) = [
         ("Ki", 1024.0),
         ("Mi", 1_048_576.0),
@@ -150,6 +150,26 @@ fn memory_bytes(quantity: &str) -> Option<f64> {
     (bytes.is_finite() && bytes > 0.0).then_some(bytes)
 }
 
+fn wal_parameters(storage: &str) -> anyhow::Result<Value> {
+    let bytes = quantity_bytes(storage)
+        .context("database storage must be a positive Kubernetes quantity")?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "round positive storage down to whole MiB"
+    )]
+    let mib = (bytes / 1_048_576.0) as u64;
+    ensure!(mib >= 1024, "database storage must be at least 1Gi for WAL");
+    // Preserve the previous 1 GiB allowance when the volume share is smaller.
+    let allowance = i32::try_from((mib / 16).max(1024))
+        .context("database storage exceeds the PostgreSQL replication WAL range")?;
+    Ok(json!({
+        "max_slot_wal_keep_size": allowance,
+        "max_wal_size": (mib / 8).min(1024),
+        "wal_keep_size": 512,
+    }))
+}
+
 /// Project sizing and role values for the chart.
 pub fn database_values(
     connection: &ConnectionConfig,
@@ -174,6 +194,7 @@ pub fn database_values(
     sizing["name"] = json!(cluster);
     sizing["image"] = settings.image.as_str().into();
     sizing["roles"] = serde_json::to_value(roles)?;
+    sizing["walParameters"] = wal_parameters(&database_sizing.storage)?;
     sizing["maxConnections"] = max_connections.into();
     sizing["backendParameters"] = Value::Object(
         BACKEND_PARAMETERS
@@ -233,6 +254,22 @@ projects:
     database: {instances: 1, storage: 2Gi, cpu: 200m, memory: 512Mi}
     apps: {}
 ";
+
+    #[test]
+    fn replication_allowance_uses_at_least_one_gib() -> anyhow::Result<()> {
+        for (storage, expected_mib) in [("10Gi", 1024), ("100Gi", 6400)] {
+            let wal = wal_parameters(storage)?;
+            assert_eq!(wal["max_slot_wal_keep_size"], expected_mib);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn project_storage_must_cover_the_minimum_wal_budget() {
+        for storage in ["1023Mi", "1G", "invalid"] {
+            assert!(wal_parameters(storage).is_err());
+        }
+    }
 
     #[test]
     fn host_pods_and_guest_pool_size_set_role_and_database_connection_limits() -> anyhow::Result<()>

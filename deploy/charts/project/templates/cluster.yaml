@@ -66,7 +66,13 @@ spec:
       {{- /* CNPG appends a default password rule after these rules. */}}
       - host all all all reject
     parameters:
+      {{- if and $recovery (not .walParameters) }}
       max_slot_wal_keep_size: "1GB"
+      {{- else }}
+      {{- range $name, $size := required "cluster.walParameters is required" .walParameters }}
+      {{ $name }}: "{{ $size }}MB"
+      {{- end }}
+      {{- end }}
       max_connections: {{ required "cluster.maxConnections is required" .maxConnections | quote }}
       {{- range $name, $count := .backendParameters }}
       {{ $name }}: {{ $count | quote }}
