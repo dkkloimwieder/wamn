@@ -20,6 +20,7 @@ use crate::{ProxyBody, TlsConnector};
 mod rollout_tests;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
 const MAX_IDLE_CONNECTIONS: usize = 32;
 
@@ -162,6 +163,8 @@ impl Proxy {
                     break result;
                 }
                 retries -= 1;
+                // Give Service routing time to drop a stopped endpoint.
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
             }
         }
         .instrument(tracing::info_span!("wamn.edge.connect"))

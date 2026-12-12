@@ -732,6 +732,36 @@ fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires: bin:helm"]
+fn deletion_preserves_the_live_publication_target_despite_stale_tables() -> anyhow::Result<()> {
+    let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let mut values = super::publication_values(
+        &triple,
+        &"abcd1234".parse()?,
+        "billing",
+        "billing_cdc",
+        &[],
+        &[wamn_package::package_schema::PublicationTable {
+            schema: "billing".parse()?,
+            name: "payment".parse()?,
+        }],
+    );
+    values["namespace"] = json!(namespace);
+    let live =
+        json!({"objects": [{"table": {"schema": "billing", "name": "invoice", "only": true}}]});
+    crate::env::release::set_publication_deletion(&mut values["publication"], live.clone());
+    let objects = template_chart("project", "billing", &namespace, &values)?;
+    let publication = objects
+        .iter()
+        .find(|object| object["kind"] == "Publication")
+        .unwrap();
+    assert_eq!(publication["spec"]["target"], live);
+    assert_eq!(publication["spec"]["publicationReclaimPolicy"], "delete");
+    Ok(())
+}
+
 /// Render a chart of this repository at its own version.
 fn template_chart(
     chart: &str,

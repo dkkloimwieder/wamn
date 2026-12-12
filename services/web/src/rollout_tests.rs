@@ -54,6 +54,32 @@ async fn reply(listener: &TcpListener, accepted: &mut usize) -> BufReader<TcpStr
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_connection_recovers_when_the_replacement_starts_listening() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    let proxy = proxy(
+        include_bytes!("fixtures/rollout-ca.pem"),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let (response, _stream) = tokio::time::timeout(PROXY_TIMEOUT, async {
+        tokio::try_join!(
+            proxy.send(upstream_request(address, Method::POST), "host"),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let listener = socket.listen(1)?;
+                Ok(reply(&listener, &mut 0).await)
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
 async fn server_close_between_requests_recovers() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -417,9 +417,14 @@ impl Target {
     }
 
     pub async fn publication_exists(&self, database: &str) -> anyhow::Result<bool> {
+        Ok(self.publication_target(database).await?.is_some())
+    }
+
+    /// Read the current target so that a reclaim policy change can preserve it.
+    pub async fn publication_target(&self, database: &str) -> anyhow::Result<Option<Value>> {
         Ok(request(self.publications().get_opt(database))
             .await?
-            .is_some())
+            .map(|mut object| object.data["spec"]["target"].take()))
     }
 
     /// Remove a Publication with the expected PostgreSQL reclaim policy.
