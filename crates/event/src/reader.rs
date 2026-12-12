@@ -1044,6 +1044,7 @@ mod tests {
     struct Publisher {
         sent: Mutex<Vec<SentRow>>,
         held: Option<AtomicU64>,
+        stalled_commit: Option<u64>,
         refuse_payload: bool,
         fail_once: Option<usize>,
         completed: Mutex<Vec<usize>>,
@@ -1089,6 +1090,12 @@ mod tests {
                 && (held.load(Relaxed) == 0 || held.load(Relaxed) == n as u64)
             {
                 self.wake.notified().await;
+            }
+            if let Some(stalled) = self.stalled_commit {
+                if event.identity.commit_lsn == stalled {
+                    return pending().await;
+                }
+                tokio::time::sleep(IO_LIMIT / 2).await;
             }
             self.completed.lock().unwrap().push(n);
             Ok(Published { duplicate: false })
@@ -1241,12 +1248,50 @@ mod tests {
         ));
         assert!(futures_util::poll!(&mut reader).is_pending());
         tokio::time::advance(IO_LIMIT).await;
+        // The reply and the expired timer are both ready on the next poll.
+        publisher.release();
         assert!(futures_util::poll!(&mut reader).is_pending());
         assert_eq!(confirmed.load(Relaxed), 1);
         reader.await.result.unwrap();
         let sent = publisher.sent.lock().unwrap();
         assert_eq!(sent[0].id, sent[1].id);
         assert_eq!(confirmed.load(Relaxed), 43);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_replies_and_a_keepalive_cannot_hide_a_stalled_first_publish() {
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: transactions(3)
+                .chain([ReplicationFrame::Keepalive { wal_end: 47 }])
+                .collect(),
+            confirmed: &confirmed,
+            hold_open: true,
+            late_frame: None,
+        };
+        let publisher = Publisher {
+            stalled_commit: Some(41),
+            ..Publisher::default()
+        };
+        let ready = AtomicBool::new(true);
+        let outcome = tokio::time::timeout(
+            PUBLISH_WAIT + Duration::from_secs(1),
+            drain(
+                &mut input,
+                &reader_config(),
+                &publisher,
+                &ready,
+                &|| false,
+                pending(),
+            ),
+        )
+        .await
+        .unwrap();
+        let completed = publisher.completed.lock().unwrap();
+        assert!(completed.contains(&2) && completed.contains(&3));
+        assert_eq!(outcome.result.unwrap_err().fate, SessionFate::Reopen);
+        assert!(!ready.load(Relaxed));
+        assert_eq!(confirmed.load(Relaxed), 1);
     }
 
     #[tokio::test]

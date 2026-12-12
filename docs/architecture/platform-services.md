@@ -329,7 +329,12 @@ Ordinary clients reconnect through the NATS Service.
 [NATS cluster timings and known failure](../operations/deployment.md#nats-cluster-timings-and-known-failure)
 
 The environment worker looks up the project stream through the NATS Service.
-If it finds the stream, it validates the stream without connecting to every member.
+For an existing stream, the worker disables atomic publishing in place.
+If the stream allows per-message expiry and its maximum age is zero, the worker sets the maximum age to seven days.
+NATS 2.12.15 refuses to disable per-message expiry once enabled, so the worker leaves that setting unchanged.
+The reader sends no expiry header. The stream enforces the age and byte limits.
+The worker preserves all other fields and compares the proposed configuration and the NATS response with the stream declaration.
+If a required field differs, provisioning fails. The worker never recreates an existing stream.
 If NATS reports that the stream is missing or that JetStream is not enabled for the account, the worker connects directly to each member.
 It uses its stream administrator credentials for these connections.
 Each connection loads the environment account and enables JetStream on that member.
@@ -367,8 +372,6 @@ During environment apply, the worker stores the latest signed CDC JWT with the e
 The reader can publish to `evt.<org>.<env>.<project>.*.*` and receive replies under its own `_INBOX_<key>.>` prefix.
 It cannot read stream information or stored events. It has no Kubernetes API permissions.
 Recovery users cannot publish or subscribe to any NATS subject.
-Deployment disables atomic publishing on existing source streams.
-Stream administration restores the seven-day stream lifetime for streams that used per-message expiry.
 
 The reader sends each event with only its `Nats-Msg-Id` header. It keeps up to 256 events in flight.
 JetStream remembers message IDs for 120 seconds. A restart can repeat an event after that time.

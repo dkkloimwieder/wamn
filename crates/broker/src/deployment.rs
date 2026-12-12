@@ -175,6 +175,9 @@ mod tests {
             }
             let upgraded = source_upgrade(&current, &expected).unwrap();
             assert!(!upgraded.allow_atomic_publish);
+            assert_eq!(upgraded.allow_message_ttl, legacy_expiry);
+            assert_eq!(upgraded.max_age, Duration::from_hours(168));
+            assert_eq!(upgraded.max_bytes, 256 * 1024 * 1024);
             streams::validate(&expected, &upgraded).unwrap();
             assert!(source_upgrade(&upgraded, &expected).is_none());
         }
