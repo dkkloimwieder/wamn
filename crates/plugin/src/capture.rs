@@ -104,7 +104,7 @@ impl Signal {
 
     fn refuses(&self, interval: Duration, writes: usize) -> bool {
         let (at, share) = *self.latest.borrow();
-        if at.elapsed() >= (interval * 3).max(SAMPLE_TIMEOUT) || share == ALL {
+        if at.elapsed() >= stale_after(interval) || share == ALL {
             return true;
         }
         if share == 0 || writes == 0 {
@@ -133,6 +133,71 @@ fn capture_slot(database: &str) -> anyhow::Result<String> {
         &triple.env,
         &instance,
     ))
+}
+
+fn stale_after(interval: Duration) -> Duration {
+    (interval * 3).max(SAMPLE_TIMEOUT)
+}
+
+// Database messages and error sources can contain values from the query.
+fn sample_cause(error: &anyhow::Error) -> std::borrow::Cow<'_, str> {
+    if let Some(checkout) = error.downcast_ref::<wamn_postgres::CheckoutError>() {
+        return checkout.to_string().into();
+    }
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(db)) => db.code().unwrap_or("database error".into()),
+        Some(error) if wamn_postgres::connection_lost(error) => "connection unavailable".into(),
+        Some(sqlx::Error::ColumnDecode { .. }) => "column decode failed".into(),
+        _ => "capture query failed".into(),
+    }
+}
+
+async fn monitor<F: Future<Output = anyhow::Result<u32>>>(
+    project: &ProjectId,
+    interval: Duration,
+    sender: watch::Sender<(Instant, u32)>,
+    mut sample: impl FnMut() -> F,
+) {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut failed = false;
+    let mut stale = false;
+    loop {
+        let mut reading = std::pin::pin!(async {
+            ticks.tick().await;
+            tokio::time::timeout(SAMPLE_TIMEOUT, sample()).await
+        });
+        let expires = sender.borrow().0 + stale_after(interval);
+        let result = tokio::select! {
+            biased;
+            () = sender.closed() => break,
+            () = tokio::time::sleep_until(expires), if !stale => {
+                stale = true;
+                tracing::warn!(%project, stale, "Stale capture reading prevents all writes");
+                reading.await
+            }
+            result = &mut reading => result,
+        };
+        let cause = match &result {
+            Ok(Ok(share)) => {
+                sender.send_replace((Instant::now(), *share));
+                if failed {
+                    failed = false;
+                    tracing::info!(%project, "Capture readings resumed");
+                }
+                if stale {
+                    stale = false;
+                    tracing::info!(%project, stale, "The stale capture restriction ended");
+                }
+                continue;
+            }
+            _ if failed => continue,
+            Ok(Err(error)) => sample_cause(error),
+            Err(_) => "timeout".into(),
+        };
+        failed = true;
+        tracing::warn!(%project, %cause, "Capture reading failed");
+    }
 }
 
 impl OperationHost {
@@ -166,24 +231,12 @@ impl OperationHost {
             let store = Arc::clone(&self.store);
             let project = project.clone();
             let slot = slot.clone();
-            let mut ticks = tokio::time::interval(interval);
-            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let (sender, mut latest) = watch::channel((Instant::now(), ALL));
             tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        () = sender.closed() => break,
-                        _ = ticks.tick() => {}
-                    }
-                    if let Ok(Ok(share)) = tokio::time::timeout(
-                        SAMPLE_TIMEOUT,
-                        settings.sample(&store, &project, &slot),
-                    )
-                    .await
-                    {
-                        sender.send_replace((Instant::now(), share));
-                    }
-                }
+                monitor(&project, interval, sender, || {
+                    settings.sample(&store, &project, &slot)
+                })
+                .await;
             });
             // Give the first sample the same time limit at bind time. Requests never wait.
             let _ = tokio::time::timeout(SAMPLE_TIMEOUT, latest.changed()).await;
@@ -210,7 +263,7 @@ impl OperationHost {
 impl Throttle {
     pub(super) fn stale(project: ProjectId) -> Self {
         let settings = Settings::default();
-        let (_, latest) = watch::channel((Instant::now() - settings.interval() * 3, 0));
+        let (_, latest) = watch::channel((Instant::now() - stale_after(settings.interval()), 0));
         let signal = Signal::new(latest);
         Self {
             settings,
@@ -222,6 +275,67 @@ impl Throttle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn sampler_log(timeout: bool) -> String {
+        use std::sync::Mutex;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for Logs {
+            type Writer = <Mutex<Vec<u8>> as MakeWriter<'a>>::Writer;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.0.make_writer()
+            }
+        }
+
+        let logs = Arc::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Logs(Arc::clone(&logs)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let interval = Settings::default().interval();
+        let project = "billing".parse().unwrap();
+        let (sender, _latest) = watch::channel((Instant::now(), ALL));
+        let mut tick = 0;
+        let sample = || {
+            tick += 1;
+            async move {
+                if (2..=5).contains(&tick) {
+                    if timeout {
+                        std::future::pending::<()>().await;
+                    }
+                    return Err(sqlx::Error::Protocol("private detail".into()).into());
+                }
+                Ok(0)
+            }
+        };
+        tokio::select! {
+            () = monitor(&project, interval, sender, sample) => unreachable!(),
+            () = tokio::time::sleep(interval * 15) => {}
+        }
+        let bytes = std::mem::take(&mut *logs.lock().unwrap());
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logs_reading_failure_and_recovery_once() {
+        let log = sampler_log(false).await;
+        assert_eq!(log.matches("cause=connection unavailable").count(), 1);
+        assert_eq!(log.matches("readings resumed").count(), 1);
+        assert!(log.lines().all(|line| line.contains("project=billing")));
+        assert!(!log.contains("private detail"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logs_timeout_and_stale_refusal_transitions_once() {
+        let log = sampler_log(true).await;
+        assert_eq!(log.matches("cause=timeout").count(), 1);
+        assert_eq!(log.matches("stale=true").count(), 1);
+        assert_eq!(log.matches("stale=false").count(), 1);
+    }
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
