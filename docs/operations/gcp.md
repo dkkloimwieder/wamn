@@ -763,12 +763,66 @@ After GKE creates the cluster, the owner grants access to identity, the collecto
 
 On 2026-12-06, cluster creation took 438 seconds. [GKE version and cluster measurements](deployment.md#google-cloud-platform)
 
+### Create the cluster again after the delete of 2026-12-12
+
+With the owner's approval, the agent deleted the cluster `wamn` and the VM `wamn-bench-client` on 2026-12-12.
+The project, the registry, the budget, the service accounts, the network and the edge address and certificate stay.
+Before the delete, the cluster had GKE 1.36.4-gke.2377003 on the regular channel and these pools.
+
+| Pool | Nodes | Machine type | Label | Taint |
+| --- | --- | --- | --- | --- |
+| `database` | 1 | `e2-standard-16` | `wamn.dev/role=database` | `wamn.dev/role=database:NoSchedule` |
+| `host` | 2 | `e2-standard-8` | `wamn.dev/role=host` | `wamn.dev/role=host:NoSchedule` |
+| `platform` | 3 | `e2-standard-4` | `wamn.dev/role=platform` | None |
+| `default-pool` | 0 | `e2-standard-2` | None | None |
+
+Each pool used a 50 GB `pd-balanced` boot disk per node, the `wamn-nodes` service account and `GKE_METADATA`. Autoscaling was off.
+The regional CPU quota is 48. The pools use 44 CPUs. Before you create `database`, resize `default-pool` to 0.
+
+Use `CLOUDSDK_CONFIG=~/.config/gcloud-wamn-agent` and your own kubeconfig. Run `gcloud auth list` first.
+Create the cluster with the command in [Create the GKE cluster](#create-the-gke-cluster). Then run these commands in order.
+
+```bash
+A="--account=wamn-agent@wamn-dev.iam.gserviceaccount.com --project=wamn-dev"
+NODE="--service-account=wamn-nodes@wamn-dev.iam.gserviceaccount.com --workload-metadata=GKE_METADATA --disk-type=pd-balanced --disk-size=50 --no-enable-autoscaling"
+gcloud container node-pools create platform --cluster=wamn --zone=us-central1-a $A $NODE \
+  --machine-type=e2-standard-4 --num-nodes=3 --node-labels=wamn.dev/role=platform
+gcloud container node-pools create host --cluster=wamn --zone=us-central1-a $A $NODE \
+  --machine-type=e2-standard-8 --num-nodes=2 --node-labels=wamn.dev/role=host \
+  --node-taints=wamn.dev/role=host:NoSchedule
+gcloud container clusters resize wamn --zone=us-central1-a $A --node-pool=default-pool --num-nodes=0 --quiet
+gcloud container node-pools create database --cluster=wamn --zone=us-central1-a $A $NODE \
+  --machine-type=e2-standard-16 --num-nodes=1 --node-labels=wamn.dev/role=database \
+  --node-taints=wamn.dev/role=database:NoSchedule
+gcloud container clusters get-credentials wamn --zone=us-central1-a $A
+```
+
+The delete left nine volume disks in us-central1-a with no users. The owner approval covered only the cluster and the VM, so the disks stay until the owner decides.
+
+| Disk | Size | Type | Claim before the delete |
+| --- | --- | --- | --- |
+| `pvc-b136a774-3cb0-4d67-a0bb-de40f8187b20` | 100 GB | pd-ssd | `dkk--prod/wamn-pg-9246d3270870ec7ab5140edc411acf4e-1` |
+| `pvc-1d624d0d-ecd5-4492-83e0-2ac7b8a147f7` | 10 GB | pd-balanced | `platform/wamn-pg-1` |
+| `pvc-5d4af9ef-eb41-4073-9916-a7112a691d06` | 20 GB | pd-balanced | `platform/wamn-nats-js-wamn-nats-0` |
+| `pvc-92cabe6c-08fa-4e15-ae0d-686fa6e6d650` | 20 GB | pd-balanced | `platform/wamn-nats-js-wamn-nats-1` |
+| `pvc-ce5e6e76-f26b-405d-8735-5918719f4deb` | 20 GB | pd-balanced | `platform/wamn-nats-js-wamn-nats-2` |
+| `pvc-e47b7e67-bff8-4f31-ba6b-d1205fbb78cd` | 1 GB | pd-balanced | `platform/wamn-nats-resolver-wamn-nats-0` |
+| `pvc-ac073b04-34f6-46a9-9215-bbb70ef6115b` | 1 GB | pd-balanced | `platform/wamn-nats-resolver-wamn-nats-1` |
+| `pvc-cacedc5c-6fa3-48d4-bfd7-efedb4856ce5` | 1 GB | pd-balanced | `platform/wamn-nats-resolver-wamn-nats-2` |
+| `pvc-5f489529-7ec8-4d96-b982-a317354834e9` | 1 GB | pd-standard | `platform/otel-collector-queue` |
+
+A new cluster does not use these disks. To delete them, use the disk command in [Teardown](#3-teardown).
+
+Then install the platform with `nodeRoles: true` and follow the [fresh install procedure](#fresh-install-procedure).
+Run 16 used platform 0.1.159, org `dkk` and environment `dkk/prod` with `host_pods: 4`.
+The database had a memory request and limit of 8Gi, a CPU request of 500m, and 100Gi on `premium-rwo`.
+The run 14 PostgreSQL parameters were then set by hand on the database cluster object. [Run 16 report](inventory-bench-report-2026-12-12-run16.md#values-in-force)
+
 ### Owner cleanup
 
 These cleanup items are pending. The agent left the resources in place.
 
 - Firewall rule `wamn-edge-health-check`.
-- VM `wamn-bench-client` (`TERMINATED`) and its 30 GB `pd-standard` disk.
 - Network `default` and its SSH and RDP firewall rules.
 - The unused Google service account `wamn-otel` and its `roles/iam.workloadIdentityUser` binding for `wamn-dev.svc.id.goog[platform/otel-collector]`.
   The account's `roles/storage.objectCreator` and `roles/storage.legacyBucketReader` bindings on `gs://wamn-dev-otel` are also unused.
