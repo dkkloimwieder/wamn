@@ -244,7 +244,10 @@ After you account for the recovered data, remove the old prefix by hand.
 The change data capture (CDC) reader uses a replication slot in the project Cluster.
 The project chart sets `max_slot_wal_keep_size` to 1 GB.
 If a reader falls behind that limit, PostgreSQL can invalidate its slot.
-If the slot is missing or invalidated, the reader logs `CDC_CAPTURE_GAP` and exits.
+At startup, the reader allows 120 seconds for the slot to appear.
+If the slot stays missing or PostgreSQL invalidates it, the reader logs `CDC_CAPTURE_GAP` once.
+It stays live but unready and repeats the start check. Only control repairs the slot.
+For a database connection or broker failure at startup, the reader logs `CDC_START_FAILED` with the affected service and retries.
 After a temporary database outage with a valid slot, the reader resumes at `confirmed_flush_lsn`.
 
 Set `namespace` to `<org>--<env>`.
@@ -348,7 +351,12 @@ The restart check reads retained records directly. It can find them after their 
 If the reader loses a batch commit reply, the replacement checks those records before it publishes.
 
 Count `CDC_PUBLISH_DUPLICATE_IN_PROCESS` entries in the reader log to measure NATS error 10158.
-The reader allows five retries for that error before it reopens the session.
+The reader allows five retries for that error before it requests a new session.
+After replay succeeds, a disconnect or a `Reopen` failure allows one new session at the same confirmed PostgreSQL position.
+This lets the reader resolve an uncertain publish reply.
+If the replacement starts without a higher confirmed position and fails again, the reader reports a gap and waits for control.
+Repeated claims can push the trusted boundary outside the 531 records.
+A failed replay check or an explicit gap requires recovery immediately.
 
 ## Remove the recovery Cluster
 

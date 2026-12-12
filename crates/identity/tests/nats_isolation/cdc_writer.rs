@@ -1010,3 +1010,136 @@ async fn delayed_connection(
     });
     Ok((url, relay))
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn invalidated_slot_stays_live_until_repaired_then_captures() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use wamn_cdc_reader::readiness::{Probes, serve};
+    use wamn_env::capture_sql::{create_failover_capture_sql, drop_capture_sql};
+
+    struct Gaps(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Gaps {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "event" && format!("{value:?}") == "\"CDC_CAPTURE_GAP\"" {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+            );
+        }
+    }
+
+    let mut capture = Box::pin(Capture::new(false)).await?;
+    let publisher = capture.publisher(&capture.url).await?;
+    database::execute(
+        &mut capture.admin,
+        "ALTER SYSTEM SET max_slot_wal_keep_size = 0",
+    )
+    .await?;
+    database::execute(&mut capture.admin, "SELECT pg_reload_conf()").await?;
+    timeout(WAIT, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT setting = '0' FROM pg_settings WHERE name = 'max_slot_wal_keep_size'",
+        )
+        .fetch_one(&mut capture.observer)
+        .await?
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    database::execute(&mut capture.admin, "SELECT pg_switch_wal()").await?;
+    database::execute(&mut capture.admin, "CHECKPOINT").await?;
+    let lost: bool = sqlx::query_scalar(
+        "SELECT invalidation_reason = 'wal_removed' FROM pg_replication_slots WHERE slot_name = $1",
+    )
+    .bind(RETRY_CAPTURE)
+    .fetch_one(&mut capture.observer)
+    .await?;
+    assert!(lost);
+    database::execute(
+        &mut capture.admin,
+        "ALTER SYSTEM RESET max_slot_wal_keep_size",
+    )
+    .await?;
+    database::execute(&mut capture.admin, "SELECT pg_reload_conf()").await?;
+
+    let reports = Arc::new(AtomicUsize::default());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(Gaps(Arc::clone(&reports))),
+    );
+    let probes = Arc::new(Probes::default());
+    probes.track(&capture.source);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let client = wamn_http_client::HttpClient::builder(WAIT)
+        .https_only(false)
+        .build()?;
+    let probe = async |path: &str| {
+        Ok::<_, anyhow::Error>(
+            client
+                .request(http::Method::GET, format!("http://{address}/{path}"))
+                .send()
+                .await?
+                .status(),
+        )
+    };
+    let stop = CancellationToken::new();
+    let run = Box::pin(wamn_cdc_reader::run(
+        &capture.source,
+        &capture.config,
+        &publisher,
+        &stop,
+        &probes.session_open,
+    ));
+    let observe = async {
+        while reports.load(Ordering::Relaxed) == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+        // Leave the position invalid across a retry.
+        for delay in [Duration::ZERO, Duration::from_secs(12)] {
+            sleep(delay).await;
+            assert_eq!(probe("livez").await?, http::StatusCode::OK);
+            assert_eq!(
+                probe("readyz").await?,
+                http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(reports.load(Ordering::Relaxed), 1);
+        }
+        // Apply the same PostgreSQL repair as control. The service fixture
+        // has no Deployment or control Job.
+        database::execute(&mut capture.admin, &drop_capture_sql(RETRY_CAPTURE)).await?;
+        database::execute(
+            &mut capture.admin,
+            &create_failover_capture_sql(RETRY_CAPTURE),
+        )
+        .await?;
+        ready(&probes.session_open).await;
+        assert_eq!(probe("readyz").await?, http::StatusCode::OK);
+        let claim = publisher.last_sequence().await?;
+        sqlx::query("INSERT INTO retry_source VALUES (1)")
+            .execute(&mut capture.admin)
+            .await?;
+        while publisher.last_sequence().await? == claim {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let message = capture.stream.get_raw_message(claim + 1).await?;
+        let SourceEvent::Cdc(_) = SourceEvent::decode(&message.payload)?;
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+        stop.cancel();
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = serve(listener, Arc::clone(&probes)) => match result {},
+        result = timeout(Duration::from_secs(90), async { tokio::try_join!(run, observe) }) => { result??; }
+    }
+    Ok(())
+}

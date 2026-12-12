@@ -149,5 +149,11 @@ mod tests {
 
         probes.session_open.store(false, Ordering::Relaxed);
         assert_eq!(status(&live, &probes), StatusCode::OK);
+
+        // Reopening at the same position must discard the old pending input.
+        progress.restart(20);
+        probes.session_open.store(true, Ordering::Relaxed);
+        assert_eq!(status(&ready, &probes), StatusCode::OK);
+        assert_eq!(status(&live, &probes), StatusCode::OK);
     }
 }

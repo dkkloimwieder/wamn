@@ -33,7 +33,7 @@ const REPLICATION_WAIT_LIMIT: Duration = Duration::from_secs(120);
 // A queued frame can wait for the reader to finish a publish and other I/O.
 const FRAME_DELIVERY_LIMIT: Duration = ATOMIC_PUBLISH_LIMIT.saturating_add(REPLICATION_WAIT_LIMIT);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Progress(Mutex<Positions>);
 
 #[derive(Debug)]
@@ -44,18 +44,26 @@ struct Positions {
     waiting_since: Option<Instant>,
 }
 
-impl Default for Progress {
+impl Default for Positions {
     fn default() -> Self {
-        Self(Mutex::new(Positions {
+        Self {
             received: 0,
             confirmed: 0,
             last_advance: Instant::now(),
             waiting_since: None,
-        }))
+        }
     }
 }
 
 impl Progress {
+    pub(crate) fn restart(&self, confirmed: u64) {
+        *self.0.lock().expect("CDC progress lock poisoned") = Positions {
+            received: confirmed,
+            confirmed,
+            ..Positions::default()
+        };
+    }
+
     pub(crate) fn receive(&self, position: u64) {
         let mut positions = self.0.lock().expect("CDC progress lock poisoned");
         positions.received = positions.received.max(position);
@@ -652,10 +660,20 @@ fn row_to_map(
     Ok(map)
 }
 
+#[derive(Debug)]
+pub(crate) struct MissingSlot;
+
+impl fmt::Display for MissingSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("replication slot did not appear before the startup deadline")
+    }
+}
+
 async fn wait_for_replication(
     input: ConnectionInput<'_>,
     name: &str,
 ) -> anyhow::Result<PgConnectOptions> {
+    let mut missing = false;
     let wait = async {
         let options = wamn_postgres::connect_options(input).await?;
         let mut client = PgConnection::connect_with(&options).await?;
@@ -666,6 +684,7 @@ async fn wait_for_replication(
         .fetch_one(&mut client)
         .await?
         {
+            missing = true;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         anyhow::Ok(options)
@@ -676,11 +695,13 @@ async fn wait_for_replication(
         wait,
     )
     .await
-    .with_context(|| {
-        format!(
-            "replication slot {name} did not appear within {} seconds",
-            REPLICATION_WAIT_LIMIT.as_secs()
-        )
+    .map_err(|error| {
+        let error = anyhow::Error::new(error);
+        if missing {
+            error.context(MissingSlot)
+        } else {
+            error
+        }
     })?
     .with_context(|| format!("read replication slot {name} during startup"))
 }
@@ -750,7 +771,7 @@ async fn open_session(
         .map_err(session_failure)?;
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
-    source.progress.confirm(confirmed);
+    source.progress.restart(confirmed);
     let progress = Arc::clone(&source.progress);
     let (sender, events) = mpsc::channel(1);
     let disconnected = CancellationToken::new();
