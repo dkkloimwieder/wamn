@@ -253,6 +253,11 @@ opentelemetry-collector:
         trace_statements:
         - context: span
           statements:
+          # The Rust tracing layer exports unsigned HTTP status codes as strings.
+          - >-
+            set(span.attributes["http.response.status_code"], Int(span.attributes["http.response.status_code"]))
+            where IsString(span.attributes["http.response.status_code"])
+            and IsMatch(span.attributes["http.response.status_code"], "^[0-9]{3}$")
           - 'replace_pattern(span.attributes["http.uri"], "\\?.*$", "")'
           - 'replace_pattern(span.attributes["url.full"], "\\?.*$", "")'
           - 'replace_pattern(span.attributes["url.full"], "://[^/?#]*@", "://")'

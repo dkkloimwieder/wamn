@@ -56,6 +56,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+testcontainers.workspace = true
 wamn-test-infrastructure.workspace = true
 
 [lints]

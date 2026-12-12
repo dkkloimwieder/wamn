@@ -32,7 +32,7 @@ async fn receive_headers(listener: &TcpListener, accepted: &mut usize) -> BufRea
     stream
 }
 
-async fn read_headers(stream: &mut BufReader<TcpStream>) {
+async fn read_headers(stream: &mut BufReader<impl tokio::io::AsyncRead + Unpin>) {
     let mut line = String::new();
     loop {
         assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
@@ -51,6 +51,55 @@ async fn reply(listener: &TcpListener, accepted: &mut usize) -> BufReader<TcpStr
         .await
         .unwrap();
     stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_connect_timeouts_recover_before_sending_the_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
+    let proxy = proxy(certificate.cert.pem().as_bytes(), Duration::from_secs(3)).unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.into()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let mut request = upstream_request(address, Method::POST);
+    *request.uri_mut() = format!("https://{address}/").parse().unwrap();
+    let replacement = async {
+        // Let every dial in the ordinary retry budget time out during TLS.
+        for _ in 0..=super::CONNECT_RETRIES {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::io::copy(&mut socket, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        }
+        let (socket, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let mut stream = BufReader::new(tls.accept(socket).await.unwrap());
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line.split_whitespace().next(), Some("POST"));
+        read_headers(&mut stream).await;
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        stream
+    };
+    let (response, _stream) = tokio::time::timeout(PROXY_TIMEOUT, async {
+        tokio::join!(proxy.send(request, Destination::Host), replacement)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap().status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test(start_paused = true)]

@@ -29,11 +29,11 @@ impl Proxy {
             propagator.inject_context(&context, &mut TraceHeaders(headers));
         });
 
-        let (upstream, retries) = destination.policy();
+        let upstream = destination.label();
         let outbound = tracing::info_span!("wamn.edge.outbound", upstream);
         let trace_body = !outbound.is_disabled();
         async {
-            let (response, lease) = self.request(request, retries).await?;
+            let (response, lease) = self.request(request, destination).await?;
             Ok(response.map(|body| {
                 let transfer = (!body.is_end_stream() && trace_body).then(|| BodyTrace {
                     forward,

@@ -24,6 +24,7 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
 const MAX_IDLE_CONNECTIONS: usize = 32;
 
+#[derive(Clone, Copy)]
 pub(super) enum Destination {
     Host,
     Control,
@@ -31,13 +32,12 @@ pub(super) enum Destination {
 }
 
 impl Destination {
-    pub(super) fn policy(self) -> (&'static str, usize) {
-        let label = match self {
+    pub(super) fn label(self) -> &'static str {
+        match self {
             Self::Host => "host",
             Self::Control => "control",
             Self::Identity => "identity",
-        };
-        (label, CONNECT_RETRIES)
+        }
     }
 }
 
@@ -91,7 +91,7 @@ impl Proxy {
     pub(super) async fn request(
         &self,
         mut request: Request<ProxyBody>,
-        retries: usize,
+        destination: Destination,
     ) -> anyhow::Result<(Response<Incoming>, Lease)> {
         let connect = request.method() == Method::CONNECT;
         if connect && request.version() == Version::HTTP_10 {
@@ -115,7 +115,7 @@ impl Proxy {
             let reused = idle.is_some();
             let mut connection = match idle {
                 Some(connection) => connection,
-                None => self.dial(&origin, retries).await?,
+                None => self.dial(&origin, destination).await?,
             };
             match timeout_at(connection.expires_at, connection.sender.ready()).await {
                 Ok(Ok(())) => {}
@@ -162,7 +162,7 @@ impl Proxy {
     async fn dial(
         &self,
         (scheme, authority): &Origin,
-        mut retries: usize,
+        destination: Destination,
     ) -> anyhow::Result<UpstreamConnection> {
         let uri = Uri::builder()
             .scheme(scheme.clone())
@@ -171,6 +171,7 @@ impl Proxy {
             .build()
             .context("build upstream origin URI")?;
         let mut connector = self.connector.clone();
+        let mut retries = CONNECT_RETRIES;
         let (io, expires_at) = async {
             loop {
                 let result = timeout(CONNECT_TIMEOUT, async {
@@ -178,27 +179,33 @@ impl Proxy {
                     let expires_at = Instant::now() + self.renewal;
                     connector.call(uri.clone()).await.map(|io| (io, expires_at))
                 })
-                .await
-                .unwrap_or_else(|elapsed| Err(std::io::Error::from(elapsed).into()))
-                .map_err(anyhow::Error::from_boxed);
+                .await;
                 let error = match result {
-                    Ok(connection) => break Ok(connection),
-                    Err(error) => error,
+                    Ok(Ok(connection)) => break Ok(connection),
+                    Ok(Err(error)) => error,
+                    Err(elapsed) => std::io::Error::from(elapsed).into(),
                 };
-                let error_type = error
-                    .chain()
+                // Inspect the connector error before anyhow wraps its outer type.
+                let error_type = anyhow::Chain::new(error.as_ref())
                     .find_map(|cause| cause.downcast_ref::<std::io::Error>())
                     .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
                 tracing::warn!(
-                    address = authority.host(),
-                    port = authority.port_u16(),
+                    upstream = destination.label(),
                     ?error_type,
                     "upstream connection failed"
                 );
-                if retries == 0 {
-                    break Err(error);
+                // After forced deletion, wasmCloud's runtime operator can keep
+                // the host IP in the EndpointSlice until it detects host loss.
+                // Retry only unsent host dials within the 60s proxy deadline.
+                if !matches!(
+                    (destination, error_type),
+                    (Destination::Host, std::io::ErrorKind::TimedOut)
+                ) {
+                    if retries == 0 {
+                        break Err(anyhow::Error::from_boxed(error));
+                    }
+                    retries -= 1;
                 }
-                retries -= 1;
                 tokio::time::sleep(CONNECT_RETRY_DELAY).await;
             }
         }
