@@ -328,13 +328,14 @@ mod tests {
             ..Broker::default()
         };
         let mut input = Transaction::default();
+        let (_disconnect, disconnected) = tokio::sync::watch::channel(None);
         let mut run = std::pin::pin!(reader.capture(
             &mut input,
             &config,
             &broker,
             &token,
             &probes.ready,
-            tokio_util::sync::CancellationToken::new(),
+            disconnected,
         ));
         let ready = Request::get("/readyz").body(()).unwrap();
         let live = Request::get("/livez").body(()).unwrap();
@@ -394,6 +395,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reopen_reports_the_replication_failure() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reports = Arc::new(Reports::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Observe(Arc::clone(&reports))),
+        );
+        let failure = pg_walstream::ReplicationError::Timeout("read PostgreSQL stream".into());
+        let (disconnect, disconnected) = tokio::sync::watch::channel(None);
+        disconnect.send(Some(failure.to_string())).unwrap();
+        crate::Reader::default()
+            .capture(
+                &mut Transaction::default(),
+                &config(),
+                &Broker::default(),
+                &tokio_util::sync::CancellationToken::new(),
+                &AtomicBool::new(false),
+                disconnected,
+            )
+            .await;
+        assert_eq!(*reports.cause.lock().unwrap(), failure.to_string());
+        assert_eq!(
+            *reports.project.lock().unwrap(),
+            config().target.project.to_string()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_full_stream_reports_a_wait_without_an_error() {
         use tracing_subscriber::layer::SubscriberExt as _;
         let reports = Arc::new(Reports::default());
@@ -436,6 +464,7 @@ mod tests {
             ..Broker::default()
         };
         let token = CancellationToken::new();
+        let (_disconnect, disconnected) = tokio::sync::watch::channel(None);
         for _ in 0..2 {
             reader
                 .capture(
@@ -444,7 +473,7 @@ mod tests {
                     &broker,
                     &token,
                     &probes.ready,
-                    CancellationToken::new(),
+                    disconnected.clone(),
                 )
                 .await;
             assert_eq!(
@@ -482,7 +511,7 @@ mod tests {
             &retry,
             &token,
             &probes.ready,
-            CancellationToken::new()
+            disconnected
         ));
         assert!(
             tokio::time::timeout(Duration::from_secs(31), &mut capture)

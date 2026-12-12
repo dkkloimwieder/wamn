@@ -15,7 +15,11 @@ use postgres_protocol::escape::escape_identifier;
 use sqlx::{
     ConnectOptions as _, Connection as _, PgConnection, Row as _, postgres::PgConnectOptions,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::Instant,
+};
 use wamn_event::reader::{
     RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
@@ -152,7 +156,7 @@ pub struct ReplicationSession<'a> {
     source: &'a ReplicationSource,
     events: mpsc::Receiver<ChangeEvent>,
     connection: Option<JoinHandle<Result<(), ReplicationError>>>,
-    disconnected: CancellationToken,
+    disconnected: watch::Receiver<Option<String>>,
     token: CancellationToken,
     feedback: Arc<SharedLsnFeedback>,
     identity: pg_walstream::ServerIdentity,
@@ -197,7 +201,7 @@ impl fmt::Debug for ReplicationSession<'_> {
 }
 
 impl ReplicationSession<'_> {
-    pub(crate) fn disconnected(&self) -> CancellationToken {
+    pub(crate) fn disconnected(&self) -> watch::Receiver<Option<String>> {
         self.disconnected.clone()
     }
 
@@ -236,7 +240,7 @@ impl ReplicationSession<'_> {
     }
 
     fn row(
-        &self,
+        relations: &HashMap<u32, Relation>,
         op: Op,
         schema: Arc<str>,
         table: Arc<str>,
@@ -244,9 +248,9 @@ impl ReplicationSession<'_> {
         old: Option<RowData>,
         new: Option<RowData>,
     ) -> Result<ReplicationFrame<RowData>, SessionFailure> {
-        let relation = self.relations.get(&relation_oid).ok_or_else(|| {
+        let relation = relations.get(&relation_oid).ok_or_else(|| {
             session_failure(ReplicationError::Protocol(format!(
-                "CDC row arrived without a relation frame for OID {relation_oid}"
+                "CDC row arrived without a relation frame for {schema}.{table} (OID {relation_oid})"
             )))
         })?;
         Ok(ReplicationFrame::Row {
@@ -295,7 +299,15 @@ impl ReplicationInput for ReplicationSession<'_> {
                     table,
                     relation_oid,
                     data,
-                } => self.row(Op::Insert, schema, table, relation_oid, None, Some(data))?,
+                } => Self::row(
+                    &self.relations,
+                    Op::Insert,
+                    schema,
+                    table,
+                    relation_oid,
+                    None,
+                    Some(data),
+                )?,
                 EventType::Update {
                     schema,
                     table,
@@ -303,7 +315,8 @@ impl ReplicationInput for ReplicationSession<'_> {
                     old_data,
                     new_data,
                     ..
-                } => self.row(
+                } => Self::row(
+                    &self.relations,
                     Op::Update,
                     schema,
                     table,
@@ -317,7 +330,8 @@ impl ReplicationInput for ReplicationSession<'_> {
                     relation_oid,
                     old_data,
                     ..
-                } => self.row(
+                } => Self::row(
+                    &self.relations,
                     Op::Delete,
                     schema,
                     table,
@@ -735,18 +749,15 @@ async fn open_session(
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
     let (sender, events) = mpsc::channel(1);
-    let disconnected = CancellationToken::new();
-    let disconnected_guard = disconnected.clone().drop_guard();
+    let (disconnect, disconnected) = watch::channel(None);
     let pump_token = token.clone();
-    let span = tracing::Span::current();
     let connection = tokio::spawn(async move {
-        let _signal = disconnected_guard;
         let result = pump(&mut stream, &sender, &pump_token).await;
         if pump_token.is_cancelled() {
             let _ = tokio::time::timeout(QUERY_TIMEOUT, stream.stop()).await;
         }
         if let Err(error) = &result {
-            tracing::warn!(parent: &span, cause = %error, "CDC replication connection ended");
+            let _ = disconnect.send(Some(error.to_string()));
         }
         result
     });
@@ -954,6 +965,24 @@ fn replication_url(input: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_relation_reports_the_table_and_oid() {
+        let Err(failure) = ReplicationSession::row(
+            &HashMap::new(),
+            Op::Insert,
+            "sales".into(),
+            "orders".into(),
+            42,
+            None,
+            None,
+        ) else {
+            panic!("accepted a row without a relation");
+        };
+        let cause = failure.source.to_string();
+        assert!(cause.contains("42"));
+        assert!(cause.contains("orders"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn confirmation_age_survives_reopens_until_postgres_advances() {

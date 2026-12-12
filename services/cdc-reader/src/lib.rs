@@ -52,6 +52,14 @@ fn start_cause(error: &anyhow::Error) -> String {
     if let Some(database) = error.downcast_ref::<sqlx::Error>() {
         return wamn_postgres::postgres_error_detail(database);
     }
+    if let Some(connect) = error.downcast_ref::<async_nats::ConnectError>() {
+        if connect.kind() == async_nats::ConnectErrorKind::Io
+            && let Some(io) = error.root_cause().downcast_ref::<std::io::Error>()
+        {
+            return format!("connect to NATS: {}", io.kind());
+        }
+        return format!("connect to NATS: {}", connect.kind());
+    }
     if let Some(io) = error.root_cause().downcast_ref::<std::io::Error>() {
         return format!("{error}: {}", io.kind());
     }
@@ -138,7 +146,7 @@ impl Reader {
         publisher: &impl wamn_event::reader::EventPublisher,
         token: &CancellationToken,
         ready: &AtomicBool,
-        disconnected: CancellationToken,
+        mut disconnected: tokio::sync::watch::Receiver<Option<String>>,
     ) {
         let _readiness = readiness::open_session(ready, !self.processing_failed);
         self.last_failure = None;
@@ -152,31 +160,30 @@ impl Reader {
             &stopping,
             token.cancelled(),
         );
+        let project = &config.target.project;
+        let reopen = |cause: &dyn std::fmt::Display| {
+            tracing::warn!(target: "wamn::event_reader", %project, %cause, "CDC reader will reopen from the PostgreSQL position");
+        };
         let outcome = tokio::select! {
             biased;
-            () = disconnected.cancelled() => None,
-            outcome = run => Some(outcome),
+            _ = disconnected.changed() => {
+                if !token.is_cancelled() {
+                    reopen(&disconnected.borrow().as_deref().unwrap_or("replication connection closed"));
+                }
+                return;
+            }
+            outcome = run => outcome,
         };
-        if outcome.as_ref().is_some_and(|outcome| outcome.commits > 0) {
+        if outcome.commits > 0 {
             self.processing_failed = false;
         }
-        let project = &config.target.project;
-        let SessionFailure {
+        let Err(SessionFailure {
             fate,
             source: cause,
-        } = match outcome {
-            Some(outcome) => match outcome.result {
-                Ok(()) => {
-                    tracing::info!(commits = outcome.commits, "CDC reader shutdown");
-                    return;
-                }
-                Err(error) => error,
-            },
-            None if token.is_cancelled() => return,
-            None => SessionFailure {
-                fate: SessionFate::Reopen,
-                source: anyhow::anyhow!("replication connection closed"),
-            },
+        }) = outcome.result
+        else {
+            tracing::info!(commits = outcome.commits, "CDC reader shutdown");
+            return;
         };
         match fate {
             SessionFate::Fatal if !self.processing_failed => {
@@ -185,9 +192,7 @@ impl Reader {
                     "CDC processing stopped. The reader will retry from the confirmed position.");
             }
             SessionFate::CaptureGap => self.report(project, StartFailure::CaptureGap, &cause),
-            SessionFate::Reopen => {
-                tracing::warn!(target: "wamn::event_reader", %project, %cause, "CDC reader will reopen from the PostgreSQL position");
-            }
+            SessionFate::Reopen => reopen(&cause),
             _ => {}
         }
     }
@@ -217,6 +222,19 @@ async fn open<'a>(
 mod tests {
     use super::*;
     use tokio::time::{Instant, timeout_at};
+
+    #[test]
+    fn nats_refusal_reports_only_the_error_type() {
+        let refusal = async_nats::ConnectErrorKind::AuthorizationViolation;
+        let error = anyhow::Error::from(async_nats::ConnectError::with_source(
+            refusal,
+            "private detail",
+        ))
+        .context("connect to NATS");
+        let cause = start_cause(&error);
+        assert!(cause.contains(&refusal.to_string()));
+        assert!(!cause.contains("private detail"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_start_reports_once_and_retries_until_recovery() {
