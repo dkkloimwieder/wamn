@@ -518,6 +518,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     let Plugins {
         handlers,
         native_event_bindings,
+        operations,
         files,
         routing,
         workflow,
@@ -553,7 +554,8 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
     let liveness = Liveness::new(silence_budget);
     let probe_state = ProbeState::default().with_liveness(Arc::clone(&liveness));
     let (stop_http, stopping) = tokio::sync::watch::channel(false);
-    let (ingress_server, http_handler) = ingress(&args, stopping, files, routing, workflow).await?;
+    let (ingress_server, http_handler, router) =
+        ingress(&args, stopping, files, routing, workflow).await?;
     let ingress_connections = ingress_server.connection_limit();
     probe_state.register(Arc::new(ingress_connections.clone()));
     builder = builder.with_http_handler(http_handler);
@@ -584,6 +586,8 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
             .with_liveness(Arc::clone(&liveness))
             .with_handler(Arc::new(commands::Commands {
                 drain: Arc::clone(&workload_drain),
+                router,
+                operations,
             }));
     if let Some(starts) = args.max_concurrent_starts {
         control_builder = control_builder.with_max_concurrent_starts(starts);
@@ -651,6 +655,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
 struct Plugins {
     handlers: Vec<Arc<dyn plugin::HostPlugin>>,
     native_event_bindings: plugin::PluginBindings,
+    operations: Arc<wamn_engine::operation::WamnOperation>,
     files: Arc<files::Files>,
     routing: Arc<IngressRouting>,
     workflow: Arc<workflow::Workflow>,
@@ -763,7 +768,7 @@ async fn plugins(
         integration,
         connection_http,
         Arc::new(plugin::wasi_otel::WasiOtel::default()),
-        operations,
+        Arc::clone(&operations) as Arc<dyn plugin::HostPlugin>,
         Arc::clone(&workflow) as Arc<dyn plugin::HostPlugin>,
         postgres,
         // Keep routes in memory. PAT authentication reads grants from the project pool.
@@ -781,6 +786,7 @@ async fn plugins(
     Ok(Plugins {
         handlers,
         native_event_bindings,
+        operations,
         files,
         routing: ingress_routing,
         workflow,
@@ -797,10 +803,11 @@ async fn ingress(
 ) -> anyhow::Result<(
     Arc<Ingress<ExpectedHostRouter>>,
     Arc<platform_http::PlatformHttp>,
+    ExpectedHostRouter,
 )> {
     // Only the HTTP workload supplies its host name.
     let router = expected_host_router(None, stopping.clone());
-    let mut ingress = Ingress::builder(router, args.http_addr);
+    let mut ingress = Ingress::builder(router.clone(), args.http_addr);
     if let Some(max) = args.max_http_ingress_connections {
         ingress = ingress.max_connections(max);
     }
@@ -816,7 +823,7 @@ async fn ingress(
         workflow,
         stopping,
     ));
-    Ok((server, handler))
+    Ok((server, handler, router))
 }
 
 const PROBE_CLEANUP_BUDGET: Duration = Duration::from_secs(1);

@@ -40,7 +40,7 @@ fn throttled(
             operations: [(operation, policy)].into(),
         }],
     });
-    host.bind_entry_instance("fixture", "fixture", Arc::clone(&app))?;
+    host.bind_entry_instance("workload", "fixture", Arc::clone(&app))?;
     let routes = wamn_engine::app::WorkloadRoutes::read(
         &[(wamn_routes::HTTP_ROUTES_CONFIG.into(), route.to_string())].into(),
         app,
@@ -75,6 +75,16 @@ impl CredentialProvider for NoCheckout {
     }
 }
 
+fn bind_route(host: &Arc<OperationHost>) -> anyhow::Result<WamnOperation> {
+    let invoker = WamnOperation::new(Arc::clone(host) as _, Arc::clone(&host.scopes));
+    invoker.bind(
+        "fixture",
+        "workload",
+        Arc::clone(&host.sibling_workload("fixture")?.app),
+    );
+    Ok(invoker)
+}
+
 #[tokio::test]
 async fn request_refuses_before_claim_or_begin() -> anyhow::Result<()> {
     let operation: CanonicalName = "fixture:order/create@1.0.0".parse()?;
@@ -87,13 +97,14 @@ async fn request_refuses_before_claim_or_begin() -> anyhow::Result<()> {
             operation.clone(),
             policy(AppOperationType::Write, host_transaction),
         )?;
-        let invoker = WamnOperation::new(Arc::clone(&host) as _, Arc::clone(&host.scopes));
+        let invoker = bind_route(&host)?;
+        let binding = invoker.binding("fixture").unwrap();
         let result = invoke_http_write(
             &host,
             "fixture",
             None,
             &operation,
-            &invoker,
+            &binding,
             HttpWrite {
                 context: NodeContext {
                     graph_id: String::new(),
