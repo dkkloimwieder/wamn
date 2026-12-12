@@ -490,17 +490,19 @@ pub(super) async fn delete_reader(
                 .flat_map(|configuration| configuration.apps.keys()),
         )?;
         values["cdcReader"]["pause"] = true.into();
-        if let Some(previous) = target.publication_target(&connection.database).await? {
-            if applied.tables.as_ref().is_none_or(Vec::is_empty) {
-                values["publication"]["previousTarget"] = previous;
-            }
-            values["publication"]["reclaimPolicy"] = "delete".into();
-        }
         let release = ProjectRelease::new(platform, triple, &connection, capacity)?;
         release.recover(None).await?;
         release.require_installed().await?;
         release.require_current_runs_finished(None).await?;
+        if let Some(previous) = target.publication_target(&connection.database).await? {
+            set_publication_deletion(&mut values["publication"], previous);
+        }
         release.submit(&values).await?;
     }
     target.wait_reader_stopped(triple).await
+}
+
+pub(super) fn set_publication_deletion(publication: &mut Value, previous: Value) {
+    publication["previousTarget"] = previous;
+    publication["reclaimPolicy"] = "delete".into();
 }

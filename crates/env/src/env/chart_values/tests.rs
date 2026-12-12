@@ -734,7 +734,7 @@ fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires: bin:helm"]
-fn disabling_capture_keeps_the_publication_target_until_deletion() -> anyhow::Result<()> {
+fn deletion_preserves_the_live_publication_target_despite_stale_tables() -> anyhow::Result<()> {
     let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
     let namespace = name::env_key(&triple.org, &triple.env);
     let mut values = super::publication_values(
@@ -743,21 +743,22 @@ fn disabling_capture_keeps_the_publication_target_until_deletion() -> anyhow::Re
         "billing",
         "billing_cdc",
         &[],
-        &[],
+        &[wamn_package::package_schema::PublicationTable {
+            schema: "billing".parse()?,
+            name: "payment".parse()?,
+        }],
     );
     values["namespace"] = json!(namespace);
-    values["publication"]["reclaimPolicy"] = json!("delete");
-    values["publication"]["previousTarget"] =
+    let live =
         json!({"objects": [{"table": {"schema": "billing", "name": "invoice", "only": true}}]});
+    crate::env::release::set_publication_deletion(&mut values["publication"], live.clone());
     let objects = template_chart("project", "billing", &namespace, &values)?;
     let publication = objects
         .iter()
         .find(|object| object["kind"] == "Publication")
         .unwrap();
-    assert_eq!(
-        publication["spec"]["target"],
-        values["publication"]["previousTarget"]
-    );
+    assert_eq!(publication["spec"]["target"], live);
+    assert_eq!(publication["spec"]["publicationReclaimPolicy"], "delete");
     Ok(())
 }
 
