@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock as AsyncRwLock, oneshot};
 use tokio::time::Instant;
 use tracing::Instrument as _;
 use wamn_app::app_config::AppConfig;
@@ -53,12 +53,16 @@ impl From<ResultSigningError> for node_types::NodeError {
 pub struct WamnOperation {
     host: Arc<dyn HostPlugin>,
     scopes: Arc<InvocationScopes>,
-    bindings: RwLock<HashMap<String, Arc<OperationBinding>>>,
+    bindings: RwLock<HashMap<String, Route>>,
+}
+
+struct Route {
+    workload: String,
+    binding: Arc<AsyncRwLock<OperationBinding>>,
 }
 
 /// The route and its resolved targets for one workload.
 pub struct OperationBinding {
-    workload: String,
     app: Arc<AppConfig>,
     targets: OnceLock<BTreeMap<String, ComponentTarget>>,
 }
@@ -66,7 +70,7 @@ pub struct OperationBinding {
 impl std::fmt::Debug for OperationBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OperationBinding")
-            .field("workload", &self.workload)
+            .field("app", &self.app.app)
             .finish_non_exhaustive()
     }
 }
@@ -117,11 +121,13 @@ impl WamnOperation {
 
     /// Register the route before its workload resolves the component targets.
     pub fn bind(&self, route: &str, workload: &str, app: Arc<AppConfig>) {
-        let binding = Arc::new(OperationBinding {
+        let binding = Route {
             workload: workload.to_owned(),
-            app,
-            targets: OnceLock::new(),
-        });
+            binding: Arc::new(AsyncRwLock::new(OperationBinding {
+                app,
+                targets: OnceLock::new(),
+            })),
+        };
         self.bindings
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -129,12 +135,29 @@ impl WamnOperation {
     }
 
     /// Retain the route before admission can suspend for SQL.
-    pub fn binding(&self, route: &str) -> Option<Arc<OperationBinding>> {
+    pub fn binding(&self, route: &str) -> Option<OwnedRwLockReadGuard<OperationBinding>> {
         self.bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(route)
-            .map(Arc::clone)
+            .and_then(|route| Arc::clone(&route.binding).try_read_owned().ok())
+    }
+
+    /// After ingress removes the route, wait for admitted requests before native teardown.
+    pub async fn stop_after_requests<F: Future>(&self, workload: &str, stop: F) -> F::Output {
+        let routes: Vec<_> = self
+            .bindings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|route| route.workload == workload)
+            .map(|route| Arc::clone(&route.binding))
+            .collect();
+        let mut exclusive = Vec::with_capacity(routes.len());
+        for binding in routes {
+            exclusive.push(binding.write_owned().await);
+        }
+        stop.await
     }
 }
 
@@ -510,3 +533,6 @@ pub fn next_scope(component: &str) -> Box<str> {
     )
     .into()
 }
+
+#[cfg(test)]
+mod stop_tests;

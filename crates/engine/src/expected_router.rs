@@ -9,6 +9,7 @@
 //! A selected workload without an ingress handle still receives native 404.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use wash_runtime::engine::workload::ResolvedWorkload;
 use wash_runtime::host::allowed_hosts::AllowedHost;
@@ -16,8 +17,9 @@ use wash_runtime::host::http::{DynamicRouter, IngressRoute, RouteError, Router};
 use wasmtime_wasi_http::{RequestOptions, WasiBody};
 
 /// A native router whose unbound release hostnames report temporary unavailability.
+#[derive(Clone)]
 pub struct ExpectedHostRouter {
-    inner: DynamicRouter,
+    inner: Arc<DynamicRouter>,
     expected_hosts: HashSet<String>,
     stopping: tokio::sync::watch::Receiver<bool>,
 }
@@ -38,7 +40,7 @@ pub fn expected_host_router(
     stopping: tokio::sync::watch::Receiver<bool>,
 ) -> ExpectedHostRouter {
     ExpectedHostRouter {
-        inner: DynamicRouter::default(),
+        inner: Arc::default(),
         expected_hosts: route_host
             .filter(|host| !host.is_empty() && *host != "*")
             .map(str::to_ascii_lowercase)
@@ -111,7 +113,6 @@ impl Router for ExpectedHostRouter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 

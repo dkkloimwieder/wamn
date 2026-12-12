@@ -133,7 +133,7 @@ impl OperationHost {
 
 /// Keep the selected targets while an admitted request waits for SQL.
 struct StoreOperation {
-    binding: Arc<OperationBinding>,
+    binding: tokio::sync::OwnedRwLockReadGuard<OperationBinding>,
     workload: Arc<str>,
     open: tokio::sync::Mutex<Option<OpenOperation>>,
 }

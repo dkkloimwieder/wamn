@@ -86,37 +86,6 @@ fn bind_route(host: &Arc<OperationHost>) -> anyhow::Result<WamnOperation> {
 }
 
 #[tokio::test]
-async fn admitted_read_keeps_its_binding_across_unbind() -> anyhow::Result<()> {
-    use wash_runtime::plugin::{HostPlugin, WitInterfaces};
-
-    let operation: CanonicalName = "fixture:order/get@1.0.0".parse()?;
-    let host = throttled(
-        WamnPostgres::with_provider(Arc::new(NoCheckout)),
-        Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?),
-        operation.clone(),
-        policy(AppOperationType::Read, true),
-    )?;
-    let invoker = bind_route(&host)?;
-    let route = Arc::from("fixture");
-    let original = Arc::downgrade(&invoker.binding(&route).unwrap());
-    let store = StoreOperation::new(&invoker, &route).unwrap();
-    let (read, _) = authorize_entry(&host, &store.workload, None, &operation, false).unwrap();
-    *store.open.lock().await = Some(read);
-
-    invoker
-        .on_workload_unbind(
-            "workload",
-            WitInterfaces::new(&std::collections::HashSet::new()),
-        )
-        .await?;
-    assert!(original.upgrade().is_some());
-    assert!(invoker.binding(&route).is_none());
-    drop(store);
-    assert!(original.upgrade().is_none());
-    Ok(())
-}
-
-#[tokio::test]
 async fn request_refuses_before_claim_or_begin() -> anyhow::Result<()> {
     let operation: CanonicalName = "fixture:order/create@1.0.0".parse()?;
     for host_transaction in [true, false] {

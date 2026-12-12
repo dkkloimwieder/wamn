@@ -5,12 +5,15 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
+use wash_runtime::host::http::Router as _;
 use wash_runtime::host::{Host, HostApi as _};
 use wash_runtime::types::{WorkloadState, WorkloadStatus, WorkloadStopResponse};
 use wash_runtime::washlet::{HostCommandHandler, HostControlDefaults, types::v2};
 
 pub(super) struct Commands {
     pub drain: Arc<WorkloadDrain>,
+    pub router: super::ExpectedHostRouter,
+    pub operations: Arc<wamn_engine::operation::WamnOperation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,9 +469,15 @@ impl HostCommandHandler for Commands {
             Ok(owner) => owner,
             Err(reply) => return Ok(reply),
         };
+        // Remove the old route before waiting so new requests use the replacement.
+        self.router.on_workload_unbind(&request.workload_id).await?;
+        let workload = Arc::clone(&owner.id);
+        let stop = self
+            .operations
+            .stop_after_requests(&workload, defaults.stop(request));
         owner
             .stop(
-                move |_| defaults.stop(request),
+                move |_| stop,
                 |id| {
                     defaults.status(v2::WorkloadStatusRequest {
                         workload_id: id.to_owned(),
