@@ -51,6 +51,15 @@ pub struct SessionFailure {
 }
 
 impl SessionFailure {
+    fn at_table(mut self, table: &str) -> Self {
+        let message = match self.source.downcast_ref::<tokio::time::error::Elapsed>() {
+            Some(timeout) => format!("table {table}: {}: {timeout}", self.source),
+            None => format!("table {table}: {}", self.source),
+        };
+        self.source = self.source.context(message);
+        self
+    }
+
     fn reopen(source: anyhow::Error) -> Self {
         Self {
             fate: SessionFate::Reopen,
@@ -179,7 +188,7 @@ fn parse_causation(flags: u8, prefix: &str, content: &[u8]) -> Option<Causation>
     match serde_json::from_slice::<Causation>(content) {
         Ok(c) => Some(c),
         Err(e) => {
-            tracing::warn!(target: "wamn_cdc_reader", error = %e, "wamn.causation message did not parse as Causation — ignoring");
+            tracing::warn!(target: "wamn_cdc_reader", error = ?e.classify(), line = e.line(), column = e.column(), "Ignoring malformed wamn.causation message");
             None
         }
     }
@@ -457,7 +466,7 @@ async fn drain_frames<I: ReplicationInput>(
         };
         let Some(frame) = txn.as_mut() else {
             return Err(SessionFailure::reopen(anyhow::anyhow!(
-                "Protocol parsing error: row event outside a Begin/Commit frame"
+                "Protocol parsing error: row event for table {table} outside a Begin/Commit frame"
             )));
         };
         let ordinal = frame.next_ordinal;
@@ -472,7 +481,8 @@ async fn drain_frames<I: ReplicationInput>(
             relation_oid,
             &table,
         )
-        .await?;
+        .await
+        .map_err(|error| error.at_table(&table))?;
         match classification {
             RelationClassification::Entity {
                 package_id,
@@ -492,10 +502,11 @@ async fn drain_frames<I: ReplicationInput>(
                     op,
                 );
                 let id = msg_id(&args.target.project, &args.target.env, &identity);
+                let decode = |row| I::decode_row(&row).map_err(|error| error.at_table(&table));
                 let envelope = Envelope {
                     op,
-                    old: old.map(|row| I::decode_row(&row)).transpose()?,
-                    new: new.map(|row| I::decode_row(&row)).transpose()?,
+                    old: old.map(decode).transpose()?,
+                    new: new.map(decode).transpose()?,
                     unavailable,
                     package_id: package_id.clone(),
                     entity: entity_id.clone(),
@@ -684,8 +695,11 @@ async fn trim_message(
     let original_size = payload.len();
     *payload = Bytes::new();
     let mut trimmed = Vec::new();
-    let key_columns = input.key_columns(relation_oid).await?;
     let SourceEvent::Cdc(envelope) = &mut event;
+    let key_columns = input
+        .key_columns(relation_oid)
+        .await
+        .map_err(|error| error.at_table(&envelope.table))?;
     let unavailable_before = envelope.unavailable.len();
     let mut candidates = Vec::new();
     for (image, values) in [(Image::Old, &envelope.old), (Image::New, &envelope.new)] {
@@ -960,6 +974,47 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::task::{Context, Poll, Waker};
+
+    #[tokio::test(start_paused = true)]
+    async fn key_lookup_timeout_keeps_the_table_and_deadline() {
+        let elapsed = tokio::time::timeout(Duration::from_secs(1), pending::<()>())
+            .await
+            .unwrap_err();
+        let deadline = elapsed.to_string();
+        let failure =
+            SessionFailure::reopen(anyhow::Error::from(elapsed).context("read CDC key columns"))
+                .at_table("orders");
+        let cause = failure.source.to_string();
+        assert!(cause.contains("orders"));
+        assert!(cause.contains(&deadline));
+    }
+
+    #[test]
+    fn malformed_causation_warning_omits_message_values() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        struct Warning(Arc<Mutex<String>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warning {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                use std::fmt::Write as _;
+                event.record(&mut |_: &tracing::field::Field, value: &dyn fmt::Debug| {
+                    write!(self.0.lock().unwrap(), "{value:?}").unwrap();
+                });
+            }
+        }
+        let warning = Arc::new(Mutex::new(String::new()));
+        let subscriber = tracing_subscriber::registry().with(Warning(Arc::clone(&warning)));
+        tracing::subscriber::with_default(subscriber, || {
+            let message = br#"{"run":"a","root":"b","depth":"private-depth"}"#;
+            assert!(parse_causation(1, "wamn.causation", message).is_none());
+        });
+        let warning = warning.lock().unwrap();
+        assert!(!warning.is_empty());
+        assert!(!warning.contains("private-depth"));
+    }
 
     const UNAVAILABLE_RELATION: u32 = u32::MAX;
     const UNMAPPED_RELATION: u32 = u32::MAX - 1;

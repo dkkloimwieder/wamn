@@ -328,13 +328,14 @@ mod tests {
             ..Broker::default()
         };
         let mut input = Transaction::default();
+        let (_disconnect, disconnected) = tokio::sync::watch::channel(None);
         let mut run = std::pin::pin!(reader.capture(
             &mut input,
             &config,
             &broker,
             &token,
             &probes.ready,
-            tokio_util::sync::CancellationToken::new(),
+            disconnected,
         ));
         let ready = Request::get("/readyz").body(()).unwrap();
         let live = Request::get("/livez").body(()).unwrap();
@@ -353,6 +354,8 @@ mod tests {
     #[derive(Default)]
     struct Reports {
         processing: AtomicUsize,
+        cause: std::sync::Mutex<String>,
+        project: std::sync::Mutex<String>,
         waits: AtomicUsize,
         errors: AtomicUsize,
     }
@@ -369,6 +372,12 @@ mod tests {
             }
             event.record(
                 &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "cause" {
+                        *self.0.cause.lock().unwrap() = format!("{value:?}");
+                    }
+                    if field.name() == "project" {
+                        *self.0.project.lock().unwrap() = format!("{value:?}");
+                    }
                     if field.name() == "event" {
                         match format!("{value:?}").as_str() {
                             "\"CDC_PROCESSING_FAILED\"" => {
@@ -383,6 +392,33 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_reports_the_replication_failure() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reports = Arc::new(Reports::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Observe(Arc::clone(&reports))),
+        );
+        let failure = pg_walstream::ReplicationError::Timeout("read PostgreSQL stream".into());
+        let (disconnect, disconnected) = tokio::sync::watch::channel(None);
+        disconnect.send(Some(failure.to_string())).unwrap();
+        crate::Reader::default()
+            .capture(
+                &mut Transaction::default(),
+                &config(),
+                &Broker::default(),
+                &tokio_util::sync::CancellationToken::new(),
+                &AtomicBool::new(false),
+                disconnected,
+            )
+            .await;
+        assert_eq!(*reports.cause.lock().unwrap(), failure.to_string());
+        assert_eq!(
+            *reports.project.lock().unwrap(),
+            config().target.project.to_string()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -428,6 +464,7 @@ mod tests {
             ..Broker::default()
         };
         let token = CancellationToken::new();
+        let (_disconnect, disconnected) = tokio::sync::watch::channel(None);
         for _ in 0..2 {
             reader
                 .capture(
@@ -436,7 +473,7 @@ mod tests {
                     &broker,
                     &token,
                     &probes.ready,
-                    CancellationToken::new(),
+                    disconnected.clone(),
                 )
                 .await;
             assert_eq!(
@@ -448,6 +485,22 @@ mod tests {
                 StatusCode::OK
             );
         }
+        let failure = drain(
+            &mut Transaction::default(),
+            &config(),
+            &broker,
+            &AtomicBool::new(true),
+            &|| false,
+            std::future::pending(),
+        )
+        .await
+        .result
+        .unwrap_err();
+        assert_eq!(*reports.cause.lock().unwrap(), failure.source.to_string());
+        assert_eq!(
+            *reports.project.lock().unwrap(),
+            config().target.project.to_string()
+        );
         // A successful open alone cannot clear a processing failure.
         let mut input = Transaction::default();
         let config = config();
@@ -458,7 +511,7 @@ mod tests {
             &retry,
             &token,
             &probes.ready,
-            CancellationToken::new()
+            disconnected
         ));
         assert!(
             tokio::time::timeout(Duration::from_secs(31), &mut capture)

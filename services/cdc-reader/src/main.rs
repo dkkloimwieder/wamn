@@ -101,14 +101,14 @@ async fn capture(
     };
     let mut reader = Reader::default();
     let Some((source, client)) = reader
-        .retry_start(token, async || {
+        .retry_start(token, &settings.project, async || {
             let source = ReplicationSource::prepare(&settings.database, settings.cdc_name.clone())
                 .await
-                .map_err(|error| StartFailure::database(&error))?;
+                .map_err(|error| (StartFailure::database(&error), error))?;
             let client = tokio::time::timeout(Duration::from_secs(30), broker.connect())
                 .await
-                .map_err(|_| StartFailure::Broker)?
-                .map_err(|_| StartFailure::Broker)?;
+                .map_err(|error| (StartFailure::Broker, error.into()))?
+                .map_err(|error| (StartFailure::Broker, error))?;
             Ok((Arc::new(source), client))
         })
         .await

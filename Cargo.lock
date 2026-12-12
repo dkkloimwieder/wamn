@@ -6360,6 +6360,7 @@ name = "wamn-cdc-reader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "bytes",
  "clap",
  "http-body-util",
@@ -6759,6 +6760,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "wamn-package",
  "wamn-registry",
 ]
