@@ -21,11 +21,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use wamn_broker::{events::source_stream_config, publisher::JetStreamPublisher};
-use wamn_cdc_reader::replication::{ReplicationSession, ReplicationSource};
+use wamn_cdc_reader::replication::ReplicationSource;
 use wamn_envelope::encryption::Envelope;
 use wamn_event::{
     SourceEvent,
-    reader::{EventPublisher, PreparedEvent, Published, ReaderConfig},
+    reader::{EventPublisher, Published, ReaderConfig},
 };
 use wamn_identity::identity::nats as key_store;
 use wamn_identity::nats::{self, Bootstrap, Permissions, SubjectPermission};
@@ -925,95 +925,6 @@ fn recovery(env: &str, project: &str) -> Result<SignUser> {
         },
         public_key: String::new(),
     })
-}
-
-struct PublishFaults<'a> {
-    broker: &'a JetStreamPublisher,
-    refuse_once: AtomicBool,
-    crash_after_sequence: Option<(u64, &'a tokio::sync::Notify)>,
-}
-
-impl EventPublisher for PublishFaults<'_> {
-    type Ack = <JetStreamPublisher as EventPublisher>::Ack;
-
-    fn payload_limit(&self, id: &str, sequence: u64, previous_id: Option<&str>) -> usize {
-        self.broker.payload_limit(id, sequence, previous_id)
-    }
-
-    fn is_payload_error(&self, e: &anyhow::Error) -> bool {
-        self.broker.is_payload_error(e)
-    }
-
-    fn is_sequence_error(&self, e: &anyhow::Error) -> bool {
-        self.broker.is_sequence_error(e)
-    }
-
-    fn is_predecessor_error(&self, e: &anyhow::Error) -> bool {
-        self.broker.is_predecessor_error(e)
-    }
-
-    fn is_duplicate_in_process(&self, e: &anyhow::Error) -> bool {
-        self.broker.is_duplicate_in_process(e)
-    }
-
-    fn batch_payload_limit(&self, id: &str) -> usize {
-        self.broker.batch_payload_limit(id)
-    }
-
-    async fn publish_batch(&self, events: &[PreparedEvent], expected_last: u64) -> Result<u64> {
-        if self.refuse_once.swap(false, Ordering::Relaxed) {
-            return self.broker.publish_batch(events, expected_last + 1).await;
-        }
-        let last = self.broker.publish_batch(events, expected_last).await?;
-        if let Some((base, stored)) = self.crash_after_sequence
-            && expected_last == base
-        {
-            stored.notify_one();
-            return std::future::pending().await;
-        }
-        Ok(last)
-    }
-
-    fn is_batch_refusal(&self, error: &anyhow::Error) -> bool {
-        self.broker.is_batch_refusal(error)
-    }
-
-    fn is_revoked(&self, error: &anyhow::Error) -> bool {
-        self.broker.is_revoked(error)
-    }
-
-    async fn last_sequence(&self) -> Result<u64> {
-        self.broker.last_sequence().await
-    }
-
-    async fn send(
-        &self,
-        subject: &str,
-        id: &str,
-        payload: &bytes::Bytes,
-        sequence: u64,
-        previous_id: Option<&str>,
-    ) -> Result<Self::Ack> {
-        self.broker
-            .send(subject, id, payload, sequence, previous_id)
-            .await
-    }
-
-    async fn settle(&self, ack: Self::Ack) -> Result<Published> {
-        self.broker.settle(ack).await
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn cdc_publisher_sequence_refusals_preserve_the_stream_order() -> Result<()> {
-    Box::pin(cdc_writer::cdc_drain_preserves_order(false)).await
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn clustered_cdc_publisher_sequence_refusals_preserve_the_stream_order() -> Result<()> {
-    Box::pin(cdc_writer::cdc_drain_preserves_order(true)).await
 }
 
 async fn create_source_stream(

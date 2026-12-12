@@ -4,15 +4,14 @@ use anyhow::{Context as _, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
 use async_nats::jetstream::stream::RawMessageErrorKind;
 use async_nats::{ConnectOptions, ServerAddr};
-use chrono::{DateTime, Utc};
 use std::time::Duration;
 use std::{num::NonZeroU32, path::Path};
 use tokio::time::{Instant, timeout, timeout_at};
-use wamn_event::{SourceEvent, verified_source_event_id};
+use wamn_event::{CdcIdentity, SourceEvent, verified_source_event_id};
 use wamn_registry::Triple;
 
 use crate::{
-    events::{SOURCE_EVENT_LIFETIME, source_stream_config},
+    events::source_stream_config,
     nats::{CA_FILE, InitialConnect},
     streams,
 };
@@ -38,23 +37,18 @@ pub async fn provision(
             return Ok::<_, anyhow::Error>(false);
         };
         let current = &source.cached_info().config;
-        if current.allow_atomic_publish && current.allow_message_ttl && current.max_age.is_zero() {
-            streams::validate(&config, current)?;
-        } else {
-            // Upgrade only the settings needed by the reader. First refuse any
-            // other difference from the stream declaration.
+        if current.max_age.is_zero() && current.allow_message_ttl {
+            // Older readers set the seven-day lifetime on individual messages.
             let mut upgraded = current.clone();
-            if upgraded.max_age == SOURCE_EVENT_LIFETIME {
-                upgraded.max_age = Duration::ZERO;
-            }
-            upgraded.allow_atomic_publish = true;
-            upgraded.allow_message_ttl = true;
+            upgraded.max_age = config.max_age;
             streams::validate(&config, &upgraded)?;
             let updated = broker
                 .update_stream(upgraded)
                 .await
-                .context("enable CDC atomic publish and per-event lifetime")?;
+                .context("restore CDC event lifetime")?;
             streams::validate(&config, &updated.config)?;
+        } else {
+            streams::validate(&config, current)?;
         }
         Ok(true)
     })
@@ -141,61 +135,6 @@ pub async fn remove(url: &str, credentials: &str, stream: &str) -> anyhow::Resul
     .with_context(|| format!("NATS deadline elapsed deleting stream {stream}"))?
 }
 
-/// Read the LSN and commit time of the last capture event on the stream.
-pub async fn last_capture_event(
-    url: &str,
-    credentials: &str,
-    stream: &str,
-    triple: &Triple,
-) -> anyhow::Result<Option<(u64, DateTime<Utc>)>> {
-    let broker = timeout(DEPLOYMENT_TIMEOUT, admin(url, credentials))
-        .await
-        .context("NATS deadline elapsed connecting the event observer")?
-        .context("connect the event observer credential")?;
-    last_cdc_event(&broker, stream, &triple.project, &triple.env).await
-}
-
-/// Read and complete reader recovery on one project stream.
-#[derive(Debug)]
-pub struct CaptureRecovery {
-    publisher: crate::publisher::JetStreamPublisher,
-}
-
-impl CaptureRecovery {
-    pub async fn connect(url: &str, credentials: &str, stream: String) -> anyhow::Result<Self> {
-        let client = timeout(
-            DEPLOYMENT_TIMEOUT,
-            crate::nats::connect(admin_options(credentials)?, url, InitialConnect::Once),
-        )
-        .await
-        .context("NATS deadline elapsed connecting the capture recovery client")??;
-        Ok(Self {
-            publisher: crate::publisher::JetStreamPublisher::new(client, stream),
-        })
-    }
-
-    pub async fn gap_sequence(&self, triple: &Triple) -> anyhow::Result<Option<u64>> {
-        timeout(DEPLOYMENT_TIMEOUT, self.publisher.gap_sequence(triple))
-            .await
-            .context("NATS deadline elapsed reading the capture gap")?
-    }
-
-    pub async fn recovered(&self, triple: &Triple, position: &str) -> anyhow::Result<()> {
-        let (high, low) = position
-            .split_once('/')
-            .context("invalid PostgreSQL WAL position")?;
-        let high = u32::from_str_radix(high, 16)?;
-        let low = u32::from_str_radix(low, 16)?;
-        let position = (u64::from(high) << 32) | u64::from(low);
-        timeout(
-            DEPLOYMENT_TIMEOUT,
-            self.publisher.recovered(triple, position),
-        )
-        .await
-        .context("NATS deadline elapsed recording the repaired position")?
-    }
-}
-
 async fn admin(url: &str, credentials: &str) -> anyhow::Result<async_nats::jetstream::Context> {
     let client =
         crate::nats::connect(admin_options(credentials)?, url, InitialConnect::Once).await?;
@@ -207,28 +146,22 @@ fn admin_options(credentials: &str) -> anyhow::Result<ConnectOptions> {
     Ok(crate::nats::tls_options(options, Some(Path::new(CA_FILE))))
 }
 
-/// The LSN and `commit_ts` of the newest CDC event on the source stream. `None`
-/// when the stream holds no CDC event.
-async fn last_cdc_event(
-    broker: &async_nats::jetstream::Context,
-    stream: &str,
-    project: &wamn_registry::ProjectId,
-    env: &wamn_registry::EnvName,
-) -> anyhow::Result<Option<(u64, DateTime<Utc>)>> {
-    let source = timeout(DEPLOYMENT_TIMEOUT, broker.get_stream(stream))
+/// Observe the highest retained event position. Earlier events can still be missing.
+pub async fn highest_capture_event(
+    source: &mut async_nats::jetstream::stream::Stream,
+    target: &Triple,
+) -> anyhow::Result<Option<CdcIdentity>> {
+    let state = &timeout(DEPLOYMENT_TIMEOUT, source.info())
         .await
-        .with_context(|| format!("NATS deadline elapsed reading stream {stream}"))?
-        .with_context(|| format!("read the source stream {stream}"))?;
-    let state = &source.cached_info().state;
-    if state.messages == 0 {
-        return Ok(None);
-    }
-    let mut sequence = state.last_sequence;
-    while sequence >= state.first_sequence.max(1) {
+        .context("NATS deadline elapsed reading source stream information")??
+        .state;
+    let mut highest = None;
+    let position = |id: CdcIdentity| (id.system_id, id.timeline, id.commit_lsn, id.row_ordinal);
+    for sequence in state.first_sequence.max(1)..=state.last_sequence {
         match timeout(DEPLOYMENT_TIMEOUT, source.get_raw_message(sequence))
             .await
             .with_context(|| {
-                format!("NATS deadline elapsed reading {stream} at sequence {sequence}")
+                format!("NATS deadline elapsed reading source stream at sequence {sequence}")
             })? {
             Ok(message) => {
                 let ids = message
@@ -238,9 +171,11 @@ async fn last_cdc_event(
                     .collect::<Vec<_>>();
                 // A record with an invalid CDC envelope or message ID does not establish a CDC position.
                 if let Ok(SourceEvent::Cdc(envelope)) = SourceEvent::decode(&message.payload)
-                    && verified_source_event_id(project, env, &envelope, &ids).is_some()
+                    && verified_source_event_id(&target.project, &target.env, &envelope, &ids)
+                        .is_some()
+                    && highest.is_none_or(|id| position(envelope.identity) > position(id))
                 {
-                    return Ok(Some((envelope.identity.commit_lsn, envelope.commit_ts)));
+                    highest = Some(envelope.identity);
                 }
             }
             Err(error) if error.kind() == RawMessageErrorKind::NoMessageFound => {}
@@ -249,7 +184,6 @@ async fn last_cdc_event(
                     .with_context(|| format!("read the source stream at sequence {sequence}"));
             }
         }
-        sequence -= 1;
     }
-    Ok(None)
+    Ok(highest)
 }

@@ -217,6 +217,9 @@ Each epic defines its own items. [Repository structure](../structure.md) holds t
 
 In scope: the host, control, identity, the web proxy, the CDC reader, the six charts, and NATS and Postgres as wamn configures them. Out of scope: the edge device, `wamn dev`, and wasmCloud's own sandbox.
 
+The CDC reader can publish project events and receive its own replies. It cannot read stream information or stored messages.
+A compromised reader can publish duplicate or out-of-order events. Consumers cannot infer completeness from stream sequence or the highest event position.
+Recovery trusts only the PostgreSQL position or the registration time.
 See [change capture permissions](../architecture/platform-services.md#change-capture-permissions) for the reader and recovery credentials.
 
 ### Trust decisions

@@ -6296,8 +6296,6 @@ dependencies = [
  "async-nats",
  "base64 0.22.1",
  "bytes",
- "chrono",
- "futures-util",
  "serde",
  "serde-saphyr",
  "serde_json",

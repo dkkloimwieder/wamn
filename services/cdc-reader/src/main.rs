@@ -94,7 +94,6 @@ async fn capture(
     token: &CancellationToken,
     probes: &Probes,
 ) -> anyhow::Result<()> {
-    let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
     let broker = PlatformNats {
         nats_url: settings.nats_url,
         nats_tls_ca: CA_FILE.into(),
@@ -117,7 +116,7 @@ async fn capture(
         return Ok(());
     };
     probes.track(&source);
-    let publisher = JetStreamPublisher::new(client, stream);
+    let publisher = JetStreamPublisher::new(client);
     let config = ReaderConfig {
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),

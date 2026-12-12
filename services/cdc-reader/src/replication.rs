@@ -17,8 +17,7 @@ use sqlx::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use wamn_event::reader::{
-    ATOMIC_PUBLISH_LIMIT, RelationClassification, ReplicationFrame, ReplicationInput,
-    SessionFailure, SessionFate,
+    RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
@@ -31,7 +30,8 @@ const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLICATION_WAIT_LIMIT: Duration = Duration::from_secs(120);
 // A queued frame can wait for the reader to finish a publish and other I/O.
-const FRAME_DELIVERY_LIMIT: Duration = ATOMIC_PUBLISH_LIMIT.saturating_add(REPLICATION_WAIT_LIMIT);
+const PUBLISH_WAIT: Duration = Duration::from_secs(300);
+const FRAME_DELIVERY_LIMIT: Duration = PUBLISH_WAIT.saturating_add(REPLICATION_WAIT_LIMIT);
 
 #[derive(Debug, Default)]
 pub(crate) struct Progress(Mutex<Positions>);
@@ -185,7 +185,36 @@ impl ReplicationSource {
         &self,
         token: CancellationToken,
     ) -> Result<ReplicationSession<'_>, SessionFailure> {
-        open_session(self, token).await
+        // A replication error can also mean a timeline change or a busy slot.
+        // Only PostgreSQL's current retention state establishes loss.
+        let result = open_session(self, token).await;
+        if let Err(mut failure) = result {
+            if matches!(
+                failure.source.downcast_ref::<ReplicationError>(),
+                Some(ReplicationError::ReplicationSlot(_))
+            ) {
+                let lost = async {
+                    let mut client = self.connect().await?;
+                    let usable = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots
+                         WHERE slot_name = $1 AND confirmed_flush_lsn IS NOT NULL
+                         AND invalidation_reason IS NULL AND wal_status IS DISTINCT FROM 'lost')",
+                    )
+                    .bind(&self.name)
+                    .fetch_one(&mut client)
+                    .await?;
+                    anyhow::Ok(!usable)
+                };
+                if matches!(
+                    tokio::time::timeout(QUERY_TIMEOUT, lost).await,
+                    Ok(Ok(true))
+                ) {
+                    failure.fate = SessionFate::CaptureGap;
+                }
+            }
+            return Err(failure);
+        }
+        result
     }
 }
 
@@ -493,11 +522,11 @@ fn session_failure(error: ReplicationError) -> SessionFailure {
 fn classify(e: &ReplicationError) -> SessionFate {
     match e {
         ReplicationError::Cancelled(_) => SessionFate::Cancelled,
-        ReplicationError::ReplicationSlot(_) => SessionFate::CaptureGap,
         ReplicationError::Authentication(_)
         | ReplicationError::Config(_)
         | ReplicationError::PermanentConnection(_) => SessionFate::Fatal,
-        ReplicationError::Protocol(_)
+        ReplicationError::ReplicationSlot(_)
+        | ReplicationError::Protocol(_)
         | ReplicationError::Buffer(_)
         | ReplicationError::TransientConnection(_)
         | ReplicationError::ReplicationConnection(_)
@@ -991,15 +1020,15 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn a_full_replication_channel_can_wait_out_atomic_publish_retries() {
+    async fn a_full_replication_channel_can_wait_out_publish_retries() {
         let (sender, mut receiver) = mpsc::channel(1);
         sender.try_send(1).unwrap();
         let receive = async {
-            tokio::time::sleep(ATOMIC_PUBLISH_LIMIT).await;
+            tokio::time::sleep(PUBLISH_WAIT).await;
             assert_eq!(receiver.recv().await, Some(1));
             assert_eq!(receiver.recv().await, Some(2));
         };
-        let (sent, ()) = tokio::time::timeout(ATOMIC_PUBLISH_LIMIT + QUERY_TIMEOUT, async {
+        let (sent, ()) = tokio::time::timeout(PUBLISH_WAIT + QUERY_TIMEOUT, async {
             tokio::join!(
                 wait_for_frame_delivery(async { Ok(sender.send(2).await.is_ok()) }),
                 receive,
@@ -1041,7 +1070,7 @@ mod tests {
     #[test]
     fn classify_routes_the_session_fates() {
         use ReplicationError::*;
-        use SessionFate::{CaptureGap, Fatal, Reopen};
+        use SessionFate::{Fatal, Reopen};
         let cases = [
             (Protocol(String::new()), Reopen),
             (Buffer(String::new()), Reopen),
@@ -1049,7 +1078,7 @@ mod tests {
             (PermanentConnection(String::new()), Fatal),
             (ReplicationConnection(String::new()), Reopen),
             (Authentication(String::new()), Fatal),
-            (ReplicationSlot(String::new()), CaptureGap),
+            (ReplicationSlot(String::new()), Reopen),
             (Timeout(String::new()), Reopen),
             (Cancelled(String::new()), SessionFate::Cancelled),
             (Config("invalidated_at".into()), Fatal),

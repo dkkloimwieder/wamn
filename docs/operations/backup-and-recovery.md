@@ -271,7 +271,7 @@ The recovery Job stops the reader Deployment and records the gap before it repai
 It creates a failover slot of the same name and records its position.
 If the Job stops before it records that position, run recovery again to finish the same gap.
 The retry keeps an already repaired slot.
-The Job accepts a missing or invalidated slot, or an inactive slot with a reported publish-order gap. An existing slot must use `pgoutput` in the project database.
+The Job accepts a missing or invalidated slot. An existing slot must use `pgoutput` in the project database.
 
 The new slot starts at the current WAL position. Changes in the gap produce no events.
 Keep the reader stopped while you resynchronize the affected application data.
@@ -292,71 +292,27 @@ The key contains the org, project, environment, and recovery time (`created_at`)
 | Field | Value |
 | --- | --- |
 | `slot` | Name of the lost slot. |
-| `start_lsn` | For ordinary slot loss, the newest valid CDC event's commit position. For a publish-order gap, the slot's `confirmed_flush_lsn`. If the applicable position is unavailable, this field is null. |
-| `start_at` | Reader registration time if publish order is unconfirmed. For other gaps, recovery uses the last valid CDC commit time when available. |
-| `reason` | `publish order unconfirmed` when the reader reports a publish-order gap for a valid slot or the slot disappears after that report. For other lost capture, recovery records `missing`, the invalidation reason, or `wal_status lost`. |
+| `start_lsn` | The last `confirmed_flush_lsn` that PostgreSQL reports, or null if unavailable. |
+| `start_at` | The time that control registered the reader. |
+| `reason` | `missing`, the PostgreSQL invalidation reason, or `wal_status lost`. |
 | `end_lsn` | First position of the new slot. This field stays null until recovery records that position. |
 | `resync_at` | Time that the operator closes the gap. This field stays null while the gap is open. |
 
-For ordinary slot loss, the Job reads the source stream with a NATS JWT from identity. The JWT expires at the Job deadline.
-Recovery checks the envelope against its message ID and skips invalid CDC events.
-The reader can advance its confirmed position past the last commit when it has no unacknowledged changes.
-Use `start_at` as the earliest time for the resync, because it can precede the start of the gap.
+Resynchronize from `start_lsn` or an earlier known good position.
+If `start_lsn` is null or the application uses time, resynchronize from `start_at`.
+The highest event position in the stream is an observation only.
+An earlier event can still be missing, even within the same commit.
 
 The reader loads its publication and slot names from its JSON configuration file.
 It has no system database login. Environment provisioning creates its initial slot.
 
-## Recover after a CDC stream sequence error
+## Retry after a broker outage
 
-The reader reports `CDC_CAPTURE_GAP` when it cannot establish publish order.
-It holds the replication position and reports the gap on the project stream's reader control subject.
-A replacement checks the stored events against PostgreSQL before it publishes.
-If the check fails, the replacement also stays unready.
-
-Collect the reader logs before you scale the Deployment to zero.
-Record the slot's `confirmed_flush_lsn`.
-Record the expected and observed stream sequences if the reader logged them.
-
-Inspect the stream from the NATS pod with your authorized platform Kubernetes access.
-Set `nats_pod` to a NATS pod in the `platform` namespace.
-Set `org`, `env`, and `project` to the affected deployment's IDs.
-The NATS loopback monitor returns the stream's sequence range and message count without a NATS credential.
-
-```bash
-stream="EVT_${#org}_${org}_${#env}_${env}_${#project}_${project}"
-kubectl -n platform exec "$nats_pod" -c nats -- wget -qO- \
-  'http://127.0.0.1:8222/jsz?accounts=true&streams=true&stream-leader-only=true&limit=2147483647' |
-  jq -e --arg stream "$stream" '
-    .account_details[]?.stream_detail[]? | select(.name == $stream) |
-    .state | {first_seq, last_seq, messages}'
-```
-
-If the command returns no stream, try the other NATS members to locate the stream leader.
-Compare the reported range with the reader logs and the application's resync records.
-For a valid slot, get the owner's approval before you run `wamn recover-capture-gap`.
-The command reads the stream control record and slot again after the reader stops.
-It records the recovery start before it replaces the slot.
-Resynchronize from the recorded position or an earlier known good point.
-If the position is null, resynchronize from the recorded reader registration time.
-Close the gap after resynchronization. Control restarts the reader.
-
-JetStream retains duplicate message IDs for 120 seconds after each publish.
-After restart, the reader reads up to 531 retained records to find a trusted boundary.
-It reads up to 16 records at a time and allows 30 seconds to acquire ownership and verify replay.
-It compares the stored identities with PostgreSQL and confirms each transaction in order.
-If the reader cannot establish order within these limits, it reports a capture gap and holds its confirmed position.
+The reader holds the PostgreSQL position and retries each unacknowledged event with the same message ID.
+If the reader logs `CDC_PUBLISH_STALLED`, restore JetStream publishing and preserve the replication slot.
+The reader logs `CDC_PUBLISH_RECOVERED` when the stalled publish succeeds.
 During shutdown, the reader waits up to 15 seconds for the open commit and outstanding acknowledgements.
-During an outage, the reader keeps retrying while it can establish safe publish order.
-The restart check reads retained records directly. It can find them after their message IDs expire from the duplicate cache.
-If the reader loses a batch commit reply, the replacement checks those records before it publishes.
-
-Count `CDC_PUBLISH_DUPLICATE_IN_PROCESS` entries in the reader log to measure NATS error 10158.
-The reader allows five retries for that error before it requests a new session.
-After replay succeeds, a disconnect or a `Reopen` failure allows one new session at the same confirmed PostgreSQL position.
-This lets the reader resolve an uncertain publish reply.
-If the replacement starts without a higher confirmed position and fails again, the reader reports a gap and waits for control.
-Repeated claims can push the trusted boundary outside the 531 records.
-A failed replay check or an explicit gap requires recovery immediately.
+The reader resumes at the confirmed PostgreSQL position. Consumers can receive repeated events in any order.
 
 ## Remove the recovery Cluster
 

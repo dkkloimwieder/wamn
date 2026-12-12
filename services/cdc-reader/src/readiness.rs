@@ -16,13 +16,13 @@ use tokio::net::TcpListener;
 use crate::replication::{Progress, ReplicationSource};
 
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-// Allow three times the 30-second restart check and time for bursts to settle.
+// Allow a publish timeout and time for retries.
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The session and progress state used by the HTTP probes.
 #[derive(Debug, Default)]
 pub struct Probes {
-    /// Whether the active replication session completed its restart check.
+    /// Whether the reader has an open replication session.
     pub session_open: AtomicBool,
     progress: OnceLock<Arc<Progress>>,
 }
