@@ -164,7 +164,7 @@ mod tests {
 
     #[derive(Default)]
     struct Broker {
-        retry: AtomicBool,
+        retry: bool,
         full: bool,
         oversized: bool,
         attempts: AtomicUsize,
@@ -183,7 +183,7 @@ mod tests {
         async fn publish(&self, _: &str, _: &str, _: &Bytes) -> anyhow::Result<Published> {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             anyhow::ensure!(!self.full, "stream full");
-            if self.retry.load(Ordering::Relaxed) {
+            if self.retry {
                 return std::future::pending().await;
             }
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -207,7 +207,7 @@ mod tests {
         let _readiness = open_session(&probes.ready, true);
         let config = config();
         let broker = Broker {
-            retry: AtomicBool::new(retry),
+            retry,
             ..Broker::default()
         };
         let mut input = Transaction(0);
@@ -240,23 +240,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stalled_publishing_clears_readiness_until_acknowledgements_resume() {
+    async fn expired_publishing_ends_the_session_and_clears_readiness() {
         use wamn_event::reader::PUBLISH_WAIT;
         let probes = Probes::default();
-        let _session = open_session(&probes.ready, true);
+        let mut reader = crate::Reader::default();
+        let token = tokio_util::sync::CancellationToken::new();
         let config = config();
         let broker = Broker {
-            retry: AtomicBool::new(true),
+            retry: true,
             ..Broker::default()
         };
         let mut input = Transaction(0);
-        let mut run = std::pin::pin!(drain(
+        let mut run = std::pin::pin!(reader.capture(
             &mut input,
             &config,
             &broker,
+            &token,
             &probes.ready,
-            &|| false,
-            std::future::pending()
+            tokio_util::sync::CancellationToken::new(),
         ));
         let ready = Request::get("/readyz").body(()).unwrap();
         let live = Request::get("/livez").body(()).unwrap();
@@ -267,20 +268,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(status(&ready, &probes), StatusCode::OK);
-        assert!(tokio::time::timeout(2 * second, &mut run).await.is_err());
+        tokio::time::timeout(2 * second, &mut run).await.unwrap();
         assert_eq!(status(&ready, &probes), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status(&live, &probes), StatusCode::OK);
-        broker.retry.store(false, Ordering::Relaxed);
-        tokio::select! {
-            _ = &mut run => panic!("reader stopped before recovery"),
-            () = tokio::time::sleep(PUBLISH_WAIT) => panic!("publisher did not recover"),
-            () = async {
-                while !probes.ready.load(Ordering::Relaxed) {
-                    tokio::time::sleep(second).await;
-                }
-            } => {}
-        }
-        assert_eq!(status(&ready, &probes), StatusCode::OK);
     }
 
     #[derive(Default)]

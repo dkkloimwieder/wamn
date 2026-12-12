@@ -24,7 +24,7 @@ pub const CDC_PUBLISH: &str = "insert, update, delete";
 /// How long JetStream retains CDC message IDs for deduplication.
 pub const CDC_DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
-/// Maximum time without an ordered acknowledgement while publishes are pending.
+/// Maximum wait for the oldest outstanding publish before reopening replication.
 pub const PUBLISH_WAIT: Duration = Duration::from_secs(300);
 
 /// The event target and publish stall threshold for one reader.
@@ -290,7 +290,6 @@ async fn drain_frames<I: ReplicationInput>(
     let mut commits = Commits::default();
     let mut shutdown_deadline = None;
     let mut publish_deadline = None;
-    let needs_commit = !ready.load(Ordering::Relaxed);
     loop {
         if shutdown_deadline.is_none() && is_stopping() {
             shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
@@ -316,14 +315,10 @@ async fn drain_frames<I: ReplicationInput>(
             () = wait_for_deadline(shutdown_deadline) => return Ok(()),
             () = wait_for_deadline(publish_deadline) => {
                 ready.store(false, Ordering::Relaxed);
-                publish_deadline = None;
-                continue;
+                return Err(WaitExpired { operation: "wait for publish progress" }.into());
             }
             Some(reply) = pending.next(), if !pending.is_empty() => {
                 let ack: Published = reply?;
-                if publish_deadline.is_none() && (!needs_commit || summary.commits > 0) {
-                    ready.store(true, Ordering::Relaxed);
-                }
                 publish_deadline = (!pending.is_empty()).then(|| tokio::time::Instant::now() + PUBLISH_WAIT);
                 summary.published += 1;
                 summary.deduped += u64::from(ack.duplicate);

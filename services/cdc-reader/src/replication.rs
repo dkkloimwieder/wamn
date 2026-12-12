@@ -126,36 +126,35 @@ impl ReplicationSource {
         &self,
         token: CancellationToken,
     ) -> Result<ReplicationSession<'_>, SessionFailure> {
-        // A replication error can also mean a timeline change or a busy slot.
-        // Only PostgreSQL's current retention state establishes loss.
-        let result = open_session(self, token).await;
-        if let Err(mut failure) = result {
-            if matches!(
-                failure.source.downcast_ref::<ReplicationError>(),
-                Some(ReplicationError::ReplicationSlot(_))
-            ) {
-                let lost = async {
-                    let mut client = self.connect().await?;
-                    let usable = sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots
-                         WHERE slot_name = $1 AND confirmed_flush_lsn IS NOT NULL
-                         AND invalidation_reason IS NULL AND wal_status IS DISTINCT FROM 'lost')",
-                    )
-                    .bind(&self.name)
-                    .fetch_one(&mut client)
-                    .await?;
-                    anyhow::Ok(!usable)
-                };
-                if matches!(
-                    tokio::time::timeout(QUERY_TIMEOUT, lost).await,
-                    Ok(Ok(true))
-                ) {
-                    failure.fate = SessionFate::CaptureGap;
-                }
-            }
-            return Err(failure);
+        // PostgreSQL can reject a start for several reasons. Only its retention
+        // state establishes loss, regardless of the replication error type.
+        let position = async {
+            let mut client = self.connect().await?;
+            let usable = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots
+                 WHERE slot_name = $1 AND confirmed_flush_lsn IS NOT NULL
+                 AND invalidation_reason IS NULL AND wal_status IS DISTINCT FROM 'lost')",
+            )
+            .bind(&self.name)
+            .fetch_one(&mut client)
+            .await?;
+            anyhow::Ok(usable)
+        };
+        let usable = tokio::time::timeout(QUERY_TIMEOUT, position)
+            .await
+            .context("read replication position")
+            .and_then(|result| result)
+            .map_err(|source| SessionFailure {
+                fate: SessionFate::Reopen,
+                source,
+            })?;
+        if !usable {
+            return Err(SessionFailure {
+                fate: SessionFate::CaptureGap,
+                source: anyhow::anyhow!("PostgreSQL replication position is unavailable"),
+            });
         }
-        result
+        open_session(self, token).await
     }
 }
 
@@ -904,14 +903,8 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
         .expect("CDC progress lock poisoned")
         .elapsed()
         .as_secs();
+    // Reader startup owns the single report for a missing or lost position.
     let Some(row) = row else {
-        tracing::error!(
-            target: "wamn::event_reader",
-            event = "CDC_SLOT_MISSING",
-            "slot" = source.name.as_str(),
-            confirmed_lsn_age_seconds,
-            "replication slot missing. Start CDC capture gap recovery."
-        );
         return Ok(());
     };
     let wal_status: Option<String> = row.get(0);
@@ -943,11 +936,7 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
             "PostgreSQL can remove WAL needed by the replication slot at the next checkpoint. \
              Restore change capture and preserve the slot."
         ),
-        RetentionHealth::Lost => tracing::error!(
-            target: "wamn::event_reader", event = "CDC_SLOT_INVALIDATED", "slot" = source.name.as_str(), wal_status = status,
-            confirmed_lsn_age_seconds,
-            "replication slot invalidated. Start CDC capture gap recovery."
-        ),
+        RetentionHealth::Lost => {}
     }
     Ok(())
 }

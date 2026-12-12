@@ -162,10 +162,12 @@ async fn a_late_older_event_does_not_lower_the_observed_position() -> Result<()>
     Ok(())
 }
 
-// Simulate a crash after storage, before either acknowledgement reaches the reader.
+// Interrupt a large transaction after storage but before its last acknowledgement.
+const ROWS: i32 = 768;
 struct LostReplies<'a> {
     broker: &'a JetStreamPublisher,
-    stored: tokio::sync::Semaphore,
+    stored: std::sync::atomic::AtomicUsize,
+    interrupted: tokio::sync::Notify,
 }
 impl EventPublisher for LostReplies<'_> {
     fn payload_limit(&self, id: &str) -> usize {
@@ -175,9 +177,13 @@ impl EventPublisher for LostReplies<'_> {
         self.broker.is_payload_error(error)
     }
     async fn publish(&self, subject: &str, id: &str, payload: &Bytes) -> Result<Published> {
-        self.broker.publish(subject, id, payload).await?;
-        self.stored.add_permits(1);
-        std::future::pending().await
+        let ack = self.broker.publish(subject, id, payload).await?;
+        let stored = self.stored.fetch_add(1, Ordering::Relaxed) + 1;
+        if stored == ROWS as usize {
+            self.interrupted.notify_one();
+            return std::future::pending().await;
+        }
+        Ok(ack)
     }
 }
 
@@ -186,7 +192,7 @@ impl EventPublisher for LostReplies<'_> {
 async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
     let mut capture = Box::pin(Capture::new(true)).await?;
     let publisher = capture.publisher(&capture.url).await?;
-    capture.insert(2).await?;
+    capture.insert(ROWS).await?;
     let before = confirmed(&mut capture.observer).await?;
     let mut input = capture
         .source
@@ -195,11 +201,12 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
         .map_err(|error| error.source)?;
     let faults = LostReplies {
         broker: &publisher,
-        stored: tokio::sync::Semaphore::new(0),
+        stored: std::sync::atomic::AtomicUsize::new(0),
+        interrupted: tokio::sync::Notify::new(),
     };
     let publishing = AtomicBool::new(true);
     tokio::select! {
-        stored = timeout(WAIT, faults.stored.acquire_many(2)) => { stored??.forget(); }
+        result = timeout(WAIT, faults.interrupted.notified()) => result?,
         outcome = drain(&mut input, &capture.config, &faults, &publishing, &|| false, std::future::pending()) => {
             outcome.result.map_err(|error|error.source)?;
             anyhow::bail!("reader ended before storage");
@@ -224,24 +231,34 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
         while !commit_confirmed(&mut capture.observer, &commit).await? {
             sleep(Duration::from_millis(20)).await;
         }
-        let mut ids = std::collections::HashMap::new();
-        for sequence in 1..=4 {
+        let mut ids = std::collections::HashSet::new();
+        let state = &capture.stream.info().await?.state;
+        for sequence in state.first_sequence..=state.last_sequence {
             let message = capture.stream.get_raw_message(sequence).await?;
             let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
             let id = message
                 .headers
                 .get(async_nats::header::NATS_MESSAGE_ID)
                 .context("missing message ID")?;
-            let (original, count) = ids.entry(event.identity).or_insert((id.to_string(), 0));
-            assert_eq!(original, id.as_str());
-            *count += 1;
+            let target = &capture.config.target;
+            assert_eq!(
+                id.as_str(),
+                wamn_event::msg_id(&target.project, &target.env, &event.identity)
+            );
+            ids.insert(event.identity);
         }
-        assert_eq!(ids.len(), 2);
-        assert!(ids.values().all(|(_, count)| *count == 2));
+        let mut identity = *ids.iter().next().context("no captured events")?;
+        for ordinal in 0..ROWS as u64 {
+            identity.row_ordinal = ordinal;
+            assert!(ids.contains(&identity));
+        }
         stop.cancel();
         Ok::<(), anyhow::Error>(())
     };
-    timeout(WAIT, async { tokio::try_join!(replacement, scenario) }).await??;
+    timeout(Duration::from_secs(60), async {
+        tokio::try_join!(replacement, scenario)
+    })
+    .await??;
     Ok(())
 }
 

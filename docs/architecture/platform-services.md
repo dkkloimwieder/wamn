@@ -374,8 +374,8 @@ The reader sends each event with only its `Nats-Msg-Id` header. It keeps up to 2
 JetStream remembers message IDs for 120 seconds. A restart can repeat an event after that time.
 The reader retries an unacknowledged event with the same ID, even when the stream is full.
 It waits up to 60 seconds per attempt. The retry delay doubles from 500 milliseconds to a maximum of 30 seconds.
-If pending events make no progress for five minutes, the reader stays live and reports that it is unready.
-Readiness returns when the oldest pending event gets an acknowledgement.
+If the oldest publish blocks progress for five minutes, the reader closes the session.
+It stays live but unready until it reopens replication from the confirmed position.
 If the reader cannot process a row, it reports the failure once and retries every ten seconds.
 It stays unready until it can confirm a commit.
 The reader confirms a commit to PostgreSQL only after JetStream acknowledges all its events and all earlier events.
