@@ -219,7 +219,7 @@ fn database_values(
 
 #[test]
 #[ignore = "requires: bin:helm"]
-fn upgrade_preserves_the_existing_replication_allowance() -> anyhow::Result<()> {
+fn small_volume_upgrade_keeps_one_gib_for_replication() -> anyhow::Result<()> {
     let triple = Triple::new("sample".parse()?, "dev".parse()?, "reports".parse()?);
     let namespace = name::env_key(&triple.org, &triple.env);
     let owner = connection_for(&triple, &"abcdefgh".parse()?, &namespace);
@@ -234,17 +234,18 @@ fn upgrade_preserves_the_existing_replication_allowance() -> anyhow::Result<()> 
         "postgresql.cnpg.io/v1/Cluster/{}",
         name::project_cluster(&owner.database)
     );
-    for size in ["16Gi", "2Gi"] {
-        render["values"] = database_values(&owner, size)?;
-        render["values"]["fixture"][&key] =
-            json!({"spec":{"postgresql":{"parameters":{"max_slot_wal_keep_size":"1GB"}}}});
-        let result = wamn_test_infrastructure::helm::template(&render, &[]);
-        if size == "16Gi" {
-            result?;
-        } else {
-            assert!(result.is_err());
-        }
-    }
+    render["values"] = database_values(&owner, "10Gi")?;
+    render["values"]["fixture"][&key] =
+        json!({"spec":{"postgresql":{"parameters":{"max_slot_wal_keep_size":"1GB"}}}});
+    let objects = wamn_test_infrastructure::helm::template(&render, &[])?;
+    let upgraded = objects
+        .iter()
+        .find(|object| object["kind"] == "Cluster")
+        .unwrap();
+    assert_eq!(
+        upgraded["spec"]["postgresql"]["parameters"]["max_slot_wal_keep_size"],
+        "1024MB"
+    );
     Ok(())
 }
 

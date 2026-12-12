@@ -581,11 +581,11 @@ fn project_storage_sets_the_volume_and_wal_limits() -> anyhow::Result<()> {
         image: "registry.example/postgres:current".into(),
         backup: None,
     };
-    for (size, class, checkpoint, allowance, standby) in [
-        ("1Gi", None, "128MB", "64MB", "64MB"),
-        ("10Gi", None, "1024MB", "640MB", "512MB"),
-        ("100Gi", Some("premium-rwo"), "1024MB", "6400MB", "512MB"),
-        ("500Gi", None, "1024MB", "32000MB", "512MB"),
+    for (size, class, checkpoint, allowance) in [
+        ("1Gi", None, "128MB", "1024MB"),
+        ("10Gi", None, "1024MB", "1024MB"),
+        ("100Gi", Some("premium-rwo"), "1024MB", "6400MB"),
+        ("500Gi", None, "1024MB", "32000MB"),
     ] {
         let storage_class = class.unwrap_or("null");
         let file: EnvFile = serde_saphyr::from_str(&format!(
@@ -615,7 +615,7 @@ fn project_storage_sets_the_volume_and_wal_limits() -> anyhow::Result<()> {
         let parameters = &cluster["spec"]["postgresql"]["parameters"];
         assert_eq!(parameters["max_slot_wal_keep_size"], allowance);
         assert_eq!(parameters["max_wal_size"], checkpoint);
-        assert_eq!(parameters["wal_keep_size"], standby);
+        assert_eq!(parameters["wal_keep_size"], "512MB");
     }
     Ok(())
 }

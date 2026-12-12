@@ -153,7 +153,6 @@ fn quantity_bytes(quantity: &str) -> Option<f64> {
 fn wal_parameters(storage: &str) -> anyhow::Result<Value> {
     let bytes = quantity_bytes(storage)
         .context("database storage must be a positive Kubernetes quantity")?;
-    // With non-WAL files at 60%, the two WAL targets bring planned use to at most 78.75%.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -161,13 +160,13 @@ fn wal_parameters(storage: &str) -> anyhow::Result<Value> {
     )]
     let mib = (bytes / 1_048_576.0) as u64;
     ensure!(mib >= 1024, "database storage must be at least 1Gi for WAL");
-    let allowance = i32::try_from(mib / 16)
+    // Preserve the previous 1 GiB allowance when the volume share is smaller.
+    let allowance = i32::try_from((mib / 16).max(1024))
         .context("database storage exceeds the PostgreSQL replication WAL range")?;
     Ok(json!({
         "max_slot_wal_keep_size": allowance,
         "max_wal_size": (mib / 8).min(1024),
-        // CloudNativePG otherwise requests at least 512 MiB even on the smallest volumes.
-        "wal_keep_size": allowance.min(512),
+        "wal_keep_size": 512,
     }))
 }
 
@@ -257,12 +256,10 @@ projects:
 ";
 
     #[test]
-    fn planned_use_stays_below_eighty_percent_with_sixty_percent_data() -> anyhow::Result<()> {
-        for mib in [1024_u64, 2048, 8191, 8192, 8193, 10_240, 102_400, 512_000] {
-            let wal = wal_parameters(&format!("{mib}Mi"))?;
-            let checkpoint = wal["max_wal_size"].as_u64().unwrap();
-            let allowance = wal["max_slot_wal_keep_size"].as_u64().unwrap();
-            assert!(5 * (checkpoint + allowance) < mib);
+    fn replication_allowance_uses_at_least_one_gib() -> anyhow::Result<()> {
+        for (storage, expected_mib) in [("10Gi", 1024), ("100Gi", 6400)] {
+            let wal = wal_parameters(storage)?;
+            assert_eq!(wal["max_slot_wal_keep_size"], expected_mib);
         }
         Ok(())
     }

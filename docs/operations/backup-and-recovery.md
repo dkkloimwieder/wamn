@@ -243,19 +243,24 @@ After you account for the recovered data, remove the old prefix by hand.
 ## Recover a lost CDC slot
 
 The change data capture (CDC) reader uses a replication slot in the project Cluster.
-The project chart budgets 1/16 of `database.storage` for replication WAL (`max_slot_wal_keep_size`), rounded down to whole MiB.
+The project chart sets the replication allowance (`max_slot_wal_keep_size`) to 6.25% of `database.storage`, rounded down to whole MiB, with a 1 GiB minimum.
+Upgrades keep at least the previous 1 GiB allowance on small volumes.
 If the reader falls behind that limit, PostgreSQL can invalidate its slot.
-The chart sets the minimum standby retention (`wal_keep_size`) to the smaller of 512 MiB and the replication allowance.
-PostgreSQL can retain more WAL.
+The chart sets the minimum standby retention (`wal_keep_size`) to 512 MiB.
 It sets the checkpoint target (`max_wal_size`) to 1/8 of the volume, up to 1 GiB.
-Environment provisioning rejects volumes below 1 GiB to allow at least 64 MiB for replication and 128 MiB for checkpoints.
+Environment provisioning rejects volumes below 1 GiB.
 
-If the live Cluster uses the previous 1 GiB allowance, Helm refuses an upgrade that reduces it.
-A reduction can invalidate a reader that still needs older WAL.
-For those Clusters, set `database.storage` to at least `16Gi` before the upgrade.
+The plan reserves 60% of the volume for tables, indexes, and other non-WAL files.
+The total includes those files and both WAL targets.
 
-The planned total stays below 80% only when non-WAL files use less than 80% of capacity minus both WAL targets.
-At 60% for tables, indexes, and other non-WAL files, the planned total is at most 78.75%.
+| Volume | Non-WAL files | Checkpoints | Replication | Planned total | 80% of volume |
+| --- | --- | --- | --- | --- | --- |
+| 10 GiB | 6 GiB | 1 GiB | 1 GiB | 8 GiB (80%) | 8 GiB |
+| 100 GiB | 60 GiB | 1 GiB | 6.25 GiB | 67.25 GiB (67.25%) | 80 GiB |
+| 500 GiB | 300 GiB | 1 GiB | 31.25 GiB | 332.25 GiB (66.45%) | 400 GiB |
+
+At 60% non-WAL use, the planned total reaches 80% on a 10 GiB volume and exceeds 80% on smaller volumes.
+To plan for less than 80%, use a larger volume or reduce the non-WAL share.
 No platform quota or alert enforces that share.
 Monitor actual disk use because [PostgreSQL can exceed the checkpoint target](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-MAX-WAL-SIZE).
 Actual use stays below 80% only when non-WAL files and all retained WAL together stay below that threshold.

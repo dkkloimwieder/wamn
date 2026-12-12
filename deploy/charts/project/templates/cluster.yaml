@@ -69,14 +69,7 @@ spec:
       {{- if and $recovery (not .walParameters) }}
       max_slot_wal_keep_size: "1GB"
       {{- else }}
-      {{- $wal := required "cluster.walParameters is required" .walParameters }}
-      {{- if and (not $recovery) (lt (int $wal.max_slot_wal_keep_size) 1024) }}
-      {{- $live := include "project.lookup" (list $ "postgresql.cnpg.io/v1" "Cluster" $namespace $name) | fromJson }}
-      {{- if has (dig "spec" "postgresql" "parameters" "max_slot_wal_keep_size" "" $live) (list "1GB" "1024MB") }}
-      {{- fail "Increase database.storage to at least 16Gi before upgrading to preserve the existing replication allowance." }}
-      {{- end }}
-      {{- end }}
-      {{- range $name, $size := $wal }}
+      {{- range $name, $size := required "cluster.walParameters is required" .walParameters }}
       {{ $name }}: "{{ $size }}MB"
       {{- end }}
       {{- end }}
