@@ -797,7 +797,7 @@ gcloud container node-pools create database --cluster=wamn --zone=us-central1-a 
 gcloud container clusters get-credentials wamn --zone=us-central1-a $A
 ```
 
-The delete left nine volume disks in us-central1-a with no users. The owner approval covered only the cluster and the VM, so the disks stay until the owner decides.
+The delete left nine volume disks in us-central1-a with no users. With the owner's approval, the agent deleted all nine on 2026-12-12. The project then had no disks.
 
 | Disk | Size | Type | Claim before the delete |
 | --- | --- | --- | --- |
@@ -811,7 +811,6 @@ The delete left nine volume disks in us-central1-a with no users. The owner appr
 | `pvc-cacedc5c-6fa3-48d4-bfd7-efedb4856ce5` | 1 GB | pd-balanced | `platform/wamn-nats-resolver-wamn-nats-2` |
 | `pvc-5f489529-7ec8-4d96-b982-a317354834e9` | 1 GB | pd-standard | `platform/otel-collector-queue` |
 
-A new cluster does not use these disks. To delete them, use the disk command in [Teardown](#3-teardown).
 
 Then install the platform with `nodeRoles: true` and follow the [fresh install procedure](#fresh-install-procedure).
 Run 16 used platform 0.1.159, org `dkk` and environment `dkk/prod` with `host_pods: 4`.
