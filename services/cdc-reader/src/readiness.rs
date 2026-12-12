@@ -353,6 +353,8 @@ mod tests {
     #[derive(Default)]
     struct Reports {
         processing: AtomicUsize,
+        cause: std::sync::Mutex<String>,
+        project: std::sync::Mutex<String>,
         waits: AtomicUsize,
         errors: AtomicUsize,
     }
@@ -369,6 +371,12 @@ mod tests {
             }
             event.record(
                 &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "cause" {
+                        *self.0.cause.lock().unwrap() = format!("{value:?}");
+                    }
+                    if field.name() == "project" {
+                        *self.0.project.lock().unwrap() = format!("{value:?}");
+                    }
                     if field.name() == "event" {
                         match format!("{value:?}").as_str() {
                             "\"CDC_PROCESSING_FAILED\"" => {
@@ -448,6 +456,22 @@ mod tests {
                 StatusCode::OK
             );
         }
+        let failure = drain(
+            &mut Transaction::default(),
+            &config(),
+            &broker,
+            &AtomicBool::new(true),
+            &|| false,
+            std::future::pending(),
+        )
+        .await
+        .result
+        .unwrap_err();
+        assert_eq!(*reports.cause.lock().unwrap(), failure.source.to_string());
+        assert_eq!(
+            *reports.project.lock().unwrap(),
+            config().target.project.to_string()
+        );
         // A successful open alone cannot clear a processing failure.
         let mut input = Transaction::default();
         let config = config();

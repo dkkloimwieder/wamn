@@ -51,6 +51,12 @@ pub struct SessionFailure {
 }
 
 impl SessionFailure {
+    fn at_table(mut self, table: &str) -> Self {
+        let message = format!("table {table}: {}", self.source);
+        self.source = self.source.context(message);
+        self
+    }
+
     fn reopen(source: anyhow::Error) -> Self {
         Self {
             fate: SessionFate::Reopen,
@@ -457,7 +463,7 @@ async fn drain_frames<I: ReplicationInput>(
         };
         let Some(frame) = txn.as_mut() else {
             return Err(SessionFailure::reopen(anyhow::anyhow!(
-                "Protocol parsing error: row event outside a Begin/Commit frame"
+                "Protocol parsing error: row event for table {table} outside a Begin/Commit frame"
             )));
         };
         let ordinal = frame.next_ordinal;
@@ -472,7 +478,8 @@ async fn drain_frames<I: ReplicationInput>(
             relation_oid,
             &table,
         )
-        .await?;
+        .await
+        .map_err(|error| error.at_table(&table))?;
         match classification {
             RelationClassification::Entity {
                 package_id,
@@ -492,10 +499,11 @@ async fn drain_frames<I: ReplicationInput>(
                     op,
                 );
                 let id = msg_id(&args.target.project, &args.target.env, &identity);
+                let decode = |row| I::decode_row(&row).map_err(|error| error.at_table(&table));
                 let envelope = Envelope {
                     op,
-                    old: old.map(|row| I::decode_row(&row)).transpose()?,
-                    new: new.map(|row| I::decode_row(&row)).transpose()?,
+                    old: old.map(decode).transpose()?,
+                    new: new.map(decode).transpose()?,
                     unavailable,
                     package_id: package_id.clone(),
                     entity: entity_id.clone(),
@@ -684,8 +692,11 @@ async fn trim_message(
     let original_size = payload.len();
     *payload = Bytes::new();
     let mut trimmed = Vec::new();
-    let key_columns = input.key_columns(relation_oid).await?;
     let SourceEvent::Cdc(envelope) = &mut event;
+    let key_columns = input
+        .key_columns(relation_oid)
+        .await
+        .map_err(|error| error.at_table(&envelope.table))?;
     let unavailable_before = envelope.unavailable.len();
     let mut candidates = Vec::new();
     for (image, values) in [(Image::Old, &envelope.old), (Image::New, &envelope.new)] {

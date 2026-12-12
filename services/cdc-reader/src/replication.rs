@@ -738,6 +738,7 @@ async fn open_session(
     let disconnected = CancellationToken::new();
     let disconnected_guard = disconnected.clone().drop_guard();
     let pump_token = token.clone();
+    let span = tracing::Span::current();
     let connection = tokio::spawn(async move {
         let _signal = disconnected_guard;
         let result = pump(&mut stream, &sender, &pump_token).await;
@@ -745,7 +746,7 @@ async fn open_session(
             let _ = tokio::time::timeout(QUERY_TIMEOUT, stream.stop()).await;
         }
         if let Err(error) = &result {
-            tracing::warn!(%error, "CDC replication connection ended");
+            tracing::warn!(parent: &span, cause = %error, "CDC replication connection ended");
         }
         result
     });
