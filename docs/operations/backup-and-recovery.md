@@ -82,6 +82,7 @@ Allow access from the CloudNativePG operator.
 If the recovery Cluster has multiple instances, allow replication between its pods.
 
 Review the instance count, storage size, and optional storage class in `restore-values.json`.
+If the saved values lack `cluster.walParameters`, the recovery release uses the previous 1 GiB replication allowance.
 Set `recovery.targetTime` to the recovery time in UTC.
 Wait for the recovery Cluster to report Ready.
 
@@ -242,8 +243,23 @@ After you account for the recovered data, remove the old prefix by hand.
 ## Recover a lost CDC slot
 
 The change data capture (CDC) reader uses a replication slot in the project Cluster.
-The project chart sets `max_slot_wal_keep_size` to 1 GB.
-If a reader falls behind that limit, PostgreSQL can invalidate its slot.
+The project chart budgets 1/16 of `database.storage` for replication WAL (`max_slot_wal_keep_size`), rounded down to whole MiB.
+If the reader falls behind that limit, PostgreSQL can invalidate its slot.
+The chart sets the minimum standby retention (`wal_keep_size`) to the smaller of 512 MiB and the replication allowance.
+PostgreSQL can retain more WAL.
+It sets the checkpoint target (`max_wal_size`) to 1/8 of the volume, up to 1 GiB.
+Environment provisioning rejects volumes below 1 GiB to allow at least 64 MiB for replication and 128 MiB for checkpoints.
+
+If the live Cluster uses the previous 1 GiB allowance, Helm refuses an upgrade that reduces it.
+A reduction can invalidate a reader that still needs older WAL.
+For those Clusters, set `database.storage` to at least `16Gi` before the upgrade.
+
+The planned total stays below 80% only when non-WAL files use less than 80% of capacity minus both WAL targets.
+At 60% for tables, indexes, and other non-WAL files, the planned total is at most 78.75%.
+No platform quota or alert enforces that share.
+Monitor actual disk use because [PostgreSQL can exceed the checkpoint target](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-MAX-WAL-SIZE).
+Actual use stays below 80% only when non-WAL files and all retained WAL together stay below that threshold.
+
 If the slot is missing or invalidated, the reader logs `CDC_CAPTURE_GAP` and exits.
 After a temporary database outage with a valid slot, the reader resumes at `confirmed_flush_lsn`.
 
