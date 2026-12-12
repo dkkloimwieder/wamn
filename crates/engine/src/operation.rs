@@ -53,13 +53,22 @@ impl From<ResultSigningError> for node_types::NodeError {
 pub struct WamnOperation {
     host: Arc<dyn HostPlugin>,
     scopes: Arc<InvocationScopes>,
-    bindings: RwLock<HashMap<String, Arc<Binding>>>,
+    bindings: RwLock<HashMap<String, Arc<OperationBinding>>>,
 }
 
-struct Binding {
+/// The route and its resolved targets for one workload.
+pub struct OperationBinding {
     workload: String,
     app: Arc<AppConfig>,
     targets: OnceLock<BTreeMap<String, ComponentTarget>>,
+}
+
+impl std::fmt::Debug for OperationBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperationBinding")
+            .field("workload", &self.workload)
+            .finish_non_exhaustive()
+    }
 }
 
 struct ComponentTarget {
@@ -85,28 +94,6 @@ impl WamnOperation {
         }
     }
 
-    /// Invoke an export under the authority already admitted by SQL.
-    pub async fn invoke(
-        &self,
-        component: &str,
-        scopes: &InvocationScopes,
-        scope: Arc<str>,
-        operation: CanonicalName,
-        context: node_types::NodeContext,
-        input: String,
-    ) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
-        let binding = self.binding(component)?;
-        let serving = binding
-            .app
-            .components
-            .iter()
-            .find_map(|component| component.operations.get(&operation))
-            .context("operation is not configured")?;
-        binding
-            .invoke(&serving.component, scopes, scope, operation, context, input)
-            .await
-    }
-
     /// Invoke the operation on the exact configured sibling.
     #[expect(
         clippy::too_many_arguments,
@@ -122,24 +109,56 @@ impl WamnOperation {
         context: node_types::NodeContext,
         input: String,
     ) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
-        let binding = self.binding(route)?;
+        let binding = self.binding(route).context("operation binding missing")?;
         binding
-            .invoke(sibling, scopes, scope, operation, context, input)
+            .invoke_sibling(sibling, scopes, scope, operation, context, input)
             .await
     }
 
-    fn binding(&self, route: &str) -> anyhow::Result<Arc<Binding>> {
+    /// Register the route before its workload resolves the component targets.
+    pub fn bind(&self, route: &str, workload: &str, app: Arc<AppConfig>) {
+        let binding = Arc::new(OperationBinding {
+            workload: workload.to_owned(),
+            app,
+            targets: OnceLock::new(),
+        });
+        self.bindings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(route.to_owned(), binding);
+    }
+
+    /// Retain the route before admission can suspend for SQL.
+    pub fn binding(&self, route: &str) -> Option<Arc<OperationBinding>> {
         self.bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(route)
             .map(Arc::clone)
-            .context("operation binding missing")
     }
 }
 
-impl Binding {
-    async fn invoke(
+impl OperationBinding {
+    /// Invoke an export under the authority already admitted by SQL.
+    pub async fn invoke(
+        &self,
+        scopes: &InvocationScopes,
+        scope: Arc<str>,
+        operation: CanonicalName,
+        context: node_types::NodeContext,
+        input: String,
+    ) -> anyhow::Result<Result<node_types::Emission, node_types::NodeError>> {
+        let serving = self
+            .app
+            .components
+            .iter()
+            .find_map(|component| component.operations.get(&operation))
+            .context("operation is not configured")?;
+        self.invoke_sibling(&serving.component, scopes, scope, operation, context, input)
+            .await
+    }
+
+    async fn invoke_sibling(
         &self,
         sibling: &str,
         scopes: &InvocationScopes,
@@ -214,17 +233,7 @@ impl HostPlugin for WamnOperation {
             let WorkloadItem::Component(component) = &*item else {
                 anyhow::bail!("operation authority requires a route component");
             };
-            self.bindings
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    component.id().to_owned(),
-                    Arc::new(Binding {
-                        workload: component.workload_id().to_owned(),
-                        app,
-                        targets: OnceLock::new(),
-                    }),
-                );
+            self.bind(component.id(), component.workload_id(), app);
         }
         item.add_plugin(self.host.id(), Arc::clone(&self.host) as _);
         self.host.on_workload_item_bind(item, interfaces).await
@@ -235,13 +244,7 @@ impl HostPlugin for WamnOperation {
         workload: &ResolvedWorkload,
         component_id: &str,
     ) -> anyhow::Result<()> {
-        let binding = self
-            .bindings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(component_id)
-            .map(Arc::clone);
-        let Some(binding) = binding else {
+        let Some(binding) = self.binding(component_id) else {
             return Ok(());
         };
         let components = workload.components();

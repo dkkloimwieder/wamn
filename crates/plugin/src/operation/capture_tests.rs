@@ -40,7 +40,7 @@ fn throttled(
             operations: [(operation, policy)].into(),
         }],
     });
-    host.bind_entry_instance("fixture", "fixture", Arc::clone(&app))?;
+    host.bind_entry_instance("workload", "fixture", Arc::clone(&app))?;
     let routes = wamn_engine::app::WorkloadRoutes::read(
         &[(wamn_routes::HTTP_ROUTES_CONFIG.into(), route.to_string())].into(),
         app,
@@ -75,6 +75,47 @@ impl CredentialProvider for NoCheckout {
     }
 }
 
+fn bind_route(host: &Arc<OperationHost>) -> anyhow::Result<WamnOperation> {
+    let invoker = WamnOperation::new(Arc::clone(host) as _, Arc::clone(&host.scopes));
+    invoker.bind(
+        "fixture",
+        "workload",
+        Arc::clone(&host.sibling_workload("fixture")?.app),
+    );
+    Ok(invoker)
+}
+
+#[tokio::test]
+async fn admitted_read_keeps_its_binding_across_unbind() -> anyhow::Result<()> {
+    use wash_runtime::plugin::{HostPlugin, WitInterfaces};
+
+    let operation: CanonicalName = "fixture:order/get@1.0.0".parse()?;
+    let host = throttled(
+        WamnPostgres::with_provider(Arc::new(NoCheckout)),
+        Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?),
+        operation.clone(),
+        policy(AppOperationType::Read, true),
+    )?;
+    let invoker = bind_route(&host)?;
+    let route = Arc::from("fixture");
+    let original = Arc::downgrade(&invoker.binding(&route).unwrap());
+    let store = StoreOperation::new(&invoker, &route).unwrap();
+    let (read, _) = authorize_entry(&host, &store.workload, None, &operation, false).unwrap();
+    *store.open.lock().await = Some(read);
+
+    invoker
+        .on_workload_unbind(
+            "workload",
+            WitInterfaces::new(&std::collections::HashSet::new()),
+        )
+        .await?;
+    assert!(original.upgrade().is_some());
+    assert!(invoker.binding(&route).is_none());
+    drop(store);
+    assert!(original.upgrade().is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn request_refuses_before_claim_or_begin() -> anyhow::Result<()> {
     let operation: CanonicalName = "fixture:order/create@1.0.0".parse()?;
@@ -87,13 +128,14 @@ async fn request_refuses_before_claim_or_begin() -> anyhow::Result<()> {
             operation.clone(),
             policy(AppOperationType::Write, host_transaction),
         )?;
-        let invoker = WamnOperation::new(Arc::clone(&host) as _, Arc::clone(&host.scopes));
+        let invoker = bind_route(&host)?;
+        let binding = invoker.binding("fixture").unwrap();
         let result = invoke_http_write(
             &host,
             "fixture",
             None,
             &operation,
-            &invoker,
+            &binding,
             HttpWrite {
                 context: NodeContext {
                     graph_id: String::new(),
