@@ -12,7 +12,7 @@ use wamn_postgres::{
     database::{capture_configuration, connection_for},
     provisioning_transaction::provisioning_transaction,
 };
-use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSuffix};
+use wamn_registry::{AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
 
 use super::{
     Platform, broker, chart_values, database,
@@ -109,10 +109,15 @@ pub(super) async fn run(
                 .context("environment refresh requires a chart selected by digest")?;
             let settings = platform.cluster.postgres_settings().await?;
             configure_broker(platform, lock, org, env).await?;
-            apply(platform, lock, org, env, &settings, None, None).await?;
+            let sizing =
+                HostSizing::deployed(env_sql_effects::host_capacity(lock, org, env).await?);
+            let projects = active_projects(lock, org, env, &settings, sizing).await?;
+            apply(platform, lock, org, env, None, sizing.requested, projects).await?;
 
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction = provisioning_transaction(&mut connection).await?;
+            configuration::finish_project_applies(&mut transaction, org, env, sizing.requested)
+                .await?;
             record_applied_bundle(&mut transaction, org, env, Some(digest)).await?;
             platform_event::record_in(
                 &mut transaction,
@@ -179,60 +184,120 @@ pub(super) async fn configure_broker(
     broker::configure(platform, org, env, count).await
 }
 
+pub(super) type SavedProject = (ProjectId, InstanceSuffix, AppliedProjectSettings);
+
+pub(super) struct Project<'a> {
+    pub triple: Triple,
+    pub instance: InstanceSuffix,
+    pub apply: ProjectApply<'a>,
+    pub source: Source<'a>,
+}
+
+pub(super) enum Source<'a> {
+    Selected(&'a EnvDocument, Option<&'a AppName>),
+    Saved(BTreeSet<AppName>),
+}
+
+pub(super) async fn active_projects<'a>(
+    lock: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+    settings: &'a PostgresSettings,
+    sizing: HostSizing,
+) -> anyhow::Result<Vec<Project<'a>>> {
+    let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    read_projects(lock, org, env, settings, sizing, std::iter::empty(), active).await
+}
+
+pub(super) async fn read_projects<'a>(
+    lock: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+    settings: &'a PostgresSettings,
+    sizing: HostSizing,
+    selected: impl ExactSizeIterator<Item = (&'a EnvDocument, InstanceSuffix, Option<&'a AppName>)>,
+    unselected: Vec<SavedProject>,
+) -> anyhow::Result<Vec<Project<'a>>> {
+    let mut projects = Vec::with_capacity(selected.len() + unselected.len());
+    for (document, instance, app) in selected {
+        let triple = document.triple();
+        let apply =
+            lifecycle::read_project(lock, document, &triple, &instance, settings, sizing).await?;
+        projects.push(Project {
+            triple,
+            instance,
+            apply,
+            source: Source::Selected(document, app),
+        });
+    }
+    for (project, instance, applied) in unselected {
+        let triple = Triple::new(org.clone(), env.clone(), project);
+        let apps = env_sql_effects::app_names(lock, &triple).await?;
+        projects.push(Project {
+            triple,
+            instance,
+            apply: ProjectApply {
+                pending_capacity: applied.pending_capacity,
+                database: applied.database,
+                postgres: settings,
+                schemas: applied.schemas,
+                tables: applied.tables,
+                sizing,
+            },
+            source: Source::Saved(apps),
+        });
+    }
+    Ok(projects)
+}
+
 pub(super) async fn apply(
     platform: &Platform,
     lock: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
-    settings: &PostgresSettings,
     drain_bound_seconds: Option<i32>,
-    requested: Option<(HostSizing, &[ProjectRelease<'_>])>,
+    capacity: HostCapacity,
+    projects: Vec<Project<'_>>,
 ) -> anyhow::Result<()> {
-    let (sizing, releases) = match requested {
-        Some(requested) => requested,
-        None => (
-            HostSizing::deployed(env_sql_effects::host_capacity(lock, org, env).await?),
-            &[][..],
-        ),
-    };
-    for project in read_projects(lock, org, env, settings, sizing).await? {
-        let connection;
-        let fresh_release;
-        let release = if let Some(existing) = releases.iter().find(|r| r.triple == &project.triple)
-        {
-            existing
-        } else {
-            connection = connection_for(
-                &project.triple,
-                &project.instance,
-                &platform.cluster.namespace,
-            );
-            fresh_release =
-                ProjectRelease::new(platform, &project.triple, &connection, sizing.requested)?;
-            &fresh_release
-        };
-        apply_project(
-            release,
-            lock,
-            &project.instance,
-            project.apply,
-            project.apps.iter(),
-            None,
-        )
-        .await
-        .with_context(|| format!("refresh project {}", project.triple))?;
+    for Project {
+        triple,
+        instance,
+        apply,
+        source,
+    } in projects
+    {
+        let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
+        let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
+        match source {
+            Source::Selected(document, app) => {
+                apply_project(
+                    &release,
+                    lock,
+                    &instance,
+                    apply,
+                    document.apps.keys(),
+                    Some((document, app)),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "Configure project {} failed. Run env apply again to continue.",
+                        triple.project
+                    )
+                })?;
+            }
+            Source::Saved(apps) => {
+                apply_project(&release, lock, &instance, apply, apps.iter(), None)
+                    .await
+                    .with_context(|| format!("refresh project {triple}"))?;
+            }
+        }
     }
     let (projects, drain_bound_seconds) =
         read_host_projects(lock, org, env, drain_bound_seconds).await?;
-    let values = resources::render_host_values(
-        platform,
-        org,
-        env,
-        &projects,
-        drain_bound_seconds,
-        sizing.requested,
-    )
-    .await?;
+    let values =
+        resources::render_host_values(platform, org, env, &projects, drain_bound_seconds, capacity)
+            .await?;
     super::release::upgrade_host(platform, org, env, &values).await
 }
 
@@ -243,41 +308,6 @@ pub(super) async fn read_host_projects(
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<(Map<String, Value>, i32)> {
     resources::read_host_projects(lock, org, env, None, drain_bound_seconds).await
-}
-
-pub(super) struct RefreshProject<'a> {
-    pub triple: Triple,
-    pub instance: InstanceSuffix,
-    pub apply: ProjectApply<'a>,
-    pub apps: BTreeSet<AppName>,
-}
-
-pub(super) async fn read_projects<'a>(
-    lock: &LifecycleLock,
-    org: &OrgId,
-    env: &EnvName,
-    settings: &'a PostgresSettings,
-    sizing: HostSizing,
-) -> anyhow::Result<Vec<RefreshProject<'a>>> {
-    let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
-    let mut projects = Vec::with_capacity(active.len());
-    for (project, instance, applied) in active {
-        let triple = Triple::new(org.clone(), env.clone(), project);
-        let apps = env_sql_effects::app_names(lock, &triple).await?;
-        projects.push(RefreshProject {
-            triple,
-            instance,
-            apply: ProjectApply {
-                database: applied.database,
-                postgres: settings,
-                schemas: applied.schemas,
-                tables: applied.tables,
-                sizing,
-            },
-            apps,
-        });
-    }
-    Ok(projects)
 }
 
 #[derive(Clone, Copy)]
@@ -306,6 +336,7 @@ impl HostSizing {
 }
 
 pub(super) struct ProjectApply<'a> {
+    pub pending_capacity: Option<HostCapacity>,
     pub database: Database,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
@@ -316,6 +347,7 @@ pub(super) struct ProjectApply<'a> {
 impl ProjectApply<'_> {
     pub(super) fn with_reader_key(self, nats_public_key: String) -> AppliedProjectSettings {
         AppliedProjectSettings {
+            pending_capacity: Some(self.sizing.requested),
             database: self.database,
             postgres: self.postgres.clone(),
             nats_public_key,
@@ -325,7 +357,7 @@ impl ProjectApply<'_> {
     }
 }
 
-pub(super) async fn apply_project<'a>(
+async fn apply_project<'a>(
     release: &ProjectRelease<'_>,
     lock: &LifecycleLock,
     instance: &InstanceSuffix,
@@ -345,6 +377,8 @@ pub(super) async fn apply_project<'a>(
     }
 
     let sizing = project.sizing;
+    // A failed decrease can leave limits below the last successful host capacity.
+    let wait_for_limits = sizing.raises_limits() || project.pending_capacity.is_some();
     let selected = configure.map(|(_, app)| app);
     release.recover(selected).await?;
     release.require_current_runs_finished(selected).await?;
@@ -369,7 +403,7 @@ pub(super) async fn apply_project<'a>(
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
     platform.prepare_database(connection).await?;
     // A restart can close the probe connection while waiting for the new limits.
-    if sizing.raises_limits() {
+    if wait_for_limits {
         release
             .wait_for_limits(&owner)
             .await

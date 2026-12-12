@@ -73,6 +73,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let applied = AppliedProjectSettings {
+            pending_capacity: None,
             database: document.database.clone().unwrap(),
             postgres: old_settings.clone(),
             nats_public_key: reader_key.into(),
@@ -98,18 +99,29 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
 
     let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
     let mut configured = BTreeMap::new();
-    for document in &documents {
-        let triple = document.triple();
-        let (project, apps) =
-            lifecycle::read_project(&lock, document, &triple, &instance, &settings, sizing).await?;
-        let applied = project.with_reader_key(reader_key.into());
+    let selected = lifecycle::reserve_projects(
+        &lock,
+        &documents,
+        &settings,
+        sizing.requested,
+        None,
+        false,
+        false,
+    )
+    .await?;
+    for project in selected {
+        let refresh::Source::Selected(document, _) = project.source else {
+            anyhow::bail!("unexpected unselected project");
+        };
+        let triple = project.triple;
+        let applied = project.apply.with_reader_key(reader_key.into());
         let values = render(
             &triple,
-            &instance,
+            &project.instance,
             &namespace,
             &applied,
             sizing.requested,
-            apps,
+            document.apps.keys(),
         )?;
         let workloads: Vec<_> = document
             .apps
@@ -130,7 +142,10 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     }
 
     let mut refreshed = BTreeMap::new();
-    for project in refresh::read_projects(&lock, org, env, &settings, sizing).await? {
+    for project in refresh::active_projects(&lock, org, env, &settings, sizing).await? {
+        let refresh::Source::Saved(apps) = project.source else {
+            anyhow::bail!("unexpected selection during refresh");
+        };
         let applied = project.apply.with_reader_key(reader_key.into());
         let values = render(
             &project.triple,
@@ -138,12 +153,42 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
             &namespace,
             &applied,
             sizing.requested,
-            project.apps.iter(),
+            apps.iter(),
         )?;
         refreshed.insert(project.triple.project, values);
     }
-    lock.release().await;
     assert_eq!(refreshed, configured);
+
+    let selected = &documents[1..];
+    let deployed = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
+    let ordinary =
+        lifecycle::reserve_projects(&lock, selected, &settings, deployed, None, false, false)
+            .await?;
+    assert!(matches!(ordinary.as_slice(), [project] if project.triple == selected[0].triple()));
+
+    let requested = HostCapacity {
+        guest_pool_size: deployed.guest_pool_size + 1,
+        ..deployed
+    };
+    let resized =
+        lifecycle::reserve_projects(&lock, selected, &settings, requested, None, false, false)
+            .await?;
+    assert_eq!(
+        resized
+            .iter()
+            .map(|p| &p.triple.project)
+            .collect::<Vec<_>>(),
+        documents
+            .iter()
+            .rev()
+            .map(|d| &d.settings.project)
+            .collect::<Vec<_>>()
+    );
+    for project in resized {
+        assert_eq!(project.apply.sizing.deployed, deployed);
+        assert_eq!(project.apply.sizing.requested, requested);
+    }
+    lock.release().await;
     Ok(())
 }
 
@@ -183,6 +228,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
                      {"name": "support", "database": database, "apps": {"support": {}}}]
     }))?;
     let applied = AppliedProjectSettings {
+        pending_capacity: None,
         database: serde_json::from_value(database)?,
         postgres: PostgresSettings {
             image: "registry.example/postgres:current".into(),
@@ -464,6 +510,7 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
     let apps: [AppName; 1] = ["billing".parse()?];
     for instances in [1, 2] {
         let applied = AppliedProjectSettings {
+            pending_capacity: None,
             database: serde_json::from_value(
                 json!({"instances": instances, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
             )?,
@@ -525,6 +572,7 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
     let instance = "abcd1234".parse()?;
     let app = triple.project.as_str().parse()?;
     let applied = AppliedProjectSettings {
+        pending_capacity: None,
         database: serde_json::from_value(
             json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
         )?,

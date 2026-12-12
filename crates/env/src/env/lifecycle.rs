@@ -2,15 +2,14 @@
 use super::{
     Platform,
     document::{EnvDocument, EnvFile},
-    refresh::{self, HostSizing, ProjectApply},
-    release::ProjectRelease,
+    refresh::{self, HostSizing, ProjectApply, SavedProject},
 };
-use crate::env_sql_effects;
 use crate::registry::{configuration, lifecycle_lock::LifecycleLock};
+use crate::{env_sql_effects, platform_env::HostCapacity};
 use anyhow::{Context as _, ensure};
 use serde_json::{Value, json};
 use wamn_kubernetes::deployment_components::PostgresSettings;
-use wamn_postgres::database::{ConnectionConfig, connection_for};
+use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::{
     AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix, name,
@@ -38,12 +37,8 @@ pub(super) async fn configure(
         .first()
         .context("environment has no selected projects")?;
     let (org, env) = (&first.settings.org, &first.settings.env);
-    let sizing = HostSizing {
-        requested,
-        deployed: env_sql_effects::host_capacity(lock, org, env).await?,
-    };
-    validate_project_sizing(lock, org, env, &projects, sizing).await?;
-    let reserved = env_sql_effects::reserve(lock, &projects, prod, disposable).await?;
+    let affected =
+        reserve_projects(lock, &projects, &settings, requested, app, prod, disposable).await?;
     refresh::configure_broker(platform, lock, org, env).await?;
     if projects.iter().any(|project| {
         project
@@ -53,36 +48,14 @@ pub(super) async fn configure(
     }) {
         crate::platform_env::backup_fields(&settings)?;
     }
-    let targets: Vec<_> = projects
-        .iter()
-        .zip(reserved)
-        .map(|(project, instance)| {
-            let triple = project.triple();
-            let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
-            (triple, instance, connection)
-        })
-        .collect();
-    let mut releases = Vec::with_capacity(targets.len());
-    for (project, (triple, instance, connection)) in projects.iter().zip(&targets) {
-        let release = ProjectRelease::new(platform, triple, connection, sizing.requested)?;
-        configure_project(&release, project, app, instance, &settings, lock, sizing)
-            .await
-            .with_context(|| {
-                format!(
-                    "Configure project {} failed. Run env apply again to continue.",
-                    project.settings.project
-                )
-            })?;
-        releases.push(release);
-    }
     refresh::apply(
         platform,
         lock,
         org,
         env,
-        &settings,
         Some(drain_bound_seconds),
-        Some((sizing, &releases)),
+        requested,
+        affected,
     )
     .await?;
 
@@ -99,6 +72,7 @@ pub(super) async fn configure(
             .await
             .context("remove connection pins after project configuration")?;
     }
+    configuration::finish_project_applies(&mut transaction, org, env, requested).await?;
     configuration::write_env(
         &mut transaction,
         org,
@@ -106,7 +80,7 @@ pub(super) async fn configure(
         readiness_budget_seconds,
         drain_bound_seconds,
         revocation_seconds,
-        sizing.requested,
+        requested,
     )
     .await
     .context("save the applied environment settings")?;
@@ -116,15 +90,47 @@ pub(super) async fn configure(
         .context("commit the environment configuration")
 }
 
+pub(super) async fn reserve_projects<'a>(
+    lock: &LifecycleLock,
+    projects: &'a [EnvDocument],
+    settings: &'a PostgresSettings,
+    requested: HostCapacity,
+    app: Option<&'a AppName>,
+    prod: bool,
+    disposable: bool,
+) -> anyhow::Result<Vec<refresh::Project<'a>>> {
+    let first = projects
+        .first()
+        .context("environment has no selected projects")?;
+    let (org, env) = (&first.settings.org, &first.settings.env);
+    let sizing = HostSizing {
+        requested,
+        deployed: env_sql_effects::host_capacity(lock, org, env).await?,
+    };
+    let unselected = validate_project_sizing(lock, org, env, projects, sizing).await?;
+    let reserved = env_sql_effects::reserve(lock, projects, prod, disposable).await?;
+    let selected = projects
+        .iter()
+        .zip(reserved)
+        .map(|(document, instance)| (document, instance, app));
+    refresh::read_projects(lock, org, env, settings, sizing, selected, unselected).await
+}
+
 pub(super) async fn validate_project_sizing(
     lock: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
     selected: &[EnvDocument],
     sizing: HostSizing,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<SavedProject>> {
+    let selected_project =
+        |project: &ProjectId| selected.iter().any(|doc| &doc.settings.project == project);
+    let mut applied = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    applied.retain(|(project, _, settings)| {
+        !selected_project(project) && (sizing.changed() || settings.pending_capacity.is_some())
+    });
     if !sizing.changed() {
-        return Ok(());
+        return Ok(applied);
     }
     let check = |project: &ProjectId, memory: &str| {
         crate::platform_env::require_guest_capacity(project, memory, sizing.requested)
@@ -136,42 +142,17 @@ pub(super) async fn validate_project_sizing(
             .context("project database sizing is absent")?;
         check(&document.settings.project, &database.memory)?;
     }
-    let selected =
-        |project: &ProjectId| selected.iter().any(|doc| &doc.settings.project == project);
     let (hosted, _) = env_sql_effects::host_projects(lock, org, env, None, None).await?;
-    let applied = configuration::active_applied(&mut *lock.client().await, org, env).await?;
-    for project in hosted.iter().filter(|project| !selected(project)) {
+    for project in hosted.iter().filter(|project| !selected_project(project)) {
         ensure!(
             applied.iter().any(|(sized, _, _)| sized == project),
             "project {org}/{env}/{project} has no saved database sizing. Include the project and its database sizing in env apply."
         );
     }
-    for (project, _, applied) in applied.iter().filter(|(project, _, _)| !selected(project)) {
+    for (project, _, applied) in &applied {
         check(project, &applied.database.memory)?;
     }
-    Ok(())
-}
-
-async fn configure_project(
-    release: &ProjectRelease<'_>,
-    document: &EnvDocument,
-    app: Option<&AppName>,
-    instance: &InstanceSuffix,
-    settings: &PostgresSettings,
-    lock: &LifecycleLock,
-    sizing: HostSizing,
-) -> anyhow::Result<()> {
-    let (project, apps) =
-        read_project(lock, document, release.triple, instance, settings, sizing).await?;
-    refresh::apply_project(
-        release,
-        lock,
-        instance,
-        project,
-        apps,
-        Some((document, app)),
-    )
-    .await
+    Ok(applied)
 }
 
 pub(super) async fn read_project<'a>(
@@ -181,29 +162,24 @@ pub(super) async fn read_project<'a>(
     instance: &InstanceSuffix,
     settings: &'a PostgresSettings,
     sizing: HostSizing,
-) -> anyhow::Result<(
-    ProjectApply<'a>,
-    impl Iterator<Item = &'a AppName> + use<'a>,
-)> {
-    let (schemas, tables) = env_sql_effects::read_project_applied(lock, triple)
+) -> anyhow::Result<ProjectApply<'a>> {
+    let (schemas, tables, pending_capacity) = env_sql_effects::read_project_applied(lock, triple)
         .await?
         .filter(|(recorded, _)| recorded == instance)
-        .map_or((Vec::new(), Some(Vec::new())), |(_, applied)| {
-            (applied.schemas, applied.tables)
+        .map_or((Vec::new(), Some(Vec::new()), None), |(_, applied)| {
+            (applied.schemas, applied.tables, applied.pending_capacity)
         });
-    Ok((
-        ProjectApply {
-            database: document
-                .database
-                .clone()
-                .context("project database sizing is absent")?,
-            postgres: settings,
-            schemas,
-            tables,
-            sizing,
-        },
-        document.apps.keys(),
-    ))
+    Ok(ProjectApply {
+        pending_capacity,
+        database: document
+            .database
+            .clone()
+            .context("project database sizing is absent")?,
+        postgres: settings,
+        schemas,
+        tables,
+        sizing,
+    })
 }
 
 pub(super) async fn save_project_configuration(
