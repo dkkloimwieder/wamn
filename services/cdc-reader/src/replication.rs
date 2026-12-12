@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use pg_walstream::{
-    CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream,
+    CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream, Lsn,
     RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData,
     SharedLsnFeedback, StreamingMode,
 };
@@ -30,12 +30,11 @@ const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLICATION_WAIT_LIMIT: Duration = Duration::from_secs(120);
 
-/// A verified connection and progress shared by one reader's sessions.
+/// A verified connection shared by one reader's sessions.
 pub struct ReplicationSource {
     options: PgConnectOptions,
     replication_url: String,
     name: String,
-    last_advance: Mutex<Instant>,
 }
 
 impl fmt::Debug for ReplicationSource {
@@ -79,7 +78,6 @@ impl ReplicationSource {
             options,
             replication_url: input.into(),
             name,
-            last_advance: Mutex::new(Instant::now()),
         })
     }
 
@@ -95,8 +93,9 @@ impl ReplicationSource {
     pub fn start_monitor(self: &Arc<Self>, token: CancellationToken) {
         let source = Arc::clone(self);
         tokio::spawn(async move {
+            let mut last_advance = None;
             loop {
-                if let Err(error) = poll_retention(&source).await {
+                if let Err(error) = poll_retention(&source, &mut last_advance).await {
                     tracing::warn!(
                         target: "wamn::event_reader",
                         { "slot" = %source.name, error = %error },
@@ -109,13 +108,6 @@ impl ReplicationSource {
                 }
             }
         });
-    }
-
-    fn mark_advance(&self) {
-        *self
-            .last_advance
-            .lock()
-            .expect("CDC progress lock poisoned") = Instant::now();
     }
 
     /// Open a session on the existing publication and replication position.
@@ -443,9 +435,6 @@ impl ReplicationInput for ReplicationSession<'_> {
     }
 
     fn confirm(&mut self, position: u64) {
-        if position > self.confirmed_position() {
-            self.source.mark_advance();
-        }
         self.feedback.update_flushed_lsn(position);
         self.feedback.update_applied_lsn(position);
     }
@@ -745,7 +734,6 @@ async fn open_session(
         .map_err(session_failure)?;
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
-    source.mark_advance();
     let (sender, events) = mpsc::channel(1);
     let disconnected = CancellationToken::new();
     let disconnected_guard = disconnected.clone().drop_guard();
@@ -880,13 +868,27 @@ fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> Retention
     }
 }
 
+// Only PostgreSQL can report which feedback reached the replication slot.
+fn confirmation_age(last_advance: &mut Option<(Lsn, Instant)>, confirmed: Lsn) -> Duration {
+    if let Some((previous, when)) = *last_advance
+        && confirmed <= previous
+    {
+        return when.elapsed();
+    }
+    *last_advance = Some((confirmed, Instant::now()));
+    Duration::ZERO
+}
+
 /// Poll WAL retention over a query connection and emit its health and progress.
-async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
+async fn poll_retention(
+    source: &ReplicationSource,
+    last_advance: &mut Option<(Lsn, Instant)>,
+) -> anyhow::Result<()> {
     let lookup = async {
         let mut client = source.connect().await.context("slot-monitor connect")?;
         sqlx::query(
             "SELECT wal_status::text, safe_wal_size, \
-                 (pg_current_wal_lsn() - restart_lsn)::bigint \
+                 (pg_current_wal_lsn() - restart_lsn)::bigint, confirmed_flush_lsn::text \
                  FROM pg_replication_slots WHERE slot_name = $1",
         )
         .bind(&source.name)
@@ -897,12 +899,6 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let row = tokio::time::timeout(QUERY_TIMEOUT, lookup)
         .await
         .context("WAL retention poll timed out")??;
-    let confirmed_lsn_age_seconds = source
-        .last_advance
-        .lock()
-        .expect("CDC progress lock poisoned")
-        .elapsed()
-        .as_secs();
     // Reader startup owns the single report for a missing or lost position.
     let Some(row) = row else {
         return Ok(());
@@ -910,6 +906,11 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let wal_status: Option<String> = row.get(0);
     let safe_wal_size: Option<i64> = row.get(1);
     let lag_bytes: Option<i64> = row.get(2);
+    let confirmed_lsn_age_seconds = row
+        .get::<Option<&str>, _>(3)
+        .map(str::parse::<Lsn>)
+        .transpose()?
+        .map(|lsn| confirmation_age(last_advance, lsn).as_secs());
     let status = wal_status.as_deref().unwrap_or("unknown");
     match classify_retention(status, safe_wal_size) {
         RetentionHealth::Healthy => tracing::info!(
@@ -952,6 +953,27 @@ fn replication_url(input: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmation_age_survives_reopens_until_postgres_advances() {
+        let mut last_advance = None;
+        assert_eq!(confirmation_age(&mut last_advance, Lsn(10)), Duration::ZERO);
+        tokio::time::advance(Duration::from_hours(1)).await;
+        assert_eq!(
+            confirmation_age(&mut last_advance, Lsn(10)),
+            Duration::from_hours(1)
+        );
+        assert_eq!(
+            confirmation_age(&mut last_advance, Lsn(9)),
+            Duration::from_hours(1)
+        );
+        assert_eq!(confirmation_age(&mut last_advance, Lsn(11)), Duration::ZERO);
+        tokio::time::advance(RETENTION_POLL_INTERVAL).await;
+        assert_eq!(
+            confirmation_age(&mut last_advance, Lsn(11)),
+            RETENTION_POLL_INTERVAL
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_slot_query_does_not_repeat_an_earlier_absence() {

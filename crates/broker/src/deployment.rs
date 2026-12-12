@@ -34,17 +34,7 @@ pub async fn provision(
         let Some(source) = streams::lookup(&broker, &config.name).await? else {
             return Ok::<_, anyhow::Error>(false);
         };
-        let current = &source.cached_info().config;
-        if let Some(upgraded) = source_upgrade(current, &config) {
-            streams::validate(&config, &upgraded)?;
-            let updated = broker
-                .update_stream(upgraded)
-                .await
-                .context("update CDC source stream")?;
-            streams::validate(&config, &updated.config)?;
-        } else {
-            streams::validate(&config, current)?;
-        }
+        apply_source_config(&broker, &source.cached_info().config, &config).await?;
         Ok(true)
     })
     .await
@@ -82,17 +72,38 @@ pub async fn provision(
     let broker = async_nats::jetstream::new(client);
     // Keep each connection open until the request returns so the member keeps the
     // account in memory with JetStream enabled.
-    let source = timeout_at(deadline, broker.get_or_create_stream(&config))
-        .await
-        .with_context(|| {
-            format!(
-                "NATS deadline elapsed provisioning source stream {}",
-                config.name
-            )
-        })?
-        .with_context(|| format!("provision source stream {}", config.name))?;
-    drop(clients);
-    streams::validate(&config, &source.cached_info().config)
+    timeout_at(deadline, async {
+        let source = broker
+            .get_or_create_stream(&config)
+            .await
+            .with_context(|| format!("provision source stream {}", config.name))?;
+        apply_source_config(&broker, &source.cached_info().config, &config).await
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "NATS deadline elapsed provisioning source stream {}",
+            config.name
+        )
+    })?
+}
+
+async fn apply_source_config(
+    broker: &async_nats::jetstream::Context,
+    current: &Config,
+    expected: &Config,
+) -> anyhow::Result<()> {
+    if let Some(upgraded) = source_upgrade(current, expected) {
+        streams::validate(expected, &upgraded)?;
+        let updated = broker
+            .update_stream(upgraded)
+            .await
+            .context("update CDC source stream")?;
+        streams::validate(expected, &updated.config)?;
+    } else {
+        streams::validate(expected, current)?;
+    }
+    Ok(())
 }
 
 fn source_upgrade(current: &Config, expected: &Config) -> Option<Config> {
