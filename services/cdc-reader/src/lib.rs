@@ -4,14 +4,14 @@ pub mod readiness;
 pub mod replication;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use wamn_broker::publisher::JetStreamPublisher;
 use wamn_event::reader::{ReaderConfig, SessionFate, drain};
 
-use crate::{readiness::SessionReadiness, replication::ReplicationSource};
+use crate::replication::ReplicationSource;
 
 const CAPTURE_GAP_EVENT: &str = "CDC_CAPTURE_GAP";
 
@@ -22,6 +22,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(10);
 #[derive(Debug, Default)]
 pub struct Reader {
     gap_reported: bool,
+    processing_failed: bool,
     last_failure: Option<StartFailure>,
 }
 
@@ -82,18 +83,14 @@ impl Reader {
         }
     }
 
-    /// Run capture until shutdown or a fatal processing failure.
-    ///
-    /// # Errors
-    ///
-    /// Return a fatal processing failure to the process supervisor.
+    /// Run capture until shutdown. Retry failed sessions from the confirmed position.
     pub async fn run(
         &mut self,
         source: &Arc<ReplicationSource>,
         config: &ReaderConfig,
         publisher: &JetStreamPublisher,
         token: &CancellationToken,
-        session_open: &AtomicBool,
+        ready: &AtomicBool,
     ) -> anyhow::Result<()> {
         let monitor = token.child_token();
         source.start_monitor(monitor.clone());
@@ -103,11 +100,10 @@ impl Reader {
             let Some(mut session) = start else {
                 return Ok(());
             };
-            let result = self
-                .capture(&mut session, config, publisher, token, session_open)
+            let disconnected = session.disconnected();
+            self.capture(&mut session, config, publisher, token, ready, disconnected)
                 .await;
             session.shutdown().await;
-            result?;
             tokio::select! {
                 () = token.cancelled() => return Ok(()),
                 () = tokio::time::sleep(RETRY_DELAY) => {}
@@ -117,64 +113,57 @@ impl Reader {
 
     async fn capture(
         &mut self,
-        session: &mut replication::ReplicationSession<'_>,
+        session: &mut impl wamn_event::reader::ReplicationInput,
         config: &ReaderConfig,
-        publisher: &JetStreamPublisher,
+        publisher: &impl wamn_event::reader::EventPublisher,
         token: &CancellationToken,
-        session_open: &AtomicBool,
-    ) -> anyhow::Result<()> {
-        let _readiness = SessionReadiness(session_open);
-        let disconnected = session.disconnected();
+        ready: &AtomicBool,
+        disconnected: CancellationToken,
+    ) {
+        let _readiness = readiness::open_session(ready, !self.processing_failed);
         self.last_failure = None;
         self.gap_reported = false;
-        session_open.store(true, Ordering::Relaxed);
         let stopping = || token.is_cancelled();
-        let run = drain(session, config, publisher, &stopping, token.cancelled());
+        let run = drain(
+            session,
+            config,
+            publisher,
+            ready,
+            &stopping,
+            token.cancelled(),
+        );
         let outcome = tokio::select! {
             biased;
             () = disconnected.cancelled() => None,
             outcome = run => Some(outcome),
         };
+        if outcome.as_ref().is_some_and(|outcome| outcome.commits > 0) {
+            self.processing_failed = false;
+        }
         let fate = match outcome {
             Some(outcome) => match outcome.result {
                 Ok(()) => {
                     tracing::info!(commits = outcome.commits, "CDC reader shutdown");
-                    return Ok(());
-                }
-                Err(error) if error.fate == SessionFate::Fatal => {
-                    return Err(error.source.context("drain"));
+                    return;
                 }
                 Err(error) => error.fate,
             },
-            None if token.is_cancelled() => return Ok(()),
+            None if token.is_cancelled() => return,
             None => SessionFate::Reopen,
         };
         match fate {
+            SessionFate::Fatal if !self.processing_failed => {
+                self.processing_failed = true;
+                tracing::error!(target: "wamn::event_reader", event = "CDC_PROCESSING_FAILED",
+                    "CDC processing stopped. The reader will retry from the confirmed position.");
+            }
             SessionFate::CaptureGap => self.report(StartFailure::CaptureGap),
             SessionFate::Reopen => {
                 tracing::warn!(target: "wamn::event_reader", "CDC reader will reopen from the PostgreSQL position");
             }
             _ => {}
         }
-        Ok(())
     }
-}
-
-/// Run capture until shutdown or a fatal processing failure.
-///
-/// # Errors
-///
-/// Return a fatal processing failure to the process supervisor.
-pub async fn run(
-    source: &Arc<ReplicationSource>,
-    config: &ReaderConfig,
-    publisher: &JetStreamPublisher,
-    token: &CancellationToken,
-    session_open: &AtomicBool,
-) -> anyhow::Result<()> {
-    Reader::default()
-        .run(source, config, publisher, token, session_open)
-        .await
 }
 
 async fn open(
@@ -199,7 +188,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_start_reports_once_and_retries_until_recovery() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tracing_subscriber::layer::SubscriberExt as _;
 
         struct Reports {

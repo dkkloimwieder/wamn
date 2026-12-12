@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry};
 use std::fmt;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,6 +23,9 @@ pub const CDC_PUBLISH: &str = "insert, update, delete";
 
 /// How long JetStream retains CDC message IDs for deduplication.
 pub const CDC_DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
+
+/// Maximum time without an ordered acknowledgement while publishes are pending.
+pub const PUBLISH_WAIT: Duration = Duration::from_secs(300);
 
 /// The event target and publish stall threshold for one reader.
 #[derive(Debug)]
@@ -148,6 +152,9 @@ pub struct Published {
 pub trait EventPublisher: Sync {
     fn payload_limit(&self, id: &str) -> usize;
     fn is_payload_error(&self, error: &anyhow::Error) -> bool;
+    fn is_capacity_error(&self, _: &anyhow::Error) -> bool {
+        false
+    }
     fn publish(
         &self,
         subject: &str,
@@ -233,6 +240,7 @@ pub async fn drain(
     input: &mut impl ReplicationInput,
     args: &ReaderConfig,
     publisher: &impl EventPublisher,
+    ready: &AtomicBool,
     is_stopping: &impl Fn() -> bool,
     wait_for_stop: impl Future<Output = ()>,
 ) -> DrainOutcome {
@@ -241,6 +249,7 @@ pub async fn drain(
         input,
         args,
         publisher,
+        ready,
         is_stopping,
         wait_for_stop,
         &mut summary,
@@ -264,6 +273,7 @@ async fn drain_frames<I: ReplicationInput>(
     input: &mut I,
     args: &ReaderConfig,
     publisher: &impl EventPublisher,
+    ready: &AtomicBool,
     is_stopping: &impl Fn() -> bool,
     wait_for_stop: impl Future<Output = ()>,
     summary: &mut DrainSummary,
@@ -279,6 +289,8 @@ async fn drain_frames<I: ReplicationInput>(
     let mut pending = FuturesOrdered::new();
     let mut commits = Commits::default();
     let mut shutdown_deadline = None;
+    let mut publish_deadline = None;
+    let needs_commit = !ready.load(Ordering::Relaxed);
     loop {
         if shutdown_deadline.is_none() && is_stopping() {
             shutdown_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_ACK_WAIT);
@@ -302,11 +314,20 @@ async fn drain_frames<I: ReplicationInput>(
                 continue;
             }
             () = wait_for_deadline(shutdown_deadline) => return Ok(()),
+            () = wait_for_deadline(publish_deadline) => {
+                ready.store(false, Ordering::Relaxed);
+                publish_deadline = None;
+                continue;
+            }
             Some(reply) = pending.next(), if !pending.is_empty() => {
                 let ack: Published = reply?;
+                if publish_deadline.is_none() && (!needs_commit || summary.commits > 0) {
+                    ready.store(true, Ordering::Relaxed);
+                }
+                publish_deadline = (!pending.is_empty()).then(|| tokio::time::Instant::now() + PUBLISH_WAIT);
                 summary.published += 1;
                 summary.deduped += u64::from(ack.duplicate);
-                commits.confirm(input, summary);
+                commits.confirm(input, summary, ready);
                 continue;
             }
             frame = wait_for("read replication frame", input.next_frame()),
@@ -375,7 +396,7 @@ async fn drain_frames<I: ReplicationInput>(
                     transaction,
                     summary.published + pending.len() as u64,
                 );
-                commits.confirm(input, summary);
+                commits.confirm(input, summary, ready);
                 continue;
             }
             ReplicationFrame::Message {
@@ -506,6 +527,9 @@ async fn drain_frames<I: ReplicationInput>(
                         ),
                     )
                     .await??;
+                }
+                if pending.is_empty() {
+                    publish_deadline = Some(tokio::time::Instant::now() + PUBLISH_WAIT);
                 }
                 pending.push_back(publish_event(publisher, message, args.stall_threshold));
             }
@@ -770,7 +794,12 @@ impl Commits {
             });
         }
     }
-    fn confirm(&mut self, input: &mut impl ReplicationInput, summary: &mut DrainSummary) {
+    fn confirm(
+        &mut self,
+        input: &mut impl ReplicationInput,
+        summary: &mut DrainSummary,
+        ready: &AtomicBool,
+    ) {
         while self
             .pending
             .front()
@@ -782,6 +811,9 @@ impl Commits {
             let has_exclusions = !commit.excluded.is_empty();
             merge_relation_counts(&mut summary.excluded_by_relation, commit.excluded);
             input.confirm(commit.end_lsn);
+            if summary.commits == 0 {
+                ready.store(true, Ordering::Relaxed);
+            }
             summary.commits += commit.count;
             if has_exclusions {
                 tracing::info!(
@@ -818,7 +850,13 @@ async fn publish_event(
             Ok(Err(error)) => error,
             Err(error) => error.into(),
         };
-        stall.report(&message.subject, &message.id, &error, threshold);
+        stall.report(
+            &message.subject,
+            &message.id,
+            &error,
+            threshold,
+            publisher.is_capacity_error(&error),
+        );
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(30));
     }
@@ -832,15 +870,34 @@ struct PublishStall {
 }
 
 impl PublishStall {
-    fn report(&mut self, subject: &str, id: &str, error: &anyhow::Error, threshold: Duration) {
+    fn report(
+        &mut self,
+        subject: &str,
+        id: &str,
+        error: &anyhow::Error,
+        threshold: Duration,
+        capacity: bool,
+    ) {
         self.retries += 1;
         let elapsed = self
             .first_failure
             .get_or_insert_with(tokio::time::Instant::now)
             .elapsed();
         if !self.reported {
-            report_retry(subject, id, error, self.retries, elapsed, threshold);
             self.reported = elapsed >= threshold;
+            if !capacity {
+                report_retry(subject, id, error, self.retries, elapsed, threshold);
+            } else if self.reported {
+                tracing::warn!(
+                    target: "wamn::event_reader",
+                    event = "CDC_PUBLISH_STALLED",
+                    subject,
+                    id,
+                    publish_retries = self.retries,
+                    publish_stall_seconds = elapsed.as_secs(),
+                    "Waiting for JetStream capacity. The reader holds the replication position."
+                );
+            }
         }
     }
 
@@ -903,7 +960,7 @@ fn report_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::{poll_fn, ready};
+    use std::future::{pending, poll_fn, ready};
     use std::pin::{Pin, pin};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -986,22 +1043,6 @@ mod tests {
         fn confirm(&mut self, position: u64) {
             self.confirmed.store(position, Relaxed);
         }
-    }
-
-    async fn drain(
-        input: &mut impl ReplicationInput,
-        config: &ReaderConfig,
-        publisher: &impl EventPublisher,
-        is_stopping: &impl Fn() -> bool,
-    ) -> DrainOutcome {
-        super::drain(
-            input,
-            config,
-            publisher,
-            is_stopping,
-            std::future::pending(),
-        )
-        .await
     }
 
     #[derive(Default)]
@@ -1128,7 +1169,15 @@ mod tests {
             ..Default::default()
         };
         let config = reader_config();
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
+            &mut input,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            pending()
+        ));
         assert!(futures_util::poll!(&mut reader).is_pending());
         assert_eq!(*publisher.completed.lock().unwrap(), [1, 3]);
         assert_eq!(confirmed.load(Relaxed), 1);
@@ -1151,7 +1200,15 @@ mod tests {
             ..Default::default()
         };
         let config = reader_config();
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
+            &mut input,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            pending()
+        ));
         assert!(futures_util::poll!(&mut reader).is_pending());
         assert_eq!(*publisher.completed.lock().unwrap(), [1, 3]);
         assert_eq!(confirmed.load(Relaxed), 42);
@@ -1178,7 +1235,15 @@ mod tests {
             ..Default::default()
         };
         let config = reader_config();
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
+            &mut input,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            pending()
+        ));
         assert!(futures_util::poll!(&mut reader).is_pending());
         tokio::time::advance(IO_LIMIT).await;
         assert!(futures_util::poll!(&mut reader).is_pending());
@@ -1208,7 +1273,15 @@ mod tests {
             ..Publisher::default()
         };
 
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
+            &mut input,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            pending()
+        ));
         let mut context = Context::from_waker(Waker::noop());
         assert!(reader.as_mut().poll(&mut context).is_pending());
         assert_eq!(publisher.sent.lock().unwrap().len(), MAX_IN_FLIGHT);
@@ -1238,12 +1311,16 @@ mod tests {
         };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let config = reader_config();
-        let mut reader = pin!(super::drain(
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
             &mut input,
             &config,
             &publisher,
+            &ready,
             &|| false,
-            async { stopped.await.unwrap() },
+            async {
+                stopped.await.unwrap();
+            }
         ));
         let mut context = Context::from_waker(Waker::noop());
         assert!(reader.as_mut().poll(&mut context).is_pending());
@@ -1278,7 +1355,14 @@ mod tests {
         };
         let outcome = tokio::time::timeout(
             SHUTDOWN_ACK_WAIT + Duration::from_secs(1),
-            drain(&mut input, &reader_config(), &publisher, &|| false),
+            drain(
+                &mut input,
+                &reader_config(),
+                &publisher,
+                &AtomicBool::new(true),
+                &|| false,
+                pending(),
+            ),
         )
         .await
         .unwrap();
@@ -1296,7 +1380,15 @@ mod tests {
             late_frame: None,
         };
         let publisher = Publisher::default();
-        let outcome = drain(&mut input, &reader_config(), &publisher, &|| false).await;
+        let outcome = drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &AtomicBool::new(true),
+            &|| false,
+            pending(),
+        )
+        .await;
         assert_eq!(outcome.result.unwrap_err().fate, SessionFate::Reopen);
         assert_eq!(publisher.sent.lock().unwrap().len(), 1);
         assert_eq!(confirmed.load(Relaxed), 1);
@@ -1319,9 +1411,14 @@ mod tests {
                 hold_open: false,
                 late_frame: None,
             };
-            let outcome = drain(&mut input, &reader_config(), &Publisher::default(), &|| {
-                false
-            })
+            let outcome = drain(
+                &mut input,
+                &reader_config(),
+                &Publisher::default(),
+                &AtomicBool::new(true),
+                &|| false,
+                pending(),
+            )
             .await;
             assert_eq!(outcome.result.unwrap_err().fate, fate);
             assert_eq!(confirmed.load(Relaxed), 1);
@@ -1347,7 +1444,15 @@ mod tests {
         let config = reader_config();
         let publisher = Publisher::default();
 
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
+            &mut input,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            pending()
+        ));
         let mut context = Context::from_waker(Waker::noop());
         let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
             panic!("a mismatched commit must end the session");
@@ -1382,7 +1487,15 @@ mod tests {
         let config = reader_config();
         let publisher = Publisher::default();
 
-        let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+        let ready = AtomicBool::new(true);
+        let mut reader = pin!(drain(
+            &mut input,
+            &config,
+            &publisher,
+            &ready,
+            &|| false,
+            pending()
+        ));
         let mut context = Context::from_waker(Waker::noop());
         let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
             panic!("the reader must finish");
@@ -1539,7 +1652,15 @@ mod tests {
                 ..Publisher::default()
             };
 
-            let mut reader = pin!(drain(&mut input, &config, &publisher, &|| false));
+            let ready = AtomicBool::new(true);
+            let mut reader = pin!(drain(
+                &mut input,
+                &config,
+                &publisher,
+                &ready,
+                &|| false,
+                pending()
+            ));
             let mut context = Context::from_waker(Waker::noop());
             let Poll::Ready(outcome) = reader.as_mut().poll(&mut context) else {
                 panic!("a payload refusal must stop the reader");

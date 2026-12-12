@@ -34,7 +34,11 @@ impl EventPublisher for JetStreamPublisher {
             source
                 .downcast_ref::<PublishError>()
                 .is_some_and(|error| error.kind() == PublishErrorKind::MaxPayloadExceeded)
-        }) || has_error_code(error, jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
+        }) || error_code(error) == Some(jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM)
+    }
+
+    fn is_capacity_error(&self, error: &anyhow::Error) -> bool {
+        capacity_refusal(error)
     }
 
     async fn publish(&self, subject: &str, id: &str, payload: &Bytes) -> anyhow::Result<Published> {
@@ -53,12 +57,24 @@ impl EventPublisher for JetStreamPublisher {
     }
 }
 
-fn has_error_code(error: &anyhow::Error, code: jetstream::ErrorCode) -> bool {
-    error.chain().any(|source| {
+fn error_code(error: &anyhow::Error) -> Option<jetstream::ErrorCode> {
+    error.chain().find_map(|source| {
         source
             .downcast_ref::<jetstream::Error>()
-            .is_some_and(|error| error.error_code() == code)
+            .map(jetstream::Error::error_code)
     })
+}
+
+fn capacity_refusal(error: &anyhow::Error) -> bool {
+    matches!(
+        error_code(error),
+        Some(
+            jetstream::ErrorCode::STREAM_STORE_FAILED
+                | jetstream::ErrorCode::STREAM_LIMITS
+                | jetstream::ErrorCode::STORAGE_RESOURCES_EXCEEDED
+                | jetstream::ErrorCode::ACCOUNT_RESOURCES_EXCEEDED
+        )
+    )
 }
 
 // HPUB counts the protocol header block as part of max_payload.
@@ -71,6 +87,26 @@ fn header_size(id: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_capacity_and_oversized_payloads_have_different_dispositions() {
+        for (code, wait) in [
+            (jetstream::ErrorCode::STREAM_STORE_FAILED, true),
+            (jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM, false),
+        ] {
+            let refusal: jetstream::Error = serde_json::from_value(serde_json::json!({
+                "code": 503, "err_code": code
+            }))
+            .unwrap();
+            let error = PublishError::with_source(PublishErrorKind::Other, refusal);
+            assert_eq!(
+                capacity_refusal(&anyhow::Error::new(error).context("ack")),
+                wait
+            );
+        }
+    }
+
     #[test]
     fn payload_budget_reserves_only_the_message_id_header() {
         assert_eq!(

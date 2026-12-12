@@ -72,7 +72,7 @@ pub fn event_consumer_config(
 /// add their own `_nats.*` keys), `description`, `template_owner`, and
 /// `placement`. It does not own the NATS 2.11 and 2.12 fields either:
 /// `pause_until`, `subject_delete_marker_ttl`,
-/// `allow_message_schedules`, `allow_atomic_publish`, `allow_message_ttl` and
+/// `allow_message_schedules`, `allow_message_ttl` and
 /// `allow_message_counter`. The declaration never sets them. The destructure
 /// names every field, so a new upstream field needs a decision here before the
 /// crate builds.
@@ -114,7 +114,7 @@ pub fn stream_config_matches(expected: &stream::Config, actual: &stream::Config)
         pause_until: _,
         allow_message_ttl: _,
         subject_delete_marker_ttl: _,
-        allow_atomic_publish: _,
+        allow_atomic_publish,
         allow_message_schedules: _,
         allow_message_counter: _,
     } = expected;
@@ -132,6 +132,7 @@ pub fn stream_config_matches(expected: &stream::Config, actual: &stream::Config)
         && *storage == actual.storage
         && *num_replicas == actual.num_replicas
         && *no_ack == actual.no_ack
+        && *allow_atomic_publish == actual.allow_atomic_publish
         && *duplicate_window == actual.duplicate_window
         && *sealed == actual.sealed
         && *allow_rollup == actual.allow_rollup
@@ -186,6 +187,10 @@ mod tests {
             ..Default::default()
         };
         let changed = [
+            stream::Config {
+                allow_atomic_publish: true,
+                ..expected.clone()
+            },
             stream::Config {
                 sources: Some(vec![foreign.clone()]),
                 ..expected.clone()

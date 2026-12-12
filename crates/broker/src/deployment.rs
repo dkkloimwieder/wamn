@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, ensure};
 use async_nats::header::NATS_MESSAGE_ID;
-use async_nats::jetstream::stream::RawMessageErrorKind;
+use async_nats::jetstream::stream::{Config, RawMessageErrorKind};
 use async_nats::{ConnectOptions, ServerAddr};
 use std::time::Duration;
 use std::{num::NonZeroU32, path::Path};
@@ -37,15 +37,12 @@ pub async fn provision(
             return Ok::<_, anyhow::Error>(false);
         };
         let current = &source.cached_info().config;
-        if current.max_age.is_zero() && current.allow_message_ttl {
-            // Older readers set the seven-day lifetime on individual messages.
-            let mut upgraded = current.clone();
-            upgraded.max_age = config.max_age;
+        if let Some(upgraded) = source_upgrade(current, &config) {
             streams::validate(&config, &upgraded)?;
             let updated = broker
                 .update_stream(upgraded)
                 .await
-                .context("restore CDC event lifetime")?;
+                .context("update CDC source stream")?;
             streams::validate(&config, &updated.config)?;
         } else {
             streams::validate(&config, current)?;
@@ -98,6 +95,19 @@ pub async fn provision(
         .with_context(|| format!("provision source stream {}", config.name))?;
     drop(clients);
     streams::validate(&config, &source.cached_info().config)
+}
+
+fn source_upgrade(current: &Config, expected: &Config) -> Option<Config> {
+    let restore_age = current.max_age.is_zero() && current.allow_message_ttl;
+    if !restore_age && !current.allow_atomic_publish {
+        return None;
+    }
+    let mut upgraded = current.clone();
+    if restore_age {
+        upgraded.max_age = expected.max_age;
+    }
+    upgraded.allow_atomic_publish = expected.allow_atomic_publish;
+    Some(upgraded)
 }
 
 /// Derive each NATS member's name and URL from the chart's client Service URL.
@@ -186,4 +196,31 @@ pub async fn highest_capture_event(
         }
     }
     Ok(highest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deployment_disables_atomic_publish_with_or_without_per_message_expiry() {
+        let target = Triple::new(
+            "acme".parse().unwrap(),
+            "dev".parse().unwrap(),
+            "widgets".parse().unwrap(),
+        );
+        let expected = source_stream_config(&target, NonZeroU32::MIN);
+        for legacy_expiry in [false, true] {
+            let mut current = expected.clone();
+            current.allow_atomic_publish = true;
+            if legacy_expiry {
+                current.allow_message_ttl = true;
+                current.max_age = Duration::ZERO;
+            }
+            let upgraded = source_upgrade(&current, &expected).unwrap();
+            assert!(!upgraded.allow_atomic_publish);
+            streams::validate(&expected, &upgraded).unwrap();
+            assert!(source_upgrade(&upgraded, &expected).is_none());
+        }
+    }
 }

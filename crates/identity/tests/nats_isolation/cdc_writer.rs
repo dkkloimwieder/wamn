@@ -197,9 +197,10 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
         broker: &publisher,
         stored: tokio::sync::Semaphore::new(0),
     };
+    let publishing = AtomicBool::new(true);
     tokio::select! {
         stored = timeout(WAIT, faults.stored.acquire_many(2)) => { stored??.forget(); }
-        outcome = drain(&mut input, &capture.config, &faults, &|| false, std::future::pending()) => {
+        outcome = drain(&mut input, &capture.config, &faults, &publishing, &|| false, std::future::pending()) => {
             outcome.result.map_err(|error|error.source)?;
             anyhow::bail!("reader ended before storage");
         }
@@ -211,7 +212,8 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
     let commit = commit_position(&capture.stream, 1).await?;
     let stop = CancellationToken::new();
     let reading = AtomicBool::new(false);
-    let replacement = Box::pin(wamn_cdc_reader::run(
+    let mut reader = wamn_cdc_reader::Reader::default();
+    let replacement = Box::pin(reader.run(
         &capture.source,
         &capture.config,
         &publisher,
@@ -309,7 +311,6 @@ async fn invalidated_slot_stays_live_until_repaired_then_captures() -> Result<()
         tracing_subscriber::registry().with(Gaps(Arc::clone(&reports))),
     );
     let probes = Arc::new(Probes::default());
-    probes.track(&capture.source);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let client = wamn_http_client::HttpClient::builder(WAIT)
@@ -325,12 +326,13 @@ async fn invalidated_slot_stays_live_until_repaired_then_captures() -> Result<()
         )
     };
     let stop = CancellationToken::new();
-    let run = Box::pin(wamn_cdc_reader::run(
+    let mut reader = wamn_cdc_reader::Reader::default();
+    let run = Box::pin(reader.run(
         &capture.source,
         &capture.config,
         &publisher,
         &stop,
-        &probes.session_open,
+        &probes.ready,
     ));
     let observe = async {
         while reports.load(Ordering::Relaxed) == 0 {
@@ -354,7 +356,7 @@ async fn invalidated_slot_stays_live_until_repaired_then_captures() -> Result<()
             &create_failover_capture_sql(RETRY_CAPTURE),
         )
         .await?;
-        ready(&probes.session_open).await;
+        ready(&probes.ready).await;
         assert_eq!(probe("readyz").await?, http::StatusCode::OK);
 
         sqlx::query("INSERT INTO retry_source VALUES (1)")

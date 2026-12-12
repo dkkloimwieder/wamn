@@ -115,14 +115,13 @@ async fn capture(
     else {
         return Ok(());
     };
-    probes.track(&source);
     let publisher = JetStreamPublisher::new(client);
     let config = ReaderConfig {
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),
     };
     reader
-        .run(&source, &config, &publisher, token, &probes.session_open)
+        .run(&source, &config, &publisher, token, &probes.ready)
         .await
 }
 
@@ -157,7 +156,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!probes.session_open.load(Ordering::Relaxed));
+        assert!(!probes.ready.load(Ordering::Relaxed));
         token.cancel();
         reader.await
     }

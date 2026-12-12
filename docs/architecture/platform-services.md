@@ -366,13 +366,18 @@ During environment apply, the worker stores the latest signed CDC JWT with the e
 
 The reader can publish to `evt.<org>.<env>.<project>.*.*` and receive replies under its own `_INBOX_<key>.>` prefix.
 It cannot read stream information or stored events. It has no Kubernetes API permissions.
-A recovery user can read its project stream and its own replies. It cannot publish events.
+Recovery users cannot publish or subscribe to any NATS subject.
+Deployment disables atomic publishing on existing source streams.
 Stream administration restores the seven-day stream lifetime for streams that used per-message expiry.
 
 The reader sends each event with only its `Nats-Msg-Id` header. It keeps up to 256 events in flight.
 JetStream remembers message IDs for 120 seconds. A restart can repeat an event after that time.
 The reader retries an unacknowledged event with the same ID, even when the stream is full.
 It waits up to 60 seconds per attempt. The retry delay doubles from 500 milliseconds to a maximum of 30 seconds.
+If pending events make no progress for five minutes, the reader stays live and reports that it is unready.
+Readiness returns when the oldest pending event gets an acknowledgement.
+If the reader cannot process a row, it reports the failure once and retries every ten seconds.
+It stays unready until it can confirm a commit.
 The reader confirms a commit to PostgreSQL only after JetStream acknowledges all its events and all earlier events.
 It continues to read while PostgreSQL processes feedback.
 A replacement resumes at the position that PostgreSQL confirmed. It needs no records from the prior reader.

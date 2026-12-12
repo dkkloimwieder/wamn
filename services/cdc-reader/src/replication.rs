@@ -17,7 +17,8 @@ use sqlx::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use wamn_event::reader::{
-    RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
+    PUBLISH_WAIT, RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure,
+    SessionFate,
 };
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
@@ -30,77 +31,14 @@ const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLICATION_WAIT_LIMIT: Duration = Duration::from_secs(120);
 // A queued frame can wait for the reader to finish a publish and other I/O.
-const PUBLISH_WAIT: Duration = Duration::from_secs(300);
 const FRAME_DELIVERY_LIMIT: Duration = PUBLISH_WAIT.saturating_add(REPLICATION_WAIT_LIMIT);
-
-#[derive(Debug, Default)]
-pub(crate) struct Progress(Mutex<Positions>);
-
-#[derive(Debug)]
-struct Positions {
-    received: u64,
-    confirmed: u64,
-    last_advance: Instant,
-    waiting_since: Option<Instant>,
-}
-
-impl Default for Positions {
-    fn default() -> Self {
-        Self {
-            received: 0,
-            confirmed: 0,
-            last_advance: Instant::now(),
-            waiting_since: None,
-        }
-    }
-}
-
-impl Progress {
-    pub(crate) fn restart(&self, confirmed: u64) {
-        *self.0.lock().expect("CDC progress lock poisoned") = Positions {
-            received: confirmed,
-            confirmed,
-            ..Positions::default()
-        };
-    }
-
-    pub(crate) fn receive(&self, position: u64) {
-        let mut positions = self.0.lock().expect("CDC progress lock poisoned");
-        positions.received = positions.received.max(position);
-        if positions.received > positions.confirmed {
-            positions.waiting_since.get_or_insert_with(Instant::now);
-        }
-    }
-
-    pub(crate) fn confirm(&self, position: u64) {
-        let mut positions = self.0.lock().expect("CDC progress lock poisoned");
-        if position > positions.confirmed {
-            let now = Instant::now();
-            positions.confirmed = position;
-            positions.last_advance = now;
-            positions.waiting_since = (position < positions.received).then_some(now);
-        }
-    }
-
-    pub(crate) fn confirmed_age(&self) -> Duration {
-        let positions = self.0.lock().expect("CDC progress lock poisoned");
-        positions.last_advance.elapsed()
-    }
-
-    pub(crate) fn stalled(&self, timeout: Duration) -> bool {
-        let positions = self.0.lock().expect("CDC progress lock poisoned");
-        positions
-            .waiting_since
-            .is_some_and(|since| since.elapsed() >= timeout)
-    }
-}
 
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
     options: PgConnectOptions,
     replication_url: String,
     name: String,
-    progress: Arc<Progress>,
+    last_advance: Mutex<Instant>,
 }
 
 impl fmt::Debug for ReplicationSource {
@@ -144,7 +82,7 @@ impl ReplicationSource {
             options,
             replication_url: input.into(),
             name,
-            progress: Arc::new(Progress::default()),
+            last_advance: Mutex::new(Instant::now()),
         })
     }
 
@@ -176,8 +114,11 @@ impl ReplicationSource {
         });
     }
 
-    pub(crate) fn progress(&self) -> &Arc<Progress> {
-        &self.progress
+    fn mark_advance(&self) {
+        *self
+            .last_advance
+            .lock()
+            .expect("CDC progress lock poisoned") = Instant::now();
     }
 
     /// Open a session on the existing publication and replication position.
@@ -506,9 +447,11 @@ impl ReplicationInput for ReplicationSession<'_> {
     }
 
     fn confirm(&mut self, position: u64) {
+        if position > self.confirmed_position() {
+            self.source.mark_advance();
+        }
         self.feedback.update_flushed_lsn(position);
         self.feedback.update_applied_lsn(position);
-        self.source.progress.confirm(position);
     }
 }
 
@@ -666,7 +609,7 @@ async fn resolve_relation_classification(
 /// The relation metadata identifies unchanged TOAST columns omitted from `RowData`.
 ///
 /// A value with invalid UTF-8 causes a fatal configuration error.
-/// The reader exits and leaves the replication position unchanged.
+/// The reader retries and leaves the replication position unchanged.
 fn row_to_map(
     row: &RowData,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ReplicationError> {
@@ -702,20 +645,19 @@ async fn wait_for_replication(
     input: ConnectionInput<'_>,
     name: &str,
 ) -> anyhow::Result<PgConnectOptions> {
-    let mut missing = false;
+    let deadline = tokio::time::Instant::now() + REPLICATION_WAIT_LIMIT;
     let wait = async {
         let options = wamn_postgres::connect_options(input).await?;
         let mut client = PgConnection::connect_with(&options).await?;
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
-        )
-        .bind(name)
-        .fetch_one(&mut client)
-        .await?
-        {
-            missing = true;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        wait_for_slot(deadline, async || {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
+            )
+            .bind(name)
+            .fetch_one(&mut client)
+            .await
+        })
+        .await?;
         anyhow::Ok(options)
     };
     replication_wait(
@@ -723,16 +665,23 @@ async fn wait_for_replication(
         REPLICATION_WAIT_LIMIT,
         wait,
     )
-    .await
-    .map_err(|error| {
-        let error = anyhow::Error::new(error);
-        if missing {
-            error.context(MissingSlot)
-        } else {
-            error
-        }
-    })?
+    .await?
     .with_context(|| format!("read replication slot {name} during startup"))
+}
+
+async fn wait_for_slot(
+    deadline: tokio::time::Instant,
+    mut exists: impl AsyncFnMut() -> sqlx::Result<bool>,
+) -> anyhow::Result<()> {
+    let retry = Duration::from_secs(1);
+    while !exists().await? {
+        // Only a completed query can establish absence on the last poll.
+        if tokio::time::Instant::now() + retry >= deadline {
+            return Err(anyhow::anyhow!(MissingSlot));
+        }
+        tokio::time::sleep(retry).await;
+    }
+    Ok(())
 }
 
 async fn replication_wait<T>(
@@ -800,15 +749,14 @@ async fn open_session(
         .map_err(session_failure)?;
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
-    source.progress.restart(confirmed);
-    let progress = Arc::clone(&source.progress);
+    source.mark_advance();
     let (sender, events) = mpsc::channel(1);
     let disconnected = CancellationToken::new();
     let disconnected_guard = disconnected.clone().drop_guard();
     let pump_token = token.clone();
     let connection = tokio::spawn(async move {
         let _signal = disconnected_guard;
-        let result = pump(&mut stream, &sender, &pump_token, &progress).await;
+        let result = pump(&mut stream, &sender, &pump_token).await;
         if pump_token.is_cancelled() {
             let _ = tokio::time::timeout(QUERY_TIMEOUT, stream.stop()).await;
         }
@@ -834,7 +782,6 @@ async fn pump(
     stream: &mut LogicalReplicationStream,
     sender: &mpsc::Sender<ChangeEvent>,
     token: &CancellationToken,
-    progress: &Progress,
 ) -> Result<(), ReplicationError> {
     let mut reported = stream.shared_lsn_feedback.get_flushed_lsn();
     loop {
@@ -857,13 +804,6 @@ async fn pump(
             Err(ReplicationError::Cancelled(_)) => return Ok(()),
             result => result?,
         };
-        // Record pending input before a full channel can pause this task.
-        match &event.event_type {
-            EventType::Begin { final_lsn, .. } => progress.receive(final_lsn.value()),
-            EventType::Commit { end_lsn, .. } => progress.receive(end_lsn.value()),
-            EventType::Keepalive { wal_end } => progress.receive(wal_end.value()),
-            _ => {}
-        }
         // A broker wait can fill the channel. Keep reporting the confirmed
         // position without buffering more WAL in that case.
         let deliver = async {
@@ -958,7 +898,12 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let row = tokio::time::timeout(QUERY_TIMEOUT, lookup)
         .await
         .context("WAL retention poll timed out")??;
-    let confirmed_lsn_age_seconds = source.progress.confirmed_age().as_secs();
+    let confirmed_lsn_age_seconds = source
+        .last_advance
+        .lock()
+        .expect("CDC progress lock poisoned")
+        .elapsed()
+        .as_secs();
     let Some(row) = row else {
         tracing::error!(
             target: "wamn::event_reader",
@@ -1018,6 +963,32 @@ fn replication_url(input: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_slot_query_does_not_repeat_an_earlier_absence() {
+        use crate::StartFailure;
+        let deadline = tokio::time::Instant::now() + REPLICATION_WAIT_LIMIT;
+        let mut first = true;
+        let wait = wait_for_slot(deadline, async || {
+            if std::mem::take(&mut first) {
+                return Ok(false);
+            }
+            std::future::pending().await
+        });
+        let error = replication_wait("slot", REPLICATION_WAIT_LIMIT, wait)
+            .await
+            .unwrap_err();
+        assert!(!first);
+        assert_eq!(
+            StartFailure::database(&error.into()),
+            StartFailure::Database
+        );
+        let deadline = tokio::time::Instant::now() + REPLICATION_WAIT_LIMIT;
+        let absent = wait_for_slot(deadline, async || Ok(false))
+            .await
+            .unwrap_err();
+        assert_eq!(StartFailure::database(&absent), StartFailure::CaptureGap);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_full_replication_channel_can_wait_out_publish_retries() {

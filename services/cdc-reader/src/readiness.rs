@@ -1,8 +1,8 @@
 //! Serve the reader's replication health to Kubernetes.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http_body_util::Empty;
@@ -13,28 +13,21 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
-use crate::replication::{Progress, ReplicationSource};
-
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-// Allow a publish timeout and time for retries.
-const PROGRESS_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The session and progress state used by the HTTP probes.
+/// The session state used by the HTTP probes.
 #[derive(Debug, Default)]
 pub struct Probes {
-    /// Whether the reader has an open replication session.
-    pub session_open: AtomicBool,
-    progress: OnceLock<Arc<Progress>>,
+    /// Whether the reader can advance capture.
+    pub ready: AtomicBool,
 }
 
-impl Probes {
-    /// Track the source for this reader process.
-    pub fn track(&self, source: &ReplicationSource) {
-        self.progress.get_or_init(|| Arc::clone(source.progress()));
-    }
-}
+pub(super) struct SessionReadiness<'a>(&'a AtomicBool);
 
-pub(super) struct SessionReadiness<'a>(pub(super) &'a AtomicBool);
+pub(super) fn open_session(open: &AtomicBool, ready: bool) -> SessionReadiness<'_> {
+    open.store(ready, Ordering::Relaxed);
+    SessionReadiness(open)
+}
 
 impl Drop for SessionReadiness<'_> {
     fn drop(&mut self) {
@@ -72,23 +65,23 @@ pub async fn serve(listener: TcpListener, probes: Arc<Probes>) -> ! {
 }
 
 fn status<B>(request: &Request<B>, probes: &Probes) -> StatusCode {
-    let open = probes.session_open.load(Ordering::Relaxed);
-    // A reader parked for capture-gap recovery stays live.
-    let stalled = open
-        && probes
-            .progress
-            .get()
-            .is_some_and(|progress| progress.stalled(PROGRESS_TIMEOUT));
+    let ready = probes.ready.load(Ordering::Relaxed);
     match (request.method(), request.uri().path()) {
-        (&Method::GET, "/readyz") if open && !stalled => StatusCode::OK,
-        (&Method::GET, "/livez") if !stalled => StatusCode::OK,
-        (&Method::GET, "/readyz" | "/livez") => StatusCode::SERVICE_UNAVAILABLE,
+        (&Method::GET, "/readyz") if ready => StatusCode::OK,
+        (&Method::GET, "/livez") => StatusCode::OK,
+        (&Method::GET, "/readyz") => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::NOT_FOUND,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use wamn_event::reader::{
+        EventPublisher, Published, ReaderConfig, RelationClassification, ReplicationFrame,
+        ReplicationInput, SessionFailure, drain,
+    };
+
     use super::*;
 
     #[test]
@@ -97,63 +90,330 @@ mod tests {
         let probes = Probes::default();
         assert_eq!(status(&request, &probes), StatusCode::SERVICE_UNAVAILABLE);
         {
-            let _readiness = SessionReadiness(&probes.session_open);
-            probes.session_open.store(true, Ordering::Relaxed);
+            let _readiness = open_session(&probes.ready, true);
             assert_eq!(status(&request, &probes), StatusCode::OK);
         }
         assert_eq!(status(&request, &probes), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn probes_fail_on_a_stall_and_recover_on_confirmation() {
+    struct Transaction(usize);
+
+    impl ReplicationInput for Transaction {
+        type Row = ();
+
+        async fn next_frame(&mut self) -> Result<Option<ReplicationFrame<()>>, SessionFailure> {
+            self.0 += 1;
+            Ok(Some(match self.0 {
+                1 => ReplicationFrame::Begin {
+                    txid: 1,
+                    commit_ts: std::time::SystemTime::UNIX_EPOCH.into(),
+                    commit_lsn: 10,
+                },
+                2..=1025 => ReplicationFrame::Row {
+                    op: wamn_event::Op::Insert,
+                    schema: "orders".into(),
+                    table: "orders".into(),
+                    relation_oid: 1,
+                    old: None,
+                    new: Some(()),
+                    replica_key: Arc::default(),
+                    unavailable: Vec::new(),
+                },
+                1026 => ReplicationFrame::Commit {
+                    commit_lsn: 10,
+                    end_lsn: 11,
+                },
+                _ => std::future::pending().await,
+            }))
+        }
+
+        fn relation_classification(
+            &mut self,
+            _: &str,
+            _: u32,
+        ) -> impl Future<Output = Result<RelationClassification, SessionFailure>> + Send {
+            std::future::ready(Ok(RelationClassification::Entity {
+                package_id: "orders".parse().unwrap(),
+                entity_id: "order".into(),
+            }))
+        }
+
+        fn key_columns(
+            &mut self,
+            _: u32,
+        ) -> impl Future<Output = Result<Vec<String>, SessionFailure>> + Send {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn decode_row(
+            (): &(),
+        ) -> Result<serde_json::Map<String, serde_json::Value>, SessionFailure> {
+            Ok(serde_json::Map::new())
+        }
+
+        fn origin(&self, _: u64) -> (u64, u32) {
+            (1, 1)
+        }
+        fn confirmed_position(&self) -> u64 {
+            0
+        }
+        fn confirm(&mut self, _: u64) {
+            panic!("transaction is still in flight")
+        }
+    }
+
+    #[derive(Default)]
+    struct Broker {
+        retry: AtomicBool,
+        full: bool,
+        oversized: bool,
+        attempts: AtomicUsize,
+    }
+
+    impl EventPublisher for Broker {
+        fn payload_limit(&self, _: &str) -> usize {
+            if self.oversized { 0 } else { usize::MAX }
+        }
+        fn is_payload_error(&self, _: &anyhow::Error) -> bool {
+            false
+        }
+        fn is_capacity_error(&self, _: &anyhow::Error) -> bool {
+            self.full
+        }
+        async fn publish(&self, _: &str, _: &str, _: &Bytes) -> anyhow::Result<Published> {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            anyhow::ensure!(!self.full, "stream full");
+            if self.retry.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(Published { duplicate: false })
+        }
+    }
+
+    fn config() -> ReaderConfig {
+        ReaderConfig {
+            target: wamn_registry::Triple::new(
+                "acme".parse().unwrap(),
+                "dev".parse().unwrap(),
+                "orders".parse().unwrap(),
+            ),
+            stall_threshold: Duration::from_secs(30),
+        }
+    }
+
+    async fn probe_during_publish(retry: bool) {
         let probes = Probes::default();
-        let progress = probes
-            .progress
-            .get_or_init(|| Arc::new(Progress::default()));
+        let _readiness = open_session(&probes.ready, true);
+        let config = config();
+        let broker = Broker {
+            retry: AtomicBool::new(retry),
+            ..Broker::default()
+        };
+        let mut input = Transaction(0);
+        let mut run = std::pin::pin!(drain(
+            &mut input,
+            &config,
+            &broker,
+            &probes.ready,
+            &|| false,
+            std::future::pending()
+        ));
+        // The next publishes are retries or rows released by acknowledgements.
+        let mut previous = 0;
+        for seconds in [1, 99] {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(seconds), &mut run)
+                    .await
+                    .is_err()
+            );
+            let attempts = broker.attempts.load(Ordering::Relaxed);
+            assert!(attempts > previous);
+            previous = attempts;
+        }
+        for path in ["/livez", "/readyz"] {
+            assert_eq!(
+                status(&Request::get(path).body(()).unwrap(), &probes),
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_publishing_clears_readiness_until_acknowledgements_resume() {
+        use wamn_event::reader::PUBLISH_WAIT;
+        let probes = Probes::default();
+        let _session = open_session(&probes.ready, true);
+        let config = config();
+        let broker = Broker {
+            retry: AtomicBool::new(true),
+            ..Broker::default()
+        };
+        let mut input = Transaction(0);
+        let mut run = std::pin::pin!(drain(
+            &mut input,
+            &config,
+            &broker,
+            &probes.ready,
+            &|| false,
+            std::future::pending()
+        ));
         let ready = Request::get("/readyz").body(()).unwrap();
         let live = Request::get("/livez").body(()).unwrap();
-        let one_second = Duration::from_secs(1);
-        let almost_timeout = PROGRESS_TIMEOUT
-            .checked_sub(one_second)
-            .expect("the progress timeout exceeds one second");
-
-        progress.receive(10);
-        tokio::time::advance(PROGRESS_TIMEOUT).await;
+        let second = Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(PUBLISH_WAIT.checked_sub(second).unwrap(), &mut run)
+                .await
+                .is_err()
+        );
+        assert_eq!(status(&ready, &probes), StatusCode::OK);
+        assert!(tokio::time::timeout(2 * second, &mut run).await.is_err());
         assert_eq!(status(&ready, &probes), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status(&live, &probes), StatusCode::OK);
-
-        progress.confirm(10);
-        probes.session_open.store(true, Ordering::Relaxed);
-        tokio::time::advance(PROGRESS_TIMEOUT).await;
+        broker.retry.store(false, Ordering::Relaxed);
+        tokio::select! {
+            _ = &mut run => panic!("reader stopped before recovery"),
+            () = tokio::time::sleep(PUBLISH_WAIT) => panic!("publisher did not recover"),
+            () = async {
+                while !probes.ready.load(Ordering::Relaxed) {
+                    tokio::time::sleep(second).await;
+                }
+            } => {}
+        }
         assert_eq!(status(&ready, &probes), StatusCode::OK);
-        assert_eq!(status(&live, &probes), StatusCode::OK);
+    }
 
-        progress.receive(20);
-        tokio::time::advance(almost_timeout).await;
-        assert_eq!(status(&ready, &probes), StatusCode::OK);
-        assert_eq!(status(&live, &probes), StatusCode::OK);
+    #[derive(Default)]
+    struct Reports {
+        processing: AtomicUsize,
+        waits: AtomicUsize,
+        errors: AtomicUsize,
+    }
 
-        progress.receive(30);
-        progress.confirm(10);
-        tokio::time::advance(one_second).await;
-        assert_eq!(status(&ready, &probes), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(status(&live, &probes), StatusCode::SERVICE_UNAVAILABLE);
+    struct Observe(Arc<Reports>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Observe {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::ERROR {
+                self.0.errors.fetch_add(1, Ordering::Relaxed);
+            }
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "event" {
+                        match format!("{value:?}").as_str() {
+                            "\"CDC_PROCESSING_FAILED\"" => {
+                                self.0.processing.fetch_add(1, Ordering::Relaxed);
+                            }
+                            "\"CDC_PUBLISH_STALLED\"" => {
+                                self.0.waits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+            );
+        }
+    }
 
-        progress.confirm(20);
-        assert_eq!(status(&ready, &probes), StatusCode::OK);
-        assert_eq!(status(&live, &probes), StatusCode::OK);
+    #[tokio::test(start_paused = true)]
+    async fn a_full_stream_reports_a_wait_without_an_error() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reports = Arc::new(Reports::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Observe(Arc::clone(&reports))),
+        );
+        let broker = Broker {
+            full: true,
+            ..Broker::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(65),
+            drain(
+                &mut Transaction(0),
+                &config(),
+                &broker,
+                &AtomicBool::new(true),
+                &|| false,
+                std::future::pending(),
+            ),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(reports.waits.load(Ordering::Relaxed) > 0);
+        assert_eq!(reports.errors.load(Ordering::Relaxed), 0);
+    }
 
-        tokio::time::advance(PROGRESS_TIMEOUT).await;
-        assert_eq!(status(&ready, &probes), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(status(&live, &probes), StatusCode::SERVICE_UNAVAILABLE);
+    #[tokio::test(start_paused = true)]
+    async fn a_protected_event_stops_capture_once_across_reopened_sessions() {
+        use tokio_util::sync::CancellationToken;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reports = Arc::new(Reports::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Observe(Arc::clone(&reports))),
+        );
+        let mut reader = crate::Reader::default();
+        let probes = Probes::default();
+        let broker = Broker {
+            oversized: true,
+            ..Broker::default()
+        };
+        let token = CancellationToken::new();
+        for _ in 0..2 {
+            reader
+                .capture(
+                    &mut Transaction(0),
+                    &config(),
+                    &broker,
+                    &token,
+                    &probes.ready,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(
+                status(&Request::get("/readyz").body(()).unwrap(), &probes),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                status(&Request::get("/livez").body(()).unwrap(), &probes),
+                StatusCode::OK
+            );
+        }
+        // A successful open alone cannot clear a processing failure.
+        let mut input = Transaction(0);
+        let config = config();
+        let retry = Broker::default();
+        let mut capture = std::pin::pin!(reader.capture(
+            &mut input,
+            &config,
+            &retry,
+            &token,
+            &probes.ready,
+            CancellationToken::new()
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(31), &mut capture)
+                .await
+                .is_err()
+        );
+        assert!(retry.attempts.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            status(&Request::get("/readyz").body(()).unwrap(), &probes),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(reports.processing.load(Ordering::Relaxed), 1);
+        assert_eq!(broker.attempts.load(Ordering::Relaxed), 0);
+    }
 
-        probes.session_open.store(false, Ordering::Relaxed);
-        assert_eq!(status(&live, &probes), StatusCode::OK);
+    #[tokio::test(start_paused = true)]
+    async fn probes_stay_healthy_during_publish_retries() {
+        probe_during_publish(true).await;
+    }
 
-        // Reopening at the same position must discard the old pending input.
-        progress.restart(20);
-        probes.session_open.store(true, Ordering::Relaxed);
-        assert_eq!(status(&ready, &probes), StatusCode::OK);
-        assert_eq!(status(&live, &probes), StatusCode::OK);
+    #[tokio::test(start_paused = true)]
+    async fn probes_stay_healthy_while_a_large_transaction_gets_acknowledgements() {
+        probe_during_publish(false).await;
     }
 }
