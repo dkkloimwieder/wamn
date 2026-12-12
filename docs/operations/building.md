@@ -250,7 +250,7 @@ Each deployed component has one choice for all its code.
 The evidence contains SQLx statement descriptions and catalog facts.
 An ordinary build needs no database. It refuses missing or stale evidence.
 
-If SQL, the verification schema, or the evidence format changes, refresh the evidence with PostgreSQL 18.
+If SQL, the verification schema, or the evidence format changes, refresh the evidence with the [pinned PostgreSQL version](../../deploy/charts/infrastructure/postgres-image).
 Set `DATABASE_URL` to a PostgreSQL superuser URL.
 The build creates and drops a verification database on the server.
 The server keeps the platform roles that the build creates.

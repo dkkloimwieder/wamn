@@ -848,7 +848,8 @@ An omitted project schema mode follows the environment's disposable setting.
 To allow schema reset, set `disposable: true` in the environment file.
 Each apply writes this setting from the file.
 The project chart declares one PostgreSQL Cluster and four managed logins per project.
-The installation values pin the PostgreSQL image.
+The [PostgreSQL image](../../deploy/charts/infrastructure/postgres-image) sets the version for new system and project databases.
+Installation does not upgrade existing databases.
 Project upgrades omit the Helm wait flag. The worker saves the project's chart settings before it submits the chart.
 Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
