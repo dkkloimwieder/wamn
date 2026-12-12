@@ -9,7 +9,7 @@ use wamn_routes::HostRouteSet;
 use serde_json::Value;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::AuthenticatedCaller;
-use wamn_app::native_routes::{Refusal, parse_route};
+use wamn_app::native_routes::{DeliveryError, Refusal, parse_route};
 use wamn_authentication::authorization::Authorization;
 use wamn_plugin::OperationHost;
 use wamn_plugin::blobstore::file_route::{FileRefusal, FileRoutes};
@@ -20,7 +20,7 @@ use super::app_route::AppRoutes;
 use super::workflow::{self, Workflow};
 
 pub(super) struct HostRouteDelivery {
-    pub(super) files: Arc<FileRoutes>,
+    files: Arc<FileRoutes>,
     postgres: Arc<OperationHost>,
     authorization: Arc<Authorization>,
     project_env_key: wamn_registry::ProjectEnvKey,
@@ -96,6 +96,11 @@ impl HostRouteDelivery {
                 workflow
                     .administer(workload, attachment, &caller, &payload)
                     .await
+            }
+            _ if !attachment.route.type_.is_read()
+                && let Some(after_ms) = self.postgres.capture_retry_ms(&app.project) =>
+            {
+                Err(Refusal::Delivery(DeliveryError::Retry { after_ms }))
             }
             HostOperation::FileGet | HostOperation::FileDelete | HostOperation::FileExpose => self
                 .files
@@ -243,6 +248,15 @@ impl HostRouteDelivery {
         workload: &str,
         request: hyper::Request<wasmtime_wasi_http::WasiBody>,
     ) -> hyper::Response<wasmtime_wasi_http::WasiBody> {
+        let project = &self.files.app_config().project;
+        let request = match self
+            .files
+            .http(routing, request, || self.postgres.capture_retry_ms(project))
+            .await
+        {
+            std::ops::ControlFlow::Break(response) => return response,
+            std::ops::ControlFlow::Continue(request) => request,
+        };
         wamn_http::native_routes::respond(
             HostRouteSet::App,
             request,

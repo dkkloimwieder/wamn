@@ -45,6 +45,7 @@ fn edge_renewal_is_below_the_host_drain_delay() -> anyhow::Result<()> {
         None,
         false,
         None,
+        None,
     );
     let chart = concat!(env!("CARGO_MANIFEST_DIR"), "/../deploy/charts/env");
     let metadata: Value =

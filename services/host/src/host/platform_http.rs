@@ -74,12 +74,7 @@ impl PlatformHttp {
                                 .await);
                         }
                         let routes = files.routes(&workload).await?;
-                        Ok(match routes.files.http(&routing, job.req).await {
-                            std::ops::ControlFlow::Break(response) => response,
-                            std::ops::ControlFlow::Continue(request) => {
-                                routes.http(&routing, &workflow, &workload, request).await
-                            }
-                        })
+                        Ok(routes.http(&routing, &workflow, &workload, job.req).await)
                     };
                     tokio::select! {
                         () = job.resp_tx.closed() => {},

@@ -11,6 +11,7 @@ use crate::{PgError, blobstore::result_signing::WorkloadFiles};
 
 /// Host plugin for guest and native operations over PostgreSQL.
 pub struct OperationHost {
+    pub(super) capture: crate::capture::Throttle,
     pub(super) store: Arc<WamnPostgres>,
     pub(super) file_workloads: RwLock<HashMap<String, Arc<WorkloadFiles>>>,
     pub(super) file_storage: Arc<ObjectStorage>,
@@ -41,6 +42,7 @@ impl OperationHost {
     ) -> Self {
         Self {
             store,
+            capture: crate::capture::Throttle::default(),
             authorization,
             ingress_memory_bytes: usize::try_from(ingress_memory_bytes).unwrap_or(usize::MAX),
             file_storage,

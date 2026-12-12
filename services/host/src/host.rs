@@ -184,6 +184,8 @@ struct Settings {
     drain_bound_seconds: u64,
     #[serde(default = "wamn_postgres::default_guest_pool_size")]
     guest_pool_size: i32,
+    #[serde(default)]
+    capture_throttle: wamn_plugin::capture::Settings,
     identity_issuer: Option<String>,
     identity_ca: PathBuf,
     insecure_registry: bool,
@@ -697,12 +699,15 @@ async fn plugins(
         .transpose()
         .context("parse the platform object store origin")?;
     let storage = Arc::new(wamn_blobstore::client::ObjectStorage::new(store_origin));
-    let postgres = Arc::new(OperationHost::new(
-        Arc::clone(&pools),
-        Arc::clone(&authorization),
-        host_memory.default_heap_memory,
-        Arc::clone(&storage),
-    ));
+    let postgres = Arc::new(
+        OperationHost::new(
+            Arc::clone(&pools),
+            Arc::clone(&authorization),
+            host_memory.default_heap_memory,
+            Arc::clone(&storage),
+        )
+        .with_capture_throttle(settings.capture_throttle, pools.host_databases())?,
+    );
     let integration = Arc::new(wamn_plugin::integrations::IntegrationBound::new(
         Arc::clone(&authorization),
     ));

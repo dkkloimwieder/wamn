@@ -21,6 +21,7 @@ pub struct PermissionDenial {
 
 #[derive(Debug, Clone)]
 pub enum DeliveryError {
+    Retry { after_ms: u64 },
     SourceNotFound,
     InvalidRequest,
     InvalidPayload,

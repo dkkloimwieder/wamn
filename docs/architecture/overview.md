@@ -168,6 +168,46 @@ A component digest shares code only. It grants no access to another project or e
 [Data access](data-access.md) defines SQL, transactions, migrations, and record history.
 [Edge](edge.md) defines local operation storage and device status.
 
+### Capture and write throttling
+
+Each host pod samples the PostgreSQL replication slot for each bound project on a separate platform connection.
+It reads `wal_status`, `safe_wal_size` and `max_slot_wal_keep_size` once per second.
+The used share is one minus the safe bytes divided by the allowance.
+The host refuses no writes through 50% use. The refused share rises linearly to 100% at 75% use.
+This leaves a quarter of the allowance for sampling delay, work in progress and other writers.
+Set `hostCaptureThrottle` in the platform chart with `startPercent`, `stopPercent` and `intervalMs` to change these defaults.
+
+A missing slot or an unlimited allowance on a healthy slot permits writes.
+An unreserved or lost slot stops new writes in scope.
+The host allows two seconds for each sample, including connection acquisition, even at a one-millisecond interval.
+The last value expires after three intervals or two seconds, whichever is longer.
+This tolerates two missed samples and gives a slow query time to finish at short intervals.
+Until the first successful sample or after expiry, the host assumes full use.
+
+The host accepts or refuses an entire write or delete batch before the first write-log claim and transaction.
+It counts each write toward the target share and carries the difference forward to the next batch.
+This keeps one retry response per batch without partial commits.
+It also limits file uploads, deletion and exposure, role and grant changes, and changes to number counters and sequences.
+A refusal returns HTTP 503 with `retry`, `error.data.retry_after_ms` and a rounded-up `Retry-After` in seconds.
+Reads continue. Triggers and composed operations follow the transaction that calls them.
+
+The owner excluded all workflows from throttling, including authoring, activation, request workflows and manual runs.
+Stopping event consumption can fill the stream, block capture and prevent recovery.
+A handler or connector that writes captured rows can outrun capture. Its rate depends on event volume and writes per run.
+
+The host cannot throttle writers that use independent connections outside the host. The table gives their expected rates.
+
+| Writer | Reason for independent writes | Expected rate |
+| --- | --- | --- |
+| Control and worker identity copies | Copy users, roles and authority into each project | On access changes and setup, with reconciliation every minute |
+| Control status, service principals and tokens | Administer access without an application workload | Per administrative change, usually infrequent |
+| Control connections and OAuth callbacks | Manage external systems, credentials and authorizations | Per connection change or authorization |
+| Connector OAuth and connection events | Refresh leases, tokens and outcomes use separate transactions | Per refresh or connection outcome, with bursts during failures |
+| Control maintenance | Expire credentials and write logs, prune history and advance its position | Every minute per active project, in batches |
+| Project setup and application deployment | Install schemas, migrations, grants, maps and package metadata | Once per setup or deployment, potentially large bursts |
+| Worker provisioning, reset and deactivation | Change project access, numbering, schemas and data | Per lifecycle operation, potentially large during resets |
+| Capture setup and recovery | Create or repair the publication and replication slot | During deployment or deliberate recovery |
+
 ## Registry hierarchy
 
 The hierarchy is org, environment, project, application.

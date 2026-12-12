@@ -63,6 +63,8 @@ pub struct Platform {
     pub node_roles: bool,
     /// Core instances that each host pod admits at once. None keeps the host default.
     pub host_core_instances: Option<NonZeroU32>,
+    /// WAL thresholds and sampling interval for each host.
+    pub host_capture_throttle: Option<serde_json::Value>,
     /// Origin and egress destinations for the platform object store, if configured.
     pub object_store: Option<serde_json::Value>,
     /// Settings passed to the host chart.

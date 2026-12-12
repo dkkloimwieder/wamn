@@ -435,29 +435,12 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             invocation_trace(&mut ctx)
         });
         let result = trace
-            .run(async {
-                let (mut open, _) = authorize_entry(
-                    &postgres,
-                    &store.workload,
-                    caller.as_ref(),
-                    &operation,
-                    false,
-                )?;
-                let transaction = postgres
-                    .begin_operation_transaction(open.scope())
-                    .await
-                    .map_err(Refusal::Postgres)?;
-                scope_registry::bind_operation_transaction(
-                    &postgres.scopes,
-                    open.scope(),
-                    &transaction,
-                )
-                .map_err(|error| {
-                    binding_error(OperationErrorType::Transaction, open.scope(), error)
-                })?;
-                open.settled = false;
-                Ok(open)
-            })
+            .run(authorize_http_read(
+                &postgres,
+                &store.workload,
+                caller.as_ref(),
+                &operation,
+            ))
             .await;
         match result {
             Ok(open) => {
@@ -621,7 +604,7 @@ async fn invoke_http_write(
         key.clone_into(&mut open.key);
         Ok(open)
     };
-    let input = match serde_json::from_str(&input) {
+    let input: serde_json::Value = match serde_json::from_str(&input) {
         Ok(input) => input,
         Err(error) => {
             return Ok(Err(NodeError::InvalidInput(ErrorDetail {
@@ -630,6 +613,19 @@ async fn invoke_http_write(
             })));
         }
     };
+    if let Some(elements) = input.as_array()
+        && let Some(ms) = postgres.capture_batch_retry_ms(&facts.app.project, elements.len())
+    {
+        return Ok(Err(NodeError::RateLimited(
+            wamn_engine::operation::node_types::RateLimitDetail {
+                detail: ErrorDetail {
+                    code: Some("retry".into()),
+                    message: "capture is behind".into(),
+                },
+                retry_after_ms: Some(ms),
+            },
+        )));
+    }
     let invoke = |scope: Arc<str>, input| {
         let delivery = postgres
             .scopes
@@ -683,6 +679,23 @@ async fn invoke_http_write(
             })))
         }
     }
+}
+
+async fn authorize_http_read(
+    postgres: &Arc<OperationHost>,
+    workload: &str,
+    caller: Option<&AuthenticatedCaller>,
+    operation: &CanonicalName,
+) -> Result<OpenOperation, Refusal> {
+    let (mut open, _) = authorize_entry(postgres, workload, caller, operation, false)?;
+    let transaction = postgres
+        .begin_operation_transaction(open.scope())
+        .await
+        .map_err(Refusal::Postgres)?;
+    scope_registry::bind_operation_transaction(&postgres.scopes, open.scope(), &transaction)
+        .map_err(|error| binding_error(OperationErrorType::Transaction, open.scope(), error))?;
+    open.settled = false;
+    Ok(open)
 }
 
 fn authorize_entry(
@@ -1268,3 +1281,6 @@ impl OperationHost {
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod capture_tests;

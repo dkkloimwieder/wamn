@@ -221,6 +221,11 @@ pub fn org_values(
     if inputs.get("nodeRoles").is_some_and(|value| value == "true") {
         values["control"]["configuration"]["node_roles"] = true.into();
     }
+    if inputs.get("hostCaptureThrottle").is_some() {
+        values["control"]["configuration"]["host_capture_throttle"] =
+            serde_json::from_str(field(inputs, "hostCaptureThrottle")?)
+                .context("decode hostCaptureThrottle from wamn-org-inputs")?;
+    }
     // The platform chart writes hostCoreInstances only when it is set.
     if inputs.get("hostCoreInstances").is_some() {
         let core_instances: NonZeroU32 = field(inputs, "hostCoreInstances")?

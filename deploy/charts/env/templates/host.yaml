@@ -60,6 +60,9 @@
 }}
 
 {{- $settings := dict "org" (required "Set org." .Values.org) "env" $env "namespace" $namespace "identity_issuer" $issuer "identity_ca" $identityCa "drain_bound_seconds" $drain "guest_pool_size" $guestPool "insecure_registry" .Values.insecureRegistry "oauth_encryption" .Values.oauthEncryption "database_credential_root" $databaseRoot "projects" $projects }}
+{{- with .Values.captureThrottle }}
+{{- $_ := set $settings "capture_throttle" . }}
+{{- end }}
 {{- with .Values.objectStore }}
 {{- $_ := set $settings "object_store_origin" (required "Set objectStore.origin." .origin) }}
 {{- end }}

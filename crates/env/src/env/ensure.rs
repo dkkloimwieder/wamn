@@ -155,6 +155,7 @@ pub(super) async fn render_host_values(
         platform.object_store.as_ref(),
         platform.node_roles,
         platform.host_core_instances,
+        platform.host_capture_throttle.as_ref(),
     ))
 }
 
@@ -209,6 +210,7 @@ pub fn host_values(
     object_store: Option<&Value>,
     node_roles: bool,
     core_instances: Option<std::num::NonZeroU32>,
+    capture_throttle: Option<&Value>,
 ) -> Value {
     let mut values = json!({
         "org":org,
@@ -219,6 +221,7 @@ pub fn host_values(
         "image":image,
         "drainBoundSeconds":drain_bound_seconds,
         "guestPoolSize":capacity.guest_pool_size,
+        "captureThrottle":capture_throttle,
         "placement":{"replicas":capacity.host_pods},
         "projects":projects,
         "natsUrl":nats_url,

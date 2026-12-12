@@ -101,6 +101,13 @@ impl WamnPostgres {
         Ok(postgres)
     }
 
+    /// Database names configured for the projects that this host serves.
+    pub fn host_databases(&self) -> impl Iterator<Item = (&wamn_registry::ProjectId, &str)> {
+        self.host_projects
+            .iter()
+            .map(|(id, config)| (id, config.database.as_str()))
+    }
+
     pub async fn bind_host_project(
         &self,
         project: &wamn_registry::ProjectId,

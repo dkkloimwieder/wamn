@@ -11,6 +11,7 @@ drainBoundSeconds: null
 guestPoolSize: null
 # Core instances that the host admits at once. Null keeps the host default.
 coreInstances: null
+captureThrottle: null
 projects: {}
 identityIssuer: ""
 natsUrl: ""

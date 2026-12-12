@@ -64,6 +64,11 @@ async fn execute(
         .map_err(|error| boundary(&error, operation_id))?;
         return Ok(match outcome {
             Ok(payload) => response(200, payload),
+            Err(NodeError::RateLimited(limited))
+                if limited.detail.code.as_deref() == Some("retry") =>
+            {
+                crate::entry_response::retry(limited.retry_after_ms)
+            }
             Err(error) => node_failure(error),
         });
     }
@@ -215,6 +220,7 @@ fn response(status: u16, body: String) -> HttpResponse {
     HttpResponse {
         status,
         body: body.into_bytes(),
+        retry_after_ms: None,
         read: None,
     }
 }

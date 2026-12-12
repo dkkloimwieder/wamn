@@ -32,6 +32,12 @@ data:
   {{- if .Values.nodeRoles }}
   nodeRoles: "true"
   {{- end }}
+  {{- with .Values.hostCaptureThrottle }}
+  {{- if ge (int64 .startPercent) (int64 .stopPercent) }}
+  {{- fail "hostCaptureThrottle.startPercent must be less than stopPercent" }}
+  {{- end }}
+  hostCaptureThrottle: {{ . | toJson | quote }}
+  {{- end }}
   {{- with .Values.hostCoreInstances }}
   hostCoreInstances: {{ printf "%d" (int64 .) | quote }}
   {{- end }}
