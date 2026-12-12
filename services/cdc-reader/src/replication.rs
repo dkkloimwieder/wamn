@@ -17,8 +17,7 @@ use sqlx::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use wamn_event::reader::{
-    PUBLISH_WAIT, RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure,
-    SessionFate,
+    RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
@@ -30,8 +29,6 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLICATION_WAIT_LIMIT: Duration = Duration::from_secs(120);
-// A queued frame can wait for the reader to finish a publish and other I/O.
-const FRAME_DELIVERY_LIMIT: Duration = PUBLISH_WAIT.saturating_add(REPLICATION_WAIT_LIMIT);
 
 /// A verified connection and progress shared by one reader's sessions.
 pub struct ReplicationSource {
@@ -784,13 +781,8 @@ async fn pump(
 ) -> Result<(), ReplicationError> {
     let mut reported = stream.shared_lsn_feedback.get_flushed_lsn();
     loop {
-        let confirmed = stream
-            .shared_lsn_feedback
-            .get_flushed_lsn()
-            .min(stream.current_lsn());
-        if confirmed > reported {
-            send_feedback(stream).await?;
-            reported = confirmed;
+        if confirmed_lsn(stream) > reported {
+            reported = stream.report().await?;
         }
         let read = replication_wait(
             "read PostgreSQL stream",
@@ -805,42 +797,50 @@ async fn pump(
         };
         // A broker wait can fill the channel. Keep reporting the confirmed
         // position without buffering more WAL in that case.
-        let deliver = async {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => return Ok(false),
-                    permit = sender.reserve() => {
-                        let Ok(permit) = permit else { return Ok(false) };
-                        permit.send(event);
-                        return Ok(true);
-                    }
-                    () = tokio::time::sleep(PAUSED_FEEDBACK_INTERVAL) => {
-                        let confirmed = stream.shared_lsn_feedback.get_flushed_lsn().min(stream.current_lsn());
-                        send_feedback(stream).await?;
-                        reported = confirmed;
-                    }
-                }
-            }
-        };
-        if !wait_for_frame_delivery(deliver).await? {
+        if !deliver_frame(sender, event, token, stream, &mut reported).await? {
             return Ok(());
         }
     }
 }
 
-async fn wait_for_frame_delivery(
-    deliver: impl Future<Output = Result<bool, ReplicationError>>,
-) -> Result<bool, ReplicationError> {
-    replication_wait("deliver replication frame", FRAME_DELIVERY_LIMIT, deliver)
-        .await
-        .map_err(|_| ReplicationError::Timeout("deliver replication frame".into()))?
+pub(super) trait PausedFeedback {
+    async fn report(&mut self) -> Result<u64, ReplicationError>;
 }
 
-async fn send_feedback(stream: &mut LogicalReplicationStream) -> Result<(), ReplicationError> {
-    tokio::time::timeout(QUERY_TIMEOUT, stream.send_feedback())
-        .await
-        .map_err(|_| ReplicationError::Timeout("send CDC feedback".into()))?
+impl PausedFeedback for LogicalReplicationStream {
+    async fn report(&mut self) -> Result<u64, ReplicationError> {
+        let confirmed = confirmed_lsn(self);
+        tokio::time::timeout(QUERY_TIMEOUT, self.send_feedback())
+            .await
+            .map_err(|_| ReplicationError::Timeout("send CDC feedback".into()))??;
+        Ok(confirmed)
+    }
+}
+
+// The reader renews its deadline on publish progress and cancels the pump on exit.
+pub(super) async fn deliver_frame<T>(
+    sender: &mpsc::Sender<T>,
+    event: T,
+    token: &CancellationToken,
+    feedback: &mut impl PausedFeedback,
+    reported: &mut u64,
+) -> Result<bool, ReplicationError> {
+    let mut send = std::pin::pin!(sender.send(event));
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return Ok(false),
+            result = &mut send => return Ok(result.is_ok()),
+            () = tokio::time::sleep(PAUSED_FEEDBACK_INTERVAL) => *reported = feedback.report().await?,
+        }
+    }
+}
+
+fn confirmed_lsn(stream: &LogicalReplicationStream) -> u64 {
+    stream
+        .shared_lsn_feedback
+        .get_flushed_lsn()
+        .min(stream.current_lsn())
 }
 
 impl Drop for ReplicationSession<'_> {
@@ -977,26 +977,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(StartFailure::database(&absent), StartFailure::CaptureGap);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_full_replication_channel_can_wait_out_publish_retries() {
-        let (sender, mut receiver) = mpsc::channel(1);
-        sender.try_send(1).unwrap();
-        let receive = async {
-            tokio::time::sleep(PUBLISH_WAIT).await;
-            assert_eq!(receiver.recv().await, Some(1));
-            assert_eq!(receiver.recv().await, Some(2));
-        };
-        let (sent, ()) = tokio::time::timeout(PUBLISH_WAIT + QUERY_TIMEOUT, async {
-            tokio::join!(
-                wait_for_frame_delivery(async { Ok(sender.send(2).await.is_ok()) }),
-                receive,
-            )
-        })
-        .await
-        .unwrap();
-        assert!(sent.unwrap());
     }
 
     #[test]

@@ -96,14 +96,23 @@ mod tests {
         assert_eq!(status(&request, &probes), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    struct Transaction(usize);
+    #[derive(Default)]
+    struct Transaction {
+        frame: usize,
+        after_rows: Option<tokio::sync::mpsc::Receiver<ReplicationFrame<()>>>,
+    }
 
     impl ReplicationInput for Transaction {
         type Row = ();
 
         async fn next_frame(&mut self) -> Result<Option<ReplicationFrame<()>>, SessionFailure> {
-            self.0 += 1;
-            Ok(Some(match self.0 {
+            if self.frame >= 4
+                && let Some(receiver) = &mut self.after_rows
+            {
+                return Ok(receiver.recv().await);
+            }
+            self.frame += 1;
+            Ok(Some(match self.frame {
                 1 => ReplicationFrame::Begin {
                     txid: 1,
                     commit_ts: std::time::SystemTime::UNIX_EPOCH.into(),
@@ -165,6 +174,7 @@ mod tests {
     #[derive(Default)]
     struct Broker {
         retry: bool,
+        started: Option<tokio::time::Instant>,
         full: bool,
         oversized: bool,
         attempts: AtomicUsize,
@@ -180,13 +190,19 @@ mod tests {
         fn is_capacity_error(&self, _: &anyhow::Error) -> bool {
             self.full
         }
-        async fn publish(&self, _: &str, _: &str, _: &Bytes) -> anyhow::Result<Published> {
+        async fn publish(&self, _: &str, _: &str, payload: &Bytes) -> anyhow::Result<Published> {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             anyhow::ensure!(!self.full, "stream full");
             if self.retry {
                 return std::future::pending().await;
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let Some(start) = self.started {
+                let wamn_event::SourceEvent::Cdc(event) = wamn_event::SourceEvent::decode(payload)?;
+                let delay = Duration::from_secs(200 * (event.identity.row_ordinal + 1));
+                tokio::time::sleep_until(start + delay).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
             Ok(Published { duplicate: false })
         }
     }
@@ -210,7 +226,7 @@ mod tests {
             retry,
             ..Broker::default()
         };
-        let mut input = Transaction(0);
+        let mut input = Transaction::default();
         let mut run = std::pin::pin!(drain(
             &mut input,
             &config,
@@ -240,6 +256,67 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_full_replication_channel_can_wait_out_publish_retries() {
+        struct Feedback;
+        impl crate::replication::PausedFeedback for Feedback {
+            fn report(
+                &mut self,
+            ) -> impl Future<Output = Result<u64, pg_walstream::ReplicationError>> {
+                std::future::ready(Ok(0))
+            }
+        }
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut input = Transaction {
+            frame: 0,
+            after_rows: Some(receiver),
+        };
+        let start = tokio::time::Instant::now();
+        let broker = Broker {
+            started: Some(start),
+            ..Broker::default()
+        };
+        let probes = Probes::default();
+        let _readiness = open_session(&probes.ready, true);
+        let config = config();
+        let pump = async move {
+            let token = tokio_util::sync::CancellationToken::new();
+            let mut reported = 0;
+            // The first keepalive pauses reads. The second fills the channel.
+            for wal_end in 1..=3 {
+                assert!(
+                    crate::replication::deliver_frame(
+                        &sender,
+                        ReplicationFrame::Keepalive { wal_end },
+                        &token,
+                        &mut Feedback,
+                        &mut reported,
+                    )
+                    .await
+                    .unwrap()
+                );
+            }
+            assert!(start.elapsed() >= Duration::from_mins(10));
+        };
+        let (sent, outcome) = tokio::join!(
+            tokio::time::timeout(Duration::from_mins(11), pump),
+            drain(
+                &mut input,
+                &config,
+                &broker,
+                &probes.ready,
+                &|| false,
+                std::future::pending()
+            )
+        );
+        sent.unwrap();
+        outcome.result.unwrap();
+        assert_eq!(
+            status(&Request::get("/livez").body(()).unwrap(), &probes),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn expired_publishing_ends_the_session_and_clears_readiness() {
         use wamn_event::reader::PUBLISH_WAIT;
         let probes = Probes::default();
@@ -250,7 +327,7 @@ mod tests {
             retry: true,
             ..Broker::default()
         };
-        let mut input = Transaction(0);
+        let mut input = Transaction::default();
         let mut run = std::pin::pin!(reader.capture(
             &mut input,
             &config,
@@ -322,7 +399,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(65),
             drain(
-                &mut Transaction(0),
+                &mut Transaction::default(),
                 &config(),
                 &broker,
                 &AtomicBool::new(true),
@@ -354,7 +431,7 @@ mod tests {
         for _ in 0..2 {
             reader
                 .capture(
-                    &mut Transaction(0),
+                    &mut Transaction::default(),
                     &config(),
                     &broker,
                     &token,
@@ -372,7 +449,7 @@ mod tests {
             );
         }
         // A successful open alone cannot clear a processing failure.
-        let mut input = Transaction(0);
+        let mut input = Transaction::default();
         let config = config();
         let retry = Broker::default();
         let mut capture = std::pin::pin!(reader.capture(

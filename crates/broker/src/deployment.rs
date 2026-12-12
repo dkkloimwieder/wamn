@@ -1,13 +1,11 @@
-//! Deploy-time NATS stream and capture reads.
+//! Deploy-time NATS stream provisioning and removal.
 
 use anyhow::{Context as _, ensure};
-use async_nats::header::NATS_MESSAGE_ID;
-use async_nats::jetstream::stream::{Config, RawMessageErrorKind};
+use async_nats::jetstream::stream::Config;
 use async_nats::{ConnectOptions, ServerAddr};
 use std::time::Duration;
 use std::{num::NonZeroU32, path::Path};
 use tokio::time::{Instant, timeout, timeout_at};
-use wamn_event::{CdcIdentity, SourceEvent, verified_source_event_id};
 use wamn_registry::Triple;
 
 use crate::{
@@ -154,48 +152,6 @@ async fn admin(url: &str, credentials: &str) -> anyhow::Result<async_nats::jetst
 fn admin_options(credentials: &str) -> anyhow::Result<ConnectOptions> {
     let options = crate::nats::user_options(ConnectOptions::new(), credentials)?;
     Ok(crate::nats::tls_options(options, Some(Path::new(CA_FILE))))
-}
-
-/// Observe the highest retained event position. Earlier events can still be missing.
-pub async fn highest_capture_event(
-    source: &mut async_nats::jetstream::stream::Stream,
-    target: &Triple,
-) -> anyhow::Result<Option<CdcIdentity>> {
-    let state = &timeout(DEPLOYMENT_TIMEOUT, source.info())
-        .await
-        .context("NATS deadline elapsed reading source stream information")??
-        .state;
-    let mut highest = None;
-    let position = |id: CdcIdentity| (id.system_id, id.timeline, id.commit_lsn, id.row_ordinal);
-    for sequence in state.first_sequence.max(1)..=state.last_sequence {
-        match timeout(DEPLOYMENT_TIMEOUT, source.get_raw_message(sequence))
-            .await
-            .with_context(|| {
-                format!("NATS deadline elapsed reading source stream at sequence {sequence}")
-            })? {
-            Ok(message) => {
-                let ids = message
-                    .headers
-                    .get_all(NATS_MESSAGE_ID)
-                    .map(async_nats::HeaderValue::as_str)
-                    .collect::<Vec<_>>();
-                // A record with an invalid CDC envelope or message ID does not establish a CDC position.
-                if let Ok(SourceEvent::Cdc(envelope)) = SourceEvent::decode(&message.payload)
-                    && verified_source_event_id(&target.project, &target.env, &envelope, &ids)
-                        .is_some()
-                    && highest.is_none_or(|id| position(envelope.identity) > position(id))
-                {
-                    highest = Some(envelope.identity);
-                }
-            }
-            Err(error) if error.kind() == RawMessageErrorKind::NoMessageFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("read the source stream at sequence {sequence}"));
-            }
-        }
-    }
-    Ok(highest)
 }
 
 #[cfg(test)]

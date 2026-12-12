@@ -113,55 +113,6 @@ async fn confirmed(observer: &mut PgConnection) -> Result<String> {
     .await?)
 }
 
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn a_late_older_event_does_not_lower_the_observed_position() -> Result<()> {
-    let mut capture = Box::pin(Capture::new(false)).await?;
-    let publisher = capture.publisher(&capture.url).await?;
-    let target = &capture.config.target;
-    let newer = wamn_event::CdcIdentity {
-        system_id: 1,
-        timeline: 1,
-        commit_lsn: 42,
-        row_ordinal: 0,
-    };
-    for identity in [
-        newer,
-        wamn_event::CdcIdentity {
-            commit_lsn: 41,
-            ..newer
-        },
-    ] {
-        let event = wamn_event::Envelope {
-            op: wamn_event::Op::Insert,
-            old: None,
-            new: None,
-            unavailable: vec![],
-            package_id: "billing".parse()?,
-            entity: "invoice".into(),
-            table: "retry_source".into(),
-            identity,
-            txid: 1,
-            commit_ts: std::time::SystemTime::now().into(),
-            causation: None,
-        };
-        let subject = wamn_event::subject(
-            &target.org,
-            &target.project,
-            &target.env,
-            &event.entity,
-            event.op,
-        );
-        let id = wamn_event::msg_id(&target.project, &target.env, &identity);
-        let body = Bytes::from(serde_json::to_vec(&SourceEvent::Cdc(event))?);
-        publisher.publish(&subject, &id, &body).await?;
-    }
-    let highest =
-        wamn_broker::deployment::highest_capture_event(&mut capture.stream, target).await?;
-    assert_eq!(highest, Some(newer));
-    Ok(())
-}
-
 // Interrupt a large transaction after storage but before its last acknowledgement.
 const ROWS: i32 = 768;
 struct LostReplies<'a> {
@@ -215,6 +166,7 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
     input.shutdown().await;
     drop(input);
     assert_eq!(confirmed(&mut capture.observer).await?, before);
+    let last_before_restart = capture.stream.info().await?.state.last_sequence;
     sleep(capture.stream.cached_info().config.duplicate_window * 2).await;
     let commit = commit_position(&capture.stream, 1).await?;
     let stop = CancellationToken::new();
@@ -231,7 +183,8 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
         while !commit_confirmed(&mut capture.observer, &commit).await? {
             sleep(Duration::from_millis(20)).await;
         }
-        let mut ids = std::collections::HashSet::new();
+        let mut original = std::collections::HashSet::new();
+        let mut replayed = std::collections::HashSet::new();
         let state = &capture.stream.info().await?.state;
         for sequence in state.first_sequence..=state.last_sequence {
             let message = capture.stream.get_raw_message(sequence).await?;
@@ -245,12 +198,20 @@ async fn crash_replays_unconfirmed_events_without_a_gap() -> Result<()> {
                 id.as_str(),
                 wamn_event::msg_id(&target.project, &target.env, &event.identity)
             );
-            ids.insert(event.identity);
+            if sequence <= last_before_restart {
+                original.insert(event.identity);
+            } else {
+                replayed.insert(event.identity);
+            }
         }
-        let mut identity = *ids.iter().next().context("no captured events")?;
+        assert!(
+            replayed == original,
+            "replay changed or omitted event identities"
+        );
+        let mut identity = *original.iter().next().context("no captured events")?;
         for ordinal in 0..ROWS as u64 {
             identity.row_ordinal = ordinal;
-            assert!(ids.contains(&identity));
+            assert!(original.contains(&identity));
         }
         stop.cancel();
         Ok::<(), anyhow::Error>(())
