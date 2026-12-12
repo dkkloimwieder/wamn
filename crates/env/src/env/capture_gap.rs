@@ -17,7 +17,8 @@ async fn set_paused(
     paused: bool,
 ) -> anyhow::Result<()> {
     let owner = connection_for(triple, instance, &platform.cluster.namespace);
-    super::release::update_capture(platform, system, triple, instance, &owner, None, paused)
+    let applied = env_sql_effects::require_project_applied(system, triple).await?;
+    super::release::update_capture(platform, system, triple, instance, &owner, &applied, paused)
         .await?;
     if !paused && platform.cluster.reader_exists(triple).await? {
         platform.cluster.wait_reader_ready(triple).await?;

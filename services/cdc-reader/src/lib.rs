@@ -23,6 +23,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(10);
 pub struct Reader {
     gap_reported: bool,
     processing_failed: bool,
+    mapping_report: Option<(Arc<str>, Arc<str>, tokio::time::Instant)>,
     last_failure: Option<StartFailure>,
 }
 
@@ -139,6 +140,7 @@ impl Reader {
         };
         if outcome.as_ref().is_some_and(|outcome| outcome.commits > 0) {
             self.processing_failed = false;
+            self.mapping_report = None;
         }
         let fate = match outcome {
             Some(outcome) => match outcome.result {
@@ -152,6 +154,20 @@ impl Reader {
             None => SessionFate::Reopen,
         };
         match fate {
+            SessionFate::Mapping { schema, table } => {
+                self.processing_failed = true;
+                if self.mapping_report.as_ref().is_none_or(
+                    |(previous_schema, previous_table, last)| {
+                        previous_schema != &schema
+                            || previous_table != &table
+                            || last.elapsed() >= config.stall_threshold
+                    },
+                ) {
+                    tracing::error!(target: "wamn::event_reader", event = "CDC_MAPPING_STALLED",
+                        %schema, %table, "Waiting for a valid relation mapping. The reader holds the replication position.");
+                    self.mapping_report = Some((schema, table, tokio::time::Instant::now()));
+                }
+            }
             SessionFate::Fatal if !self.processing_failed => {
                 self.processing_failed = true;
                 tracing::error!(target: "wamn::event_reader", event = "CDC_PROCESSING_FAILED",

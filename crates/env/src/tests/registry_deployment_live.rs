@@ -90,7 +90,6 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
         postgres: serde_json::from_value(json!({"image": "example.invalid/postgres:test"}))?,
         nats_public_key: "fixture-public-key".into(),
         schemas: vec![],
-        tables: Some(Vec::new()),
     };
     configuration::write_applied(&mut provision, &triple, Some(&applied)).await?;
     configuration::write_env(

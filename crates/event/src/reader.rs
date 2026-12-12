@@ -39,6 +39,7 @@ pub struct ReaderConfig {
 pub enum SessionFate {
     Cancelled,
     CaptureGap,
+    Mapping { schema: Arc<str>, table: Arc<str> },
     Fatal,
     Reopen,
 }
@@ -280,7 +281,6 @@ async fn drain_frames<I: ReplicationInput>(
 ) -> Result<(), SessionFailure> {
     let mut txn = None;
     let mut wait_for_stop = std::pin::pin!(wait_for_stop);
-    // OIDs survive renames, so a resolution stays correct for this session.
     let mut relation_classifications: HashMap<u32, RelationClassification> = HashMap::new();
     let mut last_begin_lsn = None;
     let mut keepalive = None;
@@ -463,6 +463,8 @@ async fn drain_frames<I: ReplicationInput>(
         let ordinal = frame.next_ordinal;
         frame.next_ordinal += 1;
         if CONTROL_OWNED_RELATION_TABLES.contains(&table.as_ref()) {
+            // Map writes precede later changes in WAL, even for an unchanged OID.
+            relation_classifications.clear();
             continue;
         }
         let classification = classify_relation(
@@ -472,7 +474,16 @@ async fn drain_frames<I: ReplicationInput>(
             relation_oid,
             &table,
         )
-        .await?;
+        .await
+        .map_err(|mut error| {
+            if error.fate == SessionFate::Fatal {
+                error.fate = SessionFate::Mapping {
+                    schema,
+                    table: Arc::clone(&table),
+                };
+            }
+            error
+        })?;
         match classification {
             RelationClassification::Entity {
                 package_id,
@@ -962,6 +973,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     const UNAVAILABLE_RELATION: u32 = u32::MAX;
+    const CHANGED_RELATION: u32 = u32::MAX - 2;
     const UNMAPPED_RELATION: u32 = u32::MAX - 1;
 
     struct Input<'a> {
@@ -999,21 +1011,28 @@ mod tests {
             _: &str,
             oid: u32,
         ) -> impl Future<Output = Result<RelationClassification, SessionFailure>> + Send {
-            ready(if oid == UNMAPPED_RELATION {
-                Err(SessionFailure {
-                    fate: SessionFate::Fatal,
-                    source: anyhow::anyhow!("relation mapping is missing"),
-                })
-            } else if oid == UNAVAILABLE_RELATION {
-                Err(SessionFailure::reopen(anyhow::anyhow!(
-                    "relation lookup failed"
-                )))
-            } else {
-                Ok(RelationClassification::Entity {
-                    package_id: "orders".parse().unwrap(),
-                    entity_id: "order".into(),
-                })
-            })
+            ready(
+                if oid == CHANGED_RELATION && self.confirmed_position() >= 44 {
+                    Ok(RelationClassification::Excluded {
+                        package_id: "orders".parse().unwrap(),
+                        relation_id: "former_source".into(),
+                    })
+                } else if oid == UNMAPPED_RELATION {
+                    Err(SessionFailure {
+                        fate: SessionFate::Fatal,
+                        source: anyhow::anyhow!("relation mapping is missing"),
+                    })
+                } else if oid == UNAVAILABLE_RELATION {
+                    Err(SessionFailure::reopen(anyhow::anyhow!(
+                        "relation lookup failed"
+                    )))
+                } else {
+                    Ok(RelationClassification::Entity {
+                        package_id: "orders".parse().unwrap(),
+                        entity_id: "order".into(),
+                    })
+                },
+            )
         }
 
         fn key_columns(
@@ -1435,9 +1454,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_map_change_excludes_the_cached_table_and_preserves_other_row_ordinals() {
+        let changed = || {
+            let mut change = row();
+            if let ReplicationFrame::Row { relation_oid, .. } = &mut change {
+                *relation_oid = CHANGED_RELATION;
+            }
+            change
+        };
+        let mut mapping = row();
+        if let ReplicationFrame::Row {
+            table,
+            relation_oid,
+            ..
+        } = &mut mapping
+        {
+            *table = wamn_package::manifest::CDC_EXCLUSION_TABLE.into();
+            *relation_oid = 2;
+        }
+        let confirmed = AtomicU64::new(1);
+        let mut input = Input {
+            frames: [
+                begin(41),
+                changed(),
+                commit(41),
+                begin(43),
+                mapping,
+                commit(43),
+                begin(45),
+                changed(),
+                row(),
+                commit(45),
+            ]
+            .into(),
+            confirmed: &confirmed,
+            hold_open: false,
+            late_frame: None,
+        };
+        let publisher = Publisher::default();
+        drain(
+            &mut input,
+            &reader_config(),
+            &publisher,
+            &AtomicBool::new(true),
+            &|| false,
+            pending(),
+        )
+        .await
+        .result
+        .unwrap();
+        let sent = publisher.sent.lock().unwrap();
+        assert_eq!(
+            sent.iter().map(|event| event.ordinal).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(confirmed.load(Relaxed), 46);
+    }
+
+    #[tokio::test]
     async fn failed_relation_resolution_holds_the_open_commit() {
         for (oid, fate) in [
-            (UNMAPPED_RELATION, SessionFate::Fatal),
+            (
+                UNMAPPED_RELATION,
+                SessionFate::Mapping {
+                    schema: "orders".into(),
+                    table: "orders".into(),
+                },
+            ),
             (UNAVAILABLE_RELATION, SessionFate::Reopen),
         ] {
             let confirmed = AtomicU64::new(1);

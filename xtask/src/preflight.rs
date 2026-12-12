@@ -484,7 +484,6 @@ async fn render(
         &cluster,
         &publication,
         &[],
-        &[],
     )["publication"]
         .take();
     project_values["databaseConfig"] =
@@ -529,14 +528,7 @@ async fn render(
     let digest = package_digest(&package);
     selection.current = Some(digest);
     selection.packages = BTreeSet::from([package.clone()]);
-    let schemas: Vec<wamn_package::canonical_name::CanonicalName> = manifest
-        .models
-        .values()
-        .map(|model| model.schema.clone().into())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let tables: Vec<_> = wamn_package::package_schema::captured_tables(&manifest).collect();
+    let schemas = wamn_package::package_schema::publication_schemas([&manifest]);
     let manifests = BTreeMap::from([(package, manifest)]);
     let platform_registry = wamn_platform_install::org::field(control, "platform_registry")?;
     let integration_base = wamn_registry::integration_artifact_base(platform_registry);
@@ -569,14 +561,13 @@ async fn render(
         .await?,
     );
 
-    // Deployment renders the project values with the selected publication tables.
+    // Deployment renders the project values with the application schemas.
     project_values["publication"] = wamn_env::env::chart_values::publication_values(
         &triple,
         &instance,
         &cluster,
         &publication,
         &schemas,
-        &tables,
     )["publication"]
         .take();
     let deployed_file = write_json(directory, "project-deployed-values.json", &project_values)?;

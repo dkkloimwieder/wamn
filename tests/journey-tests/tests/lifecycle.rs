@@ -9,18 +9,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
-use common::host::{FIXTURE, FIXTURE_PACKAGE, Forward, app_get, control, fixture, ready, runtime};
+use common::host::{FIXTURE, FIXTURE_PACKAGE, app_get, control, fixture, ready, runtime};
 use common::request::{delete_host, until, wait_host_restarted, wamn};
 use common::{
-    App, Env, Org, PLATFORM, Routes, active_project_cluster, observe_project_cluster,
-    prepare_caller, probe_image, probe_template, run, run_job, secret_key,
+    App, Env, Org, Routes, active_project_cluster, nats::capture_messages, observe_project_cluster,
+    prepare_caller, probe_image, probe_template, run, run_job,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::try_join_all;
 use hyper::StatusCode;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
+use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::Api;
 use kube::api::{
     ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
@@ -30,12 +29,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
-use wamn_broker::nats::{CREDENTIALS_KEY, InitialConnect, connect, tls_options, user_options};
 use wamn_env::app_chart::plan::workload_name;
 use wamn_event::{Op, SourceEvent};
 use wamn_http_client::HttpClient;
 use wamn_registry::{name, resource_names};
-use zeroize::Zeroizing;
 
 /// The CLI allows 16 minutes for a Job after submission, including the host drain.
 const COMMAND_DEADLINE: Duration = Duration::from_mins(17);
@@ -56,13 +53,21 @@ common::journey! {
             .await?.context("active project instance")?;
         let capture = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
 
-        apply_capture_fixture(env, &filtered).await?;
-        // Simulate the membership lost when PostgreSQL drops and recreates a table.
-        let quoted = postgres_protocol::escape::escape_identifier(&capture);
-        common::inject_project_fault(env, &format!("ALTER PUBLICATION {quoted} DROP TABLE inventory.widget")).await?;
-        apply_capture_fixture(env, &filtered).await?;
-
         let (_forward, mut messages) = capture_messages(env).await?;
+        let before = uuid::Uuid::now_v7().to_string();
+        app.routes.post("/small_counter/create", serde_json::json!({
+            "request_id": before, "idempotency_key": before, "label": "before"
+        })).await?;
+        timeout(OBSERVE_DEADLINE, async {
+            loop {
+                let message = messages.next().await.context("source stream ended")??;
+                let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+                if event.entity == "small_counter" {
+                    break Ok::<_, anyhow::Error>(());
+                }
+            }
+        }).await??;
+        apply_capture_fixture(env, &filtered).await?;
         let first = create_widget(&app.routes).await?;
         let id = uuid::Uuid::now_v7().to_string();
         let excluded = app.routes.post("/small_counter/create", serde_json::json!({
@@ -781,55 +786,6 @@ async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<(
         }
     }
     anyhow::bail!("the stream ended before the CDC reader published widget {widget}")
-}
-
-async fn capture_messages(env: &Env) -> anyhow::Result<(Forward, pull::Stream)> {
-    let triple = &env.triple;
-    let client = &env.org.cluster.client;
-    let namespace = env.namespace();
-    let ca = Api::<ConfigMap>::namespaced(client.clone(), &namespace)
-        .get("nats-ca")
-        .await?
-        .data
-        .and_then(|mut data| data.remove("ca.crt"))
-        .context("the NATS CA has no ca.crt")?;
-    let scratch = tempfile::tempdir()?;
-    let ca_file = scratch.path().join("nats-ca.crt");
-    std::fs::write(&ca_file, ca)?;
-    let forward = Forward::start(client, PLATFORM, "wamn-nats-0", 4222).await?;
-    let secret = name::env_nats_secret(&triple.org, &triple.env, "workflow-native");
-    let creds = Zeroizing::new(secret_key(client, &namespace, &secret, CREDENTIALS_KEY).await?);
-    let options = user_options(
-        async_nats::ConnectOptions::new().ignore_discovered_servers(),
-        std::str::from_utf8(&creds).context("decode the workflow NATS credential")?,
-    )?;
-    drop(creds);
-    let broker = connect(
-        tls_options(options, Some(&ca_file)),
-        &forward.address().to_string(),
-        InitialConnect::Once,
-    )
-    .await?;
-    let stream = name::stream_name(&triple.org, &triple.project, &triple.env);
-    let consumer = async_nats::jetstream::new(broker)
-        .create_consumer_on_stream(
-            pull::Config {
-                ack_policy: AckPolicy::None,
-                deliver_policy: DeliverPolicy::New,
-                // CDC subjects have an entity and operation after the project prefix.
-                filter_subject: name::event_subject(
-                    &triple.org,
-                    &triple.project,
-                    &triple.env,
-                    "*.*",
-                ),
-                inactive_threshold: OBSERVE_DEADLINE,
-                ..Default::default()
-            },
-            &stream,
-        )
-        .await?;
-    Ok((forward, consumer.messages().await?))
 }
 
 async fn probe_project_primary(env: &Env, project: &str, expected: &str) -> anyhow::Result<()> {

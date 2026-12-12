@@ -211,36 +211,47 @@ pub(crate) async fn host_capacity(
     Ok(capacity)
 }
 
-/// Whether the environment's CDC is in place, judged by what it observes: the
-/// publication `cdc_name` captures exactly `tables` in database `project`, the
-/// connection the probe runs on.
-///
-/// # Errors
-///
-/// When the probe fails.
-pub(crate) async fn cdc_in_place(
+/// A missing position is valid only before activation or after deliberate removal.
+pub(crate) async fn capture_available(owner: &str, publication: &str) -> anyhow::Result<bool> {
+    let usable = sqlx::query_scalar::<_, bool>(
+        "SELECT database = current_database() AND plugin = 'pgoutput' AND failover
+            AND confirmed_flush_lsn IS NOT NULL AND invalidation_reason IS NULL
+            AND wal_status IS DISTINCT FROM 'lost'
+         FROM pg_replication_slots WHERE slot_name = $1",
+    )
+    .bind(publication)
+    .fetch_optional(&mut connect(owner).await?)
+    .await?;
+    ensure!(
+        usable != Some(false),
+        "unusable capture position, recover the capture gap"
+    );
+    Ok(usable.is_some())
+}
+
+async fn cdc_in_place(
     project: &mut sqlx::PgConnection,
     cdc_name: &str,
-    tables: &[wamn_package::package_schema::PublicationTable],
+    schemas: &[wamn_package::canonical_name::CanonicalName],
 ) -> anyhow::Result<bool> {
+    let schemas: Vec<_> = schemas
+        .iter()
+        .map(wamn_package::canonical_name::CanonicalName::as_str)
+        .collect();
     sqlx::query_scalar(
-        "WITH expected AS (SELECT schema, name FROM jsonb_to_recordset($2) AS t(schema text, name text)),
-              published AS (SELECT schemaname::text, tablename::text FROM pg_publication_tables WHERE pubname = $1)
-         SELECT EXISTS (
+        "SELECT EXISTS (
              SELECT FROM pg_publication p WHERE p.pubname = $1 AND NOT p.puballtables
-             AND NOT EXISTS (SELECT FROM pg_publication_namespace n WHERE n.pnpubid = p.oid)
-             AND NOT EXISTS (
-                 (SELECT * FROM published EXCEPT SELECT * FROM expected)
-                 UNION ALL
-                 (SELECT * FROM expected EXCEPT SELECT * FROM published)
-             )
+             AND ARRAY(SELECT n.nspname::text FROM pg_publication_namespace pn
+                       JOIN pg_namespace n ON n.oid = pn.pnnspid
+                       WHERE pn.pnpubid = p.oid ORDER BY 1)
+                 = ARRAY(SELECT unnest($2::text[]) ORDER BY 1)
          )",
     )
     .bind(cdc_name)
-    .bind(sqlx::types::Json(tables))
+    .bind(schemas)
     .fetch_one(&mut *project)
     .await
-    .context("probe the CDC publication tables")
+    .context("probe the CDC publication schema")
 }
 
 /// Wait for the chart's publication before creating the failover capture position.
@@ -250,11 +261,10 @@ pub(crate) async fn prepare_cdc(
     database: &str,
     publication: &str,
     schemas: &[wamn_package::canonical_name::CanonicalName],
-    tables: &[wamn_package::package_schema::PublicationTable],
 ) -> anyhow::Result<()> {
     let mut project = connect(owner).await?;
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        while !cdc_in_place(&mut project, publication, tables).await? {
+        while !cdc_in_place(&mut project, publication, schemas).await? {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         Ok::<_, anyhow::Error>(())

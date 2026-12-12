@@ -92,3 +92,48 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn a_model_can_leave_and_rejoin_capture_on_the_same_table() -> anyhow::Result<()> {
+    use wamn_test_infrastructure::database;
+    let project = database::project().await?;
+    let owner = database::database_admin_url(&project.postgres, &project.database)?;
+    let migration = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let scratch = tempfile::tempdir()?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let mut original = None;
+    for (version, excluded) in [("1.0.0", false), ("1.0.1", true), ("1.0.2", false)] {
+        let package = write_package(
+            scratch.path(),
+            "first",
+            "item",
+            version,
+            "CREATE TABLE fixture_app.item(id int PRIMARY KEY)",
+        )?;
+        if excluded {
+            let path = package.path.join(COMPILED_MANIFEST);
+            let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            manifest["models"]["item"]["cdc"] = "excluded".into();
+            std::fs::write(path, serde_json::to_vec(&manifest)?)?;
+        }
+        apply_package::apply_package(ApplyPackageRequest {
+            package,
+            database_url: owner.to_string(),
+            migration_database_url: migration.to_string(),
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+        })
+        .await?;
+        let (oid, entity, exclusion): (sqlx::postgres::types::Oid, bool, bool) = sqlx::query_as(
+            "SELECT oid,
+                EXISTS (SELECT FROM fixture_app.wamn_entity WHERE relation_oid=c.oid AND package_id='first' AND entity_id='item'),
+                EXISTS (SELECT FROM fixture_app.wamn_cdc_exclusion WHERE relation_oid=c.oid AND package_id='first' AND relation_id='item')
+             FROM pg_class c WHERE oid='fixture_app.item'::regclass",
+        ).fetch_one(&mut observer).await?;
+        assert_eq!(*original.get_or_insert(oid), oid);
+        assert_eq!((entity, exclusion), (!excluded, excluded));
+    }
+    Ok(())
+}

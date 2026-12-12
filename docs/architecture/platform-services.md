@@ -381,6 +381,9 @@ If the oldest publish blocks progress for five minutes, the reader closes the se
 It stays live but unready until it reopens replication from the confirmed position.
 If the reader cannot process a row, it reports the failure once and retries every ten seconds.
 It stays unready until it can confirm a commit.
+A table in the application schema that no package owns stalls capture until a package maps it or an administrator removes it.
+The reader holds its position and stays live but unready. It names the table immediately and repeats the report on the stall timer.
+Each retry reads the maps again. The reader discards cached classifications when it reads a map change.
 The reader confirms a commit to PostgreSQL only after JetStream acknowledges all its events and all earlier events.
 It continues to read while PostgreSQL processes feedback.
 A replacement resumes at the position that PostgreSQL confirmed. It needs no records from the prior reader.

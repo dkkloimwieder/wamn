@@ -1375,13 +1375,13 @@ Runtime privileges remain the database's responsibility.
 
 ## Event capture
 
-The project publication lists the captured tables from the installed package manifests.
-After each package install, WAMN compares the actual publication with those manifests and repairs any difference.
-The package that owns a model can set `cdc = "excluded"` to omit its table.
-The publication also omits record-history tables and internal relations.
+CloudNativePG publishes all tables in the application schemas, including tables that migrations create.
+The reader counts and skips history tables, internal relations and models whose owner sets `cdc = "excluded"`.
 A Data change workflow cannot use a model that its source package excludes.
-Project apply and refresh reuse the table list recorded for the current database instance.
-When no captured tables remain, WAMN removes the reader, the publication, and the replication slot.
+Package migrations commit before the package records its maps and digest. The [reader](platform-services.md#events) waits for missing maps.
+A successful deployment starts capture if any installed package needs it.
+Only a successful deployment with no captured models removes the reader, publication and replication slot.
+A failed or interrupted deployment keeps the replication position.
 
 ## Model versions
 

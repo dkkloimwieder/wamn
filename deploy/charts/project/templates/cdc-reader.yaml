@@ -1,4 +1,4 @@
-{{- with and (not .Values.deleteData) .Values.publication .Values.publication.tables .Values.cdcReader }}
+{{- with and (not .Values.deleteData) .Values.publication .Values.publication.schemas .Values.cdcReader }}
 {{- $database := deepCopy (required "cdcReader.database is required for the CDC reader" .database) }}
 {{- $databaseRoot := "/etc/wamn/db" }}
 {{- $_ := set $database "credential_root" $databaseRoot }}

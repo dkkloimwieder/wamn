@@ -163,11 +163,11 @@ pub(super) async fn read_project<'a>(
     settings: &'a PostgresSettings,
     sizing: HostSizing,
 ) -> anyhow::Result<ProjectApply<'a>> {
-    let (schemas, tables, pending_capacity) = env_sql_effects::read_project_applied(lock, triple)
+    let (schemas, pending_capacity) = env_sql_effects::read_project_applied(lock, triple)
         .await?
         .filter(|(recorded, _)| recorded == instance)
-        .map_or((Vec::new(), Some(Vec::new()), None), |(_, applied)| {
-            (applied.schemas, applied.tables, applied.pending_capacity)
+        .map_or((Vec::new(), None), |(_, applied)| {
+            (applied.schemas, applied.pending_capacity)
         });
     Ok(ProjectApply {
         pending_capacity,
@@ -177,7 +177,6 @@ pub(super) async fn read_project<'a>(
             .context("project database sizing is absent")?,
         postgres: settings,
         schemas,
-        tables,
         sizing,
     })
 }

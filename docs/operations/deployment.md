@@ -854,7 +854,7 @@ Each project Cluster has a CA that signs four login certificates and a separate 
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).
-During environment apply, the worker uses the publication tables from the saved settings for the project database instance.
+During environment apply, the worker uses the publication schemas from the saved settings for the project database instance.
 It uses an empty list for a new project.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
 CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.

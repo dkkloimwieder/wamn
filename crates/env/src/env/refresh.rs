@@ -241,7 +241,6 @@ pub(super) async fn read_projects<'a>(
                 database: applied.database,
                 postgres: settings,
                 schemas: applied.schemas,
-                tables: applied.tables,
                 sizing,
             },
             source: Source::Saved(apps),
@@ -340,7 +339,6 @@ pub(super) struct ProjectApply<'a> {
     pub database: Database,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
-    pub tables: Option<Vec<wamn_package::package_schema::PublicationTable>>,
     pub sizing: HostSizing,
 }
 
@@ -352,7 +350,6 @@ impl ProjectApply<'_> {
             postgres: self.postgres.clone(),
             nats_public_key,
             schemas: self.schemas,
-            tables: self.tables,
         }
     }
 }
@@ -361,7 +358,7 @@ async fn apply_project<'a>(
     release: &ProjectRelease<'_>,
     lock: &LifecycleLock,
     instance: &InstanceSuffix,
-    mut project: ProjectApply<'_>,
+    project: ProjectApply<'_>,
     apps: impl Iterator<Item = &'a AppName>,
     configure: Option<(&EnvDocument, Option<&AppName>)>,
 ) -> anyhow::Result<()> {
@@ -369,13 +366,6 @@ async fn apply_project<'a>(
     let triple = release.triple;
     let connection = release.connection;
     let owner = connection.to_json()?;
-    if project.tables.is_none() && !project.schemas.is_empty() {
-        platform.prepare_database(connection).await?;
-        let selection = super::operation::publication_selection(platform, &owner).await?;
-        project.schemas = selection.schemas;
-        project.tables = Some(selection.tables);
-    }
-
     let sizing = project.sizing;
     // A failed decrease can leave limits below the last successful host capacity.
     let wait_for_limits = sizing.raises_limits() || project.pending_capacity.is_some();
@@ -395,8 +385,6 @@ async fn apply_project<'a>(
     )?;
     values["cdcReader"]["pause"] = paused.into();
     release.require_current_runs_finished(None).await?;
-    super::release::reconcile_publication(platform, lock, triple, instance, connection, &applied)
-        .await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
@@ -425,18 +413,20 @@ async fn apply_project<'a>(
                 &platform.identity_issuer,
             )
             .await?;
-            let tables = applied.tables.as_deref().unwrap_or_default();
-            super::release::prepare_capture(
-                platform,
-                triple,
-                instance,
-                connection,
-                &applied.schemas,
-                tables,
-            )
-            .await?;
+            if !applied.schemas.is_empty() {
+                let name = wamn_registry::name::cdc_object_name(
+                    &triple.org,
+                    &triple.project,
+                    &triple.env,
+                    instance,
+                );
+                anyhow::ensure!(
+                    env_sql_effects::capture_available(&owner, &name).await?,
+                    "missing capture position, recover the capture gap"
+                );
+            }
             resources::ensure_stream(platform, triple).await?;
-            if !tables.is_empty() && !paused {
+            if !applied.schemas.is_empty() && !paused {
                 platform.cluster.wait_reader_ready(triple).await?;
             }
             if let Some((document, _)) = configure {

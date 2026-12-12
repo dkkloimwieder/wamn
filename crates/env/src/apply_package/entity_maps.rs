@@ -29,18 +29,25 @@ pub(super) async fn reconcile_entity_maps(
     }
 
     for model in &plan.models {
-        let relation_owner = &manifest
+        let declaration = manifest
             .models
             .get(model.model_id.as_str())
-            .expect("the migration plan preserves every manifest model")
-            .owner;
+            .expect("the migration plan preserves every manifest model");
+        if declaration.owner != manifest.package.id {
+            continue;
+        }
+        let map = if declaration.cdc.is_some() {
+            RelationMap::ExcludedModel
+        } else {
+            RelationMap::Entity
+        };
         reconcile_map(
             tx,
-            RelationMap::Entity,
+            map,
             model.schema.as_str(),
             model.table.as_str(),
             model.model_id.as_str(),
-            relation_owner,
+            &declaration.owner,
         )
         .await?;
     }
@@ -61,6 +68,7 @@ pub(super) async fn reconcile_entity_maps(
 #[derive(Clone, Copy)]
 enum RelationMap {
     Entity,
+    ExcludedModel,
     CdcExclusion,
 }
 
@@ -80,7 +88,7 @@ async fn reconcile_map(
             "entity map",
             "validate manifest model schema for entity-map query",
         ),
-        RelationMap::CdcExclusion => (
+        RelationMap::CdcExclusion | RelationMap::ExcludedModel => (
             CDC_EXCLUSION_TABLE,
             "relation_id",
             ENTITY_TABLE,
@@ -92,7 +100,7 @@ async fn reconcile_map(
     let quoted_schema = schema_name.quoted();
     let mapping_sql = format!(
         "SELECT mapped.package_id, mapped.{id_column}, mapped.table_name, \
-                other_map.relation_oid IS NOT NULL \
+                other_map.relation_oid \
            FROM pg_catalog.pg_class AS relation \
            JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace \
            LEFT JOIN {quoted_schema}.{map_table} AS mapped ON mapped.relation_oid = relation.oid \
@@ -111,16 +119,44 @@ async fn reconcile_map(
             RelationMap::Entity => bail!(
                 "package-model-relation-missing: {id} maps {schema}.{table} but the migration stream did not create that table"
             ),
-            RelationMap::CdcExclusion => bail!(
+            RelationMap::CdcExclusion | RelationMap::ExcludedModel => bail!(
                 "cdc-excluded-relation-missing: {id} maps {schema}.{table}, but the migration stream did not create that table"
             ),
         }
     };
 
-    if matches!(map, RelationMap::CdcExclusion) && mapping.get::<bool, _>(3) {
-        bail!(
-            "package-relation-classification-conflict: {schema}.{table} is already entity-mapped and cannot also be CDC-excluded"
+    if let Some(oid) = mapping.try_get::<Option<sqlx::postgres::types::Oid>, _>(3)? {
+        // Only the same owning model can change its capture setting.
+        let remove = match map {
+            RelationMap::Entity => {
+                "DELETE FROM wamn_cdc_exclusion WHERE relation_oid=$1 AND package_id=$2 AND relation_id=$3"
+            }
+            RelationMap::ExcludedModel => {
+                "DELETE FROM wamn_entity WHERE relation_oid=$1 AND package_id=$2 AND entity_id=$3"
+            }
+            RelationMap::CdcExclusion => bail!(
+                "package-relation-classification-conflict: {schema}.{table} is already entity-mapped"
+            ),
+        };
+        let previous: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+            .fetch_one(&mut **tx)
+            .await?;
+        sqlx::query("SELECT set_config('search_path', 'pg_catalog,' || quote_ident($1) || ',pg_temp', true)")
+            .bind(schema).execute(&mut **tx).await?;
+        let removed = sqlx::query(remove)
+            .bind(oid)
+            .bind(owner.as_str())
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        ensure!(
+            removed.rows_affected() == 1,
+            "package-relation-classification-conflict: {schema}.{table} belongs to another relation"
         );
+        sqlx::query("SELECT set_config('search_path', $1, true)")
+            .bind(previous)
+            .execute(&mut **tx)
+            .await?;
     }
     let mapped_package = mapping
         .try_get::<Option<String>, _>(0)?
@@ -129,16 +165,13 @@ async fn reconcile_map(
         .context("decode mapped package_id")?;
     let mapped_id = mapping.get::<Option<&str>, _>(1);
     let mapped_table = mapping.get::<Option<&str>, _>(2);
-    if matches!(map, RelationMap::Entity) && mapping.get::<bool, _>(3) {
-        bail!(
-            "package-relation-classification-conflict: {schema}.{table} is already CDC-excluded and cannot also map to model {id}"
-        );
-    }
     if let (Some(mapped_package), Some(mapped_id)) = (&mapped_package, mapped_id) {
         if mapped_package != owner || mapped_id != id {
             let refusal = match map {
                 RelationMap::Entity => "package-entity-oid-rebind-refused",
-                RelationMap::CdcExclusion => "package-cdc-exclusion-oid-rebind-refused",
+                RelationMap::CdcExclusion | RelationMap::ExcludedModel => {
+                    "package-cdc-exclusion-oid-rebind-refused"
+                }
             };
             bail!(
                 "{refusal}: {schema}.{table} is already mapped to {mapped_package}/{mapped_id}; cannot rebind it to {owner}/{id}"
@@ -154,7 +187,7 @@ async fn reconcile_map(
             "entity map",
             "package-entity-map-write-refused",
         ),
-        RelationMap::CdcExclusion => (
+        RelationMap::CdcExclusion | RelationMap::ExcludedModel => (
             crate::capture_sql::upsert_cdc_exclusion_map_sql(schema),
             "CDC exclusion",
             "package-cdc-exclusion-map-write-refused",

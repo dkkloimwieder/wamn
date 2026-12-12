@@ -258,7 +258,7 @@ pub(super) async fn app(
             let sequences =
                 stage::sequence_defaults(&document.membership(), packages.manifests.values())?;
             env_sql_effects::check_workflows(project, &app).await?;
-            apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
+            apply_sql(triple, &owner, &packages).await?;
             env_sql_effects::materialize_app_principals(
                 &platform_domain,
                 &owner,
@@ -284,11 +284,13 @@ pub(super) async fn app(
                     tracing::warn!(%error, "read the deployed revision for the platform journal");
                 }
             }
+            finish_capture(platform, system, triple, &connection, &packages).await?;
             Ok(json!({"release":digest}))
         }
         App::Apply(digest) => {
             let packages = Packages::open(platform, digest).await?;
-            apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
+            apply_sql(triple, &owner, &packages).await?;
+            finish_capture(platform, system, triple, &connection, &packages).await?;
             Ok(json!({"release":digest}))
         }
         App::Diff(digest) => {
@@ -376,29 +378,11 @@ fn app_config(values: &Value) -> anyhow::Result<AppConfig> {
     Ok(serde_json::from_str(text)?)
 }
 
-async fn apply_sql(
-    platform: &Platform,
-    system: &LifecycleLock,
-    triple: &Triple,
-    connection: &wamn_postgres::database::ConnectionConfig,
-    owner: &str,
-    packages: &Packages,
-) -> anyhow::Result<()> {
+async fn apply_sql(triple: &Triple, owner: &str, packages: &Packages) -> anyhow::Result<()> {
     let order = packages.order()?;
-    let installed = stage::open(
-        platform,
-        env_sql_effects::installed_packages_in_database(owner).await?,
-    )
-    .await?;
-    let mut current: BTreeMap<_, _> = installed
-        .iter()
-        .map(|(id, _, manifest)| (id, manifest))
-        .collect();
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
-    let instance = env_sql_effects::instance(system, triple).await?;
-    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
-    for (id, artifact) in order {
+    for (_, artifact) in order {
         apply_package(ApplyPackageRequest {
             package: artifact.package_root(),
             database_url: owner.into(),
@@ -408,68 +392,32 @@ async fn apply_sql(
             env: triple.env.clone(),
         })
         .await?;
-        current.insert(id, &packages.manifests[id]);
-        let publication = PublicationSelection::from_manifests(current.values().copied());
-        super::release::update_capture(
-            platform,
-            system,
-            triple,
-            &instance,
-            connection,
-            Some(&publication),
-            paused,
-        )
-        .await?;
-        super::release::prepare_capture(
-            platform,
-            triple,
-            &instance,
-            connection,
-            &publication.schemas,
-            &publication.tables,
-        )
-        .await?;
-        if !paused && !publication.tables.is_empty() {
-            platform.cluster.wait_reader_ready(triple).await?;
-        }
     }
     Ok(())
 }
 
-pub(super) struct PublicationSelection {
-    pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
-    pub tables: Vec<wamn_package::package_schema::PublicationTable>,
-}
-
-impl PublicationSelection {
-    fn from_manifests<'a>(manifests: impl IntoIterator<Item = &'a PackageManifest>) -> Self {
-        let mut schemas = BTreeSet::new();
-        let mut tables = BTreeSet::new();
-        for manifest in manifests {
-            schemas.extend(
-                manifest
-                    .models
-                    .values()
-                    .map(|model| model.schema.clone().into()),
-            );
-            tables.extend(wamn_package::package_schema::captured_tables(manifest));
-        }
-        Self {
-            schemas: schemas.into_iter().collect(),
-            tables: tables.into_iter().collect(),
-        }
-    }
-}
-
-pub(super) async fn publication_selection(
+async fn finish_capture(
     platform: &Platform,
-    owner: &str,
-) -> anyhow::Result<PublicationSelection> {
-    let installed = env_sql_effects::installed_packages_in_database(owner).await?;
-    let installed = stage::open(platform, installed).await?;
-    Ok(PublicationSelection::from_manifests(
-        installed.iter().map(|(_, _, manifest)| manifest),
-    ))
+    system: &LifecycleLock,
+    triple: &Triple,
+    connection: &wamn_postgres::database::ConnectionConfig,
+    packages: &Packages,
+) -> anyhow::Result<()> {
+    let installed = env_sql_effects::installed_packages_in_database(&connection.to_json()?).await?;
+    let installed = stage::open(
+        platform,
+        installed
+            .into_iter()
+            .filter(|(id, _)| !packages.manifests.contains_key(id)),
+    )
+    .await?;
+    let schemas = wamn_package::package_schema::publication_schemas(
+        installed
+            .iter()
+            .map(|(_, _, manifest)| manifest)
+            .chain(packages.manifests.values()),
+    );
+    super::release::apply_capture(platform, system, triple, connection, schemas).await
 }
 
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.
@@ -508,7 +456,7 @@ pub(super) async fn reset(
             super::ensure::suspend_project(platform, system, triple, None).await?;
             let migration = wamn_postgres::migration_scope::project_configuration(&owner).await?;
             env_sql_effects::reset_database(system, &owner, &migration, triple).await?;
-            apply_sql(platform, system, triple, &connection, &owner, &packages).await?;
+            apply_sql(triple, &owner, &packages).await?;
             let values = super::ensure::read_host_values(
                 platform,
                 system,
@@ -519,6 +467,7 @@ pub(super) async fn reset(
             )
             .await?;
             super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
+            finish_capture(platform, system, triple, &connection, &packages).await?;
             Ok(json!({"reset":triple.project}))
         },
     )

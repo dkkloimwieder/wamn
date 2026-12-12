@@ -324,33 +324,75 @@ impl ConnectionLimits {
     }
 }
 
+/// Change capture only after all package and application work succeeds.
+pub(super) async fn apply_capture(
+    platform: &Platform,
+    system: &LifecycleLock,
+    triple: &Triple,
+    connection: &ConnectionConfig,
+    schemas: Vec<wamn_package::canonical_name::CanonicalName>,
+) -> anyhow::Result<()> {
+    let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
+    let instance = env_sql_effects::instance(system, triple).await?;
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let owner = connection.to_json()?;
+    let exists = env_sql_effects::capture_available(&owner, &publication).await?;
+    let active = !applied.schemas.is_empty();
+    let requested = !schemas.is_empty();
+    ensure!(
+        exists || !active,
+        "missing capture position, recover the capture gap"
+    );
+    // An active publication already includes future tables. Only activation
+    // and final removal need a project chart change.
+    if exists == requested && active == requested {
+        return Ok(());
+    }
+
+    let paused = env_sql_effects::capture_gap_open(system, triple).await?;
+    let capture = capture_configuration(connection.clone())?;
+    platform.prepare_database(&capture).await?;
+    applied.schemas = schemas;
+    update_capture(
+        platform, system, triple, &instance, connection, &applied, paused,
+    )
+    .await?;
+    if !requested {
+        platform.cluster.wait_reader_stopped(triple).await?;
+        env_sql_effects::save_project_applied(system, triple, &applied).await?;
+        return env_sql_effects::drop_capture(&capture, &publication, false).await;
+    }
+    env_sql_effects::prepare_cdc(
+        &owner,
+        &capture.to_json()?,
+        &connection.database,
+        &publication,
+        &applied.schemas,
+    )
+    .await?;
+    if !paused {
+        platform.cluster.wait_reader_ready(triple).await?;
+    }
+    env_sql_effects::save_project_applied(system, triple, &applied).await
+}
+
 pub(super) async fn update_capture(
     platform: &Platform,
     system: &LifecycleLock,
     triple: &Triple,
     instance: &InstanceSuffix,
     connection: &ConnectionConfig,
-    publication: Option<&super::operation::PublicationSelection>,
+    applied: &AppliedProjectSettings,
     paused: bool,
 ) -> anyhow::Result<()> {
-    let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let apps = env_sql_effects::app_names(system, triple).await?;
     let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
-    if let Some(selection) = publication {
-        applied.schemas.clone_from(&selection.schemas);
-        applied.tables = Some(selection.tables.clone());
-    } else if applied.tables.is_none() && !applied.schemas.is_empty() {
-        let owner = connection.to_json()?;
-        let selection = super::operation::publication_selection(platform, &owner).await?;
-        applied.schemas = selection.schemas;
-        applied.tables = Some(selection.tables);
-    }
     let mut values = project_values(
         platform,
         triple,
         instance,
         connection,
-        &applied,
+        applied,
         capacity,
         apps.iter(),
     )?;
@@ -359,92 +401,7 @@ pub(super) async fn update_capture(
     release.recover(None).await?;
     release.require_installed().await?;
     release.require_current_runs_finished(None).await?;
-    reconcile_publication(platform, system, triple, instance, connection, &applied).await?;
-    if applied.tables.is_some() {
-        env_sql_effects::save_project_applied(system, triple, &applied).await?;
-    }
     release.submit(&values).await
-}
-
-/// Compare the real tables before submitting the chart. CloudNativePG skips an
-/// unchanged Publication generation, even when a migration replaces a table.
-pub(super) async fn reconcile_publication(
-    platform: &Platform,
-    system: &LifecycleLock,
-    triple: &Triple,
-    instance: &InstanceSuffix,
-    connection: &ConnectionConfig,
-    applied: &AppliedProjectSettings,
-) -> anyhow::Result<()> {
-    if !platform
-        .cluster
-        .publication_exists(&connection.database)
-        .await?
-    {
-        return Ok(());
-    }
-    let tables = applied.tables.as_deref().unwrap_or_default();
-    if tables.is_empty() {
-        delete_reader(platform, system, triple, instance, Some(applied)).await?;
-        let capture = capture_configuration(connection.clone())?;
-        let name = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-        drop_capture_if_present(platform, connection, &capture, &name).await?;
-        return platform
-            .cluster
-            .remove_publication(&connection.database, "delete")
-            .await;
-    }
-    platform.prepare_database(connection).await?;
-    let mut database = wamn_postgres::connect(&connection.to_json()?).await?;
-    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-    if !env_sql_effects::cdc_in_place(&mut database, &publication, tables).await? {
-        // The chart recreates the controller object, which reconciles the
-        // retained PostgreSQL publication even when the chart did not change.
-        platform
-            .cluster
-            .remove_publication(&connection.database, "retain")
-            .await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn prepare_capture(
-    platform: &Platform,
-    triple: &Triple,
-    instance: &InstanceSuffix,
-    owner: &ConnectionConfig,
-    schemas: &[wamn_package::canonical_name::CanonicalName],
-    tables: &[wamn_package::package_schema::PublicationTable],
-) -> anyhow::Result<()> {
-    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-    let capture = capture_configuration(owner.clone())?;
-    if tables.is_empty() {
-        platform.cluster.wait_reader_stopped(triple).await?;
-        return drop_capture_if_present(platform, owner, &capture, &publication).await;
-    }
-    platform.prepare_database(&capture).await?;
-    env_sql_effects::prepare_cdc(
-        &owner.to_json()?,
-        &capture.to_json()?,
-        &owner.database,
-        &publication,
-        schemas,
-        tables,
-    )
-    .await
-}
-
-async fn drop_capture_if_present(
-    platform: &Platform,
-    owner: &ConnectionConfig,
-    capture: &ConnectionConfig,
-    publication: &str,
-) -> anyhow::Result<()> {
-    if env_sql_effects::capture_exists(owner, publication, false).await? {
-        platform.prepare_database(capture).await?;
-        env_sql_effects::drop_capture(capture, publication, false).await?;
-    }
-    Ok(())
 }
 
 pub(super) async fn wait_database(
@@ -490,9 +447,6 @@ pub(super) async fn delete_reader(
                 .flat_map(|configuration| configuration.apps.keys()),
         )?;
         values["cdcReader"]["pause"] = true.into();
-        if target.publication_exists(&connection.database).await? {
-            values["publication"]["reclaimPolicy"] = "delete".into();
-        }
         let release = ProjectRelease::new(platform, triple, &connection, capacity)?;
         release.recover(None).await?;
         release.require_installed().await?;

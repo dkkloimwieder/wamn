@@ -3,25 +3,23 @@
 use crate::manifest::{ModelDeclaration, PackageManifest, source_name::SourceName};
 use crate::record_history::history_table_name;
 use crate::{PackageCoordinate, canonical_name::CanonicalName};
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
-/// An explicit table in a project's PostgreSQL publication.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationTable {
-    pub schema: SourceName,
-    pub name: SourceName,
-}
-
-/// The owning package declares capture. History tables and internal relations
-/// never enter the publication because they have no owning model declaration.
-pub fn captured_tables<D>(
-    manifest: &PackageManifest<D>,
-) -> impl Iterator<Item = PublicationTable> + '_ {
-    captured_models(manifest).map(|(_, model)| PublicationTable {
-        schema: model.schema.clone(),
-        name: model.table.clone(),
-    })
+/// Publish every model schema while any installed owner enables capture.
+pub fn publication_schemas<'a, D: 'a>(
+    manifests: impl IntoIterator<Item = &'a PackageManifest<D>>,
+) -> Vec<CanonicalName> {
+    let mut schemas = BTreeSet::new();
+    let mut enabled = false;
+    for manifest in manifests {
+        enabled |= captured_models(manifest).next().is_some();
+        schemas.extend(manifest.models.values().map(|model| &model.schema));
+    }
+    if enabled {
+        schemas.into_iter().cloned().map(Into::into).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Models whose owning package enables capture for their physical tables.
@@ -64,7 +62,7 @@ pub struct ManagedModel {
     pub table: CanonicalName,
 }
 
-/// Package-owned relation excluded from CDC publication.
+/// Package-owned relation excluded from CDC events.
 ///
 /// An internal relation is excluded by its declaration. The history table of a
 /// logged relation is excluded by the declaration of that relation.

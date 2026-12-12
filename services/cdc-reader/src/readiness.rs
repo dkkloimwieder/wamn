@@ -99,6 +99,8 @@ mod tests {
     #[derive(Default)]
     struct Transaction {
         frame: usize,
+        missing: bool,
+        confirmed: Option<u64>,
         after_rows: Option<tokio::sync::mpsc::Receiver<ReplicationFrame<()>>>,
     }
 
@@ -141,6 +143,12 @@ mod tests {
             _: &str,
             _: u32,
         ) -> impl Future<Output = Result<RelationClassification, SessionFailure>> + Send {
+            if self.missing {
+                return std::future::ready(Err(SessionFailure {
+                    fate: wamn_event::reader::SessionFate::Fatal,
+                    source: anyhow::anyhow!("missing mapping"),
+                }));
+            }
             std::future::ready(Ok(RelationClassification::Entity {
                 package_id: "orders".parse().unwrap(),
                 entity_id: "order".into(),
@@ -164,10 +172,13 @@ mod tests {
             (1, 1)
         }
         fn confirmed_position(&self) -> u64 {
-            0
+            self.confirmed.unwrap_or_default()
         }
-        fn confirm(&mut self, _: u64) {
-            panic!("transaction is still in flight")
+        fn confirm(&mut self, position: u64) {
+            *self
+                .confirmed
+                .as_mut()
+                .expect("transaction is still in flight") = position;
         }
     }
 
@@ -268,6 +279,8 @@ mod tests {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let mut input = Transaction {
             frame: 0,
+            missing: false,
+            confirmed: None,
             after_rows: Some(receiver),
         };
         let start = tokio::time::Instant::now();
@@ -353,6 +366,7 @@ mod tests {
     #[derive(Default)]
     struct Reports {
         processing: AtomicUsize,
+        mappings: AtomicUsize,
         waits: AtomicUsize,
         errors: AtomicUsize,
     }
@@ -369,6 +383,9 @@ mod tests {
             }
             event.record(
                 &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "table" && format!("{value:?}") == "orders" {
+                        self.0.mappings.fetch_add(1, Ordering::Relaxed);
+                    }
                     if field.name() == "event" {
                         match format!("{value:?}").as_str() {
                             "\"CDC_PROCESSING_FAILED\"" => {
@@ -411,6 +428,83 @@ mod tests {
         assert!(result.is_err());
         assert!(reports.waits.load(Ordering::Relaxed) > 0);
         assert_eq!(reports.errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_mapping_reports_until_the_reader_can_retry_the_row() {
+        use tokio_util::sync::CancellationToken;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let reports = Arc::new(Reports::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Observe(Arc::clone(&reports))),
+        );
+        let mut reader = crate::Reader::default();
+        let probes = Probes::default();
+        let broker = Broker::default();
+        let token = CancellationToken::new();
+        let config = config();
+        let mut input = Transaction {
+            missing: true,
+            confirmed: Some(0),
+            ..Default::default()
+        };
+        for expected in [1, 1, 1, 2] {
+            input.frame = 0;
+            reader
+                .capture(
+                    &mut input,
+                    &config,
+                    &broker,
+                    &token,
+                    &probes.ready,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(
+                status(&Request::get("/readyz").body(()).unwrap(), &probes),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                status(&Request::get("/livez").body(()).unwrap(), &probes),
+                StatusCode::OK
+            );
+            assert_eq!(broker.attempts.load(Ordering::Relaxed), 0);
+            assert_eq!(input.confirmed_position(), 0);
+            assert_eq!(reports.mappings.load(Ordering::Relaxed), expected);
+            tokio::time::sleep(crate::RETRY_DELAY).await;
+        }
+        input.frame = 0;
+        input.missing = false;
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        input.after_rows = Some(receiver);
+        sender
+            .send(ReplicationFrame::Commit {
+                commit_lsn: 10,
+                end_lsn: 11,
+            })
+            .await
+            .unwrap();
+        {
+            let mut capture = std::pin::pin!(reader.capture(
+                &mut input,
+                &config,
+                &broker,
+                &token,
+                &probes.ready,
+                CancellationToken::new()
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(31), &mut capture)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                status(&Request::get("/readyz").body(()).unwrap(), &probes),
+                StatusCode::OK
+            );
+        }
+        assert!(broker.attempts.load(Ordering::Relaxed) > 0);
+        assert_eq!(input.confirmed_position(), 11);
     }
 
     #[tokio::test(start_paused = true)]

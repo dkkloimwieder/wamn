@@ -78,10 +78,6 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
             postgres: old_settings.clone(),
             nats_public_key: reader_key.into(),
             schemas: vec![triple.project.as_str().parse()?],
-            tables: Some(vec![wamn_package::package_schema::PublicationTable {
-                schema: triple.project.as_str().parse()?,
-                name: "record".parse()?,
-            }]),
         };
         crate::env_registry::record_project_env(
             &mut transaction,
@@ -236,7 +232,6 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
         },
         nats_public_key: "reader-key".into(),
         schemas: Vec::new(),
-        tables: Some(Vec::new()),
     };
     let readiness_budget_seconds = file.readiness_budget_seconds;
     let drain_bound_seconds = file.drain_bound_seconds;
@@ -520,10 +515,6 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
             },
             nats_public_key: "reader-key".into(),
             schemas: vec![triple.project.as_str().parse()?],
-            tables: Some(vec![wamn_package::package_schema::PublicationTable {
-                schema: triple.project.as_str().parse()?,
-                name: "record".parse()?,
-            }]),
         };
         for node_roles in [false, true] {
             let values = render_project_values(
@@ -582,10 +573,6 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
         },
         nats_public_key: "reader-key".into(),
         schemas: vec![triple.project.as_str().parse()?],
-        tables: Some(vec![wamn_package::package_schema::PublicationTable {
-            schema: triple.project.as_str().parse()?,
-            name: "record".parse()?,
-        }]),
     };
     let values = render_project_values(
         &triple,
@@ -684,50 +671,27 @@ fn project_storage_sets_the_volume_and_wal_limits() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires: bin:helm"]
-fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
-    use wamn_package::manifest::CdcDisposition;
-    use wamn_package::package_schema::captured_tables;
-
+fn publication_targets_application_schemas() -> anyhow::Result<()> {
     let triple = Triple::new("acme".parse()?, "preview".parse()?, "billing".parse()?);
     let instance = "abcd1234".parse()?;
-    let mut manifest = wamn_test_infrastructure::publish::source_manifest();
-    let original = manifest.models.values().next().unwrap();
-    let schema = original.schema.clone();
-    let expected = json!([{"table": {"name": original.table, "schema": schema, "only": true}}]);
-    let mut excluded = original.clone();
-    excluded.table = "uncaptured".parse()?;
-    excluded.cdc = Some(CdcDisposition::Excluded);
-    manifest.models.insert("uncaptured".parse()?, excluded);
-    manifest.internal_relations.insert(
-        "internal_state".parse()?,
-        serde_json::from_value(json!({
-            "schema": schema, "table": "internal_state", "cdc": "excluded",
-        }))?,
-    );
-
-    for expected in [Some(expected), None] {
-        let tables: Vec<_> = captured_tables(&manifest).collect();
-        let namespace = name::env_key(&triple.org, &triple.env);
-        let mut values = super::publication_values(
-            &triple,
-            &instance,
-            "billing",
-            "billing_cdc",
-            &[schema.clone().into()],
-            &tables,
-        );
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let schemas = ["billing".parse()?, "orders".parse()?];
+    for selected in [schemas.as_slice(), &[]] {
+        let mut values =
+            super::publication_values(&triple, &instance, "billing", "billing_cdc", selected);
         values["namespace"] = json!(namespace);
         let objects = template_chart("project", "billing", &namespace, &values)?;
         let publication = objects
             .iter()
             .find(|object| object["kind"] == "Publication");
+        let expected: Vec<_> = selected
+            .iter()
+            .map(|schema| json!({"tablesInSchema":schema}))
+            .collect();
         assert_eq!(
-            publication.map(|object| &object["spec"]["target"]).cloned(),
-            expected.map(|tables| json!({"objects": tables}))
+            publication.map(|object| &object["spec"]["target"]["objects"]),
+            (!expected.is_empty()).then_some(&Value::Array(expected))
         );
-        for model in manifest.models.values_mut() {
-            model.cdc = Some(CdcDisposition::Excluded);
-        }
     }
     Ok(())
 }

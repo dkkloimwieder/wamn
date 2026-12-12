@@ -58,8 +58,6 @@ pub struct AppliedProjectSettings {
     pub postgres: PostgresSettings,
     pub nats_public_key: String,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
-    /// Absent in settings saved before the publication listed individual tables.
-    pub tables: Option<Vec<wamn_package::package_schema::PublicationTable>>,
 }
 
 /// Configuration shared by all releases of an application.
