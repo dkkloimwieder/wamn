@@ -105,17 +105,34 @@ common::journey! {
         }).await?;
         let slot = postgres_protocol::escape::escape_literal(&capture);
         common::inject_project_fault(env, &format!("SELECT pg_replication_slot_advance({slot}, pg_current_wal_lsn())")).await?;
-        common::inject_project_fault(env, "ALTER SYSTEM SET idle_replication_slot_timeout = '1s'").await?;
-        common::inject_project_fault(env, "SELECT pg_reload_conf()").await?;
+        let clusters = project_api(env, "postgresql.cnpg.io", "Cluster", "clusters");
+        let active = active_project_cluster(&env.org.cluster, triple).await?;
+        let cluster = clusters.get(&active).await?;
+        let original = &cluster.data["spec"]["postgresql"]["parameters"]["idle_replication_slot_timeout"];
+        let effective: String = sqlx::query_scalar("SHOW idle_replication_slot_timeout")
+            .fetch_one(&mut project.connection).await?;
+        let set_timeout = async |value: &Value| {
+            // A null merge patch removes the parameter if it was absent.
+            let patch = serde_json::json!({"spec": {"postgresql": {"parameters": {
+                "idle_replication_slot_timeout": value
+            }}}});
+            clusters.patch(&active, &PatchParams::default(), &Patch::Merge(patch)).await
+        };
+        set_timeout(&serde_json::json!("1s")).await?;
         let position = until(OBSERVE_DEADLINE, "the newer slot position is invalidated", async || {
             common::inject_project_fault(env, "CHECKPOINT").await?;
             Ok(sqlx::query_scalar::<_,String>("SELECT confirmed_flush_lsn::text
                 FROM pg_replication_slots WHERE slot_name = $1 AND invalidation_reason IS NOT NULL
                 AND confirmed_flush_lsn > $2::text::pg_lsn")
                 .bind(&capture).bind(&lsn).fetch_optional(&mut project.connection).await?)
+        }).await;
+        set_timeout(original).await?;
+        until(OBSERVE_DEADLINE, "PostgreSQL restores the idle replication slot timeout", async || {
+            let current: String = sqlx::query_scalar("SHOW idle_replication_slot_timeout")
+                .fetch_one(&mut project.connection).await?;
+            Ok((current == effective).then_some(()))
         }).await?;
-        common::inject_project_fault(env, "ALTER SYSTEM RESET idle_replication_slot_timeout").await?;
-        common::inject_project_fault(env, "SELECT pg_reload_conf()").await?;
+        let position = position?;
 
         let mut recover = env.org.command().await?;
         recover.args(["recover-capture-gap", "--project", triple.project.as_str(), "--env"]).arg(&env.file);
