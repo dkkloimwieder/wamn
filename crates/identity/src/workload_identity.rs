@@ -127,29 +127,14 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
         UserPurpose::WorkflowNative => ("workflow-native".into(), workload()),
         UserPurpose::Cdc { project } => (
             format!("cdc-{project}"),
-            vec![
-                name::stream_subjects(&request.org, project, &request.env),
-                format!(
-                    "$JS.API.STREAM.INFO.{}",
-                    name::stream_name(&request.org, project, &request.env)
-                ),
-                format!(
-                    "$JS.API.STREAM.MSG.GET.{}",
-                    name::stream_name(&request.org, project, &request.env)
-                ),
-            ],
+            vec![name::event_subject(
+                &request.org,
+                project,
+                &request.env,
+                "*.*",
+            )],
         ),
-        UserPurpose::Recovery { project } => {
-            let stream = name::stream_name(&request.org, project, &request.env);
-            (
-                format!("recovery-{project}"),
-                vec![
-                    format!("$JS.API.STREAM.INFO.{stream}"),
-                    format!("$JS.API.STREAM.MSG.GET.{stream}"),
-                    name::capture_writer_subject(&request.org, project, &request.env),
-                ],
-            )
-        }
+        UserPurpose::Recovery { project } => (format!("recovery-{project}"), Vec::new()),
         UserPurpose::StreamAdmin => (
             "stream-admin".into(),
             [
@@ -170,19 +155,22 @@ pub fn env_permissions(request: &SignUser, inbox: &str) -> (String, Permissions)
         "{name_prefix}-{}",
         name::env_key(&request.org, &request.env)
     );
+    let subscribe = if matches!(request.purpose, UserPurpose::Recovery { .. }) {
+        Vec::new()
+    } else {
+        vec![format!("{inbox}.>")]
+    };
+    let subjects = |allow: Vec<String>| SubjectPermission {
+        deny: if allow.is_empty() {
+            vec![">".into()]
+        } else {
+            Vec::new()
+        },
+        allow,
+    };
     let permissions = Permissions {
-        pub_: SubjectPermission {
-            deny: if publish.is_empty() {
-                vec![">".into()]
-            } else {
-                Vec::new()
-            },
-            allow: publish,
-        },
-        sub: SubjectPermission {
-            allow: vec![format!("{inbox}.>")],
-            deny: Vec::new(),
-        },
+        pub_: subjects(publish),
+        sub: subjects(subscribe),
         resp: None,
     };
     (name, permissions)
@@ -268,11 +256,10 @@ mod tests {
     }
 
     #[test]
-    fn cdc_permissions_allow_only_project_event_publish_stream_reads_and_own_replies() {
+    fn cdc_permissions_allow_only_project_event_publish_and_own_replies() {
         let mapping = mapping();
         let project = "billing".parse().unwrap();
-        let subjects = name::stream_subjects(&mapping.org, &project, &mapping.env);
-        let stream = name::stream_name(&mapping.org, &project, &mapping.env);
+        let subjects = name::event_subject(&mapping.org, &project, &mapping.env, "*.*");
         let request = SignUser {
             org: mapping.org,
             env: mapping.env,
@@ -280,15 +267,26 @@ mod tests {
             public_key: String::new(),
         };
         let (_, permissions) = env_permissions(&request, "_INBOX_cdc-test");
-        assert_eq!(
-            permissions.pub_.allow,
-            [
-                subjects,
-                format!("$JS.API.STREAM.INFO.{stream}"),
-                format!("$JS.API.STREAM.MSG.GET.{stream}")
-            ]
-        );
+        assert_eq!(permissions.pub_.allow, [subjects]);
         assert_eq!(permissions.sub.allow, ["_INBOX_cdc-test.>"]);
+    }
+
+    #[test]
+    fn recovery_cannot_request_stream_data() {
+        let env = mapping();
+        let request = SignUser {
+            org: env.org,
+            env: env.env,
+            purpose: UserPurpose::Recovery {
+                project: "billing".parse().unwrap(),
+            },
+            public_key: String::new(),
+        };
+        let (_, permissions) = env_permissions(&request, "_INBOX_recovery");
+        assert!(permissions.pub_.allow.is_empty());
+        assert_eq!(permissions.pub_.deny, [">"]);
+        assert!(permissions.sub.allow.is_empty());
+        assert_eq!(permissions.sub.deny, [">"]);
     }
 
     #[test]

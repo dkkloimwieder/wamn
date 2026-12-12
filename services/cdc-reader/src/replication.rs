@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use pg_walstream::{
-    CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream,
+    CancellationToken, ChangeEvent, ColumnValue, EventType, LogicalReplicationStream, Lsn,
     RelationColumn, ReplicationError, ReplicationStreamConfig, RetryConfig, RowData,
     SharedLsnFeedback, StreamingMode,
 };
@@ -17,8 +17,7 @@ use sqlx::{
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use wamn_event::reader::{
-    ATOMIC_PUBLISH_LIMIT, RelationClassification, ReplicationFrame, ReplicationInput,
-    SessionFailure, SessionFate,
+    RelationClassification, ReplicationFrame, ReplicationInput, SessionFailure, SessionFate,
 };
 use wamn_event::{Image, Op, UnavailableColumn, valid_subject_token};
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
@@ -30,69 +29,12 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 const PAUSED_FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLICATION_WAIT_LIMIT: Duration = Duration::from_secs(120);
-// A queued frame can wait for the reader to finish a publish and other I/O.
-const FRAME_DELIVERY_LIMIT: Duration = ATOMIC_PUBLISH_LIMIT.saturating_add(REPLICATION_WAIT_LIMIT);
 
-#[derive(Debug)]
-pub(crate) struct Progress(Mutex<Positions>);
-
-#[derive(Debug)]
-struct Positions {
-    received: u64,
-    confirmed: u64,
-    last_advance: Instant,
-    waiting_since: Option<Instant>,
-}
-
-impl Default for Progress {
-    fn default() -> Self {
-        Self(Mutex::new(Positions {
-            received: 0,
-            confirmed: 0,
-            last_advance: Instant::now(),
-            waiting_since: None,
-        }))
-    }
-}
-
-impl Progress {
-    pub(crate) fn receive(&self, position: u64) {
-        let mut positions = self.0.lock().expect("CDC progress lock poisoned");
-        positions.received = positions.received.max(position);
-        if positions.received > positions.confirmed {
-            positions.waiting_since.get_or_insert_with(Instant::now);
-        }
-    }
-
-    pub(crate) fn confirm(&self, position: u64) {
-        let mut positions = self.0.lock().expect("CDC progress lock poisoned");
-        if position > positions.confirmed {
-            let now = Instant::now();
-            positions.confirmed = position;
-            positions.last_advance = now;
-            positions.waiting_since = (position < positions.received).then_some(now);
-        }
-    }
-
-    pub(crate) fn confirmed_age(&self) -> Duration {
-        let positions = self.0.lock().expect("CDC progress lock poisoned");
-        positions.last_advance.elapsed()
-    }
-
-    pub(crate) fn stalled(&self, timeout: Duration) -> bool {
-        let positions = self.0.lock().expect("CDC progress lock poisoned");
-        positions
-            .waiting_since
-            .is_some_and(|since| since.elapsed() >= timeout)
-    }
-}
-
-/// A verified connection and progress shared by one reader's sessions.
+/// A verified connection shared by one reader's sessions.
 pub struct ReplicationSource {
     options: PgConnectOptions,
     replication_url: String,
     name: String,
-    progress: Arc<Progress>,
 }
 
 impl fmt::Debug for ReplicationSource {
@@ -136,7 +78,6 @@ impl ReplicationSource {
             options,
             replication_url: input.into(),
             name,
-            progress: Arc::new(Progress::default()),
         })
     }
 
@@ -152,8 +93,9 @@ impl ReplicationSource {
     pub fn start_monitor(self: &Arc<Self>, token: CancellationToken) {
         let source = Arc::clone(self);
         tokio::spawn(async move {
+            let mut last_advance = None;
             loop {
-                if let Err(error) = poll_retention(&source).await {
+                if let Err(error) = poll_retention(&source, &mut last_advance).await {
                     tracing::warn!(
                         target: "wamn::event_reader",
                         { "slot" = %source.name, error = %error },
@@ -168,15 +110,39 @@ impl ReplicationSource {
         });
     }
 
-    pub(crate) fn progress(&self) -> &Arc<Progress> {
-        &self.progress
-    }
-
     /// Open a session on the existing publication and replication position.
     pub async fn open(
         &self,
         token: CancellationToken,
     ) -> Result<ReplicationSession<'_>, SessionFailure> {
+        // PostgreSQL can reject a start for several reasons. Only its retention
+        // state establishes loss, regardless of the replication error type.
+        let position = async {
+            let mut client = self.connect().await?;
+            let usable = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots
+                 WHERE slot_name = $1 AND confirmed_flush_lsn IS NOT NULL
+                 AND invalidation_reason IS NULL AND wal_status IS DISTINCT FROM 'lost')",
+            )
+            .bind(&self.name)
+            .fetch_one(&mut client)
+            .await?;
+            anyhow::Ok(usable)
+        };
+        let usable = tokio::time::timeout(QUERY_TIMEOUT, position)
+            .await
+            .context("read replication position")
+            .and_then(|result| result)
+            .map_err(|source| SessionFailure {
+                fate: SessionFate::Reopen,
+                source,
+            })?;
+        if !usable {
+            return Err(SessionFailure {
+                fate: SessionFate::CaptureGap,
+                source: anyhow::anyhow!("PostgreSQL replication position is unavailable"),
+            });
+        }
         open_session(self, token).await
     }
 }
@@ -471,7 +437,6 @@ impl ReplicationInput for ReplicationSession<'_> {
     fn confirm(&mut self, position: u64) {
         self.feedback.update_flushed_lsn(position);
         self.feedback.update_applied_lsn(position);
-        self.source.progress.confirm(position);
     }
 }
 
@@ -485,11 +450,11 @@ fn session_failure(error: ReplicationError) -> SessionFailure {
 fn classify(e: &ReplicationError) -> SessionFate {
     match e {
         ReplicationError::Cancelled(_) => SessionFate::Cancelled,
-        ReplicationError::ReplicationSlot(_) => SessionFate::CaptureGap,
         ReplicationError::Authentication(_)
         | ReplicationError::Config(_)
         | ReplicationError::PermanentConnection(_) => SessionFate::Fatal,
-        ReplicationError::Protocol(_)
+        ReplicationError::ReplicationSlot(_)
+        | ReplicationError::Protocol(_)
         | ReplicationError::Buffer(_)
         | ReplicationError::TransientConnection(_)
         | ReplicationError::ReplicationConnection(_)
@@ -629,7 +594,7 @@ async fn resolve_relation_classification(
 /// The relation metadata identifies unchanged TOAST columns omitted from `RowData`.
 ///
 /// A value with invalid UTF-8 causes a fatal configuration error.
-/// The reader exits and leaves the replication position unchanged.
+/// The reader retries and leaves the replication position unchanged.
 fn row_to_map(
     row: &RowData,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ReplicationError> {
@@ -652,22 +617,32 @@ fn row_to_map(
     Ok(map)
 }
 
+#[derive(Debug)]
+pub(crate) struct MissingSlot;
+
+impl fmt::Display for MissingSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("replication slot did not appear before the startup deadline")
+    }
+}
+
 async fn wait_for_replication(
     input: ConnectionInput<'_>,
     name: &str,
 ) -> anyhow::Result<PgConnectOptions> {
+    let deadline = tokio::time::Instant::now() + REPLICATION_WAIT_LIMIT;
     let wait = async {
         let options = wamn_postgres::connect_options(input).await?;
         let mut client = PgConnection::connect_with(&options).await?;
-        while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
-        )
-        .bind(name)
-        .fetch_one(&mut client)
-        .await?
-        {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        wait_for_slot(deadline, async || {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_catalog.pg_replication_slots WHERE slot_name = $1)",
+            )
+            .bind(name)
+            .fetch_one(&mut client)
+            .await
+        })
+        .await?;
         anyhow::Ok(options)
     };
     replication_wait(
@@ -675,14 +650,23 @@ async fn wait_for_replication(
         REPLICATION_WAIT_LIMIT,
         wait,
     )
-    .await
-    .with_context(|| {
-        format!(
-            "replication slot {name} did not appear within {} seconds",
-            REPLICATION_WAIT_LIMIT.as_secs()
-        )
-    })?
+    .await?
     .with_context(|| format!("read replication slot {name} during startup"))
+}
+
+async fn wait_for_slot(
+    deadline: tokio::time::Instant,
+    mut exists: impl AsyncFnMut() -> sqlx::Result<bool>,
+) -> anyhow::Result<()> {
+    let retry = Duration::from_secs(1);
+    while !exists().await? {
+        // Only a completed query can establish absence on the last poll.
+        if tokio::time::Instant::now() + retry >= deadline {
+            return Err(anyhow::anyhow!(MissingSlot));
+        }
+        tokio::time::sleep(retry).await;
+    }
+    Ok(())
 }
 
 async fn replication_wait<T>(
@@ -750,15 +734,13 @@ async fn open_session(
         .map_err(session_failure)?;
     let feedback = Arc::clone(&stream.shared_lsn_feedback);
     feedback.update_flushed_lsn(confirmed);
-    source.progress.confirm(confirmed);
-    let progress = Arc::clone(&source.progress);
     let (sender, events) = mpsc::channel(1);
     let disconnected = CancellationToken::new();
     let disconnected_guard = disconnected.clone().drop_guard();
     let pump_token = token.clone();
     let connection = tokio::spawn(async move {
         let _signal = disconnected_guard;
-        let result = pump(&mut stream, &sender, &pump_token, &progress).await;
+        let result = pump(&mut stream, &sender, &pump_token).await;
         if pump_token.is_cancelled() {
             let _ = tokio::time::timeout(QUERY_TIMEOUT, stream.stop()).await;
         }
@@ -784,17 +766,11 @@ async fn pump(
     stream: &mut LogicalReplicationStream,
     sender: &mpsc::Sender<ChangeEvent>,
     token: &CancellationToken,
-    progress: &Progress,
 ) -> Result<(), ReplicationError> {
     let mut reported = stream.shared_lsn_feedback.get_flushed_lsn();
     loop {
-        let confirmed = stream
-            .shared_lsn_feedback
-            .get_flushed_lsn()
-            .min(stream.current_lsn());
-        if confirmed > reported {
-            send_feedback(stream).await?;
-            reported = confirmed;
+        if confirmed_lsn(stream) > reported {
+            reported = stream.report().await?;
         }
         let read = replication_wait(
             "read PostgreSQL stream",
@@ -807,51 +783,52 @@ async fn pump(
             Err(ReplicationError::Cancelled(_)) => return Ok(()),
             result => result?,
         };
-        // Record pending input before a full channel can pause this task.
-        match &event.event_type {
-            EventType::Begin { final_lsn, .. } => progress.receive(final_lsn.value()),
-            EventType::Commit { end_lsn, .. } => progress.receive(end_lsn.value()),
-            EventType::Keepalive { wal_end } => progress.receive(wal_end.value()),
-            _ => {}
-        }
         // A broker wait can fill the channel. Keep reporting the confirmed
         // position without buffering more WAL in that case.
-        let deliver = async {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => return Ok(false),
-                    permit = sender.reserve() => {
-                        let Ok(permit) = permit else { return Ok(false) };
-                        permit.send(event);
-                        return Ok(true);
-                    }
-                    () = tokio::time::sleep(PAUSED_FEEDBACK_INTERVAL) => {
-                        let confirmed = stream.shared_lsn_feedback.get_flushed_lsn().min(stream.current_lsn());
-                        send_feedback(stream).await?;
-                        reported = confirmed;
-                    }
-                }
-            }
-        };
-        if !wait_for_frame_delivery(deliver).await? {
+        if !deliver_frame(sender, event, token, stream, &mut reported).await? {
             return Ok(());
         }
     }
 }
 
-async fn wait_for_frame_delivery(
-    deliver: impl Future<Output = Result<bool, ReplicationError>>,
-) -> Result<bool, ReplicationError> {
-    replication_wait("deliver replication frame", FRAME_DELIVERY_LIMIT, deliver)
-        .await
-        .map_err(|_| ReplicationError::Timeout("deliver replication frame".into()))?
+pub(super) trait PausedFeedback {
+    async fn report(&mut self) -> Result<u64, ReplicationError>;
 }
 
-async fn send_feedback(stream: &mut LogicalReplicationStream) -> Result<(), ReplicationError> {
-    tokio::time::timeout(QUERY_TIMEOUT, stream.send_feedback())
-        .await
-        .map_err(|_| ReplicationError::Timeout("send CDC feedback".into()))?
+impl PausedFeedback for LogicalReplicationStream {
+    async fn report(&mut self) -> Result<u64, ReplicationError> {
+        let confirmed = confirmed_lsn(self);
+        tokio::time::timeout(QUERY_TIMEOUT, self.send_feedback())
+            .await
+            .map_err(|_| ReplicationError::Timeout("send CDC feedback".into()))??;
+        Ok(confirmed)
+    }
+}
+
+// The reader renews its deadline on publish progress and cancels the pump on exit.
+pub(super) async fn deliver_frame<T>(
+    sender: &mpsc::Sender<T>,
+    event: T,
+    token: &CancellationToken,
+    feedback: &mut impl PausedFeedback,
+    reported: &mut u64,
+) -> Result<bool, ReplicationError> {
+    let mut send = std::pin::pin!(sender.send(event));
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return Ok(false),
+            result = &mut send => return Ok(result.is_ok()),
+            () = tokio::time::sleep(PAUSED_FEEDBACK_INTERVAL) => *reported = feedback.report().await?,
+        }
+    }
+}
+
+fn confirmed_lsn(stream: &LogicalReplicationStream) -> u64 {
+    stream
+        .shared_lsn_feedback
+        .get_flushed_lsn()
+        .min(stream.current_lsn())
 }
 
 impl Drop for ReplicationSession<'_> {
@@ -891,13 +868,27 @@ fn classify_retention(wal_status: &str, safe_wal_size: Option<i64>) -> Retention
     }
 }
 
+// Only PostgreSQL can report which feedback reached the replication slot.
+fn confirmation_age(last_advance: &mut Option<(Lsn, Instant)>, confirmed: Lsn) -> Duration {
+    if let Some((previous, when)) = *last_advance
+        && confirmed <= previous
+    {
+        return when.elapsed();
+    }
+    *last_advance = Some((confirmed, Instant::now()));
+    Duration::ZERO
+}
+
 /// Poll WAL retention over a query connection and emit its health and progress.
-async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
+async fn poll_retention(
+    source: &ReplicationSource,
+    last_advance: &mut Option<(Lsn, Instant)>,
+) -> anyhow::Result<()> {
     let lookup = async {
         let mut client = source.connect().await.context("slot-monitor connect")?;
         sqlx::query(
             "SELECT wal_status::text, safe_wal_size, \
-                 (pg_current_wal_lsn() - restart_lsn)::bigint \
+                 (pg_current_wal_lsn() - restart_lsn)::bigint, confirmed_flush_lsn::text \
                  FROM pg_replication_slots WHERE slot_name = $1",
         )
         .bind(&source.name)
@@ -908,20 +899,18 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
     let row = tokio::time::timeout(QUERY_TIMEOUT, lookup)
         .await
         .context("WAL retention poll timed out")??;
-    let confirmed_lsn_age_seconds = source.progress.confirmed_age().as_secs();
+    // Reader startup owns the single report for a missing or lost position.
     let Some(row) = row else {
-        tracing::error!(
-            target: "wamn::event_reader",
-            event = "CDC_SLOT_MISSING",
-            "slot" = source.name.as_str(),
-            confirmed_lsn_age_seconds,
-            "replication slot missing. Start CDC capture gap recovery."
-        );
         return Ok(());
     };
     let wal_status: Option<String> = row.get(0);
     let safe_wal_size: Option<i64> = row.get(1);
     let lag_bytes: Option<i64> = row.get(2);
+    let confirmed_lsn_age_seconds = row
+        .get::<Option<&str>, _>(3)
+        .map(str::parse::<Lsn>)
+        .transpose()?
+        .map(|lsn| confirmation_age(last_advance, lsn).as_secs());
     let status = wal_status.as_deref().unwrap_or("unknown");
     match classify_retention(status, safe_wal_size) {
         RetentionHealth::Healthy => tracing::info!(
@@ -948,11 +937,7 @@ async fn poll_retention(source: &ReplicationSource) -> anyhow::Result<()> {
             "PostgreSQL can remove WAL needed by the replication slot at the next checkpoint. \
              Restore change capture and preserve the slot."
         ),
-        RetentionHealth::Lost => tracing::error!(
-            target: "wamn::event_reader", event = "CDC_SLOT_INVALIDATED", "slot" = source.name.as_str(), wal_status = status,
-            confirmed_lsn_age_seconds,
-            "replication slot invalidated. Start CDC capture gap recovery."
-        ),
+        RetentionHealth::Lost => {}
     }
     Ok(())
 }
@@ -970,23 +955,50 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn a_full_replication_channel_can_wait_out_atomic_publish_retries() {
-        let (sender, mut receiver) = mpsc::channel(1);
-        sender.try_send(1).unwrap();
-        let receive = async {
-            tokio::time::sleep(ATOMIC_PUBLISH_LIMIT).await;
-            assert_eq!(receiver.recv().await, Some(1));
-            assert_eq!(receiver.recv().await, Some(2));
-        };
-        let (sent, ()) = tokio::time::timeout(ATOMIC_PUBLISH_LIMIT + QUERY_TIMEOUT, async {
-            tokio::join!(
-                wait_for_frame_delivery(async { Ok(sender.send(2).await.is_ok()) }),
-                receive,
-            )
-        })
-        .await
-        .unwrap();
-        assert!(sent.unwrap());
+    async fn confirmation_age_survives_reopens_until_postgres_advances() {
+        let mut last_advance = None;
+        assert_eq!(confirmation_age(&mut last_advance, Lsn(10)), Duration::ZERO);
+        tokio::time::advance(Duration::from_hours(1)).await;
+        assert_eq!(
+            confirmation_age(&mut last_advance, Lsn(10)),
+            Duration::from_hours(1)
+        );
+        assert_eq!(
+            confirmation_age(&mut last_advance, Lsn(9)),
+            Duration::from_hours(1)
+        );
+        assert_eq!(confirmation_age(&mut last_advance, Lsn(11)), Duration::ZERO);
+        tokio::time::advance(RETENTION_POLL_INTERVAL).await;
+        assert_eq!(
+            confirmation_age(&mut last_advance, Lsn(11)),
+            RETENTION_POLL_INTERVAL
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_slot_query_does_not_repeat_an_earlier_absence() {
+        use crate::StartFailure;
+        let deadline = tokio::time::Instant::now() + REPLICATION_WAIT_LIMIT;
+        let mut first = true;
+        let wait = wait_for_slot(deadline, async || {
+            if std::mem::take(&mut first) {
+                return Ok(false);
+            }
+            std::future::pending().await
+        });
+        let error = replication_wait("slot", REPLICATION_WAIT_LIMIT, wait)
+            .await
+            .unwrap_err();
+        assert!(!first);
+        assert_eq!(
+            StartFailure::database(&error.into()),
+            StartFailure::Database
+        );
+        let deadline = tokio::time::Instant::now() + REPLICATION_WAIT_LIMIT;
+        let absent = wait_for_slot(deadline, async || Ok(false))
+            .await
+            .unwrap_err();
+        assert_eq!(StartFailure::database(&absent), StartFailure::CaptureGap);
     }
 
     #[test]
@@ -1020,7 +1032,7 @@ mod tests {
     #[test]
     fn classify_routes_the_session_fates() {
         use ReplicationError::*;
-        use SessionFate::{CaptureGap, Fatal, Reopen};
+        use SessionFate::{Fatal, Reopen};
         let cases = [
             (Protocol(String::new()), Reopen),
             (Buffer(String::new()), Reopen),
@@ -1028,7 +1040,7 @@ mod tests {
             (PermanentConnection(String::new()), Fatal),
             (ReplicationConnection(String::new()), Reopen),
             (Authentication(String::new()), Fatal),
-            (ReplicationSlot(String::new()), CaptureGap),
+            (ReplicationSlot(String::new()), Reopen),
             (Timeout(String::new()), Reopen),
             (Cancelled(String::new()), SessionFate::Cancelled),
             (Config("invalidated_at".into()), Fatal),

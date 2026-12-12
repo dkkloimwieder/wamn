@@ -12,6 +12,7 @@ use wamn_broker::nats::{CA_FILE, PlatformNats};
 use wamn_broker::publisher::JetStreamPublisher;
 use wamn_cdc_reader::readiness::Probes;
 use wamn_cdc_reader::replication::ReplicationSource;
+use wamn_cdc_reader::{Reader, StartFailure};
 use wamn_event::reader::ReaderConfig;
 use wamn_registry::Triple;
 
@@ -93,33 +94,72 @@ async fn capture(
     token: &CancellationToken,
     probes: &Probes,
 ) -> anyhow::Result<()> {
-    let stream = wamn_registry::name::stream_name(&settings.org, &settings.project, &settings.env);
-    let source = tokio::select! {
-        biased;
-        () = token.cancelled() => return Ok(()),
-        result = ReplicationSource::prepare(&settings.database, settings.cdc_name) => Arc::new(result?),
-    };
-    probes.track(&source);
     let broker = PlatformNats {
         nats_url: settings.nats_url,
         nats_tls_ca: CA_FILE.into(),
         creds: settings.nats_creds,
     };
-    let client = tokio::time::timeout(Duration::from_secs(30), broker.connect())
+    let mut reader = Reader::default();
+    let Some((source, client)) = reader
+        .retry_start(token, async || {
+            let source = ReplicationSource::prepare(&settings.database, settings.cdc_name.clone())
+                .await
+                .map_err(|error| StartFailure::database(&error))?;
+            let client = tokio::time::timeout(Duration::from_secs(30), broker.connect())
+                .await
+                .map_err(|_| StartFailure::Broker)?
+                .map_err(|_| StartFailure::Broker)?;
+            Ok((Arc::new(source), client))
+        })
         .await
-        .context("connect to the CDC broker before the deadline")??;
-    let publisher = JetStreamPublisher::new(client, stream);
+    else {
+        return Ok(());
+    };
+    let publisher = JetStreamPublisher::new(client);
     let config = ReaderConfig {
         target: Triple::new(settings.org, settings.env, settings.project),
         stall_threshold: Duration::from_secs(30),
     };
-    wamn_cdc_reader::run(&source, &config, &publisher, token, &probes.session_open).await
+    reader
+        .run(&source, &config, &publisher, token, &probes.ready)
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use tracing::Level;
     use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_start_stays_unready_until_shutdown() -> anyhow::Result<()> {
+        use super::*;
+        use std::sync::atomic::Ordering;
+
+        let target = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+        let mut database =
+            wamn_postgres::database::connection_for(&target, &"abcd1234".parse()?, "acme--dev");
+        database.credential_root = "/dev/null".into();
+        let settings = Settings {
+            org: target.org,
+            env: target.env,
+            project: target.project,
+            database,
+            cdc_name: "capture".into(),
+            nats_url: String::new(),
+            nats_creds: PathBuf::new(),
+        };
+        let probes = Probes::default();
+        let token = CancellationToken::new();
+        let mut reader = std::pin::pin!(capture(settings, &token, &probes));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(180), &mut reader)
+                .await
+                .is_err()
+        );
+        assert!(!probes.ready.load(Ordering::Relaxed));
+        token.cancel();
+        reader.await
+    }
 
     #[test]
     fn default_log_filter_suppresses_standby_status_at_info() {

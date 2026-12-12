@@ -573,6 +573,9 @@ It sends JetStream progress acknowledgements during long deliveries.
 For Data change, the host verifies the subject and the `Nats-Msg-Id` against the CDC envelope.
 It checks the source package, entity, operation and optional JMESPath condition.
 A workflow receives `event`, its available row images, and the `unavailable` list when it contains entries. See the [CDC event fields](platform-services.md#events).
+The event stream provides at-least-once delivery without ordering. Make each handler safe to run again, even long after the first delivery.
+Identify duplicates by the full position in `event.identity` (`system_id`, `timeline`, `commit_lsn`, `row_ordinal`).
+If the handler needs order, use this position. Arrival order can differ from commit order.
 A change qualifies when its commit log sequence number is at least the workflow's enable LSN.
 The workflow version and source event identity identify a data-change run.
 Admission records the actor from the changed record's history when the actor is available.

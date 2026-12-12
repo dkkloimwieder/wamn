@@ -4,236 +4,248 @@ pub mod readiness;
 pub mod replication;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use anyhow::Context as _;
-use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
-use wamn_broker::publisher::{CAPTURE_CHECK_TIMEOUT, JetStreamPublisher};
-use wamn_event::reader::{
-    EventPublisher as _, ReaderConfig, ReplayCheck, ReplicationInput, SessionFate, drain_checked,
-};
+use wamn_broker::publisher::JetStreamPublisher;
+use wamn_event::reader::{ReaderConfig, SessionFate, drain};
 
-use crate::{readiness::SessionReadiness, replication::ReplicationSource};
+use crate::replication::ReplicationSource;
 
 const CAPTURE_GAP_EVENT: &str = "CDC_CAPTURE_GAP";
 
-/// Run one replication session until shutdown or failure.
-///
-/// # Errors
-///
-/// Return a connection or publishing failure to the process supervisor.
-pub async fn run(
-    source: &Arc<ReplicationSource>,
-    config: &ReaderConfig,
-    publisher: &JetStreamPublisher,
-    token: &CancellationToken,
-    session_open: &AtomicBool,
-) -> anyhow::Result<()> {
-    let monitor = token.child_token();
-    source.start_monitor(monitor.clone());
-    let _monitor_shutdown = monitor.drop_guard();
-    let deadline = Instant::now() + CAPTURE_CHECK_TIMEOUT;
-    let candidate = tokio::select! {
-        biased;
-        () = token.cancelled() => return Ok(()),
-        candidate = timeout_at(deadline, publisher.writer_candidate(&config.target)) => {
-            candidate.context("read the CDC writer candidate before the deadline")??
-        },
-    };
-    let opened = tokio::select! {
-        biased;
-        () = token.cancelled() => return Ok(()),
-        result = timeout_at(deadline, source.open(CancellationToken::new())) => {
-            result.context("open the CDC replication session before the deadline")?
-        },
-    };
-    let mut session = match opened {
-        Ok(session) => session,
-        Err(error) => {
-            return match error.fate {
-                SessionFate::Cancelled => Ok(()),
-                SessionFate::CaptureGap => Err(capture_failure(source.name(), error.source)),
-                SessionFate::Fatal | SessionFate::Reopen => {
-                    Err(error.source.context("open session"))
-                }
-            };
+// Space out failed starts without waiting a full startup deadline.
+const RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// Reports span all startup stages until PostgreSQL opens the session.
+#[derive(Debug, Default)]
+pub struct Reader {
+    gap_reported: bool,
+    processing_failed: bool,
+    last_failure: Option<StartFailure>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum StartFailure {
+    Database,
+    Broker,
+    CaptureGap,
+}
+
+impl StartFailure {
+    pub fn database(error: &anyhow::Error) -> Self {
+        if error.is::<replication::MissingSlot>() {
+            Self::CaptureGap
+        } else {
+            Self::Database
         }
-    };
-    let _readiness = SessionReadiness(session_open);
-    if candidate.has_gap() {
-        token.cancelled().await;
-        session.shutdown().await;
-        return Ok(());
     }
-    let disconnected = session.disconnected();
-    let writer = tokio::select! {
-        biased;
-        () = token.cancelled() => {
-            session.shutdown().await;
-            return Ok(());
-        }
-        () = disconnected.cancelled() => anyhow::bail!("CDC replication connection ended during acquisition"),
-        result = timeout_at(deadline, publisher.claim_writer(&config.target, candidate)) => {
-            result.context("claim the CDC writer before the deadline")??
-        },
-    };
-    let events = tokio::select! {
-        biased;
-        () = token.cancelled() => {
-            session.shutdown().await;
-            return Ok(());
-        }
-        () = disconnected.cancelled() => Err(anyhow::anyhow!("CDC replication connection ended during startup check")),
-        result = timeout_at(deadline, writer.replay_prefix(
-            &config.target, session.confirmed_position(), |position| session.origin(position),
-        )) => result.context("CDC stored replay check expired").and_then(|result| result),
-    };
-    let outcome = match events {
-        Ok(prefix) => {
-            let check = ReplayCheck {
-                writer_sequence: writer.writer_sequence(),
-                prefix,
-                deadline,
-                verified: session_open,
-            };
-            let is_stopping = || token.is_cancelled();
-            let wait = async |delay| {
-                tokio::select! {
-                    () = token.cancelled() => true,
-                    () = tokio::time::sleep(delay) => false,
-                }
-            };
-            let run = drain_checked(
-                &mut session,
-                config,
-                &writer,
-                &is_stopping,
-                &wait,
-                token.cancelled(),
-                check,
-            );
-            tokio::select! {
-                biased;
-                () = disconnected.cancelled() => {
-                    if token.is_cancelled() {
-                        return Ok(());
-                    }
-                    if !session_open.load(Ordering::Relaxed) {
-                        let error = anyhow::anyhow!("CDC replication connection ended during WAL verification");
-                        wait_for_recovery(source.name(), &writer, error, token).await;
-                        session.shutdown().await;
-                        return Ok(());
-                    }
-                    anyhow::bail!("CDC replication connection ended");
-                }
-                outcome = run => outcome,
-            }
-        }
-        Err(error) => {
-            wait_for_recovery(source.name(), &writer, error, token).await;
-            session.shutdown().await;
-            return Ok(());
-        }
-    };
-    session_open.store(false, Ordering::Relaxed);
-    let result = match outcome.result {
-        Ok(()) => {
-            tracing::info!(commits = outcome.commits, "CDC reader shutdown");
-            Ok(())
-        }
-        Err(error) => match error.fate {
-            SessionFate::CaptureGap => {
-                wait_for_recovery(source.name(), &writer, error.source, token).await;
-                Ok(())
-            }
-            SessionFate::Cancelled => Ok(()),
-            SessionFate::Reopen | SessionFate::Fatal => Err(error.source.context("drain")),
-        },
-    };
-    session.shutdown().await;
-    result
 }
 
-async fn wait_for_recovery(
-    name: &str,
-    writer: &JetStreamPublisher,
-    cause: anyhow::Error,
-    token: &CancellationToken,
-) {
-    let _ = capture_failure(name, cause);
-    retry_gap_report(token, async || {
-        let result = tokio::time::timeout(Duration::from_secs(10), writer.report_gap())
-            .await
-            .context("CDC capture gap report expired")
-            .and_then(|result| result);
-        match result {
-            Ok(()) => return true,
-            Err(error) => tracing::debug!(%error, "record CDC capture gap on the source stream"),
-        }
-        tokio::time::timeout(Duration::from_secs(10), writer.last_sequence())
-            .await
-            .is_ok_and(|result| result.is_err_and(|error| writer.is_revoked(&error)))
-    })
-    .await;
-    token.cancelled().await;
-}
-
-// Each attempt ends on its own deadline. Keep trying while this reader owns
-// the stream so that recovery can find the gap after a broker outage.
-async fn retry_gap_report(token: &CancellationToken, attempt: impl AsyncFn() -> bool) {
-    let mut warning = std::pin::pin!(tokio::time::sleep(Duration::from_secs(30)));
-    let mut warned = false;
-    let mut delay = Duration::from_secs(1);
-    loop {
-        let backoff = delay;
-        let retry = async {
-            if attempt().await {
-                return true;
-            }
-            tokio::time::sleep(backoff).await;
-            false
-        };
-        let mut retry = std::pin::pin!(retry);
-        let complete = loop {
-            tokio::select! {
-                biased;
-                () = token.cancelled() => return,
-                () = &mut warning, if !warned => {
-                    warned = true;
-                    tracing::warn!("CDC reader still waits to record the capture gap after 30 seconds");
-                }
-                complete = &mut retry => break complete,
-            }
-        };
-        if complete {
+impl Reader {
+    fn report(&mut self, failure: StartFailure) {
+        if self.last_failure == Some(failure) {
             return;
         }
-        delay = (delay * 2).min(Duration::from_secs(10));
+        self.last_failure = Some(failure);
+        if failure == StartFailure::CaptureGap {
+            if !self.gap_reported {
+                tracing::error!(target: "wamn::event_reader", event = CAPTURE_GAP_EVENT,
+                    "Capture stopped. Follow CDC capture gap recovery.");
+                self.gap_reported = true;
+            }
+        } else {
+            tracing::error!(target: "wamn::event_reader", event = "CDC_START_FAILED",
+                cause = ?failure, "CDC reader will retry startup");
+        }
+    }
+
+    /// Keep the reader live while a prerequisite for capture is unavailable.
+    pub async fn retry_start<T>(
+        &mut self,
+        token: &CancellationToken,
+        attempt: impl AsyncFn() -> Result<T, StartFailure>,
+    ) -> Option<T> {
+        loop {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return None,
+                result = attempt() => match result {
+                    Ok(value) => return Some(value),
+                    Err(failure) => self.report(failure),
+                },
+            }
+            tokio::select! {
+                () = token.cancelled() => return None,
+                () = tokio::time::sleep(RETRY_DELAY) => {}
+            }
+        }
+    }
+
+    /// Run capture until shutdown. Retry failed sessions from the confirmed position.
+    pub async fn run(
+        &mut self,
+        source: &Arc<ReplicationSource>,
+        config: &ReaderConfig,
+        publisher: &JetStreamPublisher,
+        token: &CancellationToken,
+        ready: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        let monitor = token.child_token();
+        source.start_monitor(monitor.clone());
+        let _monitor_shutdown = monitor.drop_guard();
+        loop {
+            let start = self.retry_start(token, async || open(source).await).await;
+            let Some(mut session) = start else {
+                return Ok(());
+            };
+            let disconnected = session.disconnected();
+            self.capture(&mut session, config, publisher, token, ready, disconnected)
+                .await;
+            session.shutdown().await;
+            tokio::select! {
+                () = token.cancelled() => return Ok(()),
+                () = tokio::time::sleep(RETRY_DELAY) => {}
+            }
+        }
+    }
+
+    async fn capture(
+        &mut self,
+        session: &mut impl wamn_event::reader::ReplicationInput,
+        config: &ReaderConfig,
+        publisher: &impl wamn_event::reader::EventPublisher,
+        token: &CancellationToken,
+        ready: &AtomicBool,
+        disconnected: CancellationToken,
+    ) {
+        let _readiness = readiness::open_session(ready, !self.processing_failed);
+        self.last_failure = None;
+        self.gap_reported = false;
+        let stopping = || token.is_cancelled();
+        let run = drain(
+            session,
+            config,
+            publisher,
+            ready,
+            &stopping,
+            token.cancelled(),
+        );
+        let outcome = tokio::select! {
+            biased;
+            () = disconnected.cancelled() => None,
+            outcome = run => Some(outcome),
+        };
+        if outcome.as_ref().is_some_and(|outcome| outcome.commits > 0) {
+            self.processing_failed = false;
+        }
+        let fate = match outcome {
+            Some(outcome) => match outcome.result {
+                Ok(()) => {
+                    tracing::info!(commits = outcome.commits, "CDC reader shutdown");
+                    return;
+                }
+                Err(error) => error.fate,
+            },
+            None if token.is_cancelled() => return,
+            None => SessionFate::Reopen,
+        };
+        match fate {
+            SessionFate::Fatal if !self.processing_failed => {
+                self.processing_failed = true;
+                tracing::error!(target: "wamn::event_reader", event = "CDC_PROCESSING_FAILED",
+                    "CDC processing stopped. The reader will retry from the confirmed position.");
+            }
+            SessionFate::CaptureGap => self.report(StartFailure::CaptureGap),
+            SessionFate::Reopen => {
+                tracing::warn!(target: "wamn::event_reader", "CDC reader will reopen from the PostgreSQL position");
+            }
+            _ => {}
+        }
     }
 }
 
-fn capture_failure(name: &str, error: anyhow::Error) -> anyhow::Error {
-    tracing::error!(target: "wamn::event_reader", event = CAPTURE_GAP_EVENT, "slot" = name,
-        %error, "Capture stopped. Follow CDC capture gap recovery.");
-    error.context("CDC capture gap")
+async fn open(
+    source: &ReplicationSource,
+) -> Result<replication::ReplicationSession<'_>, StartFailure> {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        source.open(CancellationToken::new()),
+    )
+    .await
+    .map_err(|_| StartFailure::Database)?
+    .map_err(|error| match error.fate {
+        SessionFate::CaptureGap => StartFailure::CaptureGap,
+        _ => StartFailure::Database,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::{Instant, timeout_at};
 
     #[tokio::test(start_paused = true)]
-    async fn gap_reporting_survives_a_broker_outage_past_two_minutes() {
+    async fn a_failed_start_reports_once_and_retries_until_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct Reports {
+            gaps: Arc<AtomicUsize>,
+            broker: Arc<AtomicBool>,
+        }
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Reports {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "event"
+                            && format!("{value:?}") == format!("{CAPTURE_GAP_EVENT:?}")
+                        {
+                            self.gaps.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if field.name() == "cause" && format!("{value:?}") == "Broker" {
+                            self.broker.store(true, Ordering::Relaxed);
+                        }
+                    },
+                );
+            }
+        }
+
+        let reports = Arc::new(AtomicUsize::default());
+        let broker = Arc::new(AtomicBool::default());
+        let subscriber = tracing_subscriber::registry().with(Reports {
+            gaps: Arc::clone(&reports),
+            broker: Arc::clone(&broker),
+        });
+        let _guard = tracing::subscriber::set_default(subscriber);
         let token = CancellationToken::new();
-        let restored = Instant::now() + Duration::from_secs(150);
-        timeout_at(
-            restored + Duration::from_secs(10),
-            retry_gap_report(&token, async || Instant::now() >= restored),
-        )
-        .await
-        .unwrap();
-        assert!(Instant::now() >= restored);
+        let mut reader = Reader::default();
+        let unavailable = anyhow::anyhow!("connection unavailable");
+        assert_eq!(StartFailure::database(&unavailable), StartFailure::Database);
+        let missing = unavailable.context(replication::MissingSlot);
+        assert_eq!(StartFailure::database(&missing), StartFailure::CaptureGap);
+        reader.report(StartFailure::Broker);
+        assert!(broker.load(Ordering::Relaxed));
+        assert_eq!(reports.load(Ordering::Relaxed), 0);
+        for _ in 0..2 {
+            reader.report(StartFailure::Database);
+            let ready = Instant::now() + RETRY_DELAY * 3;
+            let start = reader.retry_start(&token, async || {
+                (Instant::now() >= ready)
+                    .then_some(())
+                    .ok_or(StartFailure::CaptureGap)
+            });
+            assert_eq!(
+                timeout_at(ready + RETRY_DELAY, start).await.unwrap(),
+                Some(())
+            );
+        }
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
     }
 }

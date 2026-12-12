@@ -137,6 +137,8 @@ The platform chart runs the system SQL Job as a Helm hook before it installs or 
 Control and stateless worker SQL use separate PgBouncer transaction Poolers. The environment worker uses its env login on both its transaction Pooler and the session Pooler for lifecycle locks.
 Clients check the pooler hostname and TLS certificate against the platform CA.
 The project chart owns each project's PostgreSQL Cluster, database, managed logins, backups, and change capture resources.
+[Change capture](platform-services.md#events) provides at-least-once delivery without ordering.
+Consumers tolerate duplicates and use the system ID, timeline, commit position and row number when they need order.
 The environment chart owns the shared host group.
 The application chart sets `wamn.package-digest` and `wamn.release-revision` on the WorkloadDaemonSet.
 The worker upgrades each project chart once in file order. It upgrades the environment chart after the projects succeed.

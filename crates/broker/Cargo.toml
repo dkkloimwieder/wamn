@@ -7,8 +7,6 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 anyhow = { workspace = true }
-chrono.workspace = true
-futures-util.workspace = true
 async-nats = { workspace = true, features = ["nkeys", "jetstream", "server_2_10", "server_2_11", "server_2_12"] }
 base64 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

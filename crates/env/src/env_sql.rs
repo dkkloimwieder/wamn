@@ -8,7 +8,7 @@ pub fn upsert_event_reader_sql() -> &'static str {
      ON CONFLICT (org, env, project) DO NOTHING"
 }
 
-/// Read the active reader's registration time for recovery when the stream has no CDC event.
+/// Read the active reader's registration time for time-based recovery.
 pub(crate) fn select_event_reader_origin_sql() -> &'static str {
     "SELECT r.created_at \
      FROM registry.event_reader r JOIN registry.project_env p USING (org, env, project) \

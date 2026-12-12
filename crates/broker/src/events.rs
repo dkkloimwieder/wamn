@@ -29,15 +29,11 @@ pub fn source_stream_config(target: &Triple, nats_members: NonZeroU32) -> stream
         max_consumers: -1,
         max_messages: -1,
         max_bytes: i64::from(SOURCE_STREAM_MAX_BYTES),
-        // On recovery, the file store applies MaxAge even to records with Nats-TTL: never.
-        // Apply the age limit to event messages so it cannot remove control records.
-        max_age: Duration::ZERO,
+        max_age: SOURCE_EVENT_LIFETIME,
         discard: stream::DiscardPolicy::Old,
         max_messages_per_subject: -1,
         max_message_size: -1,
         compression: Some(Compression::None),
-        allow_atomic_publish: true,
-        allow_message_ttl: true,
         ..Default::default()
     }
 }
@@ -76,7 +72,7 @@ pub fn event_consumer_config(
 /// add their own `_nats.*` keys), `description`, `template_owner`, and
 /// `placement`. It does not own the NATS 2.11 and 2.12 fields either:
 /// `pause_until`, `subject_delete_marker_ttl`,
-/// `allow_message_schedules` and
+/// `allow_message_schedules`, `allow_message_ttl` and
 /// `allow_message_counter`. The declaration never sets them. The destructure
 /// names every field, so a new upstream field needs a decision here before the
 /// crate builds.
@@ -116,7 +112,7 @@ pub fn stream_config_matches(expected: &stream::Config, actual: &stream::Config)
         placement: _,
         persist_mode,
         pause_until: _,
-        allow_message_ttl,
+        allow_message_ttl: _,
         subject_delete_marker_ttl: _,
         allow_atomic_publish,
         allow_message_schedules: _,
@@ -137,7 +133,6 @@ pub fn stream_config_matches(expected: &stream::Config, actual: &stream::Config)
         && *num_replicas == actual.num_replicas
         && *no_ack == actual.no_ack
         && *allow_atomic_publish == actual.allow_atomic_publish
-        && *allow_message_ttl == actual.allow_message_ttl
         && *duplicate_window == actual.duplicate_window
         && *sealed == actual.sealed
         && *allow_rollup == actual.allow_rollup
@@ -193,6 +188,10 @@ mod tests {
         };
         let changed = [
             stream::Config {
+                allow_atomic_publish: true,
+                ..expected.clone()
+            },
+            stream::Config {
                 sources: Some(vec![foreign.clone()]),
                 ..expected.clone()
             },
@@ -229,10 +228,6 @@ mod tests {
             },
             stream::Config {
                 no_ack: true,
-                ..expected.clone()
-            },
-            stream::Config {
-                allow_atomic_publish: false,
                 ..expected.clone()
             },
             stream::Config {

@@ -72,18 +72,21 @@ common::journey! {
         let last = uuid::Uuid::now_v7().to_string();
         let created = app.routes.create(&last, &last, &last, "priority").await?;
         assert_eq!(created["value"]["id"], last);
-        let next_event = async |messages: &mut pull::Stream| -> anyhow::Result<wamn_event::Envelope> {
-            let message = timeout(OBSERVE_DEADLINE, messages.next()).await?.context("source stream ended")??;
-            let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
-            Ok(event)
-        };
-        let older = next_event(&mut messages).await?;
-        let newest = next_event(&mut messages).await?;
-        assert_eq!(older.entity, "widget");
-        assert_eq!(older.new.as_ref().context("widget insert image")?["id"], first);
-        assert_eq!(newest.entity, "widget");
-        assert_eq!(newest.new.as_ref().context("widget insert image")?["id"], last);
-        let commit = newest.identity.commit_lsn;
+        let commit = timeout(OBSERVE_DEADLINE, async {
+            let mut seen = std::collections::HashSet::new();
+            let mut latest = 0;
+            while seen.len() < 2 {
+                let message = messages.next().await.context("source stream ended")??;
+                let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+                assert_eq!(event.entity, "widget");
+                let image = event.new.context("widget insert image")?;
+                let id = image["id"].as_str().context("widget id")?;
+                assert!(id == first || id == last);
+                seen.insert(id.to_owned());
+                latest = latest.max(event.identity.commit_lsn);
+            }
+            Ok::<_, anyhow::Error>(latest)
+        }).await??;
         let lsn = format!("{:X}/{:X}", commit >> 32, commit & 0xFFFF_FFFF);
 
         let deployments = Api::<Deployment>::namespaced(env.org.cluster.client.clone(), &env.namespace());
@@ -99,12 +102,12 @@ common::journey! {
         common::inject_project_fault(env, &format!("SELECT pg_replication_slot_advance({slot}, pg_current_wal_lsn())")).await?;
         common::inject_project_fault(env, "ALTER SYSTEM SET idle_replication_slot_timeout = '1s'").await?;
         common::inject_project_fault(env, "SELECT pg_reload_conf()").await?;
-        until(OBSERVE_DEADLINE, "the newer slot position is invalidated", async || {
+        let position = until(OBSERVE_DEADLINE, "the newer slot position is invalidated", async || {
             common::inject_project_fault(env, "CHECKPOINT").await?;
-            let invalid: bool = sqlx::query_scalar("SELECT invalidation_reason IS NOT NULL AND confirmed_flush_lsn > $2::text::pg_lsn
-                FROM pg_replication_slots WHERE slot_name = $1")
-                .bind(&capture).bind(&lsn).fetch_one(&mut project.connection).await?;
-            Ok(invalid.then_some(()))
+            Ok(sqlx::query_scalar::<_,String>("SELECT confirmed_flush_lsn::text
+                FROM pg_replication_slots WHERE slot_name = $1 AND invalidation_reason IS NOT NULL
+                AND confirmed_flush_lsn > $2::text::pg_lsn")
+                .bind(&capture).bind(&lsn).fetch_optional(&mut project.connection).await?)
         }).await?;
         common::inject_project_fault(env, "ALTER SYSTEM RESET idle_replication_slot_timeout").await?;
         common::inject_project_fault(env, "SELECT pg_reload_conf()").await?;
@@ -113,9 +116,9 @@ common::journey! {
         recover.args(["recover-capture-gap", "--project", triple.project.as_str(), "--env"]).arg(&env.file);
         run(recover).await?;
         let gap: (bool, bool, bool) = sqlx::query_as("SELECT start_lsn = $2::text::pg_lsn,
-                 start_at = $3::text::timestamptz, end_lsn > start_lsn
-             FROM registry.capture_gap WHERE slot = $1 AND resync_at IS NULL")
-            .bind(&capture).bind(&lsn).bind(newest.commit_ts.to_rfc3339())
+                 start_at = r.created_at, end_lsn >= start_lsn
+             FROM registry.capture_gap JOIN registry.event_reader r USING (org, project, env) WHERE capture_gap.slot = $1 AND resync_at IS NULL")
+            .bind(&capture).bind(&position)
             .fetch_one(&mut system.connection).await?;
         assert_eq!(gap, (true, true, true));
 

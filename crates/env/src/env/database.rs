@@ -67,6 +67,3 @@ pub struct IntegrationBinding {
 
 /// Reason recorded when a capture position is absent.
 pub const MISSING_CAPTURE_REASON: &str = "missing";
-
-/// Reason recorded when a reader cannot safely resume publishing.
-pub(crate) const PUBLISH_ORDER_CAPTURE_REASON: &str = "publish order unconfirmed";

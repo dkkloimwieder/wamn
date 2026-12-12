@@ -33,13 +33,18 @@ zeroize.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 futures-util.workspace = true
+http.workspace = true
 async-nats = { workspace = true, features = ["aws-lc-rs", "jetstream", "nkeys"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 wamn-broker.workspace = true
 wamn-cdc-reader = { path = "../../services/cdc-reader" }
+wamn-env.workspace = true
 wamn-event.workspace = true
+wamn-http-client.workspace = true
 wamn-key.workspace = true
 wamn-test-infrastructure.workspace = true
 
