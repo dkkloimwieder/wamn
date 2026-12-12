@@ -73,6 +73,7 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
     for document in &documents {
         let triple = document.triple();
         let applied = AppliedProjectSettings {
+            pending_capacity: None,
             database: document.database.clone().unwrap(),
             postgres: old_settings.clone(),
             nats_public_key: reader_key.into(),
@@ -169,27 +170,21 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
         guest_pool_size: deployed.guest_pool_size + 1,
         ..deployed
     };
-    let resize =
-        || lifecycle::reserve_projects(&lock, selected, &settings, requested, None, false, false);
-    // Stop after saving desired project settings, before the host upgrade commits capacity.
-    let first = resize().await?.into_iter().next().unwrap();
-    assert_eq!(first.triple, selected[0].triple());
-    crate::env_sql_effects::save_project_applied(
-        &lock,
-        &first.triple,
-        &first.apply.with_reader_key(reader_key.into()),
-    )
-    .await?;
-    let retry = resize().await?;
+    let resized =
+        lifecycle::reserve_projects(&lock, selected, &settings, requested, None, false, false)
+            .await?;
     assert_eq!(
-        retry.iter().map(|p| &p.triple.project).collect::<Vec<_>>(),
+        resized
+            .iter()
+            .map(|p| &p.triple.project)
+            .collect::<Vec<_>>(),
         documents
             .iter()
             .rev()
             .map(|d| &d.settings.project)
             .collect::<Vec<_>>()
     );
-    for project in retry {
+    for project in resized {
         assert_eq!(project.apply.sizing.deployed, deployed);
         assert_eq!(project.apply.sizing.requested, requested);
     }
@@ -233,6 +228,7 @@ async fn configure_and_refresh_render_all_active_host_projects() -> anyhow::Resu
                      {"name": "support", "database": database, "apps": {"support": {}}}]
     }))?;
     let applied = AppliedProjectSettings {
+        pending_capacity: None,
         database: serde_json::from_value(database)?,
         postgres: PostgresSettings {
             image: "registry.example/postgres:current".into(),
@@ -500,6 +496,7 @@ fn node_roles_place_only_the_database_instances() -> anyhow::Result<()> {
     let apps: [AppName; 1] = ["billing".parse()?];
     for instances in [1, 2] {
         let applied = AppliedProjectSettings {
+            pending_capacity: None,
             database: serde_json::from_value(
                 json!({"instances": instances, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
             )?,
@@ -561,6 +558,7 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
     let instance = "abcd1234".parse()?;
     let app = triple.project.as_str().parse()?;
     let applied = AppliedProjectSettings {
+        pending_capacity: None,
         database: serde_json::from_value(
             json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "256Mi"}),
         )?,

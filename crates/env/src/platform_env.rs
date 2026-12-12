@@ -17,7 +17,7 @@ pub const fn default_host_pods() -> i32 {
 
 /// The host pods of an environment and the guest pool of each pod.
 /// Every connection limit of a project database derives from this pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostCapacity {
     pub host_pods: i32,
     pub guest_pool_size: i32,

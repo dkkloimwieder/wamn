@@ -116,6 +116,8 @@ pub(super) async fn run(
 
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction = provisioning_transaction(&mut connection).await?;
+            configuration::finish_project_applies(&mut transaction, org, env, sizing.requested)
+                .await?;
             record_applied_bundle(&mut transaction, org, env, Some(digest)).await?;
             platform_event::record_in(
                 &mut transaction,
@@ -235,6 +237,7 @@ pub(super) async fn read_projects<'a>(
             triple,
             instance,
             apply: ProjectApply {
+                pending_capacity: applied.pending_capacity,
                 database: applied.database,
                 postgres: settings,
                 schemas: applied.schemas,
@@ -333,6 +336,7 @@ impl HostSizing {
 }
 
 pub(super) struct ProjectApply<'a> {
+    pub pending_capacity: Option<HostCapacity>,
     pub database: Database,
     pub postgres: &'a PostgresSettings,
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
@@ -343,6 +347,7 @@ pub(super) struct ProjectApply<'a> {
 impl ProjectApply<'_> {
     pub(super) fn with_reader_key(self, nats_public_key: String) -> AppliedProjectSettings {
         AppliedProjectSettings {
+            pending_capacity: Some(self.sizing.requested),
             database: self.database,
             postgres: self.postgres.clone(),
             nats_public_key,
@@ -372,6 +377,8 @@ async fn apply_project<'a>(
     }
 
     let sizing = project.sizing;
+    // A failed decrease can leave limits below the last successful host capacity.
+    let wait_for_limits = sizing.raises_limits() || project.pending_capacity.is_some();
     let selected = configure.map(|(_, app)| app);
     release.recover(selected).await?;
     release.require_current_runs_finished(selected).await?;
@@ -396,7 +403,7 @@ async fn apply_project<'a>(
     super::release::wait_database(&platform.cluster, connection, &capture).await?;
     platform.prepare_database(connection).await?;
     // A restart can close the probe connection while waiting for the new limits.
-    if sizing.raises_limits() {
+    if wait_for_limits {
         release
             .wait_for_limits(&owner)
             .await

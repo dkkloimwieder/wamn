@@ -85,6 +85,7 @@ async fn environment_document_reads_only_applied_projects() -> anyhow::Result<()
         ).await?;
     }
     let applied = configuration::AppliedProjectSettings {
+        pending_capacity: None,
         database: applied_project.database.clone(),
         postgres: serde_json::from_value(json!({"image": "example.invalid/postgres:test"}))?,
         nats_public_key: "fixture-public-key".into(),

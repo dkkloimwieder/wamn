@@ -51,6 +51,9 @@ pub struct EnvConfiguration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppliedProjectSettings {
+    /// The chart target until the environment and its host succeed together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_capacity: Option<crate::platform_env::HostCapacity>,
     pub database: Database,
     pub postgres: PostgresSettings,
     pub nats_public_key: String,
@@ -433,6 +436,25 @@ pub(crate) async fn write_env(
     .fetch_one(&mut *connection)
     .await
     .map(|_: i32| ())
+}
+
+/// Commit project success with the environment settings or refresh digest.
+pub(crate) async fn finish_project_applies(
+    connection: &mut sqlx::PgConnection,
+    org: &OrgId,
+    env: &EnvName,
+    capacity: crate::platform_env::HostCapacity,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE registry.project_env SET applied = applied - 'pending_capacity'
+         WHERE org=$1 AND env=$2 AND active AND applied->'pending_capacity'=$3",
+    )
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .bind(sqlx::types::Json(capacity))
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 /// Remove stale pins after all project binding writes for the environment succeed.

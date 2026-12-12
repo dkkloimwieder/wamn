@@ -72,6 +72,7 @@ pub(super) async fn configure(
             .await
             .context("remove connection pins after project configuration")?;
     }
+    configuration::finish_project_applies(&mut transaction, org, env, requested).await?;
     configuration::write_env(
         &mut transaction,
         org,
@@ -122,8 +123,14 @@ pub(super) async fn validate_project_sizing(
     selected: &[EnvDocument],
     sizing: HostSizing,
 ) -> anyhow::Result<Vec<SavedProject>> {
+    let selected_project =
+        |project: &ProjectId| selected.iter().any(|doc| &doc.settings.project == project);
+    let mut applied = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    applied.retain(|(project, _, settings)| {
+        !selected_project(project) && (sizing.changed() || settings.pending_capacity.is_some())
+    });
     if !sizing.changed() {
-        return Ok(Vec::new());
+        return Ok(applied);
     }
     let check = |project: &ProjectId, memory: &str| {
         crate::platform_env::require_guest_capacity(project, memory, sizing.requested)
@@ -135,12 +142,8 @@ pub(super) async fn validate_project_sizing(
             .context("project database sizing is absent")?;
         check(&document.settings.project, &database.memory)?;
     }
-    let selected =
-        |project: &ProjectId| selected.iter().any(|doc| &doc.settings.project == project);
     let (hosted, _) = env_sql_effects::host_projects(lock, org, env, None, None).await?;
-    let mut applied = configuration::active_applied(&mut *lock.client().await, org, env).await?;
-    applied.retain(|(project, _, _)| !selected(project));
-    for project in hosted.iter().filter(|project| !selected(project)) {
+    for project in hosted.iter().filter(|project| !selected_project(project)) {
         ensure!(
             applied.iter().any(|(sized, _, _)| sized == project),
             "project {org}/{env}/{project} has no saved database sizing. Include the project and its database sizing in env apply."
@@ -160,13 +163,14 @@ pub(super) async fn read_project<'a>(
     settings: &'a PostgresSettings,
     sizing: HostSizing,
 ) -> anyhow::Result<ProjectApply<'a>> {
-    let (schemas, tables) = env_sql_effects::read_project_applied(lock, triple)
+    let (schemas, tables, pending_capacity) = env_sql_effects::read_project_applied(lock, triple)
         .await?
         .filter(|(recorded, _)| recorded == instance)
-        .map_or((Vec::new(), Some(Vec::new())), |(_, applied)| {
-            (applied.schemas, applied.tables)
+        .map_or((Vec::new(), Some(Vec::new()), None), |(_, applied)| {
+            (applied.schemas, applied.tables, applied.pending_capacity)
         });
     Ok(ProjectApply {
+        pending_capacity,
         database: document
             .database
             .clone()

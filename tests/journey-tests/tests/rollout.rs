@@ -11,11 +11,13 @@ use common::{
     cluster::run_with_deadline,
     host::{FIXTURE, control, reapply},
     project_input,
-    request::OtherEnv,
+    request::{OtherEnv, until},
 };
 use k8s_openapi::api::core::v1::Secret;
 use kube::{Api, api::ListParams};
 use serde_json::json;
+use wamn_env::env::document::EnvFile;
+use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_kubernetes::job::WORKER_JOB_DEADLINE;
 use wamn_platform_install::release_chart::oci_chart_digest;
@@ -52,12 +54,49 @@ common::journey! {
         for ((release, previous), revision) in projects.iter().zip(before).zip(&ordinary) {
             assert_eq!(*revision, previous + u32::from(release == &selected));
         }
-        let capacity = wamn_env::env::document::EnvFile::compile(&prod.file)?.guest_pool_size;
-        reapply(&prod, |file| file["guest_pool_size"] = json!(capacity + 1)).await?;
+        let original = EnvFile::compile(&prod.file)?;
+        let capacity = original.guest_pool_size + 1;
+        let databases = [&prod.triple, &sibling.triple];
+        require_limits(org, &databases, original.guest_pool_size).await?;
+        reapply(&prod, |file| file["guest_pool_size"] = json!(capacity)).await?;
         let resized = release_revisions(org, &projects).await?;
         for (previous, revision) in ordinary.into_iter().zip(resized) {
             assert_eq!(revision, previous + 1);
         }
+
+        require_limits(org, &databases, capacity).await?;
+
+        // Project setup writes this table after Helm submits the reduced limits.
+        common::inject_project_fault(&prod,
+            "CREATE FUNCTION platform.fail_setup() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'injected project setup failure'; END $$;
+             CREATE TRIGGER fail_setup BEFORE INSERT ON platform.login_principal
+             FOR EACH STATEMENT EXECUTE FUNCTION platform.fail_setup()"
+        ).await?;
+        let failed = reapply(&prod, |file| {
+            file["guest_pool_size"] = json!(original.guest_pool_size);
+        }).await;
+        common::inject_project_fault(&prod,
+            "DROP TRIGGER fail_setup ON platform.login_principal;
+             DROP FUNCTION platform.fail_setup()"
+        ).await?;
+        ensure!(failed.is_err(), "project setup unexpectedly succeeded");
+        require_limits(org, &[&prod.triple], original.guest_pool_size).await?;
+        require_saved_settings(&prod, capacity, original.readiness_budget_seconds).await?;
+
+        // Restore the last successful capacity with only the other project selected.
+        let partial = release_revisions(org, &projects).await?;
+        let budget = original.readiness_budget_seconds + 1;
+        reapply(&prod, |file| {
+            file["projects"] = json!([project_input(sibling.triple.project.as_str(), json!({}))]);
+            file["guest_pool_size"] = json!(capacity);
+            file["readiness_budget_seconds"] = json!(budget);
+        }).await?;
+        for (previous, revision) in partial.into_iter().zip(release_revisions(org, &projects).await?) {
+            assert_eq!(revision, previous + 1);
+        }
+        require_limits(org, &databases, capacity).await?;
+        require_saved_settings(&prod, capacity, budget).await?;
 
         let preview = OtherEnv::apply(org, "preview", FIXTURE).await?;
         let environments = [&prod.triple.env, &preview.triple.env];
@@ -168,6 +207,41 @@ common::journey! {
         assert_eq!(release_revisions(org, &releases).await?, upgraded, "Helm revisions for {releases:?}");
         Ok(())
     }
+}
+
+async fn require_limits(org: &Org, projects: &[&Triple], pool: i32) -> anyhow::Result<()> {
+    // This environment has one host pod, so its app role gets one guest pool.
+    for triple in projects {
+        let mut observer = common::admit_observer(&org.cluster, triple).await?;
+        until(Duration::from_secs(120), "project app connection limit", async || {
+            let matches: bool = sqlx::query_scalar(
+                "SELECT rolconnlimit = $2 FROM pg_catalog.pg_roles WHERE rolname = $1",
+            )
+            .bind(WorkloadRoleFamily::App.login_name())
+            .bind(pool)
+            .fetch_one(&mut observer.connection)
+            .await?;
+            Ok(matches.then_some(()))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn require_saved_settings(env: &common::Env, pool: i32, budget: i32) -> anyhow::Result<()> {
+    let mut observer = env.org.cluster.observe_system().await?;
+    let matches: bool = sqlx::query_scalar(
+        "SELECT guest_pool_size = $3 AND readiness_budget_seconds = $4
+         FROM registry.env WHERE org = $1 AND env = $2",
+    )
+    .bind(env.triple.org.as_str())
+    .bind(env.triple.env.as_str())
+    .bind(pool)
+    .bind(budget)
+    .fetch_one(&mut observer.connection)
+    .await?;
+    ensure!(matches, "unexpected last successful environment settings");
+    Ok(())
 }
 
 async fn release_revisions(
