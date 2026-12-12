@@ -16,7 +16,15 @@ use crate::describe::DescribedStatement;
 
 const DIRECTORY: &str = ".wamn/describe";
 const FILE: &str = "describe.json";
-const POSTGRES_MAJOR: u32 = 18;
+
+fn postgres_major() -> Result<u32> {
+    let image = include_str!("../../../deploy/charts/infrastructure/postgres-image");
+    let (_, tag) = image.split_once(':').context("read PostgreSQL image tag")?;
+    let (major, _) = tag
+        .split_once('.')
+        .context("read PostgreSQL major version")?;
+    major.parse().context("parse PostgreSQL major version")
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +94,7 @@ pub(crate) fn inputs(
         .collect::<Vec<_>>();
     let value = json!([
         crate::build::GENERATOR_ID,
-        POSTGRES_MAJOR,
+        postgres_major()?,
         sqlx,
         migrations,
         base_schemas,
@@ -121,9 +129,10 @@ fn migration_inputs(root: &Path, owner: &str, files: &mut BTreeMap<String, Diges
 }
 
 pub(crate) fn postgres_identity(version: u32) -> Result<()> {
+    let major = postgres_major()?;
     ensure!(
-        version / 10_000 == POSTGRES_MAJOR,
-        "describe requires PostgreSQL {POSTGRES_MAJOR}, found {version}"
+        version / 10_000 == major,
+        "describe requires PostgreSQL {major}, found {version}"
     );
     Ok(())
 }

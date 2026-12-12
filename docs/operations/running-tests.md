@@ -24,7 +24,7 @@ The ignored run leaves out `wamn-journey-tests`, because all of its test targets
 `cargo xtask prepare-tests` builds the test inputs once, before the run.
 It builds every application under `apps/` that has a `wamn.k` file.
 It builds each base before its overlays, with the committed SQL describe evidence and no database.
-Set `DATABASE_URL` to a PostgreSQL 18 superuser URL for the rollback and installed-digest variants.
+For the rollback and installed-digest variants, set `DATABASE_URL` to a superuser URL for the [pinned PostgreSQL version](../../deploy/charts/infrastructure/postgres-image).
 The package build creates a temporary database and generates SQL describe evidence and history migrations for these variants.
 The regular application builds write to `apps/target/wamn/<package>`.
 It also builds the workflow service from `apps/guests/workflow-service`.
@@ -120,7 +120,6 @@ Roles belong to the whole server, so a private server keeps the fixed product ro
 At compile time, the helpers read the same image references as the charts and the kind cluster setup.
 The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
-- PostgreSQL: `ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:bd21f0fc02b23e32e05f17102d6facd6c55c5fcde38687b2c1ccbeebd306788f`
 - NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
 - RustFS: `rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
 
