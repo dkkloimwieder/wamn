@@ -1,0 +1,5 @@
+# pod state at 2026-12-12T05:18:26Z
+reader restarts=30 state={"waiting":{"message":"back-off 5m0s restarting failed container=reader pod=wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc_dkk--prod(d05613c1-854e-4d3a-a6ed-7745a9ba05e0)","reason":"CrashLoopBackOff"}} last={"terminated":{"containerID":"containerd://1661f75a00de25a4adabcbf471c3bb863e331919c471c5023b0433d521cf27ac","exitCode":1,"finishedAt":"2026-12-12T05:18:06Z","reason":"Error","startedAt":"2026-12-12T05:18:06Z"}}
+LAST SEEN   TYPE      REASON    OBJECT                                              MESSAGE
+2m59s       Warning   BackOff   pod/wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc   Back-off restarting failed container reader in pod wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc_dkk--prod(d05613c1-854e-4d3a-a6ed-7745a9ba05e0)
+21s         Normal    Pulled    pod/wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc   Container image "us-central1-docker.pkg.dev/wamn-dev/wamn/wamn-host:0.1.159@sha256:d3b7af28e69c4f45d98df8e3dbf164f69a2fb5d90ea640d0f948163a50ee4020" already present on machine and can be accessed by the pod

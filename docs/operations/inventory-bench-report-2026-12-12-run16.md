@@ -161,7 +161,7 @@ Root set eight parameters by hand on the database cluster object after the envir
 
 ## Data
 
-The run data is in `/var/tmp/wamn-bench/run16/` on the bench machine. The folder holds `chain.txt`. For each mix, it holds `r13b-<mix>/report.json`, `sampler/cdc.tsv`, `sampler/disk.tsv`, `pgstat-before.txt`, `pgstat-after.txt`, `guard.tsv`, `top-nodes.txt` and `top-pods.txt`. The files hold no Secret data, credentials or row values.
+The raw data is in [inventory-bench-run16-data](inventory-bench-run16-data/README.md). It holds the bench report, sampler files, guard readings and `kubectl top` files of each mix, the last reader log and the PostgreSQL settings. The files hold no Secret data, credentials or row values.
 
 ## Per-step results
 

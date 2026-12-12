@@ -1,0 +1,22 @@
+# kubectl logs --previous for wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc at 2026-12-12T05:18:26Z
+2026-12-12T05:18:06.250605Z  INFO async_nats::connector: connected successfully server=4222 max_payload=1048576
+2026-12-12T05:18:06.250744Z  INFO async_nats: event: connected
+2026-12-12T05:18:06.261893Z  INFO pg_walstream::stream: Creating logical replication stream with retry support
+2026-12-12T05:18:06.261979Z  INFO pg_walstream::retry: Attempting to connect to PostgreSQL with retry logic
+2026-12-12T05:18:06.267622Z ERROR wamn::event_reader: replication slot invalidated. Start CDC capture gap recovery. event="CDC_SLOT_INVALIDATED" slot="wamn_cdc_dkk__prod__inventory__aj6uhl7f" wal_status="lost" confirmed_lsn_age_seconds=0
+2026-12-12T05:18:06.271049Z  INFO pg_walstream::connection::native::startup: TLS negotiated cipher suite: TLS13_AES_256_GCM_SHA384
+2026-12-12T05:18:06.274174Z  INFO pg_walstream::retry: Successfully connected to PostgreSQL on attempt 1 after 12.187874ms
+2026-12-12T05:18:06.275252Z  INFO pg_walstream::stream: Connected to system 7718191852090728473 on timeline 1
+2026-12-12T05:18:06.277893Z  INFO pg_walstream::stream: Starting logical replication stream
+2026-12-12T05:18:06.277915Z  INFO pg_walstream::stream: Initializing replication stream
+2026-12-12T05:18:06.277921Z  INFO pg_walstream::stream: Replication stream initialized
+2026-12-12T05:18:06.278719Z ERROR wamn::event_reader: Capture stopped. Follow CDC capture gap recovery. event="CDC_CAPTURE_GAP" slot="wamn_cdc_dkk__prod__inventory__aj6uhl7f" error=Replication slot error: [55000] START_REPLICATION did not enter COPY mode: ERROR: can no longer access replication slot "wamn_cdc_dkk__prod__inventory__aj6uhl7f" (SQLSTATE 55000)
+DETAIL: This replication slot has been invalidated due to "wal_removed".
+ROUTINE: ReplicationSlotAcquire
+2026-12-12T05:18:06.278985Z  INFO async_nats: event: closed
+Error: CDC capture gap
+
+Caused by:
+    Replication slot error: [55000] START_REPLICATION did not enter COPY mode: ERROR: can no longer access replication slot "wamn_cdc_dkk__prod__inventory__aj6uhl7f" (SQLSTATE 55000)
+    DETAIL: This replication slot has been invalidated due to "wal_removed".
+    ROUTINE: ReplicationSlotAcquire

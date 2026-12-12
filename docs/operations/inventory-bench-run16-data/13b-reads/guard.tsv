@@ -1,0 +1,580 @@
+2026-12-12T03:47:58Z	before	db_restarts	count=0	base=0
+2026-12-12T03:47:58Z	before	db_memory	anon_plus_shmem=3472060416	anon=1227571200	shmem=2244489216	active_file=3501457408	inactive_file=753508352	limit=8589934592	pct=40
+2026-12-12T03:47:58Z	before	db_volume	used=39752318976	size=105089261568	pct=37
+2026-12-12T03:47:58Z	before	db_size	bytes=27128084159
+2026-12-12T03:47:58Z	before	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:47:58Z	before	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:47:58Z	before	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:47:58Z	before	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:47:58Z	before	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:47:58Z	before	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:49:15Z	during	db_restarts	count=0	base=0
+2026-12-12T03:49:15Z	during	db_memory	anon_plus_shmem=3497275392	anon=1252786176	shmem=2244489216	active_file=3501314048	inactive_file=727007232	limit=8589934592	pct=40
+2026-12-12T03:49:15Z	during	db_volume	used=39752286208	size=105089261568	pct=37
+2026-12-12T03:49:15Z	during	db_size	bytes=27128084159
+2026-12-12T03:49:15Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:49:15Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:49:15Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:49:15Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:49:15Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:49:15Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:50:17Z	during	db_restarts	count=0	base=0
+2026-12-12T03:50:17Z	during	db_memory	anon_plus_shmem=3494424576	anon=1249935360	shmem=2244489216	active_file=3501314048	inactive_file=723533824	limit=8589934592	pct=40
+2026-12-12T03:50:17Z	during	db_volume	used=39752286208	size=105089261568	pct=37
+2026-12-12T03:50:17Z	during	db_size	bytes=27128084159
+2026-12-12T03:50:17Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:50:17Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:50:17Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:50:17Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:50:17Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:50:17Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:51:20Z	during	db_restarts	count=0	base=0
+2026-12-12T03:51:20Z	during	db_memory	anon_plus_shmem=3491729408	anon=1247240192	shmem=2244489216	active_file=3501314048	inactive_file=723533824	limit=8589934592	pct=40
+2026-12-12T03:51:20Z	during	db_volume	used=39752286208	size=105089261568	pct=37
+2026-12-12T03:51:20Z	during	db_size	bytes=27128084159
+2026-12-12T03:51:20Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:51:20Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:51:20Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:51:20Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:51:20Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:51:20Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:52:23Z	during	db_restarts	count=0	base=0
+2026-12-12T03:52:23Z	during	db_memory	anon_plus_shmem=3313516544	anon=1069027328	shmem=2244489216	active_file=3501314048	inactive_file=723546112	limit=8589934592	pct=38
+2026-12-12T03:52:23Z	during	db_volume	used=39752286208	size=105089261568	pct=37
+2026-12-12T03:52:23Z	during	db_size	bytes=27128084159
+2026-12-12T03:52:23Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:52:23Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:52:23Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:52:23Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:52:23Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:52:23Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:53:26Z	during	db_restarts	count=0	base=0
+2026-12-12T03:53:26Z	during	db_memory	anon_plus_shmem=2648489984	anon=404000768	shmem=2244489216	active_file=3501314048	inactive_file=723972096	limit=8589934592	pct=30
+2026-12-12T03:53:26Z	during	db_volume	used=39752286208	size=105089261568	pct=37
+2026-12-12T03:53:26Z	during	db_size	bytes=27128084159
+2026-12-12T03:53:26Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:53:26Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:53:26Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:53:26Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:53:26Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:53:26Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:54:29Z	during	db_restarts	count=0	base=0
+2026-12-12T03:54:29Z	during	db_memory	anon_plus_shmem=2427604992	anon=183115776	shmem=2244489216	active_file=3501314048	inactive_file=727486464	limit=8589934592	pct=28
+2026-12-12T03:54:29Z	during	db_volume	used=39752286208	size=105089261568	pct=37
+2026-12-12T03:54:29Z	during	db_size	bytes=27128084159
+2026-12-12T03:54:29Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:54:29Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:54:29Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:54:29Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:54:29Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:54:29Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:55:32Z	during	db_restarts	count=0	base=0
+2026-12-12T03:55:32Z	during	db_memory	anon_plus_shmem=2552930304	anon=308441088	shmem=2244489216	active_file=3501314048	inactive_file=752672768	limit=8589934592	pct=29
+2026-12-12T03:55:32Z	during	db_volume	used=39751704576	size=105089261568	pct=37
+2026-12-12T03:55:32Z	during	db_size	bytes=27128084159
+2026-12-12T03:55:32Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:55:32Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:55:32Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:55:32Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:55:32Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:55:32Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:56:36Z	during	db_restarts	count=0	base=0
+2026-12-12T03:56:36Z	during	db_memory	anon_plus_shmem=2839875584	anon=595386368	shmem=2244489216	active_file=3501314048	inactive_file=752672768	limit=8589934592	pct=33
+2026-12-12T03:56:36Z	during	db_volume	used=39751704576	size=105089261568	pct=37
+2026-12-12T03:56:36Z	during	db_size	bytes=27128084159
+2026-12-12T03:56:36Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:56:36Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:56:36Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:56:36Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:56:36Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:56:36Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:57:40Z	during	db_restarts	count=0	base=0
+2026-12-12T03:57:40Z	during	db_memory	anon_plus_shmem=2837831680	anon=593342464	shmem=2244489216	active_file=3501314048	inactive_file=846389248	limit=8589934592	pct=33
+2026-12-12T03:57:40Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T03:57:40Z	during	db_size	bytes=27128084159
+2026-12-12T03:57:40Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:57:40Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:57:40Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:57:40Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:57:40Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:57:40Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:58:44Z	during	db_restarts	count=0	base=0
+2026-12-12T03:58:44Z	during	db_memory	anon_plus_shmem=2826534912	anon=582045696	shmem=2244489216	active_file=3501281280	inactive_file=916688896	limit=8589934592	pct=32
+2026-12-12T03:58:44Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T03:58:44Z	during	db_size	bytes=27128084159
+2026-12-12T03:58:44Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:58:44Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:58:44Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:58:44Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:58:44Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:58:44Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:59:48Z	during	db_restarts	count=0	base=0
+2026-12-12T03:59:48Z	during	db_memory	anon_plus_shmem=2828140544	anon=583651328	shmem=2244489216	active_file=3501211648	inactive_file=940408832	limit=8589934592	pct=32
+2026-12-12T03:59:48Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T03:59:48Z	during	db_size	bytes=27128084159
+2026-12-12T03:59:48Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:59:48Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:59:48Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:59:48Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T03:59:48Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T03:59:48Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:00:51Z	during	db_restarts	count=0	base=0
+2026-12-12T04:00:51Z	during	db_memory	anon_plus_shmem=2825625600	anon=581136384	shmem=2244489216	active_file=3501146112	inactive_file=946921472	limit=8589934592	pct=32
+2026-12-12T04:00:51Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:00:51Z	during	db_size	bytes=27128084159
+2026-12-12T04:00:51Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:00:51Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:00:51Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:00:51Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:00:51Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:00:51Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:01:55Z	during	db_restarts	count=0	base=0
+2026-12-12T04:01:55Z	during	db_memory	anon_plus_shmem=2826518528	anon=582029312	shmem=2244489216	active_file=3501006848	inactive_file=954302464	limit=8589934592	pct=32
+2026-12-12T04:01:55Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:01:55Z	during	db_size	bytes=27128084159
+2026-12-12T04:01:55Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:01:55Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:01:55Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:01:55Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:01:55Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:01:55Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:02:59Z	during	db_restarts	count=0	base=0
+2026-12-12T04:02:59Z	during	db_memory	anon_plus_shmem=2824216576	anon=579727360	shmem=2244489216	active_file=3500924928	inactive_file=960528384	limit=8589934592	pct=32
+2026-12-12T04:02:59Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:02:59Z	during	db_size	bytes=27128084159
+2026-12-12T04:02:59Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:02:59Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:02:59Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:02:59Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:02:59Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:02:59Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:04:02Z	during	db_restarts	count=0	base=0
+2026-12-12T04:04:02Z	during	db_memory	anon_plus_shmem=2824376320	anon=579887104	shmem=2244489216	active_file=3500863488	inactive_file=968454144	limit=8589934592	pct=32
+2026-12-12T04:04:02Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:04:02Z	during	db_size	bytes=27128084159
+2026-12-12T04:04:02Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:04:02Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:04:02Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:04:02Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:04:02Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:04:02Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:05:05Z	during	db_restarts	count=0	base=0
+2026-12-12T04:05:05Z	during	db_memory	anon_plus_shmem=2810597376	anon=566108160	shmem=2244489216	active_file=3500859392	inactive_file=990789632	limit=8589934592	pct=32
+2026-12-12T04:05:05Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:05:05Z	during	db_size	bytes=27128084159
+2026-12-12T04:05:05Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:05:05Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:05:05Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:05:05Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:05:05Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:05:05Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:06:08Z	during	db_restarts	count=0	base=0
+2026-12-12T04:06:08Z	during	db_memory	anon_plus_shmem=2817454080	anon=572964864	shmem=2244489216	active_file=3500785664	inactive_file=998928384	limit=8589934592	pct=32
+2026-12-12T04:06:08Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:06:08Z	during	db_size	bytes=27128084159
+2026-12-12T04:06:08Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:06:08Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:06:08Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:06:08Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:06:08Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:06:08Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:07:16Z	during	db_restarts	count=0	base=0
+2026-12-12T04:07:16Z	during	db_memory	anon_plus_shmem=2823860224	anon=579371008	shmem=2244489216	active_file=3500482560	inactive_file=1072812032	limit=8589934592	pct=32
+2026-12-12T04:07:16Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:07:16Z	during	db_size	bytes=27128084159
+2026-12-12T04:07:16Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:07:16Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:07:16Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:07:16Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:07:16Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:07:16Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:08:19Z	during	db_restarts	count=0	base=0
+2026-12-12T04:08:19Z	during	db_memory	anon_plus_shmem=2824577024	anon=580087808	shmem=2244489216	active_file=3500482560	inactive_file=1181421568	limit=8589934592	pct=32
+2026-12-12T04:08:19Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:08:19Z	during	db_size	bytes=27128084159
+2026-12-12T04:08:19Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:08:19Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:08:19Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:08:19Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:08:19Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:08:19Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:09:32Z	during	db_restarts	count=0	base=0
+2026-12-12T04:09:32Z	during	db_memory	anon_plus_shmem=2830901248	anon=586412032	shmem=2244489216	active_file=3500482560	inactive_file=1311109120	limit=8589934592	pct=32
+2026-12-12T04:09:32Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:09:32Z	during	db_size	bytes=27128084159
+2026-12-12T04:09:32Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:09:32Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:09:32Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:09:32Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:09:32Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:09:32Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:10:35Z	during	db_restarts	count=0	base=0
+2026-12-12T04:10:35Z	during	db_memory	anon_plus_shmem=2841018368	anon=596529152	shmem=2244489216	active_file=3500482560	inactive_file=1409609728	limit=8589934592	pct=33
+2026-12-12T04:10:35Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:10:35Z	during	db_size	bytes=27128084159
+2026-12-12T04:10:35Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:10:35Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:10:35Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:10:35Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:10:35Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:10:35Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:11:39Z	during	db_restarts	count=0	base=0
+2026-12-12T04:11:39Z	during	db_memory	anon_plus_shmem=2842578944	anon=598089728	shmem=2244489216	active_file=3500482560	inactive_file=1409609728	limit=8589934592	pct=33
+2026-12-12T04:11:39Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:11:39Z	during	db_size	bytes=27128084159
+2026-12-12T04:11:39Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:11:39Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:11:39Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:11:39Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:11:39Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:11:39Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:12:42Z	during	db_restarts	count=0	base=0
+2026-12-12T04:12:42Z	during	db_memory	anon_plus_shmem=2837135360	anon=592646144	shmem=2244489216	active_file=3500482560	inactive_file=1409609728	limit=8589934592	pct=33
+2026-12-12T04:12:42Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:12:42Z	during	db_size	bytes=27128084159
+2026-12-12T04:12:42Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:12:42Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:12:42Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:12:42Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:12:42Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:12:42Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:13:46Z	during	db_restarts	count=0	base=0
+2026-12-12T04:13:46Z	during	db_memory	anon_plus_shmem=2838437888	anon=593948672	shmem=2244489216	active_file=3500482560	inactive_file=1409609728	limit=8589934592	pct=33
+2026-12-12T04:13:46Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:13:46Z	during	db_size	bytes=27128084159
+2026-12-12T04:13:46Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:13:46Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:13:46Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:13:46Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:13:46Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:13:46Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:14:49Z	during	db_restarts	count=0	base=0
+2026-12-12T04:14:49Z	during	db_memory	anon_plus_shmem=2836242432	anon=591753216	shmem=2244489216	active_file=3500482560	inactive_file=1426378752	limit=8589934592	pct=33
+2026-12-12T04:14:49Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:14:49Z	during	db_size	bytes=27128084159
+2026-12-12T04:14:49Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:14:49Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:14:49Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:14:49Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:14:49Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:14:49Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:15:52Z	during	db_restarts	count=0	base=0
+2026-12-12T04:15:52Z	during	db_memory	anon_plus_shmem=2836860928	anon=592371712	shmem=2244489216	active_file=3500482560	inactive_file=1426386944	limit=8589934592	pct=33
+2026-12-12T04:15:52Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:15:52Z	during	db_size	bytes=27128084159
+2026-12-12T04:15:52Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:15:52Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:15:52Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:15:52Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:15:52Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:15:52Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:16:56Z	during	db_restarts	count=0	base=0
+2026-12-12T04:16:56Z	during	db_memory	anon_plus_shmem=2837544960	anon=593055744	shmem=2244489216	active_file=3500482560	inactive_file=1426386944	limit=8589934592	pct=33
+2026-12-12T04:16:56Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:16:56Z	during	db_size	bytes=27128084159
+2026-12-12T04:16:56Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:16:56Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:16:56Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:16:56Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:16:56Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:16:56Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:17:59Z	during	db_restarts	count=0	base=0
+2026-12-12T04:17:59Z	during	db_memory	anon_plus_shmem=2837913600	anon=593424384	shmem=2244489216	active_file=3500482560	inactive_file=1426386944	limit=8589934592	pct=33
+2026-12-12T04:17:59Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:17:59Z	during	db_size	bytes=27128084159
+2026-12-12T04:17:59Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:17:59Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:17:59Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:17:59Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:17:59Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:17:59Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:19:01Z	during	db_restarts	count=0	base=0
+2026-12-12T04:19:01Z	during	db_memory	anon_plus_shmem=2838700032	anon=594210816	shmem=2244489216	active_file=3500482560	inactive_file=1426386944	limit=8589934592	pct=33
+2026-12-12T04:19:01Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:19:01Z	during	db_size	bytes=27128084159
+2026-12-12T04:19:01Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:19:01Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:19:01Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:19:01Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:19:01Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:19:01Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:20:05Z	during	db_restarts	count=0	base=0
+2026-12-12T04:20:05Z	during	db_memory	anon_plus_shmem=2839052288	anon=594563072	shmem=2244489216	active_file=3500482560	inactive_file=1443164160	limit=8589934592	pct=33
+2026-12-12T04:20:05Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:20:05Z	during	db_size	bytes=27128084159
+2026-12-12T04:20:05Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:20:05Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:20:05Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:20:05Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:20:05Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:20:05Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:21:07Z	during	db_restarts	count=0	base=0
+2026-12-12T04:21:07Z	during	db_memory	anon_plus_shmem=2839285760	anon=594796544	shmem=2244489216	active_file=3500482560	inactive_file=1443229696	limit=8589934592	pct=33
+2026-12-12T04:21:07Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:21:07Z	during	db_size	bytes=27128084159
+2026-12-12T04:21:07Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:21:07Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:21:07Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:21:07Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:21:07Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:21:07Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:22:12Z	during	db_restarts	count=0	base=0
+2026-12-12T04:22:12Z	during	db_memory	anon_plus_shmem=2839138304	anon=594649088	shmem=2244489216	active_file=3500482560	inactive_file=1443229696	limit=8589934592	pct=33
+2026-12-12T04:22:12Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:22:12Z	during	db_size	bytes=27128084159
+2026-12-12T04:22:12Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:22:12Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:22:12Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:22:12Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:22:12Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:22:12Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:23:16Z	during	db_restarts	count=0	base=0
+2026-12-12T04:23:16Z	during	db_memory	anon_plus_shmem=2839158784	anon=594669568	shmem=2244489216	active_file=3500482560	inactive_file=1443229696	limit=8589934592	pct=33
+2026-12-12T04:23:16Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:23:16Z	during	db_size	bytes=27128084159
+2026-12-12T04:23:16Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:23:16Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:23:16Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:23:16Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:23:16Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:23:16Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:24:19Z	during	db_restarts	count=0	base=0
+2026-12-12T04:24:19Z	during	db_memory	anon_plus_shmem=2824675328	anon=580186112	shmem=2244489216	active_file=3500482560	inactive_file=1443229696	limit=8589934592	pct=32
+2026-12-12T04:24:19Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:24:19Z	during	db_size	bytes=27128084159
+2026-12-12T04:24:19Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:24:19Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:24:19Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:24:19Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:24:19Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:24:19Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:25:22Z	during	db_restarts	count=0	base=0
+2026-12-12T04:25:22Z	during	db_memory	anon_plus_shmem=2778353664	anon=533864448	shmem=2244489216	active_file=3500482560	inactive_file=1460006912	limit=8589934592	pct=32
+2026-12-12T04:25:22Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:25:22Z	during	db_size	bytes=27128084159
+2026-12-12T04:25:22Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:25:22Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:25:22Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:25:22Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:25:22Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:25:22Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:26:26Z	during	db_restarts	count=0	base=0
+2026-12-12T04:26:26Z	during	db_memory	anon_plus_shmem=2810429440	anon=565940224	shmem=2244489216	active_file=3500482560	inactive_file=1460006912	limit=8589934592	pct=32
+2026-12-12T04:26:26Z	during	db_volume	used=39752220672	size=105089261568	pct=37
+2026-12-12T04:26:26Z	during	db_size	bytes=27128084159
+2026-12-12T04:26:26Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:26:26Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:26:26Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:26:26Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:26:26Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:26:26Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:27:29Z	during	db_restarts	count=0	base=0
+2026-12-12T04:27:29Z	during	db_memory	anon_plus_shmem=2834255872	anon=589766656	shmem=2244489216	active_file=3500482560	inactive_file=1460006912	limit=8589934592	pct=32
+2026-12-12T04:27:29Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:27:29Z	during	db_size	bytes=27128084159
+2026-12-12T04:27:29Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:27:29Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:27:29Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:27:29Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:27:29Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:27:29Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:28:33Z	during	db_restarts	count=0	base=0
+2026-12-12T04:28:33Z	during	db_memory	anon_plus_shmem=2834972672	anon=590483456	shmem=2244489216	active_file=3500482560	inactive_file=1460006912	limit=8589934592	pct=33
+2026-12-12T04:28:33Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:28:33Z	during	db_size	bytes=27128084159
+2026-12-12T04:28:33Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:28:33Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:28:33Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:28:33Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:28:33Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:28:33Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:29:36Z	during	db_restarts	count=0	base=0
+2026-12-12T04:29:36Z	during	db_memory	anon_plus_shmem=2828877824	anon=584388608	shmem=2244489216	active_file=3500482560	inactive_file=1460006912	limit=8589934592	pct=32
+2026-12-12T04:29:36Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:29:36Z	during	db_size	bytes=27128084159
+2026-12-12T04:29:36Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:29:36Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:29:36Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:29:36Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:29:36Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:29:36Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:30:39Z	during	db_restarts	count=0	base=0
+2026-12-12T04:30:39Z	during	db_memory	anon_plus_shmem=2833469440	anon=588980224	shmem=2244489216	active_file=3500482560	inactive_file=1476784128	limit=8589934592	pct=32
+2026-12-12T04:30:39Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:30:39Z	during	db_size	bytes=27128084159
+2026-12-12T04:30:39Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:30:39Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:30:39Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:30:39Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:30:39Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:30:39Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:31:43Z	during	db_restarts	count=0	base=0
+2026-12-12T04:31:43Z	during	db_memory	anon_plus_shmem=2839003136	anon=594513920	shmem=2244489216	active_file=3500482560	inactive_file=1476784128	limit=8589934592	pct=33
+2026-12-12T04:31:43Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:31:43Z	during	db_size	bytes=27128084159
+2026-12-12T04:31:43Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:31:43Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:31:43Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:31:43Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:31:43Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:31:43Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:32:46Z	during	db_restarts	count=0	base=0
+2026-12-12T04:32:46Z	during	db_memory	anon_plus_shmem=2840485888	anon=595996672	shmem=2244489216	active_file=3500482560	inactive_file=1476784128	limit=8589934592	pct=33
+2026-12-12T04:32:46Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:32:46Z	during	db_size	bytes=27128084159
+2026-12-12T04:32:46Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:32:46Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:32:46Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:32:46Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:32:46Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:32:46Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:33:49Z	during	db_restarts	count=0	base=0
+2026-12-12T04:33:49Z	during	db_memory	anon_plus_shmem=2841092096	anon=596602880	shmem=2244489216	active_file=3500482560	inactive_file=1476784128	limit=8589934592	pct=33
+2026-12-12T04:33:49Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:33:49Z	during	db_size	bytes=27128084159
+2026-12-12T04:33:49Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:33:49Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:33:49Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:33:49Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:33:49Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:33:49Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:34:52Z	during	db_restarts	count=0	base=0
+2026-12-12T04:34:52Z	during	db_memory	anon_plus_shmem=2845769728	anon=601280512	shmem=2244489216	active_file=3500482560	inactive_file=1493553152	limit=8589934592	pct=33
+2026-12-12T04:34:52Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:34:52Z	during	db_size	bytes=27128084159
+2026-12-12T04:34:52Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:34:52Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:34:52Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:34:52Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:34:52Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:34:52Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:35:56Z	during	db_restarts	count=0	base=0
+2026-12-12T04:35:56Z	during	db_memory	anon_plus_shmem=2838249472	anon=593760256	shmem=2244489216	active_file=3500482560	inactive_file=1493561344	limit=8589934592	pct=33
+2026-12-12T04:35:56Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:35:56Z	during	db_size	bytes=27128084159
+2026-12-12T04:35:56Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:35:56Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:35:56Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:35:56Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:35:56Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:35:56Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:36:59Z	during	db_restarts	count=0	base=0
+2026-12-12T04:36:59Z	during	db_memory	anon_plus_shmem=2824454144	anon=579964928	shmem=2244489216	active_file=3500482560	inactive_file=1493561344	limit=8589934592	pct=32
+2026-12-12T04:36:59Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:36:59Z	during	db_size	bytes=27128084159
+2026-12-12T04:36:59Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:36:59Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:36:59Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:36:59Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:36:59Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:36:59Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:38:02Z	during	db_restarts	count=0	base=0
+2026-12-12T04:38:02Z	during	db_memory	anon_plus_shmem=2838298624	anon=593809408	shmem=2244489216	active_file=3500482560	inactive_file=1493561344	limit=8589934592	pct=33
+2026-12-12T04:38:02Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:38:02Z	during	db_size	bytes=27128084159
+2026-12-12T04:38:02Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:38:02Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:38:02Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:38:02Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:38:02Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:38:02Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:39:06Z	during	db_restarts	count=0	base=0
+2026-12-12T04:39:06Z	during	db_memory	anon_plus_shmem=2836496384	anon=592007168	shmem=2244489216	active_file=3500482560	inactive_file=1493561344	limit=8589934592	pct=33
+2026-12-12T04:39:06Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:39:06Z	during	db_size	bytes=27128084159
+2026-12-12T04:39:06Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:39:06Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:39:06Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:39:06Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:39:06Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:39:06Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:40:09Z	during	db_restarts	count=0	base=0
+2026-12-12T04:40:09Z	during	db_memory	anon_plus_shmem=2837983232	anon=593494016	shmem=2244489216	active_file=3500482560	inactive_file=1510338560	limit=8589934592	pct=33
+2026-12-12T04:40:09Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:40:09Z	during	db_size	bytes=27128084159
+2026-12-12T04:40:09Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:40:09Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:40:09Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:40:09Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:40:09Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:40:09Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:41:12Z	during	db_restarts	count=0	base=0
+2026-12-12T04:41:12Z	during	db_memory	anon_plus_shmem=2829180928	anon=584691712	shmem=2244489216	active_file=3500482560	inactive_file=1510338560	limit=8589934592	pct=32
+2026-12-12T04:41:12Z	during	db_volume	used=39701889024	size=105089261568	pct=37
+2026-12-12T04:41:12Z	during	db_size	bytes=27128084159
+2026-12-12T04:41:12Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:41:12Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:41:12Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:41:12Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:41:12Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:41:12Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:42:15Z	during	db_restarts	count=0	base=0
+2026-12-12T04:42:15Z	during	db_memory	anon_plus_shmem=2834272256	anon=589783040	shmem=2244489216	active_file=3500482560	inactive_file=1510346752	limit=8589934592	pct=32
+2026-12-12T04:42:15Z	during	db_volume	used=39651557376	size=105089261568	pct=37
+2026-12-12T04:42:15Z	during	db_size	bytes=27128084159
+2026-12-12T04:42:15Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:42:15Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:42:15Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:42:15Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:42:15Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:42:15Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:43:19Z	during	db_restarts	count=0	base=0
+2026-12-12T04:43:19Z	during	db_memory	anon_plus_shmem=2836647936	anon=592158720	shmem=2244489216	active_file=3500482560	inactive_file=1510346752	limit=8589934592	pct=33
+2026-12-12T04:43:19Z	during	db_volume	used=39651557376	size=105089261568	pct=37
+2026-12-12T04:43:19Z	during	db_size	bytes=27128084159
+2026-12-12T04:43:19Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:43:19Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:43:19Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:43:19Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:43:19Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:43:19Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:44:22Z	during	db_restarts	count=0	base=0
+2026-12-12T04:44:22Z	during	db_memory	anon_plus_shmem=2844655616	anon=600166400	shmem=2244489216	active_file=3500482560	inactive_file=1510346752	limit=8589934592	pct=33
+2026-12-12T04:44:22Z	during	db_volume	used=39651557376	size=105089261568	pct=37
+2026-12-12T04:44:22Z	during	db_size	bytes=27128084159
+2026-12-12T04:44:22Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:44:22Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:44:22Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:44:22Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:44:22Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:44:22Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:45:25Z	during	db_restarts	count=0	base=0
+2026-12-12T04:45:25Z	during	db_memory	anon_plus_shmem=2842714112	anon=598224896	shmem=2244489216	active_file=3500482560	inactive_file=1527123968	limit=8589934592	pct=33
+2026-12-12T04:45:25Z	during	db_volume	used=39651557376	size=105089261568	pct=37
+2026-12-12T04:45:25Z	during	db_size	bytes=27128084159
+2026-12-12T04:45:25Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:45:25Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:45:25Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:45:25Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:45:25Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:45:25Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:46:29Z	during	db_restarts	count=0	base=0
+2026-12-12T04:46:29Z	during	db_memory	anon_plus_shmem=2848464896	anon=603975680	shmem=2244489216	active_file=3500482560	inactive_file=1527123968	limit=8589934592	pct=33
+2026-12-12T04:46:29Z	during	db_volume	used=39651557376	size=105089261568	pct=37
+2026-12-12T04:46:29Z	during	db_size	bytes=27128084159
+2026-12-12T04:46:29Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:46:29Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:46:29Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:46:29Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:46:29Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:46:29Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:47:32Z	during	db_restarts	count=0	base=0
+2026-12-12T04:47:32Z	during	db_memory	anon_plus_shmem=2843275264	anon=598786048	shmem=2244489216	active_file=3500482560	inactive_file=1527123968	limit=8589934592	pct=33
+2026-12-12T04:47:32Z	during	db_volume	used=39651557376	size=105089261568	pct=37
+2026-12-12T04:47:32Z	during	db_size	bytes=27128084159
+2026-12-12T04:47:32Z	during	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:47:32Z	during	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:47:32Z	during	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:47:32Z	during	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:47:32Z	during	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:47:32Z	during	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:47:38Z	after	db_restarts	count=0	base=0
+2026-12-12T04:47:38Z	after	db_memory	anon_plus_shmem=2843275264	anon=598786048	shmem=2244489216	active_file=3500482560	inactive_file=1527128064	limit=8589934592	pct=33
+2026-12-12T04:47:38Z	after	db_volume	used=39651561472	size=105089261568	pct=37
+2026-12-12T04:47:38Z	after	db_size	bytes=27128084159
+2026-12-12T04:47:38Z	after	nats-0-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:47:38Z	after	nats-0-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:47:38Z	after	nats-1-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:47:38Z	after	nats-1-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old
+2026-12-12T04:47:38Z	after	nats-2-store	used=268434300	max=17179869184	pct=1
+2026-12-12T04:47:38Z	after	nats-2-stream	EVT_3_dkk_4_prod_9_inventory	bytes=268434300	msgs=241371	max_bytes=268435456	discard=old

@@ -1,0 +1,83 @@
+name	setting	unit	source
+DateStyle	ISO, MDY		configuration file
+TimeZone	Etc/UTC		configuration file
+allow_alter_system	off		configuration file
+application_name	psql		client
+archive_command	/controller/manager wal-archive --log-destination /controller/log/postgres.json %p		configuration file
+archive_mode	on		configuration file
+archive_timeout	300	s	configuration file
+autovacuum_worker_slots	16		configuration file
+checkpoint_completion_target	0.9		default
+checkpoint_timeout	900	s	configuration file
+cluster_name	wamn-pg-9246d3270870ec7ab5140edc411acf4e		configuration file
+config_file	/var/lib/postgresql/data/pgdata/postgresql.conf		override
+data_directory	/var/lib/postgresql/data/pgdata		override
+default_text_search_config	pg_catalog.english		configuration file
+dynamic_shared_memory_type	posix		configuration file
+effective_cache_size	786432	8kB	configuration file
+effective_io_concurrency	200		configuration file
+full_page_writes	on		configuration file
+hba_file	/var/lib/postgresql/data/pgdata/pg_hba.conf		override
+hot_standby	on		configuration file
+huge_pages	try		default
+ident_file	/var/lib/postgresql/data/pgdata/pg_ident.conf		override
+lc_messages	C		configuration file
+lc_monetary	C		configuration file
+lc_numeric	C		configuration file
+lc_time	C		configuration file
+listen_addresses	*		configuration file
+log_destination	csvlog		configuration file
+log_directory	/controller/log		configuration file
+log_filename	postgres		configuration file
+log_rotation_age	0	min	configuration file
+log_rotation_size	0	kB	configuration file
+log_timezone	Etc/UTC		configuration file
+log_truncate_on_rotation	off		configuration file
+logging_collector	on		configuration file
+maintenance_work_mem	524288	kB	configuration file
+max_connections	182		configuration file
+max_parallel_workers	32		configuration file
+max_replication_slots	32		configuration file
+max_slot_wal_keep_size	1024	MB	configuration file
+max_wal_senders	10		configuration file
+max_wal_size	8192	MB	configuration file
+max_worker_processes	32		configuration file
+min_wal_size	2048	MB	configuration file
+pg_stat_statements.max	10000		configuration file
+pg_stat_statements.track	all		configuration file
+pg_stat_statements.track_planning	on		configuration file
+port	5432		configuration file
+random_page_cost	1.1		configuration file
+recovery_target_timeline	latest		configuration file
+restart_after_crash	off		configuration file
+restore_command	/controller/manager wal-restore --log-destination /controller/log/postgres.json %f %p		configuration file
+shared_buffers	262144	8kB	configuration file
+shared_memory_type	mmap		configuration file
+shared_preload_libraries	pg_stat_statements		configuration file
+ssl	on		configuration file
+ssl_ca_file	/controller/certificates/client-ca.crt		configuration file
+ssl_cert_file	/controller/certificates/server.crt		configuration file
+ssl_key_file	/controller/certificates/server.key		configuration file
+ssl_max_protocol_version	TLSv1.3		configuration file
+ssl_min_protocol_version	TLSv1.3		configuration file
+synchronous_commit	on		default
+track_io_timing	on		configuration file
+transaction_deferrable	off		override
+transaction_isolation	read committed		override
+transaction_read_only	off		override
+unix_socket_directories	/controller/run		configuration file
+wal_buffers	2048	8kB	default
+wal_compression	off		default
+wal_keep_size	512	MB	configuration file
+wal_level	logical		configuration file
+wal_log_hints	on		configuration file
+wal_receiver_timeout	5000	ms	configuration file
+wal_sender_timeout	5000	ms	configuration file
+work_mem	4096	kB	default
+(76 rows)
+slot_name	plugin	slot_type	wal_status	active	invalidation_reason	inactive_since	confirmed_flush_lsn
+wamn_cdc_dkk__prod__inventory__aj6uhl7f	pgoutput	logical	lost	f	wal_removed	2026-12-12 03:14:52.171906+00	C/35AC0F68
+(1 row)
+pg_postmaster_start_time
+2026-12-11 23:31:16.205783+00
+(1 row)

@@ -1,0 +1,25 @@
+== 13b-mixed start 01:42:48Z
+gke-wamn-platform-5046e3c0-jxxd Ready
+gke-wamn-platform-5046e3c0-kd6c Ready
+NATS Ready 3 of 3
+HEAD inventory health 204 HTTP/2
+no restart change
+run driver end 2026-12-12T02:43:42Z
+== 13b-mixed end 02:43:58Z driver exit 0, sampler rows 80
+== 13b-writes start 02:45:58Z
+HEAD inventory health 204 HTTP/2
+23c23
+< dkk--prod wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc restarts=1
+---
+> dkk--prod wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc restarts=12
+run driver end 2026-12-12T03:45:52Z
+== 13b-writes end 03:45:55Z driver exit 0, sampler rows 107
+== 13b-reads start 03:47:55Z
+HEAD inventory health 204 HTTP/2
+23c23
+< dkk--prod wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc restarts=12
+---
+> dkk--prod wamn-cdc-dkk--prod--inventory-cc759fc67-g99hc restarts=24
+run driver end 2026-12-12T04:47:44Z
+== 13b-reads end 04:48:15Z driver exit 0, sampler rows 108
+== run 16 chain end 04:48:15Z

@@ -1,0 +1,25 @@
+time 2026-12-12T02:43:40Z
+name	setting	unit	source
+checkpoint_completion_target	0.9		default
+checkpoint_timeout	900	s	configuration file
+effective_cache_size	786432	8kB	configuration file
+effective_io_concurrency	200		configuration file
+full_page_writes	on		configuration file
+huge_pages	try		default
+maintenance_work_mem	524288	kB	configuration file
+max_connections	182		configuration file
+max_wal_size	8192	MB	configuration file
+min_wal_size	2048	MB	configuration file
+random_page_cost	1.1		configuration file
+shared_buffers	262144	8kB	configuration file
+synchronous_commit	on		default
+wal_buffers	2048	8kB	default
+wal_compression	off		default
+work_mem	4096	kB	default
+(16 rows)
+num_timed	num_requested	num_done	write_time	sync_time	buffers_written	stats_reset
+9	9	16	3747297	2815	1103278	2026-12-11 23:26:16.814813+00
+(1 row)
+wal_records	wal_fpi	wal_bytes	wal_buffers_full	stats_reset
+220971135	935709	33681709212	373	2026-12-11 23:26:16.814813+00
+(1 row)
