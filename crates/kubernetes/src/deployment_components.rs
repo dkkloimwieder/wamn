@@ -22,6 +22,16 @@ use wamn_registry::{AppName, Triple, name};
 use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
 use crate::{Target, helm};
 
+const READER_SELECTOR: &str = "app.kubernetes.io/name=wamn-cdc-reader";
+
+fn finished(pod: &Pod) -> bool {
+    pod_finished(
+        pod.status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref()),
+    )
+}
+
 /// A terminal pod can remain listed after its containers stop.
 pub fn pod_finished(phase: Option<&str>) -> bool {
     matches!(phase, Some("Succeeded" | "Failed"))
@@ -304,6 +314,26 @@ impl Target {
         serde_json::to_value(objects).context("encode the pod list")
     }
 
+    /// After org admission closes, let earlier Jobs finish before observing their effects.
+    pub async fn require_compute_stopped(
+        &self,
+        org: &wamn_registry::OrgId,
+        env: &wamn_registry::EnvName,
+    ) -> anyhow::Result<()> {
+        let namespace = name::env_key(org, env);
+        crate::job::wait_for_workers(&self.client, &namespace).await?;
+        let pods = Api::<Pod>::namespaced(self.client.client(), &namespace);
+        let hosts = name::host_selector(&name::env_host_name(org, env));
+        for selector in [hosts.as_str(), READER_SELECTOR] {
+            let listed = request(pods.list(&ListParams::default().labels(selector))).await?;
+            ensure!(
+                listed.items.iter().all(finished),
+                "compute pods remain in {namespace}"
+            );
+        }
+        Ok(())
+    }
+
     /// Read the installation PostgreSQL settings for the target environment.
     ///
     /// # Errors
@@ -361,9 +391,7 @@ impl Target {
         check_replica_sets: bool,
     ) -> anyhow::Result<()> {
         let project_env_key = name::project_env_key(&triple.org, &triple.project, &triple.env);
-        let selector = format!(
-            "app.kubernetes.io/name=wamn-cdc-reader,app.kubernetes.io/instance={project_env_key}"
-        );
+        let selector = format!("{READER_SELECTOR},app.kubernetes.io/instance={project_env_key}");
         let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
         let replica_sets = check_replica_sets
             .then(|| Api::<ReplicaSet>::namespaced(self.client.client(), &self.namespace));
@@ -374,15 +402,7 @@ impl Target {
                     Some(replica_sets) => replica_sets.list(&params).await?.items.is_empty(),
                     None => true,
                 };
-                if no_replica_sets
-                    && pods.list(&params).await?.items.iter().all(|pod| {
-                        pod_finished(
-                            pod.status
-                                .as_ref()
-                                .and_then(|status| status.phase.as_deref()),
-                        )
-                    })
-                {
+                if no_replica_sets && pods.list(&params).await?.items.iter().all(finished) {
                     break Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;

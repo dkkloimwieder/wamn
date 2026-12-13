@@ -33,7 +33,7 @@ pub struct OrgInstaller {
 }
 
 impl OrgInstaller {
-    /// Run the activity command through the platform SQL Job in the selected cluster.
+    /// Stop compute before closing admission, or restore it after opening admission.
     ///
     /// # Errors
     /// Returns an error if the cluster inputs cannot be read or the Job fails.
@@ -46,13 +46,73 @@ impl OrgInstaller {
         let image = control_image(&inputs["data"])?;
         let database = serde_json::from_str(field(&config["data"], "database.json")?)
             .context("decode the platform SQL Job connection")?;
-        let verb = match activity {
-            OrgActivity::Active => "activate-org",
-            OrgActivity::Inactive => "deactivate-org",
+        let stop = matches!(activity, OrgActivity::Inactive);
+        let verb = if stop {
+            "deactivate-org"
+        } else {
+            "activate-org"
         };
         let manifest = sql_job(org, image, &database, verb);
-        job::run_exclusive(&target, &manifest, DEADLINE + Duration::from_secs(30)).await?;
-        Ok(())
+        let set_flag =
+            || job::run_exclusive(&target, &manifest, DEADLINE + Duration::from_secs(30));
+        if !stop {
+            set_flag().await?;
+        }
+
+        let mut envs = Vec::new();
+        let listing = crate::rollout::compute_envs(&target, image, &database, org, &mut envs).await;
+        let mut failed = BTreeSet::new();
+        for env in &envs {
+            if crate::worker_job::run_env(
+                &target,
+                image,
+                org,
+                env,
+                &inputs["data"],
+                crate::worker_job::EnvTask::Compute { stop },
+            )
+            .await
+            .is_err()
+            {
+                failed.insert(env.as_str());
+            }
+        }
+        if stop {
+            // A failed listing or stop must never leave admission open.
+            set_flag().await?;
+            for env in &envs {
+                if target.require_compute_stopped(org, env).await.is_err() {
+                    failed.insert(env.as_str());
+                }
+            }
+        }
+        if failed.is_empty() && listing.is_ok() {
+            return Ok(());
+        }
+        let incomplete = if listing.is_err() {
+            " The environment list is incomplete."
+        } else {
+            ""
+        };
+        let failures = failed.into_iter().collect::<Vec<_>>().join(", ");
+        let problem = if failures.is_empty() {
+            String::new()
+        } else if stop {
+            format!(" Compute still runs or failed to stop in these environments: {failures}.")
+        } else {
+            format!(" Compute restoration failed in these environments: {failures}.")
+        };
+        let message = if stop {
+            format!(
+                "Org {org} is inactive.{incomplete}{problem} Run `wamn org activate {org}`, correct the environments, then deactivate again."
+            )
+        } else {
+            format!("Org {org} is active.{incomplete}{problem}")
+        };
+        match listing {
+            Err(error) => Err(error.context(message)),
+            Ok(()) => anyhow::bail!(message),
+        }
     }
 
     pub(crate) fn from_bundle(

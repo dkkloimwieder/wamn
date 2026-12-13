@@ -268,8 +268,18 @@ Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
 The command reads the org chart from the pinned platform bundle and runs from any folder without a checkout.
 
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.
-Deactivation refuses new commands and logins for the org. Its workloads keep running.
-Activation restores admission under the existing grants.
+Deactivation stops hosts, application workloads, and capture readers in each active environment with applied projects.
+The command then blocks new commands and logins, even if a worker Job fails.
+It waits for earlier worker Jobs to finish and looks for remaining host and reader pods.
+The org keeps its control pod, namespaces, databases, streams, NATS accounts, Secrets, publications, and capture positions.
+
+If a stop fails or pods remain, the error names the affected environments. The org stays inactive.
+Run `wamn org activate <org>`. Correct the affected environments. Run `wamn org deactivate <org>` again.
+
+Activation restores admission under the existing grants and restores compute from the stored settings.
+Readers resume at their saved positions. Environments that were already inactive stay at zero.
+If restoration fails in one environment, the command continues and reports all affected environments.
+
 The org chart creates the control Secret.
 Its platform Job writes the control username and password.
 The command upgrades the org release and waits for control to restart before it runs the invitation Job.

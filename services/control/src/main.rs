@@ -38,6 +38,8 @@ enum Command {
     ProvisionEnvWorker(ProvisionEnv),
     #[command(hide = true)]
     ListRolloutEnvs {
+        #[arg(long)]
+        org: Option<wamn_registry::OrgId>,
         #[arg(long, requires = "after_env")]
         after_org: Option<wamn_registry::OrgId>,
         #[arg(long, requires = "after_org")]
@@ -130,6 +132,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
         Command::ProvisionEnv(args) => args.run(database_path, EnvSqlStep::Record).await,
         Command::ProvisionEnvWorker(args) => args.run(database_path, EnvSqlStep::PublishWorker).await,
         Command::ListRolloutEnvs {
+            org,
             after_org,
             after_env,
         } => {
@@ -138,6 +141,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .to_json()?;
             wamn_platform_install::rollout::list_in_cluster(
                 &database,
+                org.as_ref(),
                 after_org.as_ref().zip(after_env.as_ref()),
             )
             .await

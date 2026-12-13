@@ -246,7 +246,8 @@ Postgres row security restricts each control and apply login to the org encoded 
 Request settings cannot select a different org.
 
 Org and project records have their own active flags.
-An inactive org refuses new commands and logins.
+Org deactivation stops compute in active environments before the org refuses new commands and logins.
+The org control pod stays up. Activation restores compute only in environments that remain active.
 An inactive project refuses admission while other projects in the same env can still serve.
 Membership and grant records stay available for activation.
 

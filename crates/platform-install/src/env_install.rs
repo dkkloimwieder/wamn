@@ -18,10 +18,7 @@ use wamn_postgres::advisory_lock::wait_env_lock;
 use wamn_registry::{EnvName, OrgId, name};
 
 use crate::{
-    org::{
-        OrgInputs, Provider, control_image, field, gcp_metadata_destinations, org_values,
-        trace_settings,
-    },
+    org::{OrgInputs, Provider, control_image, field, gcp_metadata_destinations, org_values},
     org_install::{
         DEADLINE, ENV_SQL_COMPONENT, ENV_SQL_RESULT_PATH, PLATFORM, env_provision_job,
         env_sql_account, provisioning_inputs,
@@ -175,9 +172,15 @@ pub(crate) async fn create_in(
             bail!("expected the worker login publication Job result");
         };
         if has_applied_projects {
-            let tracing = trace_settings(inputs)?;
-            let provider = Provider::from_inputs(inputs)?;
-            crate::worker_job::refresh_env(target, image, org, env, provider, &tracing).await?;
+            crate::worker_job::run_env(
+                target,
+                image,
+                org,
+                env,
+                inputs,
+                crate::worker_job::EnvTask::Refresh,
+            )
+            .await?;
         }
         Ok::<(), anyhow::Error>(())
     }

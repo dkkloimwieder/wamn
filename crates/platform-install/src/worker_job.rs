@@ -11,7 +11,7 @@ use wamn_kubernetes::job::{
 };
 use wamn_registry::{EnvName, OrgId, name};
 
-use crate::org::{Provider, TraceSettings};
+use crate::org::{Provider, TraceSettings, trace_settings};
 
 const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const SAMPLER: &str = "OTEL_TRACES_SAMPLER";
@@ -92,21 +92,34 @@ pub fn worker_job(
     job
 }
 
-/// Submit a refresh with the operator's Kubernetes client and wait for its result.
-pub(crate) async fn refresh_env(
+pub(crate) enum EnvTask {
+    Refresh,
+    Compute { stop: bool },
+}
+
+/// Submit an environment Job with the operator's Kubernetes client and wait for its result.
+pub(crate) async fn run_env(
     target: &Target,
     image: &str,
     org: &OrgId,
     env: &EnvName,
-    provider: Provider,
-    tracing: &TraceSettings,
+    inputs: &Value,
+    task: EnvTask,
 ) -> anyhow::Result<()> {
+    let provider = Provider::from_inputs(inputs)?;
+    let tracing = trace_settings(inputs)?;
     let mut api = target.client.clone();
     api.namespace = name::env_key(org, env);
     let command_id = uuid::Uuid::new_v4();
     let job_name = format!("op-{command_id}");
-    let mut manifest = refresh_manifest(&job_name, image, org, &api.namespace, provider, tracing);
-    let request = json!({"type":"env.refresh","env":env,"command_id":command_id}).to_string();
+    let mut manifest = refresh_manifest(&job_name, image, org, &api.namespace, provider, &tracing);
+    let request = match task {
+        EnvTask::Refresh => json!({"type":"env.refresh","env":env,"command_id":command_id}),
+        EnvTask::Compute { stop } => {
+            json!({"type":"env.compute","env":env,"command_id":command_id,"stop":stop})
+        }
+    }
+    .to_string();
     job::submit(&api, &mut manifest, &request).await?;
     if let Err(error) = job::wait_submitted(&api, &job_name, Duration::from_mins(16)).await {
         let status = job::observe(&api, &job_name, &api.namespace, &[ENV_OPERATION]).await;
