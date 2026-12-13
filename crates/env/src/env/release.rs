@@ -21,6 +21,16 @@ use crate::{
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
 
+fn host_recovery_wait(values: &Value) -> Wait {
+    // A rollback can restore hosts with revoked NATS credentials. An empty release
+    // has no placement and removes the host Deployment altogether.
+    if values["placement"]["replicas"].as_u64().unwrap_or(0) == 0 {
+        Wait::None
+    } else {
+        Wait::Watcher
+    }
+}
+
 /// Recover and upgrade the host release, then wait for readiness.
 pub(super) async fn upgrade_host(
     platform: &Platform,
@@ -35,7 +45,7 @@ pub(super) async fn upgrade_host(
     std::fs::write(&path, serde_json::to_vec(values)?)?;
     let chart = platform.chart_directory()?.join("platform/env");
     let namespace = helm::org_release_namespace(&target.namespace);
-    helm::recover_pending(target, &namespace, &name, Wait::Watcher).await?;
+    helm::recover_pending(target, &namespace, &name, host_recovery_wait(values)).await?;
     helm::upgrade(
         target,
         &namespace,
@@ -482,4 +492,14 @@ pub(super) async fn retain_capture(
     release.require_current_runs_finished(None).await?;
     release.submit(&values).await?;
     platform.cluster.wait_reader_stopped(triple).await
+}
+
+#[test]
+fn only_recovery_to_a_running_host_waits_for_readiness() {
+    let mut values = serde_json::json!({});
+    assert!(matches!(host_recovery_wait(&values), Wait::None));
+    values["placement"]["replicas"] = 0.into();
+    assert!(matches!(host_recovery_wait(&values), Wait::None));
+    values["placement"]["replicas"] = 1.into();
+    assert!(matches!(host_recovery_wait(&values), Wait::Watcher));
 }

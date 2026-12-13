@@ -143,7 +143,9 @@ Keep environment limits in the system database and set the JetStream store size 
 Identity checks environment limits for changes every 30 seconds. Revocation entries never clear (`wamn-der5n.1`). The stream administration and recovery Jobs make their keys in memory and receive JWTs that expire with the Job.
 `project_env.deactivate` revokes project NATS users except the retained reader. Data deletion also revokes the reader. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment. The environment keeps its namespace, account, and streams.
 Only the environment worker can obtain a Job-bound stream administration credential for deletion in an active org.
-For org deactivation, the CLI stops compute before it closes admission. It then waits for worker Jobs and looks for remaining host and reader pods.
+For org deactivation, the CLI stops compute in every environment with applied projects before it closes admission.
+It then waits for worker Jobs and looks for remaining host and reader pods.
+If admission is already closed, the CLI repeats the inspection without starting worker Jobs.
 Org activation opens admission before it restores compute in active environments with applied projects.
 The environment worker sets host replicas to zero and pauses the readers through the charts.
 It keeps the stored host count, connection limits, application releases, databases, Secrets, publication, and replication slot.

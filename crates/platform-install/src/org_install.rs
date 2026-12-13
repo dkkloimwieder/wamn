@@ -59,8 +59,16 @@ impl OrgInstaller {
             set_flag().await?;
         }
 
-        let mut envs = Vec::new();
-        let listing = crate::rollout::compute_envs(&target, image, &database, org, &mut envs).await;
+        let mut envs = BTreeSet::new();
+        let mut listing = crate::rollout::compute_envs(
+            &target,
+            image,
+            &database,
+            org,
+            stop.then_some(true),
+            &mut envs,
+        )
+        .await;
         let mut failed = BTreeSet::new();
         for env in &envs {
             if let Err(error) = crate::worker_job::run_env(
@@ -74,16 +82,27 @@ impl OrgInstaller {
             .await
             {
                 eprintln!("Compute Job for {org}/{env} failed: {error:#}");
-                failed.insert(env.as_str());
+                failed.insert(env.to_string());
             }
         }
         if stop {
             // A failed listing or stop must never leave admission open.
             set_flag().await?;
+            // Include late deployments and repeat the inspection even if admission was already closed.
+            let inspection = crate::rollout::compute_envs(
+                &target,
+                image,
+                &database,
+                org,
+                Some(false),
+                &mut envs,
+            )
+            .await;
+            listing = listing.and(inspection);
             for env in &envs {
                 if let Err(error) = target.require_compute_stopped(org, env).await {
                     eprintln!("Compute shutdown for {org}/{env} failed: {error:#}");
-                    failed.insert(env.as_str());
+                    failed.insert(env.to_string());
                 }
             }
         }

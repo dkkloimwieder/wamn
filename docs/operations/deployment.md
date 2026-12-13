@@ -268,9 +268,11 @@ Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
 The command reads the org chart from the pinned platform bundle and runs from any folder without a checkout.
 
 Use the same kubeconfig to run `wamn org deactivate <org>` or `wamn org activate <org>`.
-Deactivation stops hosts, application workloads, and capture readers in each active environment with applied projects.
+Deactivation stops hosts, application workloads, and capture readers in every environment with applied projects.
+This includes inactive environments where an earlier shutdown failed.
 The command then blocks new commands and logins, even if a worker Job fails.
 It waits for earlier worker Jobs to finish and looks for remaining host and reader pods.
+If the org is already inactive, the command repeats the inspection without starting worker Jobs.
 The org keeps its control pod, namespaces, databases, streams, NATS accounts, Secrets, publications, and capture positions.
 
 If a stop fails or pods remain, the error names the affected environments. The org stays inactive.

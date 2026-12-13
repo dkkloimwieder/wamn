@@ -40,6 +40,8 @@ enum Command {
     ListRolloutEnvs {
         #[arg(long)]
         org: Option<wamn_registry::OrgId>,
+        #[arg(long, requires = "org")]
+        shutdown_org_active: Option<bool>,
         #[arg(long, requires = "after_env")]
         after_org: Option<wamn_registry::OrgId>,
         #[arg(long, requires = "after_org")]
@@ -133,6 +135,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
         Command::ProvisionEnvWorker(args) => args.run(database_path, EnvSqlStep::PublishWorker).await,
         Command::ListRolloutEnvs {
             org,
+            shutdown_org_active,
             after_org,
             after_env,
         } => {
@@ -142,6 +145,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             wamn_platform_install::rollout::list_in_cluster(
                 &database,
                 org.as_ref(),
+                shutdown_org_active,
                 after_org.as_ref().zip(after_env.as_ref()),
             )
             .await

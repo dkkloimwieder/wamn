@@ -231,7 +231,10 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
     let env = "dev".parse()?;
     let target = name::project_env_resource_name(&org, &"alpha".parse()?, &env);
     let mut commands = HashSet::new();
-    for (index, verb) in ["deactivate", "deactivate", "activate"].iter().enumerate() {
+    for (index, verb) in ["deactivate", "deactivate", "activate", "activate"]
+        .iter()
+        .enumerate()
+    {
         let line = format!("POST /wamn_control/env/{verb}");
         let input = json!([{"request_id":format!("status-{index}"), "value":{"project":"alpha","env":env}}]);
         let (_, body) = request(address, &tokens[0], &line, &input.to_string()).await?;

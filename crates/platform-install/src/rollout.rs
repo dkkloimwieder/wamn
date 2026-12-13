@@ -1,6 +1,9 @@
 //! Roll out the installed platform bundle to active environments.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
@@ -65,7 +68,15 @@ pub async fn run(
     let mut cursor = None;
     let mut installed = None;
     loop {
-        let page = read_page(&target, image, &inputs.database, None, cursor.as_ref()).await?;
+        let page = read_page(
+            &target,
+            image,
+            &inputs.database,
+            None,
+            None,
+            cursor.as_ref(),
+        )
+        .await?;
         let next = next_cursor(&page);
         for row in page {
             if installed.as_ref() != Some(&row.org) {
@@ -95,11 +106,20 @@ pub(crate) async fn compute_envs(
     image: &str,
     database: &ConnectionConfig,
     org: &OrgId,
-    envs: &mut Vec<EnvName>,
+    shutdown_org_active: Option<bool>,
+    envs: &mut BTreeSet<EnvName>,
 ) -> anyhow::Result<()> {
     let mut cursor = None;
     loop {
-        let page = read_page(target, image, database, Some(org), cursor.as_ref()).await?;
+        let page = read_page(
+            target,
+            image,
+            database,
+            Some(org),
+            shutdown_org_active,
+            cursor.as_ref(),
+        )
+        .await?;
         cursor = next_cursor(&page);
         envs.extend(page.into_iter().map(|row| row.env));
         if cursor.is_none() {
@@ -113,11 +133,18 @@ async fn read_page(
     image: &str,
     database: &ConnectionConfig,
     filter: Option<&OrgId>,
+    shutdown_org_active: Option<bool>,
     after: Option<&(OrgId, EnvName)>,
 ) -> anyhow::Result<Vec<Environment>> {
     let mut args = vec!["list-rollout-envs"];
     if let Some(org) = filter {
         args.extend(["--org", org.as_str()]);
+    }
+    if let Some(active) = shutdown_org_active {
+        args.extend([
+            "--shutdown-org-active",
+            if active { "true" } else { "false" },
+        ]);
     }
     if let Some((org, env)) = after {
         args.extend(["--after-org", org.as_str(), "--after-env", env.as_str()]);
@@ -125,21 +152,23 @@ async fn read_page(
     let manifest = platform_sql_result_job(ENV_SQL_COMPONENT, image, database, &args, None);
     let result = job::run_with_termination_message(target, &manifest, DEADLINE)
         .await
-        .context("list active environments in the platform SQL Job")?;
+        .context("list environments in the platform SQL Job")?;
     serde_json::from_str(&result).context("decode the rollout page")
 }
 
-/// Write a page of active environments in active orgs to the SQL Job termination message.
+/// Write one rollout or org activity page to the SQL Job termination message.
+/// During shutdown, select all applied environments on the requested side of the org status change.
 ///
 /// # Errors
 /// Returns an error if the database read, page encoding, or result write fails.
 pub async fn list_in_cluster(
     database: &str,
     filter: Option<&OrgId>,
+    shutdown_org_active: Option<bool>,
     after: Option<(&OrgId, &EnvName)>,
 ) -> anyhow::Result<()> {
     let mut connection = connect_system_database(database).await?;
-    let page = select_page(&mut connection, filter, after).await?;
+    let page = select_page(&mut connection, filter, shutdown_org_active, after).await?;
     let result = encode_page(&page)?;
     tokio::fs::write(ENV_SQL_RESULT_PATH, result)
         .await
@@ -149,6 +178,7 @@ pub async fn list_in_cluster(
 async fn select_page(
     connection: &mut sqlx::PgConnection,
     filter: Option<&OrgId>,
+    shutdown_org_active: Option<bool>,
     after: Option<(&OrgId, &EnvName)>,
 ) -> anyhow::Result<Vec<Environment>> {
     let (org, env) = after.unzip();
@@ -161,7 +191,8 @@ async fn select_page(
                     WHERE p.org=e.org AND p.env=e.env AND p.active AND p.applied IS NOT NULL
                ) AS applied
            ) projects
-          WHERE e.active AND o.active AND ($1::text IS NULL OR (e.org, e.env) > ($1, $2::text))
+          WHERE o.active = COALESCE($5::boolean, true) AND ($5 IS NOT NULL OR e.active)
+            AND ($1::text IS NULL OR (e.org, e.env) > ($1, $2::text))
             AND ($4::text IS NULL OR (e.org=$4 AND applied))
           ORDER BY e.org, e.env LIMIT $3",
     )
@@ -169,6 +200,7 @@ async fn select_page(
     .bind(env.map(EnvName::as_str))
     .bind(i64::try_from(PAGE_SIZE)?)
     .bind(filter.map(OrgId::as_str))
+    .bind(shutdown_org_active)
     .fetch_all(connection)
     .await?;
     rows.into_iter()
@@ -198,7 +230,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
-    async fn org_compute_selects_only_active_envs_with_applied_projects() -> anyhow::Result<()> {
+    async fn org_shutdown_includes_inactive_envs_and_activation_skips_them() -> anyhow::Result<()> {
         let system = wamn_test_infrastructure::database::system().await?;
         let mut admin = system.admin().await?;
         let mut tx =
@@ -222,18 +254,35 @@ mod tests {
             wamn_test_infrastructure::database::observer(&system.postgres, &system.database)
                 .await?;
         let org = "acme".parse()?;
-        let page = super::select_page(&mut observer, Some(&org), None).await?;
+        let page = super::select_page(&mut observer, Some(&org), None, None).await?;
         let selected: Vec<_> = page
             .iter()
             .map(|row| (row.org.as_str(), row.env.as_str()))
             .collect();
         assert_eq!(selected, [("acme", "live")]);
-        let rollout = super::select_page(&mut observer, None, None).await?;
+        let rollout = super::select_page(&mut observer, None, None, None).await?;
         assert!(
             rollout
                 .iter()
                 .any(|row| row.org == org && row.env.as_str() == "empty")
         );
+        let stop = super::select_page(&mut observer, Some(&org), Some(true), None).await?;
+        let targets: Vec<_> = stop.iter().map(|row| row.env.as_str()).collect();
+        assert_eq!(targets, ["live", "paused"]);
+        let mut tx =
+            wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+        sqlx::query("UPDATE registry.org SET active=false WHERE id=$1")
+            .bind(org.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        assert!(
+            super::select_page(&mut observer, Some(&org), Some(true), None)
+                .await?
+                .is_empty()
+        );
+        let inspect = super::select_page(&mut observer, Some(&org), Some(false), None).await?;
+        assert!(inspect.iter().map(|row| row.env.as_str()).eq(targets));
         Ok(())
     }
 
