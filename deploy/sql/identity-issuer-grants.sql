@@ -37,6 +37,7 @@ GRANT SELECT (token_hash, login_id, consumed_at), INSERT (token_hash, login_id),
     ON identity.renewal_credential TO wamn_identity_issuer;
 GRANT SELECT, INSERT, UPDATE, DELETE ON identity.password_attempt TO wamn_identity_issuer;
 GRANT EXECUTE ON FUNCTION identity.lock_password_principal(uuid) TO wamn_identity_issuer;
+GRANT EXECUTE ON FUNCTION identity.principal_in_login_org_only(uuid) TO wamn_identity_issuer;
 
 GRANT EXECUTE ON FUNCTION registry.login_org(), registry.login_env(), registry.login_principal(uuid)
     TO wamn_identity_issuer;

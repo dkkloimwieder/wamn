@@ -82,6 +82,9 @@ async fn platform_identity_round_trip_on_postgres() {
     org::deactivate_org_membership(&mut tx, &user, &org)
         .await
         .unwrap();
+    org::deactivate_org_membership(&mut tx, &user, &"other".parse().unwrap())
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let mut tx = client.begin().await.unwrap();
     org::reconcile_login(&mut tx, &user, &org).await.unwrap();
