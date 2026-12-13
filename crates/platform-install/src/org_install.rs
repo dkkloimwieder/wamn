@@ -63,7 +63,7 @@ impl OrgInstaller {
         let listing = crate::rollout::compute_envs(&target, image, &database, org, &mut envs).await;
         let mut failed = BTreeSet::new();
         for env in &envs {
-            if crate::worker_job::run_env(
+            if let Err(error) = crate::worker_job::run_env(
                 &target,
                 image,
                 org,
@@ -72,8 +72,8 @@ impl OrgInstaller {
                 crate::worker_job::EnvTask::Compute { stop },
             )
             .await
-            .is_err()
             {
+                eprintln!("Compute Job for {org}/{env} failed: {error:#}");
                 failed.insert(env.as_str());
             }
         }
@@ -81,7 +81,8 @@ impl OrgInstaller {
             // A failed listing or stop must never leave admission open.
             set_flag().await?;
             for env in &envs {
-                if target.require_compute_stopped(org, env).await.is_err() {
+                if let Err(error) = target.require_compute_stopped(org, env).await {
+                    eprintln!("Compute shutdown for {org}/{env} failed: {error:#}");
                     failed.insert(env.as_str());
                 }
             }

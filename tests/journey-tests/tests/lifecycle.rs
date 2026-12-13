@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -20,12 +20,13 @@ use futures_util::StreamExt as _;
 use futures_util::future::try_join_all;
 use hyper::StatusCode;
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{Pod, Secret};
-use kube::Api;
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::{Namespace, Pod, Secret};
 use kube::api::{
     ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch, PatchParams,
 };
 use kube::core::Selector;
+use kube::{Api, ResourceExt as _};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -33,6 +34,8 @@ use tokio::time::{Instant, timeout};
 use wamn_env::app_chart::plan::workload_name;
 use wamn_event::{Op, SourceEvent};
 use wamn_http_client::HttpClient;
+use wamn_kubernetes::job::OPERATION_ANNOTATION;
+use wamn_kubernetes::web_release::PACKAGE_DIGEST_ANNOTATION;
 use wamn_registry::{name, resource_names};
 
 /// The CLI allows 16 minutes for a Job after submission, including the host drain.
@@ -598,6 +601,216 @@ fn workload_ready(workload: &DynamicObject) -> bool {
                     .iter()
                     .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
             })
+}
+
+common::journey! {
+    async fn env_and_org_deactivation_stop_compute_and_preserve_capture() -> anyhow::Result<()> {
+        let app = App::prepare(&fixture(), FIXTURE).await?;
+        let env = &app.env;
+        let org = &env.org;
+        let triple = &env.triple;
+        let widget = create_widget_with_code(&app.routes, "standard").await?;
+        let original = Compute::observe(env).await?;
+        let target = || serde_json::json!({"project": triple.project, "env": triple.env});
+
+        control(org, "env.deactivate", target()).await?;
+        original.require_stopped(env).await?;
+        let before = worker_jobs(env).await?;
+        let mut deploy = target();
+        deploy["app"] = FIXTURE.into();
+        deploy["release"] = original.release.as_str().into();
+        let reply = common::host::control_reply(org, "app.deploy", deploy).await?;
+        ensure!(
+            reply["error"]["detail"]["message"] == wamn_env::env::worker::INACTIVE_ENV,
+            "deploy did not report the inactive environment"
+        );
+        ensure!(worker_jobs(env).await? == before, "refused deploy changed the worker Jobs");
+
+        control(org, "env.activate", target()).await?;
+        original.require_restored(&app, &widget).await?;
+        within(OBSERVE_DEADLINE, "capture after environment activation", async {
+            let (_forward, messages) = capture_messages(env).await?;
+            let second = create_widget_with_code(&app.routes, "priority").await?;
+            require_widget_event(messages, &second, Op::Insert).await
+        }).await?;
+
+        let mut deactivate = org.cluster.command();
+        deactivate.args(["org", "deactivate", org.name.as_str()]);
+        run(deactivate).await?;
+        original.require_stopped(env).await?;
+        let mut activate = org.cluster.command();
+        activate.args(["org", "activate", org.name.as_str()]);
+        run(activate).await?;
+        original.require_restored(&app, &widget).await?;
+        within(OBSERVE_DEADLINE, "capture after org activation", async {
+            let (_forward, messages) = capture_messages(env).await?;
+            let updated = app.routes.post("/widget/update", serde_json::json!({
+                "request_id": "reactivate", "id": widget, "expected_edit_version": "1",
+                "code": "standard", "maker_id": null, "note": "reactivated"
+            })).await?;
+            ensure!(updated.get("value").is_some(), "retained widget update failed");
+            require_widget_event(messages, &widget, Op::Update).await
+        }).await
+    }
+}
+
+async fn worker_jobs(env: &Env) -> anyhow::Result<BTreeSet<String>> {
+    let jobs = Api::<Job>::namespaced(env.org.cluster.client.clone(), &env.namespace());
+    jobs.list_metadata(&ListParams::default())
+        .await?
+        .items
+        .into_iter()
+        .filter(|job| job.annotations().contains_key(OPERATION_ANNOTATION))
+        .map(|job| job.metadata.name.context("worker Job name"))
+        .collect()
+}
+
+async fn retained_resources(env: &Env) -> anyhow::Result<BTreeMap<String, String>> {
+    let client = &env.org.cluster.client;
+    let namespace = env.namespace();
+    let secrets = Api::<Secret>::namespaced(client.clone(), &namespace);
+    let current = Api::<Namespace>::all(client.clone())
+        .get_metadata(&namespace)
+        .await?;
+    ensure!(
+        current.metadata.deletion_timestamp.is_none(),
+        "namespace is terminating"
+    );
+    let mut retained =
+        BTreeMap::from([(namespace, current.metadata.uid.context("namespace UID")?)]);
+    let purposes = wamn_identity_protocol::nats::ENV_USERS
+        .into_iter()
+        .map(|(purpose, _)| purpose);
+    for purpose in purposes.chain(["cdc"]) {
+        let key = name::env_nats_secret(&env.triple.org, &env.triple.env, purpose);
+        let current = secrets.get_metadata(&key).await?.metadata;
+        ensure!(
+            current.deletion_timestamp.is_none(),
+            "NATS Secret {key} is terminating"
+        );
+        retained.insert(key, current.uid.context("NATS Secret UID")?);
+    }
+    Ok(retained)
+}
+
+struct Compute {
+    capture: common::capture::Capture,
+    hosts: usize,
+    workloads: usize,
+    reader: ListParams,
+    release: String,
+    retained: BTreeMap<String, String>,
+}
+
+impl Compute {
+    async fn observe(env: &Env) -> anyhow::Result<Self> {
+        let capture = common::capture::mark(env).await?;
+        let client = &env.org.cluster.client;
+        let namespace = env.namespace();
+        let triple = &env.triple;
+        let owners =
+            common::host::app_objects(env, "WorkloadDaemonSet", "workloaddaemonsets", FIXTURE)
+                .await?;
+        let [owner] = owners.as_slice() else {
+            anyhow::bail!("expected the fixture WorkloadDaemonSet");
+        };
+        let instances = runtime(client, &namespace, "Workload", "workloads");
+        let uid = owner
+            .metadata
+            .uid
+            .as_deref()
+            .context("fixture WorkloadDaemonSet UID")?;
+        let workloads = owned_instances(&instances, uid).await?.len();
+        let hosts = common::host::host_pods(env).await?.len();
+        ensure!(
+            hosts > 0 && workloads > 0,
+            "fixture has no hosts or workloads"
+        );
+        let release = owner
+            .annotations()
+            .get(PACKAGE_DIGEST_ANNOTATION)
+            .context("fixture release digest")?
+            .to_owned();
+        let reader = Api::<Deployment>::namespaced(client.clone(), &namespace)
+            .get(&name::cdc_reader_name(
+                &triple.org,
+                &triple.project,
+                &triple.env,
+            ))
+            .await?
+            .spec
+            .context("reader Deployment spec")?;
+        Ok(Self {
+            capture,
+            hosts,
+            workloads,
+            release,
+            reader: ListParams::default().labels_from(&Selector::try_from(reader.selector)?),
+            retained: retained_resources(env).await?,
+        })
+    }
+
+    async fn require_stopped(&self, env: &Env) -> anyhow::Result<()> {
+        let client = &env.org.cluster.client;
+        let namespace = env.namespace();
+        let pods = Api::<Pod>::namespaced(client.clone(), &namespace);
+        let hosts = name::host_selector(&name::env_host_name(&env.triple.org, &env.triple.env));
+        let workloads = runtime(client, &namespace, "Workload", "workloads");
+        until(
+            COMMAND_DEADLINE,
+            "no host, workload or reader remains",
+            || async {
+                let hosts = pods
+                    .list(&ListParams::default().labels(&hosts))
+                    .await?
+                    .items;
+                let instances = workloads.list(&ListParams::default()).await?.items;
+                let readers = pods.list(&self.reader).await?.items;
+                Ok((hosts.is_empty() && instances.is_empty() && readers.is_empty()).then_some(()))
+            },
+        )
+        .await?;
+        ensure!(
+            retained_resources(env).await? == self.retained,
+            "shutdown replaced the namespace or NATS Secrets"
+        );
+        let mut project = env.observe().await?;
+        ensure!(
+            common::capture::paused(env, &mut project.connection, &self.capture.name).await?
+                == self.capture,
+            "shutdown replaced capture"
+        );
+        Ok(())
+    }
+
+    async fn require_restored(&self, app: &App, widget: &str) -> anyhow::Result<()> {
+        let env = &app.env;
+        let client = &env.org.cluster.client;
+        let namespace = env.namespace();
+        let pods = Api::<Pod>::namespaced(client.clone(), &namespace);
+        until(
+            COMMAND_DEADLINE,
+            "original compute counts are ready",
+            || async {
+                let hosts = common::host::host_pods(env).await?;
+                let instances =
+                    common::host::app_objects(env, "Workload", "workloads", FIXTURE).await?;
+                let readers = pods.list(&self.reader).await?.items;
+                Ok((hosts.len() == self.hosts
+                    && hosts.iter().all(ready)
+                    && instances.len() == self.workloads
+                    && instances.iter().all(workload_ready)
+                    && matches!(readers.as_slice(), [reader] if ready(reader)))
+                .then_some(()))
+            },
+        )
+        .await?;
+        ensure!(
+            common::capture::observe(env).await? == self.capture,
+            "activation replaced capture"
+        );
+        require_version(&app.routes, widget, Version::One).await
+    }
 }
 
 common::journey! {
