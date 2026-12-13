@@ -198,6 +198,17 @@ async fn targeted_rotation_preserves_deadline_and_replay_revokes_successor() {
     assert_eq!(login_id, second.login.id);
     assert_eq!(token_id, session.token.claims().jti);
 
+    let mut setup = common::transaction(&mut owner, &actor, "wamn:provisioning")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE identity.renewal_credential SET consumed_at=consumed_at-interval '30 seconds' WHERE token_hash=$1",
+    )
+    .bind(&hash)
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    setup.commit().await.unwrap();
     sqlx::raw_sql("ALTER POLICY issuer_append ON identity.authentication_event WITH CHECK (false)")
         .execute(&mut owner)
         .await
@@ -365,14 +376,19 @@ async fn wait_blocked(observer: &mut Client, pid: i32) {
 }
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
+async fn concurrent_renewals_share_first_use_and_logout_revokes_the_login() {
     let postgres = wamn_test_infrastructure::containers::start_postgres()
         .await
         .unwrap();
     let db = common::system(&postgres).await;
     let mut first = connect(db.as_str(), "wamn_system").await;
     let mut second = connect(db.as_str(), "wamn_system").await;
-    let mut observer = connect(db.as_str(), "wamn_system").await;
+    let mut observer = wamn_test_infrastructure::database::observer(
+        &postgres,
+        wamn_registry::name::SYSTEM_DATABASE,
+    )
+    .await
+    .unwrap();
     let user = user(&mut first).await;
     let issued = create(&mut first, &user).await;
     let mut tx = first.begin().await.unwrap();
@@ -384,14 +400,34 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
         .await
         .unwrap()
         .get(0);
+    let hash = wamn_digest::bytes_sha256(issued.secret().as_bytes()).to_string();
+    let consumed_at: sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc> = sqlx::query_scalar(
+        "SELECT consumed_at FROM identity.renewal_credential WHERE token_hash=$1",
+    )
+    .bind(&hash)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     let racing = tokio::spawn(async move { rotate(&mut second, &user, issued.secret()).await });
     wait_blocked(&mut observer, pid).await;
     tx.commit().await.unwrap();
-    assert!(racing.await.unwrap().is_none());
+    let concurrent = racing.await.unwrap().unwrap();
+    assert_eq!(concurrent.login.id, replacement.login.id);
+    assert!(concurrent.secret() != replacement.secret());
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT consumed_at=$2 FROM identity.renewal_credential WHERE token_hash=$1",
+        )
+        .bind(&hash)
+        .bind(consumed_at)
+        .fetch_one(&mut observer)
+        .await
+        .unwrap()
+    );
     assert!(
         rotate(&mut first, &user, replacement.secret())
             .await
-            .is_none()
+            .is_some()
     );
 
     let issued = create(&mut first, &user).await;
@@ -411,10 +447,12 @@ async fn simultaneous_rotation_and_logout_cannot_leave_a_usable_successor() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        issued
     });
     wait_blocked(&mut observer, pid).await;
     tx.commit().await.unwrap();
-    racing.await.unwrap();
+    let revoked = racing.await.unwrap();
+    assert!(rotate(&mut first, &user, revoked.secret()).await.is_none());
     assert!(
         rotate(&mut first, &user, replacement.secret())
             .await

@@ -1,9 +1,9 @@
-//! Revocable password logins and single-use renewal credentials.
+//! Revocable password logins and rotating renewal credentials.
 //!
 //! Callers bind their actor in the transaction and test current environment
 //! authority before issuance or rotation. Lock the principal before verifying
 //! a password, then create the login in that same transaction. Commit a renewal
-//! refusal because replay of a consumed credential revokes the family.
+//! refusal because reuse after the 30-second window revokes the family.
 //! A successful rotation and access-token signing share one transaction.
 
 use crate::authentication_event::{Event, Outcome};
@@ -125,7 +125,8 @@ async fn lookup(
         return Ok(Err(Outcome::PrincipalInactive));
     }
     let row = sqlx::query("SELECT l.id::text,l.principal_id,extract(epoch FROM l.authenticated_at)::bigint,extract(epoch FROM l.expires_at)::bigint, \
-         c.consumed_at IS NOT NULL, l.revoked_at IS NOT NULL, l.expires_at<=clock_timestamp(), l.renewal_expires_at<=clock_timestamp() \
+         c.consumed_at IS NOT NULL AND c.consumed_at + interval '30 seconds' <= clock_timestamp(), \
+         l.revoked_at IS NOT NULL, l.expires_at<=clock_timestamp(), l.renewal_expires_at<=clock_timestamp() \
          FROM identity.renewal_credential c JOIN identity.password_login l ON l.id=c.login_id \
          WHERE c.token_hash=$1 AND l.issuer=$2 AND l.audience=$3 FOR UPDATE OF l").bind(digest.as_str()).bind(issuer).bind(audience).fetch_optional(&mut **tx).await.map_err(|error| database(&error))?;
     let Some(row) = row else {
@@ -224,7 +225,7 @@ pub(crate) async fn authenticate_renewal(
     }))
 }
 
-/// Consume a credential once and create its replacement in the same transaction.
+/// Record the first use and issue a fresh credential for each successful renewal.
 ///
 /// Authorize current environment access and sign before committing.
 pub(crate) async fn rotate_login(
@@ -232,7 +233,7 @@ pub(crate) async fn rotate_login(
     LockedLogin { login, digest }: LockedLogin,
 ) -> Result<Renewal, IdentityError> {
     sqlx::query(
-        "UPDATE identity.renewal_credential SET consumed_at=clock_timestamp() WHERE token_hash=$1",
+        "UPDATE identity.renewal_credential SET consumed_at=clock_timestamp() WHERE token_hash=$1 AND consumed_at IS NULL",
     )
     .bind(digest.to_string())
     .execute(&mut **tx)

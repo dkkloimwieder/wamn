@@ -1173,7 +1173,6 @@ async fn renew_owner(
     renewal_token: &str,
 ) -> anyhow::Result<SessionResponse> {
     let (identity, base, _forward) = host::identity_client(client, "password").await?;
-    // Identity revokes the session if a consumed renewal token is replayed.
     let response = identity
         .send(json_request(
             Request::post(format!("{base}{PASSWORD_RENEW_PATH}")),

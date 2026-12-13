@@ -726,7 +726,7 @@ The token lifetime stays at most 900 seconds.
 The signer sets expiry from the start of credential validation and records the signing time in `iat`.
 A delay in signing cannot restart the lifetime.
 Renewal requires an active principal, an active org membership, and a live password login.
-Logout, disable, reset, expiry, or renewal replay prevents further renewal.
+Logout, disable, reset, expiry, or reuse after the 30-second window prevents further renewal.
 Authentication deadlines govern new admission and do not cancel accepted work.
 
 The [signer](../../crates/identity/src/session_token.rs) applies the time limits to access-token claims.
@@ -977,8 +977,11 @@ Each login binds one user, issuer, and org audience.
 Its authentication time and eight-hour absolute deadline remain fixed.
 Successful renewal extends the inactivity deadline by 30 minutes, capped at the absolute deadline.
 
-The database stores only canonical digest text for random, single-use renewal credentials.
-Reusing a consumed credential revokes its login family, the sequence of replacement credentials for one login.
+The database stores only canonical digest text for random renewal credentials.
+For 30 seconds after first use, the same credential can start another session under the same login.
+Each renewal issues a fresh credential and leaves the first use time unchanged.
+This also lets anyone with a stolen credential renew during that window and keep renewing with the replacement.
+After 30 seconds, reuse revokes the login family, which includes all credentials for that login.
 The caller commits that refusal so revocation persists.
 Every login and renewal requires an active principal and active membership in the requested org.
 Credential rotation, access-token signing and the successful authentication event share one transaction after those tests.
@@ -1059,8 +1062,8 @@ Its response contains `sub`, `access_token`, `token_type`, `expires_at`, `renewa
 The two expiry fields contain Unix seconds. `token_type` is `Bearer`.
 
 `POST /password/renew` accepts `renewal_token` and `aud` and returns the same response fields.
-Each successful request replaces the renewal credential. A lost response requires another password login.
-There is no retry grace period or automatic application request replay.
+If the response is lost, the client can retry within the same 30-second window.
+The client does not automatically replay application requests.
 
 `POST /password/logout` accepts `renewal_token` and `aud` and revokes that login family.
 It returns HTTP 204, including when the credential is already unusable.
