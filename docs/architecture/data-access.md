@@ -1178,7 +1178,7 @@ Reads and deletes use the bucket and prefix of the recorded generation.
 
 Public exposure requires the optional `cdn_host` store parameter.
 The host copies bytes to `<env>/public/_wamn_files/live/<uuid>` under the binding prefix and stores `url`.
-Public copies carry `Cache-Control: max-age=3600`.
+Public copies carry the upload’s `Content-Type`, `Content-Disposition: attachment`, and `Cache-Control: max-age=3600`.
 Unexpose deletes the origin object at once and clears the URL, without a cache purge.
 Repeat expose requests copy the bytes again and keep the stored URL.
 Repeat unexpose requests delete the public copy if it exists.

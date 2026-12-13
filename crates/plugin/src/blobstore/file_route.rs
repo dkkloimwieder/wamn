@@ -513,7 +513,9 @@ impl FileRoutes {
         let published = request.exposure == Exposure::Public && row.exposure != Exposure::Public;
         let url = if request.exposure == Exposure::Public {
             // A rolled-back unexpose can leave a URL without its public object.
-            let copied_url = store.expose(&row.blob_key, &mut source).await?;
+            let copied_url = store
+                .expose(&row.blob_key, &row.media_type, &mut source)
+                .await?;
             Some(row.url.unwrap_or(copied_url))
         } else {
             store.unexpose(&row.blob_key, &mut source).await?;

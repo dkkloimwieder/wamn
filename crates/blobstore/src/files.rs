@@ -285,7 +285,6 @@ impl FileObjects {
     ) -> Result<FileUpload, FileStorageError> {
         let blob_key = live_key(&self.env, id);
         let path = self.path(&staging_key(&blob_key))?;
-        // Server-side copies retain this attribute, including the public copy.
         let mut upload = self
             .objects
             .store
@@ -397,13 +396,20 @@ impl FileObjects {
     async fn copy_public(
         &self,
         blob_key: &str,
+        media_type: &str,
         mut url: url::Url,
     ) -> Result<String, FileStorageError> {
         let live = self.path(blob_key)?;
         let public = self.path(&public_key(blob_key))?;
         self.objects
             .store
-            .copy(&live, &public)
+            .copy_public(
+                &live,
+                &public,
+                FILE_CACHE_CONTROL,
+                media_type,
+                self.deadline,
+            )
             .await
             .map_err(|error| backend("expose", error))?;
         url.set_path(public.as_ref());
@@ -540,6 +546,7 @@ impl FileObjects {
     async fn expose(
         &self,
         blob_key: &str,
+        media_type: &str,
         permit: &mut impl FilePermit,
     ) -> Result<String, FileStorageError> {
         self.run("expose", async {
@@ -549,7 +556,7 @@ impl FileObjects {
             // Establish the live object through the same staging recovery path.
             self.require_live(blob_key, permit).await?;
             permit.check("expose").await?;
-            self.copy_public(blob_key, origin).await
+            self.copy_public(blob_key, media_type, origin).await
         })
         .await
     }
@@ -643,10 +650,11 @@ impl StoredFiles {
     pub async fn expose(
         &self,
         blob_key: &str,
+        media_type: &str,
         source: &mut ConnectionSource<'_>,
     ) -> Result<String, FileStorageError> {
         let mut permit = self.permit(source);
-        self.files.expose(blob_key, &mut permit).await
+        self.files.expose(blob_key, media_type, &mut permit).await
     }
 
     /// Remove the public origin object immediately. Retries are safe.
@@ -679,8 +687,8 @@ mod tests {
     use bytes::Bytes;
     use futures_util::TryStreamExt as _;
     use object_store::{
-        MultipartUpload, ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions,
-        PutPayload, PutResult, UploadPart,
+        Attribute, MultipartUpload, ObjectStore, ObjectStoreExt as _, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, UploadPart,
         memory::InMemory,
         path::Path,
         signer::{Method, Signer},
@@ -855,7 +863,10 @@ mod tests {
         files.finish(id, &mut allow).await.unwrap();
 
         for _ in 0..2 {
-            files.expose(&blob_key, &mut allow).await.unwrap();
+            files
+                .expose(&blob_key, "text/plain", &mut allow)
+                .await
+                .unwrap();
         }
         backend.head(&public_path).await.unwrap();
         for _ in 0..2 {
@@ -881,7 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_and_multipart_uploads_report_size_and_hash() {
-        let (files, _) = store(false, None);
+        let (files, backend) = store(false, Some("cdn.example.com"));
         for data in [Vec::new(), vec![42; 11 * 1024 * 1024]] {
             let id = Uuid::new_v4();
             let staged = files.stage(id, data.as_slice(), &mut allow).await.unwrap();
@@ -892,6 +903,27 @@ mod tests {
             files.finish(id, &mut allow).await.unwrap();
             let stream = files.get(&staged.blob_key, &mut allow).await.unwrap();
             assert_eq!(stream.try_collect::<Vec<_>>().await.unwrap().concat(), data);
+            let live = files.path(&staged.blob_key).unwrap();
+            let private = backend.get(&live).await.unwrap().attributes;
+            assert!(private.get(&Attribute::ContentDisposition).is_none());
+            let media_type = "text/html";
+            files
+                .expose(&staged.blob_key, media_type, &mut allow)
+                .await
+                .unwrap();
+            let public = files.path(&public_key(&staged.blob_key)).unwrap();
+            let attributes = backend.get(&public).await.unwrap().attributes;
+            assert_eq!(
+                attributes.get(&Attribute::ContentType).unwrap().as_ref(),
+                media_type
+            );
+            assert_eq!(
+                attributes
+                    .get(&Attribute::ContentDisposition)
+                    .unwrap()
+                    .as_ref(),
+                "attachment"
+            );
         }
     }
 
@@ -902,9 +934,9 @@ mod tests {
             (11 * 1024 * 1024, FileStorageErrorType::Deadline),
         ] {
             let upload_lifetime = Arc::new(());
-            let backend = Arc::new(MetadataOnlyStore {
+            let backend = Arc::new(RecordingStore {
                 blocked_upload: Some(Arc::clone(&upload_lifetime)),
-                ..MetadataOnlyStore::default()
+                ..RecordingStore::default()
             });
             let files = files(
                 Arc::clone(&backend) as Arc<dyn ObjectStore>,
@@ -1140,7 +1172,13 @@ mod tests {
             ),
             ("finish", files.finish(id, &mut allow).await),
             ("delete", files.delete(&key, &mut allow).await),
-            ("expose", files.expose(&key, &mut allow).await.map(|_| ())),
+            (
+                "expose",
+                files
+                    .expose(&key, "text/plain", &mut allow)
+                    .await
+                    .map(|_| ()),
+            ),
             ("unexpose", files.unexpose(&key, &mut allow).await),
         ] {
             assert_eq!(
@@ -1196,22 +1234,22 @@ mod tests {
         }
     }
     #[derive(Debug, Default)]
-    struct MetadataOnlyStore {
+    struct RecordingStore {
         inner: Arc<InMemory>,
         fail_head: AtomicBool,
-        heads: Mutex<Vec<Path>>,
+        reads: Mutex<Vec<(Path, bool)>>,
         copies: Mutex<Vec<Path>>,
         blocked_upload: Option<Arc<()>>,
     }
 
-    impl fmt::Display for MetadataOnlyStore {
+    impl fmt::Display for RecordingStore {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("MetadataOnlyStore")
+            f.write_str("RecordingStore")
         }
     }
 
     #[async_trait::async_trait]
-    impl ObjectStore for MetadataOnlyStore {
+    impl ObjectStore for RecordingStore {
         async fn put_opts(
             &self,
             path: &Path,
@@ -1235,12 +1273,11 @@ mod tests {
             path: &Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
-            assert!(
-                options.head,
-                "existence-only operations must not open a full GET"
-            );
-            self.heads.lock().unwrap().push(path.clone());
-            if self.fail_head.load(Ordering::SeqCst) {
+            self.reads
+                .lock()
+                .unwrap()
+                .push((path.clone(), options.head));
+            if options.head && self.fail_head.load(Ordering::SeqCst) {
                 return Err(object_store::Error::Generic {
                     store: "test",
                     source: "HEAD failed".into(),
@@ -1303,7 +1340,7 @@ mod tests {
 
     #[tokio::test]
     async fn head_checks_the_live_key_and_public_copy_uses_live_bytes() {
-        let backend = Arc::new(MetadataOnlyStore::default());
+        let backend = Arc::new(RecordingStore::default());
         let files = files(
             Arc::clone(&backend) as Arc<dyn ObjectStore>,
             false,
@@ -1331,7 +1368,7 @@ mod tests {
             .unwrap();
         files.head(&blob_key, "head").await.unwrap();
         let url = files
-            .copy_public(&blob_key, files.public_origin().unwrap())
+            .copy_public(&blob_key, "text/plain", files.public_origin().unwrap())
             .await
             .unwrap();
         let public = Path::from(format!("project/app/dev/public/_wamn_files/live/{id}"));
@@ -1351,7 +1388,7 @@ mod tests {
 
     #[tokio::test]
     async fn expose_and_sign_propagate_head_failures_without_copying_or_signing() {
-        let backend = Arc::new(MetadataOnlyStore::default());
+        let backend = Arc::new(RecordingStore::default());
         let signer = Arc::new(RecordingSigner::default());
         let key = live_key(&"dev".parse().unwrap(), Uuid::new_v4());
         let without_cdn = files(
@@ -1360,10 +1397,10 @@ mod tests {
             None,
             Arc::clone(&signer),
         );
-        let refused = without_cdn.expose(&key, &mut allow).await;
+        let refused = without_cdn.expose(&key, "text/plain", &mut allow).await;
         assert_eq!(refused.unwrap_err().type_, FileStorageErrorType::Refused);
         assert!(backend.inner.list(None).try_next().await.unwrap().is_none());
-        assert!(backend.heads.lock().unwrap().is_empty());
+        assert!(backend.reads.lock().unwrap().is_empty());
         backend.fail_head.store(true, Ordering::SeqCst);
         let files = files(
             Arc::clone(&backend) as Arc<dyn ObjectStore>,
@@ -1377,21 +1414,24 @@ mod tests {
             .put(&path, Bytes::from_static(b"live").into())
             .await
             .unwrap();
-        let exposed = files.expose(&key, &mut allow).await;
+        let exposed = files.expose(&key, "text/plain", &mut allow).await;
         assert_eq!(exposed.unwrap_err().type_, FileStorageErrorType::Backend);
         let sign_error = files
             .signed_url(&key, Duration::from_secs(30), &mut allow)
             .await
             .unwrap_err();
         assert_eq!(sign_error.type_, FileStorageErrorType::Backend);
-        assert_eq!(*backend.heads.lock().unwrap(), [path.clone(), path]);
+        assert_eq!(
+            *backend.reads.lock().unwrap(),
+            [(path.clone(), true), (path, true)]
+        );
         assert!(backend.copies.lock().unwrap().is_empty());
         assert!(signer.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn signed_urls_confine_the_key_and_cap_lifetime() {
-        let backend = Arc::new(MetadataOnlyStore::default());
+        let backend = Arc::new(RecordingStore::default());
         let signer = Arc::new(RecordingSigner {
             require_live: Some(Arc::clone(&backend.inner)),
             ..RecordingSigner::default()
@@ -1436,9 +1476,13 @@ mod tests {
             if missing_live {
                 expected_copies.push(&live);
             }
+            let mut expected_reads = vec![(live.clone(), true)];
             if expose {
-                public_files.expose(&key, &mut allow).await.unwrap();
-                expected_copies.push(&public);
+                public_files
+                    .expose(&key, "text/plain", &mut allow)
+                    .await
+                    .unwrap();
+                expected_reads.push((live.clone(), false));
                 assert_eq!(
                     backend
                         .inner
@@ -1460,8 +1504,8 @@ mod tests {
                 let calls = std::mem::take(&mut *signer.calls.lock().unwrap());
                 assert_eq!(calls, [(live.clone(), expires)]);
             }
-            let heads = std::mem::take(&mut *backend.heads.lock().unwrap());
-            assert_eq!(heads.as_slice(), std::slice::from_ref(&live));
+            let reads = std::mem::take(&mut *backend.reads.lock().unwrap());
+            assert_eq!(reads, expected_reads);
             let copies = std::mem::take(&mut *backend.copies.lock().unwrap());
             assert_eq!(copies.iter().collect::<Vec<_>>(), expected_copies);
             assert_eq!(

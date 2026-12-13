@@ -177,6 +177,32 @@ impl Objects {
         Ok(self.0.copy(source, destination).await?)
     }
 
+    /// Stream the live object because server-side copy cannot replace its headers.
+    pub async fn copy_public(
+        &self,
+        source: &ObjectPath,
+        destination: &ObjectPath,
+        cache_control: &'static str,
+        media_type: &str,
+        deadline: Instant,
+    ) -> Result<(), ObjectError> {
+        let mut attributes = cache_control_attributes(cache_control);
+        attributes.insert(Attribute::ContentType, media_type.to_owned().into());
+        attributes.insert(Attribute::ContentDisposition, "attachment".into());
+        let live = self.get(source).await?;
+        if live.meta.size == 0 {
+            return self.empty_with_attributes(destination, attributes).await;
+        }
+        let mut upload = self
+            .upload_with_attributes(destination, attributes, deadline)
+            .await?;
+        let mut stream = live.into_stream();
+        while let Some(chunk) = stream.next().await {
+            upload.write(&chunk?).await?;
+        }
+        upload.finish().await
+    }
+
     /// Stream object metadata under a canonical prefix.
     pub fn list(
         &self,
@@ -196,12 +222,22 @@ impl Objects {
         cache_control: &'static str,
         deadline: Instant,
     ) -> Result<Upload, ObjectError> {
+        self.upload_with_attributes(path, cache_control_attributes(cache_control), deadline)
+            .await
+    }
+
+    async fn upload_with_attributes(
+        &self,
+        path: &ObjectPath,
+        attributes: Attributes,
+        deadline: Instant,
+    ) -> Result<Upload, ObjectError> {
         let upload = self
             .0
             .put_multipart_opts(
                 path,
                 PutMultipartOptions {
-                    attributes: cache_control_attributes(cache_control),
+                    attributes,
                     ..Default::default()
                 },
             )
@@ -218,12 +254,21 @@ impl Objects {
         path: &ObjectPath,
         cache_control: &'static str,
     ) -> Result<(), ObjectError> {
+        self.empty_with_attributes(path, cache_control_attributes(cache_control))
+            .await
+    }
+
+    async fn empty_with_attributes(
+        &self,
+        path: &ObjectPath,
+        attributes: Attributes,
+    ) -> Result<(), ObjectError> {
         self.0
             .put_opts(
                 path,
                 Bytes::new().into(),
                 PutOptions {
-                    attributes: cache_control_attributes(cache_control),
+                    attributes,
                     ..Default::default()
                 },
             )
