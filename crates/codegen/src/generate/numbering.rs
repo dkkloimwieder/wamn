@@ -244,21 +244,6 @@ fn refuse_supplied_fields(manifest: &PackageManifest) -> Result<(), GenerateErro
                 ));
             }
         }
-        for (operation_name, operation) in &manifest.custom_operations {
-            for written in operation.relations.iter().filter(|written| {
-                written.schema.as_str() == model.schema.as_str()
-                    && written.table.as_str() == model.table.as_str()
-            }) {
-                if let Some(field) = written
-                    .insert_fields
-                    .iter()
-                    .chain(&written.update_fields)
-                    .find(|field| filled.contains(&field.as_str()))
-                {
-                    return Err(supplied(operation_name, model_name, field.as_str()));
-                }
-            }
-        }
     }
     Ok(())
 }

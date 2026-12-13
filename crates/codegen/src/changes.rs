@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use wamn_scalar::SqlValueType;
 
+use pg_query::NodeEnum;
 use pg_query::protobuf::{JoinType, Node, RangeVar, SelectStmt, SetOperation};
-use pg_query::{NodeEnum, NodeRef};
 use wamn_package::schema::ForeignKeyColumn;
 use wamn_schema::ir::{CatalogIr, ConstraintType, Table, View, ViewColumnOrigin};
 
 use crate::generate::AuthoredSql;
-use crate::sql_analysis::{is_grouped, is_window, nodes};
+use crate::sql_analysis::analyze_parsed;
 use wamn_component_policy::PackageManifest;
 use wamn_package::local_operation::LocalOperation;
 use wamn_package::manifest::{CustomOperationDeclaration, StaticSqlStatementDeclaration};
@@ -231,10 +231,8 @@ fn changes_select<'a>(
         .ok_or_else(|| fail("the authored statement is missing"))?;
     let sql = std::str::from_utf8(sql.bytes()).map_err(|_| fail("the statement is not UTF-8"))?;
     let parsed = parse(sql, name)?;
-    if nodes(&parsed)
-        .iter()
-        .any(|node| is_grouped(node) || is_window(node))
-    {
+    let facts = analyze_parsed(&parsed)?;
+    if facts.grouped || facts.window {
         return Err(fail(
             "the authored statement has GROUP BY or a window function",
         ));
@@ -243,61 +241,37 @@ fn changes_select<'a>(
     if query.limit_count.is_some() || query.limit_offset.is_some() {
         return Err(fail("the authored statement has LIMIT or OFFSET"));
     }
-    let shape = parsed.protobuf.nodes();
-    let views = shape
-        .iter()
-        .filter_map(|(node, _, _, _)| match node {
-            NodeRef::RangeVar(relation) => Some(*relation),
-            _ => None,
-        })
-        .map(|relation| {
-            let view = if relation.schemaname.is_empty() {
-                catalog
-                    .views()
-                    .iter()
-                    .find(|view| view.name() == relation.relname)
-            } else {
-                catalog.view(&relation.schemaname, &relation.relname)
-            }
-            .ok_or_else(|| {
-                refusal(
-                    name,
-                    format!("relation {} is not an authored view", relation.relname),
-                )
-            })?;
-            Ok((relation, view))
-        })
-        .collect::<Result<Vec<_>, GenerateError>>()?;
-    let [(relation, view)] = views.as_slice() else {
-        return Err(refusal(
-            name,
-            format!(
-                "the authored statement must read exactly one authored view, found relations {}",
-                views
-                    .iter()
-                    .map(|(relation, _)| relation.relname.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+    let [from] = query.from_clause.as_slice() else {
+        return Err(fail(
+            "the authored statement must read exactly one authored view",
         ));
     };
-    if !matches!(query.from_clause.as_slice(), [node] if matches!(node.node.as_ref(), Some(NodeEnum::RangeVar(_))))
-        || query.with_clause.is_some()
-        || query.op != SetOperation::SetopNone as i32
-        || shape
-            .iter()
-            .filter(|(node, _, _, _)| matches!(node, NodeRef::SelectStmt(_)))
-            .count()
-            != 1
-    {
-        return Err(refusal(
-            name,
-            format!(
-                "relation {} must be the statement's sole FROM relation",
-                relation.relname
-            ),
+    let Some(NodeEnum::RangeVar(relation)) = &from.node else {
+        return Err(fail(
+            "the authored statement must read directly from one view",
         ));
+    };
+    if query.with_clause.is_some()
+        || query.op != SetOperation::SetopNone as i32
+        || facts.selects != 1
+        || facts.relations.len() != 1
+    {
+        return Err(fail("the view must be the statement's sole FROM relation"));
     }
+    let view = if relation.schemaname.is_empty() {
+        catalog
+            .views()
+            .iter()
+            .find(|view| view.name() == relation.relname)
+    } else {
+        catalog.view(&relation.schemaname, &relation.relname)
+    }
+    .ok_or_else(|| {
+        refusal(
+            name,
+            format!("relation {} is not an authored view", relation.relname),
+        )
+    })?;
     let key_column = result_column(query, key, alias(relation))
         .and_then(|field| view.columns().iter().find(|column| column.name() == field));
     if key_column
@@ -475,18 +449,8 @@ fn validate_view(
         return Err("DISTINCT is not supported".into());
     }
     let grouped = !query.group_clause.is_empty();
-    let shape = parsed.protobuf.nodes();
-    let refuses_window = if grouped {
-        !query.window_clause.is_empty()
-            || shape
-                .iter()
-                .any(|(node, _, _, _)| matches!(node, NodeRef::FuncCall(_)) && is_window(node))
-    } else {
-        nodes(&parsed)
-            .iter()
-            .any(|node| is_window(node) || is_grouped(node))
-    };
-    if refuses_window {
+    let facts = analyze_parsed(&parsed).map_err(|error| error.to_string())?;
+    if facts.window || (!grouped && facts.grouped) {
         return Err("window functions are not supported".into());
     }
     if query.op != SetOperation::SetopNone as i32 {
@@ -498,13 +462,7 @@ fn validate_view(
     if query.limit_count.is_some() || query.limit_offset.is_some() {
         return Err("LIMIT and OFFSET are not supported".into());
     }
-    if query.with_clause.is_some()
-        || shape
-            .iter()
-            .filter(|(node, _, _, _)| matches!(node, NodeRef::SelectStmt(_)))
-            .count()
-            != 1
-    {
+    if query.with_clause.is_some() || facts.selects != 1 {
         return Err("changes do not support nested SELECT statements in views".into());
     }
     let [from] = query.from_clause.as_slice() else {
@@ -1115,6 +1073,7 @@ mod tests {
         for sql in [
             "SELECT id FROM line",
             "SELECT s.id FROM screen s JOIN line l ON l.id = s.id",
+            "SELECT id, JSON_ARRAY(SELECT id FROM line) FROM screen",
             "SELECT id FROM screen GROUP BY id",
             "SELECT id FROM screen LIMIT 1",
             "SELECT id, row_number() OVER () FROM screen",

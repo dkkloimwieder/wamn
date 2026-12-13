@@ -47,12 +47,7 @@
         {
           "schema": "inventory",
           "table": "item",
-          "select_fields": [
-            "id"
-          ],
-          "insert_fields": [],
-          "update_fields": [],
-          "lock": false,
+          "insert": false,
           "constraints": []
         }
       ],

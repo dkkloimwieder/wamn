@@ -22,8 +22,7 @@ pub(super) fn manifest() -> Value {
             "permission_denied", "internal_error"],
         "constraint_errors": {},
         "relations": [{"schema": "inventory", "table": "widget",
-            "select_fields": ["id", "edit_version", "note"],
-            "insert_fields": [], "update_fields": [], "lock": true,
+            "insert": false,
             "constraints": []}],
         "statements": {
             "archive": {"path": "command/widget/archive/archive.sql", "fetch": "one",

@@ -158,6 +158,27 @@ fn statement<'a>(manifest: &'a Value, operation: &str, name: &str) -> &'a Value 
     &manifest["custom_operations"][operation]["statements"][name]
 }
 
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn refresh_describes_control_relations() -> anyhow::Result<()> {
+    let server = wamn_test_infrastructure::containers::start_postgres().await?;
+    let database = server.create_database("tests").await?;
+    let workspace = fixture_workspace("control-relations");
+    let package = fixture_package(&workspace);
+    fs::write(
+        package.join("command/number/issue/count_widgets.sql"),
+        "SELECT package_id FROM wamn_entity
+         WHERE NOT EXISTS (SELECT relation_id FROM wamn_cdc_exclusion)",
+    )?;
+    build(
+        &package,
+        &workspace.path().join("target"),
+        database.as_str(),
+    )
+    .await?;
+    Ok(())
+}
+
 /// R10(2) and R10(3): the copy holds no generated verifier, so pass one
 /// describes without one; two builds give the same bytes and build records; the
 /// manifest is canonical and hashed once; an overlay records its base.
@@ -476,12 +497,6 @@ async fn projection_view_keeps_non_null_and_nullable_declarations() {
             assert_eq!(field["nullable"], nullable, "{field}");
         }
         assert_eq!(projection["relations"][0]["table"], "widget_screen");
-        let mut columns = PROJECTION_VIEW.map(|(column, _)| column);
-        columns.sort_unstable();
-        assert_eq!(
-            projection["relations"][0]["select_fields"],
-            serde_json::json!(columns)
-        );
     }
 }
 

@@ -41,11 +41,9 @@ pub(crate) async fn introspect_with_manifest(
         )
         .collect::<BTreeSet<_>>();
     for source in authored_sql {
-        let sql = std::str::from_utf8(source.bytes())
-            .with_context(|| format!("{} is not UTF-8", source.path()))?;
-        let parsed = pg_query::parse(sql, pg_query::ParserOptions::DEFAULT)
+        let facts = crate::sql_analysis::analyze(source.bytes())
             .with_context(|| format!("parse {}", source.path()))?;
-        selected.extend(parsed.tables.into_iter().map(|(table, _)| table));
+        selected.extend(facts.relations.into_keys());
     }
     let selected = selected.into_iter().collect::<Vec<_>>();
     build_database::read_catalog(database_url, &schema_names, &selected).await

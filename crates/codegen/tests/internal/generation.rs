@@ -674,6 +674,25 @@ async fn a_required_band_reads_its_default_and_states_its_minimum() {
 }
 
 #[test]
+fn authored_model_query_records_control_relations_in_a_sort_variant() {
+    let mut sources = QUERY_SOURCES;
+    sources[0] = AuthoredSql::new(
+        sources[0].path(),
+        b"SELECT $3, $4, $5 FROM gadget
+          WHERE ($1::jsonb IS NULL OR stock_id::text IN (SELECT jsonb_array_elements_text($1::jsonb)))
+            AND ($2::jsonb IS NULL OR status IN (SELECT jsonb_array_elements_text($2::jsonb)))
+            AND EXISTS (SELECT 1 FROM wamn_entity)",
+    );
+    let package = run(&catalog(false), &manifest(), &sources).unwrap();
+    let relations = &package.operations["gadget.query"].operation.relations;
+    assert!(
+        relations
+            .iter()
+            .any(|relation| relation.table.as_str() == "wamn_entity")
+    );
+}
+
+#[test]
 fn duplicate_filters_and_schema_qualified_authored_sql_refuse() {
     let ir = catalog(false);
     let mut duplicate = manifest();
@@ -1081,9 +1100,8 @@ fn generated_errors_exclude_only_stamp_principal_keys() {
     }
 }
 
-/// Authored commands declare their delete and every column that the SQL reads.
 #[test]
-fn authored_sql_deletes_only_from_a_hard_delete_model() {
+fn authored_deletes_do_not_depend_on_the_generated_delete_mode() {
     let authored = AuthoredSql::new(
         "query/quality_gadget_part.sql",
         b"WITH removed AS (DELETE FROM gadget WHERE id = $1 AND row_version = $2 RETURNING id) SELECT removed.id FROM removed;",
@@ -1113,16 +1131,19 @@ fn authored_sql_deletes_only_from_a_hard_delete_model() {
     generate(&deleting_manifest("hard"), &catalog(false), &operation)
         .expect("an authored hard delete generates with its declared access");
 
-    let _marked = generate(
+    generate(
         &deleting_manifest("tombstone"),
         &tombstone_catalog(),
         &operation,
     )
-    .unwrap_err();
-    let _undeclared = generate(&manifest(), &catalog(false), &operation).unwrap_err();
-
-    let projection = projection_operation();
-    let _refusal = generate(&deleting_manifest("hard"), &catalog(false), &projection).unwrap_err();
+    .unwrap();
+    generate(&manifest(), &catalog(false), &operation).unwrap();
+    generate(
+        &deleting_manifest("hard"),
+        &catalog(false),
+        &projection_operation(),
+    )
+    .unwrap();
 
     // A delete with no column reads still declares relation access.
     let mut delete_only = deleting_manifest("hard");
@@ -1432,59 +1453,6 @@ fn history_names_are_reserved_and_fit_in_a_postgres_name() {
             "inventory.command",
         ),
     ];
-    for (label, insert, update, lock, delete) in [
-        (
-            "a declared insert",
-            json!(["type"]),
-            json!([]),
-            false,
-            false,
-        ),
-        (
-            "a declared update",
-            json!([]),
-            json!(["type"]),
-            false,
-            false,
-        ),
-        ("a declared row lock", json!([]), json!([]), true, false),
-        ("a declared delete", json!([]), json!([]), false, true),
-    ] {
-        let mut writes = with_audit_log(&json!(ALL_STAMP_COLUMNS), "unlimited");
-        // An event handler can write, so the refusal is the history reservation.
-        writes["custom_operations"]["gadget.record_history"] = json!({
-            "type": "event_handler",
-            "visibility": "private",
-            "connection": "postgres",
-            "input": {"fields": [{"path": "new.id", "type": "uuid", "nullable": false}]},
-            "errors": ["invalid_input", "retry", "timeout", "internal_error"],
-
-            "relations": [{
-                "schema": "inventory",
-                "table": "gadget_history",
-                "select_fields": [],
-                "insert_fields": insert,
-                "update_fields": update,
-                "lock": lock,
-                "delete": delete,
-                "constraints": []
-            }],
-            "statements": {
-                "write_history": {
-                    "path": "command/record_history/write_history.sql",
-                    "fetch": "optional_one",
-                    "parameters": [{"name": "id", "type": "uuid", "nullable": false}],
-                    "row": [{"name": "type", "type": "text", "nullable": false}]
-                }
-            },
-        });
-        cases.push((
-            label,
-            writes,
-            GenerateErrorType::InvalidOperation,
-            "inventory.gadget_history",
-        ));
-    }
     let long_relation = "r".repeat(32);
     let mut overlong = with_audit_log(&json!([]), "P30D");
     overlong["models"]["gadget"]["table"] = json!(long_relation);
@@ -1495,33 +1463,12 @@ fn history_names_are_reserved_and_fit_in_a_postgres_name() {
         GenerateErrorType::InvalidModel,
         &long_object,
     ));
-    for (label, mut manifest, type_, object) in cases {
+    for (label, manifest, type_, object) in cases {
         let refusal = validate_operation_vocabulary(&parsed_manifest(&manifest)).expect_err(label);
         assert_eq!(refusal.error_type(), type_, "{label}");
         assert!(refusal.to_string().contains(object), "{label}");
-        let mut sources = QUERY_SOURCES.to_vec();
-        if let Some(operation) = manifest
-            .get_mut("custom_operations")
-            .and_then(|operations| operations.get_mut("gadget.record_history"))
-        {
-            let relation = &operation["relations"][0];
-            let sql = if !relation["insert_fields"].as_array().unwrap().is_empty() {
-                "INSERT INTO gadget_history(type) VALUES ($1::text) RETURNING type;"
-            } else if !relation["update_fields"].as_array().unwrap().is_empty() {
-                "UPDATE gadget_history SET type = $1::text RETURNING type;"
-            } else if relation["lock"] == true {
-                "SELECT type FROM gadget_history WHERE row_key = $1::text FOR UPDATE;"
-            } else {
-                "DELETE FROM gadget_history WHERE row_key = $1::text RETURNING type;"
-            };
-            operation.as_object_mut().unwrap().remove("relations");
-            sources.push(AuthoredSql::new(
-                "command/record_history/write_history.sql",
-                sql.as_bytes(),
-            ));
-        }
         assert_eq!(
-            run(&all_stamps_catalog(), &manifest, &sources)
+            run(&all_stamps_catalog(), &manifest, &QUERY_SOURCES)
                 .expect_err(label)
                 .error_type(),
             type_,

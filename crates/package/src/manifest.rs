@@ -629,15 +629,7 @@ impl AccessOperationErrorLiteral {
 pub struct StaticSqlRelationDeclaration<Name = SourceName> {
     pub schema: Name,
     pub table: Name,
-    pub select_fields: Vec<Name>,
-    pub insert_fields: Vec<Name>,
-    pub update_fields: Vec<Name>,
-    /// Whether verified SQL deletes rows from this relation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub delete: bool,
-    /// Whether verified SQL takes a row lock; generation owns any PostgreSQL
-    /// UPDATE carrier needed for the lock and does not treat it as DML intent.
-    pub lock: bool,
+    pub insert: bool,
     #[serde(default)]
     pub constraints: Vec<Name>,
 }
@@ -647,11 +639,7 @@ impl From<StaticSqlRelationDeclaration> for StaticSqlRelationDeclaration<Canonic
         Self {
             schema: relation.schema.into(),
             table: relation.table.into(),
-            select_fields: relation.select_fields.into_iter().map(Into::into).collect(),
-            insert_fields: relation.insert_fields.into_iter().map(Into::into).collect(),
-            update_fields: relation.update_fields.into_iter().map(Into::into).collect(),
-            delete: relation.delete,
-            lock: relation.lock,
+            insert: relation.insert,
             constraints: relation.constraints.into_iter().map(Into::into).collect(),
         }
     }
@@ -1408,17 +1396,6 @@ fn validate_custom_operation_type(
                     ),
                 ));
             }
-            if operation.relations.iter().any(|relation| {
-                !relation.insert_fields.is_empty()
-                    || !relation.update_fields.is_empty()
-                    || relation.delete
-                    || relation.lock
-            }) {
-                return Err(ManifestError::new(
-                    ManifestErrorType::InvalidOperation,
-                    format!("projection {operation_name} must be read-only"),
-                ));
-            }
         }
         OperationType::Command => {
             if operation.result.is_none() {
@@ -1613,11 +1590,7 @@ fn refuse_inserted_row(
     operation: &CustomOperationDeclaration,
     declared: &str,
 ) -> Result<(), ManifestError> {
-    if let Some(relation) = operation
-        .relations
-        .iter()
-        .find(|relation| !relation.insert_fields.is_empty())
-    {
+    if let Some(relation) = operation.relations.iter().find(|relation| relation.insert) {
         return Err(ManifestError::new(
             ManifestErrorType::InvalidOperation,
             format!(
@@ -1974,31 +1947,6 @@ fn validate_static_sql_relations(
 ) -> Result<(), ManifestError> {
     let mut relations = BTreeSet::new();
     for relation in declarations {
-        if CONTROL_OWNED_RELATION_TABLES.contains(&relation.table.as_str()) {
-            return Err(ManifestError::new(
-                ManifestErrorType::InvalidOperation,
-                format!(
-                    "{operation_name} references reserved control relation {}.{}",
-                    relation.schema, relation.table
-                ),
-            ));
-        }
-        // A history table admits a declared read. Only the log trigger writes it.
-        if is_history_table_name(relation.table.as_str())
-            && (!relation.insert_fields.is_empty()
-                || !relation.update_fields.is_empty()
-                || relation.delete
-                || relation.lock)
-        {
-            return Err(ManifestError::for_object(
-                ManifestErrorType::InvalidOperation,
-                format!(
-                    "{operation_name} declares a write or a row lock on {}.{}, but the {HISTORY_TABLE_SUFFIX} suffix is reserved for history tables, which only the log trigger writes",
-                    relation.schema, relation.table
-                ),
-                format!("{}.{}", relation.schema, relation.table),
-            ));
-        }
         if !relations.insert((relation.schema.as_str(), relation.table.as_str())) {
             return Err(ManifestError::new(
                 ManifestErrorType::InvalidOperation,
@@ -2008,28 +1956,7 @@ fn validate_static_sql_relations(
                 ),
             ));
         }
-        for (access, fields) in [
-            ("select", &relation.select_fields),
-            ("insert", &relation.insert_fields),
-            ("update", &relation.update_fields),
-        ] {
-            validate_named_values(operation_name, access, fields)?;
-        }
         validate_named_values(operation_name, "constraint", &relation.constraints)?;
-        if relation.select_fields.is_empty()
-            && relation.insert_fields.is_empty()
-            && relation.update_fields.is_empty()
-            && !relation.delete
-            && !relation.lock
-        {
-            return Err(ManifestError::new(
-                ManifestErrorType::InvalidOperation,
-                format!(
-                    "{operation_name} relation {}.{} declares no SQL access",
-                    relation.schema, relation.table
-                ),
-            ));
-        }
     }
     Ok(())
 }

@@ -393,22 +393,26 @@ fn custom_operation_constraint_origin(
             continue;
         }
         let table = catalog.table(relation.schema.as_str(), relation.table.as_str())?;
-        if let Some(constraint) = table
-            .constraints()
-            .iter()
-            .find(|constraint| constraint.name() == name)
-        {
-            return Some(constraint_error_code(constraint.constraint_type()));
-        }
-        if table
-            .exclusions()
-            .iter()
-            .any(|exclusion| exclusion.name() == name)
-        {
-            return Some(AccessOperationErrorLiteral::ExclusionViolation);
+        if let Some(code) = table_constraint_origin(table, name) {
+            return Some(code);
         }
     }
     None
+}
+
+fn table_constraint_origin(table: &Table, name: &str) -> Option<AccessOperationErrorLiteral> {
+    if let Some(constraint) = table
+        .constraints()
+        .iter()
+        .find(|constraint| constraint.name() == name)
+    {
+        return Some(constraint_error_code(constraint.constraint_type()));
+    }
+    table
+        .exclusions()
+        .iter()
+        .any(|exclusion| exclusion.name() == name)
+        .then_some(AccessOperationErrorLiteral::ExclusionViolation)
 }
 
 fn query_variants<'a>(

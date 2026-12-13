@@ -1,15 +1,16 @@
 //! Manifest, query, and authored SQL validation.
 
 use super::{
-    AuthoredSql, BTreeMap, BTreeSet, CatalogIr, Column, Constraint, ConstraintType,
-    GenerationInput, Table, column, contains_schema_qualified_reference,
-    custom_operation_constraint_origin, logged_history_tables, relation, server_owned_fields,
-    stamp_principal_key_column,
+    AuthoredSql, BTreeMap, BTreeSet, CatalogIr, Column, ConstraintType, GenerationInput, Table,
+    column, contains_schema_qualified_reference, custom_operation_constraint_origin,
+    logged_history_tables, relation, server_owned_fields, stamp_principal_key_column,
+    table_constraint_origin,
 };
 use crate::key::{ID_FIELD, KeyType};
 use crate::materialize::validate_authored_path;
 use pg_query::protobuf::KeywordKind;
 use wamn_component_policy::PackageManifest;
+use wamn_package::manifest::CONTROL_OWNED_RELATION_TABLES;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
     AuthoredSqlDeclaration, CrudAction, CustomOperationDeclaration, DeleteMode, ModelDeclaration,
@@ -19,10 +20,8 @@ use wamn_package::manifest::{
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
 };
-use wamn_package::record_history::HISTORY_COLUMNS;
 use wamn_package::schema::FilterMatch;
 use wamn_scalar::SqlValueType;
-use wamn_schema::ir::ViewColumn;
 
 #[derive(Debug)]
 pub(crate) struct ValidatedModel<'a> {
@@ -945,44 +944,25 @@ fn validate_custom_operation_sql(
 ) -> Result<(), GenerateError> {
     for relation in &declaration.relations {
         let table = catalog.table(relation.schema.as_str(), relation.table.as_str());
-        let view = catalog.view(relation.schema.as_str(), relation.table.as_str());
-        // A history table has the fixed columns and no constraint that an operation maps.
-        let (columns, constraints) = match (table, view) {
-            (Some(table), _) => (
-                table.columns().iter().map(Column::name).collect(),
-                table.constraints().iter().map(Constraint::name).collect(),
-            ),
-            (None, Some(view)) => (
-                view.columns().iter().map(ViewColumn::name).collect(),
-                BTreeSet::new(),
-            ),
-            (None, None)
-                if logged_history_tables(manifest).any(|(schema, history)| {
-                    schema == relation.schema && history == relation.table
-                }) =>
-            {
-                (
-                    HISTORY_COLUMNS.iter().map(|(name, _)| *name).collect(),
-                    BTreeSet::new(),
-                )
-            }
-            (None, None) => {
-                return Err(GenerateError::for_object(
-                    GenerateErrorType::UnknownRelation,
-                    format!("{operation} references an unknown relation"),
-                    format!("{}.{}", relation.schema, relation.table),
-                ));
-            }
-        };
-        for fields in [
-            &relation.select_fields,
-            &relation.insert_fields,
-            &relation.update_fields,
-        ] {
-            validate_static_sql_relation_fields(operation, relation, &columns, fields)?;
+        if table.is_none()
+            && catalog
+                .view(relation.schema.as_str(), relation.table.as_str())
+                .is_none()
+            && !CONTROL_OWNED_RELATION_TABLES.contains(&relation.table.as_str())
+            && !logged_history_tables(manifest)
+                .any(|(schema, history)| schema == relation.schema && history == relation.table)
+        {
+            return Err(GenerateError::for_object(
+                GenerateErrorType::UnknownRelation,
+                format!("{operation} references an unknown relation"),
+                format!("{}.{}", relation.schema, relation.table),
+            ));
         }
         for name in &relation.constraints {
-            if !constraints.contains(name.as_str()) {
+            if table
+                .and_then(|table| table_constraint_origin(table, name.as_str()))
+                .is_none()
+            {
                 return Err(GenerateError::for_object(
                     GenerateErrorType::InvalidOperation,
                     format!("{operation} requires named constraint {name}"),
@@ -992,25 +972,6 @@ fn validate_custom_operation_sql(
         }
     }
     validate_constraint_error_mappings(catalog, operation, declaration)?;
-    Ok(())
-}
-
-fn validate_static_sql_relation_fields(
-    operation: &wamn_package::local_operation::LocalOperation,
-    relation: &wamn_package::manifest::StaticSqlRelationDeclaration,
-    columns: &BTreeSet<&str>,
-    fields: &[wamn_package::manifest::source_name::SourceName],
-) -> Result<(), GenerateError> {
-    if let Some(field) = fields
-        .iter()
-        .find(|field| !columns.contains(field.as_str()))
-    {
-        return Err(GenerateError::for_object(
-            GenerateErrorType::UnknownColumn,
-            format!("{operation} privilege declaration names an unknown column"),
-            format!("{}.{}.{}", relation.schema, relation.table, field),
-        ));
-    }
     Ok(())
 }
 
@@ -1033,136 +994,49 @@ fn validate_constraint_error_mappings(
     Ok(())
 }
 
-/// Admit one reported DELETE target, or refuse it with the reason.
-///
-/// A DELETE FROM removes the row, so only a model that declares
-/// `delete_mode: hard` admits one. A tombstone delete is an UPDATE and removes
-/// no row, and a relation that no model declares carries no delete authority at
-/// all. The lexer reports the target; this decides it against the manifest.
-fn validate_delete_target(
-    manifest: &PackageManifest,
-    schemas: &BTreeSet<&str>,
-    operation: &wamn_package::local_operation::LocalOperation,
-    path: &str,
-    target: &str,
-) -> Result<(), GenerateError> {
-    let model = manifest
-        .models
-        .values()
-        .find(|model| model.table == target && schemas.contains(model.schema.as_str()));
-    let refusal = match model.map(|model| model.delete_mode) {
-        Some(Some(DeleteMode::Hard)) => return Ok(()),
-        Some(Some(DeleteMode::Tombstone)) => {
-            "declares delete_mode: tombstone, and a tombstone delete is an UPDATE that removes no row"
-        }
-        Some(None) => "declares no delete_mode",
-        None => "is not a declared model",
-    };
-    Err(GenerateError::for_path(
-        GenerateErrorType::InvalidOperation,
-        format!("{operation} SQL deletes from {target}, which {refusal}"),
-        path,
-    ))
-}
-
-/// What one custom operation's statements do to each relation they reach,
+/// What one operation's statements do to each relation they reach,
 /// keyed by table: its schema, the access SQL analysis derives, and the
 /// constraints the statements name as conflict targets.
 ///
 /// SQL analysis resolves a table by its name over the relations of the package's
 /// own schemas, so a table name that two of them share refuses.
-pub(super) fn derive_relation_access(
+pub(super) fn derive_relation_access<'a>(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
-    authored_sql: &[AuthoredSql<'_>],
-    operation: &wamn_package::local_operation::LocalOperation,
-    declaration: &CustomOperationDeclaration,
+    operation: &str,
+    sources: impl Iterator<Item = AuthoredSql<'a>>,
 ) -> Result<BTreeMap<String, DerivedRelation>, GenerateError> {
-    let relations = package_relations(catalog, manifest, operation.as_str())?;
-    let schemas = relations
-        .schemas
-        .iter()
-        .map(wamn_package::canonical_name::CanonicalName::as_str)
-        .collect::<BTreeSet<_>>();
-    let (owners, relation_fields) = (&relations.owners, &relations.fields);
+    let owners = package_relations(catalog, manifest, operation)?;
     let mut derived = BTreeMap::<String, DerivedRelation>::new();
-    for statement in declaration.statements.values() {
-        let source = authored_sql
-            .iter()
-            .find(|source| source.path == statement.path)
-            .expect("authored-source validation supplied every custom-operation statement");
-        let analysis =
-            crate::sql_analysis::analyze(source.bytes, relation_fields).map_err(|detail| {
-                GenerateError::for_path(
-                    detail.error_type(),
-                    format!(
-                        "{} cannot derive exact relation access: {detail}",
-                        statement.path
-                    ),
-                    statement.path.as_str(),
+    for source in sources {
+        let analysis = crate::sql_analysis::analyze(source.bytes).map_err(|detail| {
+            GenerateError::for_path(
+                detail.error_type(),
+                format!(
+                    "{} cannot derive exact relation access: {detail}",
+                    source.path
+                ),
+                source.path,
+            )
+        })?;
+        for (table, access) in analysis.relations {
+            let schema = owners.get(&table).ok_or_else(|| {
+                GenerateError::for_object(
+                    GenerateErrorType::UnknownRelation,
+                    format!("{} references an undeclared relation", source.path),
+                    table.as_str(),
                 )
             })?;
-        let statement_access = analysis.access;
-        for (table, access) in &statement_access {
-            if (!access.insert_fields.is_empty()
-                || !access.update_fields.is_empty()
-                || access.delete
-                || access.lock)
-                && catalog.view(&owners[table], table).is_some()
-            {
-                return Err(GenerateError::for_path(
-                    GenerateErrorType::InvalidOperation,
-                    format!(
-                        "{} writes or locks a read-only view {}.{table}",
-                        statement.path, owners[table]
-                    ),
-                    statement.path.as_str(),
-                ));
-            }
-        }
-        let deleted = analysis.deletes;
-        for target in &deleted {
-            validate_delete_target(manifest, &schemas, operation, &statement.path, target)?;
-        }
-        for (table, observed) in statement_access {
-            let schema = owners[&table].clone();
-            let aggregate = &mut derived
-                .entry(table)
-                .or_insert_with(|| DerivedRelation {
-                    schema,
-                    access: crate::sql_analysis::RelationAccess::default(),
-                    constraints: BTreeSet::new(),
-                })
-                .access;
-            aggregate.select_fields.extend(observed.select_fields);
-            aggregate.insert_fields.extend(observed.insert_fields);
-            aggregate.update_fields.extend(observed.update_fields);
-            aggregate.lock |= observed.lock;
-            aggregate.delete |= observed.delete;
-        }
-        for name in analysis.constraints {
-            let relation = defining_relation(catalog, &mut derived, &name).ok_or_else(|| {
-                GenerateError::for_path(
-                    GenerateErrorType::InvalidOperation,
-                    format!(
-                        "{} names conflict target {name}, which no relation it reaches defines",
-                        statement.path
-                    ),
-                    statement.path.as_str(),
-                )
-            })?;
-            relation.constraints.insert(name);
+            let relation = derived.entry(table).or_insert_with(|| DerivedRelation {
+                schema: schema.clone(),
+                insert: false,
+                constraints: BTreeSet::new(),
+            });
+            relation.insert |= access.insert;
+            relation.constraints.extend(access.constraints);
         }
     }
     Ok(derived)
-}
-
-/// The relations of the package's own schemas that its SQL can name: each
-/// relation's schema and columns, keyed by name, as SQL analysis reads them.
-struct PackageRelations {
-    schemas: Vec<wamn_package::canonical_name::CanonicalName>,
-    owners: BTreeMap<String, String>,
-    fields: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Read tables, views, and logged history tables from the package catalog.
@@ -1171,61 +1045,24 @@ fn package_relations(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
     subject: &str,
-) -> Result<PackageRelations, GenerateError> {
+) -> Result<BTreeMap<String, String>, GenerateError> {
     let schemas = crate::materialize::app_schemas(manifest)?;
     let mut owners = BTreeMap::<String, String>::new();
-    let mut relation_fields = BTreeMap::<String, BTreeSet<String>>::new();
-    let schema_set = schemas
-        .iter()
-        .map(wamn_package::canonical_name::CanonicalName::as_str)
-        .collect::<BTreeSet<_>>();
     let tables = catalog
         .tables()
         .iter()
-        .filter(|table| schema_set.contains(table.schema()))
-        .map(|table| {
-            (
-                table.schema(),
-                table.name().to_owned(),
-                table
-                    .columns()
-                    .iter()
-                    .map(|column| column.name().to_owned())
-                    .collect::<BTreeSet<_>>(),
-            )
-        })
+        .map(|table| (table.schema(), table.name().to_owned()))
         .chain(
             catalog
                 .views()
                 .iter()
-                .filter(|view| schema_set.contains(view.schema()))
-                .map(|view| {
-                    (
-                        view.schema(),
-                        view.name().to_owned(),
-                        view.columns()
-                            .iter()
-                            .map(|column| column.name().to_owned())
-                            .collect::<BTreeSet<_>>(),
-                    )
-                }),
+                .map(|view| (view.schema(), view.name().to_owned())),
         )
-        .chain(
-            logged_history_tables(manifest)
-                .filter(|(schema, _)| schema_set.contains(schema))
-                .map(|(schema, history)| {
-                    (
-                        schema,
-                        history,
-                        HISTORY_COLUMNS
-                            .iter()
-                            .map(|(name, _)| (*name).to_owned())
-                            .collect(),
-                    )
-                }),
-        );
-    for (schema, table, columns) in tables {
-        if let Some(other) = owners.insert(table.clone(), schema.to_owned()) {
+        .chain(logged_history_tables(manifest));
+    for (schema, table) in
+        tables.filter(|(schema, _)| schemas.iter().any(|name| name.as_str() == *schema))
+    {
+        if let Some(other) = owners.get(&table) {
             return Err(GenerateError::for_object(
                 GenerateErrorType::InvalidOperation,
                 format!(
@@ -1234,52 +1071,33 @@ fn package_relations(
                 table,
             ));
         }
-        relation_fields.insert(table, columns);
+        owners.insert(table, schema.to_owned());
     }
-    Ok(PackageRelations {
-        schemas,
-        owners,
-        fields: relation_fields,
-    })
+    // Control tables are absent from the application catalog.
+    if let [schema] = schemas.as_slice() {
+        for table in CONTROL_OWNED_RELATION_TABLES {
+            owners
+                .entry(table.to_owned())
+                .or_insert_with(|| schema.to_string());
+        }
+    }
+    Ok(owners)
 }
 
-/// One relation that a custom operation's statements reach.
+/// One relation that an operation's statements reach.
 #[derive(Debug)]
 pub(super) struct DerivedRelation {
     schema: String,
-    access: crate::sql_analysis::RelationAccess,
+    insert: bool,
     /// The constraints the operation relies on that this relation defines.
     constraints: BTreeSet<String>,
-}
-
-/// The reached relation that defines a constraint or an exclusion of this name.
-fn defining_relation<'a>(
-    catalog: &CatalogIr,
-    derived: &'a mut BTreeMap<String, DerivedRelation>,
-    name: &str,
-) -> Option<&'a mut DerivedRelation> {
-    derived
-        .iter_mut()
-        .find(|(table, relation)| {
-            catalog.table(&relation.schema, table).is_some_and(|table| {
-                table
-                    .constraints()
-                    .iter()
-                    .any(|constraint| constraint.name() == name)
-                    || table
-                        .exclusions()
-                        .iter()
-                        .any(|exclusion| exclusion.name() == name)
-            })
-        })
-        .map(|(_, relation)| relation)
 }
 
 /// The relations of one custom operation, derived from its statements.
 ///
 /// A relation requires each constraint that the statements name as a conflict
 /// target, and each constraint that the operation maps to an error. A mapped
-/// constraint belongs to the reached relation that defines it.
+/// constraint belongs to each reached relation that defines it.
 pub(super) fn derive_relations(
     catalog: &CatalogIr,
     manifest: &PackageManifest,
@@ -1287,8 +1105,13 @@ pub(super) fn derive_relations(
     operation: &wamn_package::local_operation::LocalOperation,
     declaration: &CustomOperationDeclaration,
 ) -> Result<Vec<StaticSqlRelationDeclaration>, GenerateError> {
-    let mut derived =
-        derive_relation_access(catalog, manifest, authored_sql, operation, declaration)?;
+    let sources = declaration.statements.values().map(|statement| {
+        *authored_sql
+            .iter()
+            .find(|source| source.path == statement.path)
+            .expect("authored-source validation supplied every custom-operation statement")
+    });
+    let mut derived = derive_relation_access(catalog, manifest, operation.as_str(), sources)?;
     if derived.is_empty() && !declaration.statements.is_empty() {
         return Err(GenerateError::new(
             GenerateErrorType::InvalidOperation,
@@ -1296,45 +1119,49 @@ pub(super) fn derive_relations(
         ));
     }
     for name in declaration.constraint_errors.keys() {
-        defining_relation(catalog, &mut derived, name.as_str())
-            .ok_or_else(|| {
-                GenerateError::for_object(
+        let mut origin = None;
+        for (table, relation) in &mut derived {
+            let Some(code) = catalog
+                .table(&relation.schema, table)
+                .and_then(|table| table_constraint_origin(table, name.as_str()))
+            else {
+                continue;
+            };
+            let (first_table, first_code) = origin.get_or_insert((table, code));
+            if *first_code != code {
+                return Err(GenerateError::for_object(
                     GenerateErrorType::InvalidOperation,
                     format!(
-                        "{operation} maps constraint {name}, which no relation its SQL reaches defines"
+                        "{operation} maps constraint {name} to different error codes on tables {first_table} and {table}"
                     ),
                     name.to_string(),
-                )
-            })?
-            .constraints
-            .insert(name.to_string());
+                ));
+            }
+            relation.constraints.insert(name.to_string());
+        }
+        if origin.is_none() {
+            return Err(GenerateError::for_object(
+                GenerateErrorType::InvalidOperation,
+                format!(
+                    "{operation} maps constraint {name}, which no relation its SQL reaches defines"
+                ),
+                name.to_string(),
+            ));
+        }
     }
+    relation_declarations(derived)
+}
+
+pub(super) fn relation_declarations(
+    derived: BTreeMap<String, DerivedRelation>,
+) -> Result<Vec<StaticSqlRelationDeclaration>, GenerateError> {
     derived
         .into_iter()
         .map(|(table, relation)| {
             Ok(StaticSqlRelationDeclaration {
                 schema: relation.schema.try_into()?,
                 table: table.try_into()?,
-                select_fields: relation
-                    .access
-                    .select_fields
-                    .into_iter()
-                    .map(wamn_package::manifest::source_name::SourceName::try_from)
-                    .collect::<Result<_, _>>()?,
-                insert_fields: relation
-                    .access
-                    .insert_fields
-                    .into_iter()
-                    .map(wamn_package::manifest::source_name::SourceName::try_from)
-                    .collect::<Result<_, _>>()?,
-                update_fields: relation
-                    .access
-                    .update_fields
-                    .into_iter()
-                    .map(wamn_package::manifest::source_name::SourceName::try_from)
-                    .collect::<Result<_, _>>()?,
-                delete: relation.access.delete,
-                lock: relation.access.lock,
+                insert: relation.insert,
                 constraints: relation
                     .constraints
                     .into_iter()
@@ -1593,10 +1420,63 @@ mod tests {
     use serde_json::json;
     use wamn_component_policy::PackageManifest;
     use wamn_scalar::SqlValueType;
-    use wamn_schema::ir::{CatalogIr, Column, Table, View, ViewBaseTable, ViewColumn};
+    use wamn_schema::ir::{CatalogIr, Column, Constraint, Table, View, ViewBaseTable, ViewColumn};
 
     #[test]
-    fn authored_view_access_uses_only_selected_columns() {
+    fn shared_constraint_requires_the_same_error_code_on_each_reached_table() {
+        let manifest = PackageManifest::from_slice(
+            br#"{
+            "package": {"id": "orders", "version": "1.0.0"},
+            "models": {}, "components": {"orders": {}}, "connections": {},
+            "custom_operations": {"orders.copy": {
+                "type": "command", "visibility": "public", "input": {"fields": []},
+                "errors": ["invalid_id"], "constraint_errors": {"valid_id": "invalid_id"},
+                "relations": [{"schema": "orders", "table": "draft", "insert": false}],
+                "statements": {"copy": {"path": "query/copy.sql", "fetch": "one",
+                    "parameters": [], "row": []}}
+            }}
+        }"#,
+        )
+        .unwrap();
+        let catalog = |constraint| {
+            let table =
+                |name, constraint| Table::new("orders", name, vec![], vec![constraint], vec![]);
+            CatalogIr::new(vec![
+                table("draft", Constraint::check("valid_id", "id > 0").unwrap()),
+                table("orders", constraint),
+            ])
+        };
+        let derive = |catalog: &CatalogIr| {
+            derive_relations(
+                catalog,
+                &manifest,
+                &[AuthoredSql::new(
+                    "query/copy.sql",
+                    b"INSERT INTO orders SELECT * FROM draft RETURNING id",
+                )],
+                &"orders.copy".parse().unwrap(),
+                &manifest.custom_operations["orders.copy"],
+            )
+        };
+        assert_eq!(
+            derive(&catalog(Constraint::unique("valid_id", ["id"]).unwrap()))
+                .unwrap_err()
+                .error_type(),
+            super::GenerateErrorType::InvalidOperation
+        );
+        let matching = catalog(Constraint::check("valid_id", "id > 0").unwrap());
+        let relations = derive(&matching).unwrap();
+        for table in matching.tables() {
+            let relation = relations
+                .iter()
+                .find(|relation| relation.table == table.name())
+                .unwrap();
+            assert!(relation.constraints.iter().any(|name| name == "valid_id"));
+        }
+    }
+
+    #[test]
+    fn authored_sql_records_view_and_control_relations() {
         let catalog = CatalogIr::new(vec![Table::new(
             "inventory",
             "private_item",
@@ -1636,49 +1516,53 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let sources = [AuthoredSql::new(
-            "query/report.sql",
-            b"SELECT id FROM item_report WHERE label = 'visible'",
-        )];
-        let declaration = &manifest.custom_operations["inventory.report"];
-        let relations = derive_relations(
-            &catalog,
-            &manifest,
-            &sources,
-            &"inventory.report".parse().unwrap(),
-            declaration,
-        )
-        .expect("derive the view access from its statement");
-        assert_eq!(relations.len(), 1);
-        assert_eq!(relations[0].table, "item_report");
-        assert_eq!(relations[0].select_fields, ["id", "label"]);
-        manifest
-            .custom_operations
-            .get_mut("inventory.report")
-            .unwrap()
-            .relations = relations;
-        validate_custom_operation_sql(
-            &catalog,
-            &manifest,
-            &"inventory.report".parse().unwrap(),
-            &manifest.custom_operations["inventory.report"],
-        )
-        .expect("accept the derived view relation");
-        for sql in [
-            "INSERT INTO item_report (id) VALUES ($1)",
-            "UPDATE item_report SET label = $1",
-            "DELETE FROM item_report",
-            "SELECT id FROM item_report FOR UPDATE",
+        let operation = "inventory.report".parse().unwrap();
+        for (sql, table, insert) in [
+            (
+                "SELECT id FROM item_report WHERE label = 'visible'",
+                "item_report",
+                false,
+            ),
+            (
+                "INSERT INTO item_report (id) VALUES ($1)",
+                "item_report",
+                true,
+            ),
+            ("UPDATE item_report SET label = $1", "item_report", false),
+            ("DELETE FROM item_report", "item_report", false),
+            (
+                "SELECT id FROM item_report FOR UPDATE",
+                "item_report",
+                false,
+            ),
+            ("SELECT * FROM wamn_entity", "wamn_entity", false),
         ] {
             let sources = [AuthoredSql::new("query/report.sql", sql.as_bytes())];
-            let _error = derive_relations(
+            let relations = derive_relations(
                 &catalog,
                 &manifest,
                 &sources,
-                &"inventory.report".parse().unwrap(),
+                &operation,
                 &manifest.custom_operations["inventory.report"],
             )
-            .expect_err("a view cannot derive write grants");
+            .unwrap();
+            let [relation] = relations.as_slice() else {
+                panic!("expected one relation for {sql}");
+            };
+            assert_eq!(relation.table, table);
+            assert_eq!(relation.insert, insert);
+            manifest
+                .custom_operations
+                .get_mut("inventory.report")
+                .unwrap()
+                .relations = relations;
+            validate_custom_operation_sql(
+                &catalog,
+                &manifest,
+                &operation,
+                &manifest.custom_operations["inventory.report"],
+            )
+            .unwrap();
         }
     }
 }

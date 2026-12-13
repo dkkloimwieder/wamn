@@ -186,6 +186,19 @@ pub(crate) async fn describe_statements(
     let mut connection = connect(database_url)
         .await
         .context("connect to the verification database to describe statements")?;
+    // Package apply creates these maps outside application migrations.
+    // Keep their descriptions local to this connection and out of the catalog.
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE wamn_entity (
+            relation_oid oid PRIMARY KEY, package_id text NOT NULL,
+            entity_id text NOT NULL, table_name text NOT NULL);
+         CREATE TEMP TABLE wamn_cdc_exclusion (
+            relation_oid oid PRIMARY KEY, package_id text NOT NULL,
+            relation_id text NOT NULL, table_name text NOT NULL);",
+    )
+    .execute(&mut connection)
+    .await
+    .context("prepare control tables for statement descriptions")?;
     let views: Vec<sqlx::postgres::types::Oid> = sqlx::query_scalar(
         AssertSqlSafe(
             "SELECT c.oid FROM pg_catalog.pg_class c \

@@ -144,35 +144,36 @@ fn a_create_that_supplies_a_number_field_is_refused() {
     assert_eq!(type_, GenerateErrorType::InvalidOperation, "{message}");
 }
 
-#[test]
-fn a_command_that_writes_an_actor_field_is_refused() {
-    let mut manifest = manifest();
-    manifest["models"]["gadget"]["fields"] = json!({"updated_by": {"role": "actor"}});
-    manifest["models"]["gadget"]["audit_log"]["columns"] =
-        json!(["created_at", "created_by", "updated_at", "updated_by"]);
+fn inspect_command() -> Value {
     let mut command = projection_operation();
     command["type"] = json!("command");
     command["permission"] = json!("quality.inspect_gadget");
     command["idempotent_by"] = json!("claim");
+    command["input"]["raw_body_maximum"] = json!(1_048_576);
+    command["input"]["envelope"] = json!({"minimum": 1, "maximum": 100});
     command["input"]["fields"]
         .as_array_mut()
         .unwrap()
         .push(json!({"path": "idempotency_key", "type": "text", "nullable": false}));
     command["transaction"] = json!("explicit_per_input");
     command["automatic_retry"] = json!(false);
+    command
+}
+
+#[test]
+fn a_command_can_write_an_actor_field() {
+    let mut manifest = manifest();
+    manifest["models"]["gadget"]["fields"] = json!({"updated_by": {"role": "actor"}});
+    manifest["models"]["gadget"]["audit_log"]["columns"] =
+        json!(["created_at", "created_by", "updated_at", "updated_by"]);
+    let command = inspect_command();
     manifest["custom_operations"] = json!({"quality.inspect_gadget": command});
     let mut sources = QUERY_SOURCES.to_vec();
     sources.push(AuthoredSql::new(
         "query/quality_gadget_part.sql",
         b"UPDATE gadget SET updated_by = $1 RETURNING id;",
     ));
-    let error = run(&stamped_catalog(), &manifest, &sources)
-        .expect_err("an authored command cannot supply the actor");
-    assert_eq!(
-        error.error_type(),
-        GenerateErrorType::InvalidOperation,
-        "{error}"
-    );
+    run(&stamped_catalog(), &manifest, &sources).unwrap();
 }
 
 #[test]
@@ -467,39 +468,27 @@ fn an_overlay_requires_its_declared_owner_and_relation() {
 }
 
 #[test]
-fn an_overlay_command_cannot_write_inherited_number_or_actor_fields() {
+fn an_overlay_command_can_write_inherited_number_or_actor_fields() {
     let base = stamped_numbered();
-    for field in ["part_code", "created_by", "updated_by"] {
-        let mut overlay = undeclared_overlay(&base);
-        let mut command = projection_operation();
-        command["type"] = json!("command");
-        command["permission"] = json!("quality.inspect_gadget");
-        command["idempotent_by"] = json!("claim");
-        command["input"]["fields"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"path": "idempotency_key", "type": "text", "nullable": false}));
-        command["transaction"] = json!("explicit_per_input");
-        command["automatic_retry"] = json!(false);
-        overlay["custom_operations"] = json!({"quality.inspect_gadget": command});
-        let sql = format!("UPDATE gadget SET {field} = $1 RETURNING id;");
+    let mut overlay = undeclared_overlay(&base);
+    overlay["custom_operations"] = json!({"quality.inspect_gadget": inspect_command()});
+    for sql in [
+        "UPDATE gadget SET part_code = $1::text RETURNING id;",
+        "UPDATE gadget SET created_by = $1 RETURNING id;",
+        "UPDATE gadget SET updated_by = $1 RETURNING id;",
+    ] {
         let mut sources = QUERY_SOURCES.to_vec();
         sources.push(AuthoredSql::new(
             "query/quality_gadget_part.sql",
             sql.as_bytes(),
         ));
-        let error = run_with_bases(
+        run_with_bases(
             &stamped_catalog(),
             &overlay,
             &sources,
             std::slice::from_ref(&base),
         )
-        .expect_err("an overlay command cannot supply the owner's number or actor");
-        assert_eq!(
-            error.error_type(),
-            GenerateErrorType::InvalidOperation,
-            "{error}"
-        );
+        .unwrap();
     }
 }
 

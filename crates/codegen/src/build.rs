@@ -9,7 +9,8 @@ use wamn_package::manifest::ResultClass;
 use wamn_package::manifest::canonical_operation_identity;
 use wamn_package::manifest::source_name::SourceName;
 use wamn_package::manifest::{
-    CrudAction, StaticSqlStatementDeclaration, StaticSqlValueDeclaration,
+    CONTROL_OWNED_RELATION_TABLES, CrudAction, StaticSqlStatementDeclaration,
+    StaticSqlValueDeclaration,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -443,40 +444,33 @@ fn validate_returning(path: &str, sql: &[u8]) -> anyhow::Result<()> {
     let parsed = pg_query::parse(sql, pg_query::ParserOptions::DEFAULT)
         .with_context(|| format!("parse {path}"))?;
     let tree = serde_json::to_value(&parsed.protobuf)?;
-    let mut pending = vec![(&tree, false)];
-    while let Some((node, in_returning)) = pending.pop() {
-        if in_returning {
-            let qualifier = node.pointer("/ColumnRef/fields/0/node/String/sval");
-            anyhow::ensure!(
-                !matches!(
-                    qualifier.and_then(serde_json::Value::as_str),
-                    Some("old" | "new")
-                ),
-                "{path}: RETURNING cannot reference OLD or NEW, including a target alias or unqualified column with either name. Rename the alias or column, or use a different RETURNING expression."
-            );
-        }
-        if let Some(options) = node
-            .pointer("/returning_clause/options")
-            .and_then(serde_json::Value::as_array)
-        {
-            anyhow::ensure!(
-                options.is_empty(),
-                "{path}: RETURNING WITH (OLD AS ..., NEW AS ...) is unsupported"
-            );
-        }
-        match node {
-            serde_json::Value::Object(fields) => pending.extend(
-                fields
-                    .iter()
-                    .map(|(key, child)| (child, in_returning || key == "returning_clause")),
-            ),
-            serde_json::Value::Array(items) => {
-                pending.extend(items.iter().map(|child| (child, in_returning)));
+    crate::sql_analysis::walk(
+        &tree,
+        false,
+        &mut Vec::new(),
+        &mut |node, in_returning, _| {
+            if in_returning {
+                let qualifier = node.pointer("/ColumnRef/fields/0/node/String/sval");
+                anyhow::ensure!(
+                    !matches!(
+                        qualifier.and_then(serde_json::Value::as_str),
+                        Some("old" | "new")
+                    ),
+                    "{path}: RETURNING cannot reference OLD or NEW, including a target alias or unqualified column with either name. Rename the alias or column, or use a different RETURNING expression."
+                );
             }
-            _ => {}
-        }
-    }
-    Ok(())
+            if let Some(options) = node
+                .pointer("/returning_clause/options")
+                .and_then(serde_json::Value::as_array)
+            {
+                anyhow::ensure!(
+                    options.is_empty(),
+                    "{path}: RETURNING WITH (OLD AS ..., NEW AS ...) is unsupported"
+                );
+            }
+            Ok(())
+        },
+    )
 }
 
 async fn generate_live(
@@ -598,6 +592,16 @@ async fn generate_from_evidence(
     let mut package = crate::generate::generate_described(&input, &manifest, &corpus)?;
     evidence.statements = verdicts.described;
     manifest.compiled_operations = package.take_operations();
+    for (name, description) in &manifest.compiled_operations {
+        for relation in &description.operation.relations {
+            if CONTROL_OWNED_RELATION_TABLES.contains(&relation.table.as_str()) {
+                eprintln!(
+                    "warning: {name} references reserved control relation {}.{}",
+                    relation.schema, relation.table
+                );
+            }
+        }
+    }
     let mut generated = expected_files(&package)?;
     let routes = generated
         .remove(Path::new(ATTACHMENTS).strip_prefix("generated")?)

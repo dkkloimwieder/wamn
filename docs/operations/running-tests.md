@@ -521,7 +521,7 @@ The crate `wamn-fixture-package` states the platform fixture paths, so a test re
 Do not edit generated Rust directly.
 
 The compiler checks every emitted statement against the committed SQLx descriptions before it writes the bindings.
-It records parameter types, selected columns, relation access and transaction needs in the compiled package document.
+The compiled package records parameter types, result columns, relation names, insert flags, constraints and transaction needs.
 
 ### wamn build
 

@@ -127,15 +127,6 @@ fn custom_constraints_follow_catalog_identity_and_type() {
             assert_eq!(mapped["from"], "check_violation");
         }
     }
-    let mut missing_field = manifest;
-    missing_field["custom_operations"]["widget.archive"]["relations"][0]["select_fields"] =
-        json!(["missing"]);
-    assert_eq!(
-        fixture::try_generate_with(&catalog, &missing_field)
-            .unwrap_err()
-            .error_type(),
-        GenerateErrorType::UnknownColumn
-    );
 }
 
 #[test]
@@ -171,7 +162,7 @@ fn custom_visibility_permissions_and_components_remain_closed() {
     for field in ["idempotent_by", "transaction", "automatic_retry"] {
         operation.remove(field);
     }
-    operation["relations"][0]["lock"] = json!(false);
+    operation["relations"][0]["insert"] = json!(true);
     operation["errors"]
         .as_array_mut()
         .unwrap()
@@ -180,13 +171,5 @@ fn custom_visibility_permissions_and_components_remain_closed() {
         .as_object_mut()
         .unwrap()
         .remove("concurrency_conflict");
-    validate_operation_vocabulary(&parsed(&projection)).expect("valid read-only projection");
-    projection["custom_operations"]["widget.archive"]["relations"][0]["update_fields"] =
-        json!(["id"]);
-    assert_eq!(
-        validate_operation_vocabulary(&parsed(&projection))
-            .unwrap_err()
-            .error_type(),
-        GenerateErrorType::InvalidOperation
-    );
+    validate_operation_vocabulary(&parsed(&projection)).unwrap();
 }

@@ -17,14 +17,12 @@ use crate::key::ID_FIELD;
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{
     ContractFieldDeclaration, CrudAction, CustomOperationDeclaration,
-    CustomOperationResultDeclaration, DeleteMode, FieldText, IDEMPOTENCY_KEY_FIELD,
-    ModelDeclaration, OperationErrorDetailDeclaration, OperationVisibility, ResultClass,
-    TieBreakerDeclaration, canonical_operation_identity, custom_artifact_stem,
-    rust_type_identifier,
+    CustomOperationResultDeclaration, FieldText, IDEMPOTENCY_KEY_FIELD, ModelDeclaration,
+    OperationErrorDetailDeclaration, OperationVisibility, ResultClass, TieBreakerDeclaration,
+    canonical_operation_identity, custom_artifact_stem, rust_type_identifier,
 };
 use wamn_package::manifest::{
-    FieldReference, OperationErrorDetailKey, StaticSqlRelationDeclaration, TombstoneColumn,
-    authored_name,
+    FieldReference, OperationErrorDetailKey, StaticSqlRelationDeclaration, authored_name,
 };
 use wamn_package::manifest::{
     ManifestError as GenerateError, ManifestErrorType as GenerateErrorType,
@@ -709,11 +707,6 @@ fn describe_model_operation<'a>(
             false,
         ));
     }
-    let fields = table
-        .columns()
-        .iter()
-        .map(|column| column.name().to_owned())
-        .collect::<Vec<_>>();
     let lists = (action == CrudAction::Query).then(|| wamn_package::manifest::ListDeclaration {
         model: Some(model_name.clone()),
         key_field: vec!["id".to_owned()],
@@ -732,7 +725,28 @@ fn describe_model_operation<'a>(
         result: Some(operation.result),
         statements,
         lists,
-        relations: vec![generated_relation_access(model, action, facts, &fields)?],
+        relations: if let Some(authored) = &operation.authored_sql {
+            let sources = authored.variants.iter().map(|variant| {
+                super::AuthoredSql::new(&variant.path, &context.corpus.statements[&variant.path])
+            });
+            let derived = super::validation::derive_relation_access(
+                catalog,
+                manifest,
+                model_name.as_str(),
+                sources,
+            )?;
+            super::validation::relation_declarations(derived)?
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        } else {
+            vec![StaticSqlRelationDeclaration {
+                schema: model.schema.clone().into(),
+                table: model.table.clone().into(),
+                insert: action == CrudAction::Create,
+                constraints: Vec::new(),
+            }]
+        },
         idempotency_path: (action == CrudAction::Create)
             .then(|| IDEMPOTENCY_KEY_FIELD.parse())
             .transpose()?,
@@ -1285,98 +1299,4 @@ fn count_contract(limit: &wamn_package::manifest::CountLimitDeclaration) -> Coun
         limit: limit.clone(),
         invalid: Some("invalid_input".to_owned()),
     }
-}
-
-/// Relations and privileges required by one generated action.
-fn generated_relation_access(
-    model: &ModelDeclaration,
-    action: CrudAction,
-    facts: &ValidatedAction<'_>,
-    fields: &[String],
-) -> Result<StaticSqlRelationDeclaration<wamn_package::canonical_name::CanonicalName>, GenerateError>
-{
-    let mut access = StaticSqlRelationDeclaration {
-        schema: model.schema.clone().into(),
-        table: model.table.clone().into(),
-        select_fields: fields
-            .iter()
-            .map(|field| field.parse())
-            .collect::<Result<_, _>>()?,
-        insert_fields: Vec::new(),
-        update_fields: Vec::new(),
-        delete: false,
-        lock: false,
-        constraints: Vec::new(),
-    };
-    match action {
-        CrudAction::Get | CrudAction::Query => {}
-        CrudAction::Create => {
-            access.insert_fields = facts
-                .declaration
-                .writable_fields
-                .iter()
-                .map(|field| field.parse())
-                .collect::<Result<_, _>>()?;
-            access
-                .insert_fields
-                .push("id".parse().expect("fixed identifier"));
-            // The generated insert also writes the numbered and actor fields.
-            access.insert_fields.extend(
-                model
-                    .number_field()
-                    .map(|(field, _)| field)
-                    .into_iter()
-                    .chain(model.actor_fields())
-                    .map(str::parse)
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-        }
-        CrudAction::Update => {
-            access.update_fields = facts
-                .declaration
-                .writable_fields
-                .iter()
-                .map(|field| field.parse())
-                .collect::<Result<_, _>>()?;
-            access.update_fields.push(facts.revision()?.name().parse()?);
-            // The generated update also fills the updated_by actor field.
-            access
-                .update_fields
-                .extend(model.update_actor_field().map(str::parse).transpose()?);
-            access.lock = true;
-        }
-        // A hard delete removes the row, so the relation carries
-        // table-level DELETE. A tombstone delete is an UPDATE that sets
-        // the two reserved marker columns, which no caller writes, so
-        // the shape is column UPDATE on that pair and no DELETE.
-        CrudAction::Delete => match facts.delete_mode()? {
-            // Both delete statements open with the same locking read of
-            // the id and the revision, so both need the read and the
-            // lock that an update needs. `FOR UPDATE` is validated as the
-            // UPDATE privilege, which the revision column supplies for a
-            // hard delete and the marker pair supplies for a tombstone.
-            DeleteMode::Hard => {
-                access.update_fields.push(facts.revision()?.name().parse()?);
-                access.lock = true;
-                access.delete = true;
-            }
-            DeleteMode::Tombstone => {
-                access.update_fields.extend(
-                    TombstoneColumn::ALL
-                        .into_iter()
-                        .map(|column| column.as_str().parse().expect("fixed deletion column")),
-                );
-                access.lock = true;
-            }
-        },
-    }
-    for list in [
-        &mut access.select_fields,
-        &mut access.insert_fields,
-        &mut access.update_fields,
-    ] {
-        list.sort();
-        list.dedup();
-    }
-    Ok(access)
 }

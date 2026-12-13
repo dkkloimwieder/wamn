@@ -1,19 +1,11 @@
 //! PostgreSQL syntax facts used by the package compiler.
 
-use pg_query::protobuf::{ColumnRef, DeleteStmt, FuncCall, InsertStmt, SelectStmt, UpdateStmt};
+use pg_query::protobuf::FuncCall;
 use pg_query::{NodeEnum, NodeRef};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_package::manifest::{ManifestError, ManifestErrorType};
 use wamn_package::schema::FilterMatch;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RelationAccess {
-    pub select_fields: BTreeSet<String>,
-    pub insert_fields: BTreeSet<String>,
-    pub update_fields: BTreeSet<String>,
-    pub lock: bool,
-    pub delete: bool,
-}
 
 fn parse(sql: &[u8]) -> Result<pg_query::ParseResult, &'static str> {
     pg_query::parse(
@@ -33,8 +25,7 @@ fn strings(nodes: &[pg_query::protobuf::Node]) -> Vec<&str> {
         .collect()
 }
 
-// pg_query's convenience walk omits returning lists, VALUES and several
-// expression children. Include them so effect facts cover the whole statement.
+// Typed expressions for the CHECK and filter readers.
 pub(crate) fn nodes(parsed: &pg_query::ParseResult) -> Vec<NodeRef<'_>> {
     fn append<'a>(out: &mut Vec<NodeRef<'a>>, node: &'a pg_query::protobuf::Node) {
         if let Some(node) = &node.node {
@@ -182,268 +173,133 @@ pub fn contains_schema_qualified_reference(sql: &[u8], schema: &str) -> bool {
     })
 }
 
-/// Relation effects and named constraints from one parsed statement.
-#[derive(Debug)]
-pub struct StatementAnalysis {
-    pub access: BTreeMap<String, RelationAccess>,
-    pub deletes: BTreeSet<String>,
+#[derive(Debug, Default)]
+pub(crate) struct RelationAccess {
+    pub insert: bool,
     pub constraints: BTreeSet<String>,
 }
 
-pub fn analyze(
-    sql: &[u8],
-    relations: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<StatementAnalysis, ManifestError> {
-    let invalid = |detail| ManifestError::new(ManifestErrorType::InvalidOperation, detail);
-    let parsed = parse(sql).map_err(invalid)?;
-    for (table, _) in &parsed.tables {
-        if !parsed.cte_names.contains(table) && !relations.contains_key(table) {
-            return Err(ManifestError::for_object(
-                ManifestErrorType::UnknownRelation,
-                "SQL references an undeclared relation",
-                table.as_str(),
-            ));
-        }
-    }
-    let nodes = nodes(&parsed);
-    if nodes
-        .iter()
-        .any(|node| matches!(node, NodeRef::MergeStmt(_)))
-    {
-        return Err(invalid("MERGE effects are not supported"));
-    }
-    let deletes = nodes
-        .iter()
-        .filter_map(|node| match node {
-            NodeRef::DeleteStmt(statement) => statement
-                .relation
-                .as_ref()
-                .map(|relation| relation.relname.clone()),
-            _ => None,
-        })
-        .collect();
-    let constraints = nodes
-        .iter()
-        .filter_map(|node| match node {
-            NodeRef::InferClause(clause) if !clause.conname.is_empty() => {
-                Some(clause.conname.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    let access = relation_effects(&parsed, &nodes, relations).map_err(invalid)?;
-    Ok(StatementAnalysis {
-        access,
-        deletes,
-        constraints,
-    })
+#[derive(Debug, Default)]
+pub(crate) struct StatementAnalysis {
+    pub relations: BTreeMap<String, RelationAccess>,
+    qualified_relation: bool,
+    pub selects: usize,
+    pub grouped: bool,
+    pub window: bool,
 }
 
-fn relation_effects(
-    parsed: &pg_query::ParseResult,
-    nodes: &[NodeRef<'_>],
-    relations: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<BTreeMap<String, RelationAccess>, &'static str> {
-    let mut access = BTreeMap::<String, RelationAccess>::new();
-    for (table, _) in &parsed.tables {
-        if parsed.cte_names.contains(table) {
-            continue;
-        }
-        access.entry(table.clone()).or_default();
-    }
-    for node in nodes {
-        match node {
-            NodeRef::InsertStmt(statement) => insert_effects(statement, relations, &mut access)?,
-            NodeRef::UpdateStmt(statement) => update_effects(statement, relations, &mut access)?,
-            NodeRef::DeleteStmt(statement) => delete_effects(statement, relations, &mut access)?,
-            NodeRef::ColumnRef(column) => {
-                column_ref_effects(column, parsed, relations, &mut access)?;
-            }
-            NodeRef::SelectStmt(statement) if !statement.locking_clause.is_empty() => {
-                lock_effects(statement, &mut access);
-            }
-            _ => {}
-        }
-    }
-    Ok(access)
-}
-
-fn insert_effects(
-    statement: &InsertStmt,
-    relations: &BTreeMap<String, BTreeSet<String>>,
-    access: &mut BTreeMap<String, RelationAccess>,
-) -> Result<(), &'static str> {
-    let table = &statement
-        .relation
-        .as_ref()
-        .ok_or("INSERT has no target")?
-        .relname;
-    let fields = relations
-        .get(table)
-        .ok_or("INSERT references an undeclared relation")?;
-    let entry = access.entry(table.clone()).or_default();
-    if statement.cols.is_empty() {
-        entry.insert_fields.extend(fields.iter().cloned());
-    }
-    for column in &statement.cols {
-        if let Some(NodeEnum::ResTarget(target)) = &column.node {
-            if !fields.contains(&target.name) {
-                return Err("INSERT names an unknown column");
-            }
-            entry.insert_fields.insert(target.name.clone());
-        }
-    }
-    if let Some(conflict) = &statement.on_conflict_clause {
-        for target in &conflict.target_list {
-            if let Some(NodeEnum::ResTarget(target)) = &target.node {
-                entry.update_fields.insert(target.name.clone());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn update_effects(
-    statement: &UpdateStmt,
-    relations: &BTreeMap<String, BTreeSet<String>>,
-    access: &mut BTreeMap<String, RelationAccess>,
-) -> Result<(), &'static str> {
-    let table = &statement
-        .relation
-        .as_ref()
-        .ok_or("UPDATE has no target")?
-        .relname;
-    let fields = relations
-        .get(table)
-        .ok_or("UPDATE references an undeclared relation")?;
-    let entry = access.entry(table.clone()).or_default();
-    for column in &statement.target_list {
-        if let Some(NodeEnum::ResTarget(target)) = &column.node {
-            if !fields.contains(&target.name) {
-                return Err("UPDATE names an unknown column");
-            }
-            entry.update_fields.insert(target.name.clone());
-        }
-    }
-    Ok(())
-}
-
-fn delete_effects(
-    statement: &DeleteStmt,
-    relations: &BTreeMap<String, BTreeSet<String>>,
-    access: &mut BTreeMap<String, RelationAccess>,
-) -> Result<(), &'static str> {
-    let table = &statement
-        .relation
-        .as_ref()
-        .ok_or("DELETE has no target")?
-        .relname;
-    if !relations.contains_key(table) {
-        return Err("DELETE references an undeclared relation");
-    }
-    access.entry(table.clone()).or_default().delete = true;
-    Ok(())
-}
-
-fn column_ref_effects(
-    column: &ColumnRef,
-    parsed: &pg_query::ParseResult,
-    relations: &BTreeMap<String, BTreeSet<String>>,
-    access: &mut BTreeMap<String, RelationAccess>,
-) -> Result<(), &'static str> {
-    let resolve = |name: &str| {
-        parsed
-            .aliases
-            .get(name)
-            .filter(|table| relations.contains_key(*table))
-            .or_else(|| {
-                parsed
-                    .tables
-                    .iter()
-                    .any(|(table, _)| table == name)
-                    .then(|| relations.get_key_value(name).map(|(name, _)| name))
-                    .flatten()
-            })
-    };
-    let names = strings(&column.fields);
-    let star = column
-        .fields
-        .iter()
-        .any(|field| matches!(field.node, Some(NodeEnum::AStar(_))));
-    if let [qualifier, field] = names.as_slice() {
-        if let Some(table) = resolve(qualifier) {
-            if !relations[table].contains(*field) {
-                return Err("SQL names an unknown column");
-            }
-            access
-                .entry(table.clone())
-                .or_default()
-                .select_fields
-                .insert((*field).to_owned());
-        }
-    } else if let [field] = names.as_slice() {
-        if let Some(table) = resolve(field) {
-            access
-                .entry(table.clone())
-                .or_default()
-                .select_fields
-                .extend(relations[table].iter().cloned());
-        } else if !star {
-            for (table, entry) in &mut *access {
-                if relations[table].contains(*field) {
-                    entry.select_fields.insert((*field).to_owned());
+// pg_query's typed iterator skips some expression children. Walk the serialized
+// tree so that every clause, including RETURNING, has the same coverage.
+pub(crate) fn walk<'a, E>(
+    node: &'a Value,
+    in_returning: bool,
+    ctes: &mut Vec<&'a str>,
+    visit: &mut impl FnMut(&Value, bool, &[&str]) -> Result<(), E>,
+) -> Result<(), E> {
+    match node {
+        Value::Object(fields) => {
+            visit(node, in_returning, ctes)?;
+            let outer = ctes.len();
+            if let Some(items) = node.pointer("/with_clause/ctes").and_then(Value::as_array) {
+                let recursive = node["with_clause"]["recursive"] == true;
+                let name = |cte: &'a Value| cte["node"]["CommonTableExpr"]["ctename"].as_str();
+                // A recursive WITH exposes all names to each definition.
+                // Otherwise only earlier definitions are visible.
+                if recursive {
+                    ctes.extend(items.iter().filter_map(name));
+                }
+                for item in items {
+                    walk(item, in_returning, ctes, visit)?;
+                    if !recursive {
+                        ctes.extend(name(item));
+                    }
                 }
             }
+            for (key, child) in fields {
+                // FOR UPDATE OF names range aliases, not additional tables.
+                if key != "with_clause" && key != "locked_rels" {
+                    walk(
+                        child,
+                        in_returning || key == "returning_clause",
+                        ctes,
+                        visit,
+                    )?;
+                }
+            }
+            ctes.truncate(outer);
         }
-    }
-    if star {
-        for (table, entry) in &mut *access {
-            if names.is_empty() || names.first().and_then(|name| resolve(name)) == Some(table) {
-                entry.select_fields.extend(relations[table].iter().cloned());
+        Value::Array(items) => {
+            for child in items {
+                walk(child, in_returning, ctes, visit)?;
             }
         }
+        _ => {}
     }
     Ok(())
 }
 
-fn lock_effects(statement: &SelectStmt, access: &mut BTreeMap<String, RelationAccess>) {
-    let selected = statement
-        .from_clause
-        .iter()
-        .filter_map(|node| node.node.as_ref())
-        .flat_map(NodeEnum::nodes)
-        .filter_map(|(node, _, _, _)| match node {
-            NodeRef::RangeVar(relation) => Some(relation),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    for clause in &statement.locking_clause {
-        let Some(NodeEnum::LockingClause(clause)) = &clause.node else {
-            continue;
-        };
-        for relation in &selected {
-            let alias = relation
-                .alias
-                .as_ref()
-                .map_or(relation.relname.as_str(), |alias| alias.aliasname.as_str());
-            let locks = clause.locked_rels.is_empty() || clause.locked_rels.iter().any(|node| matches!(&node.node, Some(NodeEnum::RangeVar(target)) if target.relname == alias));
-            if locks && let Some(entry) = access.get_mut(&relation.relname) {
-                entry.lock = true;
+pub(crate) fn analyze(sql: &[u8]) -> Result<StatementAnalysis, ManifestError> {
+    let parsed = parse(sql)
+        .map_err(|detail| ManifestError::new(ManifestErrorType::InvalidOperation, detail))?;
+    let facts = analyze_parsed(&parsed)?;
+    // PostgreSQL can qualify tables in printed view definitions. Authored SQL
+    // must resolve them through the host search path.
+    if facts.qualified_relation {
+        return Err(ManifestError::new(
+            ManifestErrorType::SchemaQualifiedSql,
+            "authored tables must inherit the host search path",
+        ));
+    }
+    Ok(facts)
+}
+
+pub(crate) fn analyze_parsed(
+    parsed: &pg_query::ParseResult,
+) -> Result<StatementAnalysis, ManifestError> {
+    let invalid = |detail| ManifestError::new(ManifestErrorType::InvalidOperation, detail);
+    let tree = serde_json::to_value(&parsed.protobuf)
+        .map_err(|_| invalid("cannot read PostgreSQL parse tree"))?;
+    let mut facts = StatementAnalysis::default();
+    walk(&tree, false, &mut Vec::new(), &mut |node, _, ctes| {
+        if node.get("MergeStmt").is_some() {
+            return Err(invalid("MERGE effects are not supported"));
+        }
+        if node.get("from_clause").is_some() && node.get("group_clause").is_some() {
+            facts.selects += 1;
+            facts.grouped |= node["group_clause"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty());
+        }
+        facts.window |= node["window_clause"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+            || !node["over"].is_null();
+        if let Some(insert) = node.get("InsertStmt") {
+            let table = insert["relation"]["relname"]
+                .as_str()
+                .ok_or_else(|| invalid("INSERT has no target"))?;
+            let access = facts.relations.entry(table.to_owned()).or_default();
+            access.insert = true;
+            if let Some(name) = insert
+                .pointer("/on_conflict_clause/infer/conname")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                access.constraints.insert(name.to_owned());
             }
         }
-    }
-}
-
-pub(crate) fn is_grouped(node: &NodeRef<'_>) -> bool {
-    matches!(node, NodeRef::SelectStmt(statement) if !statement.group_clause.is_empty())
-}
-
-pub(crate) fn is_window(node: &NodeRef<'_>) -> bool {
-    match node {
-        NodeRef::SelectStmt(statement) => !statement.window_clause.is_empty(),
-        NodeRef::FuncCall(call) => call.over.is_some(),
-        _ => false,
-    }
+        for key in ["RangeVar", "relation"] {
+            let relation = &node[key];
+            if let Some(table) = relation["relname"].as_str()
+                && !(key == "RangeVar" && relation["schemaname"] == "" && ctes.contains(&table))
+            {
+                facts.qualified_relation |= relation["schemaname"] != "";
+                facts.relations.entry(table.to_owned()).or_default();
+            }
+        }
+        Ok(())
+    })?;
+    Ok(facts)
 }
 
 fn function_mode(call: &FuncCall) -> Option<FilterMatch> {
@@ -639,14 +495,72 @@ mod tests {
     }
 
     #[test]
+    fn relations_follow_query_scope_and_nested_expressions() {
+        for (sql, expected) in [
+            (
+                "SELECT (SELECT q.label FROM LATERAL (SELECT x.label) q, b x LIMIT 1) FROM a x",
+                &["a", "b"][..],
+            ),
+            (
+                "WITH q AS (SELECT x.label FROM a x) SELECT x.id FROM b x",
+                &["a", "b"],
+            ),
+            (
+                "UPDATE item SET label = 'x' RETURNING (WITH q AS (SELECT b.label FROM b) SELECT label FROM q)",
+                &["b", "item"],
+            ),
+            ("SELECT b.label FROM b TABLESAMPLE SYSTEM (1)", &["b"]),
+            (
+                "SELECT 1 AS old FROM a old UNION ALL SELECT 2 ORDER BY old",
+                &["a"],
+            ),
+            (
+                "UPDATE item SET label = 'x' RETURNING (SELECT b.label FROM b)",
+                &["b", "item"],
+            ),
+            (
+                "UPDATE item SET label = 'x' FROM a r RETURNING (SELECT r.label FROM b r)",
+                &["a", "b", "item"],
+            ),
+            ("WITH a AS (SELECT * FROM a) SELECT * FROM a", &["a"]),
+            ("SELECT * FROM a x FOR UPDATE OF x", &["a"]),
+            ("VALUES ((SELECT id FROM a))", &["a"]),
+            (
+                "SELECT count(*) FILTER (WHERE EXISTS (SELECT FROM b)) OVER (ORDER BY (SELECT id FROM a)) LIMIT (SELECT id FROM item)",
+                &["a", "b", "item"],
+            ),
+        ] {
+            let facts = analyze(sql.as_bytes()).unwrap();
+            assert!(
+                facts
+                    .relations
+                    .keys()
+                    .map(String::as_str)
+                    .eq(expected.iter().copied()),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn qualified_tables_cannot_become_local_dependencies() {
+        let error = analyze(b"SELECT id FROM platform.file").unwrap_err();
+        assert_eq!(error.error_type(), ManifestErrorType::SchemaQualifiedSql);
+    }
+
+    #[test]
+    fn a_nested_insert_owns_its_conflict_constraint() {
+        let facts = analyze(b"WITH added AS (INSERT INTO a SELECT * FROM b ON CONFLICT ON CONSTRAINT a_key DO NOTHING RETURNING id) SELECT * FROM added").unwrap();
+        assert!(facts.relations["a"].insert);
+        assert!(facts.relations["a"].constraints.contains("a_key"));
+        assert!(!facts.relations["b"].insert);
+    }
+
+    #[test]
     fn merge_refuses_until_every_branch_has_effect_facts() {
         assert!(
             analyze(
-                b"MERGE INTO item USING source ON item.id = source.id WHEN MATCHED THEN DELETE",
-                &BTreeMap::from([
-                    ("item".into(), BTreeSet::from(["id".into()])),
-                    ("source".into(), BTreeSet::from(["id".into()]))
-                ])
+                b"MERGE INTO item USING source ON item.id = source.id WHEN MATCHED THEN DELETE"
             )
             .is_err()
         );

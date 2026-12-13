@@ -128,7 +128,7 @@ The generator compares those choices with the schema and SQL. It does not replac
 | Input `item_semantics` and count-bound `invalid` | Fixed per-item outcomes and input refusal. Derive. |
 | Custom input and result types | Write the request and result in WIT. Use enums for closed value lists. Use named aliases for UUIDs, numeric values and timestamps. Keep field labels and other display settings in KCL, keyed by WIT field name. The input policy names the WIT idempotency and request correlation fields where the operation uses them. |
 | Custom errors | Write error cases and payloads in WIT. Keep constraint mappings and error display text in KCL. Each mapping or text entry names a WIT error. |
-| `relations[].schema`, `.table`, `.select_fields`, `.insert_fields`, `.update_fields`, `.delete`, `.lock` | SQL authority. The SQL owns what a statement reads, writes, locks and deletes, so generation derives each relation from the statements over the tables of the package's own schemas and writes it into the compiled manifest. The compiler describes the statement with SQLx and classifies its transaction needs. Derive. |
+| `relations[].schema`, `.table`, `.insert` | The compiler records each relation that the statements use. The Boolean `insert` indicates whether any statement inserts into that relation. |
 | `relations[].constraints` | The constraints a statement relies on: each one its SQL names in `ON CONFLICT ON CONSTRAINT`, and each one `constraint_errors` maps, on the reached relation that defines it. Derive. |
 | `statements` | Each entry names a statement, its fetch class and its ordered binds. The operation and statement names set the path, such as `query/widget/list/list.sql`. Commands and event handlers use `command/`. |
 | Statement type checks | Match each bind name to a WIT input field. SQLx checks its type. If the handler computes a bind with no matching input, SQLx gives its type and the bind must be non-null. SQLx describes result columns. If SQLx cannot tell whether a column is nullable, give it an alias such as `"total!"` or `"note?"`. Use real SQL casts to set result types. |
@@ -292,10 +292,9 @@ Neither column is writable, because the delete statement sets both.
 A hard delete of a row that another row still references refuses with `foreign_key_violation`, which names the inbound constraint.
 No application foreign key declares `ON DELETE CASCADE`.
 
-Authored command SQL can use `DELETE FROM` only on a model that declares `delete_mode: hard`.
-The operation declares `delete: true` on that relation and names the columns that `WHERE` and `RETURNING` read in `select_fields`.
-Generation derives these relation facts from the SQL once.
-Projections and history tables refuse delete access.
+The compiler trusts authored SQL. It warns when an operation references a reserved control table.
+The compiler does not apply the generated delete mode to authored SQL or restrict writes through views or to history tables.
+PostgreSQL rejects writes and row locks when a read operation runs in a read-only transaction.
 
 The compiler emits SQL and checks it against committed SQLx descriptions before it writes the bindings.
 A live refresh runs SQLx describe against the verification database and writes the evidence.
@@ -588,7 +587,7 @@ Generation refuses these declarations:
 - A pattern key that is not a field of the numbered model. The field cannot be `bytes` or `json`, and the `create` operation must write it.
 - A numbered key field, whether the client or the database supplies the id.
 - A counter with `per=` on the key field of its model.
-- A write that supplies a `number` or `actor` field, inherited or not, in a generated operation or in a custom operation statement.
+- A generated operation that lists a `number` or `actor` field as writable, including an inherited field.
 - In an overlay, a numbered field, an actor field or a pattern key that the relation owner does not own, and a declaration or sequence pattern that differs from the owner's.
 - A package with models that lists `local` in `targets`.
 
@@ -920,7 +919,7 @@ Package apply uses the installed helpers.
 
 Generation refuses these declarations:
 
-- A model table, an internal relation table or key, or a custom operation relation whose name ends with `_history`. A custom operation can read a history table, but it cannot declare an insert, an update, or a row lock on one.
+- A model table, internal relation table or internal relation key whose name ends with `_history`.
 - A logged relation whose longest derived history object name has 64 bytes or more. The longest name is `<relation>_history_transaction_id_not_null`, so the name of a logged relation has 31 bytes or fewer. The refusal names the relation.
 - A logged relation with no primary key. Each entry keys the row by its primary key columns.
 
