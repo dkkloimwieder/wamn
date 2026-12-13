@@ -32,17 +32,7 @@ This plan tracks the remaining work on cloud deployment, the inventory app, and 
 
 ## Order of work
 
-| Epic | Scope | Depends on | Host image rebuild |
-| --- | --- | --- | --- |
-| Stock operations app | Start with the P0 changes rename. Add text primary keys in the generator, then build the `wamn_inventory` package. The app restores a Data change journey. [App plan](inv-app.md) | None. | Yes for P0 (I). The host uses the `wamn-engine` request codec. |
-| 7 | Cloud and production: T6, T7, T8, the GKE cluster, and the remaining production work in T16. | A GKE cluster, created only with explicit authorization. | Mostly no (I). |
-| 8 and later | Workflow design, W1 to W13. Changes for insert-only models from each row's own transaction id, with no history table (transaction log sync). | Every epic above. | Yes. |
-
-- Each item is done when its own check, stated in its section, and its refusal tests pass.
-- Finish the cloud and production work before serving customers.
-- T14 and T15 are accepted risks. No epic builds anything for them.
-- Nothing in the workflow design is built before Epic 8.
-- The audit (wamn-cjmrb) closed in `47c4d5bf6`. No other epic blocks the inventory app from starting. Work starts with P0. [Inventory app, section 9.1](inv-app.md#91-platform-prerequisite-text-primary-keys)
+The order of work is in audit.md, section Plan of work.
 
 Every change records: the commit, the owner removed or moved, the interface exercised, the cases that ran, and any claim left untested. A deletion needs a clean build of the affected packages and the relevant existing checks, nothing more.
 
