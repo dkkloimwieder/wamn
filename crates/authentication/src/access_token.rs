@@ -250,24 +250,27 @@ impl AccessTokenVerifier {
         Ok(token)
     }
 
-    fn cached_key(&self, kid: &str) -> Option<Arc<FetchedKeys>> {
+    fn fresh_keys(&self) -> Option<Arc<FetchedKeys>> {
         self.keys
             .get(&())
-            .filter(|keys| Instant::now() < keys.fresh_until && keys.document.find(kid).is_some())
+            .filter(|keys| Instant::now() < keys.fresh_until)
     }
 
     async fn keys_for(&self, kid: &str) -> Result<Arc<FetchedKeys>, AccessTokenError> {
-        if let Some(keys) = self.cached_key(kid) {
+        let has_key = |keys: &Arc<FetchedKeys>| keys.document.find(kid).is_some();
+        if let Some(keys) = self.fresh_keys().filter(has_key) {
             return Ok(keys);
         }
         // Only one refresh runs at a time. Keep the attempt deadline even on failure.
         let mut last_fetch = self.last_fetch.lock().await;
-        if let Some(keys) = self.cached_key(kid) {
-            return Ok(keys);
-        }
         let started = Instant::now();
         if last_fetch.is_some_and(|last| started.duration_since(last) < FETCH_INTERVAL) {
-            return Err(AccessTokenErrorStage::KeyFetch.refusal("JWKS refresh is rate limited"));
+            return self.fresh_keys().ok_or_else(|| {
+                AccessTokenErrorStage::KeyFetch.refusal("JWKS refresh is rate limited")
+            });
+        }
+        if let Some(keys) = self.fresh_keys().filter(has_key) {
+            return Ok(keys);
         }
         *last_fetch = Some(started);
         let keys = Arc::new(self.source.fetch(started).await?);
@@ -613,6 +616,10 @@ mod tests {
         }
 
         *available.keys.lock().unwrap() = None;
+        tokio::time::advance(FETCH_INTERVAL / 2).await;
+        let (status, code) = reject(&authenticator, &unknown).await;
+        assert_eq!((status, code.as_str()), (401, "unauthorized"));
+
         tokio::time::advance(FETCH_INTERVAL).await;
         let (status, code) = reject(&authenticator, &unknown).await;
         assert_eq!(

@@ -1144,8 +1144,10 @@ A fetch permits five seconds and 65,536 response bytes.
 A stale set refuses authentication even for a previously known key.
 Final admission cannot extend freshness after slow permission reads.
 
-If a key fetch fails or the refresh limit blocks it, the application host answers 503 `authentication-unavailable` and logs a warning without the token.
-The host answers 401 `unauthorized` if it rejects a token, including when a newly fetched key set lacks the token's key ID.
+When the refresh limit blocks a fetch, the host uses fresh cached keys if available.
+If the limit blocks a fetch without fresh cached keys, the host answers 503 `authentication-unavailable`.
+A failed fetch also returns 503. In both cases, the host logs a warning without the token.
+The host answers 401 `unauthorized` if it rejects a token, including when a fresh key set lacks the token's key ID.
 
 On startup, identity creates the first key and active pointer for a new issuer in one transaction.
 Readiness requires that identity can read the public key set.
