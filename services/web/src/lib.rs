@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
+use hyper::header::{
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, LOCATION,
+};
 use hyper::service::service_fn;
 use hyper::{Method, Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -52,6 +54,8 @@ const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
 const PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+// The UI creates style elements and sets inline styles. Scripts load from the same origin.
+const PLATFORM_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'";
 
 mod browser_session;
 mod proxy_trace;
@@ -161,6 +165,7 @@ impl Web {
             ("index.html", false)
         };
         let config = file == "config.json";
+        let platform_page = row.release.platform_ui.is_some() && file.ends_with(".html");
         let file = if config {
             let target = if let Some(project) = &row.release.project {
                 let Some(client) = &row.release.client else {
@@ -220,7 +225,11 @@ impl Web {
             }
         };
         let length = file.bytes.len();
-        Ok(Response::builder()
+        let mut response = Response::builder();
+        if platform_page {
+            response = response.header(CONTENT_SECURITY_POLICY, PLATFORM_CSP);
+        }
+        Ok(response
             .header(CONTENT_TYPE, file.content_type)
             .header(CONTENT_LENGTH, length)
             .header(
@@ -936,6 +945,7 @@ mod tests {
         for path in ["/", "/orders/a%2Fb/edit"] {
             let response = web.answer(&row, path, &Method::GET, &domain).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key(CONTENT_SECURITY_POLICY));
             let bytes = body(response).await;
             let html = std::str::from_utf8(&bytes).unwrap();
             assert!(html.contains(r#"<base href="/shop/stock/"><script src="./assets/entry.js">"#));
@@ -1268,6 +1278,7 @@ mod tests {
             .answer(&row, "/config.json", &Method::GET, &domain)
             .await
             .unwrap();
+        assert!(!config.headers().contains_key(CONTENT_SECURITY_POLICY));
         let config: serde_json::Value = serde_json::from_slice(&body(config).await).unwrap();
         assert_eq!(config["org"], row.org.as_str());
         assert!(config.get("project").is_none());
@@ -1275,10 +1286,9 @@ mod tests {
         let new_root = web_root(&new).unwrap();
         assert_ne!(root, new_root);
         put(&store, &new_root, "index.html", "new platform").await;
-        assert_eq!(
-            body(web.answer(&new, "/", &Method::GET, &domain).await.unwrap()).await,
-            "new platform"
-        );
+        let page = web.answer(&new, "/", &Method::GET, &domain).await.unwrap();
+        assert_eq!(page.headers()[CONTENT_SECURITY_POLICY], PLATFORM_CSP);
+        assert_eq!(body(page).await, "new platform");
         for (path, status) in [
             ("/urn:wamn:org:acme/projects/shop/%65nvs", StatusCode::OK),
             ("/assets/missing.js", StatusCode::NOT_FOUND),
