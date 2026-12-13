@@ -66,7 +66,9 @@ Main is at `34cf410d9` (2026-12-13). Results are from the agent's report; the co
 
 **Built in A6 that was not in the plan.** The operator at 1.30.3 cannot manage a Publication object with an empty table list. WAMN therefore creates the empty publication itself, owned by the capture login, and the chart's Publication object appears with the first captured table (F, `ensure_publication`, `deploy/charts/project/templates/publication.yaml`). A deploy reads the published tables from the database.
 
-### B. Ready: correctness and security, ruled, nothing open
+### B. Done: correctness and security
+
+Group B is done at `d6b6392bc` (2026-12-13). The text and the spot checks below show the state before the build.
 
 Each entry is ruled, or needs no ruling, and has no open point. The finding text and the code location are in the slice tables and the decisions. A Rust change here is checked by build and `cargo test`. A browser or TypeScript change is checked by the scripts the package already has (`lint`, `test`, `build` in `apps/platform_ui/package.json`). Journeys run in the next authorized kind run.
 
@@ -83,6 +85,12 @@ Each entry is ruled, or needs no ruling, and has no open point. The finding text
 | Authority, carried in from T16 | Three entries are read first, then each is fixed, shown already fixed, or accepted by the owner: logins of an inactive org at the Pooler (`deploy/sql/system-pooler-auth.sql::lookup_login`); the worker's rights on org memberships (`deploy/sql/apply-grants.sql`, still granted, F); deactivation stops compute (owner ruling 2026-11-27); with it, the reader that keeps running after a plain delete (group A). Their old descriptions do not show a present fault (NV). |
 
 Spot checks on main, to show this group is still open: the wait is still called (F, `services/host/src/host.rs`, `WorkloadDrain::wait_for_operator_stops`). The `user.disable` route is still declared (F, `crates/routes/src/host_route.rs`). No `mgmt` origin, no `local_only` field and no `write_claim` name exist (F, searched `crates`, `services`, `deploy`). No chunk reload code and no SIGTERM handling in the identity service were found (I, by search). The other entries were not checked one by one for this section (NV).
+
+**Owner rulings and follow-up work (2026-12-13).**
+
+- The owner accepted the worker's `UPDATE (active)` grant for row locks on org memberships. See the [threat model](review-restructure.md#5-threat-model).
+- Inactive org logins at the Pooler need no separate change. Epic `wamn-s5pox` covers this entry. The org control pod stays.
+- Deactivation stops compute (`wamn-s5pox`). Env and org deactivation take hosts, workloads and CDC readers to zero. A plain project delete also stops the reader. Activation or a later apply resumes capture at the stored position. See [T16](review-restructure.md#t16-before-any-real-customer).
 
 ### C. Ruled, with a point the owner must settle before the build
 
