@@ -42,9 +42,6 @@ const SELECT_USER_BY_EMAIL_SQL: &str = "SELECT p.id, p.active, EXISTS (\
     SELECT 1 FROM identity.password_credential c WHERE c.principal_id = p.id) \
     FROM identity.principal p WHERE p.type = 'user' AND p.email = $1";
 const SELECT_PRINCIPAL_BY_ID_SQL: &str = "SELECT id FROM identity.principal WHERE id = $1";
-const DISABLE_PRINCIPAL_SQL: &str = "UPDATE identity.principal \
-    SET active = false \
-    WHERE id = $1";
 const ASSIGN_PROJECT_ROLE_SQL: &str = "INSERT INTO identity.project_role \
     (principal_id, org, project, role) VALUES ($1, $2, $3, $4) \
     ON CONFLICT DO NOTHING";
@@ -118,25 +115,6 @@ pub(crate) async fn resolve_principal(
         .as_ref()
         .map(decode_principal)
         .transpose()
-}
-
-/// Disable a principal. Repeated calls are idempotent and retain identity data.
-pub(crate) async fn disable_principal(
-    client: &mut sqlx::PgConnection,
-    id: &PrincipalId,
-) -> Result<(), IdentityError> {
-    let result = sqlx::query(DISABLE_PRINCIPAL_SQL)
-        .bind(Uuid::from(*id))
-        .execute(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?;
-    if result.rows_affected() == 0 {
-        return Err(IdentityError::new(
-            IdentityErrorType::NotFound,
-            "principal does not exist",
-        ));
-    }
-    Ok(())
 }
 
 async fn write_project_role(

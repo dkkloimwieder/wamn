@@ -236,6 +236,8 @@ impl RefusalSource {
     }
 }
 
+const USER_WRITE_INCOMPLETE_TEXT: &str =
+    "The membership changed. Retry the same request to finish updating the login and applications.";
 const APP_WRITE_INCOMPLETE_TEXT: &str =
     "The application rows stopped at this environment. The completed environments are done.";
 const ADMIN_FIXED_TEXT: &str =
@@ -693,20 +695,11 @@ host_routes! {
             TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
             TransactionInvariant("user_refused", Some(USER_REFUSED_TEXT)),
         ];
-    UserDisable(USER_DISABLE, OrgAdminGrantRequest, UserActivateResult):
-        Control, "user.disable", Command, "POST", OrgAdmin,
-        &[
-            MalformedInput("invalid_input", None),
-            PermissionDenied,
-            TransactionInvariant(
-                "user_in_another_org",
-                Some("The user has an active membership in another org."),
-            ),
-            TransactionInvariant("user_not_found", Some(ORG_USER_NOT_FOUND_TEXT)),
-        ];
     UserActivate(USER_ACTIVATE, OrgAdminGrantRequest, UserActivateResult):
         Control, "user.activate", Command, "POST", OrgAdmin,
         &[
+            TransactionInvariant("user_write_incomplete", Some(USER_WRITE_INCOMPLETE_TEXT)),
+            TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,
             TransactionInvariant("user_in_another_org", Some(USER_IN_ANOTHER_ORG_TEXT)),
@@ -715,6 +708,7 @@ host_routes! {
     UserDeactivate(USER_DEACTIVATE, OrgAdminGrantRequest, UserActivateResult):
         Control, "user.deactivate", Command, "POST", OrgAdmin,
         &[
+            TransactionInvariant("user_write_incomplete", Some(USER_WRITE_INCOMPLETE_TEXT)),
             TransactionInvariant("app_write_incomplete", Some(APP_WRITE_INCOMPLETE_TEXT)),
             MalformedInput("invalid_input", None),
             PermissionDenied,

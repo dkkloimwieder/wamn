@@ -9,9 +9,7 @@ use url::Url;
 use wamn_http_client::HttpResponse;
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::nats::{REFRESH_ACCOUNT_PATH, RefreshAccount};
-use wamn_identity_protocol::wire::{
-    IdentityRefusalCode, PrincipalRequest, RefusalBody, UserRequest, UserResponse,
-};
+use wamn_identity_protocol::wire::{PrincipalRequest, RefusalBody, UserRequest, UserResponse};
 
 use super::{IdentityHttp, TOKEN_PATH, endpoint_address, service_endpoint};
 
@@ -22,7 +20,7 @@ pub struct UserClient {
     http: IdentityHttp,
     create: Url,
     invite: Url,
-    disable: Url,
+    reconcile: Url,
     refresh_nats: Url,
 }
 
@@ -32,24 +30,13 @@ impl fmt::Debug for UserClient {
     }
 }
 
-/// The result of a request to disable a user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisableOutcome {
-    /// Identity disabled the principal or had already disabled it.
-    Disabled,
-    /// The principal is not a user of the control org.
-    UserNotFound,
-    /// Another org has an active membership for the user.
-    UserInAnotherOrg,
-}
-
 impl UserClient {
     /// Use the control service account token file and identity server CA.
     pub fn new(endpoint: &str, ca: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             create: service_endpoint(endpoint, "users")?,
             invite: service_endpoint(endpoint, "invitations")?,
-            disable: service_endpoint(endpoint, "users/disable")?,
+            reconcile: service_endpoint(endpoint, "users/disable")?,
             refresh_nats: service_endpoint(endpoint, REFRESH_ACCOUNT_PATH.trim_start_matches('/'))?,
             http: IdentityHttp::new(ca, Path::new(TOKEN_PATH))?,
         })
@@ -98,30 +85,24 @@ impl UserClient {
         Ok(())
     }
 
-    /// Disable a user's principal in identity.
-    pub async fn disable(&self, principal_id: &PrincipalId) -> anyhow::Result<DisableOutcome> {
+    /// Set the login from the user's committed memberships.
+    pub async fn reconcile_login(&self, principal_id: &PrincipalId) -> anyhow::Result<()> {
         let response = self
             .http
             .post(
-                &self.disable,
+                &self.reconcile,
                 encode(&PrincipalRequest {
                     principal_id: *principal_id,
                 })?,
             )
             .await?;
         let status = response.status();
-        let body = read_response(response, &self.disable).await?;
-        let refusal = serde_json::from_slice::<RefusalBody>(&body).ok();
-        match (status, refusal.map(|body| body.error)) {
-            (StatusCode::NO_CONTENT, _) => Ok(DisableOutcome::Disabled),
-            (StatusCode::NOT_FOUND, Some(IdentityRefusalCode::UserNotFound)) => {
-                Ok(DisableOutcome::UserNotFound)
-            }
-            (StatusCode::CONFLICT, Some(IdentityRefusalCode::UserInAnotherOrg)) => {
-                Ok(DisableOutcome::UserInAnotherOrg)
-            }
-            _ => anyhow::bail!("identity did not disable the user: {status}"),
-        }
+        read_response(response, &self.reconcile).await?;
+        anyhow::ensure!(
+            status == StatusCode::NO_CONTENT,
+            "identity did not reconcile the login: {status}"
+        );
+        Ok(())
     }
 }
 

@@ -277,12 +277,9 @@ Services retain their explicit application roles.
 
 Deactivation removes the user's system grants within that org and marks the org membership inactive.
 Projection disables the retained user row in each affected project environment and removes its application roles.
-The global principal and access in other orgs stay.
-Reactivation restores the org membership and no removed grants.
-
-Disabling a user clears the global principal’s active flag and revokes password logins.
-Control refuses if another org has an active membership for the user.
-Project databases keep their user rows. Control's maintenance loop projects the disabled authority into them.
+After the membership commits, identity turns off the login and revokes password logins if no active membership remains.
+Reactivation restores the org membership and enables sign-in. It restores no grants or revoked logins.
+Control calls identity first, then attempts to update the project copies even if identity fails. Retry the same request if either step fails.
 Already issued access tokens have a 900-second lifetime. The disabled user cannot renew.
 
 Identity records password, invitation, session and NATS credential decisions in `identity.authentication_event` in the system database.

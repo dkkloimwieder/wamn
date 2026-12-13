@@ -150,9 +150,8 @@ Native file upload uses `POST /api/<app>/files` with a byte stream and requires 
 | `wamn-control:user/access@0.10.0` | Takes `principal_id`. Returns the user and their access in the projects that the caller can administer. |
 | `wamn-control:user/create@0.10.0` | Takes `email` and `display_name`. Creates or reuses a user and activates its org membership without sending mail. Answers `principal_id` and `enrolled`. |
 | `wamn-control:user/invite@0.10.0` | Takes `email`, `display_name` and the optional `org_admin`, `project_admins` and `memberships` (`project`, `env`). Answers `principal_id`, `enrolled` and `invited`. |
-| `wamn-control:user/disable@0.10.0` | Takes `principal_id` and disables the principal. Answers `principal_id` and `status: disabled`. Refuses with `user_in_another_org` if another org has an active membership for the user. |
-| `wamn-control:user/activate@0.10.0` | Takes `principal_id` and makes the org membership active. It restores no access. |
-| `wamn-control:user/deactivate@0.10.0` | Takes `principal_id`, removes the member's environment memberships, project roles and org roles in the org, then makes the membership inactive. |
+| `wamn-control:user/activate@0.10.0` | Takes `principal_id` and reactivates the existing membership and enables sign-in. It restores no grants or revoked logins. |
+| `wamn-control:user/deactivate@0.10.0` | Takes `principal_id`, removes the member's environment memberships, project roles and org roles in the org, then makes the membership inactive. Identity turns off the login if no active membership remains. |
 | `wamn-control:project/list@0.10.0` | Lists the org's projects as `{name, active}`. `active` is a boolean. |
 | `wamn-control:org-admin/grant@0.10.0` | Takes `principal_id` of an active member and writes only the explicit `org-admin` grant. Authorization derives access below it. |
 | `wamn-control:org-admin/revoke@0.10.0` | Takes `principal_id` and removes only `org-admin`. Other explicit grants stay. |
@@ -254,7 +253,10 @@ Control calls identity over HTTPS with a projected service account token for the
 `user.create` and `user.invite` call `POST /users` before writing the membership.
 `user.invite` also writes the requested grants. Control calls `POST /invitations` only when the user has no password.
 Control checks contact details before it calls identity. It answers `user_refused` when identity refuses the user.
-`user.disable` calls `POST /users/disable`. It makes no writes to project databases.
+After the membership commits, `user.activate` and `user.deactivate` call `POST /users/disable` before they update project copies.
+Control attempts the project writes even if identity fails. An environment failure takes precedence and returns `app_write_incomplete`.
+Otherwise, a failure in identity or project preparation returns `user_write_incomplete`.
+Retry the same request to repeat both steps even when the membership already has the requested state.
 The control set also serves `app.deploy`, `app.rollback`, `app.stop`, `schema.diff`, `schema.apply`, `schema.reset`, and `operation.status`.
 Each route requires `ProjectAdmin` authority for `project` in the host's organization.
 The request names `project` and `env`.
@@ -1056,9 +1058,10 @@ It creates the user of the email as `wamn:provisioning`, or reuses the user that
 The email folds to lower case and is also the subject. `enrolled` is true when the user has a password.
 An email that the identity rules refuse answers 400 with the reason, and a disabled user answers 409.
 
-`POST /users/disable` accepts `principal_id`. Identity checks the user's memberships in one database transaction.
-The route returns 404 if the user does not belong to the control org. It returns 409 if another org has an active membership.
-The route returns 204 after it disables the principal. A disabled principal cannot renew a login.
+`POST /users/disable` accepts `principal_id`. Identity locks the principal before it reads committed memberships.
+The route returns 404 if the user does not belong to the control org.
+Identity enables sign-in if any membership is active. Otherwise it disables the principal and revokes password logins.
+The route returns 204 after commit. A reactivated user must sign in again.
 
 `POST /password/enroll` accepts `principal_id`, `invitation`, and `password`.
 `POST /password/session` accepts `email`, `password`, and `aud`, set to `urn:wamn:org:<org>`.

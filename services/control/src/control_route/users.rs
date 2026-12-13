@@ -7,18 +7,16 @@ use wamn_app::native_routes::parse_route;
 use wamn_authentication::identity_error::IdentityRefusal;
 use wamn_identity::identity::org::{invite_member, org_users_page};
 use wamn_identity::principal::require_user_contact;
-use wamn_identity_client::users::{DisableOutcome, UserClient, UserRefused};
+use wamn_identity_client::users::{UserClient, UserRefused};
 use wamn_identity_protocol::records::{MemberGrants, OrgUser};
 use wamn_identity_protocol::{PrincipalId, wire::UserResponse};
 use wamn_routes::host_wire::DeclaredRefusal;
 use wamn_routes::host_wire::{
-    UserAccessResult, UserActivateResult, UserCreateResult, UserInviteResult, UserListResultUser,
+    UserAccessResult, UserCreateResult, UserInviteResult, UserListResultUser,
 };
 use wamn_routes::{HostAttachment, host_operations as routes};
 
-use super::{
-    ControlRoutes, Refusal, decode_route, identity_refusal, parse_principal, user_access_page,
-};
+use super::{ControlRoutes, Refusal, decode_route, identity_refusal, user_access_page};
 
 impl ControlRoutes<'_> {
     pub(super) async fn user_access(
@@ -96,25 +94,6 @@ impl ControlRoutes<'_> {
             .map_err(anyhow::Error::from)?)
     }
 
-    pub(super) async fn disable_user(&self, payload: &Value) -> Result<Value, Refusal> {
-        let request = parse_route(&routes::USER_DISABLE, payload)?;
-        let principal = parse_principal(&request.principal_id)?;
-        let field = json!("principal_id");
-        let error = match self.identity.disable(&principal).await? {
-            DisableOutcome::Disabled => {
-                return Ok(routes::USER_DISABLE
-                    .answer(UserActivateResult {
-                        principal_id: principal.to_string(),
-                        status: "disabled".into(),
-                    })
-                    .map_err(anyhow::Error::from)?);
-            }
-            DisableOutcome::UserNotFound => DeclaredRefusal::UserNotFound { field },
-            DisableOutcome::UserInAnotherOrg => DeclaredRefusal::UserInAnotherOrg { field },
-        };
-        Err(error.into())
-    }
-
     async fn write_user_membership(
         &self,
         writer: &mut PgConnection,
@@ -135,7 +114,7 @@ impl ControlRoutes<'_> {
                     identity_refusal(error)
                 }
             })?;
-        // Activation holds the principal lock. Refuse if disable won the race
+        // Activation holds the principal lock. Refuse if deactivation won the race
         // between identity's successful response and this membership write.
         let active = crate::control_sql::principal_active(&mut transaction, user)
             .await

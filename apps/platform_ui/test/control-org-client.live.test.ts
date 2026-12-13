@@ -65,9 +65,8 @@ describe.skipIf(baseUrl === undefined)("control requests for org and project rou
     }
     {
       const observed = await user.activate(transport, [{ principal_id: annId }]);
-      expect(observed).toHaveProperty(["status"], "completed");
-      expect(observed).toHaveProperty(["value", "principal_id"], annId);
-      expect(observed).toHaveProperty(["value", "status"], "active");
+      expect(observed).toHaveProperty(["status"], "refused");
+      expect(observed).toHaveProperty(["code"], "user_write_incomplete");
     }
     {
       const observed = await user.activate(transport, [{ principal_id: danId }]);

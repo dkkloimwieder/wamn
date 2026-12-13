@@ -301,12 +301,9 @@ pub async fn invite_member(
     Ok(())
 }
 
-/// Disable a user of this org if no other org has an active membership.
-///
-/// The issuer calls this within a read-committed write transaction. The
-/// principal lock orders the membership check against concurrent activations
-/// and the status change against renewal.
-pub async fn disable_user(
+/// Read committed memberships in a separate statement after taking the
+/// principal lock so a delayed request sees any intervening activation.
+pub async fn reconcile_login(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal: &PrincipalId,
     org: &wamn_registry::OrgId,
@@ -318,10 +315,10 @@ pub async fn disable_user(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| database_error(&error))?;
-    let (member, active_elsewhere): (bool, bool) = sqlx::query_as(
+    let (member, active): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT FROM identity.org_membership WHERE principal_id = $1 AND org = $2),
                 EXISTS (SELECT FROM identity.org_membership
-                        WHERE principal_id = $1 AND org <> $2 AND active)",
+                        WHERE principal_id = $1 AND active)",
     )
     .bind(Uuid::from(*principal))
     .bind(org.as_str())
@@ -335,14 +332,12 @@ pub async fn disable_user(
             "the org has no such user",
         ));
     }
-    if active_elsewhere {
-        return Err(IdentityError::refused(
-            IdentityErrorType::Conflict,
-            IdentityRefusal::UserInAnotherOrg,
-            "the user has an active membership in another org",
-        ));
-    }
-    super::disable_principal(tx, principal).await?;
+    sqlx::query("UPDATE identity.principal SET active = $2 WHERE id = $1 AND active <> $2")
+        .bind(Uuid::from(*principal))
+        .bind(active)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| database_error(&error))?;
     Ok(())
 }
 

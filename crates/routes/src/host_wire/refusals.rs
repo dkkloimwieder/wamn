@@ -128,6 +128,7 @@ pub enum DeclaredRefusal {
     UserNotFound {
         field: Value,
     },
+    UserWriteIncomplete {},
     UserRefused {
         field: Value,
     },

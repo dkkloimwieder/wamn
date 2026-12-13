@@ -85,8 +85,6 @@ pub struct UserResponse {
 pub enum IdentityRefusalCode {
     #[serde(rename = "user_not_found")]
     UserNotFound,
-    #[serde(rename = "user_in_another_org")]
-    UserInAnotherOrg,
     #[serde(rename = "nats_limits_conflict")]
     NatsLimitsConflict,
 }

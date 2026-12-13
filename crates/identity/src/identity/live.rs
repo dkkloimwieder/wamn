@@ -1,13 +1,13 @@
 //! Real-PostgreSQL test for the platform identity core.
 
-use sqlx::Row as _;
+use sqlx::{Connection as _, Row as _};
 
 use wamn_authentication::identity_error::IdentityErrorType;
 use wamn_identity_protocol::PrincipalId;
 use wamn_principal::PlatformComponent;
 
 use super::{
-    create_or_reuse_user, disable_principal, grant_project_env_membership, org, resolve_principal,
+    create_or_reuse_user, grant_project_env_membership, org, resolve_principal,
     revoke_project_env_membership,
 };
 use wamn_test_infrastructure::identity as common;
@@ -78,9 +78,14 @@ async fn platform_identity_round_trip_on_postgres() {
     project_env_membership_round_trip(&mut client, &user).await;
     project_delete_refuses_when_referenced(&mut client, "inventory").await;
 
-    disable_principal(&mut client, &user)
+    let mut tx = client.begin().await.unwrap();
+    org::deactivate_org_membership(&mut tx, &user, &org)
         .await
-        .expect("disable user");
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = client.begin().await.unwrap();
+    org::reconcile_login(&mut tx, &user, &org).await.unwrap();
+    tx.commit().await.unwrap();
     let active: bool = sqlx::query_scalar("SELECT active FROM identity.principal WHERE id = $1")
         .bind(sqlx::types::Uuid::from(user))
         .fetch_one(&mut client)

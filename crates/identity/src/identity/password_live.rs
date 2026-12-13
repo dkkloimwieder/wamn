@@ -3,7 +3,7 @@
 use crate::identity::password::{
     authenticate_password_with_event, establish_password, issue_invitation,
 };
-use crate::identity::{create_or_reuse_user, disable_principal};
+use crate::identity::{create_or_reuse_user, org};
 use crate::password::{
     INVITATION_PURPOSE, Password, PasswordErrorType, RESET_PURPOSE, RefusalCause, password_work,
 };
@@ -141,17 +141,14 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         INSERT INTO registry.project (org, id) VALUES ('password-test', 'widgets');
         SELECT registry.provision_env('password-test','dev');
         INSERT INTO registry.project_env (org,project,env,instance_suffix) VALUES ('password-test','widgets','dev','a1b2c3d4')").execute(&mut client).await.map(drop).unwrap();
-    crate::identity::org::activate_org_membership(
-        &mut client,
-        &user,
-        &"password-test".parse().unwrap(),
-    )
-    .await
-    .unwrap();
+    let org = "password-test".parse().unwrap();
+    org::activate_org_membership(&mut client, &user, &org)
+        .await
+        .unwrap();
     crate::identity::grant_project_env_membership(
         &mut client,
         &user,
-        &"password-test".parse().unwrap(),
+        &org,
         &"widgets".parse().unwrap(),
         &"dev".parse().unwrap(),
     )
@@ -315,7 +312,14 @@ async fn enrollment_preserves_identity_and_pat_and_consumes_all_invitations() {
         |r| r.get::<&str, _>(0).parse::<wamn_digest::Digest>().unwrap()
             == wamn_digest::bytes_sha256(first.secret().as_bytes())
     ));
-    disable_principal(&mut client, &user).await.unwrap();
+    let mut tx = client.begin().await.unwrap();
+    org::deactivate_org_membership(&mut tx, &user, &org)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = client.begin().await.unwrap();
+    org::reconcile_login(&mut tx, &user, &org).await.unwrap();
+    tx.commit().await.unwrap();
     assert!(
         authenticate_password_with_event(
             &mut client,

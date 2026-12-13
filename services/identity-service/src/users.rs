@@ -229,7 +229,7 @@ async fn handle(
         .await;
     }
 
-    disable(&mut db.client, &org, &request.principal_id).await
+    reconcile_login(&mut db.client, &org, &request.principal_id).await
 }
 
 async fn finish_nats(
@@ -264,28 +264,26 @@ async fn json_body(headers: &hyper::HeaderMap, body: Incoming) -> Option<Bytes> 
     Some(Limited::new(body, 8192).collect().await.ok()?.to_bytes())
 }
 
-async fn disable(
+async fn reconcile_login(
     client: &mut Client,
     org: &OrgId,
     principal: &PrincipalId,
 ) -> Response<Full<Bytes>> {
     let Ok(mut tx) = begin_user_write(client).await else {
-        tracing::warn!("begin user disable failed");
+        tracing::warn!("begin login reconciliation failed");
         return unavailable();
     };
-    if let Err(error) = wamn_identity::identity::org::disable_user(&mut tx, principal, org).await {
+    if let Err(error) = wamn_identity::identity::org::reconcile_login(&mut tx, principal, org).await
+    {
         return match error.refusal() {
             Some(IdentityRefusal::UserNotFound) => {
                 refusal_response(StatusCode::NOT_FOUND, IdentityRefusalCode::UserNotFound)
             }
-            Some(IdentityRefusal::UserInAnotherOrg) => {
-                refusal_response(StatusCode::CONFLICT, IdentityRefusalCode::UserInAnotherOrg)
-            }
-            _ => unavailable!("disable identity user failed"),
+            _ => unavailable!("login reconciliation failed"),
         };
     }
     if tx.commit().await.is_err() {
-        tracing::warn!("commit user disable failed");
+        tracing::warn!("commit login reconciliation failed");
         return unavailable();
     }
     response(StatusCode::NO_CONTENT, "application/json", Vec::new())

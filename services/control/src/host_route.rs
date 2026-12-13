@@ -209,7 +209,6 @@ impl HostRouteDelivery {
             | HostOperation::UserAccess
             | HostOperation::UserCreate
             | HostOperation::UserInvite
-            | HostOperation::UserDisable
             | HostOperation::UserActivate
             | HostOperation::UserDeactivate
             | HostOperation::ProjectList

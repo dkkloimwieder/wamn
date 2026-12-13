@@ -174,7 +174,7 @@ pub(crate) fn operation_refusal(error: anyhow::Error) -> Refusal {
 }
 
 enum Projection<'a> {
-    None,
+    Membership,
     Org,
     Project(&'a ProjectId),
     Env(&'a ProjectId, &'a EnvName),
@@ -460,7 +460,6 @@ impl ControlRoutes<'_> {
             }
             HostOperation::UserCreate => self.create_user(attachment, caller, &payload).await,
             HostOperation::UserInvite => self.invite(attachment, caller, &payload).await,
-            HostOperation::UserDisable => self.disable_user(&payload).await,
             HostOperation::UserActivate => {
                 let request = parse_route(&routes::USER_ACTIVATE, &payload)?;
                 let principal = parse_principal(&request.principal_id)?;
@@ -469,7 +468,7 @@ impl ControlRoutes<'_> {
                     caller,
                     &principal,
                     None,
-                    Projection::None,
+                    Projection::Membership,
                     async |connection| {
                         reactivate_org_membership(connection, &principal, self.org).await
                     },
@@ -490,7 +489,7 @@ impl ControlRoutes<'_> {
                     caller,
                     &principal,
                     None,
-                    Projection::Org,
+                    Projection::Membership,
                     async |connection| {
                         deactivate_org_membership(connection, &principal, self.org).await
                     },
@@ -1035,14 +1034,42 @@ impl ControlRoutes<'_> {
             transaction.commit().await.map_err(anyhow::Error::from)?;
         }
 
+        let incomplete_write = |error| match &error {
+            Refusal::Declared(body)
+                if matches!(**body, DeclaredRefusal::AppWriteIncomplete { .. }) =>
+            {
+                error
+            }
+            _ if matches!(projection, Projection::Membership) => {
+                DeclaredRefusal::UserWriteIncomplete {}.into()
+            }
+            _ => error,
+        };
+        let login = if matches!(projection, Projection::Membership) {
+            self.identity
+                .reconcile_login(principal)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = format!("{error:#}"), "login reconciliation failed");
+                    DeclaredRefusal::UserWriteIncomplete {}.into()
+                })
+        } else {
+            Ok(())
+        };
         let project_envs = match projection {
-            Projection::None => return Ok(()),
-            Projection::Org => self.project_envs(caller, None).await?,
+            Projection::Membership | Projection::Org => {
+                self.project_envs(caller, None).await.map_err(|error| {
+                    tracing::warn!(?error, "listing project environments failed");
+                    incomplete_write(error)
+                })?
+            }
             Projection::Project(project) => self.project_envs(caller, Some(project)).await?,
             Projection::Env(project, env) => vec![(project.clone(), env.clone())],
         };
         self.write_apps(attachment, caller, principal, &project_envs)
             .await
+            .map_err(incomplete_write)
+            .and(login)
     }
 
     /// Every current environment of the selected target.

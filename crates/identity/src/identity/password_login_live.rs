@@ -1,8 +1,8 @@
 //! Renewal storage, revocation races and the targeted issuer on real PostgreSQL.
 
 use crate::authentication_event::{ClientAddress, Event, EventType, Outcome};
+use crate::identity::create_or_reuse_user;
 use crate::identity::password_login as login;
-use crate::identity::{create_or_reuse_user, disable_principal};
 use crate::password_login::Renewal;
 use sqlx::PgConnection as Client;
 use sqlx::{Connection as _, Row as _};
@@ -462,15 +462,99 @@ async fn concurrent_renewals_share_first_use_and_logout_revokes_the_login() {
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn disable_waits_for_issuance_and_reenable_cannot_restore_a_family() {
-    let postgres = wamn_test_infrastructure::containers::start_postgres()
+async fn login_follows_committed_memberships_even_on_a_late_retry() {
+    use crate::identity::{issuer::begin_user_write, org};
+
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let db =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
+    let mut owner = connect(db.as_str(), "wamn_system").await;
+    let mut issuer = connect(db.as_str(), "wamn_identity_issuer").await;
+    let mut reader = connect(db.as_str(), "wamn_system_reader").await;
+    let principal = user(&mut owner).await;
+    let demo = "demo".parse().unwrap();
+    let other = "other".parse().unwrap();
+    let actor = common::platform_principal_id(
+        &mut owner,
+        &wamn_principal::PlatformComponent::Provisioning.principal_name(),
+    )
+    .await
+    .unwrap();
+    let mut setup = common::transaction(&mut owner, &actor, "wamn:provisioning")
         .await
         .unwrap();
-    let db = common::system(&postgres).await;
+    sqlx::query("INSERT INTO registry.org (id) VALUES ('demo'), ('other')")
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    for org in [&demo, &other] {
+        org::activate_org_membership(&mut setup, &principal, org)
+            .await
+            .unwrap();
+    }
+    setup.commit().await.unwrap();
+
+    for (target, activate, expected) in [
+        (&demo, false, true),
+        (&other, false, false),
+        (&other, true, true),
+    ] {
+        let mut tx = common::transaction(&mut owner, &actor, "wamn:provisioning")
+            .await
+            .unwrap();
+        if activate {
+            org::reactivate_org_membership(&mut tx, &principal, target)
+                .await
+                .unwrap();
+        } else {
+            org::deactivate_org_membership(&mut tx, &principal, target)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        // A retry from the first org must also see changes in the other org.
+        let mut tx = begin_user_write(&mut issuer).await.unwrap();
+        org::reconcile_login(&mut tx, &principal, &demo)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let active: bool =
+            sqlx::query_scalar("SELECT active FROM identity.principal WHERE id = $1")
+                .bind(sqlx::types::Uuid::from(principal))
+                .fetch_one(&mut reader)
+                .await
+                .unwrap();
+        assert_eq!(active, expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn disable_waits_for_issuance_and_reenable_cannot_restore_a_family() {
+    use crate::identity::{issuer::begin_user_write, org};
+
+    let system = wamn_test_infrastructure::database::system().await.unwrap();
+    let db =
+        wamn_test_infrastructure::database::database_admin_url(&system.postgres, &system.database)
+            .unwrap();
     let mut first = connect(db.as_str(), "wamn_system").await;
-    let mut second = connect(db.as_str(), "wamn_system").await;
+    let mut second = connect(db.as_str(), "wamn_identity_issuer").await;
     let mut observer = connect(db.as_str(), "wamn_system").await;
     let user = user(&mut first).await;
+    let demo = "demo".parse().unwrap();
+    let mut setup = first.begin().await.unwrap();
+    sqlx::query("INSERT INTO registry.org (id) VALUES ('demo')")
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    org::activate_org_membership(&mut setup, &user, &demo)
+        .await
+        .unwrap();
+    org::deactivate_org_membership(&mut setup, &user, &demo)
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
     let pid: i32 = sqlx::query("SELECT pg_backend_pid()")
         .fetch_one(&mut second)
         .await
@@ -483,18 +567,25 @@ async fn disable_waits_for_issuance_and_reenable_cannot_restore_a_family() {
         .unwrap();
     let principal = user;
     let racing = tokio::spawn(async move {
-        disable_principal(&mut second, &principal).await.unwrap();
+        let mut tx = begin_user_write(&mut second).await.unwrap();
+        org::reconcile_login(&mut tx, &principal, &demo)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        (second, demo)
     });
     wait_blocked(&mut observer, pid).await;
     tx.commit().await.unwrap();
-    racing.await.unwrap();
+    let (mut second, demo) = racing.await.unwrap();
     assert!(rotate(&mut first, &user, issued.secret()).await.is_none());
-    sqlx::query("UPDATE identity.principal SET active=true WHERE id=$1::text::uuid")
-        .bind(user.to_string().as_str())
-        .execute(&mut first)
+    let mut tx = first.begin().await.unwrap();
+    org::reactivate_org_membership(&mut tx, &user, &demo)
         .await
-        .map(|result| result.rows_affected())
         .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = begin_user_write(&mut second).await.unwrap();
+    org::reconcile_login(&mut tx, &user, &demo).await.unwrap();
+    tx.commit().await.unwrap();
     assert!(rotate(&mut first, &user, issued.secret()).await.is_none());
     let fresh = create(&mut first, &user).await;
     let mut tx = first.begin().await.unwrap();
