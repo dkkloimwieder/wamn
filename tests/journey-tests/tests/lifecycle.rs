@@ -783,6 +783,7 @@ common::journey! {
             bearer,
             client: app.routes.client.clone(),
         };
+        require_version(&routes, &widget, Version::One).await?;
         within(
             OBSERVE_DEADLINE,
             "observe a CDC publication after reinstall",
@@ -826,7 +827,7 @@ async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<(
     .await?;
 
     let (_forward, mut messages) = capture_messages(env).await?;
-    let widget = create_widget(routes).await?;
+    let widget = create_widget_with_code(routes, "priority").await?;
     while let Some(message) = messages.next().await {
         let SourceEvent::Cdc(event) = SourceEvent::decode(&message?.payload)?;
         if event.op == Op::Insert
@@ -986,11 +987,15 @@ common::journey! {
 }
 
 async fn create_widget(routes: &Routes) -> anyhow::Result<String> {
+    create_widget_with_code(routes, "standard").await
+}
+
+async fn create_widget_with_code(routes: &Routes, code: &str) -> anyhow::Result<String> {
     let id = uuid::Uuid::now_v7().to_string();
     let created = within(
         CALL_DEADLINE,
         "create the fixture widget",
-        routes.create(&id, &id, &id, "standard"),
+        routes.create(&id, &id, &id, code),
     )
     .await?;
     ensure!(
