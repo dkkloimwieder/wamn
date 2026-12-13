@@ -141,7 +141,7 @@ Use the pod name as the runtime ID. Identity checks the pod-bound token and host
 The default environment host data user cannot publish. Create the environment account at environment apply. Org creation makes no NATS calls.
 Keep environment limits in the system database and set the JetStream store size in bytes. Reserve storage in a short SQL-only transaction. Refuse reservations beyond capacity and shrinks below current use. Identity retries unpublished revisions. Leave the environment account JWT `data` limit at `-1`. [Events](architecture/platform-services.md#events) details the account limits and defaults.
 Identity checks environment limits for changes every 30 seconds. Revocation entries never clear (`wamn-der5n.1`). The stream administration and recovery Jobs make their keys in memory and receive JWTs that expire with the Job.
-`project_env.deactivate` revokes the deployment's NATS users by public key. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment and blocks new credentials. It keeps the namespace, account, and streams.
+`project_env.deactivate` revokes project NATS users except the retained reader. Data deletion also revokes the reader. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment and blocks new credentials. It keeps the namespace, account, and streams.
 Each CDC reader has an environment user that can publish its project events and receive its own replies. Recovery users cannot publish or subscribe to any NATS subject. Narrow workload grants to the project's stream and subjects. The project chart supplies the publication and reader when deployed models need capture. Pause the reader while a capture gap is open. Use operation Jobs for recovery and close. The capture format and oversize contract are in [Events](architecture/platform-services.md#events). The replication dependency is pinned as described in [Native alignment](architecture/native-alignment.md#postgresql-replication-dependency).
 
 ## Deployment and configuration
@@ -190,7 +190,10 @@ Environment apply removes unlisted application releases by their labels and keep
 Both `wamn env apply` and `env.refresh` apply the PostgreSQL image from the environment's `wamn-platform` ConfigMap.
 `wamn env create` and `wamn platform rollout` use `env.refresh` for this update.
 Use `initdb` to initialize the project Cluster. When backup is enabled, the chart creates its ObjectStore and ScheduledBackup.
-By default, `project_env.deactivate` keeps the Cluster, ObjectStore, and policy for the CloudNativePG operator. It keeps no client policy. The next environment apply starts a new database generation. To remove retained data and policy for one project deployment, use `wamn env deactivate-project ORG/ENV/PROJECT --data`. If you run that command after reapplying the environment, it also deletes the new, active database generation.
+By default, `project_env.deactivate` keeps the Cluster, ObjectStore, reader, stream, publication and replication slot.
+It removes application access and retains access for the reader, worker and CloudNativePG operator.
+The next environment apply reuses the database.
+To remove project data and capture, use `wamn env deactivate-project ORG/ENV/PROJECT --data`.
 
 Restore a backup into a separate recovery Cluster. If the live Cluster still exists, copy the recovered rows into the live database at its existing endpoint. After total loss, create a new generation and load the recovered data at its new endpoint. [Backup and recovery](operations/backup-and-recovery.md#restore-to-a-separate-cluster)
 

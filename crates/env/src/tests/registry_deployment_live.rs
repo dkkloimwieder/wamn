@@ -398,6 +398,12 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     assert!(access().fetch_one(&mut admin).await?);
 
     let mut tx = provisioning_transaction(&mut apply).await?;
+    deployment::clear_capture_registration(&mut tx, &triple).await?;
+    tx.commit().await?;
+    assert!(reader().fetch_optional(&mut apply).await?.is_none());
+
+    let mut tx = provisioning_transaction(&mut apply).await?;
+    deployment::clear_capture_registration(&mut tx, &triple).await?;
     deployment::deactivate(&mut tx, &triple).await?;
     tx.commit().await?;
     let active: bool = sqlx::query_scalar(
@@ -429,7 +435,7 @@ async fn readding_a_deactivated_project_starts_a_new_generation() -> anyhow::Res
     assert!(configuration::read(&mut apply, &triple).await?.is_none());
     assert!(
         reader().fetch_optional(&mut apply).await?.is_none(),
-        "re-add discards the old reader registration"
+        "re-add must not restore the old reader registration"
     );
     assert!(!access().fetch_one(&mut admin).await?);
     Ok(())

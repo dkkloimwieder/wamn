@@ -209,7 +209,7 @@ pub(super) async fn save_project_configuration(
         println!("stopping {removed} (release {release})");
         super::drain::stop(platform, project, &triple.env, &removed, &release).await?;
     }
-    env_sql_effects::save_deployment(system, triple, &document.configuration()).await
+    env_sql_effects::save_deployment(system, triple, Some(&document.configuration())).await
 }
 
 /// Build CDC reader chart values from resolved connection and image settings.

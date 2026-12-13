@@ -5,6 +5,7 @@ use crate::env::database::{CaptureStatus, PendingCaptureGap};
 use crate::env_sql_effects;
 use crate::registry::lifecycle_lock::LifecycleLock;
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 
 use wamn_registry::name::validate_project_env_cdc;
@@ -47,7 +48,9 @@ pub(super) async fn recover_capture_gap(
     let replication_name = cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
     let database = project_env_database_name(&triple.org, &triple.project, &triple.env, instance);
 
-    let registered_at = env_sql_effects::capture_registration(system, triple).await?;
+    let registered_at = env_sql_effects::capture_registration(system, triple)
+        .await?
+        .with_context(|| format!("{triple} has no CDC reader registration"))?;
     let pending = env_sql_effects::pending_capture_gap(system, triple).await?;
     let (preflight, _) = env_sql_effects::inspect_capture(
         admin_database_url,

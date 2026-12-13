@@ -113,6 +113,43 @@ async fn confirmed(observer: &mut PgConnection) -> Result<String> {
     .await?)
 }
 
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn an_empty_publication_stays_ready_and_confirms_unpublished_wal() -> Result<()> {
+    let mut capture = Box::pin(Capture::new(false)).await?;
+    sqlx::query("ALTER PUBLICATION cdc_retry_test DROP TABLE retry_source")
+        .execute(&mut capture.admin)
+        .await?;
+    let publisher = capture.publisher(&capture.url).await?;
+    let reading = AtomicBool::new(false);
+    let stop = CancellationToken::new();
+    let mut reader = wamn_cdc_reader::Reader::default();
+    let run = Box::pin(reader.run(
+        &capture.source,
+        &capture.config,
+        &publisher,
+        &stop,
+        &reading,
+    ));
+    let observe = async {
+        ready(&reading).await;
+        let initial = confirmed(&mut capture.observer).await?;
+        sqlx::query("INSERT INTO retry_source VALUES (1)")
+            .execute(&mut capture.admin)
+            .await?;
+        while !commit_confirmed(&mut capture.observer, &initial).await? {
+            ensure!(reading.load(Ordering::Relaxed), "empty publication lost readiness");
+            sleep(Duration::from_millis(20)).await;
+        }
+        ensure!(reading.load(Ordering::Relaxed), "reader stopped confirming WAL");
+        assert_eq!(capture.stream.info().await?.state.messages, 0);
+        stop.cancel();
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(WAIT, async { tokio::try_join!(run, observe) }).await??;
+    Ok(())
+}
+
 // Interrupt a large transaction after storage but before its last acknowledgement.
 const ROWS: i32 = 768;
 struct LostReplies<'a> {

@@ -24,6 +24,7 @@ common::journey! {
     async fn a_failed_overlay_leaves_the_installed_base_publication() -> anyhow::Result<()> {
         let overlay = "platform-fixture-overlay";
         let env = Org::create().await?.apply(overlay).await?;
+        let original = common::capture::mark(&env).await?;
         common::inject_project_fault(&env,
             "CREATE FUNCTION public.refuse_overlay() RETURNS event_trigger LANGUAGE plpgsql
               AS $$ BEGIN IF strpos(current_query(), 'ADD COLUMN overlay_note') > 0 THEN
@@ -34,6 +35,7 @@ common::journey! {
         let result = env.deploy(&common::request::fixture("platform_fixture_overlay"), overlay).await;
         ensure!(result.is_err(), "the fault must stop the overlay migration");
 
+        ensure!(common::capture::observe(&env).await? == original, "failed overlay changed capture");
         let mut project = env.observe().await?;
         let base = installed_digest(&mut project.connection).await?;
         let overlay_installed: bool = sqlx::query_scalar(

@@ -12,7 +12,9 @@ use wamn_postgres::{
     database::{capture_configuration, connection_for},
     provisioning_transaction::provisioning_transaction,
 };
-use wamn_registry::{AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
+use wamn_registry::{
+    AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix, name,
+};
 
 use super::{
     Platform, broker, chart_values, database,
@@ -180,7 +182,7 @@ pub(super) async fn configure_broker(
     org: &OrgId,
     env: &EnvName,
 ) -> anyhow::Result<()> {
-    let count = env_sql_effects::project_count(lock, org, env).await?;
+    let count = env_sql_effects::project_count(lock, org, env, true).await?;
     broker::configure(platform, org, env, count).await
 }
 
@@ -369,11 +371,33 @@ async fn apply_project<'a>(
     let triple = release.triple;
     let connection = release.connection;
     let owner = connection.to_json()?;
-    if project.tables.is_none() && !project.schemas.is_empty() {
+    let registered = env_sql_effects::capture_registration(lock, triple)
+        .await?
+        .is_some();
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    // An interrupted data delete can leave the Cluster and its database
+    // after Helm removes the Database object and capture registration is gone.
+    if registered
+        || (!project.schemas.is_empty()
+            && platform
+                .cluster
+                .database_cluster_exists(&name::project_cluster(&connection.database))
+                .await?)
+    {
         platform.prepare_database(connection).await?;
-        let selection = super::operation::publication_selection(platform, &owner).await?;
+        let mut selection = super::operation::publication_selection(platform, &owner).await?;
+        env_sql_effects::retain_published_tables(
+            &owner,
+            &publication,
+            project.tables.as_deref().unwrap_or_default(),
+            &mut selection.tables,
+        )
+        .await?;
         project.schemas = selection.schemas;
         project.tables = Some(selection.tables);
+    } else {
+        project.schemas.clear();
+        project.tables = Some(Vec::new());
     }
 
     let sizing = project.sizing;
@@ -395,8 +419,7 @@ async fn apply_project<'a>(
     )?;
     values["cdcReader"]["pause"] = paused.into();
     release.require_current_runs_finished(None).await?;
-    super::release::reconcile_publication(platform, lock, triple, instance, connection, &applied)
-        .await?;
+    super::release::reconcile_publication(platform, triple, instance, connection, &applied).await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
@@ -426,17 +449,20 @@ async fn apply_project<'a>(
             )
             .await?;
             let tables = applied.tables.as_deref().unwrap_or_default();
-            super::release::prepare_capture(
-                platform,
-                triple,
-                instance,
-                connection,
-                &applied.schemas,
-                tables,
-            )
-            .await?;
+            env_sql_effects::wait_publication(&owner, &publication, tables).await?;
+            if !registered {
+                platform.prepare_database(&capture).await?;
+                crate::capture_sql::apply_cdc_sql(
+                    &owner,
+                    &capture.to_json()?,
+                    &applied.schemas,
+                    &publication,
+                    &connection.database,
+                )
+                .await?;
+            }
             resources::ensure_stream(platform, triple).await?;
-            if !tables.is_empty() && !paused {
+            if !paused {
                 platform.cluster.wait_reader_ready(triple).await?;
             }
             if let Some((document, _)) = configure {
@@ -448,6 +474,8 @@ async fn apply_project<'a>(
                     document,
                 )
                 .await?;
+            } else if !registered {
+                env_sql_effects::save_deployment(lock, triple, None).await?;
             }
             Ok(())
         },

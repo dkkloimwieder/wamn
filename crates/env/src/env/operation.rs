@@ -394,12 +394,18 @@ async fn apply_sql(
         .iter()
         .map(|(id, _, manifest)| (id, manifest))
         .collect();
+    for (id, _, previous) in &installed {
+        if let Some(next) = packages.manifests.get(id) {
+            require_same_capture(previous, next)?;
+        }
+    }
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
     let instance = env_sql_effects::instance(system, triple).await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
+    let mut result = Ok(());
     for (id, artifact) in order {
-        apply_package(ApplyPackageRequest {
+        result = apply_package(ApplyPackageRequest {
             package: artifact.package_root(),
             database_url: owner.into(),
             migration_database_url: migration.clone(),
@@ -407,30 +413,38 @@ async fn apply_sql(
             project: triple.project.clone(),
             env: triple.env.clone(),
         })
-        .await?;
+        .await;
+        if result.is_err() {
+            break;
+        }
         current.insert(id, &packages.manifests[id]);
-        let publication = PublicationSelection::from_manifests(current.values().copied());
-        super::release::update_capture(
-            platform,
-            system,
-            triple,
-            &instance,
-            connection,
-            Some(&publication),
-            paused,
-        )
-        .await?;
-        super::release::prepare_capture(
-            platform,
-            triple,
-            &instance,
-            connection,
-            &publication.schemas,
-            &publication.tables,
-        )
-        .await?;
-        if !paused && !publication.tables.is_empty() {
-            platform.cluster.wait_reader_ready(triple).await?;
+    }
+    // Publish the committed packages even if a later migration failed.
+    let publication = PublicationSelection::from_manifests(current.values().copied());
+    super::release::update_capture(
+        platform,
+        system,
+        triple,
+        &instance,
+        connection,
+        Some(publication),
+        paused,
+    )
+    .await?;
+    result
+}
+
+fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> anyhow::Result<()> {
+    let package = &previous.package.id;
+    for (id, model) in &previous.models {
+        if &model.owner == package
+            && let Some(replacement) = next.models.get(id)
+            && &replacement.owner == package
+        {
+            ensure!(
+                model.cdc == replacement.cdc,
+                "Package {package} cannot change capture for model {id} after creation"
+            );
         }
     }
     Ok(())
@@ -523,4 +537,26 @@ pub(super) async fn reset(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::require_same_capture;
+    use wamn_package::manifest::CdcDisposition;
+    use wamn_test_infrastructure::publish::source_manifest;
+
+    #[test]
+    fn only_an_existing_owned_model_has_a_fixed_capture_setting() {
+        let original = source_manifest();
+        let mut excluded = source_manifest();
+        let (id, model) = excluded.models.first_key_value().unwrap();
+        let id = id.clone();
+        assert_eq!(model.owner, original.package.id);
+        excluded.models.get_mut(&id).unwrap().cdc = Some(CdcDisposition::Excluded);
+        assert!(require_same_capture(&original, &excluded).is_err());
+        assert!(require_same_capture(&excluded, &original).is_err());
+        excluded.models.remove(&id);
+        require_same_capture(&original, &excluded).unwrap();
+        require_same_capture(&excluded, &original).unwrap();
+    }
 }

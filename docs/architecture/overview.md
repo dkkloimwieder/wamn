@@ -172,6 +172,11 @@ A component digest shares code only. It grants no access to another project or e
 
 ### Capture and write throttling
 
+Each project starts with an empty PostgreSQL publication, a replication slot and a running reader.
+The reader confirms idle progress from PostgreSQL keepalives after all earlier events reach the broker.
+Each deployment updates the explicit table list once for the packages that committed.
+Only data deletion removes capture. Explicit recovery replaces a lost position.
+
 Each host pod samples the PostgreSQL replication slot for each bound project on a separate platform connection.
 It reads `wal_status`, `safe_wal_size` and `max_slot_wal_keep_size` once per second.
 The used share is one minus the safe bytes divided by the allowance.
@@ -212,7 +217,7 @@ The host cannot throttle writers that use independent connections outside the ho
 | Control maintenance | Expire credentials and write logs, prune history and advance its position | Every minute per active project, in batches |
 | Project setup and application deployment | Install schemas, migrations, grants, maps and package metadata | Once per setup or deployment, potentially large bursts |
 | Worker provisioning, reset and deactivation | Change project access, numbering, schemas and data | Per lifecycle operation, potentially large during resets |
-| Capture setup and recovery | Create or repair the publication and replication slot | During deployment or deliberate recovery |
+| Capture setup and recovery | Create or repair the publication and replication slot | At project creation or deliberate recovery |
 
 ## Registry hierarchy
 
@@ -222,7 +227,7 @@ The hierarchy is org, environment, project, application.
 `wamn-platform-install` owns SQL for system and org setup. Control writes project connection records. `wamn-connection` defines `ConnectionFact` and reads those records for the host.
 `registry.env` stores each environment's active flag, disposable setting, target, readiness budget, drain bound, and project fact cache lifetime.
 `registry.project` holds org-level project definitions.
-`registry.project_env` records whether a project deployment is active and stores its instance suffix. Deactivation keeps the row and removes its explicit memberships. Re-applying the project creates a new database generation.
+`registry.project_env` records whether a project deployment is active and stores its instance suffix. Deactivation keeps the row and removes its explicit memberships. Reapplying the project reuses the retained database and reader. After data deletion, apply creates a new database generation.
 Applications are releases under those project deployments.
 `registry.env_app` stores each app's active flag and client pin.
 Web uses the Namespace labels and name to derive each app's public host.

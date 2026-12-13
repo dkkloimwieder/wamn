@@ -133,14 +133,16 @@ pub(crate) async fn project_count(
     system: &LifecycleLock,
     org: &OrgId,
     env: &EnvName,
+    include_retained: bool,
 ) -> anyhow::Result<u32> {
     let db = &mut *system.client().await;
     let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(db).await?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM registry.project_env WHERE org=$1 AND env=$2 AND active",
+        "SELECT count(*) FROM registry.project_env WHERE org=$1 AND env=$2 AND (active OR ($3 AND applied IS NOT NULL))",
     )
     .bind(org.as_str())
     .bind(env.as_str())
+    .bind(include_retained)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -211,6 +213,74 @@ pub(crate) async fn host_capacity(
     Ok(capacity)
 }
 
+/// Removing a declaration does not change capture on a surviving table.
+/// PostgreSQL removes membership when the migration drops the table.
+pub(crate) async fn retain_published_tables(
+    owner: &str,
+    publication: &str,
+    previous: &[wamn_package::package_schema::PublicationTable],
+    tables: &mut Vec<wamn_package::package_schema::PublicationTable>,
+) -> anyhow::Result<()> {
+    if previous
+        .iter()
+        .all(|table| tables.binary_search(table).is_ok())
+    {
+        return Ok(());
+    }
+    let mut project = connect(owner).await?;
+    let retained: Vec<(String, String)> = sqlx::query_as(
+        "SELECT n.nspname::text, c.relname::text
+         FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid=p.oid
+         JOIN pg_class c ON c.oid=r.prrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE p.pubname=$1 AND EXISTS (
+             SELECT FROM jsonb_to_recordset($2) AS old(schema text, name text)
+             WHERE old.schema=n.nspname AND old.name=c.relname
+         )",
+    )
+    .bind(publication)
+    .bind(sqlx::types::Json(previous))
+    .fetch_all(&mut project)
+    .await?;
+    for (schema, name) in retained {
+        tables.push(wamn_package::package_schema::PublicationTable {
+            schema: schema.parse()?,
+            name: name.parse()?,
+        });
+    }
+    tables.sort_unstable();
+    tables.dedup();
+    Ok(())
+}
+
+/// PostgreSQL must identify old rows for UPDATE and DELETE on every member.
+pub(crate) async fn require_replica_identity(
+    project: &mut sqlx::PgConnection,
+    tables: &[wamn_package::package_schema::PublicationTable],
+) -> anyhow::Result<()> {
+    let invalid: Option<(String, String)> = sqlx::query_as(
+        "SELECT t.schema, t.name FROM jsonb_to_recordset($1) AS t(schema text, name text)
+         WHERE NOT EXISTS (
+             SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=t.schema AND c.relname=t.name AND c.relkind='r'
+               AND c.relpersistence='p' AND (c.relreplident='f' OR EXISTS (
+                   SELECT FROM pg_index i WHERE i.indrelid=c.oid AND i.indisvalid
+                     AND i.indisready AND i.indislive AND i.indimmediate
+                     AND ((c.relreplident='d' AND i.indisprimary)
+                       OR (c.relreplident='i' AND i.indisreplident))
+               )))
+         LIMIT 1",
+    )
+    .bind(sqlx::types::Json(tables))
+    .fetch_optional(project)
+    .await?;
+    if let Some((schema, table)) = invalid {
+        bail!(
+            "Cannot publish {schema}.{table}. Capture requires a permanent table with a usable replica identity for UPDATE and DELETE"
+        );
+    }
+    Ok(())
+}
+
 /// Whether the environment's CDC is in place, judged by what it observes: the
 /// publication `cdc_name` captures exactly `tables` in database `project`, the
 /// connection the probe runs on.
@@ -227,7 +297,7 @@ pub(crate) async fn cdc_in_place(
         "WITH expected AS (SELECT schema, name FROM jsonb_to_recordset($2) AS t(schema text, name text)),
               published AS (SELECT schemaname::text, tablename::text FROM pg_publication_tables WHERE pubname = $1)
          SELECT EXISTS (
-             SELECT FROM pg_publication p WHERE p.pubname = $1 AND NOT p.puballtables
+             SELECT FROM pg_publication p WHERE p.pubname = $1 AND NOT p.puballtables AND p.pubinsert AND p.pubupdate AND p.pubdelete AND NOT p.pubtruncate
              AND NOT EXISTS (SELECT FROM pg_publication_namespace n WHERE n.pnpubid = p.oid)
              AND NOT EXISTS (
                  (SELECT * FROM published EXCEPT SELECT * FROM expected)
@@ -243,13 +313,10 @@ pub(crate) async fn cdc_in_place(
     .context("probe the CDC publication tables")
 }
 
-/// Wait for the chart's publication before creating the failover capture position.
-pub(crate) async fn prepare_cdc(
+/// Wait for the operator to apply the explicit table list.
+pub(crate) async fn wait_publication(
     owner: &str,
-    capture: &str,
-    database: &str,
     publication: &str,
-    schemas: &[wamn_package::canonical_name::CanonicalName],
     tables: &[wamn_package::package_schema::PublicationTable],
 ) -> anyhow::Result<()> {
     let mut project = connect(owner).await?;
@@ -261,7 +328,7 @@ pub(crate) async fn prepare_cdc(
     })
     .await
     .with_context(|| format!("wait for publication {publication}"))??;
-    crate::capture_sql::apply_cdc_sql(owner, capture, schemas, publication, database).await
+    Ok(())
 }
 
 /// Create each integration application principal and its declared dependency role.
@@ -788,10 +855,22 @@ pub(crate) async fn clear_applied_bundle(
         .context("clear the applied bundle before changing the environment")
 }
 
+pub(crate) async fn clear_capture_registration(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<()> {
+    let mut client = system.client().await;
+    let mut transaction = provision_project_env::provisioning_transaction(&mut client).await?;
+    crate::registry::deployment::clear_capture_registration(&mut transaction, triple).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 /// Record deactivation after teardown while the caller holds the lifecycle lock.
 pub(crate) async fn deactivate_registry_row(
     system: &LifecycleLock,
     triple: &Triple,
+    data: bool,
 ) -> anyhow::Result<Vec<String>> {
     let mut system = system.client().await;
     let mut transaction =
@@ -801,6 +880,16 @@ pub(crate) async fn deactivate_registry_row(
     crate::registry::deployment::deactivate(&mut transaction, triple)
         .await
         .context("deactivate the registry.project_env row")?;
+    if data {
+        sqlx::query(
+            "UPDATE registry.project_env SET applied=NULL WHERE org=$1 AND project=$2 AND env=$3",
+        )
+        .bind(triple.org.as_str())
+        .bind(triple.project.as_str())
+        .bind(triple.env.as_str())
+        .execute(&mut *transaction)
+        .await?;
+    }
     transaction
         .commit()
         .await
@@ -873,14 +962,16 @@ async fn reserve_project(
 pub(crate) async fn save_deployment(
     system: &LifecycleLock,
     triple: &Triple,
-    configuration: &EnvConfiguration,
+    configuration: Option<&EnvConfiguration>,
 ) -> anyhow::Result<()> {
     let mut connection = system.client().await;
     let mut tx = provision_project_env::provisioning_transaction(&mut connection).await?;
-    ensure!(
-        crate::registry::configuration::write(&mut tx, configuration).await?,
-        "provision the environment before applying configuration"
-    );
+    if let Some(configuration) = configuration {
+        ensure!(
+            crate::registry::configuration::write(&mut tx, configuration).await?,
+            "provision the environment before applying configuration"
+        );
+    }
     sqlx::query(sqlx::AssertSqlSafe(upsert_event_reader_sql()))
         .bind(triple.org.as_str())
         .bind(triple.project.as_str())
@@ -895,19 +986,23 @@ pub(crate) async fn save_deployment(
 pub(crate) async fn deactivation_inputs(
     system: &LifecycleLock,
     triple: &Triple,
-) -> anyhow::Result<Option<(InstanceSuffix, i32)>> {
+    data: bool,
+) -> anyhow::Result<Option<(InstanceSuffix, i32, bool)>> {
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
-    let row = sqlx::query_as::<_, (String, i32)>(crate::env_sql::PROJECT_ENV_DEACTIVATE_INPUTS)
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .bind(env.as_str())
-        .fetch_optional(&mut *system.client().await)
-        .await
-        .context("read the environment row")?;
-    row.map(|(instance, drain)| {
+    let row =
+        sqlx::query_as::<_, (String, i32, bool)>(crate::env_sql::PROJECT_ENV_DEACTIVATE_INPUTS)
+            .bind(org.as_str())
+            .bind(project.as_str())
+            .bind(env.as_str())
+            .bind(data)
+            .fetch_optional(&mut *system.client().await)
+            .await
+            .context("read the environment row")?;
+    row.map(|(instance, drain, active)| {
         Ok((
             wamn_postgres::decode_text(instance, 0).context("read the environment row")?,
             drain,
+            active,
         ))
     })
     .transpose()
@@ -916,10 +1011,9 @@ pub(crate) async fn deactivation_inputs(
 pub(crate) async fn capture_exists(
     owner: &ConnectionConfig,
     capture_name: &str,
-    data: bool,
 ) -> anyhow::Result<bool> {
     let observer = wamn_postgres::database_configuration(&owner.to_json()?, "postgres").await?;
-    let mut observer = connect_for_delete(connect(&observer), data).await?;
+    let mut observer = connect_for_delete(connect(&observer), true).await?;
     if let Some(row) = sqlx::query("SELECT active FROM pg_replication_slots WHERE slot_name=$1")
         .bind(capture_name)
         .fetch_optional(&mut observer)
@@ -936,9 +1030,8 @@ pub(crate) async fn capture_exists(
 pub(crate) async fn drop_capture(
     capture: &ConnectionConfig,
     capture_name: &str,
-    data: bool,
 ) -> anyhow::Result<()> {
-    let mut connection = connect_for_delete(connect(&capture.to_json()?), data).await?;
+    let mut connection = connect_for_delete(connect(&capture.to_json()?), true).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(crate::capture_sql::drop_capture_sql(
         capture_name,
     )))
@@ -1022,15 +1115,14 @@ pub(crate) async fn capture_gap_open(
 pub(crate) async fn capture_registration(
     system: &LifecycleLock,
     triple: &Triple,
-) -> anyhow::Result<DateTime<Utc>> {
+) -> anyhow::Result<Option<DateTime<Utc>>> {
     sqlx::query_scalar(select_event_reader_origin_sql())
         .bind(triple.org.as_str())
         .bind(triple.project.as_str())
         .bind(triple.env.as_str())
         .fetch_optional(&mut *system.client().await)
         .await
-        .context("read the registry.event_reader row")?
-        .with_context(|| format!("{triple} has no CDC reader registration"))
+        .context("read the registry.event_reader row")
 }
 
 pub(crate) async fn pending_capture_gap(

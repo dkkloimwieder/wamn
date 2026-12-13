@@ -164,7 +164,8 @@ const ENV_LIMITS: &str = "nats_connections AS connections, nats_consumers AS con
 const USER_NEEDS_REVOCATION: &str = "u.revoked_at IS NULL AND (NOT e.active OR EXISTS (
     SELECT FROM registry.project_env d JOIN registry.project p ON p.org = d.org AND p.id = d.project
     WHERE (d.org, d.env, d.project) = (u.org, u.env, u.project)
-      AND (NOT d.active OR NOT p.active OR d.instance_suffix <> u.instance_suffix)
+      AND (NOT p.active OR d.instance_suffix <> u.instance_suffix
+        OR (NOT d.active AND d.applied->>'nats_public_key' IS DISTINCT FROM u.public_key))
 ))";
 
 pub(super) async fn accounts_to_refresh(

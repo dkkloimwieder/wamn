@@ -1,7 +1,4 @@
 {{- with and (not .Values.deleteData) .Values.publication }}
-{{- $policy := default "retain" .reclaimPolicy }}
-{{- $deleting := eq $policy "delete" }}
-{{- if or .tables $deleting }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Publication
 metadata:
@@ -16,7 +13,7 @@ spec:
   cluster: {name: {{ .cluster }}}
   dbname: {{ .database }}
   target:
-    {{- if not $deleting }}
+    {{- if .tables }}
     objects:
     {{- range .tables }}
       - table:
@@ -24,13 +21,10 @@ spec:
           name: {{ .name | quote }}
           only: true
     {{- end }}
-    {{- else if and .previousTarget .previousTarget.objects }}
-    {{- toYaml .previousTarget | nindent 4 }}
     {{- else }}
-    {{- fail "Deleting a Publication requires its previous tables" }}
+    objects: []
     {{- end }}
   parameters:
     publish: {{ .publish | quote }}
-  publicationReclaimPolicy: {{ $policy }}
-{{- end }}
+  publicationReclaimPolicy: retain
 {{- end }}

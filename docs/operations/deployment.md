@@ -700,13 +700,13 @@ The journal remains after Kubernetes removes the Job and its logs.
 The server selects the image, command, namespace, actor, chart, and credential references.
 Operation workers stage the environment's apply login and system database CA in the Job's in-memory volume.
 They stage project logins and the project CA as needed.
-Reset advances replication through the capture login and removes package objects through their migration login.
+Reset keeps the replication position and removes package objects through their migration login.
 SQL steps run inside the authorized operation Job with their owning role credentials.
 The control image runs workers and reads the installed chart reference.
 The installed control configuration names the pinned worker image and its configuration.
 Project operations use the project operation ServiceAccount. It can read declared application workloads and stage named database credentials and CAs in the Job's database volume.
 The project operation Job makes project and host chart changes under its own environment lifecycle lock.
-Configure creates the CDC reader's ServiceAccount from `operations.capture`. The Deployment mounts the replication login and the project's database CA certificate. Delete removes the account with the reader.
+Configure creates the CDC reader's ServiceAccount from `operations.capture`. The Deployment mounts the replication login and the project's database CA certificate. Data deletion removes the account with the reader.
 
 
 [Sign in with the CLI](#sign-in-with-the-cli) before you run `wamn deploy` or `wamn rollback`.
@@ -829,7 +829,7 @@ If the chart changes the running app login limit or `max_connections`, the worke
 For a deployed project release, apply and refresh read both running limits before Helm recovery and again before chart submission.
 If Helm has a pending revision, the worker also checks its limits and those of the rollback revision.
 After any difference in these limits, the remaining checks in that apply cover every app in the project.
-The same check protects chart updates that change capture or stop a reader for a retained database.
+The same check protects chart updates that change capture or retain a reader during deactivation.
 With `--data`, the worker requests foreground deletion of the reader Deployment with its checked UID.
 The worker waits for the Deployment to disappear, then waits for any remaining reader ReplicaSets and Pods.
 If the file no longer lists an application of a project, the worker stops that application. When one of these applications has unfinished runs, the worker refuses before it stops any of them, and names each unfinished run. Otherwise it prints `stopping <app> (release <name>)` and uninstalls each release. The project database and its data stay.
@@ -855,7 +855,7 @@ Each project Cluster has a CA that signs four login certificates and a separate 
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).
-During environment apply, the worker uses the publication tables from the saved settings for the project database instance.
+During environment apply, the worker reads the publication tables from the installed package manifests.
 It uses an empty list for a new project.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
 CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
@@ -870,15 +870,18 @@ The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the 
 Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment. The registry keeps the inactive deployment and removes its project env memberships.
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.
 It deletes encrypted connection credential values from the retained database.
-The next `wamn env apply` creates a new database generation with a new Cluster.
+The next `wamn env apply` reuses the Cluster, publication, replication position and reader.
 Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove kept resources for the active instance and older instances with a kept Cluster.
 If the project release exists, the worker uninstalls it.
 For each instance, the worker reinstalls the same release with the keep policy off, then uninstalls it and waits for deletion.
 Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/ENV/PROJECT` with `--data`.
-Deactivation stops the reader before it removes the stream, then removes the replication slot and publication.
-Identity revokes the project's NATS users and keeps the environment account. The old credential stays in the shared CDC Secret until the next apply for this project.
+Plain deactivation keeps the project stream and the registered reader credential. Identity revokes other project users.
+The worker removes application access to the retained database.
 For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
-If you reactivate a project with a retained deployment, run `wamn env apply` to issue a new CDC credential and restart the reader.
+With `--data`, the worker stops the reader and clears its registration.
+It then removes the stream, the project credential from the shared Secret, the replication slot and the database.
+The next apply creates a new Cluster and reader.
+
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.
 Use `wamn revoke-pat --project PROJECT --env env.yaml --prefix PREFIX` from an org admin session.
 Other lifecycle operations take the coordinate and read the registry.
@@ -995,10 +998,10 @@ It then applies every selected package's migrations in dependency order.
 
 Platform-owned schemas, database credentials, CDC publications, and replication slots remain.
 The platform owner owns application schemas. The migration login owns the objects inside them.
-Reset keeps model schemas and their publication bindings, and removes the migration-owned objects inside them.
+Reset recreates application schemas and restores publication membership for the new tables.
 Apply and reset use one helper to grant USAGE to both runtime roles and USAGE and CREATE to the migration login.
 These grants name each model schema explicitly. Reset excludes the separate history schema from its model schema selection.
-CDC preparation restores capture after package apply.
+Each package restores its reader grants and relation maps.
 The database keeps its identity.
 After migrations succeed, WAMN resumes the existing application selections.
 If a reset fails, users can remain stopped. Inspect the Job log before attempting recovery.
@@ -1199,9 +1202,9 @@ wamn deploy --env env.yaml --app platform-fixture --release "$RELEASE_DIGEST"
 The operation worker holds the environment lock through SQL and the application rollout.
 A CI completion order does not set deployment precedence.
 
-The deployed capture owner sets replican identity from the installed published package artifacts.
-The development loop reconciles it directly from local source on each activation.
-Captured tables use REPLICA IDENTITY FULL so that events include the old row.
+The deployment worker refuses a published table without a usable replica identity.
+A table can use its primary key, a replica identity index or REPLICA IDENTITY FULL.
+Only FULL includes the entire old row.
 
 The configure Job sets the stream replica count to the number of NATS members (three by default in the platform chart).
 It uses a 120-second duplicate detection window.

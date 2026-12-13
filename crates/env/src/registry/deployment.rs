@@ -95,14 +95,13 @@ pub async fn target_id(
         .await
 }
 
-/// Reserve a deployment in a provisioned env, retaining the suffix on an active retry.
-/// Re-add starts a new generation with no applied schema or capture registration.
+/// Reserve a deployment in a provisioned env, retaining the database until data deletion.
 pub(crate) async fn record(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     registration: &Registration<'_>,
 ) -> Result<InstanceSuffix, sqlx::Error> {
     let r = registration;
-    let (suffix, reactivated): (String, bool) = sqlx::query_as(upsert_project_env_sql())
+    let suffix: String = sqlx::query_scalar(upsert_project_env_sql())
         .bind(r.triple.org.as_str())
         .bind(r.triple.project.as_str())
         .bind(r.triple.env.as_str())
@@ -112,23 +111,22 @@ pub(crate) async fn record(
         .bind(r.prod)
         .fetch_one(&mut **transaction)
         .await?;
-    if reactivated {
-        super::configuration::write_applied(transaction, r.triple, None).await?;
-        // The gap rows reference the registration. History preserves their old images.
-        sqlx::query("DELETE FROM registry.capture_gap WHERE org=$1 AND project=$2 AND env=$3")
-            .bind(r.triple.org.as_str())
-            .bind(r.triple.project.as_str())
-            .bind(r.triple.env.as_str())
-            .execute(&mut **transaction)
-            .await?;
-        sqlx::query("DELETE FROM registry.event_reader WHERE org=$1 AND project=$2 AND env=$3")
-            .bind(r.triple.org.as_str())
-            .bind(r.triple.project.as_str())
-            .bind(r.triple.env.as_str())
-            .execute(&mut **transaction)
-            .await?;
-    }
     wamn_postgres::decode_text(suffix, 0)
+}
+
+/// Forget the position before data deletion can remove it.
+pub(crate) async fn clear_capture_registration(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    triple: &Triple,
+) -> Result<(), sqlx::Error> {
+    // The foreign key removes the associated capture gaps.
+    sqlx::query("DELETE FROM registry.event_reader WHERE org=$1 AND project=$2 AND env=$3")
+        .bind(triple.org.as_str())
+        .bind(triple.project.as_str())
+        .bind(triple.env.as_str())
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
 }
 
 /// Mark a torn-down deployment inactive and remove its memberships and app bindings.
@@ -176,7 +174,7 @@ fn upsert_project_env_sql() -> &'static str {
        (org,env,project,instance_suffix) \
        SELECT org,env,$2,$4 FROM parent \
        ON CONFLICT (org,env,project) DO UPDATE SET active=true, \
-         instance_suffix=CASE WHEN deployment.active THEN deployment.instance_suffix ELSE EXCLUDED.instance_suffix END, \
-         schema_mode=CASE WHEN deployment.active THEN deployment.schema_mode END \
-       RETURNING new.instance_suffix, old.active IS FALSE"
+         instance_suffix=CASE WHEN deployment.active OR deployment.applied IS NOT NULL THEN deployment.instance_suffix ELSE EXCLUDED.instance_suffix END, \
+         schema_mode=CASE WHEN deployment.active OR deployment.applied IS NOT NULL THEN deployment.schema_mode END \
+       RETURNING instance_suffix"
 }
