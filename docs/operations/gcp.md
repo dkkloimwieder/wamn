@@ -1037,25 +1037,81 @@ The owner runs step 1. The agent runs steps 2 through 7.
 1. Grant registry read access to `<org>` and `<org>--<env>`. [Owner input 4](#1-owner-inputs)
 2. Set `ORG` to the org name. Grant Cloud KMS access to `<org>/wamn-control-<org>`. [Owner input 4](#1-owner-inputs)
    Set `EDGE_ADDRESS` to the reserved `wamn-edge` address. [Edge setup commands](#set-up-the-edge-address-and-certificate)
-   Read the A record for `<org>.wamn.dev` with the agent configuration.
-   If the address matches, keep the record. If the record is missing, create it.
-   If the address differs, report the mismatch and stop.
+   The certificate and map entry for `*.wamn.dev` cover only one label before `wamn.dev`.
+   Both `mgmt.<org>.wamn.dev` and `<env>.<org>.wamn.dev` need the org wildcard `*.<org>.wamn.dev`.
+   For each existing org, complete this DNS and certificate setup before upgrading to a release with the management address.
+   At upgrade, change each OAuth provider registration to `https://mgmt.<org>.wamn.dev/oauth/callback`.
+   Set `WAMN_CONTROL_URL` to `https://mgmt.<org>.wamn.dev`.
+   Run `wamn login --url "$WAMN_CONTROL_URL"` to [save a new CLI session](deployment.md#sign-in-with-the-cli).
+
+   Run each create command only for a missing resource. If an existing resource differs, report the mismatch and stop.
+   Create the [DNS authorization](https://docs.cloud.google.com/certificate-manager/docs/deploy-google-managed-dns-auth) for the org apex.
+
+   ```bash
+   ORG_DOMAIN="$ORG.wamn.dev"
+   ORG_CERT="org-$ORG"
+   gcloud certificate-manager dns-authorizations create "$ORG_CERT" --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --domain="$ORG_DOMAIN"
+   ```
+
+   Read the CNAME for `_acme-challenge.<org>.wamn.dev.` from the authorization.
+   Compare it with the record in the `wamn-dev` zone.
+
+   ```bash
+   DNS_RECORD=$(gcloud certificate-manager dns-authorizations describe "$ORG_CERT" --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+     --format='value(dnsResourceRecord.name,dnsResourceRecord.data)')
+   read -r RECORD_NAME RECORD_DATA <<< "$DNS_RECORD"
+   gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+     --name="$RECORD_NAME" --format='table(type,rrdatas)'
+   ```
+
+   If the name has no record, publish the CNAME. Keep it for certificate renewal.
+
+   ```bash
+   gcloud dns record-sets create "$RECORD_NAME" --project wamn-dev --zone=wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+     --type=CNAME --ttl=300 --rrdatas="$RECORD_DATA"
+   ```
+
+   Create the wildcard certificate in Certificate Manager. Add its wildcard entry to the existing `wamn-edge` map.
+
+   ```bash
+   gcloud certificate-manager certificates create "$ORG_CERT" --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+     --domains="*.$ORG_DOMAIN" --dns-authorizations="$ORG_CERT"
+   gcloud certificate-manager maps entries create "$ORG_CERT" --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+     --map=wamn-edge --hostname="*.$ORG_DOMAIN" --certificates="$ORG_CERT"
+   ```
+
+   Run this command until `managed.state` shows `ACTIVE`.
+
+   ```bash
+   gcloud certificate-manager certificates describe "$ORG_CERT" --project wamn-dev \
+     --account=wamn-agent@wamn-dev.iam.gserviceaccount.com --format='yaml(managed.state,sanDnsnames)'
+   ```
+
+   Compare the apex and management A records with `$EDGE_ADDRESS`.
+   Keep matching records and create missing records. If an address differs, report the mismatch and stop.
 
    ```bash
    (
      set -e
-     DNS_NAME="$ORG.wamn.dev."
-     current_address=$(gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
-       --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-       --name="$DNS_NAME" --type=A --format='value(rrdatas)')
-     if [ -z "$current_address" ]; then
-       gcloud dns record-sets create "$DNS_NAME" --project wamn-dev --zone=wamn-dev \
+     for DNS_NAME in "$ORG_DOMAIN." "mgmt.$ORG_DOMAIN."; do
+       current_address=$(gcloud dns record-sets list --project wamn-dev --zone=wamn-dev \
          --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
-         --type=A --ttl=300 --rrdatas="$EDGE_ADDRESS"
-     elif [ "$current_address" != "$EDGE_ADDRESS" ]; then
-       printf '%s points to %s. Expected %s.\n' "$DNS_NAME" "$current_address" "$EDGE_ADDRESS" >&2
-       exit 1
-     fi
+         --name="$DNS_NAME" --type=A --format='value(rrdatas)')
+       if [ -z "$current_address" ]; then
+         gcloud dns record-sets create "$DNS_NAME" --project wamn-dev --zone=wamn-dev \
+           --account=wamn-agent@wamn-dev.iam.gserviceaccount.com \
+           --type=A --ttl=300 --rrdatas="$EDGE_ADDRESS"
+       elif [ "$current_address" != "$EDGE_ADDRESS" ]; then
+         printf '%s points to %s. Expected %s.\n' "$DNS_NAME" "$current_address" "$EDGE_ADDRESS" >&2
+         exit 1
+       fi
+     done
    )
    ```
 

@@ -509,6 +509,18 @@ async fn host_replacement_reuses_then_renews_the_connection() {
         assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
         assert_eq!(response.headers()[LOCATION], format!("{mount}?tab=activity"));
         response.into_body().collect().await.unwrap();
+        let console = hyper::Request::get("/urn:wamn:org:acme/projects?tab=activity")
+            .header(HOST, host)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client.send_request(console).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[LOCATION],
+            "https://mgmt.acme.example.test/urn:wamn:org:acme/projects?tab=activity"
+        );
+        response.into_body().collect().await.unwrap();
         for (selected_backend, expected_backend, age_connection) in
             [(0, "0", false), (1, "0", false), (1, "1", true)]
         {
@@ -541,12 +553,20 @@ async fn watch_fixture(annotation: &str, tasks: &mut tokio::task::JoinSet<()>) -
         "name": "app-http", "namespace": "acme--dev",
         "labels": {"wamn.dev/web-release": "true"},
         "annotations": {(WEB_RELEASE_ANNOTATION): annotation}
+    }}, {"metadata": {
+        "name": "c-acme-http", "namespace": "acme",
+        "labels": {"wamn.dev/web-release": "true"},
+        "annotations": {(WEB_RELEASE_ANNOTATION): json!({
+            "digest": wamn_digest::bytes_sha256(b"control")
+        }).to_string()}
     }}]})
     .to_string();
     let namespaces = json!({"metadata": {"resourceVersion": "1"}, "items": [{"metadata": {
         "name": "acme--dev", "labels": {
             "wamn.dev/env": "true", "wamn.dev/org-workloads": "true", "wamn.dev/org-name": "acme"
         }
+    }}, {"metadata": {
+        "name": "acme", "labels": {"wamn.dev/org": "true", "wamn.dev/org-name": "acme"}
     }}]})
     .to_string();
     tasks.spawn(async move {
