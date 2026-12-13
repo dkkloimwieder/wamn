@@ -202,15 +202,16 @@ impl EdgeStore {
             .bind(now_ms()?.saturating_sub(30 * 24 * 60 * 60 * 1000))
             .execute(&mut *transaction)
             .await?;
+        let operation = wamn_package::sealed_operation_reference(operation.as_str());
         // This first write serializes claims before their lookup.
         let inserted = sqlx::query("INSERT INTO claim (partition, operation, idempotency_key, request, begun_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (partition, operation, idempotency_key) DO NOTHING")
-            .bind(partition.as_str()).bind(log_operation(operation.as_str())).bind(key).bind(request).bind(now_ms()?)
+            .bind(partition.as_str()).bind(operation).bind(key).bind(request).bind(now_ms()?)
             .execute(&mut *transaction).await?;
         let result = if inserted.rows_affected() == 1 {
             Claim::New(inserted.last_insert_rowid())
         } else {
             let row = sqlx::query("SELECT request, outcome, begun_at FROM claim WHERE partition = ? AND operation = ? AND idempotency_key = ?")
-                .bind(partition.as_str()).bind(log_operation(operation.as_str())).bind(key).fetch_one(&mut *transaction).await?;
+                .bind(partition.as_str()).bind(operation).bind(key).fetch_one(&mut *transaction).await?;
             if row.get::<Vec<u8>, _>(0) != request {
                 Claim::Conflict
             } else if let Some(outcome) = row.get::<Option<String>, _>(1) {
@@ -271,12 +272,6 @@ impl EdgeStore {
         let count = *self.writer.completed_claims.lock().await;
         format!("{}-{count}", self.writer.revision_id)
     }
-}
-
-pub(crate) fn log_operation(operation: &str) -> &str {
-    operation
-        .split_once('@')
-        .map_or(operation, |(operation, _)| operation)
 }
 
 pub(crate) fn now_ms() -> anyhow::Result<i64> {

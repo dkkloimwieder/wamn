@@ -179,11 +179,7 @@ pub async fn invoke(
             ),
             Claim::OutcomeUnknown => (unknown_outcome()?, false),
             Claim::Conflict => {
-                let name = operation
-                    .as_str()
-                    .split('@')
-                    .next()
-                    .unwrap_or(operation.as_str());
+                let name = wamn_package::sealed_operation_reference(operation.as_str());
                 (
                     Answer::error(&json!({
                         "code": "idempotency_conflict",

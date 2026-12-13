@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use tracing::Instrument as _;
 
 use wamn_engine::invocation_scope::InvocationExecution;
+use wamn_package::sealed_operation_reference;
 use wamn_postgres::{ConnectionGuard, SqlError, WamnPostgres, map_pg_error};
 
 use super::identity::finish_guest_transaction;
@@ -108,20 +109,11 @@ pub(super) async fn commit_transaction(
 const RELEASE_SQL: &str =
     "SELECT * FROM platform.release_write_log($1::pg_catalog.text, $2::pg_catalog.text)";
 
-/// The write log operation of one operation: the operation without its
-/// `@version`.
-fn log_operation(operation: &wamn_package::canonical_name::CanonicalName) -> &str {
-    operation
-        .as_str()
-        .split_once('@')
-        .map_or(operation.as_str(), |(operation, _)| operation)
-}
-
 pub(super) fn claim_sql(request: &super::ClaimRequest<'_>) -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(format!(
         "SELECT * FROM platform.claim_write_log({}::pg_catalog.text, {}::pg_catalog.text, \
          pg_catalog.decode({}, 'hex'))",
-        escape::escape_literal(log_operation(request.operation)),
+        escape::escape_literal(sealed_operation_reference(request.operation.as_str())),
         escape::escape_literal(request.key),
         escape::escape_literal(&hex::encode(request.bytes)),
     ))
@@ -147,7 +139,7 @@ where
     F: Fn(LogQuery, LogSpan) -> Fut,
     Fut: Future<Output = Result<Vec<Row>, SqlError>>,
 {
-    let operation = log_operation(operation);
+    let operation = sealed_operation_reference(operation.as_str());
     loop {
         if matches!(step, ClaimStep::Insert) {
             let insert = sqlx::query(CLAIM_SQL)
@@ -207,7 +199,7 @@ where
 {
     let rows = run(
         sqlx::query(COMPLETE_SQL)
-            .bind(log_operation(operation))
+            .bind(sealed_operation_reference(operation.as_str()))
             .bind(key)
             .bind(result),
         || tracing::info_span!("wamn.postgres.write_log.record_result"),
@@ -240,8 +232,11 @@ impl Transaction {
         *self
             .finish
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some([log_operation(operation).to_owned(), key.to_owned(), result]);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some([
+            sealed_operation_reference(operation.as_str()).to_owned(),
+            key.to_owned(),
+            result,
+        ]);
     }
 
     /// Run one write log statement on this transaction's connection.
@@ -347,7 +342,7 @@ impl WriteLog<'_> {
         let rows = self
             .statement(
                 sqlx::query(RELEASE_SQL)
-                    .bind(log_operation(operation))
+                    .bind(sealed_operation_reference(operation.as_str()))
                     .bind(key),
                 || tracing::info_span!("wamn.postgres.write_log.release"),
             )

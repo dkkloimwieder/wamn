@@ -91,7 +91,7 @@ impl EdgeRelease {
             .iter()
             .filter(|route| !route.type_.is_read())
         {
-            let operation = crate::store::log_operation(route.operation.as_str());
+            let operation = wamn_package::sealed_operation_reference(route.operation.as_str());
             let provider = (&route.package_id, &route.component);
             let first = write_providers.entry(operation).or_insert(provider);
             anyhow::ensure!(
