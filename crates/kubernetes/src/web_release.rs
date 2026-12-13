@@ -408,6 +408,11 @@ impl Releases {
         &self.platform_domain
     }
 
+    /// Return whether both initial lists have arrived, even if they are empty.
+    pub async fn ready(&self) -> bool {
+        self.discovery.read().await.ready()
+    }
+
     /// Resolve a host and path from memory without waiting for Kubernetes.
     pub async fn route(&self, host: &str, path: &str) -> RouteLookup {
         let discovery = self.discovery.read().await;

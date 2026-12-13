@@ -77,12 +77,13 @@ wamn-web --settings <path>
 
 Web watches Services with the `wamn.dev/web-release=true` label and Namespaces with the `wamn.dev/org-name` label.
 It keeps its route table in memory.
-It serves HTTP 503 for routes until both initial lists finish. The health port answers during that time.
+Web returns HTTP 503 for routed requests and `/healthz` until both initial lists finish. Then `/healthz` returns HTTP 200, even for an empty route table.
 If a watch ends, web keeps its routes while it requests a fresh list.
 
 ### Health port, connection limit and pod count
 
 The service answers `/healthz` on port 8081, its own listener. The readiness probe and the GCP load balancer health check use that port, so a probe never waits in the listen queue behind request connections.
+On SIGTERM, the edge stops accepting connections and gives active requests up to 10 seconds to finish.
 Both listeners use a listen queue of 4096. The kernel caps it at `net.core.somaxconn`.
 
 `max_connections` in the JSON settings is the most connections that one edge pod serves at once. The default is 1024.

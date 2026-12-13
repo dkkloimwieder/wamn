@@ -19,7 +19,7 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use rustls::pki_types::pem::PemObject as _;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::Instrument as _;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
@@ -44,6 +44,8 @@ const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(1024).expect("the limit 
 // The kubelet readiness probe and the load balancer health check read this path.
 const HEALTH_PATH: &str = "/healthz";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+// Leave time for the process to exit within the pod termination grace period.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const IDENTITY_CA: &str = "/etc/wamn-edge/identity-ca/ca.crt";
 // Leave time for routing and for the host's 30-second execution deadline.
@@ -634,7 +636,8 @@ async fn run(
     let mut tasks = tokio::task::JoinSet::new();
     // The probes have their own task, so that no accept error or burst of the
     // request listener stops them.
-    tasks.spawn(serve_probes(health));
+    let (stop, draining) = watch::channel(());
+    tasks.spawn(serve_probes(health, Arc::clone(&front), draining));
     let permits = Arc::new(Semaphore::new(max_connections.get()));
     let routes = front.releases.watch();
     tokio::pin!(routes, shutdown);
@@ -648,12 +651,24 @@ async fn run(
                 // Accept over the limit too, and refuse at once: a request never waits in the
                 // listen queue.
                 let permit = Arc::clone(&permits).try_acquire_owned().ok();
-                tasks.spawn(serve_connection(stream, peer.ip(), Arc::clone(&front), permit));
+                tasks.spawn(serve_connection(
+                    stream, peer.ip(), Arc::clone(&front), permit, stop.subscribe(),
+                ));
             }
         }
     }
-    tasks.shutdown().await;
+    drop(listener);
+    drain(tasks, stop).await;
     Ok(())
+}
+
+/// Stop accepting probes and close idle connections while active requests finish.
+async fn drain(mut tasks: tokio::task::JoinSet<()>, stop: watch::Sender<()>) {
+    drop(stop);
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
+        tasks.shutdown().await;
+    }
 }
 
 /// Return an accepted connection, or wait a moment after an accept error.
@@ -669,30 +684,38 @@ async fn connection<T>(accepted: std::io::Result<T>) -> Option<T> {
 }
 
 /// Accept the probe connections of `listener` until the task ends.
-async fn serve_probes(listener: TcpListener) {
+async fn serve_probes(listener: TcpListener, front: Arc<Front>, mut draining: watch::Receiver<()>) {
     let mut probes = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            _ = draining.changed() => break,
             Some(_) = probes.join_next(), if !probes.is_empty() => {}
             accepted = listener.accept() => {
                 if let Some((stream, _)) = connection(accepted).await {
-                    probes.spawn(serve_health(stream));
+                    probes.spawn(serve_health(stream, Arc::clone(&front)));
                 }
             }
         }
     }
+    drop(listener);
+    while probes.join_next().await.is_some() {}
 }
 
-/// Answer the health path with 200 and every other path with 404.
-async fn serve_health(stream: tokio::net::TcpStream) {
-    let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| {
-        let status = if request.uri().path() == HEALTH_PATH {
-            StatusCode::OK
-        } else {
-            StatusCode::NOT_FOUND
-        };
-        std::future::ready(Ok::<_, Infallible>(empty(status)))
-    });
+/// Report whether the route table can serve requests.
+async fn serve_health(stream: tokio::net::TcpStream, front: Arc<Front>) {
+    let releases = &front.releases;
+    let service = service_fn(
+        |request: hyper::Request<hyper::body::Incoming>| async move {
+            let status = if request.uri().path() != HEALTH_PATH {
+                StatusCode::NOT_FOUND
+            } else if releases.ready().await {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            Ok::<_, Infallible>(empty(status))
+        },
+    );
     if let Err(error) = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
@@ -711,6 +734,7 @@ async fn serve_connection(
     peer: IpAddr,
     front: Arc<Front>,
     permit: Option<OwnedSemaphorePermit>,
+    mut draining: watch::Receiver<()>,
 ) {
     let admitted = permit.is_some();
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -741,13 +765,20 @@ async fn serve_connection(
             Ok::<_, Infallible>(response)
         }
     });
-    if let Err(error) = hyper::server::conn::http1::Builder::new()
+    let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .keep_alive(admitted)
-        .serve_connection(TokioIo::new(stream), service)
-        .await
-    {
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    let result = tokio::select! {
+        result = &mut connection => result,
+        _ = draining.changed() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    if let Err(error) = result {
         tracing::debug!(%error, "web connection closed");
     }
     drop(permit);
@@ -954,8 +985,26 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_allows_work_to_finish_and_cancels_stalled_connections() {
+        let (stop, mut draining) = watch::channel(());
+        let mut tasks = tokio::task::JoinSet::new();
+        let (finished, response) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            let _ = draining.changed().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            finished.send(()).unwrap();
+        });
+        let stalled = tasks.spawn(std::future::pending());
+        let start = tokio::time::Instant::now();
+        drain(tasks, stop).await;
+        response.await.unwrap();
+        assert!(stalled.is_finished());
+        assert_eq!(start.elapsed(), DRAIN_TIMEOUT);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn health_answers_and_routes_refuse_while_routes_wait_for_discovery() {
+    async fn health_and_routes_return_503_until_discovery() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
         // No Kubernetes API answers, so the route table never finishes loading.
         let api =
@@ -985,7 +1034,7 @@ mod tests {
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
             let probe = tokio::task::spawn_blocking(move || probe(health_address));
-            assert_eq!(probe.await.unwrap().unwrap(), 200);
+            assert_eq!(probe.await.unwrap().unwrap(), 503);
             for (host, path) in [
                 ("dev.acme.example.test", "/config.json"),
                 ("acme.example.test", "/shop/stock/api/health"),
