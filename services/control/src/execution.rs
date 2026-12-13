@@ -1,8 +1,7 @@
 //! Native operation adapters. Route admission always precedes execution.
 
-use serde::Deserialize as _;
 use serde_json::Value;
-use wamn_app::native_routes::DeliveryError;
+use wamn_app::native_routes::{DeliveryError, Refusal, parse, parse_route};
 use wamn_env::env::worker::{EnvOperation, Task};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::ProjectId;
@@ -12,9 +11,8 @@ use wamn_routes::host_wire::{
 };
 use wamn_routes::{HostAttachment, HostOperation, HostRouteAuthority, host_operations as routes};
 
-use crate::control_route::{ProjectTarget, decode_route, invalid_input, operation_refusal};
+use crate::control_route::{invalid_input, operation_refusal};
 use crate::platform_event::Command;
-use wamn_app::native_routes::Refusal;
 
 mod service;
 
@@ -62,12 +60,21 @@ impl Execution<'_> {
                 | HostOperation::ProjectEnvDeactivate
                 | HostOperation::EnvOperationStatus,
             ) => {
-                let target = ProjectTarget::deserialize(&payload)
-                    .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))?;
+                #[derive(serde::Deserialize)]
+                struct ProjectEnvTarget {
+                    project: ProjectId,
+                    env: Option<wamn_registry::EnvName>,
+                }
+                let target = parse::<ProjectEnvTarget>(&payload)?;
                 (Some(target.project), target.env)
             }
             (HostRouteAuthority::ProjectAdmin, _) => {
-                let project = ProjectId::deserialize(&payload["project"])
+                let project = payload["project"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        Refusal::Delivery(DeliveryError::InvalidPayload("/project".into()))
+                    })?
+                    .parse()
                     .map_err(|_| invalid_input("project"))?;
                 (Some(project), None)
             }
@@ -81,34 +88,34 @@ impl Execution<'_> {
 
         let parsed = match operation {
             HostOperation::EnvConfigure => {
-                decode_route(&routes::ENV_CONFIGURE, payload).map(Request::Configure)
+                parse_route(&routes::ENV_CONFIGURE, payload).map(Request::Configure)
             }
             HostOperation::ProjectEnvDeactivate => {
-                decode_route(&routes::PROJECT_ENV_DEACTIVATE, payload).map(Request::Deactivate)
+                parse_route(&routes::PROJECT_ENV_DEACTIVATE, payload).map(Request::Deactivate)
             }
             HostOperation::EnvOperationStatus => {
-                decode_route(&routes::ENV_OPERATION_STATUS, payload).map(Request::EnvStatus)
+                parse_route(&routes::ENV_OPERATION_STATUS, payload).map(Request::EnvStatus)
             }
-            HostOperation::ApiServiceCreate => decode_route(&routes::API_SERVICE_CREATE, payload)
+            HostOperation::ApiServiceCreate => parse_route(&routes::API_SERVICE_CREATE, payload)
                 .map(Service::CreateApiService)
                 .map(Request::Service),
             HostOperation::ServicePrincipalCreate => {
-                decode_route(&routes::SERVICE_PRINCIPAL_CREATE, payload)
+                parse_route(&routes::SERVICE_PRINCIPAL_CREATE, payload)
                     .map(Service::CreatePrincipal)
                     .map(Request::Service)
             }
             HostOperation::ServicePrincipalDisable => {
-                decode_route(&routes::SERVICE_PRINCIPAL_DISABLE, payload)
+                parse_route(&routes::SERVICE_PRINCIPAL_DISABLE, payload)
                     .map(Service::DisablePrincipal)
                     .map(Request::Service)
             }
-            HostOperation::PatIssue => decode_route(&routes::PAT_ISSUE, payload)
+            HostOperation::PatIssue => parse_route(&routes::PAT_ISSUE, payload)
                 .map(Service::IssuePat)
                 .map(Request::Service),
-            HostOperation::PatList => decode_route(&routes::PAT_LIST, payload)
+            HostOperation::PatList => parse_route(&routes::PAT_LIST, payload)
                 .map(Service::ListPats)
                 .map(Request::Service),
-            HostOperation::PatRevoke => decode_route(&routes::PAT_REVOKE, payload)
+            HostOperation::PatRevoke => parse_route(&routes::PAT_REVOKE, payload)
                 .and_then(|request| {
                     Ok(Service::RevokePat {
                         prefix: request

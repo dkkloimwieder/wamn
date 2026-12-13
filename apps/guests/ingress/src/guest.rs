@@ -21,7 +21,17 @@ struct Component;
 
 impl Guest for Component {
     async fn handle(request: Request) -> Result<Response, ErrorCode> {
-        let head = request_head(&request);
+        let head = match request_head(&request) {
+            Ok(head) => head,
+            Err(name) => {
+                return Ok(send_response(super::detailed_error_response(
+                    400,
+                    "invalid-header",
+                    None,
+                    Some(serde_json::json!({"header": name})),
+                )));
+            }
+        };
         let mut backend = GuestBackend;
         let mut body = WasiBody {
             request: Some(request),
@@ -122,7 +132,7 @@ impl BodyReader for WasiBody {
     }
 }
 
-fn request_head(request: &Request) -> RequestHead {
+fn request_head(request: &Request) -> Result<RequestHead, String> {
     let method = match request.get_method() {
         Method::Get => "GET".to_string(),
         Method::Head => "HEAD".to_string(),
@@ -139,12 +149,11 @@ fn request_head(request: &Request) -> RequestHead {
         .get_headers()
         .copy_all()
         .into_iter()
-        .filter_map(|(name, value)| {
-            String::from_utf8(value)
-                .ok()
-                .map(|value| Header { name, value })
+        .map(|(name, value)| {
+            let value = wamn_routes::header_text(&name, value).map_err(str::to_owned)?;
+            Ok(Header { name, value })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     // Origin-form HTTP requests carry their authority in the Host header.
     let authority = request.get_authority().unwrap_or_else(|| {
         headers
@@ -152,14 +161,14 @@ fn request_head(request: &Request) -> RequestHead {
             .find(|header| header.name.eq_ignore_ascii_case("host"))
             .map_or_default(|header| header.value.clone())
     });
-    RequestHead {
+    Ok(RequestHead {
         method,
         authority,
         target: request
             .get_path_with_query()
             .unwrap_or_else(|| "/".to_string()),
         headers,
-    }
+    })
 }
 
 fn send_response(response: HttpResponse) -> Response {

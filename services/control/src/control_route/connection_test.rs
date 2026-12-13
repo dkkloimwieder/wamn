@@ -13,7 +13,7 @@ use crate::connections::{
     project::{Administration, required_connection_version},
 };
 
-use super::{ControlRoutes, Refusal, decode_route, integration::connection_refusal};
+use super::{ControlRoutes, Refusal, integration::connection_refusal, parse_route};
 
 impl ControlRoutes<'_> {
     pub(super) async fn connection_test(
@@ -22,7 +22,7 @@ impl ControlRoutes<'_> {
         caller: &PrincipalId,
         payload: Value,
     ) -> Result<Value, Refusal> {
-        let request = decode_route(&routes::CONNECTION_TEST, payload)?;
+        let request = parse_route(&routes::CONNECTION_TEST, payload)?;
         match tokio::time::timeout(
             Duration::from_secs(10),
             self.connection_test_in(attachment, caller, request),

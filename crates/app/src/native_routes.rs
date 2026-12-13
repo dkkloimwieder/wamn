@@ -24,7 +24,7 @@ pub enum DeliveryError {
     Retry { after_ms: u64 },
     SourceNotFound,
     InvalidRequest,
-    InvalidPayload,
+    InvalidPayload(String),
     ExecutionFailed,
     PermissionDenied(PermissionDenial),
 }
@@ -54,17 +54,33 @@ impl From<anyhow::Error> for Refusal {
 
 /// Parse the JSON input of an admitted native route.
 pub fn parse<T: serde::de::DeserializeOwned>(payload: &Value) -> Result<T, Refusal> {
-    T::deserialize(payload).map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+    serde_path_to_error::deserialize(payload).map_err(|error| invalid_payload(error.path()))
+}
+
+fn invalid_payload(path: &serde_path_to_error::Path) -> Refusal {
+    use serde_path_to_error::Segment;
+    let mut pointer = String::new();
+    for segment in path {
+        let token = match segment {
+            Segment::Map { key } | Segment::Enum { variant: key } => host_wire::pointer_token(key),
+            Segment::Seq { index } => index.to_string(),
+            Segment::Unknown => break,
+        };
+        pointer.push('/');
+        pointer.push_str(&token);
+    }
+    Refusal::Delivery(DeliveryError::InvalidPayload(pointer))
 }
 
 /// Decode a request with the contract of its host operation.
-pub fn parse_route<I: serde::de::DeserializeOwned, O: serde::Serialize>(
+pub fn parse_route<'de, I: serde::de::DeserializeOwned, O: serde::Serialize>(
     route: &wamn_routes::HostRouteContract<I, O>,
-    payload: &Value,
+    payload: impl serde::Deserializer<'de>,
 ) -> Result<I, Refusal> {
+    let mut track = serde_path_to_error::Track::new();
     route
-        .parse(payload)
-        .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+        .parse(serde_path_to_error::Deserializer::new(payload, &mut track))
+        .map_err(|_| invalid_payload(&track.path()))
 }
 
 /// Decode, handle and report one admitted native route request.
@@ -80,7 +96,7 @@ pub async fn serve(
     ) -> Result<Value, Refusal>,
 ) -> Result<DeliveryOutcome, DeliveryError> {
     let (request_id, input) =
-        host_wire::request_element(payload, attachment).ok_or(DeliveryError::InvalidPayload)?;
+        host_wire::request_element(payload, attachment).map_err(DeliveryError::InvalidPayload)?;
     let result = handle(
         attachment,
         caller,
@@ -101,6 +117,15 @@ fn delivery_outcome(
         Ok(result) => Ok(result),
         Err(Refusal::Declared(error)) => {
             Err(serde_json::to_value(error).map_err(|_| DeliveryError::ExecutionFailed)?)
+        }
+        Err(Refusal::Delivery(DeliveryError::InvalidPayload(mut pointer))) => {
+            let prefix = if request_id.is_some() {
+                "/0/value"
+            } else {
+                "/0"
+            };
+            pointer.insert_str(0, prefix);
+            return Err(DeliveryError::InvalidPayload(pointer));
         }
         Err(Refusal::Delivery(error)) => return Err(error),
         Err(Refusal::Failed(error)) => {
@@ -124,7 +149,10 @@ pub fn http_result(
     let file = attachment.route.operation.is_file_json();
     match outcome {
         Ok(body) => (200, body),
-        Err(DeliveryError::InvalidPayload) if file => (400, refusal_body("invalid-input")),
+        Err(DeliveryError::InvalidPayload(pointer)) => (
+            400,
+            json!({"error":{"code":"schema-invalid","data":{"pointer":pointer}}}),
+        ),
         Err(DeliveryError::ExecutionFailed) if file => (503, refusal_body(FILE_UNAVAILABLE)),
         Err(DeliveryError::PermissionDenied(denial)) => (
             403,
@@ -226,4 +254,20 @@ pub fn bounded_node_deadline_ms(deadline_ms: Option<u64>) -> u64 {
     deadline_ms
         .unwrap_or(MAX_HOST_CALL_MS)
         .clamp(1, MAX_HOST_CALL_MS)
+}
+
+#[test]
+fn schema_errors_point_into_the_request() {
+    use wamn_routes::{HostOperation, host_operations as routes};
+
+    let (_, attachment) = HostRouteSet::App
+        .attachments()
+        .find(|(_, route)| route.route.operation == HostOperation::AppUserLookup)
+        .unwrap();
+    let error = parse_route(&routes::APP_USER_LOOKUP, &json!({"x~/":1})).unwrap_err();
+    let outcome = delivery_outcome(attachment, None, Err(error));
+    let (status, body) = http_result(attachment, outcome);
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["code"], "schema-invalid");
+    assert_eq!(body["error"]["data"]["pointer"], "/0/x~0~1");
 }

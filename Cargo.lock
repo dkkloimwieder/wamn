@@ -6193,6 +6193,7 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "tracing",
  "wamn-connection-type",
  "wamn-digest",
@@ -6553,7 +6554,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "sqlx",
  "tokio",
  "tracing",
@@ -7396,6 +7396,7 @@ dependencies = [
 name = "wamn-routes"
 version = "0.1.0"
 dependencies = [
+ "http",
  "schemars 0.8.22",
  "serde",
  "serde_json",

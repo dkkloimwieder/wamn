@@ -21,7 +21,8 @@ use tokio::io::{AsyncRead, ReadBuf};
 use wamn_routes::host_operations as routes;
 pub(crate) use wamn_routes::host_wire::FileExposeRequestExposure as Exposure;
 use wamn_routes::host_wire::{
-    FileDeleteRequest, FileDeleteResult, FileExposeRequest, FileExposeResult, FilePutResult,
+    FileDeleteRequest, FileDeleteResult, FileExposeRequest, FileExposeResult, FileGetRequest,
+    FilePutResult,
 };
 use wamn_routes::{HostAttachment, HostOperation, HostRouteSet};
 use wasmtime_wasi_http::WasiBody;
@@ -29,7 +30,7 @@ use wasmtime_wasi_http::WasiBody;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wamn_app::app_config::{AppConfig, AppConnection};
-use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, Header, RoutePolicy};
+use wamn_app::ingress::{self, AuthenticatedCaller, CredentialType, RoutePolicy};
 use wamn_app::native_routes::FILE_UNAVAILABLE;
 use wamn_blobstore::client::ObjectStorage;
 use wamn_blobstore::files::{FileStorageError, FileStorageErrorType, StoredFiles};
@@ -409,7 +410,7 @@ impl FileRoutes {
             .map_err(|error| failed("response", error))
     }
 
-    async fn delete(
+    pub async fn delete(
         &self,
         caller: &AuthenticatedCaller,
         attachment: &HostAttachment,
@@ -465,7 +466,7 @@ impl FileRoutes {
             .map_err(|error| failed("response", error))
     }
 
-    async fn expose(
+    pub async fn expose(
         &self,
         caller: &AuthenticatedCaller,
         attachment: &HostAttachment,
@@ -574,53 +575,26 @@ impl FileRoutes {
             .map_err(Into::into)
     }
 
-    pub async fn handle(
+    pub async fn metadata(
         &self,
-        attachment: &HostAttachment,
         caller: &AuthenticatedCaller,
-        payload: &Value,
+        attachment: &HostAttachment,
+        request: FileGetRequest,
     ) -> Result<Value, FileError> {
-        match attachment.route.operation {
-            HostOperation::FileGet => {
-                let request = routes::FILE_GET
-                    .parse(payload)
-                    .map_err(|_| invalid_input())?;
-                require_permission(caller, attachment)?;
-                let row = self
-                    .record(caller, &request.app, request.file_id, attachment)
-                    .await?;
-                require_exposure(row.exposure)?;
-                routes::FILE_GET
-                    .answer(FileExposeResult {
-                        file_id: row.id.to_string(),
-                        exposure: row.exposure,
-                        url: row.url,
-                    })
-                    .map_err(|error| failed("response", error))
-            }
-            HostOperation::FileDelete => {
-                self.delete(
-                    caller,
-                    attachment,
-                    routes::FILE_DELETE
-                        .parse(payload)
-                        .map_err(|_| invalid_input())?,
-                )
-                .await
-            }
-            HostOperation::FileExpose => {
-                self.expose(
-                    caller,
-                    attachment,
-                    routes::FILE_EXPOSE
-                        .parse(payload)
-                        .map_err(|_| invalid_input())?,
-                )
-                .await
-            }
-            _ => Err(refused(FileRefusal::InvalidInput, "operation")),
-        }
+        require_permission(caller, attachment)?;
+        let row = self
+            .record(caller, &request.app, request.file_id, attachment)
+            .await?;
+        require_exposure(row.exposure)?;
+        routes::FILE_GET
+            .answer(FileExposeResult {
+                file_id: row.id.to_string(),
+                exposure: row.exposure,
+                url: row.url,
+            })
+            .map_err(|error| failed("response", error))
     }
+
     pub async fn http(
         &self,
         routing: &IngressRouting,
@@ -653,17 +627,10 @@ impl FileRoutes {
         if request.method().as_str() != attachment.method() {
             return Ok(error_response(405, "method_not_allowed"));
         }
-        let headers: Result<Vec<_>, _> = request
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                value.to_str().map(|value| Header {
-                    name: name.to_string(),
-                    value: value.to_owned(),
-                })
-            })
-            .collect();
-        let headers = headers.map_err(|_| refused(FileRefusal::InvalidInput, "headers"))?;
+        let headers = match wamn_http::native_routes::request_headers(request.headers()) {
+            Ok(headers) => headers,
+            Err(response) => return Ok(response),
+        };
         let caller = match routing
             .authenticate_policy(
                 self.context.connections.project_env_key(),
@@ -796,10 +763,6 @@ fn require_binding(connection: &FileConnection, write: bool) -> Result<(), FileE
     }
     Ok(())
 }
-fn invalid_input() -> FileError {
-    refused(FileRefusal::InvalidInput, "input")
-}
-
 fn require_exposure(exposure: Exposure) -> Result<(), FileError> {
     if exposure == Exposure::Private {
         Err(refused(FileRefusal::Private, "file_id"))

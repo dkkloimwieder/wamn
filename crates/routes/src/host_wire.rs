@@ -19,39 +19,40 @@ pub use types::*;
 pub fn request_element(
     payload: Value,
     attachment: &HostAttachment,
-) -> Option<(Option<Value>, Value)> {
+) -> Result<(Option<Value>, Value), String> {
     let Value::Array(elements) = payload else {
-        return None;
+        return Err(String::new());
     };
-    let [mut element] = <[Value; 1]>::try_from(elements).ok()?;
-    let read = attachment.method() == "GET";
-    // File handlers report invalid fields as declared refusals.
-    if attachment.route.operation.is_file_json() {
-        if read {
-            return Some((None, element));
-        }
-        let request_id = element
-            .get_mut("request_id")
-            .map_or(Value::Null, Value::take);
-        let value = element.get_mut("value").map_or(Value::Null, Value::take);
-        return Some((Some(request_id), value));
-    }
+    let [element] = <[Value; 1]>::try_from(elements).map_err(|_| String::new())?;
     let Value::Object(mut element) = element else {
-        return None;
+        return Err("/0".into());
     };
-    if read {
-        return Some((None, Value::Object(element)));
+    if attachment.method() == "GET" {
+        return Ok((None, Value::Object(element)));
     }
     let Some(Value::String(request_id)) = element.remove("request_id") else {
-        return None;
+        return Err("/0/request_id".into());
     };
+    if request_id.is_empty() {
+        return Err("/0/request_id".into());
+    }
     let value = element
         .remove("value")
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    let valid_value = value.is_object()
-        || (attachment.route.operation == HostOperation::AppDefault && value.is_null());
-    (element.is_empty() && !request_id.is_empty() && valid_value)
-        .then_some((Some(Value::String(request_id)), value))
+    if !value.is_object()
+        && !(attachment.route.operation == HostOperation::AppDefault && value.is_null())
+    {
+        return Err("/0/value".into());
+    }
+    if let Some(name) = element.keys().next() {
+        return Err(format!("/0/{}", pointer_token(name)));
+    }
+    Ok((Some(Value::String(request_id)), value))
+}
+
+/// Escape a property name for an RFC 6901 pointer.
+pub fn pointer_token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
 }
 
 /// Encode one native operation outcome. Write outcomes echo the request ID.

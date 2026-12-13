@@ -12,7 +12,7 @@ use wamn_app::ingress::AuthenticatedCaller;
 use wamn_app::native_routes::{DeliveryError, Refusal, parse_route};
 use wamn_authentication::authorization::Authorization;
 use wamn_plugin::OperationHost;
-use wamn_plugin::blobstore::file_route::{FileRefusal, FileRoutes};
+use wamn_plugin::blobstore::file_route::{FileError, FileRefusal, FileRoutes};
 use wamn_routes::host_operations as routes;
 use wamn_routes::host_wire::{DeclaredRefusal, PermissionMineResult};
 
@@ -24,6 +24,35 @@ pub(super) struct HostRouteDelivery {
     postgres: Arc<OperationHost>,
     authorization: Arc<Authorization>,
     project_env_key: wamn_registry::ProjectEnvKey,
+}
+
+fn file_refusal(attachment: &HostAttachment, error: FileError) -> Refusal {
+    let refusal = match error.refusal {
+        Some(FileRefusal::InvalidInput) => DeclaredRefusal::InvalidInput {
+            field: error.field.into(),
+            message: None,
+        },
+        Some(FileRefusal::PermissionDenied) => DeclaredRefusal::PermissionDenied {
+            operation: attachment.reference.as_str().into(),
+        },
+        Some(FileRefusal::NotFound) => DeclaredRefusal::FileNotFound {
+            field: error.field.into(),
+        },
+        Some(FileRefusal::Private) => DeclaredRefusal::FilePrivate {
+            field: error.field.into(),
+        },
+        Some(FileRefusal::BindingRefused) => DeclaredRefusal::BindingRefused {
+            field: error.field.into(),
+        },
+        Some(FileRefusal::Referenced) => DeclaredRefusal::FileReferenced {
+            field: error.field.into(),
+        },
+        Some(FileRefusal::CdnHostRequired) => DeclaredRefusal::CdnHostRequired {
+            field: error.field.into(),
+        },
+        None => return Refusal::Failed(error.into()),
+    };
+    refusal.into()
 }
 
 impl HostRouteDelivery {
@@ -102,38 +131,33 @@ impl HostRouteDelivery {
             {
                 Err(Refusal::Delivery(DeliveryError::Retry { after_ms }))
             }
-            HostOperation::FileGet | HostOperation::FileDelete | HostOperation::FileExpose => self
+            HostOperation::FileGet => self
                 .files
-                .handle(attachment, &caller, &payload)
+                .metadata(
+                    &caller,
+                    attachment,
+                    parse_route(&routes::FILE_GET, &payload)?,
+                )
                 .await
-                .map_err(|error| {
-                    let refusal = match error.refusal {
-                        Some(FileRefusal::InvalidInput) => DeclaredRefusal::InvalidInput {
-                            field: error.field.into(),
-                            message: None,
-                        },
-                        Some(FileRefusal::PermissionDenied) => DeclaredRefusal::PermissionDenied {
-                            operation: attachment.reference.as_str().into(),
-                        },
-                        Some(FileRefusal::NotFound) => DeclaredRefusal::FileNotFound {
-                            field: error.field.into(),
-                        },
-                        Some(FileRefusal::Private) => DeclaredRefusal::FilePrivate {
-                            field: error.field.into(),
-                        },
-                        Some(FileRefusal::BindingRefused) => DeclaredRefusal::BindingRefused {
-                            field: error.field.into(),
-                        },
-                        Some(FileRefusal::Referenced) => DeclaredRefusal::FileReferenced {
-                            field: error.field.into(),
-                        },
-                        Some(FileRefusal::CdnHostRequired) => DeclaredRefusal::CdnHostRequired {
-                            field: error.field.into(),
-                        },
-                        None => return Refusal::Failed(error.into()),
-                    };
-                    refusal.into()
-                }),
+                .map_err(|error| file_refusal(attachment, error)),
+            HostOperation::FileDelete => self
+                .files
+                .delete(
+                    &caller,
+                    attachment,
+                    parse_route(&routes::FILE_DELETE, &payload)?,
+                )
+                .await
+                .map_err(|error| file_refusal(attachment, error)),
+            HostOperation::FileExpose => self
+                .files
+                .expose(
+                    &caller,
+                    attachment,
+                    parse_route(&routes::FILE_EXPOSE, &payload)?,
+                )
+                .await
+                .map_err(|error| file_refusal(attachment, error)),
             HostOperation::AppUserList
             | HostOperation::AppUserLookup
             | HostOperation::FileLookup

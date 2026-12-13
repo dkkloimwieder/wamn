@@ -18,8 +18,8 @@ use wamn_connection::project_connections::EventType;
 use wamn_envelope::encryption::{Encrypted, Envelope};
 use zeroize::Zeroizing;
 
-use crate::control_route::{decode_route, invalid_input};
-use wamn_app::native_routes::Refusal;
+use crate::control_route::invalid_input;
+use wamn_app::native_routes::{Refusal, parse_route};
 
 use super::project::{
     Administration, ConnectionInsert, ConnectionRow, ConnectionState, CopySource, EventRow,
@@ -80,14 +80,14 @@ pub(crate) fn request_target(
     let mut before = None;
     let (project, env, name, source_env) = match operation {
         HostOperation::IntegrationTypeList => {
-            let request = decode_route(&routes::INTEGRATION_TYPE_LIST, request)?;
+            let request = parse_route(&routes::INTEGRATION_TYPE_LIST, request)?;
             (request.project, None, None, None)
         }
         HostOperation::ExternalSystemList | HostOperation::ConnectionList => {
             let request = if operation == HostOperation::ExternalSystemList {
-                decode_route(&routes::EXTERNAL_SYSTEM_LIST, request)?
+                parse_route(&routes::EXTERNAL_SYSTEM_LIST, request)?
             } else {
-                decode_route(&routes::CONNECTION_LIST, request)?
+                parse_route(&routes::CONNECTION_LIST, request)?
             };
             (request.project, Some(request.env), None, None)
         }
@@ -96,28 +96,28 @@ pub(crate) fn request_target(
                 HostOperation::ExternalSystemWrite => &routes::EXTERNAL_SYSTEM_WRITE,
                 _ => &routes::EXTERNAL_SYSTEM_DELETE,
             };
-            let request = decode_route(route, request)?;
+            let request = parse_route(route, request)?;
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionAuthorize => {
-            let request = decode_route(&routes::CONNECTION_AUTHORIZE, request)?;
+            let request = parse_route(&routes::CONNECTION_AUTHORIZE, request)?;
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionGet => {
-            let request = decode_route(&routes::CONNECTION_GET, request)?;
+            let request = parse_route(&routes::CONNECTION_GET, request)?;
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionDeactivate => {
-            let request = decode_route(&routes::CONNECTION_DEACTIVATE, request)?;
+            let request = parse_route(&routes::CONNECTION_DEACTIVATE, request)?;
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionEvents => {
-            let request = decode_route(&routes::CONNECTION_EVENTS, request)?;
+            let request = parse_route(&routes::CONNECTION_EVENTS, request)?;
             before = request.before;
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionWrite => {
-            let request = decode_route(&routes::CONNECTION_WRITE, request)?;
+            let request = parse_route(&routes::CONNECTION_WRITE, request)?;
             if request.integration_type.is_empty() {
                 return Err(invalid_input("integration_type"));
             }
@@ -140,7 +140,7 @@ pub(crate) fn request_target(
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionCopy => {
-            let request = decode_route(&routes::CONNECTION_COPY, request)?;
+            let request = parse_route(&routes::CONNECTION_COPY, request)?;
             (
                 request.project,
                 Some(request.env),
@@ -149,12 +149,12 @@ pub(crate) fn request_target(
             )
         }
         HostOperation::ConnectionSetCredential => {
-            let request = decode_route(&routes::CONNECTION_SET_CREDENTIAL, request)?;
+            let request = parse_route(&routes::CONNECTION_SET_CREDENTIAL, request)?;
             write.credential = Some(request.credential);
             (request.project, Some(request.env), Some(request.name), None)
         }
         HostOperation::ConnectionActivate => {
-            let request = decode_route(&routes::CONNECTION_ACTIVATE, request)?;
+            let request = parse_route(&routes::CONNECTION_ACTIVATE, request)?;
             write.credential = request.credential;
             (request.project, Some(request.env), Some(request.name), None)
         }
@@ -924,7 +924,7 @@ mod tests {
     fn candidate_versions_are_optional_positive_integers() {
         let mut request = json!({"project":"one","env":"dev","name":"api","parameters":{}});
         let parse = |payload: &Value| {
-            let request = decode_route(&routes::CONNECTION_TEST, payload)?;
+            let request = parse_route(&routes::CONNECTION_TEST, payload)?;
             validate_test_request(&request)
         };
         parse(&request).unwrap();
@@ -932,7 +932,13 @@ mod tests {
             request["version"] = version;
             parse(&request).unwrap();
         }
-        for version in [json!(0), json!(-1), json!(i64::MAX), json!("1")] {
+        for version in [json!(i64::MAX), json!("1")] {
+            request["version"] = version;
+            assert!(matches!(parse(&request),
+                Err(Refusal::Delivery(wamn_app::native_routes::DeliveryError::InvalidPayload(pointer))) if pointer == "/version"
+            ));
+        }
+        for version in [json!(0), json!(-1)] {
             request["version"] = version;
             let error = parse(&request).unwrap_err();
             assert!(matches!(error, Refusal::Declared(refusal) if matches!(

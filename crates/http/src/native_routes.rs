@@ -45,16 +45,10 @@ where
     if attachment.method() != parts.method.as_str() {
         return error_response(405, "method-not-allowed");
     }
-    let headers: Vec<_> = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value.to_str().ok().map(|value| Header {
-                name: name.to_string(),
-                value: value.to_owned(),
-            })
-        })
-        .collect();
+    let headers = match request_headers(&parts.headers) {
+        Ok(headers) => headers,
+        Err(response) => return response,
+    };
     let caller = match authenticate(id, attachment, &headers, &[]).await {
         Ok(caller) => caller,
         Err(error) => return error_response(error.status, &error.code),
@@ -115,6 +109,27 @@ where
     json_response(status, &body)
 }
 
+/// Decode all native request headers before authentication.
+pub fn request_headers<E>(
+    headers: &hyper::HeaderMap,
+) -> Result<Vec<Header>, Response<UnsyncBoxBody<Bytes, E>>> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = wamn_routes::header_text(name.as_str(), value).map_err(|name| {
+                json_response(
+                    400,
+                    &json!({"error":{"code":"invalid-header","data":{"header":name}}}),
+                )
+            })?;
+            Ok(Header {
+                name: name.to_string(),
+                value,
+            })
+        })
+        .collect()
+}
+
 /// The native HTTP equivalent of the operation's rate-limited result.
 pub fn retry_response<E>(ms: u64) -> Response<UnsyncBoxBody<Bytes, E>> {
     let mut response = json_response(
@@ -171,4 +186,31 @@ async fn app_refuses_missing_credentials_before_reading_an_oversized_body() {
     )
     .await;
     assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
+async fn invalid_header_names_the_header_before_authentication() {
+    let routes = HostRouteSet::App;
+    let (_, route) = routes
+        .attachments()
+        .find(|(_, route)| route.path().is_some())
+        .unwrap();
+    let request = Request::builder()
+        .method(route.method())
+        .uri(route.path().unwrap())
+        .header("x-label", "é")
+        .body(Full::new(Bytes::new()).boxed_unsync())
+        .unwrap();
+    let response = respond(
+        routes,
+        request,
+        async |_, _, _, _| unreachable!(),
+        async |_, _, _, _| unreachable!(),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "invalid-header");
+    assert_eq!(body["error"]["data"]["header"], "x-label");
 }

@@ -180,20 +180,7 @@ impl AppRoutes<'_> {
                 .await
             }
             HostOperation::FileLookup => {
-                let request = routes::FILE_LOOKUP.parse(payload).map_err(|_| {
-                    let field = if payload
-                        .as_object()
-                        .is_some_and(|fields| fields.keys().all(|name| name == "ids"))
-                    {
-                        "ids"
-                    } else {
-                        "input"
-                    };
-                    DeclaredRefusal::InvalidInput {
-                        field: field.into(),
-                        message: None,
-                    }
-                })?;
+                let request = parse_route(&routes::FILE_LOOKUP, payload)?;
                 self.run(attachment, caller, false, async |client| {
                     let files = wamn_plugin::blobstore::lookup_metadata(
                         client,
@@ -560,22 +547,21 @@ mod tests {
             Default::default(),
             None,
         );
-        for (value, expected_field) in [
-            (json!({"ids": []}), "ids"),
-            (json!({"ids": ["invalid"]}), "ids"),
-            (json!({"ids": [uuid::Uuid::nil()], "extra": true}), "input"),
+        for (value, expected_pointer) in [
+            (json!({"ids": []}), "/ids"),
+            (json!({"ids": ["invalid"]}), "/ids/0"),
+            (json!({"ids": [uuid::Uuid::nil()], "extra": true}), "/extra"),
         ] {
             let error = host
                 .serve(attachment, &caller, &value, &project_env_key)
                 .await
                 .unwrap_err();
-            let Refusal::Declared(error) = error else {
-                anyhow::bail!("expected a declared file lookup refusal: {error:?}");
+            let Refusal::Delivery(wamn_app::native_routes::DeliveryError::InvalidPayload(pointer)) =
+                error
+            else {
+                anyhow::bail!("expected a file lookup schema refusal");
             };
-            let DeclaredRefusal::InvalidInput { field, .. } = *error else {
-                anyhow::bail!("expected an invalid input refusal: {error:?}");
-            };
-            assert_eq!(field, expected_field, "{value}");
+            assert_eq!(pointer, expected_pointer);
         }
         Ok(())
     }

@@ -396,8 +396,7 @@ pub struct AppDeployRequest {
     #[schemars(with = "String")]
     pub env: wamn_registry::EnvName,
     #[schemars(title = "Release digest")]
-    #[schemars(with = "String")]
-    pub release: wamn_digest::Digest,
+    pub release: String,
     #[schemars(title = "Application")]
     #[schemars(with = "String")]
     pub app: wamn_registry::AppName,
@@ -619,8 +618,7 @@ pub struct EnvConfigureRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnvDocumentRequest {
-    #[schemars(with = "String")]
-    pub env: wamn_registry::EnvName,
+    pub env: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -972,8 +970,7 @@ pub struct SchemaDiffRequest {
     #[schemars(with = "String")]
     pub app: wamn_registry::AppName,
     #[schemars(title = "Release digest")]
-    #[schemars(with = "Option<String>")]
-    pub release: Option<wamn_digest::Digest>,
+    pub release: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]

@@ -121,7 +121,9 @@ On success, the host returns HTTP 200 with `[{"request_id", "value"}]`.
 A declared refusal also returns HTTP 200 with `[{"request_id", "error": {"code", "detail"}}]`.
 A read has no `request_id`.
 The host returns HTTP 400 `malformed-json` for malformed JSON.
-For `DeliveryError::InvalidPayload`, the host returns HTTP 400 `invalid-input` on a file JSON route and HTTP 503 `execution-failed` on other routes.
+For a request that fails its schema, the host returns HTTP 400 `schema-invalid` with the JSON pointer in `error.data.pointer`.
+The ingress guest and native JSON and file routes reject a header that fails `HeaderValue::to_str`.
+They return HTTP 400 `invalid-header` with the header name in `error.data.header`.
 The host returns HTTP 403 `permission-denied` for a route grant refusal.
 
 Native file upload uses `POST /api/<app>/files` with a byte stream and requires the `wamn-control:file/put` permission.
@@ -197,12 +199,12 @@ The [application route contracts](../../crates/routes/src/host_route.rs) define 
 Use the `wamn` role commands to manage application roles, user assignments, and permissions.
 The control reads `project.list`, `user.list`, `user.access`, `env.list`, `member.list`, and `control.mine` accept optional `limit` and `cursor` members.
 Either member starts paging. `limit` accepts integers from 1 through 100 and defaults to 100 in paging mode.
-Explicit nulls refuse. A request with neither member returns every row.
+An explicit null or a wrong JSON type returns HTTP 400 `schema-invalid`. A request with neither member returns every row.
 Each answer adds nullable `next_cursor` and `total` members. `control.mine` repeats `org_admin` on every page.
 `total` is the full count only when a first page exhausts the set, or a whole-result request reads everything.
 Later pages return null totals, even on the last page. No list runs a count query.
 `member.list` also accepts an optional `env` member. With it, the answer keeps only the users with a membership in that environment of the project, and each row's `envs` names only that environment.
-The query applies the filter before the keyset and the limit. An unknown environment returns an empty list. An explicit null or a blank name refuses with `invalid_input`, `detail.field` `env`.
+The query applies the filter before the keyset and the limit. An unknown environment returns an empty list. An explicit null returns HTTP 400 `schema-invalid` at `/0/env`. A blank name returns `invalid_input` with `detail.field` set to `env`.
 
 `user.access` reads one user and the projects the caller can administer. The optional `project` restricts the result to one project.
 Each active project includes its environments and the user's effective membership in each one.
@@ -215,7 +217,7 @@ Users and members sort by email, then principal UUID. SQL comparisons use the sa
 Cursors encode canonical compact JSON as unpadded base64url and bind the operation, authenticated principal, org, applicable project, the `member.list` environment or its absence, and order.
 The `user.access` cursor also binds the addressed user and the caller's org admin status.
 If a valid cursor carries the caller's previous org admin status, `user.access` returns the first page and sets `restarted`.
-Malformed or mismatched cursors return `invalid_input` with `detail.field` set to `cursor`. Bad limits name `limit` in that field.
+Malformed or mismatched cursors return `invalid_input` with `detail.field` set to `cursor`. An integer within the `i32` range but outside 1 through 100 names `limit` in that field.
 Every page repeats authorization. Pages reflect current data, so an email change can move a user between pages.
 The native HTTP contract is version 0.10.0. `env.status` returns the whole result.
 

@@ -16,7 +16,7 @@ use wamn_routes::host_wire::{
 };
 use wamn_routes::{HostAttachment, host_operations as routes};
 
-use super::{ControlRoutes, Refusal, decode_route, identity_refusal, user_access_page};
+use super::{ControlRoutes, Refusal, identity_refusal, user_access_page};
 
 impl ControlRoutes<'_> {
     pub(super) async fn user_access(
@@ -28,7 +28,7 @@ impl ControlRoutes<'_> {
         let result = self
             .read(caller, async |connection| {
                 let org_admin = self.org_admin_scope(connection, attachment, caller).await?;
-                let request = decode_route(&routes::USER_ACCESS, payload)?;
+                let request = parse_route(&routes::USER_ACCESS, payload)?;
                 let (page, restarted) =
                     user_access_page(&request, attachment, caller, self.org, org_admin)?;
                 let user = org_users_page(

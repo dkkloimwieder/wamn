@@ -179,16 +179,18 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
             "{line}"
         );
     }
-    let (status, body) = request(
-        address,
-        &tokens[0],
-        "GET /wamn_control/env/document?env=%22BAD%20NAME%22",
-        "",
-    )
-    .await?;
-    assert_eq!(status, 200);
-    assert_eq!(body[0]["error"]["code"], "invalid_input");
-    assert_eq!(body[0]["error"]["detail"]["field"], "env");
+    for (actor, line) in [
+        (0, "GET /wamn_control/env/document?env=%22BAD%20NAME%22"),
+        (
+            2,
+            "GET /wamn_control/member/list?project=%22alpha%22&env=%22%22",
+        ),
+    ] {
+        let (status, body) = request(address, &tokens[actor], line, "").await?;
+        assert_eq!(status, 200);
+        assert_eq!(body[0]["error"]["code"], "invalid_input");
+        assert_eq!(body[0]["error"]["detail"]["field"], "env");
+    }
     let (status, body) = request(address, &tokens[0], "GET /wamn_control/user/list", "").await?;
     assert_eq!(status, 200);
     let users = body[0]["value"]["users"].as_array().expect("user list");

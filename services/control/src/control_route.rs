@@ -33,6 +33,7 @@
 use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
 use wamn_registry::{EnvName, OrgId, ProjectId};
+use wamn_routes::HostAttachment;
 use wamn_routes::HostOperation;
 use wamn_routes::HostRouteAuthority;
 use wamn_routes::host_operations as routes;
@@ -42,7 +43,6 @@ use wamn_routes::host_wire::{
     ProjectAdminGrantResult, ProjectCreated, ProjectListResult, ProjectListResultProject,
     ProjectStatus, UserAccessRequest, UserActivateResult, UserListResult,
 };
-use wamn_routes::{HostAttachment, HostRouteContract};
 mod connection_test;
 pub(crate) mod integration;
 pub(crate) mod oauth_authorization;
@@ -52,7 +52,7 @@ pub(crate) mod operations;
 pub(crate) mod users;
 
 use anyhow::Context as _;
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use wamn_app::native_routes::{DeliveryError, PermissionDenial, Refusal, parse, parse_route};
 use wamn_authentication::administration::{
@@ -87,26 +87,6 @@ pub(crate) fn invalid_input(field: impl Into<String>) -> Refusal {
         message: None,
     }
     .into()
-}
-
-pub(crate) fn decode_route<'de, I: DeserializeOwned, O: Serialize>(
-    route: &HostRouteContract<I, O>,
-    input: impl Deserializer<'de>,
-) -> Result<I, Refusal> {
-    let mut track = serde_path_to_error::Track::new();
-    let parsed = route.parse(serde_path_to_error::Deserializer::new(input, &mut track));
-    parsed.map_err(|error| {
-        if let Some(field) = track.path().iter().next() {
-            return invalid_input(field.to_string());
-        }
-        // Serde reports a missing member on the object itself.
-        let message = error.to_string();
-        let field = message
-            .strip_prefix("missing field `")
-            .and_then(|message| message.split_once('`'))
-            .map_or("value", |(field, _)| field);
-        invalid_input(field)
-    })
 }
 
 /// A refusal of the identity writes is the declared error of the route, with
@@ -199,11 +179,8 @@ pub(crate) struct ControlRoutes<'a> {
 
 /// The project that a project route names, read before its own request.
 #[derive(Deserialize)]
-pub(crate) struct ProjectTarget {
-    pub(crate) project: ProjectId,
-    pub(crate) env: Option<EnvName>,
-    #[serde(rename = "source_env")]
-    _source_env: Option<EnvName>,
+struct ProjectTarget {
+    project: ProjectId,
 }
 
 impl ControlRoutes<'_> {
@@ -365,7 +342,7 @@ impl ControlRoutes<'_> {
         started: &mut bool,
     ) -> Result<Value, Refusal> {
         let authorization = match self.authorize_command(attachment, caller, &payload).await {
-            Err(error @ Refusal::Delivery(DeliveryError::InvalidPayload)) => return Err(error),
+            Err(error @ Refusal::Delivery(DeliveryError::InvalidPayload(_))) => return Err(error),
             Err(error) if command.is_none() => return Err(error),
             result => result,
         };
@@ -541,10 +518,11 @@ impl ControlRoutes<'_> {
                     .map_err(anyhow::Error::from)?)
             }
             HostOperation::EnvDocument => {
-                let request = decode_route(&routes::ENV_DOCUMENT, &payload)?;
+                let request = parse_route(&routes::ENV_DOCUMENT, &payload)?;
+                let env = EnvName::try_from(request.env).map_err(|_| invalid_input("env"))?;
                 let document = self
                     .read(caller, async |connection| {
-                        read_document(connection, self.org, &request.env)
+                        read_document(connection, self.org, &env)
                             .await
                             .map_err(|error| {
                                 if error.is::<ActiveTargetError>() {
@@ -556,7 +534,12 @@ impl ControlRoutes<'_> {
                                     Refusal::from(error)
                                 }
                             })?
-                            .ok_or_else(|| DeclaredRefusal::EnvNotFound { field: json!("env") }.into())
+                            .ok_or_else(|| {
+                                DeclaredRefusal::EnvNotFound {
+                                    field: json!("env"),
+                                }
+                                .into()
+                            })
                     })
                     .await?;
                 let document = serde_json::to_value(document).map_err(anyhow::Error::from)?;
@@ -1335,23 +1318,6 @@ pub(crate) struct ControlPage {
     env: Option<EnvName>,
 }
 
-fn decode_page<I: DeserializeOwned, O: Serialize>(
-    route: &HostRouteContract<I, O>,
-    input: &Value,
-    member_env: bool,
-) -> Result<I, Refusal> {
-    let paging_field =
-        |field: &str| matches!(field, "limit" | "cursor") || member_env && field == "env";
-    decode_route(route, input).map_err(|error| {
-        if matches!(&error, Refusal::Declared(refusal) if matches!(refusal.as_ref(),
-            DeclaredRefusal::InvalidInput { field, .. } if field.as_str().is_some_and(paging_field)
-        )) {
-            return error;
-        }
-        Refusal::Delivery(DeliveryError::InvalidPayload)
-    })
-}
-
 pub(crate) fn control_page(
     input: &Value,
     attachment: &HostAttachment,
@@ -1362,19 +1328,19 @@ pub(crate) fn control_page(
     let (project, env, limit, cursor) = match operation {
         HostOperation::ControlMine | HostOperation::UserList | HostOperation::ProjectList => {
             let route = match operation {
-                HostOperation::ControlMine => decode_page(&routes::CONTROL_MINE, input, false),
-                HostOperation::UserList => decode_page(&routes::USER_LIST, input, false),
-                _ => decode_page(&routes::PROJECT_LIST, input, false),
+                HostOperation::ControlMine => parse_route(&routes::CONTROL_MINE, input),
+                HostOperation::UserList => parse_route(&routes::USER_LIST, input),
+                _ => parse_route(&routes::PROJECT_LIST, input),
             };
             let request = route?;
             (None, None, request.limit, request.cursor)
         }
         HostOperation::EnvList => {
-            let request = decode_page(&routes::ENV_LIST, input, false)?;
+            let request = parse_route(&routes::ENV_LIST, input)?;
             (Some(request.project), None, request.limit, request.cursor)
         }
         HostOperation::MemberList => {
-            let request = decode_page(&routes::MEMBER_LIST, input, true)?;
+            let request = parse_route(&routes::MEMBER_LIST, input)?;
             (
                 Some(request.project),
                 request.env,
@@ -1383,12 +1349,6 @@ pub(crate) fn control_page(
             )
         }
         _ => return Err(Refusal::Delivery(DeliveryError::SourceNotFound)),
-    };
-    let invalid_env = || {
-        Refusal::from(DeclaredRefusal::InvalidInput {
-            field: json!("env"),
-            message: None,
-        })
     };
     let mut target =
         json!({"principal": caller.to_string().as_str(), "org": org, "project": project});
@@ -1404,10 +1364,9 @@ pub(crate) fn control_page(
     )
     .map_err(identity_refusal)?;
     let env = env
-        .as_deref()
-        .map(str::parse)
+        .map(EnvName::try_from)
         .transpose()
-        .map_err(|_| invalid_env())?;
+        .map_err(|_| invalid_input("env"))?;
     Ok(ControlPage { page, project, env })
 }
 
@@ -1447,7 +1406,7 @@ fn user_access_page(
 fn parse_principal(principal_id: &str) -> Result<PrincipalId, Refusal> {
     principal_id
         .parse()
-        .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload))
+        .map_err(|_| Refusal::Delivery(DeliveryError::InvalidPayload("/principal_id".into())))
 }
 
 /// The refusal of a write whose application rows stopped at `project/env`,
@@ -1508,7 +1467,7 @@ mod tests {
                 let org = org.parse().unwrap();
                 if attachment.route.operation == HostOperation::UserAccess {
                     input["principal_id"] = json!(principal);
-                    let request = decode_route(&routes::USER_ACCESS, &input)?;
+                    let request = parse_route(&routes::USER_ACCESS, &input)?;
                     user_access_page(&request, attachment, &principal, &org, false)
                         .map(|(page, _)| page)
                 } else {
@@ -1576,10 +1535,7 @@ mod tests {
         for input in [json!({"env": null}), json!({"env": 1})] {
             assert!(matches!(
                 page(input),
-                Err(Refusal::Declared(refusal)) if matches!(
-                        refusal.as_ref(),
-                        DeclaredRefusal::InvalidInput { field: observed, .. } if observed == &json!("env")
-                    )
+                Err(Refusal::Delivery(DeliveryError::InvalidPayload(pointer))) if pointer == "/env"
             ));
         }
         assert!(matches!(
@@ -1589,7 +1545,7 @@ mod tests {
                 &principal,
                 &"acme".parse().unwrap(),
             ),
-            Err(Refusal::Delivery(DeliveryError::InvalidPayload))
+            Err(Refusal::Delivery(DeliveryError::InvalidPayload(pointer))) if pointer == "/env"
         ));
     }
 }

@@ -37,3 +37,9 @@ pub fn workflow_permission(app: &AppName, id: &str) -> String {
         LazyLock::new(|| WORKFLOW_PACKAGE_ID.replace('_', "-"));
     format!("{}:{app}/{id}", PACKAGE_WIT_NAME.as_str())
 }
+
+/// Decode a header for ingress or return its name without the value.
+pub fn header_text(name: &str, value: impl TryInto<http::HeaderValue>) -> Result<String, &str> {
+    let value = value.try_into().map_err(|_| name)?;
+    value.to_str().map(str::to_owned).map_err(|_| name)
+}

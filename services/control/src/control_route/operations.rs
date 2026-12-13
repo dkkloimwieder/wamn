@@ -7,9 +7,13 @@ use wamn_platform_install::worker_job::worker_job;
 use wamn_routes::host_wire::{AppDeployResult, DeclaredRefusal, EnvOperationStatusResult};
 use wamn_routes::{HostAttachment, HostOperation, host_operations as routes};
 
-use super::{ControlRoutes, Refusal, decode_route, invalid_input};
+use super::{ControlRoutes, Refusal, invalid_input, parse_route};
 
 type Answer = fn(AppDeployResult) -> serde_json::Result<Value>;
+
+fn release_digest(release: String) -> Result<wamn_digest::Digest, Refusal> {
+    release.try_into().map_err(|_| invalid_input("release"))
+}
 
 impl ControlRoutes<'_> {
     fn decode_job(
@@ -18,10 +22,10 @@ impl ControlRoutes<'_> {
     ) -> Result<(Request, Option<(Operation, Answer)>), Refusal> {
         Ok(match host_operation {
             HostOperation::AppDeploy => {
-                let request = decode_route(&routes::APP_DEPLOY, payload)?;
+                let request = parse_route(&routes::APP_DEPLOY, payload)?;
                 (
                     Request {
-                        release: Some(request.release),
+                        release: Some(release_digest(request.release)?),
                         app: Some(request.app),
                         ..worker_request(request.project, request.env)
                     },
@@ -31,10 +35,10 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::SchemaApply => {
-                let request = decode_route(&routes::SCHEMA_APPLY, payload)?;
+                let request = parse_route(&routes::SCHEMA_APPLY, payload)?;
                 (
                     Request {
-                        release: Some(request.release),
+                        release: Some(release_digest(request.release)?),
                         app: Some(request.app),
                         ..worker_request(request.project, request.env)
                     },
@@ -44,7 +48,7 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::AppRollback => {
-                let request = decode_route(&routes::APP_ROLLBACK, payload)?;
+                let request = parse_route(&routes::APP_ROLLBACK, payload)?;
                 (
                     Request {
                         app: Some(request.app),
@@ -57,7 +61,7 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::AppStop => {
-                let request = decode_route(&routes::APP_STOP, payload)?;
+                let request = parse_route(&routes::APP_STOP, payload)?;
                 (
                     Request {
                         app: Some(request.app),
@@ -67,18 +71,18 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::SchemaDiff => {
-                let request = decode_route(&routes::SCHEMA_DIFF, payload)?;
+                let request = parse_route(&routes::SCHEMA_DIFF, payload)?;
                 (
                     Request {
                         app: Some(request.app),
-                        release: request.release,
+                        release: request.release.map(release_digest).transpose()?,
                         ..worker_request(request.project, request.env)
                     },
                     Some((Operation::Diff, |result| routes::SCHEMA_DIFF.answer(result))),
                 )
             }
             HostOperation::SchemaReset => {
-                let request = decode_route(&routes::SCHEMA_RESET, payload)?;
+                let request = parse_route(&routes::SCHEMA_RESET, payload)?;
                 (
                     worker_request(request.project, request.env),
                     Some((Operation::Reset, |result| {
@@ -87,7 +91,7 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::CaptureGapRecover => {
-                let request = decode_route(&routes::CAPTURE_GAP_RECOVER, payload)?;
+                let request = parse_route(&routes::CAPTURE_GAP_RECOVER, payload)?;
                 (
                     worker_request(request.project, request.env),
                     Some((Operation::Recover, |result| {
@@ -96,7 +100,7 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::CaptureGapClose => {
-                let request = decode_route(&routes::CAPTURE_GAP_CLOSE, payload)?;
+                let request = parse_route(&routes::CAPTURE_GAP_CLOSE, payload)?;
                 (
                     worker_request(request.project, request.env),
                     Some((Operation::Close, |result| {
@@ -105,7 +109,7 @@ impl ControlRoutes<'_> {
                 )
             }
             HostOperation::OperationStatus => {
-                let request = decode_route(&routes::OPERATION_STATUS, payload)?;
+                let request = parse_route(&routes::OPERATION_STATUS, payload)?;
                 (
                     Request {
                         job: Some(request.job),
@@ -230,10 +234,25 @@ fn worker_request(project: wamn_registry::ProjectId, env: wamn_registry::EnvName
 
 #[cfg(test)]
 mod tests {
-    use super::{Operation, worker_job};
+    use super::{ControlRoutes, DeclaredRefusal, HostOperation, Operation, Refusal, worker_job};
     use wamn_kubernetes::job::Worker;
     use wamn_postgres::database::DATABASE_DIR;
     use wamn_registry::Triple;
+
+    #[test]
+    fn deploy_refuses_a_malformed_release_as_invalid_input() {
+        let payload = serde_json::json!({
+            "project":"widgets", "env":"dev", "app":"billing", "release":"bad"
+        });
+        let Err(Refusal::Declared(error)) =
+            ControlRoutes::decode_job(HostOperation::AppDeploy, &payload)
+        else {
+            panic!("expected a declared refusal");
+        };
+        assert!(
+            matches!(*error, DeclaredRefusal::InvalidInput { field, .. } if field == "release")
+        );
+    }
 
     #[test]
     fn operation_job_keeps_work_and_database_staging_writable() -> anyhow::Result<()> {
