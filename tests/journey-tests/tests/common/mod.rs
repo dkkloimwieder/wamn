@@ -546,7 +546,7 @@ pub(super) async fn prepare_caller(
     request::caller(org, triple, env_file, triple.env.as_str(), "Route fixture").await
 }
 
-fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObject> {
+pub(super) fn postgres_clusters(client: &kube::Client, namespace: &str) -> Api<DynamicObject> {
     let resource = ApiResource::from_gvk_with_plural(
         &GroupVersionKind::gvk("postgresql.cnpg.io", "v1", "Cluster"),
         "clusters",
