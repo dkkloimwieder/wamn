@@ -34,7 +34,8 @@ impl Writer {
     pub(crate) async fn lock(&self) -> anyhow::Result<MappedMutexGuard<'_, PgConnection>> {
         let mut guard = timeout(CONNECTION_TIMEOUT, self.connection.lock())
             .await
-            .map_err(|source| ReconnectError {
+            .map_err(|source| WriterError {
+                message: "control writer is busy",
                 source: source.into(),
             })?;
         if let Some(mut connection) = guard.take()
@@ -49,23 +50,27 @@ impl Writer {
         // Hold the lock during the reconnect attempt so only one caller can open a writer.
         let connection = wamn_postgres::connect(&self.database)
             .await
-            .map_err(|source| ReconnectError { source })?;
+            .map_err(|source| WriterError {
+                message: "reconnect control writer",
+                source,
+            })?;
         Ok(MutexGuard::map(guard, |stored| stored.insert(connection)))
     }
 }
 
 #[derive(Debug)]
-struct ReconnectError {
+struct WriterError {
+    message: &'static str,
     source: anyhow::Error,
 }
 
-impl fmt::Display for ReconnectError {
+impl fmt::Display for WriterError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("reconnect control writer")
+        formatter.write_str(self.message)
     }
 }
 
-impl std::error::Error for ReconnectError {
+impl std::error::Error for WriterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.source.as_ref())
     }
