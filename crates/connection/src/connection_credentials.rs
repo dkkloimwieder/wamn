@@ -68,6 +68,18 @@ pub async fn decrypt_credential(
     Ok(Secret(plaintext))
 }
 
+/// The credential value is absent from the project database.
+#[derive(Debug)]
+pub struct MissingCredential;
+
+impl fmt::Display for MissingCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("credential unavailable")
+    }
+}
+
+impl std::error::Error for MissingCredential {}
+
 type Key = (ProjectEnvKey, Uuid);
 type Read = OnceCell<Result<Arc<Secret>, Arc<ReadError>>>;
 
@@ -351,7 +363,7 @@ impl ConnectionCredentials {
                 &database, project, credential, source,
             )
             .await?
-            .context("credential unavailable")?;
+            .ok_or(MissingCredential)?;
             decrypt_credential(&reader.envelope, credential, &encrypted).await
         };
         reader

@@ -43,6 +43,8 @@ The host computes HMAC-SHA256, a keyed body digest, over these exact bytes.
 It compares the digest with the header signature in constant time.
 The header value is `sha256=<lowercase hex>`.
 A missing, malformed, or incorrect signature or credential returns 401 with an empty body before delivery.
+An inactive connection also returns an empty 401.
+If a database read or credential decryption fails, the host logs a warning and returns 503.
 
 After verification, delivery follows the same JSON mapping and intent rules as a `none` route with the same body.
 Signature authentication adds no timestamp or replay window.

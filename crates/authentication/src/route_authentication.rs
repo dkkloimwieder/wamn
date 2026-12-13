@@ -23,8 +23,17 @@ use wamn_identity_protocol::secret::PatToken;
 
 use crate::access_token::AccessTokenVerifier;
 use crate::authorization::{Authorization, held_grants};
+use wamn_connection::connection_credentials::MissingCredential;
 use wamn_connection::connection_facts::ConnectionFacts;
 use wamn_connection::connection_memory::ConnectionStatus;
+
+fn signature_read_error(error: anyhow::Error) -> AuthRejection {
+    if error.chain().any(|cause| cause.is::<MissingCredential>()) {
+        return signature_unauthorized();
+    }
+    tracing::warn!("signature authentication read or decryption failed");
+    authentication_unavailable()
+}
 
 /// The host's admission and authentication authority for application routes.
 #[derive(Debug)]
@@ -77,7 +86,7 @@ impl PlatformRouteAuthenticator {
         let connections = facts
             .env_connections()
             .await
-            .map_err(|_| signature_unauthorized())?;
+            .map_err(signature_read_error)?;
         let connection = connections
             .connections
             .get(name)
@@ -85,14 +94,14 @@ impl PlatformRouteAuthenticator {
         let fact = facts
             .connection(connection)
             .await
-            .map_err(|_| signature_unauthorized())?
+            .map_err(signature_read_error)?
             .filter(|fact| fact.status == ConnectionStatus::Active)
             .ok_or_else(signature_unauthorized)?;
         let credential = fact.credential_id.ok_or_else(signature_unauthorized)?;
         let secret = facts
             .secret(credential, None)
             .await
-            .map_err(|_| signature_unauthorized())?;
+            .map_err(signature_read_error)?;
         let secret: SignatureSecret =
             serde_json::from_str(secret.expose()).map_err(|_| signature_unauthorized())?;
         if secret.hmac.algorithm != "sha256" {
@@ -206,7 +215,7 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
                 .postgres
                 .principal_grants(project, request.target, &principal)
                 .await
-                .map_err(|_| authentication_unavailable())?;
+                .map_err(signature_read_error)?;
             if !grants.active || grants.user {
                 return Err(signature_unauthorized());
             }
@@ -400,6 +409,33 @@ fn required_bearer_token(headers: &[Header]) -> Result<&str, AuthRejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signature_returns_503_when_the_project_database_is_unavailable() {
+        let provider = wamn_postgres::StaticCredentialProvider::default();
+        let database = wamn_postgres::WamnPostgres::with_provider(Arc::new(provider));
+        let store = Arc::new(Authorization::new(Arc::new(database)));
+        let facts = Arc::clone(&store)
+            .facts(Arc::new(wamn_app::app_config::AppConfig {
+                org: "org".parse().unwrap(),
+                project: "project".parse().unwrap(),
+                env: "dev".parse().unwrap(),
+                app: "app".parse().unwrap(),
+                grant_cache_seconds: 0,
+                components: Vec::new(),
+                connections: Vec::new(),
+            }))
+            .unwrap();
+        let header = Header {
+            name: "signature".into(),
+            value: format!("sha256={}", "0".repeat(64)),
+        };
+        let rejection = PlatformRouteAuthenticator::new(store, None)
+            .authenticate_signature(&facts, "signature", "org:org:webhook", &[header], b"")
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, 503);
+    }
 
     #[test]
     fn bearer_parsing_has_one_success_shape_and_one_opaque_refusal_class() {
