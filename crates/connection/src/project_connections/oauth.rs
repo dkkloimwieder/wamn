@@ -209,11 +209,18 @@ pub(super) async fn get_token(
                 {
                     let current = database
                         .oauth_transaction(async |tx| {
-                            let current = is_current(tx, request).await?;
-                            match &lease {
-                                Some(lease) => Ok(lease.clear(tx).await? && current),
-                                None => Ok(current),
+                            if let Some(lease) = &lease {
+                                let current = is_current(tx, request).await?;
+                                return Ok(lease.clear(tx).await? && current);
                             }
+                            Ok(sqlx::query_scalar(
+                                "SELECT EXISTS (SELECT 1 FROM platform.connection
+                                 WHERE id=$1 AND active AND active_generation=$2)",
+                            )
+                            .bind(request.connection)
+                            .bind(request.generation)
+                            .fetch_one(&mut **tx)
+                            .await?)
                         })
                         .await?;
                     anyhow::ensure!(current, "OAuth token superseded");
