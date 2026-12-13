@@ -95,7 +95,7 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
         .send()
         .await?;
     ensure!(
-        response.status().is_success(),
+        response.status().is_success() || response.status() == hyper::StatusCode::NOT_FOUND,
         "delete tracker web manifest: {}",
         response.status()
     );

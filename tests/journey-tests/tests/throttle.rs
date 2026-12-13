@@ -22,6 +22,8 @@ use wamn_event::{CdcIdentity, Op, SourceEvent};
 use wamn_registry::name;
 
 const WAIT: Duration = Duration::from_mins(5);
+// crates/plugin/src/capture.rs: Settings::default() interval (1 s) plus SAMPLE_TIMEOUT (2 s).
+const SAMPLE_WAIT: Duration = Duration::from_secs(3);
 const MIB: i64 = 1024 * 1024;
 // PostgreSQL 19 keeps the larger of the two segment counts after the restart
 // segment. With both at 64 MiB, safe_wal_size starts at 64–80 MiB for 16 MiB
@@ -64,8 +66,11 @@ common::journey! {
             clusters.patch(&cluster, &PatchParams::default(), &Patch::Merge(patch)).await
         };
         let limit = json!(format!("{}MB", LIMIT / MIB));
-        retention(limit.clone(), limit).await?;
-        let result = monitor.exercise(env, &app.routes, &reader).await;
+        let result = async {
+            retention(limit.clone(), limit).await?;
+            monitor.exercise(env, &app.routes, &reader).await
+        }
+        .await;
         let restore = retention(parameters["max_slot_wal_keep_size"].clone(), parameters["wal_keep_size"].clone()).await;
         monitor.report.save()?;
         restore?;
@@ -75,8 +80,9 @@ common::journey! {
 
 #[derive(Default, Serialize)]
 struct Requests {
-    sent: usize,
-    refused: usize,
+    sent: u32,
+    refused: u32,
+    refused_share: Option<f64>,
 }
 
 #[derive(Default, Serialize)]
@@ -90,6 +96,8 @@ struct Report {
     catch_up_events_per_second: Option<f64>,
     steady_events_per_second: Option<f64>,
     total: Requests,
+    // Each group uses its pre-send phase. The host samples once per second, so only
+    // groups sent after we observe the crossing count toward full refusal.
     below: Requests,
     between: Requests,
     above: Requests,
@@ -98,9 +106,17 @@ struct Report {
 
 impl Report {
     fn save(&mut self) -> anyhow::Result<()> {
-        for phase in [&self.below, &self.between, &self.above, &self.stale] {
-            self.total.sent += phase.sent;
-            self.total.refused += phase.refused;
+        let phases = [
+            &mut self.below,
+            &mut self.between,
+            &mut self.above,
+            &mut self.stale,
+        ];
+        self.total.sent = phases.iter().map(|phase| phase.sent).sum();
+        self.total.refused = phases.iter().map(|phase| phase.refused).sum();
+        for phase in phases.into_iter().chain([&mut self.total]) {
+            phase.refused_share =
+                (phase.sent > 0).then(|| f64::from(phase.refused) / f64::from(phase.sent));
         }
         let report = serde_json::to_string(self)?;
         println!("{report}");
@@ -211,7 +227,7 @@ impl Monitor {
         })
         .await?;
         ensure!(self.readers.len() == 2);
-        sleep(Duration::from_secs(2)).await;
+        sleep(SAMPLE_WAIT).await;
         let mut steady = Vec::new();
         for _ in 0..10 {
             ensure!(self.sample().await?.0 > LIMIT / 2);
@@ -225,12 +241,12 @@ impl Monitor {
         steady.clear();
 
         // Only the sampler needs this conversion. The observer uses pg_settings.
-        inject_project_fault(
-            env,
-            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_size_bytes(text) FROM PUBLIC",
-        )
-        .await?;
         let fault = async {
+            inject_project_fault(
+                env,
+                "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_size_bytes(text) FROM PUBLIC",
+            )
+            .await?;
             self.during(async {
                 sleep(Duration::from_secs(5)).await;
                 read(routes).await
@@ -253,7 +269,7 @@ impl Monitor {
         )
         .await?;
         fault?;
-        sleep(Duration::from_secs(2)).await;
+        sleep(SAMPLE_WAIT).await;
         ensure!(self.sample().await?.0 > LIMIT / 2);
         writes(routes, &mut self.report.below, &mut steady).await?;
         ensure!(self.report.below.refused == 0, "sampler did not recover");
@@ -284,9 +300,8 @@ impl Monitor {
             middle.refused > 0 && middle.refused < middle.sent,
             "expected partial refusal"
         );
-        // Let the one-second sampler observe the crossing before probing full refusal.
         self.during(async {
-            sleep(Duration::from_secs(2)).await;
+            sleep(SAMPLE_WAIT).await;
             read(routes).await
         })
         .await?;
@@ -408,7 +423,7 @@ async fn writes(
         }
     }))
     .await?;
-    counts.sent += responses.len();
+    counts.sent += u32::try_from(responses.len())?;
     for key in responses {
         if let Some(key) = key {
             accepted.push(key);
