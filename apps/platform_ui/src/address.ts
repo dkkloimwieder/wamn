@@ -5,6 +5,16 @@ export function createAddress() {
   const read = () => new URL(window.location.href);
   const [url, setUrl] = createSignal(read());
   const changed = () => setUrl(read());
+  const reload = (event: Event) => {
+    // History state survives a reload and resets on navigation.
+    const history = window.history;
+    if (history.state?.preloadRetried) return;
+    history.replaceState({ ...history.state, preloadRetried: true }, "");
+    event.preventDefault();
+    window.location.reload();
+  };
+  window.addEventListener("vite:preloadError", reload);
+  onCleanup(() => window.removeEventListener("vite:preloadError", reload));
   window.addEventListener("popstate", changed);
   onCleanup(() => window.removeEventListener("popstate", changed));
   const navigate = (path: string, replace = false) => {
