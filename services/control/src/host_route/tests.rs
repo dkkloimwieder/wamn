@@ -748,6 +748,33 @@ fn unused_identity_client(database: &str, issuer: &str) -> anyhow::Result<UserCl
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn oauth_callback_returns_fixed_text_for_unmatched_state() -> anyhow::Result<()> {
+    use crate::control_route::oauth_authorization::Authorization;
+
+    let fixture = wamn_test_infrastructure::database::project().await?;
+    let authorization = Authorization::new("https://control.example.invalid", None)?;
+    let envelope = control_session_envelope()?;
+    let login = fixture.login_url(wamn_role::PLATFORM_LOGIN)?;
+    let login = wamn_postgres::connect_options(login.as_str()).await?;
+    let platform = sqlx::PgConnection::connect_with(&login).await?;
+    let error = authorization
+        .callback(
+            &login,
+            platform,
+            &envelope,
+            "state=billing/dev/unknown&error=access_denied",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.reason,
+        "connection or authorization state unavailable"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> anyhow::Result<()> {
     use crate::control_route::oauth_authorization::Authorization;
 

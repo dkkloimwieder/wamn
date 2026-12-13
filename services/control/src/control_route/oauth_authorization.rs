@@ -197,7 +197,6 @@ impl Authorization {
             .await
             .map_err(|error| failed("authorization state read failed", error))?;
         let Some((connection, generation, principal)) = pending else {
-            code?;
             return Err(refused("connection or authorization state unavailable"));
         };
         let event = ConnectionEvent {
