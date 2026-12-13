@@ -469,6 +469,20 @@ async fn fixture_variant(
         fs::remove_dir_all(&variant)?;
     }
     fs::rename(&staged, &variant)?;
+    // Prune the apps lock file to the single fixture before the locked build.
+    let status = Command::new("cargo")
+        .current_dir(workspace)
+        .args(["metadata", "--offline", "--format-version", "1"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .await
+        .with_context(|| format!("reduce the lock file in {}", workspace.display()))?;
+    ensure!(
+        status.success(),
+        "cargo metadata in {} exited with {status}",
+        workspace.display()
+    );
+
     let output = default_output_root(&variant);
     let request = BuildRequest::new(&variant, &output, describe);
     let built = wamn_build::build_package(&request).await?;
