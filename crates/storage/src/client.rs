@@ -319,7 +319,7 @@ mod tests {
             let client = s3(&config, &bound.container, &credentials, timeout, |_| true).unwrap();
             let signed = client
                 .signer
-                .signed_get(&ObjectPath::new("item"), timeout)
+                .signed_get(&ObjectPath::new("item").unwrap(), timeout)
                 .await
                 .unwrap();
             let url = Url::parse(&signed).unwrap();
