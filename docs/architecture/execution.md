@@ -1405,9 +1405,6 @@ If a model column is named `row_version`, the list with changes replaces that re
 The page cursor still uses the model column when the list sorts by it.
 Other operations keep the model column.
 The generated collection replaces a held row when the incoming snapshot version is equal or greater, and ignores a lower version.
-The pinned `@wfe/sync` ignores equal versions.
-The wamn adapter compares snapshot versions and gives accepted deliveries a local order through the package's version accessor.
-The adapter keeps the snapshot value in each row and leaves `@wfe/sync` unchanged.
 An empty page keeps its incoming cursor, so an empty result can return 304.
 A cursor of another model, or one that does not decode, refuses with `invalid_input` on `cursor`. A cursor whose transaction is at or below the pruning watermark of the history table refuses with `cursor_expired`, because pruning removed a change that the cursor did not see.
 

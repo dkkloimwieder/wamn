@@ -628,25 +628,6 @@ importers:
         specifier: 8.4.1
         version: 8.4.1(@types/node@26.6.11)
 
-  web/wfe/packages/sync:
-    dependencies:
-      '@tanstack/db':
-        specifier: 1.0.0-rc.1.7
-        version: 1.0.0-rc.1.7(typescript@7.0.2)
-      '@tanstack/db-ivm':
-        specifier: 1.0.0-rc.1.5
-        version: 1.0.0-rc.1.5(typescript@7.0.2)
-    devDependencies:
-      solid-js:
-        specifier: 2.0.4
-        version: 2.0.4
-      tsdown:
-        specifier: 0.23.8
-        version: 0.23.8(typescript@7.0.2)
-      typescript:
-        specifier: 7.0.2
-        version: 7.0.2
-
 packages:
 
   '@ampproject/remapping@2.3.0':
@@ -1319,31 +1300,8 @@ packages:
     peerDependencies:
       solid-js: 2.0.4
 
-  '@standard-schema/spec@1.1.0':
-    resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
-
   '@swc/helpers@0.5.23':
     resolution: {integrity: sha512-5lSsMOTXURePglDfvuAQUqkGek9Hg2kksOYay2m0+XR++b2NWYL/4sWyuvVBIs8oKnJaxkdi9whaL/sqN13afw==}
-
-  '@tanstack/db-ivm@1.0.0-rc.1.5':
-    resolution: {integrity: sha512-sbqG4Gveqq9Ivrqapan0CaYAqrplYXVYmqv5bG2lw85/Y8QvUrlUbOFm2Dx7aEHOs6grE5H7G9S+TxPdK5E59A==}
-    peerDependencies:
-      typescript: '>=4.7'
-    peerDependenciesMeta:
-      typescript:
-        optional: true
-
-  '@tanstack/db@1.0.0-rc.1.7':
-    resolution: {integrity: sha512-Su40m34/IhJv+EUZHGbS5Qc9/3HQt559c9CexmvUSKfLzZclTzmmZ2lO4VGMAzp5DyxTZzgpRP2aQKve+FDxiA==}
-    peerDependencies:
-      typescript: '>=4.7'
-    peerDependenciesMeta:
-      typescript:
-        optional: true
-
-  '@tanstack/pacer-lite@0.3.0':
-    resolution: {integrity: sha512-+YeHKWX5Zd1Irga2smwAolGtzOcf8VVYhM2QI5XEA5TN58iKKufTjhvrbTCEgLLglR1ynHMGVT/l4m5PkwOdaw==}
-    engines: {node: '>=20'}
 
   '@testing-library/dom@10.4.2':
     resolution: {integrity: sha512-yzr2S9HyAIdhz2/6qHgbs665Q7PKVcDF05vsOlHPxG1mo36gKVesdYVeDLnXgfjJ03CrKRk08knc6+E/9m8v2Q==}
@@ -3566,25 +3524,9 @@ snapshots:
       seroval-plugins: 1.8.1(seroval@1.8.5)
       solid-js: 2.0.4
 
-  '@standard-schema/spec@1.1.0': {}
-
   '@swc/helpers@0.5.23':
     dependencies:
       tslib: 2.8.1
-
-  '@tanstack/db-ivm@1.0.0-rc.1.5(typescript@7.0.2)':
-    optionalDependencies:
-      typescript: 7.0.2
-
-  '@tanstack/db@1.0.0-rc.1.7(typescript@7.0.2)':
-    dependencies:
-      '@standard-schema/spec': 1.1.0
-      '@tanstack/db-ivm': 1.0.0-rc.1.5(typescript@7.0.2)
-      '@tanstack/pacer-lite': 0.3.0
-    optionalDependencies:
-      typescript: 7.0.2
-
-  '@tanstack/pacer-lite@0.3.0': {}
 
   '@testing-library/dom@10.4.2':
     dependencies:
