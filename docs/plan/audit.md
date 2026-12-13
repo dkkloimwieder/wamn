@@ -84,19 +84,17 @@ Each entry is ruled, or needs no ruling, and has no open point. The finding text
 
 Spot checks on main, to show this group is still open: the wait is still called (F, `services/host/src/host.rs`, `WorkloadDrain::wait_for_operator_stops`). The `user.disable` route is still declared (F, `crates/routes/src/host_route.rs`). No `mgmt` origin, no `local_only` field and no `write_claim` name exist (F, searched `crates`, `services`, `deploy`). No chunk reload code and no SIGTERM handling in the identity service were found (I, by search). The other entries were not checked one by one for this section (NV).
 
-### C. Ruled, with a point the owner must settle before the build
+### C. Ruled work that is not built yet
 
 | Decision or finding | The open point |
 | --- | --- |
 | 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
-| 14, forged OAuth callback | The cookie and proxy contract on the management origin, the CLI handoff, how long two flows at once may live. Key custody and rotation are already ruled in decision 14 (one Secret per org, read at start, replaced with a restart, no overlap). |
-| 21, what `mgmt` carries | Whether applications that share an environment hostname trust each other. |
-| 23, control assumes one pod | A read of control and the web proxy for two pods. |
-| 24, `apps/` folder, integration catalog, durable integration state | 24.6 is settled (see 24.6). The rest is ruled; the build waits only on its place in this order. |
-| 26, configuration without a build | Scope is cut to database tuning, one resolved values document and the configuration hash in rollout. Beads `wamn-zracf.12` to `.16`, `wamn-ejmgg`, `wamn-q0bwz` and `wamn-gmddn` belong here (NV: `zracf` is not in the bead export). Not started. |
-| A remote call inside a guest transaction (carried in from T16) | Guest code runs with a project transaction open and can call bound HTTP or the object store (`crates/plugin/src/operation.rs`). A finished remote effect can outlast a rolled-back transaction. It applies to ordinary operations as well as workflows. The owner states whether this is an accepted exception and what a caller may assume about rollback and retry. No outbox and no new framework follow from the question itself. Workflow-specific work stays in G. |
-| RET-01, stream retention | Accept the documented window for now, or require a backlog that cannot lose events. The only consumer today is workflows. |
-| Values in logs (carried in, not in this audit before) | PostgreSQL can log guest SQL text and write-log values on a failed statement (`wamn-f3byj`, `wamn-d96eh`, `wamn-tjxfk`). SQLx can log connection input and notices that carry row values (`wamn-nsmvm`, `wamn-j5oje`, `wamn-pak27`, `wamn-ig709`). The standing rule is no parameter or row values in any log. The project Cluster template sets no `log_` parameter (F, `deploy/charts/project/templates/cluster.yaml` on the acceptance branch). The fix for each is not ruled. |
+| 14, forged OAuth callback | A build. Its two points (CLI handoff, lifetime of two flows at once) are settled when the build is scoped. It follows decision 21. |
+| 21, what `mgmt` carries | Nothing open. In build. |
+| 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
+| 24, `apps/` folder, integration catalog, durable integration state | Nothing open. A build. |
+| 26, configuration without a build | Nothing open. A build. |
+| RET-01, stream retention | Not an owner decision. Document the limit and measure it, as 27.2 says. |
 
 ### D. Logging and connections
 
