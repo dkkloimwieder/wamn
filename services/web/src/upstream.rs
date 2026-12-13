@@ -20,8 +20,26 @@ use crate::{ProxyBody, TlsConnector};
 mod rollout_tests;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const CONNECT_RETRIES: usize = 2;
 const MAX_IDLE_CONNECTIONS: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+    Host,
+    Control,
+    Identity,
+}
+
+impl Destination {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Control => "control",
+            Self::Identity => "identity",
+        }
+    }
+}
 
 type Origin = (Scheme, Authority);
 type IdleConnections = Mutex<Vec<IdleConnection>>;
@@ -73,6 +91,7 @@ impl Proxy {
     pub(super) async fn request(
         &self,
         mut request: Request<ProxyBody>,
+        destination: Destination,
     ) -> anyhow::Result<(Response<Incoming>, Lease)> {
         let connect = request.method() == Method::CONNECT;
         if connect && request.version() == Version::HTTP_10 {
@@ -96,7 +115,7 @@ impl Proxy {
             let reused = idle.is_some();
             let mut connection = match idle {
                 Some(connection) => connection,
-                None => self.dial(&origin).await?,
+                None => self.dial(&origin, destination).await?,
             };
             match timeout_at(connection.expires_at, connection.sender.ready()).await {
                 Ok(Ok(())) => {}
@@ -140,7 +159,11 @@ impl Proxy {
         Some(idle.swap_remove(index).connection)
     }
 
-    async fn dial(&self, (scheme, authority): &Origin) -> anyhow::Result<UpstreamConnection> {
+    async fn dial(
+        &self,
+        (scheme, authority): &Origin,
+        destination: Destination,
+    ) -> anyhow::Result<UpstreamConnection> {
         let uri = Uri::builder()
             .scheme(scheme.clone())
             .authority(authority.clone())
@@ -148,25 +171,46 @@ impl Proxy {
             .build()
             .context("build upstream origin URI")?;
         let mut connector = self.connector.clone();
+        let mut retries = CONNECT_RETRIES;
         let (io, expires_at) = async {
-            let mut retries = CONNECT_RETRIES;
             loop {
                 let result = timeout(CONNECT_TIMEOUT, async {
                     poll_fn(|cx| connector.poll_ready(cx)).await?;
                     let expires_at = Instant::now() + self.renewal;
                     connector.call(uri.clone()).await.map(|io| (io, expires_at))
                 })
-                .await
-                .unwrap_or_else(|elapsed| Err(elapsed.into()));
-                if result.is_ok() || retries == 0 {
-                    break result;
+                .await;
+                let error = match result {
+                    Ok(Ok(connection)) => break Ok(connection),
+                    Ok(Err(error)) => error,
+                    Err(elapsed) => std::io::Error::from(elapsed).into(),
+                };
+                // Inspect the connector error before anyhow wraps its outer type.
+                let error_type = anyhow::Chain::new(error.as_ref())
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+                tracing::warn!(
+                    upstream = destination.label(),
+                    ?error_type,
+                    "upstream connection failed"
+                );
+                // After forced deletion, wasmCloud's runtime operator can keep
+                // the host IP in the EndpointSlice until it detects host loss.
+                // Retry only unsent host dials within the 60s proxy deadline.
+                if !matches!(
+                    (destination, error_type),
+                    (Destination::Host, std::io::ErrorKind::TimedOut)
+                ) {
+                    if retries == 0 {
+                        break Err(anyhow::Error::from_boxed(error));
+                    }
+                    retries -= 1;
                 }
-                retries -= 1;
+                tokio::time::sleep(CONNECT_RETRY_DELAY).await;
             }
         }
         .instrument(tracing::info_span!("wamn.edge.connect"))
         .await
-        .map_err(anyhow::Error::from_boxed)
         .context("connect to upstream")?;
         let (sender, connection) = http1::handshake(io).await.context("upstream handshake")?;
         tokio::spawn(connection.with_upgrades());

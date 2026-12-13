@@ -78,7 +78,8 @@ struct NatsImageValues<'a> {
     full_image_name: &'a str,
 }
 
-fn pinned_image(reference: &str) -> Result<GenericImage> {
+/// Use the tag and digest from a rendered platform image.
+pub fn pinned_image(reference: &str) -> Result<GenericImage> {
     let (tagged, _) = reference
         .split_once("@sha256:")
         .with_context(|| format!("missing digest in platform image {reference}"))?;
@@ -89,7 +90,8 @@ fn pinned_image(reference: &str) -> Result<GenericImage> {
     Ok(GenericImage::new(name, &tag_and_digest[1..]))
 }
 
-fn publish_on_loopback(image: GenericImage, port: u16) -> ContainerRequest<GenericImage> {
+/// Publish one container port on a private loopback address.
+pub fn publish_on_loopback(image: GenericImage, port: u16) -> ContainerRequest<GenericImage> {
     image
         .with_exposed_port(port.tcp())
         .with_host_config_modifier(move |config| {

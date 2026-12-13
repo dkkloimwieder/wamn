@@ -118,7 +118,7 @@ restored_db_uri="postgresql://${restored_userinfo}@127.0.0.1:15432/${project_dat
 
 Dump the selected table as the restored superuser to read all rows.
 Use `pg_restore` to extract its table data as SQL.
-This example uses `inventory.widget` from the platform fixture. [PostgreSQL pg_dump and row security](https://www.postgresql.org/docs/18/app-pgdump.html)
+This example uses `inventory.widget` from the platform fixture. [PostgreSQL pg_dump and row security](https://www.postgresql.org/docs/current/app-pgdump.html)
 
 ```bash
 pg_dump --dbname="$restored_db_uri" --format=custom --data-only \
@@ -262,7 +262,7 @@ The total includes those files and both WAL targets.
 At 60% non-WAL use, the planned total reaches 80% on a 10 GiB volume and exceeds 80% on smaller volumes.
 To plan for less than 80%, use a larger volume or reduce the non-WAL share.
 No platform quota or alert enforces that share.
-Monitor actual disk use because [PostgreSQL can exceed the checkpoint target](https://www.postgresql.org/docs/18/runtime-config-wal.html#GUC-MAX-WAL-SIZE).
+Monitor actual disk use because [PostgreSQL can exceed the checkpoint target](https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-MAX-WAL-SIZE).
 Actual use stays below 80% only when non-WAL files and all retained WAL together stay below that threshold.
 
 At startup, the reader allows 120 seconds for the slot to appear.

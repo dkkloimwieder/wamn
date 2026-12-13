@@ -32,7 +32,7 @@ async fn receive_headers(listener: &TcpListener, accepted: &mut usize) -> BufRea
     stream
 }
 
-async fn read_headers(stream: &mut BufReader<TcpStream>) {
+async fn read_headers(stream: &mut BufReader<impl tokio::io::AsyncRead + Unpin>) {
     let mut line = String::new();
     loop {
         assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
@@ -51,6 +51,81 @@ async fn reply(listener: &TcpListener, accepted: &mut usize) -> BufReader<TcpStr
         .await
         .unwrap();
     stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_connect_timeouts_recover_before_sending_the_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
+    let proxy = proxy(certificate.cert.pem().as_bytes(), Duration::from_secs(3)).unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.into()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let mut request = upstream_request(address, Method::POST);
+    *request.uri_mut() = format!("https://{address}/").parse().unwrap();
+    let replacement = async {
+        // Let every dial in the ordinary retry budget time out during TLS.
+        for _ in 0..=super::CONNECT_RETRIES {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::io::copy(&mut socket, &mut tokio::io::sink())
+                .await
+                .unwrap();
+        }
+        let (socket, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let mut stream = BufReader::new(tls.accept(socket).await.unwrap());
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line.split_whitespace().next(), Some("POST"));
+        read_headers(&mut stream).await;
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+        stream
+    };
+    let (response, _stream) = tokio::time::timeout(PROXY_TIMEOUT, async {
+        tokio::join!(proxy.send(request, Destination::Host), replacement)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap().status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_connection_recovers_when_the_replacement_starts_listening() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    let proxy = proxy(
+        include_bytes!("fixtures/rollout-ca.pem"),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let (response, _stream) = tokio::time::timeout(PROXY_TIMEOUT, async {
+        tokio::try_join!(
+            proxy.send(upstream_request(address, Method::POST), Destination::Host),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let listener = socket.listen(1)?;
+                Ok(reply(&listener, &mut 0).await)
+            },
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test(start_paused = true)]
@@ -94,7 +169,7 @@ async fn server_close_between_requests_recovers() {
             result = &mut driver => panic!("first socket closed early: {result:?}"),
             result = async {
                 tokio::join!(
-                    proxy.send(upstream_request(address, Method::GET), "host"),
+                    proxy.send(upstream_request(address, Method::GET), Destination::Host),
                     reply(&listener, &mut accepted),
                 )
             } => result,
@@ -102,7 +177,8 @@ async fn server_close_between_requests_recovers() {
         assert_eq!(first.unwrap().status(), StatusCode::NO_CONTENT);
         assert!(proxy.idle.lock().unwrap()[0].connection.sender.is_ready());
 
-        let mut second = std::pin::pin!(proxy.send(upstream_request(address, Method::GET), "host"));
+        let mut second =
+            std::pin::pin!(proxy.send(upstream_request(address, Method::GET), Destination::Host));
         std::future::poll_fn(|cx| {
             assert!(second.as_mut().poll(cx).is_pending());
             std::task::Poll::Ready(())
@@ -148,7 +224,7 @@ async fn server_close_during_request_returns_an_error_without_replay() {
         .unwrap();
         let mut accepted = 0;
         let (first, mut server) = tokio::join!(
-            proxy.send(upstream_request(address, Method::GET), "host"),
+            proxy.send(upstream_request(address, Method::GET), Destination::Host),
             reply(&listener, &mut accepted),
         );
         assert_eq!(first.unwrap().status(), StatusCode::NO_CONTENT);
@@ -178,7 +254,7 @@ async fn server_close_during_request_returns_an_error_without_replay() {
             std::future::pending::<()>().await;
         };
         let (response, delivery) = tokio::select! {
-            result = async { tokio::join!(proxy.send(post, "host"), acknowledged) } => result,
+            result = async { tokio::join!(proxy.send(post, Destination::Host), acknowledged) } => result,
             () = exchange => unreachable!(),
         };
         delivery.expect("the server read the POST body before closing");
@@ -215,7 +291,7 @@ async fn open_upload_uses_a_different_connection_for_the_next_request() {
         let (incoming, mut body) = tokio::sync::mpsc::channel(1);
         let mut tasks = tokio::task::JoinSet::new();
         let mut accepted = 0;
-        let (first, ()) = tokio::join!(proxy.send(upload, "host"), async {
+        let (first, ()) = tokio::join!(proxy.send(upload, Destination::Host), async {
             let (stream, _) = listener.accept().await.unwrap();
             accepted += 1;
             let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
@@ -238,7 +314,7 @@ async fn open_upload_uses_a_different_connection_for_the_next_request() {
 
         let (second, ()) = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::join!(
-                proxy.send(upstream_request(address, Method::GET), "host"),
+                proxy.send(upstream_request(address, Method::GET), Destination::Host),
                 async {
                     let mut stream = receive_headers(&listener, &mut accepted).await;
                     assert!(proxy.idle.lock().unwrap().iter().any(|entry| {
@@ -277,7 +353,7 @@ async fn response_trailers_return_the_connection_to_the_pool() {
         )
         .unwrap();
         let (response, mut server) = tokio::join!(
-            proxy.send(upstream_request(address, Method::GET), "host"),
+            proxy.send(upstream_request(address, Method::GET), Destination::Host),
             async {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut server = BufReader::new(stream);
@@ -299,7 +375,7 @@ async fn response_trailers_return_the_connection_to_the_pool() {
         drop(body);
 
         let (response, ()) = tokio::join!(
-            proxy.send(upstream_request(address, Method::GET), "host"),
+            proxy.send(upstream_request(address, Method::GET), Destination::Host),
             async {
                 tokio::select! {
                     () = read_headers(&mut server) => {}
@@ -326,7 +402,7 @@ async fn http_10_connect_is_rejected_before_dialing() {
     let mut request = upstream_request(address, Method::CONNECT);
     *request.version_mut() = hyper::Version::HTTP_10;
     tokio::select! {
-        response = proxy.send(request, "host") => assert!(response.is_err()),
+        response = proxy.send(request, Destination::Host) => assert!(response.is_err()),
         socket = listener.accept() => panic!("proxy dialed for HTTP/1.0 CONNECT: {socket:?}"),
     }
 }

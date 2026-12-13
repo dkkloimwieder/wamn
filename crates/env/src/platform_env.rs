@@ -34,7 +34,7 @@ impl Default for HostCapacity {
 
 const MIN_CONNECTIONS: u64 = 100;
 const POSTGRES_MAX_BACKENDS: u64 = 262_143;
-// PostgreSQL 18 counts the autovacuum launcher and the replication synchronization worker.
+// PostgreSQL counts the autovacuum launcher and the replication synchronization worker.
 const POSTGRES_SPECIAL_WORKERS: u64 = 2;
 // Keep the effective CloudNativePG and PostgreSQL defaults explicit in the project chart.
 const BACKEND_PARAMETERS: [(&str, u64); 3] = [

@@ -190,7 +190,7 @@ It enables planning time and disk I/O time. CloudNativePG adds the library to `s
 Connect to the project database with a read-only statistics login. Use a login with `pg_read_all_stats` to see query IDs for other roles.
 Collect one snapshot before the run and one after it on the same database instance.
 Subtract totals for each `userid`, `dbid`, `queryid`, and `toplevel` group. Keep `toplevel` in the comparison to see work inside functions separately.
-If `stats_reset` changes or `dealloc` increases, some totals can be missing. Divide the change in execution time by the change in calls to get milliseconds per call. [PostgreSQL 18 statement statistics](https://www.postgresql.org/docs/18/pgstatstatements.html)
+If `stats_reset` changes or `dealloc` increases, some totals can be missing. Divide the change in execution time by the change in calls to get milliseconds per call. [PostgreSQL statement statistics](https://www.postgresql.org/docs/current/pgstatstatements.html)
 Without planning tracking, `plans` and `total_plan_time` read zero. Divide the change in planning time by the change in plans to get milliseconds per plan.
 
 ```sql

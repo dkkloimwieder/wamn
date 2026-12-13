@@ -18,7 +18,7 @@ use wamn_engine::operation::logged::{
     self, Answer, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
 };
 use wamn_engine::operation::node_types::{ErrorDetail, NodeContext, NodeError};
-use wamn_engine::operation::{OPERATION_ID, WamnOperation};
+use wamn_engine::operation::{OPERATION_ID, OperationBinding, WamnOperation};
 use wamn_postgres::SessionIdentity;
 use wash_runtime::engine::ctx::ActiveCtx;
 use wash_runtime::wasmtime::component::{Accessor, HasData, Resource, ResourceTable};
@@ -131,11 +131,21 @@ impl OperationHost {
     }
 }
 
-/// Store-local authority for an authorized read.
-#[derive(Debug, Clone)]
+/// Keep the selected targets while an admitted request waits for SQL.
 struct StoreOperation {
+    binding: tokio::sync::OwnedRwLockReadGuard<OperationBinding>,
     workload: Arc<str>,
-    open: Arc<tokio::sync::Mutex<Option<OpenOperation>>>,
+    open: tokio::sync::Mutex<Option<OpenOperation>>,
+}
+
+impl StoreOperation {
+    fn new(invoker: &WamnOperation, workload: &Arc<str>) -> Option<Self> {
+        Some(Self {
+            binding: invoker.binding(workload)?,
+            workload: Arc::clone(workload),
+            open: tokio::sync::Mutex::default(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -204,10 +214,10 @@ impl Drop for OpenOperation {
     }
 }
 
-fn state(table: &mut ResourceTable) -> Option<&mut StoreOperation> {
+fn state(table: &mut ResourceTable) -> Option<Arc<StoreOperation>> {
     table
         .iter_mut()
-        .find_map(|entry| entry.downcast_mut::<StoreOperation>())
+        .find_map(|entry| entry.downcast_ref::<Arc<StoreOperation>>().map(Arc::clone))
 }
 
 /// Context for failures below the WIT boundary.
@@ -286,7 +296,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             .try_into()
             .map_err(wash_runtime::wasmtime::Error::new)?;
         let store = accessor
-            .with(|mut access| state(access.get().table).cloned())
+            .with(|mut access| state(access.get().table))
             .ok_or_else(|| wash_runtime::wasmtime::Error::msg("operation is not authorized"))?;
         let authority = {
             let current = store.open.lock().await;
@@ -296,17 +306,15 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
                 .ok_or_else(|| wash_runtime::wasmtime::Error::msg("operation authority differs"))?;
             Arc::clone(&open.authority)
         };
-        let (invoker, postgres, trace) = accessor.with(|mut access| {
+        let (postgres, trace) = accessor.with(|mut access| {
             let mut ctx = access.get();
             Ok::<_, wash_runtime::wasmtime::Error>((
-                ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?,
                 ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?,
                 invocation_trace(&mut ctx),
             ))
         })?;
         trace
-            .run(invoker.invoke(
-                &store.workload,
+            .run(store.binding.invoke(
                 &postgres.scopes,
                 Arc::from(authority.id()),
                 operation,
@@ -323,7 +331,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
     ) -> wash_runtime::wasmtime::Result<Result<String, wamn_engine::operation::node_types::NodeError>>
     {
         let store = accessor
-            .with(|mut access| state(access.get().table).cloned())
+            .with(|mut access| state(access.get().table))
             .ok_or_else(|| wash_runtime::wasmtime::Error::msg("operation is not authorized"))?;
         let current = store.open.lock().await;
         let current = current
@@ -363,7 +371,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
     async fn finish_read(
         accessor: &Accessor<T, Self>,
     ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
-        let Some(store) = accessor.with(|mut access| state(access.get().table).cloned()) else {
+        let Some(store) = accessor.with(|mut access| state(access.get().table)) else {
             return Ok(Err(Refusal::NotBegun));
         };
         let mut current = store.open.lock().await;
@@ -392,7 +400,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
     async fn wal_position(
         accessor: &Accessor<T, Self>,
     ) -> wash_runtime::wasmtime::Result<Result<String, Refusal>> {
-        let Some(store) = accessor.with(|mut access| state(access.get().table).cloned()) else {
+        let Some(store) = accessor.with(|mut access| state(access.get().table)) else {
             return Ok(Err(Refusal::NotBegun));
         };
         let current = store.open.lock().await;
@@ -501,21 +509,18 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
             return Ok(Err(Refusal::AlreadyBegun));
         }
         current.take();
-        let (invoker, trace) = accessor.with(|mut access| {
+        let trace = accessor.with(|mut access| {
             let mut ctx = access.get();
             ctx.component_id = Arc::clone(&store.workload);
-            Ok::<_, wash_runtime::wasmtime::Error>((
-                ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?,
-                invocation_trace(&mut ctx),
-            ))
-        })?;
+            invocation_trace(&mut ctx)
+        });
         let outcome = trace
             .run(invoke_http_write(
                 &postgres,
                 &store.workload,
                 caller.as_ref(),
                 &operation,
-                &invoker,
+                &store.binding,
                 HttpWrite {
                     context,
                     input,
@@ -528,7 +533,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
 }
 
 type EntryState = (
-    StoreOperation,
+    Arc<StoreOperation>,
     Arc<OperationHost>,
     Option<AuthenticatedCaller>,
 );
@@ -545,13 +550,17 @@ fn entry_state<T: 'static + Send>(
         else {
             return Ok(Err(Refusal::InvalidCaller));
         };
-        if state(ctx.table).is_none() {
-            ctx.table.push(StoreOperation {
-                workload: Arc::clone(&ctx.component_id),
-                open: Arc::default(),
-            })?;
-        }
-        let store = state(ctx.table).expect("Store state exists").clone();
+        let store = if let Some(store) = state(ctx.table) {
+            store
+        } else {
+            let invoker = ctx.try_get_plugin::<WamnOperation>(OPERATION_ID)?;
+            let Some(store) = StoreOperation::new(&invoker, &ctx.component_id) else {
+                return Ok(Err(Refusal::UnknownOperation));
+            };
+            let store = Arc::new(store);
+            ctx.table.push(Arc::clone(&store))?;
+            store
+        };
         let postgres = ctx.try_get_plugin::<OperationHost>(WAMN_POSTGRES_ID)?;
         Ok(Ok((store, postgres, caller)))
     })
@@ -584,7 +593,7 @@ async fn invoke_http_write(
     workload: &str,
     caller: Option<&AuthenticatedCaller>,
     operation: &CanonicalName,
-    invoker: &WamnOperation,
+    binding: &OperationBinding,
     HttpWrite {
         context,
         input,
@@ -644,14 +653,7 @@ async fn invoke_http_write(
             )
             .unwrap_or(wamn_app::MAX_HOST_CALL_MS),
         );
-        invoker.invoke(
-            workload,
-            &postgres.scopes,
-            scope,
-            operation.clone(),
-            context,
-            input,
-        )
+        binding.invoke(&postgres.scopes, scope, operation.clone(), context, input)
     };
     let result = OperationHost::invoke_logged_node(
         operation,

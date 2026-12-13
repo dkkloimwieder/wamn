@@ -1,4 +1,4 @@
-//! PostgreSQL 18 `pg_catalog` reader for the normalized schema IR.
+//! PostgreSQL `pg_catalog` reader for the normalized schema IR.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1128,7 +1128,6 @@ async fn query_definition_rows(
          SET LOCAL extra_float_digits = 1;
          SET LOCAL bytea_output = 'hex';
          SET LOCAL lc_monetary = 'C';
-         SET LOCAL standard_conforming_strings = on;
          SET LOCAL quote_all_identifiers = off;",
     )
     .execute(&mut **transaction)
@@ -1892,7 +1891,7 @@ fn map_indexes(
     Ok(())
 }
 
-/// Read explicitly configured application schemas from PostgreSQL 18.
+/// Read explicitly configured application schemas from PostgreSQL.
 #[cfg(test)]
 async fn read_catalog(
     client: &Client,
