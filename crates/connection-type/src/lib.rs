@@ -124,10 +124,41 @@ impl HttpConnectionDefinition {
     }
 }
 
+/// How S3 requests identify the bucket.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum S3AddressingStyle {
+    #[default]
+    Path,
+    VirtualHosted,
+}
+
+/// S3 request origin and signing parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Definition {
+    pub endpoint: url::Url,
+    pub region: String,
+    pub addressing_style: S3AddressingStyle,
+}
+
+fn default_region() -> String {
+    "us-east-1".into()
+}
+
+impl From<url::Url> for S3Definition {
+    fn from(endpoint: url::Url) -> Self {
+        Self {
+            endpoint,
+            region: default_region(),
+            addressing_style: S3AddressingStyle::default(),
+        }
+    }
+}
+
 /// The storage provider of a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobstoreProvider {
-    S3 { endpoint: url::Url },
+    S3(S3Definition),
     Gcs,
 }
 
@@ -170,6 +201,10 @@ impl BlobstoreDefinition {
             #[serde(default)]
             provider: Option<Provider>,
             endpoint: Option<String>,
+            #[serde(default = "default_region")]
+            region: String,
+            #[serde(default)]
+            addressing_style: S3AddressingStyle,
             #[serde(borrow)]
             container: Cow<'a, str>,
             #[serde(borrow)]
@@ -212,18 +247,49 @@ impl BlobstoreDefinition {
                     .ok_or_else(|| {
                         ConnectionDefinitionError::coordinates("s3 requires endpoint")
                     })?;
-                let endpoint =
+                let mut endpoint =
                     url::Url::parse(&endpoint).map_err(ConnectionDefinitionError::coordinates)?;
                 if !is_http_origin(&endpoint) {
                     return Err(ConnectionDefinitionError::coordinates(
                         "S3 endpoint must be an HTTP origin without a path, query, or credentials",
                     ));
                 }
-                BlobstoreProvider::S3 { endpoint }
+                if definition.region.is_empty()
+                    || http::HeaderValue::from_str(&definition.region).is_err()
+                {
+                    return Err(ConnectionDefinitionError::coordinates(
+                        "S3 region must be nonempty and valid in an HTTP header",
+                    ));
+                }
+                if definition.addressing_style == S3AddressingStyle::VirtualHosted {
+                    let domain = endpoint.domain().ok_or_else(|| {
+                        ConnectionDefinitionError::coordinates(
+                            "Virtual-hosted S3 requires a DNS endpoint",
+                        )
+                    })?;
+                    let host = format!("{}.{domain}", definition.container);
+                    endpoint
+                        .set_host(Some(&host))
+                        .map_err(ConnectionDefinitionError::coordinates)?;
+                    if endpoint.domain() != Some(host.as_str()) {
+                        return Err(ConnectionDefinitionError::coordinates(
+                            "Invalid S3 bucket host",
+                        ));
+                    }
+                }
+                BlobstoreProvider::S3(S3Definition {
+                    endpoint,
+                    region: definition.region,
+                    addressing_style: definition.addressing_style,
+                })
             }
-            Provider::Gcs if value.get("endpoint").is_some() => {
+            Provider::Gcs
+                if ["endpoint", "region", "addressing_style"]
+                    .iter()
+                    .any(|key| value.get(key).is_some()) =>
+            {
                 return Err(ConnectionDefinitionError::coordinates(
-                    "gcs takes no endpoint",
+                    "gcs takes no endpoint, region, or addressing_style",
                 ));
             }
             Provider::Gcs => BlobstoreProvider::Gcs,
@@ -405,6 +471,18 @@ mod tests {
                 .unwrap_err()
                 .is_data()
         );
+    }
+
+    #[test]
+    fn s3_rejects_a_newline_in_the_signing_region() {
+        let definition = serde_json::json!({
+            "endpoint": "https://s3.example.com",
+            "container": "files",
+            "prefix": "app",
+            "region": "us-east-1\n"
+        });
+        let integration = "s3".parse().unwrap();
+        assert!(BlobstoreDefinition::parse_for(&definition, &integration).is_err());
     }
 
     #[test]

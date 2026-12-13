@@ -161,7 +161,7 @@ impl ObjectStorage {
             return Ok(client);
         }
         let client = match &bound.provider {
-            BlobstoreProvider::S3 { endpoint } => {
+            BlobstoreProvider::S3(s3) => {
                 let secret = facts
                     .secret_from(
                         answer
@@ -174,11 +174,14 @@ impl ObjectStorage {
                     .await?;
                 self.stores.try_get_with(key, || {
                     client::s3(
-                        endpoint,
+                        s3,
                         &bound.container,
                         secret.expose(),
                         MAX_HOST_CALL_DURATION,
-                        wamn_http::object_store_address_rule(endpoint, self.store_origin.as_ref()),
+                        wamn_http::object_store_address_rule(
+                            &s3.endpoint,
+                            self.store_origin.as_ref(),
+                        ),
                     )
                     .map(Arc::new)
                 })

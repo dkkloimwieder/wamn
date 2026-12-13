@@ -14,7 +14,7 @@ async fn rustfs_round_trips_objects_and_serves_a_presigned_get() -> anyhow::Resu
     let bucket = "wamn-files";
     let (_container, endpoint, credential) = start_object_store(bucket).await?;
     let timeout = Duration::from_secs(10);
-    let client = s3(&endpoint, bucket, &credential, timeout, |address| {
+    let client = s3(&endpoint.into(), bucket, &credential, timeout, |address| {
         address == Ipv4Addr::LOCALHOST
     })?;
 

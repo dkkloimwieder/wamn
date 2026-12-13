@@ -11,8 +11,10 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::{ClientOptions, RetryConfig};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderValue;
-use url::{Host, Url};
-use wamn_connection_type::{BlobstoreDefinition, BlobstoreProvider};
+use url::Host;
+use wamn_connection_type::{
+    BlobstoreDefinition, BlobstoreProvider, S3AddressingStyle, S3Definition,
+};
 
 use crate::store::{ObjectSigner, Objects};
 
@@ -31,7 +33,7 @@ pub struct StoreClient {
 /// # Errors
 /// Returns an error for invalid credentials or configuration, or a refused address.
 pub fn s3(
-    endpoint: &Url,
+    s3: &S3Definition,
     container: &str,
     secret: &str,
     timeout: Duration,
@@ -41,7 +43,7 @@ pub fn s3(
         dns: S3Dns { permits_address },
         resolved: None,
     };
-    let client = Arc::new(s3_builder(endpoint, container, secret, timeout, connector)?.build()?);
+    let client = Arc::new(s3_builder(s3, container, secret, timeout, connector)?.build()?);
     let store = Arc::clone(&client);
     Ok(StoreClient {
         store: Objects::new(store),
@@ -66,7 +68,7 @@ pub fn gcs(container: &str, timeout: Duration) -> anyhow::Result<StoreClient> {
 
 /// Pass the credential directly to the S3 signer.
 fn s3_builder(
-    endpoint: &Url,
+    s3: &S3Definition,
     container: &str,
     secret: &str,
     timeout: Duration,
@@ -81,6 +83,7 @@ fn s3_builder(
         secret_key: String,
     }
 
+    let endpoint = &s3.endpoint;
     // The HTTP client does not resolve IP literals through S3Dns.
     match endpoint.host() {
         Some(Host::Domain(_)) => {}
@@ -92,12 +95,12 @@ fn s3_builder(
         anyhow::anyhow!("S3 credential must hold ACCESS_KEY_ID and ACCESS_SECRET_KEY strings")
     })?;
     Ok(AmazonS3Builder::new()
-        .with_endpoint(endpoint.as_str())
+        .with_endpoint(endpoint.as_str().trim_end_matches('/'))
         .with_bucket_name(container)
         .with_access_key_id(credential.access_key)
         .with_secret_access_key(credential.secret_key)
-        .with_region("us-east-1")
-        .with_virtual_hosted_style_request(false)
+        .with_region(&s3.region)
+        .with_virtual_hosted_style_request(s3.addressing_style == S3AddressingStyle::VirtualHosted)
         .with_client_options(
             ClientOptions::new()
                 .with_allow_http(endpoint.scheme() == "http")
@@ -243,7 +246,8 @@ pub async fn health(
     let prefix = object_store::path::Path::parse(&bound.prefix)?;
     let store: Arc<dyn PaginatedListStore> = match &bound.provider {
         BlobstoreProvider::Gcs => build_gcs_store(&bound.container, timeout)?,
-        BlobstoreProvider::S3 { endpoint } => {
+        BlobstoreProvider::S3(s3) => {
+            let endpoint = &s3.endpoint;
             let credential =
                 credential.ok_or_else(|| anyhow::anyhow!("storage credential unavailable"))?;
             anyhow::ensure!(endpoint.scheme() == "https", "S3 probes require HTTPS");
@@ -257,7 +261,7 @@ pub async fn health(
             };
             Arc::new(
                 s3_builder(
-                    endpoint,
+                    s3,
                     &bound.container,
                     credential,
                     timeout,
@@ -287,8 +291,46 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::TcpListener;
 
+    use url::Url;
+
     use super::*;
     use crate::store::ObjectPath;
+
+    #[tokio::test]
+    async fn s3_signs_for_the_connection_region_and_bucket_address() {
+        let defaults = serde_json::json!({
+            "endpoint": "https://store.example.com", "container": "bucket", "prefix": "app"
+        });
+        let mut custom = defaults.clone();
+        custom["region"] = "eu-west-1".into();
+        custom["addressing_style"] = "virtual-hosted".into();
+        let timeout = Duration::from_secs(60);
+        let credentials =
+            serde_json::json!({"ACCESS_KEY_ID": "", "ACCESS_SECRET_KEY": ""}).to_string();
+        for (parameters, host, path, region) in [
+            (defaults, "store.example.com", "/bucket/item", "us-east-1"),
+            (custom, "bucket.store.example.com", "/item", "eu-west-1"),
+        ] {
+            let bound =
+                BlobstoreDefinition::parse_for(&parameters, &"s3".parse().unwrap()).unwrap();
+            let BlobstoreProvider::S3(config) = bound.provider else {
+                panic!()
+            };
+            let client = s3(&config, &bound.container, &credentials, timeout, |_| true).unwrap();
+            let signed = client
+                .signer
+                .signed_get(&ObjectPath::new("item"), timeout)
+                .await
+                .unwrap();
+            let url = Url::parse(&signed).unwrap();
+            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(url.path(), path);
+            assert!(url.query_pairs().any(|(key, value)| {
+                key.eq_ignore_ascii_case("X-Amz-Credential")
+                    && value.contains(&format!("/{region}/s3/"))
+            }));
+        }
+    }
 
     #[tokio::test]
     async fn s3_refuses_a_blocked_ip_and_does_not_follow_redirects() {
@@ -300,10 +342,13 @@ mod tests {
             .unwrap();
         let origin = Url::parse(&format!("http://{}", endpoint.local_addr().unwrap())).unwrap();
         let target = Url::parse(&format!("http://{}", blocked.local_addr().unwrap())).unwrap();
+        let origin = S3Definition::from(origin);
+        let target = S3Definition::from(target);
         let credentials = serde_json::json!({"ACCESS_KEY_ID": "", "ACCESS_SECRET_KEY": ""});
         let credentials = credentials.to_string();
         assert!(s3(&target, "bucket", &credentials, timeout, permits_address).is_err());
         let client = s3(&origin, "bucket", &credentials, timeout, permits_address).unwrap();
+        let target = target.endpoint;
 
         let serve_redirect = async {
             let (stream, _) = endpoint.accept().await.unwrap();
