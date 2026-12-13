@@ -648,9 +648,7 @@ common::journey! {
         )
         .await?;
 
-        let reader = name::cdc_reader_name(&env.triple.org, &env.triple.project, &env.triple.env);
-        let readers = Api::<Deployment>::namespaced(platform.client.clone(), namespace);
-        let reader_uid = readers.get_metadata(&reader).await?.metadata.uid.context("reader UID")?;
+        let original = common::capture::mark(env).await?;
         plain_delete(env).await?;
         let routes = &app.routes;
         let create = format!("{}/widget/create", routes.endpoint);
@@ -684,15 +682,10 @@ common::journey! {
                 );
             }
             let mut database = observe_project_cluster(platform, namespace, &kept).await?;
-            let retained_reader = readers.get(&reader).await?;
-            ensure!(retained_reader.metadata.uid.as_ref() == Some(&reader_uid)
-                && retained_reader.status.and_then(|status| status.ready_replicas) == Some(1),
-                "plain delete must retain the ready reader");
-            let streaming: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_replication_slots s JOIN pg_publication p ON p.pubname=s.slot_name
-                 WHERE s.database=current_database() AND s.active AND s.confirmed_flush_lsn IS NOT NULL)"
-            ).fetch_one(&mut database.connection).await?;
-            ensure!(streaming, "retained reader lost its publication or position");
+            ensure!(
+                common::capture::paused(env, &mut database.connection, &original.name).await? == original,
+                "plain delete changed the reader Deployment, publication, position or registration"
+            );
             let code: String =
                 sqlx::query_scalar("SELECT code::text FROM inventory.widget WHERE id = $1::uuid")
                     .bind(&widget)
@@ -720,6 +713,7 @@ common::journey! {
             let active = active_project_cluster(platform, &env.triple).await?;
             ensure!(active == kept, "apply replaced the retained Cluster");
             wait_cluster_ready(&clusters, &active).await?;
+            ensure!(common::capture::observe(env).await? == original, "apply replaced retained capture");
             require_present(&clusters, &kept).await
         };
         within(
@@ -733,6 +727,23 @@ common::journey! {
             .await
             .context("redeploy the fixture in the reactivated project")?;
         let org = &env.org;
+        let (_, bearer) = common::request::caller(
+            org, &env.triple, &env.file, "resumed", "Resumed fixture writer",
+        ).await?;
+        let resumed = Routes::for_app(env, FIXTURE, bearer)?;
+        within(
+            OBSERVE_DEADLINE,
+            "observe a CDC publication before restarting pods",
+            async {
+                let (_forward, messages) = capture_messages(env).await?;
+                let updated = resumed.post("/widget/update", serde_json::json!({
+                    "request_id": "resume", "id": widget, "expected_edit_version": "1",
+                    "code": "standard", "maker_id": null, "note": "resumed"
+                })).await?;
+                ensure!(updated.get("value").is_some(), "retained widget update failed");
+                require_widget_event(messages, &widget, Op::Update).await
+            },
+        ).await?;
         run(platform.env_create_command(&env.file))
             .await
             .context("provision the same environment again")?;
@@ -826,17 +837,25 @@ async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<(
     )
     .await?;
 
-    let (_forward, mut messages) = capture_messages(env).await?;
+    let (_forward, messages) = capture_messages(env).await?;
     let widget = create_widget_with_code(routes, "priority").await?;
+    require_widget_event(messages, &widget, Op::Insert).await
+}
+
+async fn require_widget_event(
+    mut messages: async_nats::jetstream::consumer::pull::Stream,
+    widget: &str,
+    op: Op,
+) -> anyhow::Result<()> {
     while let Some(message) = messages.next().await {
         let SourceEvent::Cdc(event) = SourceEvent::decode(&message?.payload)?;
-        if event.op == Op::Insert
+        if event.op == op
             && event
                 .new
                 .as_ref()
                 .and_then(|row| row.get("id"))
                 .and_then(Value::as_str)
-                == Some(widget.as_str())
+                == Some(widget)
         {
             return Ok(());
         }

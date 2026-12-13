@@ -4,7 +4,8 @@
 //! Each step accepts absent resources so interrupted deactivation can resume.
 //! Under the lifecycle lock, test ownership and existing unfinished runs before
 //! uninstalling application releases. Drain their hosts and test runs again.
-//! Only --data stops capture and removes the project stream and database.
+//! Plain deletion pauses the reader and keeps its capture position.
+//! Only `--data` removes capture, the project stream, and the database.
 //! In a retained database, disable connection principals and delete their encrypted values.
 //! The final transaction marks the deployment inactive and removes its
 //! app bindings and memberships.
@@ -116,7 +117,7 @@ async fn deactivate_locked(
             remove_capture(platform, triple, &instance, project_connection, &mut lines).await?;
         } else {
             if release_present {
-                super::release::retain_reader(platform, system, triple, &instance).await?;
+                super::release::retain_capture(platform, system, triple, &instance).await?;
             }
             if let Some(lock) = &project_lock {
                 env_sql_effects::revoke_project_connections(lock).await?;

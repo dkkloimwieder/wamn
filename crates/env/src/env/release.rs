@@ -454,7 +454,7 @@ pub(super) async fn wait_database(
         .await
 }
 
-pub(super) async fn retain_reader(
+pub(super) async fn retain_capture(
     platform: &Platform,
     system: &LifecycleLock,
     triple: &Triple,
@@ -472,9 +472,7 @@ pub(super) async fn retain_reader(
         capacity,
         std::iter::empty(),
     )?;
-    values["cdcReader"]["pause"] = env_sql_effects::capture_gap_open(system, triple)
-        .await?
-        .into();
+    values["cdcReader"]["pause"] = true.into();
     // Remove the application database configuration and host access.
     values["databaseConfig"] = Value::Null;
     values["controlLogin"] = Value::Null;
@@ -482,5 +480,6 @@ pub(super) async fn retain_reader(
     release.recover(None).await?;
     release.require_installed().await?;
     release.require_current_runs_finished(None).await?;
-    release.submit(&values).await
+    release.submit(&values).await?;
+    platform.cluster.wait_reader_stopped(triple).await
 }

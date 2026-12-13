@@ -193,7 +193,8 @@ Environment apply removes unlisted application releases by their labels and keep
 In active environments, `wamn env apply`, `env.compute`, and `env.refresh` apply the PostgreSQL image from the environment's `wamn-platform` ConfigMap.
 `wamn env create` and `wamn platform rollout` use `env.refresh` for this update.
 Use `initdb` to initialize the project Cluster. When backup is enabled, the chart creates its ObjectStore and ScheduledBackup.
-By default, `project_env.deactivate` keeps the Cluster, ObjectStore, reader, stream, publication and replication slot.
+By default, `project_env.deactivate` pauses the reader and keeps the Cluster, ObjectStore, stream, publication and replication slot.
+The next apply restarts the same reader Deployment at the retained position.
 It removes application access and retains access for the reader, worker and CloudNativePG operator.
 The next environment apply reuses the database.
 To remove project data and capture, use `wamn env deactivate-project ORG/ENV/PROJECT --data`.

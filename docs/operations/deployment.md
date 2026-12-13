@@ -875,7 +875,8 @@ The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the 
 Use `wamn env deactivate-project ORG/ENV/PROJECT` to deactivate a project deployment. The registry keeps the inactive deployment and removes its project env memberships.
 By default, deactivation keeps the Cluster, ObjectStore, and project certificate resources for recovery.
 It deletes encrypted connection credential values from the retained database.
-The next `wamn env apply` reuses the Cluster, publication, replication position and reader.
+The worker sets the reader Deployment to zero replicas and waits for the reader pods to stop.
+The next `wamn env apply` reuses the Cluster and publication and resumes the reader at the retained replication position.
 Run `wamn env deactivate-project ORG/ENV/PROJECT --data` to remove kept resources for the active instance and older instances with a kept Cluster.
 If the project release exists, the worker uninstalls it.
 For each instance, the worker reinstalls the same release with the keep policy off, then uninstalls it and waits for deletion.

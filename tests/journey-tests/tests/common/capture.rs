@@ -2,8 +2,8 @@
 
 use super::{Env, inject_project_fault};
 use anyhow::{Context as _, ensure};
-use k8s_openapi::api::apps::v1::Deployment;
-use kube::Api;
+use k8s_openapi::api::{apps::v1::Deployment, core::v1::Pod};
+use kube::{Api, api::ListParams, core::Selector};
 use wamn_registry::name;
 
 #[derive(PartialEq, serde::Serialize)]
@@ -36,6 +36,35 @@ pub async fn observe(env: &Env) -> anyhow::Result<Capture> {
         .await?
         .context("active project instance")?;
     let name = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let mut project = env.observe().await?;
+    read(
+        env,
+        &mut system.connection,
+        &mut project.connection,
+        &name,
+        true,
+    )
+    .await
+}
+
+/// The inactive deployment no longer resolves through the active project lookup.
+pub async fn paused(
+    env: &Env,
+    project: &mut sqlx::PgConnection,
+    name: &str,
+) -> anyhow::Result<Capture> {
+    let mut system = env.org.cluster.observe_system().await?;
+    read(env, &mut system.connection, project, name, false).await
+}
+
+async fn read(
+    env: &Env,
+    system: &mut sqlx::PgConnection,
+    project: &mut sqlx::PgConnection,
+    expected_name: &str,
+    active: bool,
+) -> anyhow::Result<Capture> {
+    let triple = &env.triple;
     let registration = sqlx::query_scalar(
         "SELECT r.created_at::text FROM registry.event_reader r
          WHERE org=$1 AND project=$2 AND env=$3 AND NOT EXISTS
@@ -44,19 +73,20 @@ pub async fn observe(env: &Env) -> anyhow::Result<Capture> {
     .bind(triple.org.as_str())
     .bind(triple.project.as_str())
     .bind(triple.env.as_str())
-    .fetch_optional(&mut system.connection)
+    .fetch_optional(system)
     .await?
     .context("missing reader registration or recorded capture gap")?;
-    let mut project = env.observe().await?;
-    let (publication, reset) = sqlx::query_as(
-        "SELECT p.oid::bigint, stats.stats_reset::text
+    let (name, publication, reset) = sqlx::query_as(
+        "SELECT s.slot_name::text, p.oid::bigint, stats.stats_reset::text
          FROM pg_publication p JOIN pg_replication_slots s ON s.slot_name=p.pubname
          JOIN pg_stat_replication_slots stats USING (slot_name)
          WHERE p.pubname=$1 AND NOT p.puballtables AND NOT p.pubtruncate
-           AND s.database=current_database() AND s.active AND s.invalidation_reason IS NULL",
+           AND s.database=current_database() AND s.active=$2 AND s.invalidation_reason IS NULL
+           AND s.confirmed_flush_lsn IS NOT NULL",
     )
-    .bind(&name)
-    .fetch_one(&mut project.connection)
+    .bind(expected_name)
+    .bind(active)
+    .fetch_one(project)
     .await?;
     let readers = Api::<Deployment>::namespaced(env.org.cluster.client.clone(), &env.namespace());
     let reader = readers
@@ -66,10 +96,24 @@ pub async fn observe(env: &Env) -> anyhow::Result<Capture> {
             &triple.env,
         ))
         .await?;
-    ensure!(
-        reader.status.and_then(|s| s.ready_replicas) == Some(1),
-        "capture reader is not ready"
-    );
+    if active {
+        ensure!(
+            reader.status.and_then(|s| s.ready_replicas) == Some(1),
+            "capture reader is not ready"
+        );
+    } else {
+        let spec = reader.spec.context("reader Deployment spec")?;
+        ensure!(spec.replicas == Some(0), "reader is not paused");
+        let selector = Selector::try_from(spec.selector)?;
+        let pods = Api::<Pod>::namespaced(env.org.cluster.client.clone(), &env.namespace());
+        ensure!(
+            pods.list(&ListParams::default().labels_from(&selector))
+                .await?
+                .items
+                .is_empty(),
+            "reader pods remain after deletion"
+        );
+    }
     let reader = reader.metadata.uid.context("reader UID")?;
     Ok(Capture {
         name,
