@@ -146,7 +146,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             Some("WAMN_CAPTURE_FILTERED_SOURCE"),
             "filtered",
         ),
-        (".capture-disabled/single", None, "single"),
+        (".capture-single", None, "single"),
         (
             ".capture-disabled",
             Some("WAMN_CAPTURE_DISABLED_SOURCE"),

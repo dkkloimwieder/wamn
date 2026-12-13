@@ -47,21 +47,24 @@ common::journey! {
     "requires: cluster, bin:helm, env:WAMN_CAPTURE_DISABLED_SOURCE",
     async fn deploying_the_first_and_removing_the_last_table_preserves_capture() -> anyhow::Result<()> {
         let empty = rollback_source("WAMN_CAPTURE_DISABLED_SOURCE")?;
-        let single = empty.parent().context("capture fixture workspace")?.join("single").join(FIXTURE_PACKAGE);
+        let single = empty.parent().context("capture fixture workspace")?.with_file_name(".capture-single").join(FIXTURE_PACKAGE);
         let env = Org::create().await?.apply(FIXTURE).await?;
         let original = common::capture::mark(&env).await?;
-        let publishes_tables = async || -> anyhow::Result<bool> {
+        let published_tables = async || -> anyhow::Result<Vec<(String, String)>> {
             let mut project = env.observe().await?;
-            Ok(sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_publication_tables WHERE pubname=$1)",
-            ).bind(&original.name).fetch_one(&mut project.connection).await?)
+            Ok(sqlx::query_as(
+                "SELECT schemaname::text, tablename::text FROM pg_publication_tables WHERE pubname=$1",
+            ).bind(&original.name).fetch_all(&mut project.connection).await?)
         };
-        ensure!(!publishes_tables().await?, "new project published tables");
+        ensure!(published_tables().await?.is_empty(), "new project published tables");
         env.deploy(&single, FIXTURE).await?;
-        ensure!(publishes_tables().await?, "first deploy published no tables");
+        ensure!(
+            matches!(published_tables().await?.as_slice(), [(schema, table)] if schema == "inventory" && table == "entry"),
+            "first deploy must publish only inventory.entry"
+        );
         ensure!(common::capture::observe(&env).await? == original, "first deploy changed capture");
         env.deploy(&empty, FIXTURE).await?;
-        ensure!(!publishes_tables().await?, "last table remained published");
+        ensure!(published_tables().await?.is_empty(), "last table remained published");
         ensure!(common::capture::observe(&env).await? == original, "empty deploy changed capture");
         Ok(())
     }
@@ -165,7 +168,13 @@ common::journey! {
         let mut close = env.org.command().await?;
         close.args(["close-capture-gap", "--project", triple.project.as_str(), "--env"]).arg(&env.file);
         run(close).await?;
-        assert!(apply_capture_fixture(env, &disabled).await.is_err());
+        let refusal = apply_capture_fixture(env, &disabled).await.unwrap_err();
+        ensure!(
+            refusal.to_string().contains(&format!(
+                "Package {FIXTURE_PACKAGE} cannot change capture for model changes_item after creation"
+            )),
+            "expected the capture change refusal for {FIXTURE_PACKAGE}.changes_item"
+        );
         assert!(deployments.get_opt(&reader).await?.is_some());
         let mut project = env.observe().await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1)")

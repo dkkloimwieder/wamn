@@ -405,7 +405,6 @@ pub(super) async fn reconcile_publication(
     platform.prepare_database(connection).await?;
     let mut database = wamn_postgres::connect(&connection.to_json()?).await?;
     let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-    env_sql_effects::require_replica_identity(&mut database, tables).await?;
     let Some(target) = platform
         .cluster
         .publication_target(&connection.database)

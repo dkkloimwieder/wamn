@@ -24,6 +24,7 @@ __pycache__/
 /.installed-digest-b/
 /.capture-filtered/
 /.capture-disabled/
+/.capture-single/
 
 # Client workspace artifacts
 /node_modules/

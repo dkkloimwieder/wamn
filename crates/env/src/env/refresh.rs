@@ -12,7 +12,9 @@ use wamn_postgres::{
     database::{capture_configuration, connection_for},
     provisioning_transaction::provisioning_transaction,
 };
-use wamn_registry::{AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix};
+use wamn_registry::{
+    AppName, EnvName, OrgId, ProjectId, Triple, instance_suffix::InstanceSuffix, name,
+};
 
 use super::{
     Platform, broker, chart_values, database,
@@ -372,14 +374,14 @@ async fn apply_project<'a>(
     let registered = env_sql_effects::capture_registration(lock, triple)
         .await?
         .is_some();
-    let publication =
-        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-    // A package can commit before the deploy saves its publication.
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    // An interrupted data delete can leave the Cluster and its database
+    // after Helm removes the Database object and capture registration is gone.
     if registered
         || (!project.schemas.is_empty()
             && platform
                 .cluster
-                .database_exists(&connection.database)
+                .database_cluster_exists(&name::project_cluster(&connection.database))
                 .await?)
     {
         platform.prepare_database(connection).await?;
