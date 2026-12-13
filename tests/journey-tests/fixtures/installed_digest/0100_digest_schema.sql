@@ -1,5 +1,5 @@
-CREATE TABLE digest_extra.entry (
+CREATE TABLE inventory.entry (
     id uuid CONSTRAINT entry_id_pkey PRIMARY KEY
 );
 
-INSERT INTO digest_extra.entry (id) VALUES (uuidv7());
+INSERT INTO inventory.entry (id) VALUES (uuidv7());

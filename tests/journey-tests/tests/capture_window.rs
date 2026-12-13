@@ -12,16 +12,23 @@ use common::capture::{self, Capture};
 use common::host::FIXTURE;
 use common::nats::{NATS_DEADLINE, capture_stream};
 use common::request::{until, until_with_interval};
-use common::{App, Env, PLATFORM, run, scale_deployment};
+use common::{App, Env, run};
 use futures_util::{FutureExt as _, StreamExt as _};
-use k8s_openapi::api::apps::v1::Deployment;
-use kube::Api;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use wamn_event::{Op, SourceEvent};
 
-const OPERATOR: &str = "cnpg-controller-manager";
+const HOLD: &str =
+    "CREATE FUNCTION public.hold_publication() RETURNS event_trigger LANGUAGE plpgsql
+    AS $$ BEGIN
+        PERFORM pg_advisory_xact_lock(hashtextextended('capture_window', 0));
+    END $$;
+    CREATE EVENT TRIGGER hold_publication ON ddl_command_start
+    WHEN TAG IN ('ALTER PUBLICATION', 'CREATE PUBLICATION')
+    EXECUTE FUNCTION public.hold_publication()";
+const CLEANUP: &str = "DROP EVENT TRIGGER IF EXISTS hold_publication;
+    DROP FUNCTION IF EXISTS public.hold_publication()";
 const DEADLINE: Duration = Duration::from_mins(5);
 
 common::journey! {
@@ -70,16 +77,14 @@ common::journey! {
         let capture = &before.identity.name;
         ensure!(!exists(db).await?, "the new table already exists");
 
-        // The existing project needs only database connections and release reads before SQL.
-        // Stop reconciliation before starting the deploy so even a fast migration is observable.
-        let client = &env.org.cluster.client;
-        let replicas = Api::<Deployment>::namespaced(client.clone(), PLATFORM)
-            .get(OPERATOR).await?.spec.context("operator spec")?.replicas.unwrap_or(1);
-        ensure!(replicas > 0, "the operator is already stopped");
+        // The observer holds a session lock across reads. Only publication DDL waits
+        // for it, without polling a marker through a transaction snapshot.
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended('capture_window', 0))")
+            .execute(&mut *db).await?;
         let deploy = run(deploy);
         tokio::pin!(deploy);
         let held = std::panic::AssertUnwindSafe(async {
-            scale_deployment(client, PLATFORM, OPERATOR, 0, DEADLINE).await?;
+            common::inject_project_fault(env, HOLD).await?;
             tokio::select! {
                 biased;
                 result = &mut deploy => {
@@ -89,11 +94,14 @@ common::journey! {
                 result = held_writes(env, db, capture) => result,
             }
         }).catch_unwind().await;
+        let released = sqlx::query("SELECT pg_advisory_unlock(hashtextextended('capture_window', 0))")
+            .execute(&mut *db).await;
         tokio::time::timeout(DEADLINE, async {
-            while scale_deployment(client, PLATFORM, OPERATOR, replicas, DEADLINE).await.is_err() {
+            while common::inject_project_fault(env, CLEANUP).await.is_err() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-        }).await.context("restore the CloudNativePG operator")?;
+        }).await.context("remove the publication trigger and function")?;
+        released?;
         let (migration, held, evidence) = held.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         deploy.await?;
 
@@ -132,7 +140,7 @@ fn prepared(export: &str) -> anyhow::Result<PathBuf> {
 
 async fn exists(db: &mut PgConnection) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT to_regclass('digest_extra.entry') IS NOT NULL")
+        sqlx::query_scalar("SELECT to_regclass('inventory.entry') IS NOT NULL")
             .fetch_one(db)
             .await?,
     )
@@ -141,7 +149,7 @@ async fn exists(db: &mut PgConnection) -> anyhow::Result<bool> {
 async fn published(db: &mut PgConnection, capture: &str) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM pg_publication_tables
-        WHERE pubname = $1 AND schemaname = 'digest_extra' AND tablename = 'entry')",
+        WHERE pubname = $1 AND schemaname = 'inventory' AND tablename = 'entry')",
     )
     .bind(capture)
     .fetch_one(db)
@@ -149,13 +157,11 @@ async fn published(db: &mut PgConnection, capture: &str) -> anyhow::Result<bool>
 }
 
 async fn entries(db: &mut PgConnection) -> anyhow::Result<HashSet<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT id::text FROM digest_extra.entry")
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect(),
-    )
+    Ok(sqlx::query_scalar("SELECT id::text FROM inventory.entry")
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 // The fixture declares no operations for digest_entry. Use the existing primary's
@@ -164,10 +170,10 @@ async fn write_entries(env: &Env, db: &mut PgConnection) -> anyhow::Result<HashS
     let before = entries(db).await?;
     common::inject_project_fault(
         env,
-        "INSERT INTO digest_extra.entry (id) VALUES (uuidv7()), (uuidv7())",
+        "INSERT INTO inventory.entry (id) VALUES (uuidv7()), (uuidv7())",
     )
     .await
-    .map_err(|_| anyhow::anyhow!("insert into digest_extra.entry failed"))?;
+    .map_err(|_| anyhow::anyhow!("insert into inventory.entry failed"))?;
     let mut inserted = entries(db).await?;
     inserted.retain(|id| !before.contains(id));
     ensure!(inserted.len() == 2, "the two inserts did not commit");
