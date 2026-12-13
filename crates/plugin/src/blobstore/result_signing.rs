@@ -7,14 +7,20 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use serde_json::value::RawValue;
+use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
 use wamn_app::result_signing::{ResultSigning, ResultSigningError};
 use wamn_connection::invocation::ReleaseContext;
-use wamn_package::{SignedFileField, SignedFileResultClass};
+use wamn_package::{SignedFileField, SignedFileReads, SignedFileResultClass};
 
 use crate::OperationHost;
 
-use super::file_route::FileRoutes;
+use super::file_route::{FileError, FileRoutes};
+
+// Limit catalog and storage requests even when every file is different.
+const MAX_SIGNED_FILES: usize = 256;
+
+pub(crate) type SignedUrls = HashMap<(Uuid, Duration), String>;
 
 pub(crate) struct WorkloadFiles {
     app: Arc<AppConfig>,
@@ -72,6 +78,7 @@ impl OperationHost {
     pub(crate) async fn sign_result(
         &self,
         request: ResultSigning<'_>,
+        urls: &mut SignedUrls,
     ) -> Result<String, ResultSigningError> {
         let deadline = tokio::time::Instant::from_std(request.deadline);
         let result = async {
@@ -80,46 +87,14 @@ impl OperationHost {
                 .filter(|caller| caller.permits(request.operation.as_str()))
                 .context("signed result has no operation authority")?;
             let routes = self.file_routes(request.workload).await?;
-            let payload = &request.payload;
-            let mut response_bytes = payload.len();
-            if response_bytes > request.response_bytes {
-                return Err(wamn_engine::operation::logged::response_too_large().into());
-            }
-            let answers: Vec<&RawValue> = serde_json::from_str(payload)
-                .context("decode operation result for file signing")?;
-            let mut replacements = BTreeMap::new();
-            for field in &request.reads.fields {
-                let lifetime = Duration::from_secs(field.read.lifetime_seconds()?);
-                for file in file_fields(&answers, request.reads.class, field)? {
-                    let file = file.get();
-                    let start = file.as_ptr().addr() - payload.as_ptr().addr();
-                    anyhow::ensure!(
-                        !replacements.contains_key(&start),
-                        "signed result field is repeated"
-                    );
-                    let id = serde_json::from_str::<Cow<'_, str>>(file)
-                        .context("signed result field is not a file UUID")?
-                        .parse()?;
-                    let url = routes.signed_url(caller, id, lifetime, deadline).await?;
-                    response_bytes -= file.len();
-                    let remaining = request.response_bytes - response_bytes;
-                    let url = wamn_engine::operation::logged::encode_result(&url, remaining)?;
-                    response_bytes += url.len();
-                    replacements.insert(start, (start + file.len(), url));
-                }
-            }
-            if replacements.is_empty() {
-                return Ok(request.payload);
-            }
-            let mut signed = String::with_capacity(response_bytes);
-            let mut previous = 0;
-            for (start, (end, url)) in replacements {
-                signed.push_str(&payload[previous..start]);
-                signed.push_str(&url);
-                previous = end;
-            }
-            signed.push_str(&payload[previous..]);
-            Ok(signed)
+            sign_files(
+                request.payload,
+                request.reads,
+                request.response_bytes,
+                urls,
+                |id, lifetime| routes.signed_url(caller, id, lifetime, deadline),
+            )
+            .await
         };
         let outcome = tokio::time::timeout_at(deadline, result)
             .await
@@ -136,6 +111,67 @@ impl OperationHost {
             }
         }
     }
+}
+
+async fn sign_files<F: Future<Output = Result<String, FileError>>>(
+    payload: String,
+    reads: &SignedFileReads,
+    limit: usize,
+    urls: &mut SignedUrls,
+    mut sign: impl FnMut(Uuid, Duration) -> F,
+) -> anyhow::Result<String> {
+    let mut response_bytes = payload.len();
+    if response_bytes > limit {
+        return Err(wamn_engine::operation::logged::response_too_large().into());
+    }
+    let answers: Vec<&RawValue> =
+        serde_json::from_str(&payload).context("decode operation result for file signing")?;
+    let mut replacements = BTreeMap::new();
+    for field in &reads.fields {
+        let lifetime = Duration::from_secs(field.read.lifetime_seconds()?);
+        for file in file_fields(&answers, reads.class, field)? {
+            let file = file.get();
+            let start = file.as_ptr().addr() - payload.as_ptr().addr();
+            anyhow::ensure!(
+                !replacements.contains_key(&start),
+                "signed result field is repeated"
+            );
+            let id = serde_json::from_str::<Cow<'_, str>>(file)
+                .context("signed result field is not a file UUID")?
+                .parse()?;
+            response_bytes -= file.len();
+            let remaining = limit - response_bytes;
+            let key = (id, lifetime);
+            let count = urls.len();
+            let url = match urls.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    anyhow::ensure!(count < MAX_SIGNED_FILES, "too many distinct files to sign");
+                    let url = sign(id, lifetime).await?;
+                    entry.insert(wamn_engine::operation::logged::encode_result(
+                        &url, remaining,
+                    )?)
+                }
+            };
+            if url.len() > remaining {
+                return Err(wamn_engine::operation::logged::response_too_large().into());
+            }
+            response_bytes += url.len();
+            replacements.insert(start, (start + file.len(), key));
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(payload);
+    }
+    let mut signed = String::with_capacity(response_bytes);
+    let mut previous = 0;
+    for (start, (end, key)) in replacements {
+        signed.push_str(&payload[previous..start]);
+        signed.push_str(&urls[&key]);
+        previous = end;
+    }
+    signed.push_str(&payload[previous..]);
+    Ok(signed)
 }
 
 fn file_fields<'a>(
@@ -206,4 +242,103 @@ fn file_field<'a>(
         file_field(field, rest, nullable, files)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wamn_package::SignedFileRead;
+
+    fn reads() -> SignedFileReads {
+        SignedFileReads {
+            class: SignedFileResultClass::One,
+            fields: vec![SignedFileField {
+                path: "files[]".into(),
+                nullable: false,
+                read: SignedFileRead::default(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn signs_each_file_once_per_lifetime() {
+        let mut reads = reads();
+        reads.fields.push(SignedFileField {
+            path: "preview".into(),
+            nullable: false,
+            read: SignedFileRead {
+                lifetime_seconds: Some(30),
+            },
+        });
+        let id = Uuid::nil();
+        let payload = json!([{"value":{"files":[id,id],"preview":id}}]).to_string();
+        let mut calls = 0;
+        let signed = sign_files(
+            payload,
+            &reads,
+            1024,
+            &mut SignedUrls::new(),
+            |_, lifetime| {
+                calls += 1;
+                std::future::ready(Ok(lifetime.as_secs().to_string()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        let signed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+        let value = &signed[0]["value"];
+        assert_eq!(value["files"][0], value["files"][1]);
+        assert_ne!(value["files"][0], value["preview"]);
+    }
+
+    #[tokio::test]
+    async fn queued_answers_share_signed_urls() {
+        let mut urls = SignedUrls::new();
+        let mut calls = 0;
+        for _ in 0..2 {
+            let payload = json!([{"value":{"files":[Uuid::nil()]}}]).to_string();
+            sign_files(payload, &reads(), 1024, &mut urls, |_, _| {
+                calls += 1;
+                std::future::ready(Ok("url".into()))
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn refuses_excess_files_before_signing_them() {
+        let files: Vec<_> = (0..=MAX_SIGNED_FILES)
+            .map(|i| Uuid::from_u128(i as u128))
+            .collect();
+        let payload = json!([{"value":{"files":files}}]).to_string();
+        let limit = payload.len();
+        let mut calls = 0;
+        let result = sign_files(payload, &reads(), limit, &mut SignedUrls::new(), |_, _| {
+            calls += 1;
+            std::future::ready(Ok("url".into()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls, MAX_SIGNED_FILES);
+    }
+
+    #[tokio::test]
+    async fn repeated_urls_use_the_remaining_bytes() {
+        let id = Uuid::nil();
+        let payload = json!([{"value":{"files":[id,id]}}]).to_string();
+        let limit = payload.len() + 1;
+        let error = sign_files(payload, &reads(), limit, &mut SignedUrls::new(), |id, _| {
+            std::future::ready(Ok(format!("/{id}")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ResultSigningError>().unwrap().code,
+            wamn_engine::operation::logged::response_too_large().code
+        );
+    }
 }

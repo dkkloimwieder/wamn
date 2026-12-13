@@ -5,6 +5,7 @@ use std::sync::Arc;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::registered_operation::RegisteredOperation;
 
+use crate::blobstore::result_signing::SignedUrls;
 use crate::invocation::{AuthorizedInvocation, InvocationRequest};
 use anyhow::Context as _;
 use wamn_app::app_config::{AppComponent, AppConfig, AppOperation, AppOperationType};
@@ -353,7 +354,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
                 .and_then(|operation| operation.signed_result.as_ref())
                 .expect("admitted signed operation retains its result facts"),
             payload,
-            response_bytes: usize::MAX,
+            response_bytes: current.postgres.ingress_memory_bytes,
             deadline: current
                 .postgres
                 .scopes
@@ -363,7 +364,11 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
         };
         let trace = accessor.with(|mut access| invocation_trace(&mut access.get()));
         Ok(trace
-            .run(current.postgres.sign_result(request))
+            .run(
+                current
+                    .postgres
+                    .sign_result(request, &mut SignedUrls::new()),
+            )
             .await
             .map_err(Into::into))
     }
@@ -875,6 +880,8 @@ struct PostgresLogged<'a, Prepare, Invoke> {
     open: Option<OpenOperation>,
     signing: Option<WriteSigning<'a>>,
     signing_invocations: VecDeque<OpenOperation>,
+    entry: Entry,
+    urls: SignedUrls,
 }
 
 impl<Prepare, Invoke, Fut> LoggedOperation for PostgresLogged<'_, Prepare, Invoke>
@@ -995,17 +1002,29 @@ where
             code: Some("result_signing_failed".into()),
             message: "file result signing failed".into(),
         };
+        // logged::sign_answers reserves the other answers and separators
+        // against usize::MAX for workflows. Apply that reservation to the host limit.
+        let response_bytes = match self.entry {
+            Entry::Http { .. } => response_bytes,
+            Entry::Workflow => open
+                .postgres
+                .ingress_memory_bytes
+                .saturating_sub(usize::MAX - response_bytes),
+        };
         let payload = open
             .postgres
-            .sign_result(ResultSigning {
-                workload: signing.workload,
-                operation: &open.operation,
-                caller: open.authority.caller.as_ref(),
-                reads,
-                payload: logged::encode_result(&[answer], response_bytes)?,
-                response_bytes,
-                deadline: signing.deadline.into_std(),
-            })
+            .sign_result(
+                ResultSigning {
+                    workload: signing.workload,
+                    operation: &open.operation,
+                    caller: open.authority.caller.as_ref(),
+                    reads,
+                    payload: logged::encode_result(&[answer], response_bytes)?,
+                    response_bytes,
+                    deadline: signing.deadline.into_std(),
+                },
+                &mut self.urls,
+            )
             .await?;
         if payload.len() > response_bytes {
             return Err(logged::response_too_large());
@@ -1043,6 +1062,8 @@ impl OperationHost {
                 open: None,
                 signing,
                 signing_invocations: VecDeque::new(),
+                entry,
+                urls: SignedUrls::new(),
             },
             operation,
             input,
@@ -1268,15 +1289,18 @@ impl OperationHost {
             && !reads.fields.is_empty()
         {
             let result = self
-                .sign_result(ResultSigning {
-                    workload: &facts.workload,
-                    operation: node.operation,
-                    caller: authority.caller.as_ref(),
-                    reads,
-                    payload: std::mem::take(&mut emission.payload),
-                    response_bytes: usize::MAX,
-                    deadline: deadline.into_std(),
-                })
+                .sign_result(
+                    ResultSigning {
+                        workload: &facts.workload,
+                        operation: node.operation,
+                        caller: authority.caller.as_ref(),
+                        reads,
+                        payload: std::mem::take(&mut emission.payload),
+                        response_bytes: self.ingress_memory_bytes,
+                        deadline: deadline.into_std(),
+                    },
+                    &mut SignedUrls::new(),
+                )
                 .await;
             match result {
                 Ok(payload) => emission.payload = payload,
