@@ -4,7 +4,7 @@ import { createForm } from "@wfe/form";
 import { FormView, type FormDescription } from "@wfe/generator";
 import { controlFields, envRoutes, member, user } from "./control-client";
 import { MissingPage, Page } from "./page";
-import { errorMessage, invalidInputField, value } from "./outcome";
+import { errorMessage, schemaErrorPointer, value } from "./outcome";
 import { createLoad } from "./records";
 import type { ScreenProps } from "./shell";
 
@@ -27,7 +27,7 @@ export function GrantMembership(props: ScreenProps & { returnTo: string }) {
       choices = [{ name: project, envs: envs.map((env) => env.name) }];
     } else {
       const outcome = await user.access(props.transport, [{ principal_id: defaults.principal_id }]);
-      const result = invalidInputField(outcome) === "principal_id" ? undefined : value(outcome);
+      const result = schemaErrorPointer(outcome) === "/0/principal_id" ? undefined : value(outcome);
       if (!result?.user) {
         if (current()) setMissing(true);
         return;

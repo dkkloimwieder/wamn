@@ -394,7 +394,7 @@ describe("User decisions", () => {
       "users/invalid-id/memberships/grant",
       userSections,
       async () =>
-        new Response(JSON.stringify([{ error: { code: "invalid_input", detail: { field: "principal_id" } } }])),
+        Response.json({ error: { code: "schema-invalid", data: { pointer: "/0/principal_id" } } }, { status: 400 }),
     );
     await screen.findByRole("heading", { name: "No page here" });
     expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();

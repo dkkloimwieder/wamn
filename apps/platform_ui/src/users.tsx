@@ -19,7 +19,7 @@ import { MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { envSegment } from "./address";
 import { outcomeMessage } from "./host-client";
-import { errorMessage, invalidInputField, value } from "./outcome";
+import { errorMessage, schemaErrorPointer, value } from "./outcome";
 import type { ScreenProps, ShellRoute, ShellSection } from "./shell";
 
 function Users(props: ScreenProps): JSX.Element {
@@ -154,8 +154,8 @@ function createUserLoad(props: ScreenProps) {
         setAccess(undefined);
         setTrouble(outcomeMessage(outcome));
       }
-      const field = invalidInputField(outcome);
-      if (field === "principal_id" || field === "project") {
+      const pointer = schemaErrorPointer(outcome);
+      if (pointer === "/0/principal_id" || pointer === "/0/project") {
         setAccess(undefined);
         setMissing(true);
         return;
