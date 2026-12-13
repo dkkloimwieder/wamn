@@ -48,7 +48,7 @@ sqlx = { workspace = true, features = ["macros", "migrate"] }
 tempfile.workspace = true
 wamn-test-infrastructure = { workspace = true }
 wamn-registry = { workspace = true }
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 url = { workspace = true }
 
 [lints]

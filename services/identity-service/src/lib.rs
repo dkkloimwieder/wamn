@@ -52,6 +52,8 @@ use wamn_kubernetes_client::client::KubernetesApi;
 // Match the public-key client's total fetch bound. No retry or stale response
 // is introduced when TLS, request headers, or the authoritative read stalls.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const REQUEST_LIMIT: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -508,6 +510,7 @@ pub fn tls_config(
 /// Serve identity over HTTPS with a separate password listener for the trusted web proxy.
 ///
 /// Only connections to `passwords` can supply a forwarded client address.
+/// SIGTERM on Unix or Ctrl+C closes idle connections and drains active requests.
 /// Dropping this future closes both listeners and their connections.
 pub async fn serve(
     listener: TcpListener,
@@ -517,25 +520,48 @@ pub async fn serve(
 ) -> Result<(), IdentityServiceError> {
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let mut connections = JoinSet::new();
+    let shutdown = cli::shutdown();
+    tokio::pin!(shutdown);
+    let (stop, _) = tokio::sync::watch::channel(());
     let connection_permits = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
         tokio::select! {
+            biased;
+            signal = &mut shutdown => {
+                signal.map_err(|_| IdentityServiceError::new("identity shutdown signal failed"))?;
+                break;
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                result.map_err(connection_failed)?;
+            }
             (accepted, listener) = async {
                 tokio::select! {
                     accepted = listener.accept() => (accepted, Listener::General),
                     accepted = passwords.accept() => (accepted, Listener::Password),
                 }
             } => {
-                let (tcp, peer) = accepted.map_err(|_| IdentityServiceError::new("identity HTTPS accept failed"))?;
+                let (tcp, peer) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::warn!(%error, "identity HTTPS accept failed");
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        continue;
+                    }
+                };
                 let permit = Arc::clone(&connection_permits).try_acquire_owned().inspect_err(|error| {
                     tracing::warn!(%error, "identity HTTPS connection limit reached");
                 });
                 let Ok(permit) = permit else { continue; };
                 let acceptor = acceptor.clone();
                 let service = Arc::clone(&service.inner);
+                let mut stopping = stop.subscribe();
                 connections.spawn(async move {
                     let _permit = permit;
-                    let tls = match tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)).await {
+                    let handshake = tokio::select! {
+                        _ = stopping.changed() => return,
+                        result = tokio::time::timeout(IO_TIMEOUT, acceptor.accept(tcp)) => result,
+                    };
+                    let tls = match handshake {
                         Ok(Ok(tls)) => tls,
                         Ok(Err(error)) => {
                             if matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) {
@@ -554,18 +580,55 @@ pub async fn serve(
                         let service = IdentityService { inner: Arc::clone(&service) };
                         async move { service.respond(request, peer.ip(), listener).await }
                     });
-                    let _ = http1::Builder::new().timer(TokioTimer::new())
-                        .header_read_timeout(IO_TIMEOUT)
-                        .serve_connection(TokioIo::new(tls), handler).await
-                        .inspect_err(|error| tracing::warn!(%error, "serve identity HTTPS connection failed"));
+                    serve_http(tls, handler, stopping).await;
                 });
             }
-            completed = connections.join_next(), if !connections.is_empty() => {
-                if completed.is_some_and(|result| result.is_err()) {
-                    return Err(IdentityServiceError::new("identity HTTPS connection task failed"));
-                }
-            }
         }
+    }
+    drop((listener, passwords, stop));
+    let drain = async {
+        while let Some(result) = connections.join_next().await {
+            result.map_err(connection_failed)?;
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("identity HTTPS drain timed out");
+            Ok(())
+        }
+    }
+}
+
+fn connection_failed(_: tokio::task::JoinError) -> IdentityServiceError {
+    IdentityServiceError::new("identity HTTPS connection task failed")
+}
+
+async fn serve_http(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    handler: impl hyper::service::Service<
+        Request<Incoming>,
+        Response = Response<Full<Bytes>>,
+        Error = Infallible,
+    >,
+    mut stopping: tokio::sync::watch::Receiver<()>,
+) {
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(IO_TIMEOUT)
+        .serve_connection(TokioIo::new(stream), handler);
+    tokio::pin!(connection);
+    let result = tokio::select! {
+        biased;
+        _ = stopping.changed() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+        result = &mut connection => result,
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "serve identity HTTPS connection failed");
     }
 }
 
@@ -594,5 +657,52 @@ impl fmt::Debug for Inner {
         f.debug_struct("Inner")
             .field("issuer", &self.issuer)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::{Notify, watch};
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_closes_idle_http_and_finishes_active_requests() {
+        for active in [false, true] {
+            let (stop, stopping) = watch::channel(());
+            let started = Notify::new();
+            let handler = service_fn(|_| {
+                let mut shutdown = stopping.clone();
+                let started = &started;
+                async move {
+                    if active {
+                        started.notify_one();
+                        let _ = shutdown.changed().await;
+                    }
+                    Ok(Response::new(Full::new(Bytes::new())))
+                }
+            });
+            let (client, server) = tokio::io::duplex(4096);
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(client))
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let server = serve_http(server, handler, stop.subscribe());
+            let request = sender.send_request(Request::new(Full::new(Bytes::new())));
+            let client = async {
+                if active {
+                    started.notified().await;
+                    drop(stop);
+                    assert!(request.await.unwrap().status().is_success());
+                } else {
+                    assert!(request.await.unwrap().status().is_success());
+                    assert!(!sender.is_closed());
+                    drop(stop);
+                }
+            };
+            tokio::time::timeout(HTTP_DRAIN_TIMEOUT, async { tokio::join!(server, client) })
+                .await
+                .expect("the connection must close before the drain limit");
+        }
     }
 }
