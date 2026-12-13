@@ -404,10 +404,7 @@ async fn apply_sql(
     let instance = env_sql_effects::instance(system, triple).await?;
     let publication =
         wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
-    let applied = env_sql_effects::require_project_applied(system, triple).await?;
-    let previous = applied.tables.as_deref().unwrap_or_default();
-    env_sql_effects::require_published_capture(owner, &publication, previous, &packages.manifests)
-        .await?;
+    env_sql_effects::require_published_capture(owner, &publication, &packages.manifests).await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
     let mut result = Ok(());
     for (id, artifact) in order {
@@ -428,13 +425,8 @@ async fn apply_sql(
     // Publish the committed packages even if a later migration failed.
     let capture = async {
         let mut selection = PublicationSelection::from_manifests(current.values().copied());
-        env_sql_effects::retain_published_tables(
-            owner,
-            &publication,
-            previous,
-            &mut selection.tables,
-        )
-        .await?;
+        env_sql_effects::retain_published_tables(owner, &publication, &mut selection.tables)
+            .await?;
         if result.is_err() {
             env_sql_effects::retain_publishable_tables(owner, &mut selection.tables).await?;
         }
