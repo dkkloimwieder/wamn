@@ -881,13 +881,23 @@ impl ControlRoutes<'_> {
         transaction.commit().await.map_err(anyhow::Error::from)?;
         drop(writer);
 
-        let mirrors =
-            crate::control_sql::status_mirrors(self.control, self.org, project_scope, env)
+        let status = async {
+            let mirrors =
+                crate::control_sql::status_mirrors(self.control, self.org, project_scope, env)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+            let refresh = self.refresh_nats_revocations(env, &mirrors).await;
+            self.write_statuses(attachment, caller, &mirrors).await?;
+            refresh
+        }
+        .await;
+        if let Some(env) = env {
+            self.execution
+                .compute_job(project, env)
                 .await
-                .map_err(anyhow::Error::from)?;
-        let refresh = self.refresh_nats_revocations(env, &mirrors).await;
-        self.write_statuses(attachment, caller, &mirrors).await?;
-        refresh
+                .map_err(operation_refusal)?;
+        }
+        status
     }
 
     async fn refresh_nats_revocations(

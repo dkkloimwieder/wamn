@@ -195,6 +195,19 @@ pub(crate) async fn host_projects(
     Ok((projects, drain_bound_seconds))
 }
 
+pub(crate) async fn env_active(
+    system: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<bool> {
+    sqlx::query_scalar("SELECT active FROM registry.env WHERE org=$1 AND env=$2")
+        .bind(org.as_str())
+        .bind(env.as_str())
+        .fetch_one(&mut *system.client().await)
+        .await
+        .context("read environment activity")
+}
+
 pub(crate) async fn host_capacity(
     system: &LifecycleLock,
     org: &OrgId,

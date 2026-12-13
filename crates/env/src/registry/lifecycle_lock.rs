@@ -1,12 +1,12 @@
 //! Locks for environment lifecycle operations.
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
+use sqlx::Connection as _;
 use sqlx::PgConnection as Client;
-use sqlx::{Connection as _, Row as _};
 use std::{sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
-use wamn_postgres::{ENV_LOCK_SQL, connect};
+use wamn_postgres::{advisory_lock::wait_env_lock, connect};
 use wamn_registry::{EnvName, OrgId, Triple};
 
 use crate::env::database::DatabaseConnection;
@@ -92,13 +92,26 @@ impl LifecycleLock {
 
     /// Take exclusive ownership of the host shared by an org and environment.
     async fn acquire_env(client: Client, org: &OrgId, env: &EnvName) -> anyhow::Result<Self> {
+        // Allow a dead holder's five-second idle timeout to expire before refusing.
+        tokio::time::timeout(Duration::from_secs(6), Self::wait_for_env(client, org, env))
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "{DEPLOYMENT_IN_PROGRESS}: environment {org}/{env}"
+                ))
+            })
+    }
+
+    /// The caller bounds the wait by the Job deadline.
+    pub(crate) async fn wait_for_env(
+        client: Client,
+        org: &OrgId,
+        env: &EnvName,
+    ) -> anyhow::Result<Self> {
         let lock = Self::start(client).await?;
-        if !lock
-            .try_acquire(ENV_LOCK_SQL, &[org.as_str(), env.as_str()])
-            .await?
-        {
-            bail!("{DEPLOYMENT_IN_PROGRESS}: environment {org}/{env}");
-        }
+        wait_env_lock(&mut *lock.client().await, org, env)
+            .await
+            .context("take the lifecycle lock")?;
         Ok(lock)
     }
 
@@ -126,27 +139,6 @@ impl LifecycleLock {
             client,
             guard: LockGuard { heartbeat, lost },
         })
-    }
-
-    async fn try_acquire(&self, sql: &str, params: &[&str]) -> anyhow::Result<bool> {
-        // Allow a dead holder's five-second idle timeout to expire before refusing.
-        tokio::time::timeout(Duration::from_secs(6), async {
-            loop {
-                let mut client = self.client.lock().await;
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
-                for value in params {
-                    query = query.bind(value);
-                }
-                if query.fetch_one(&mut *client).await?.get::<bool, _>(0) {
-                    return Ok::<_, sqlx::Error>(true);
-                }
-                drop(client);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .unwrap_or(Ok(false))
-        .context("take the lifecycle lock")
     }
 
     /// Release the lock before the verb returns, without waiting for session expiry.

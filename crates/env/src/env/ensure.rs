@@ -19,9 +19,6 @@ pub(super) async fn suspend_project(
     triple: &Triple,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<()> {
-    use std::time::Duration;
-    use tokio::time::{Instant, sleep_until, timeout_at};
-
     let name = name::env_host_name(&triple.org, &triple.env);
     let values = read_host_values(
         platform,
@@ -35,37 +32,49 @@ pub(super) async fn suspend_project(
     super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
     let connection = env_sql_effects::connection(system, triple).await?;
     let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
+    wait_for_hosts(platform, &name, |pod| {
+        !matches!(
+            pod["status"]["phase"].as_str(),
+            Some("Succeeded" | "Failed")
+        ) && pod["spec"]["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|volume| {
+                volume["name"] == "project-database"
+                    && volume["projected"]["sources"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|source| source["secret"]["name"] == login)
+            })
+    })
+    .await
+}
+
+pub(super) async fn wait_for_hosts(
+    platform: &Platform,
+    name: &str,
+    remaining: impl Fn(&Value) -> bool,
+) -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs(120);
     let mut next_check = started;
     loop {
         let pods = timeout_at(deadline, async {
             sleep_until(next_check).await;
-            platform.cluster.host_pods(&name).await
+            platform.cluster.host_pods(name).await
         })
         .await
-        .context("project still has active runtime resources")??;
+        .context("host pods are still present")??;
         let grace = pods["items"]
             .as_array()
             .context("host pod list has no items")?
             .iter()
-            .filter(|pod| {
-                !matches!(
-                    pod["status"]["phase"].as_str(),
-                    Some("Succeeded" | "Failed")
-                ) && pod["spec"]["volumes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|volume| {
-                        volume["name"] == "project-database"
-                            && volume["projected"]["sources"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|source| source["secret"]["name"] == login)
-                    })
-            })
+            .filter(|pod| remaining(pod))
             .map(|pod| {
                 pod["spec"]["terminationGracePeriodSeconds"]
                     .as_u64()
@@ -263,11 +272,6 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    wamn_broker::deployment::provision(
-        &platform.nats_url,
-        &broker,
-        triple,
-        platform.nats_members,
-    )
-    .await
+    wamn_broker::deployment::provision(&platform.nats_url, &broker, triple, platform.nats_members)
+        .await
 }

@@ -51,6 +51,30 @@ impl Execution<'_> {
         let Task::Env { project, env, .. } = task else {
             anyhow::bail!("project operations require project route authorization");
         };
+        self.submit_env_job(project, env, task, command).await
+    }
+
+    pub(crate) async fn compute_job(
+        &self,
+        project: &ProjectId,
+        env: &EnvName,
+    ) -> anyhow::Result<()> {
+        let task = Task::EnvCompute {
+            env: env.clone(),
+            command_id: uuid::Uuid::new_v4(),
+            stop: false,
+        };
+        self.submit_env_job(project, env, &task, None).await?;
+        Ok(())
+    }
+
+    async fn submit_env_job(
+        &self,
+        project: &ProjectId,
+        env: &EnvName,
+        task: &Task,
+        command: Option<&Command>,
+    ) -> anyhow::Result<Value> {
         let (api, coordinate) = self.env_job_target(project, env).await?;
         let name = format!("op-{}", uuid::Uuid::new_v4());
         let worker = &self.handlers.worker;
@@ -114,7 +138,7 @@ pub async fn execute(
         } => (task, Some((command, job_namespace, job_name))),
         Request::Plain(task) => (task, None),
     };
-    if matches!(task, Task::EnvRefresh { .. }) {
+    if matches!(task, Task::EnvRefresh { .. } | Task::EnvCompute { .. }) {
         journal = None;
     }
     let files = wamn_env::database_files::DatabaseFiles::in_cluster()?;

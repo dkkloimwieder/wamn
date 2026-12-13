@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
@@ -124,8 +123,8 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
     let identity_issuer = &system.identity_issuer;
     let (authenticator, tokens) =
         control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &principals).await?;
-    let (address, _server) =
-        serve_control_http(database, org, identity_issuer, authenticator).await?;
+    let (address, mut server) =
+        serve_control_http(database, org.clone(), identity_issuer, authenticator).await?;
 
     let cases = [
         (
@@ -204,6 +203,44 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
             .expect(email);
         assert_eq!(user["status"], membership);
         assert_eq!(user["principal_status"], principal);
+    }
+
+    // The test has no project database. A failed status copy must still submit the Job.
+    let env = "dev".parse()?;
+    let target = name::project_env_resource_name(&org, &"alpha".parse()?, &env);
+    let mut commands = HashSet::new();
+    for (index, verb) in ["deactivate", "deactivate", "activate"].iter().enumerate() {
+        let line = format!("POST /wamn_control/env/{verb}");
+        let input = json!([{"request_id":format!("status-{index}"), "value":{"project":"alpha","env":env}}]);
+        let (_, body) = request(address, &tokens[0], &line, &input.to_string()).await?;
+        assert_eq!(body[0]["error"]["code"], "app_write_incomplete");
+        let job = server.created.try_recv()?;
+        assert_eq!(
+            job["metadata"]["annotations"][wamn_kubernetes::job::TARGET_ANNOTATION],
+            target
+        );
+        let config = server.created.try_recv()?;
+        assert_eq!(
+            config["metadata"]["ownerReferences"][0]["name"],
+            job["metadata"]["name"]
+        );
+        let task = serde_json::from_str(
+            config["data"]["request.json"]
+                .as_str()
+                .context("worker input")?,
+        )?;
+        let wamn_env::env::worker::Task::EnvCompute {
+            env: submitted,
+            command_id,
+            stop,
+        } = task
+        else {
+            anyhow::bail!("expected an environment compute task");
+        };
+        assert_eq!(submitted, env);
+        assert!(!stop);
+        assert!(commands.insert(command_id));
+        assert!(server.created.is_empty());
     }
     Ok(())
 }
@@ -607,10 +644,15 @@ async fn control_sessions(
     Ok((ControlRouteAuthenticator::new(verifier), tokens))
 }
 
+struct TestServer {
+    tasks: JoinSet<anyhow::Result<()>>,
+    created: tokio::sync::mpsc::UnboundedReceiver<Value>,
+}
+
 async fn serve_kubernetes(
     control: &sqlx::PgPool,
     org: &OrgId,
-) -> anyhow::Result<(KubernetesApi, JoinSet<anyhow::Result<()>>)> {
+) -> anyhow::Result<(KubernetesApi, TestServer)> {
     let deployments: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT p.project, p.env, p.instance_suffix, e.namespace
          FROM registry.project_env p JOIN registry.env e USING (org, env)
@@ -640,11 +682,21 @@ async fn serve_kubernetes(
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    let mut server = JoinSet::new();
-    server.spawn(async move {
+    let mut tasks = JoinSet::new();
+    let (sender, created) = tokio::sync::mpsc::unbounded_channel();
+    tasks.spawn(async move {
         loop {
             let (stream, _) = listener.accept().await?;
-            let service = service_fn(|request: Request<Incoming>| {
+            let service = service_fn(|request: Request<Incoming>| async {
+                if request.method() == Method::POST {
+                    use http_body_util::BodyExt as _;
+                    let bytes = request.into_body().collect().await?.to_bytes();
+                    let mut object: Value = serde_json::from_slice(&bytes)?;
+                    object["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
+                    let response = wamn_http::native_routes::json_response(201, &object);
+                    sender.send(object)?;
+                    return Ok::<_, anyhow::Error>(response);
+                }
                 let resource = resources.iter().find(|(path, _)| {
                     request.method() == Method::GET && request.uri().path() == path
                 });
@@ -661,7 +713,7 @@ async fn serve_kubernetes(
                         }),
                     ),
                 };
-                std::future::ready(Ok::<_, Infallible>(response))
+                Ok(response)
             });
             hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
@@ -670,7 +722,7 @@ async fn serve_kubernetes(
         }
     });
     let kubernetes = KubernetesApi::from_config(kube::Config::new(endpoint.parse()?))?;
-    Ok((kubernetes, server))
+    Ok((kubernetes, TestServer { tasks, created }))
 }
 
 async fn serve_control_http(
@@ -678,12 +730,12 @@ async fn serve_control_http(
     org: wamn_registry::OrgId,
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
-) -> anyhow::Result<(SocketAddr, JoinSet<anyhow::Result<()>>)> {
+) -> anyhow::Result<(SocketAddr, TestServer)> {
     let (delivery, mut server) =
         control_delivery(database, org, identity_issuer, authenticator).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    server.spawn(async move {
+    server.tasks.spawn(async move {
         loop {
             let (stream, _) = listener.accept().await?;
             let service = hyper::service::service_fn(|incoming| async {
@@ -705,7 +757,7 @@ async fn control_delivery(
     org: OrgId,
     identity_issuer: &str,
     authenticator: ControlRouteAuthenticator,
-) -> anyhow::Result<(HostRouteDelivery, JoinSet<anyhow::Result<()>>)> {
+) -> anyhow::Result<(HostRouteDelivery, TestServer)> {
     let control = wamn_postgres::pool(&database, 3).await?;
     let (kubernetes, server) = serve_kubernetes(&control, &org).await?;
     let project_logins = ProjectLogins::new(kubernetes.clone(), control.clone(), org.clone());

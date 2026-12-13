@@ -180,6 +180,14 @@ impl<'a> ProjectRelease<'a> {
         submit_project(self.platform, &self.namespace, &self.name, values).await
     }
 
+    pub(super) async fn pause_reader(&self, values: &Value) -> anyhow::Result<()> {
+        // Stopping compute keeps unfinished runs and their application releases.
+        let cluster = &self.platform.cluster;
+        helm::recover_pending(cluster, &self.namespace, &self.name, Wait::None).await?;
+        self.submit(values).await?;
+        cluster.wait_reader_stopped(self.triple).await
+    }
+
     pub(super) async fn wait_for_limits(&self, owner: &str) -> anyhow::Result<()> {
         self.limits.wait(owner).await
     }

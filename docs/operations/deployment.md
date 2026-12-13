@@ -39,7 +39,7 @@ The command prints `skipped <org>/<env>` for environments that meet both skip co
 The stored digest must match the current `appChart` digest, and the environment must have active projects with applied settings.
 A platform upgrade changes the current `appChart` digest. The rollout refreshes environments that have an older digest and applied project settings.
 For an environment without applied projects, every rollout runs `wamn env create` again.
-Environment creation, environment apply, and project deactivation clear the stored digest. Only a standalone `env.refresh` Job sets it.
+Environment creation, environment apply, and project deactivation clear the stored digest. Only `env.refresh` on an active environment sets it.
 If a step fails, the command reports the first error and stops.
 Fix the error and run `wamn platform rollout` again to continue.
 The command reads active environments in active orgs in org and environment order.
@@ -331,9 +331,10 @@ If the chart supplies no value, the database sets the request to `100m`.
 The chart supplies the environment account, worker configuration, network policies, and quotas.
 The command also brings the environment to the current platform release.
 If the environment has applied projects, the command starts an environment refresh Job and waits for its result.
-The worker upgrades the project and host releases from the registry and runs pending platform project migrations.
+For an active environment, the worker upgrades the project and host releases from the registry and runs pending platform project migrations.
 The worker keeps application configuration and deployed application releases.
-On success, the worker records the bundle digest and the refresh result in one transaction.
+For an active environment, the worker records the bundle digest and the successful refresh result in one transaction.
+For an inactive environment, the worker stops hosts and readers and records only the refresh result.
 If the refresh Job fails, `wamn env create` fails with its error.
 Control reads the environment OAuth key for authorize and callback.
 If the Job fails to publish the worker credentials, repeat `wamn env create` to complete the worker Secret.
@@ -839,7 +840,7 @@ If the pool grows, the worker waits for each primary PostgreSQL server to report
 It then uses the file's drain bound and guest pool size to upgrade the host.
 After the host upgrade succeeds, the worker saves the pool size and timing settings.
 On a full apply, the same transaction removes unused connection pins.
-Only a standalone environment refresh Job records the bundle digest.
+Only `env.refresh` on an active environment records the bundle digest.
 If an earlier project configuration step fails, the worker stops and names the project. Fix the error and run the command again.
 If the apply fails, the saved pool size stays at its last deployed value.
 A refresh uses that pool size with the latest chart settings saved for each project.

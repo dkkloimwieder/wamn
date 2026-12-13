@@ -188,6 +188,24 @@ async fn configure_and_refresh_render_the_same_project_values() -> anyhow::Resul
         assert_eq!(project.apply.sizing.deployed, deployed);
         assert_eq!(project.apply.sizing.requested, requested);
     }
+    assert!(crate::env_sql_effects::env_active(&lock, org, env).await?);
+    let mut admin = system.admin().await?;
+    let mut transaction = provisioning_transaction(&mut admin).await?;
+    sqlx::query("UPDATE registry.env SET active=false WHERE org=$1 AND env=$2")
+        .bind(org.as_str())
+        .bind(env.as_str())
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    assert!(!crate::env_sql_effects::env_active(&lock, org, env).await?);
+    let saved = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    assert_eq!(
+        saved
+            .into_iter()
+            .map(|(project, _, _)| project)
+            .collect::<BTreeSet<_>>(),
+        configured.into_keys().collect::<BTreeSet<_>>()
+    );
     lock.release().await;
     Ok(())
 }
@@ -385,7 +403,7 @@ fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
     let projects =
         json!({"reports": {"cluster": "reports-db", "stream": "reports-events", "logins": {}}});
     for node_roles in [false, true] {
-        let values = host_values(
+        let mut values = host_values(
             &org,
             &env,
             &namespace,
@@ -422,6 +440,13 @@ fn node_roles_place_only_the_host_pods() -> anyhow::Result<()> {
             Vec::new()
         };
         assert_eq!(node_placements(&objects), expected);
+        values["placement"]["replicas"] = 0.into();
+        let stopped = template_chart("env", &release, &namespace, &values)?;
+        let host = stopped
+            .iter()
+            .find(|object| object["kind"] == "Deployment")
+            .expect("host Deployment");
+        assert_eq!(host["spec"]["replicas"], 0);
     }
     Ok(())
 }
@@ -584,7 +609,7 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
         schemas: vec![],
         tables: Some(vec![]),
     };
-    let values = render_project_values(
+    let mut values = render_project_values(
         &triple,
         &instance,
         &connection_for(&triple, &instance, &namespace),
@@ -630,6 +655,14 @@ fn project_reader_deployment_probes_liveness() -> anyhow::Result<()> {
             .iter()
             .any(|port| port["name"] == liveness["port"])
     );
+    assert_eq!(deployment["spec"]["replicas"], 1);
+    values["cdcReader"]["pause"] = true.into();
+    let paused = template_chart("project", &release, &namespace, &values)?;
+    let reader = paused
+        .iter()
+        .find(|object| object["kind"] == "Deployment" && object["metadata"]["name"] == reader_name)
+        .expect("paused reader Deployment");
+    assert_eq!(reader["spec"]["replicas"], 0);
     Ok(())
 }
 
