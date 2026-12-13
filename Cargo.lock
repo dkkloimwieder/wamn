@@ -7122,6 +7122,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "tokio",
+ "tracing",
  "wamn-envelope",
  "wamn-gcp-metadata",
  "wamn-http-client",

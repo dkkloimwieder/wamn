@@ -205,6 +205,7 @@ impl Kms {
             .await
             .map_err(|_| Error::new(operation, "KMS request failed"))?;
         if !reply.status().is_success() {
+            tracing::warn!(http_status = reply.status().as_u16(), "KMS refused request");
             return Err(Error::new(operation, "KMS refused request"));
         }
         serde_json::from_slice(reply.body())
