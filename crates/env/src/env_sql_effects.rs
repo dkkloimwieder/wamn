@@ -219,11 +219,10 @@ pub(crate) async fn host_capacity(
 pub(crate) async fn require_published_capture(
     owner: &str,
     publication: &str,
-    previous: &[PublicationTable],
     manifests: &BTreeMap<PackageName, PackageManifest>,
 ) -> anyhow::Result<()> {
     let mut published = Vec::new();
-    retain_published_tables(owner, publication, previous, &mut published).await?;
+    retain_published_tables(owner, publication, &mut published).await?;
     for (package, manifest) in manifests {
         for (id, model) in &manifest.models {
             if &model.owner == package && model.cdc.is_some() {
@@ -240,31 +239,20 @@ pub(crate) async fn require_published_capture(
 }
 
 /// Removing a declaration does not change capture on a surviving table.
-/// PostgreSQL removes membership when the migration drops the table.
+/// PostgreSQL tracks renames and removes membership when a table is dropped.
 pub(crate) async fn retain_published_tables(
     owner: &str,
     publication: &str,
-    previous: &[PublicationTable],
     tables: &mut Vec<PublicationTable>,
 ) -> anyhow::Result<()> {
-    if previous
-        .iter()
-        .all(|table| tables.binary_search(table).is_ok())
-    {
-        return Ok(());
-    }
     let mut project = connect(owner).await?;
     let retained: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname::text, c.relname::text
          FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid=p.oid
          JOIN pg_class c ON c.oid=r.prrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-         WHERE p.pubname=$1 AND EXISTS (
-             SELECT FROM jsonb_to_recordset($2) AS old(schema text, name text)
-             WHERE old.schema=n.nspname AND old.name=c.relname
-         )",
+         WHERE p.pubname=$1",
     )
     .bind(publication)
-    .bind(sqlx::types::Json(previous))
     .fetch_all(&mut project)
     .await?;
     for (schema, name) in retained {

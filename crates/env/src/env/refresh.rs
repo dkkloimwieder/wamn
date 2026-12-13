@@ -386,13 +386,8 @@ async fn apply_project<'a>(
     {
         platform.prepare_database(connection).await?;
         let mut selection = super::operation::publication_selection(platform, &owner).await?;
-        env_sql_effects::retain_published_tables(
-            &owner,
-            &publication,
-            project.tables.as_deref().unwrap_or_default(),
-            &mut selection.tables,
-        )
-        .await?;
+        env_sql_effects::retain_published_tables(&owner, &publication, &mut selection.tables)
+            .await?;
         project.schemas = selection.schemas;
         project.tables = Some(selection.tables);
     } else {
