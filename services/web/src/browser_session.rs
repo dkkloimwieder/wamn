@@ -134,6 +134,9 @@ pub(super) async fn forward(
     route: Option<PasswordRoute>,
     password_request: bool,
 ) -> Result<Request<ProxyBody>, StatusCode> {
+    if password_request && route.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let (mut parts, body) = request.into_parts();
     let cookies = take_cookies(&mut parts.headers)?;
     if cookies.session.is_some() && parts.headers.contains_key(AUTHORIZATION) {
@@ -499,6 +502,14 @@ mod tests {
         )
         .await;
         assert_eq!(mixed.unwrap_err(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn unlisted_password_paths_stop_at_the_proxy() {
+        for path in [wire::PASSWORD_LOGOUT_ALL_PATH, "/password/unknown"] {
+            let result = forwarded(path, Request::builder().method(Method::POST)).await;
+            assert_eq!(result.unwrap_err(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]

@@ -1284,7 +1284,9 @@ The control Service selects that Deployment.
 Local platform deployment installs control without a UI upload.
 
 The control Service annotation contains the control host and Service address.
-The edge forwards `/api/` to the control Service and `/password/` to the identity password listener.
+The edge forwards `/api/` to the control Service.
+It forwards only listed browser routes under `/password/` to the identity password listener.
+It returns 404 for unlisted paths, including `/password/logout-all`.
 The Rust web front serves platform UI files and generates its org configuration.
 Every other page reaches that prefix's `index.html`, including `/`, `/invite`, `/recover`, `/reset`, and org control pages.
 
