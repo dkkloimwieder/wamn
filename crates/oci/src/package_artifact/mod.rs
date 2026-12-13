@@ -292,10 +292,17 @@ pub fn image_digest(image: &str) -> anyhow::Result<Option<String>> {
 
 /// Whether a manifest has exactly one Wasm layer with the requested digest.
 pub fn wasm_layer_matches(bytes: &[u8], digest: &wamn_digest::Digest) -> serde_json::Result<bool> {
+    Ok(wasm_layer(bytes, digest)?.is_some())
+}
+
+fn wasm_layer(bytes: &[u8], digest: &Digest) -> serde_json::Result<Option<OciDescriptor>> {
     let manifest: OciImageManifest = serde_json::from_slice(bytes)?;
-    Ok(matches!(manifest.layers.as_slice(), [layer]
-        if layer.media_type == "application/wasm"
-            && layer.digest.parse::<wamn_digest::Digest>().ok().as_ref() == Some(digest)))
+    let Ok([layer]): Result<[_; 1], _> = manifest.layers.try_into() else {
+        return Ok(None);
+    };
+    Ok((layer.media_type == "application/wasm"
+        && layer.digest.parse::<Digest>().ok() == Some(*digest))
+    .then_some(layer))
 }
 
 /// A single-layer artifact refused by its manifest or registry.
@@ -384,6 +391,22 @@ impl Repository {
             auth,
             reference,
         })
+    }
+
+    /// Read the Wasm bytes pinned by both the image reference and the package.
+    pub async fn pull_wasm(&self, digest: &Digest) -> anyhow::Result<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + REGISTRY_IO_TIMEOUT;
+        let (bytes, _) = self
+            .manifest_before(deadline)
+            .await?
+            .with_context(|| format!("component image {} is missing", self.reference))?;
+        let layer = wasm_layer(&bytes, digest)?.with_context(|| {
+            format!(
+                "component image {} differs from its byte pin",
+                self.reference
+            )
+        })?;
+        Ok(registry_pull::blob(&self.client, &self.reference, &layer, deadline).await?)
     }
 
     /// Pull the sole layer of an artifact with the requested media types.

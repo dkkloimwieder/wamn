@@ -227,6 +227,23 @@ pub(super) async fn app(
         } => {
             let (deadline, readiness) = recover_release(platform, &document, &release).await?;
             let packages = Packages::open(platform, digest).await?;
+            let registry = platform.packages.repository(component_base).await?;
+            for (package, component) in
+                crate::app_chart::plan::published_components(&packages.manifests)
+            {
+                wamn_release::deploy_packages::validate_app_component(
+                    &registry,
+                    &component.image_digest,
+                    &component.descriptor.component_digest,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "validate application component {package}/{}",
+                        component.descriptor.component
+                    )
+                })?;
+            }
             let selection = document.apps.get_mut(name).expect("declared application");
             selection.current = Some(digest);
             selection.packages = packages.manifests.keys().cloned().collect();

@@ -16,6 +16,18 @@ pub struct DeployPackages {
     pub oci_ca_paths: Vec<PathBuf>,
 }
 
+/// Recheck application entry authority on the bytes selected for deployment.
+pub async fn validate_app_component(
+    registry: &PackageRegistry,
+    image: &wamn_digest::Digest,
+    component: &wamn_digest::Digest,
+) -> anyhow::Result<()> {
+    let bytes = Repository::open(registry, image)?
+        .pull_wasm(component)
+        .await?;
+    wamn_component_policy::validate_app_member(&bytes)
+}
+
 impl DeployPackages {
     pub async fn repository(&self, base: &str) -> anyhow::Result<PackageRegistry> {
         let credentials = if self.registry_token_metadata {
@@ -69,6 +81,42 @@ mod tests {
     use super::{DeployPackages, PackageRegistry};
     use wamn_digest::bytes_sha256;
     use wamn_test_infrastructure::publish::{Server, fixture_registry};
+
+    #[tokio::test]
+    async fn deployment_refuses_entry_imports_in_pinned_images() -> anyhow::Result<()> {
+        for (namespace, allowed) in [("app", true), ("wamn", false)] {
+            let mut resolve = wit_parser::Resolve::new();
+            let package = resolve.push_str(
+                "operation.wit",
+                &format!("package {namespace}:operation; interface entry {{ run: func(); }} world guest {{ import entry; }}"),
+            )?;
+            let world = resolve.select_world(&[package], None)?;
+            let mut module = wit_component::dummy_module(
+                &resolve,
+                world,
+                wit_parser::ManglingAndAbi::Standard32,
+            );
+            wit_component::embed_component_metadata(
+                &mut module,
+                &resolve,
+                world,
+                wit_component::StringEncoding::UTF8,
+            )?;
+            let bytes = wit_component::ComponentEncoder::default()
+                .module(&module)?
+                .encode()?;
+            let image = wamn_oci::package_artifact::integration::encode_manifest(b"{}", &bytes);
+            let image_digest = bytes_sha256(&image);
+            let component_digest = bytes_sha256(&bytes);
+            let server = Server::start(vec![(200, image), (200, bytes)]).await;
+            let scratch = tempfile::tempdir()?;
+            let registry = fixture_registry(scratch.path(), &server);
+            let result =
+                super::validate_app_component(&registry, &image_digest, &component_digest).await;
+            assert_eq!(result.is_ok(), allowed, "{result:?}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn require_image_refuses_a_missing_manifest_and_names_the_reference() -> anyhow::Result<()>

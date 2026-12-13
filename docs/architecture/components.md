@@ -23,7 +23,7 @@ Component facts carry these types. Their JSON fields stay strings.
 
 Component byte admission lives in [`wamn-component-admission`](../../crates/component-admission/).
 The crate uses `wamn-engine` and `wash-runtime` to inspect the bytes.
-`wamn-release` checks package contracts and component declarations. It publishes the package closure through `wamn-oci`.
+`wamn-release` checks package contracts and component declarations. It publishes the package and its dependencies through `wamn-oci`.
 A package tag points to the latest published digest. Each digest identifies immutable content.
 Dev publication keeps its first publication time.
 An edge bundle uses a separate serving manifest.
@@ -87,7 +87,7 @@ The edge bundle keeps its serving manifest and admitted component descriptors.
 ## Application HTTP invocation
 
 The application workload starts the route guest separately from the package components.
-The deploy values use the package closure's compiled routes and admitted exports.
+The deploy values use the compiled routes and admitted exports of the package and its dependencies.
 Deploy supplies the route table in the workload configuration under `wamn.http.routes`.
 The table includes paths, methods, accepted credentials, read limits, cache rules and the top package digest.
 The host binds the table and matches each method and path exactly.
@@ -100,7 +100,7 @@ The host retains the WAL position with the read authority.
 Platform endpoints use native ingress handlers under `/wamn_control/`.
 They keep their authentication, CSRF checks, operation grants and body limits.
 Control runs no HTTP guest.
-The composer refuses application imports of `wamn:operation` and application exports of `wasi:http/handler`.
+The CLI and the deploy worker refuse application imports of `wamn:operation` and application exports of `wasi:http/handler`.
 
 ## Guest build identity
 

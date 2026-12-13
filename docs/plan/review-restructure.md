@@ -239,6 +239,7 @@ See [change capture permissions](../architecture/platform-services.md#change-cap
 
 ### Accepted risks
 
+- Application SQL can call the five write log functions for any operation and key in its project. Each project has a separate database.
 - The environment account reads and writes every Secret in its environment namespace. It runs environment apply and `project_env.deactivate`.
 - A project account can change another project's release records in the same env's Helm namespace (owner ruling 2026-11-26).
 - A project can claim another project's application mount in the same env through its Service's route annotation. It cannot claim another env's host, another org's host or prod (owner ruling 2026-11-27). Future option: a project key in the admission policy.
