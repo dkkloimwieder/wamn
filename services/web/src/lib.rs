@@ -139,10 +139,10 @@ impl Web {
         let static_file = path == "config.json"
             || path.starts_with("assets/")
             || (path == "sw.js" && row.mount.is_some());
-        // An app screen can encode its route parameters. Object keys remain literal.
+        // Screen routes can encode parameters. Object keys remain literal.
         if path.split('/').any(|part| part == "." || part == "..")
             || path.contains('\\')
-            || (path.contains('%') && (row.mount.is_none() || pinned_path || static_file))
+            || (path.contains('%') && (pinned_path || static_file))
         {
             return Ok(empty(StatusCode::BAD_REQUEST));
         }
@@ -1280,6 +1280,7 @@ mod tests {
             "new platform"
         );
         for (path, status) in [
+            ("/urn:wamn:org:acme/projects/shop/%65nvs", StatusCode::OK),
             ("/assets/missing.js", StatusCode::NOT_FOUND),
             ("/assets/../config.json", StatusCode::BAD_REQUEST),
             ("/clients/other/file", StatusCode::NOT_FOUND),
