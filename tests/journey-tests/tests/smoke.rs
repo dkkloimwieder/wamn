@@ -77,7 +77,21 @@ common::journey! {
         check_saved_traces(move |file| check_trace_queries(file, request_path, expected))?;
         let source = host::fixture();
         let (org, email, password) = Org::create_with_password().await?;
-        let env = org.apply(FIXTURE).await?;
+        let env = org.prepare_env(FIXTURE).await?;
+        let cluster = &env.org.cluster;
+        let mut invalid: Value = serde_json::from_slice(&std::fs::read(&env.file)?)?;
+        invalid["env"] = name::MANAGEMENT_LABEL.into();
+        let file = env.file.with_file_name("reserved.yaml");
+        std::fs::write(&file, serde_json::to_vec(&invalid)?)?;
+        let mut create = tokio::process::Command::from(cluster.env_create_command(&file));
+        let result = timeout(common::cluster::COMMAND_DEADLINE, create.kill_on_drop(true).output()).await??;
+        ensure!(!result.status.success(), "env create accepted the management label");
+        let selector = format!("wamn.dev/org-name={},wamn.dev/env=true", env.org.name);
+        let namespaces = Api::<Namespace>::all(cluster.client.clone());
+        let created = namespaces.list(&ListParams::default().labels(&selector)).await?;
+        ensure!(created.items.is_empty(), "env create left an environment namespace");
+        env.org.create_env(&env.file).await?;
+        env.apply().await?;
         // Kind serves the route metadata without an object store.
         host::reapply(&env, |file| {
             file["projects"][0]["apps"][FIXTURE]["client"] = json!({
@@ -92,13 +106,12 @@ common::journey! {
         let outputs = &org.cluster.outputs;
         let preview_app = "fixture-preview";
         let preview = OtherEnv::apply(org, "preview", preview_app).await?;
-        let org_host = name::org_host(&org.name, &outputs.base_domain.parse()?);
         let ca = common::secret_key(&org.cluster.client, "hosts", "wamn-edge-ca", "tls.crt").await?;
         let mut ca_file = File::from(memfd_create("wamn-edge-ca", MemfdFlags::CLOEXEC)?);
         ca_file.write_all(&ca)?;
         let ca_file = Arc::new(ca_file);
         let config = tempfile::tempdir()?;
-        let control_url = format!("https://{org_host}");
+        let control_url = format!("https://{}", org.management_host);
         let signed_in_command = || {
             let mut command = org.cluster.command();
             command.env("SSL_CERT_FILE", format!("/dev/fd/{}", ca_file.as_raw_fd()))
@@ -146,6 +159,24 @@ common::journey! {
         let mut tls_address = outputs.web_address;
         tls_address.set_port(443);
         let client = common::https_client(&ca, tls_address)?;
+        let admin = host::control_route(HostOperation::ProjectList.name())?
+            .path().context("project list path")?;
+        let token = org.token().await?;
+        for (host, expected) in [
+            (&org.management_host, hyper::StatusCode::OK),
+            (&prod_host, hyper::StatusCode::NOT_FOUND),
+            (&preview_host, hyper::StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::get(format!("https://{host}{admin}"))
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Bytes::new())?;
+            let answer = client.send(request).await?;
+            ensure!(answer.status == expected, "{host}{admin} answered {}", answer.status);
+            if expected == hyper::StatusCode::OK {
+                let [result]: [Value; 1] = serde_json::from_slice(&answer.body().await?)?;
+                ensure!(result["value"].is_object(), "project list refused");
+            }
+        }
         let control_path = host::control_route(HostOperation::ControlMine.name())?
             .path().context("control mine path")?;
         for (host, path, token) in [

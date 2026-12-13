@@ -221,6 +221,7 @@ pub struct Org {
     pub cluster: Cluster,
     pub name: OrgId,
     pub owner: PrincipalId,
+    pub management_host: String,
     session: Arc<OwnerSession>,
     _capacity: Option<Capacity>,
 }
@@ -251,6 +252,7 @@ impl Org {
             credentials: tokio::sync::Mutex::new(credentials),
         });
         let org = Self {
+            management_host: name::management_host(&name, &cluster.outputs.base_domain.parse()?),
             cluster,
             name,
             owner,
@@ -262,7 +264,7 @@ impl Org {
 
     /// The org's control address through web.
     pub fn control_url(&self) -> String {
-        format!("http://{}.{}", self.name, self.cluster.outputs.base_domain)
+        format!("http://{}", self.management_host)
     }
 
     /// A `wamn` child with the owner session.

@@ -230,7 +230,7 @@ pub async fn control_response(
             .json(&json!([{"request_id": operation, "value": value}]))
     };
     Ok(request
-        .header("Host", format!("{}.{}", org.name, outputs.base_domain))
+        .header("Host", &org.management_host)
         .bearer_auth(org.token().await?)
         .send()
         .await?)
