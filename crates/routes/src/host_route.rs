@@ -130,6 +130,20 @@ pub enum HostRouteAuthority {
     Granted,
 }
 
+impl HostRouteAuthority {
+    /// Whether an application hostname can serve this control route.
+    pub const fn served_on_application_host(self) -> bool {
+        match self {
+            Self::Member => true,
+            Self::Admin
+            | Self::OrgAdmin
+            | Self::OrgOrProjectAdmin
+            | Self::ProjectAdmin
+            | Self::Granted => false,
+        }
+    }
+}
+
 /// One fixed host route.
 #[derive(Debug)]
 pub struct HostRoute {

@@ -24,12 +24,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::Instrument as _;
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
-use wamn_kubernetes::web_release::{LiveRelease, Releases, RouteLookup};
+use wamn_kubernetes::web_release::{LiveRelease, PublicHost, Releases, RouteLookup};
 use wamn_kubernetes_client::client::KubernetesApi;
 use wamn_registry::{
-    name::{org_host, valid_resource_segment},
+    name::{management_host, org_audience, org_host, valid_resource_segment},
     platform_domain::PlatformDomain,
 };
+use wamn_routes::{HostRouteSet, host_route_path_prefix};
 
 use upstream::{Destination, Proxy};
 
@@ -310,27 +311,70 @@ fn at_path(path: &str, prefix: &str) -> bool {
         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
 }
 
-fn upstream_path(path: &str, app: Option<&wamn_registry::AppName>) -> Option<String> {
-    if let Some(app) = app {
-        if path == "/api/health" || path.starts_with("/wamn_control/") {
-            return Some(path.to_owned());
-        }
-        let tail = path.strip_prefix("/api/")?;
-        if at_path(tail, "files") || at_path(tail, "flow") {
-            return Some(format!("/api/{app}/{tail}"));
-        }
-        return Some(format!("/{tail}"));
-    }
-    if path.starts_with("/api/") {
-        return Some(path["/api".len()..].to_owned());
-    }
-    (path.starts_with("/password/")
-        || path.starts_with("/wamn_control/")
-        || path == "/oauth/callback")
-        .then(|| path.to_owned())
+#[derive(Debug, PartialEq, Eq)]
+enum PlatformAction {
+    Proxy,
+    Page,
+    Missing,
+    Redirect(String),
 }
 
-fn public_location(location: &str, row: &LiveRelease, api: bool) -> Option<String> {
+fn platform_action(
+    host: PublicHost,
+    org: &wamn_registry::OrgId,
+    domain: &PlatformDomain,
+    uri: &hyper::Uri,
+) -> PlatformAction {
+    let path = uri.path();
+    if path.starts_with("/password/") {
+        return PlatformAction::Proxy;
+    }
+    if let Some((_, attachment)) = HostRouteSet::Control.by_path(path) {
+        return if host == PublicHost::Management
+            || attachment.route.authority.served_on_application_host()
+        {
+            PlatformAction::Proxy
+        } else {
+            PlatformAction::Missing
+        };
+    }
+    if path.starts_with(host_route_path_prefix()) || path.starts_with("/api/") {
+        return PlatformAction::Missing;
+    }
+    if path == "/oauth/callback" {
+        return match host {
+            PublicHost::Management => PlatformAction::Proxy,
+            PublicHost::Application => PlatformAction::Missing,
+        };
+    }
+    let mut target = match host {
+        PublicHost::Management if path == "/" => format!("/{}", org_audience(org)),
+        PublicHost::Application
+            if path.starts_with("/urn:") && at_path(&path[1..], &org_audience(org)) =>
+        {
+            format!("https://{}{path}", management_host(org, domain))
+        }
+        _ => return PlatformAction::Page,
+    };
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    PlatformAction::Redirect(target)
+}
+
+fn upstream_path(path: &str, app: &wamn_registry::AppName) -> Option<String> {
+    if path == "/api/health" || path.starts_with(host_route_path_prefix()) {
+        return Some(path.to_owned());
+    }
+    let tail = path.strip_prefix("/api/")?;
+    if at_path(tail, "files") || at_path(tail, "flow") {
+        return Some(format!("/api/{app}/{tail}"));
+    }
+    Some(format!("/{tail}"))
+}
+
+fn public_location(location: &str, row: &LiveRelease, mounted_control: bool) -> Option<String> {
     let upstream_path = if location.starts_with('/') && !location.starts_with("//") {
         location
     } else {
@@ -343,13 +387,7 @@ fn public_location(location: &str, row: &LiveRelease, api: bool) -> Option<Strin
             .then_some(path)?
     };
     let path = upstream_path.split(['?', '#']).next()?;
-    let Some(mount) = &row.mount else {
-        return if api {
-            Some(format!("/api{upstream_path}"))
-        } else {
-            (location != upstream_path).then(|| upstream_path.to_owned())
-        };
-    };
+    let mount = row.mount.as_ref()?;
     let app = row.release.app.as_ref()?;
     let mount = mount.trim_end_matches('/');
     if let Some(tail) = path
@@ -361,7 +399,7 @@ fn public_location(location: &str, row: &LiveRelease, api: bool) -> Option<Strin
         let suffix = &upstream_path[path.len()..];
         return Some(format!("{mount}/api/{tail}{suffix}"));
     }
-    if path == "/api/health" || (!api && path.starts_with("/wamn_control/")) {
+    if path == "/api/health" || (mounted_control && path.starts_with(host_route_path_prefix())) {
         return Some(format!("{mount}{upstream_path}"));
     }
     Some(format!("{mount}/api{upstream_path}"))
@@ -385,14 +423,14 @@ async fn respond(
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let route = match releases.route(&host, request.uri().path()).await {
-        RouteLookup::Found(route) => route,
+    let (public_host, route) = match releases.route(&host, request.uri().path()).await {
+        RouteLookup::Found(host, route) => (host, route),
         RouteLookup::Loading => return Ok(boxed(empty(StatusCode::SERVICE_UNAVAILABLE))),
         RouteLookup::Missing => return Ok(boxed(empty(StatusCode::NOT_FOUND))),
     };
     let public_path = request.uri().path();
     let query = request.uri().query();
-    let path = if let Some(mount) = &route.mount {
+    let (path, upstream) = if let Some(mount) = &route.mount {
         let prefix = mount.trim_end_matches('/');
         let tail = public_path.strip_prefix(prefix).context("route mount")?;
         if tail.is_empty() {
@@ -405,19 +443,43 @@ async fn respond(
             response.headers_mut().insert(LOCATION, location.parse()?);
             return Ok(boxed(response));
         }
-        tail
+        (
+            tail,
+            upstream_path(
+                tail,
+                route.release.app.as_ref().context("mounted application")?,
+            ),
+        )
     } else {
-        public_path
+        let upstream = match platform_action(
+            public_host,
+            &route.org,
+            releases.platform_domain(),
+            request.uri(),
+        ) {
+            PlatformAction::Proxy => Some(public_path.to_owned()),
+            PlatformAction::Page => None,
+            PlatformAction::Missing => return Ok(boxed(empty(StatusCode::NOT_FOUND))),
+            PlatformAction::Redirect(location) => {
+                return Ok(boxed(
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header(CACHE_CONTROL, "no-store")
+                        .header(LOCATION, location)
+                        .body(Full::default())?,
+                ));
+            }
+        };
+        (public_path, upstream)
     };
-    let api_request = path.starts_with("/api/");
-    if let Some(upstream_path) = upstream_path(path, route.release.app.as_ref()) {
+    if let Some(upstream_path) = upstream {
         return proxy_upstream(
             &route,
             request,
             proxy,
             &host,
             (peer, trusted_proxy_hops),
-            (upstream_path, api_request),
+            upstream_path,
             identity_password_url,
         )
         .await;
@@ -453,10 +515,16 @@ async fn proxy_upstream(
     proxy: &Proxy,
     public_host: &str,
     (peer, trusted_proxy_hops): (IpAddr, usize),
-    (mut upstream_path, api_request): (String, bool),
+    mut upstream_path: String,
     identity_password_url: &str,
 ) -> anyhow::Result<Response<ProxyBody>> {
-    let password_request = route.mount.is_none() && request.uri().path().starts_with("/password/");
+    let public_path = request.uri().path();
+    let mounted_control = route
+        .mount
+        .as_deref()
+        .and_then(|mount| public_path.strip_prefix(mount.trim_end_matches('/')))
+        .is_some_and(|path| path.starts_with(host_route_path_prefix()));
+    let password_request = route.mount.is_none() && public_path.starts_with("/password/");
     let password_route = browser_session::password_route(&request);
     if let Some(query) = request.uri().query() {
         upstream_path.push('?');
@@ -515,7 +583,7 @@ async fn proxy_upstream(
         .headers()
         .get(LOCATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|location| public_location(location, route, api_request))
+        .and_then(|location| public_location(location, route, mounted_control))
     {
         response.headers_mut().insert(LOCATION, location.parse()?);
     }
@@ -842,6 +910,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn control_paths_follow_the_declared_authority() {
+        let org = "acme".parse().unwrap();
+        let domain = "example.test".parse().unwrap();
+        for (_, attachment) in HostRouteSet::Control.attachments() {
+            let uri = attachment.path().unwrap().parse().unwrap();
+            assert_eq!(
+                platform_action(PublicHost::Management, &org, &domain, &uri),
+                PlatformAction::Proxy,
+                "{uri}"
+            );
+            let expected = if attachment.route.authority == wamn_routes::HostRouteAuthority::Member
+            {
+                PlatformAction::Proxy
+            } else {
+                PlatformAction::Missing
+            };
+            assert_eq!(
+                platform_action(PublicHost::Application, &org, &domain, &uri),
+                expected,
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_pages_callbacks_and_redirects_follow_the_public_host() {
+        use PlatformAction::{Missing, Page, Proxy, Redirect};
+        use PublicHost::{Application, Management};
+
+        let org = "acme".parse().unwrap();
+        let domain = "example.test".parse().unwrap();
+        let action = |host, uri: &str| platform_action(host, &org, &domain, &uri.parse().unwrap());
+        for host in [Management, Application] {
+            for path in [
+                "/invite",
+                "/recover",
+                "/reset",
+                "/config.json",
+                "/platform-ui/sha256-abc/index.js",
+            ] {
+                assert_eq!(action(host, path), Page, "{path}");
+            }
+            assert_eq!(action(host, "/password/session"), Proxy);
+            assert_eq!(action(host, "/api/wamn_control/control/mine"), Missing);
+            assert_eq!(action(host, "/wamn_control/unknown"), Missing);
+        }
+        assert_eq!(action(Management, "/oauth/callback?code=a"), Proxy);
+        assert_eq!(action(Application, "/oauth/callback?code=a"), Missing);
+        assert_eq!(action(Application, "/"), Page);
+        assert_eq!(
+            action(Management, "/?a=b"),
+            Redirect("/urn:wamn:org:acme?a=b".into())
+        );
+        for path in ["/urn:wamn:org:acme", "/urn:wamn:org:acme/projects?a=b%2Fc"] {
+            assert_eq!(action(Management, path), Page);
+            assert_eq!(
+                action(Application, path),
+                Redirect(format!("https://mgmt.acme.example.test{path}"))
+            );
+        }
+        assert_eq!(action(Application, "/urn:wamn:org:acme2"), Page);
+    }
+
     fn row(digit: char) -> LiveRelease {
         let org = "acme".parse().unwrap();
         let project = "shop".parse().unwrap();
@@ -877,18 +1009,18 @@ mod tests {
             ("/api/widget/list", "/widget/list"),
         ] {
             assert_eq!(
-                upstream_path(public, row.release.app.as_ref()).as_deref(),
+                upstream_path(public, row.release.app.as_ref().unwrap()).as_deref(),
                 Some(native)
             );
             let location = format!("http://{}{native}?key=a%2Fb#part", row.upstream_host);
             let mounted = format!("/shop/stock{public}?key=a%2Fb#part");
             assert_eq!(
-                public_location(&location, &row, true).as_deref(),
+                public_location(&location, &row, false).as_deref(),
                 Some(mounted.as_str())
             );
         }
         assert_eq!(
-            public_location("/api/stock/files/object", &row, true).as_deref(),
+            public_location("/api/stock/files/object", &row, false).as_deref(),
             Some("/shop/stock/api/files/object")
         );
         let location = format!(
@@ -896,7 +1028,7 @@ mod tests {
             row.upstream_host.to_ascii_uppercase()
         );
         assert_eq!(
-            public_location(&location, &row, true).as_deref(),
+            public_location(&location, &row, false).as_deref(),
             Some("/shop/stock/api/flow/receive")
         );
         for location in [
@@ -905,7 +1037,7 @@ mod tests {
             "http://release-http.acme--dev.svc.cluster.local.example.net/path",
         ] {
             assert!(
-                public_location(location, &row, true).is_none(),
+                public_location(location, &row, false).is_none(),
                 "{location}"
             );
         }

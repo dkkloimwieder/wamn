@@ -7508,6 +7508,7 @@ dependencies = [
  "wamn-kubernetes-client",
  "wamn-observability",
  "wamn-registry",
+ "wamn-routes",
 ]
 
 [[package]]

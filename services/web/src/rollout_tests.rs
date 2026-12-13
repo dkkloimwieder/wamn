@@ -479,14 +479,14 @@ async fn host_replacement_reuses_then_renews_the_connection() {
                     return respond(&web, &releases, &proxy, identity_password_url, peer, 0, request)
                         .await;
                 }
-                let path = upstream_path(request.uri().path(), route.release.app.as_ref()).unwrap();
+                let path = upstream_path(request.uri().path(), route.release.app.as_ref().unwrap()).unwrap();
                 proxy_upstream(
                     &route,
                     request,
                     &proxy,
                     host,
                     (peer, 0),
-                    (path, true),
+                    path,
                     identity_password_url,
                 )
                 .await

@@ -67,12 +67,20 @@ pub struct LiveRelease {
     pub mount: Option<String>,
 }
 
+/// The public address that selected a release.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PublicHost {
+    #[default]
+    Application,
+    Management,
+}
+
 /// The result of an in-memory lookup for a public host and path.
 #[derive(Debug)]
 pub enum RouteLookup {
     Loading,
     Missing,
-    Found(Arc<LiveRelease>),
+    Found(PublicHost, Arc<LiveRelease>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,6 +143,7 @@ type ServiceKey = (String, String);
 
 #[derive(Debug, Default)]
 struct HostRoutes {
+    host: PublicHost,
     control: Option<Arc<LiveRelease>>,
     // Use the mount without its final slash as the key so both forms resolve.
     apps: BTreeMap<String, Arc<LiveRelease>>,
@@ -150,12 +159,6 @@ impl HostRoutes {
             return control;
         };
         let (app, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        if matches!(
-            project,
-            "api" | "password" | "oauth" | "wamn_control" | "assets" | "clients" | "platform-ui"
-        ) {
-            return control;
-        }
         let key = &path[..project.len() + 1 + app.len()];
         match self.apps.get(key) {
             Some(route) => Some(route),
@@ -250,6 +253,17 @@ impl Discovery {
                     }
                 }
             } else {
+                let host = name::management_host(&scope.org, domain);
+                if host.len() <= 253 {
+                    self.routes.insert(
+                        host,
+                        HostRoutes {
+                            host: PublicHost::Management,
+                            control: Some(Arc::clone(&route)),
+                            apps: BTreeMap::new(),
+                        },
+                    );
+                }
                 controls.insert(&scope.org, route);
             }
         }
@@ -422,9 +436,9 @@ impl Releases {
         match discovery
             .routes
             .get(host)
-            .and_then(|routes| routes.route(path))
+            .and_then(|routes| routes.route(path).map(|release| (routes.host, release)))
         {
-            Some(release) => RouteLookup::Found(Arc::clone(release)),
+            Some((host, release)) => RouteLookup::Found(host, Arc::clone(release)),
             None => RouteLookup::Missing,
         }
     }
@@ -573,7 +587,12 @@ mod tests {
             );
             assert_eq!(route.upstream_host, upstream);
         }
+        let management = &routes["mgmt.acme.example.test"];
+        assert_eq!(management.host, PublicHost::Management);
+        assert!(management.apps.is_empty());
+        assert_eq!(management.control, routes[apex].control);
         for host in [apex, dev, "test.acme.example.test"] {
+            assert_eq!(routes[host].host, PublicHost::Application);
             for path in [
                 "/",
                 "/config.json",
