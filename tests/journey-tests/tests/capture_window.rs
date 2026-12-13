@@ -1,0 +1,276 @@
+//! Follow one live reader across the migration, publication update and deploy return.
+
+mod common;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context as _, ensure};
+use async_nats::jetstream::consumer::pull;
+use common::host::FIXTURE;
+use common::nats::{NATS_DEADLINE, capture_messages};
+use common::request::{until, until_with_interval};
+use common::{App, Env, PLATFORM, Routes, run, scale_deployment};
+use futures_util::{FutureExt as _, StreamExt as _};
+use k8s_openapi::api::apps::v1::Deployment;
+use kube::Api;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use wamn_event::{Op, SourceEvent};
+use wamn_registry::name;
+
+const OPERATOR: &str = "cnpg-controller-manager";
+const DEADLINE: Duration = Duration::from_mins(5);
+
+common::journey! {
+    "requires: cluster, bin:helm, env:WAMN_INSTALLED_DIGEST_A_SOURCE, env:WAMN_INSTALLED_DIGEST_B_SOURCE",
+    async fn capture_window() -> anyhow::Result<()> {
+        let a = prepared("WAMN_INSTALLED_DIGEST_A_SOURCE")?;
+        let b = prepared("WAMN_INSTALLED_DIGEST_B_SOURCE")?;
+        let app = App::prepare(&a, FIXTURE).await?;
+        let env = &app.env;
+        let mut publish = env.org.command().await?;
+        publish.arg("publish").arg(wamn_build_output::output_root(&b));
+        let digest = run(publish).await?;
+        let mut deploy = env.org.command().await?;
+        deploy.args(["deploy", "--release", digest.trim(), "--app", FIXTURE, "--env"]).arg(&env.file);
+
+        let triple = &env.triple;
+        let mut system = env.org.cluster.observe_system().await?;
+        let instance = wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
+            .await?.context("active project instance")?;
+        let capture = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+        let mut project = env.observe().await?;
+        let db = &mut project.connection;
+        let (_forward, mut messages) = capture_messages(env).await?;
+        let mut events = HashSet::new();
+        let first = marker(&app.routes, "standard", &mut messages, &mut events).await?;
+        let before = position(env, db, &mut system.connection, &capture, &first).await?;
+        ensure!(!exists(db).await?, "the new table already exists");
+
+        // The existing project needs only database connections and release reads before SQL.
+        // Stop reconciliation before starting the deploy so even a fast migration is observable.
+        let client = &env.org.cluster.client;
+        let replicas = Api::<Deployment>::namespaced(client.clone(), PLATFORM)
+            .get(OPERATOR).await?.spec.context("operator spec")?.replicas.unwrap_or(1);
+        ensure!(replicas > 0, "the operator is already stopped");
+        let deploy = run(deploy);
+        tokio::pin!(deploy);
+        let held = std::panic::AssertUnwindSafe(async {
+            scale_deployment(client, PLATFORM, OPERATOR, 0, DEADLINE).await?;
+            tokio::select! {
+                biased;
+                result = &mut deploy => {
+                    result?;
+                    anyhow::bail!("deploy returned before the held writes committed")
+                }
+                result = held_writes(env, db, &capture) => result,
+            }
+        }).catch_unwind().await;
+        let restored = scale_deployment(client, PLATFORM, OPERATOR, replicas, DEADLINE).await;
+        restored.context("restore the CloudNativePG operator")?;
+        let (migration, held, evidence) = held.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        deploy.await?;
+
+        ensure!(published(db, &capture).await?, "deploy returned without publication membership");
+        let after_deploy = write_entries(env, db).await?;
+        let last = marker(&app.routes, "priority", &mut messages, &mut events).await?;
+        let after = position(env, db, &mut system.connection, &capture, &last).await?;
+        let case = |writes: &HashSet<String>| {
+            let found = writes.intersection(&events).count();
+            json!({"writes": writes.len(), "events_found": found,
+                "result": if found == 0 { "no event" } else { "event found" },
+                "before": before, "after": after})
+        };
+        let report = serde_json::to_string_pretty(&json!({
+            "1_after_deploy": case(&after_deploy),
+            "2_before_publication": case(&held),
+            "2_commit_evidence": evidence,
+            "3_migration": case(&migration),
+        }))?;
+        println!("{report}");
+        if let Some(root) = std::env::var_os("WAMN_RESULTS").filter(|p| !p.is_empty()) {
+            std::fs::write(PathBuf::from(root).join("capture_window.json"), report)?;
+        }
+        ensure!(after_deploy.is_subset(&events), "missing post-deploy insert event");
+        ensure!(before.identity == after.identity, "capture identity changed");
+        ensure!(after.confirmed_flush_lsn > before.confirmed_flush_lsn, "confirmed position did not advance");
+        Ok(())
+    }
+}
+
+fn prepared(export: &str) -> anyhow::Result<PathBuf> {
+    let source =
+        PathBuf::from(std::env::var_os(export).with_context(|| format!("missing {export}"))?);
+    wamn_build_output::fingerprint::read(&wamn_build_output::output_root(&source))?;
+    Ok(source)
+}
+
+async fn exists(db: &mut PgConnection) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT to_regclass('digest_extra.entry') IS NOT NULL")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+async fn published(db: &mut PgConnection, capture: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_publication_tables
+        WHERE pubname = $1 AND schemaname = 'digest_extra' AND tablename = 'entry')",
+    )
+    .bind(capture)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn entries(db: &mut PgConnection) -> anyhow::Result<HashSet<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT id::text FROM digest_extra.entry")
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+// The fixture declares no operations for digest_entry. Use the existing primary's
+// postgres login for INSERT only. The observer reads the committed IDs.
+async fn write_entries(env: &Env, db: &mut PgConnection) -> anyhow::Result<HashSet<String>> {
+    let before = entries(db).await?;
+    common::inject_project_fault(
+        env,
+        "INSERT INTO digest_extra.entry (id) VALUES (uuidv7()), (uuidv7())",
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("insert into digest_extra.entry failed"))?;
+    let mut inserted = entries(db).await?;
+    inserted.retain(|id| !before.contains(id));
+    ensure!(inserted.len() == 2, "the two inserts did not commit");
+    Ok(inserted)
+}
+
+async fn held_writes(
+    env: &Env,
+    db: &mut PgConnection,
+    capture: &str,
+) -> anyhow::Result<(HashSet<String>, HashSet<String>, Value)> {
+    until_with_interval(
+        DEADLINE,
+        Duration::from_millis(50),
+        "migration commits",
+        async || Ok(exists(db).await?.then_some(())),
+    )
+    .await?;
+    let migration = entries(db).await?;
+    ensure!(
+        migration.len() == 1,
+        "expected one committed migration insert"
+    );
+    let wal = "SELECT pg_current_wal_insert_lsn()::text";
+    let start: String = sqlx::query_scalar(wal).fetch_one(&mut *db).await?;
+    ensure!(
+        !published(db, capture).await?,
+        "table published before held writes"
+    );
+    let held = write_entries(env, db).await?;
+    let end: String = sqlx::query_scalar(wal).fetch_one(&mut *db).await?;
+    ensure!(
+        !published(db, capture).await?,
+        "table published during held writes"
+    );
+    Ok((
+        migration,
+        held,
+        json!({"wal_after_migration": start, "wal_after_writes": end,
+        "published_before_writes": false, "published_after_commit": false}),
+    ))
+}
+
+// The reader publishes in commit order. A later widget bounds both observations,
+// including the case where the new table produced no events.
+async fn marker(
+    routes: &Routes,
+    code: &str,
+    messages: &mut pull::Stream,
+    events: &mut HashSet<String>,
+) -> anyhow::Result<String> {
+    let id = uuid::Uuid::now_v7().to_string();
+    routes
+        .create(&id, &id, &id, code)
+        .await
+        .map_err(|_| anyhow::anyhow!("widget write failed"))?;
+    tokio::time::timeout(NATS_DEADLINE, async {
+        loop {
+            let message = messages.next().await.context("event stream ended")??;
+            let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
+            if event.op != Op::Insert {
+                continue;
+            }
+            let Some(row_id) = event
+                .new
+                .as_ref()
+                .and_then(|row| row.get("id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if event.entity == "widget" && row_id == id {
+                let commit = event.identity.commit_lsn;
+                return Ok(format!("{:X}/{:X}", commit >> 32, commit & 0xffff_ffff));
+            }
+            if event.entity == "digest_entry" {
+                events.insert(row_id.to_owned());
+            }
+        }
+    })
+    .await
+    .context("waiting for the widget event")?
+}
+
+#[derive(Serialize)]
+struct Position {
+    identity: Value,
+    confirmed_flush_lsn: i64,
+}
+
+async fn position(
+    env: &Env,
+    db: &mut PgConnection,
+    system: &mut PgConnection,
+    capture: &str,
+    marker: &str,
+) -> anyhow::Result<Position> {
+    let triple = &env.triple;
+    let registration: String = sqlx::query_scalar(
+        "SELECT r.created_at::text FROM registry.event_reader r
+         WHERE org = $1 AND project = $2 AND env = $3 AND NOT EXISTS
+         (SELECT FROM registry.capture_gap g WHERE (g.org,g.project,g.env) = (r.org,r.project,r.env))")
+        .bind(triple.org.as_str()).bind(triple.project.as_str()).bind(triple.env.as_str())
+        .fetch_optional(system).await?.context("missing reader registration or recorded capture gap")?;
+    // PG19 gives a logical slot no OID. The same active WAL sender cannot
+    // keep streaming through a drop and recreation under the same name.
+    let (pid, started, publication, confirmed) =
+        until(DEADLINE, "reader confirms marker", async || {
+            Ok(sqlx::query_as::<_, (i32, String, i64, i64)>(
+                "SELECT s.active_pid, a.backend_start::text, p.oid::bigint,
+                    (s.confirmed_flush_lsn - '0/0'::pg_lsn)::bigint
+             FROM pg_replication_slots s JOIN pg_stat_activity a ON a.pid = s.active_pid
+             JOIN pg_publication p ON p.pubname = s.slot_name
+             WHERE s.slot_name = $1 AND s.database = current_database()
+               AND s.confirmed_flush_lsn >= $2::text::pg_lsn AND s.invalidation_reason IS NULL",
+            )
+            .bind(capture)
+            .bind(marker)
+            .fetch_optional(&mut *db)
+            .await?)
+        })
+        .await?;
+    Ok(Position {
+        identity: json!({"slot_name": capture, "active_pid": pid,
+        "backend_start": started, "publication_oid": publication, "reader_created_at": registration}),
+        confirmed_flush_lsn: confirmed,
+    })
+}
