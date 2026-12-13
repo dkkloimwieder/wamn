@@ -500,6 +500,19 @@ impl FileObjects {
         .await
     }
 
+    async fn discard_staged(
+        &self,
+        id: Uuid,
+        permit: &mut impl FilePermit,
+    ) -> Result<(), FileStorageError> {
+        self.run("delete", async {
+            self.permit_write("delete")?;
+            self.remove_key(&staging_key(&live_key(&self.env, id)), permit)
+                .await
+        })
+        .await
+    }
+
     async fn finish(&self, id: Uuid, permit: &mut impl FilePermit) -> Result<(), FileStorageError> {
         self.run("finish", async {
             permit.check("put").await?;
@@ -600,6 +613,13 @@ impl StoredFiles {
         let mut source = ConnectionSource::Pool;
         let mut permit = self.permit(&mut source);
         self.files.get(blob_key, &mut permit).await
+    }
+
+    /// Remove only the staged upload after the metadata insert rolls back.
+    pub async fn discard_staged(&self, id: Uuid) -> Result<(), FileStorageError> {
+        let mut source = ConnectionSource::Pool;
+        let mut permit = self.permit(&mut source);
+        self.files.discard_staged(id, &mut permit).await
     }
 
     /// After metadata commit, copy staging to live and remove staging. Retries are safe.
@@ -720,6 +740,25 @@ mod tests {
 
     async fn allow(_: &'static str) -> Result<(), FileStorageError> {
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn discard_staged_removes_only_the_upload() {
+        let (files, _) = store(false, None);
+        let backend = &files.objects.store;
+        let id = Uuid::new_v4();
+        let staged = files.stage(id, &b"abc"[..], &mut allow).await.unwrap();
+        let staging = files.path(&staging_key(&staged.blob_key)).unwrap();
+        let live = files.path(&staged.blob_key).unwrap();
+        let public = files.path(&public_key(&staged.blob_key)).unwrap();
+        backend.copy(&staging, &live).await.unwrap();
+        backend.copy(&staging, &public).await.unwrap();
+
+        files.discard_staged(id, &mut allow).await.unwrap();
+
+        assert!(backend.head(&staging).await.unwrap_err().is_not_found());
+        backend.head(&live).await.unwrap();
+        backend.head(&public).await.unwrap();
     }
 
     #[tokio::test]

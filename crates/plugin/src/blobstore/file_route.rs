@@ -334,7 +334,7 @@ impl FileRoutes {
         let id = Uuid::new_v4();
         let staged = store.stage(id, &mut body).await?;
         let size = i64::try_from(staged.size).map_err(|error| failed("size", error))?;
-        file_catalog::insert(
+        let inserted = file_catalog::insert(
             &self.database,
             &self.context.release.project,
             caller,
@@ -351,6 +351,13 @@ impl FileRoutes {
             },
         )
         .await?;
+        if let Err(error) = inserted {
+            // Only a confirmed rollback reaches here. A lost commit reply leaves staging readable.
+            if store.discard_staged(id).await.is_err() {
+                tracing::warn!("staged file cleanup after catalog rollback failed");
+            }
+            return Err(error);
+        }
         // A committed row remains readable through staging if promotion fails.
         if let Err(error) = store.finish(id).await {
             tracing::warn!(%error, %id, "file promotion deferred to the next read");
@@ -503,15 +510,14 @@ impl FileRoutes {
             return Err(refused(FileRefusal::CdnHostRequired, "exposure"));
         }
         let published = request.exposure == Exposure::Public && row.exposure != Exposure::Public;
-        let url = change_exposure(
-            &store,
-            &row.blob_key,
-            row.exposure,
-            row.url,
-            request.exposure,
-            &mut source,
-        )
-        .await?;
+        let url = if request.exposure == Exposure::Public {
+            // A rolled-back unexpose can leave a URL without its public object.
+            let copied_url = store.expose(&row.blob_key, &mut source).await?;
+            Some(row.url.unwrap_or(copied_url))
+        } else {
+            store.unexpose(&row.blob_key, &mut source).await?;
+            None
+        };
         let written = file_catalog::set_exposure(
             lock,
             FileExposure {
@@ -731,31 +737,6 @@ impl FileRoutes {
             }
         }?;
         Ok(response)
-    }
-}
-
-async fn change_exposure(
-    store: &StoredFiles,
-    blob_key: &str,
-    current: Exposure,
-    url: Option<String>,
-    requested: Exposure,
-    source: &mut ConnectionSource<'_>,
-) -> Result<Option<String>, FileError> {
-    if requested == Exposure::Public {
-        if current == Exposure::Public {
-            return url.map(Some).ok_or_else(|| {
-                failed(
-                    "exposure",
-                    anyhow::anyhow!("a public file must retain its URL"),
-                )
-            });
-        }
-        Ok(Some(store.expose(blob_key, source).await?))
-    } else {
-        // Repeat deletion after a prior failed metadata update as well.
-        store.unexpose(blob_key, source).await?;
-        Ok(None)
     }
 }
 

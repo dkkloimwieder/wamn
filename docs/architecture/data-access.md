@@ -1143,7 +1143,8 @@ No file byte transfer changes WIT.
 Uploads stream to `<env>/_wamn_files/staging/<uuid>` under the binding prefix.
 The host commits metadata, copies staging to `<env>/_wamn_files/live/<uuid>`, and deletes staging.
 Reads repair a missing live object from staging.
-If the metadata insert fails, staged bytes can remain in the bucket.
+If PostgreSQL confirms that the metadata insert rolled back, the host deletes the staged object.
+If the commit result is unknown, the host keeps staging so reads can recover the file.
 If object deletion fails after the metadata deletion commits, the host logs the failure and the bytes can remain.
 Unlinked metadata and live objects never expire by age alone.
 Raw blobstore operations reserve the `_wamn_files` path segment anywhere in the bucket.
@@ -1179,7 +1180,8 @@ Public exposure requires the optional `cdn_host` store parameter.
 The host copies bytes to `<env>/public/_wamn_files/live/<uuid>` under the binding prefix and stores `url`.
 Public copies carry `Cache-Control: max-age=3600`.
 Unexpose deletes the origin object at once and clears the URL, without a cache purge.
-Expose and unexpose are idempotent.
+Repeat expose requests copy the bytes again and keep the stored URL.
+Repeat unexpose requests delete the public copy if it exists.
 
 If an object delete fails after the row deletion commits, the host logs the object key and does not retry.
 

@@ -225,7 +225,7 @@ pub(crate) async fn insert(
     caller: &AuthenticatedCaller,
     operation: &CanonicalName,
     file: FileInsert<'_>,
-) -> Result<(), FileError> {
+) -> Result<Result<(), FileError>, FileError> {
     administration_transaction(postgres, project, caller, operation, async |client| {
         sqlx::query(
             "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3,$4,$5,$6,$7,$8,'app')",
@@ -244,7 +244,7 @@ pub(crate) async fn insert(
         Ok(())
     })
     .await
-    .map_err(|error| failed("catalog", error))?
+    .map_err(|error| failed("catalog", error))
 }
 
 pub(crate) async fn delete(lock: &mut FileLock, app: &AppName, id: Uuid) -> Result<(), FileError> {
