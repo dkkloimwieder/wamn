@@ -298,6 +298,9 @@ cargo test -p wamn-journey-tests --test rollout -- --ignored
 
 After `rollout` passes, run each remaining journey target separately.
 Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
+Run `throttle` alone on a fresh journey cluster. It changes WAL retention in its project, stops and restarts the reader, and interrupts host sampling.
+It prints aggregate results and saves them to `$WAMN_RESULTS/throttle.json` when you set `WAMN_RESULTS`.
+
 Before you run `tracker`, prepare its inputs. [Tracker prerequisites](#tracker-prerequisites)
 
 ```bash
@@ -315,6 +318,8 @@ With `--print-cluster-requests`, it prints the cluster requests and does not rea
 
 `cargo xtask journey-cluster` creates the platform that the tests use.
 It creates or reuses the `wamn-local` cluster and its registry on port 5001.
+The registry survives cluster deletion. During setup, `journey-cluster` removes the old tracker web manifest for the version in `apps/wamn_issue_tracker/web/package.json`.
+This lets `tracker` push a new build under the same immutable tag.
 If the cluster CNI does not enforce NetworkPolicy, it fails.
 It uses the bundle that `--chart <bundle>` names, or builds one under `target/journey/bundle`.
 It runs `wamn platform deploy` if the bundle changes or the admission binding needs `Deny` for the refusal journey.

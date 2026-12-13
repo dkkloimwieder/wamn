@@ -55,9 +55,57 @@ pub struct Args {
     chart: Option<PathBuf>,
 }
 
+// The local registry keeps immutable web tags across cluster rebuilds.
+async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
+    const PACKAGE: &str = "wamn_issue_tracker";
+    let package: Value = serde_json::from_slice(&std::fs::read(
+        root.join("apps").join(PACKAGE).join("web/package.json"),
+    )?)?;
+    let version = package["version"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("tracker web version")?;
+    let (repository, _) = wamn_registry::org_artifact_bases("");
+    let manifests = format!("http://{REGISTRY_ADDRESS}/v2{repository}/manifests");
+    let client = wamn_http_client::HttpClient::shared()?;
+    let response = client
+        .request(
+            hyper::Method::HEAD,
+            format!("{manifests}/{PACKAGE}-web-{version}"),
+        )
+        .header("Accept", "application/vnd.oci.image.manifest.v1+json")
+        .send()
+        .await?;
+    if response.status() == hyper::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    ensure!(
+        response.status().is_success(),
+        "read tracker web tag: {}",
+        response.status()
+    );
+    let digest: wamn_digest::Digest = response
+        .headers()
+        .get("docker-content-digest")
+        .context("tracker web manifest digest")?
+        .to_str()?
+        .parse()?;
+    let response = client
+        .request(hyper::Method::DELETE, format!("{manifests}/{digest}"))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success() || response.status() == hyper::StatusCode::NOT_FOUND,
+        "delete tracker web manifest: {}",
+        response.status()
+    );
+    Ok(())
+}
+
 /// Create or reuse the cluster and platform, then write the outputs file.
 pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
     let (endpoint, object_store) = kind::create_cluster(root).await?;
+    remove_tracker_web_tag(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
     let private = private_directory()?;
