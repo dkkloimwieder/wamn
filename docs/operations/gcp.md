@@ -317,7 +317,7 @@ The teardown keeps these project resources. Set them up once.
 - The `wamn` KMS key ring and its keys `oauth-token` and `etcd`. See owner input 4 for `oauth-token` use. The charts name no consumer for `etcd`.
 - The cost guard `wamn-guard` acts once when a budget message crosses a threshold. At 50 percent it only logs, at 90 percent it sets every pool to 0 nodes, and at 100 percent it unlinks billing. It keeps the last threshold of the month in `gs://wamn-dev-tofu-state/guard/state.json`. The first message of a new month resets it.
 - The Artifact Registry repository configured by the target holds platform images and product artifacts.
-  The layout is `<registry>/wamn/{packages,components,releases}`.
+  The layout is `<registry>/wamn/{packages,components}`.
   In `wamn-dev`, the registry is `us-central1-docker.pkg.dev/wamn-dev/wamn`.
   The `wamn` repository permits tag updates. The `wamn-kind` repository uses immutable tags.
   Its `delete-older-than-7-days` cleanup policy sets action `DELETE`, age older than 7 days, and tag state `ANY`.
