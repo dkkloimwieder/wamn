@@ -264,7 +264,7 @@ fn schema_errors_point_into_the_request() {
         .attachments()
         .find(|(_, route)| route.route.operation == HostOperation::AppUserLookup)
         .unwrap();
-    let error = parse_route(&routes::APP_USER_LOOKUP, &json!({"x~/":1})).unwrap_err();
+    let error = parse_route(&routes::APP_USER_LOOKUP, json!({"x~/":1})).unwrap_err();
     let outcome = delivery_outcome(attachment, None, Err(error));
     let (status, body) = http_result(attachment, outcome);
     assert_eq!(status, 400);

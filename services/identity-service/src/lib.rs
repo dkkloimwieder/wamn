@@ -592,12 +592,11 @@ pub async fn serve(
         }
         Ok(())
     };
-    match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, drain).await {
-        Ok(result) => result,
-        Err(_) => {
-            tracing::warn!("identity HTTPS drain timed out");
-            Ok(())
-        }
+    if let Ok(result) = tokio::time::timeout(HTTP_DRAIN_TIMEOUT, drain).await {
+        result
+    } else {
+        tracing::warn!("identity HTTPS drain timed out");
+        Ok(())
     }
 }
 

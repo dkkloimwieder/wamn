@@ -39,8 +39,8 @@ pub fn request_element(
     let value = element
         .remove("value")
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    if !value.is_object()
-        && !(attachment.route.operation == HostOperation::AppDefault && value.is_null())
+    if !(value.is_object()
+        || attachment.route.operation == HostOperation::AppDefault && value.is_null())
     {
         return Err("/0/value".into());
     }

@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn aws_sends_repeated_header_values_in_signed_order() {
         let mut request = request();
-        request.headers = [b'1', b'2']
+        request.headers = b"12"
             .map(|byte| crate::Header {
                 name: "x-a".into(),
                 value: vec![byte],

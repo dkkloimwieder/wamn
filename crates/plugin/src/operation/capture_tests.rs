@@ -146,7 +146,7 @@ async fn http_session_uses_the_callers_active_role() -> anyhow::Result<()> {
         uuid::Uuid::new_v4().into(),
         wamn_app::ingress::CredentialType::Session,
         false,
-        Default::default(),
+        std::collections::HashSet::new(),
         Some("reader".into()),
     );
     let (open, _) = authorize_entry(&host, "fixture", Some(&caller), &operation, false).unwrap();

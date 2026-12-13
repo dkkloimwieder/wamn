@@ -110,6 +110,10 @@ where
 }
 
 /// Decode all native request headers before authentication.
+#[expect(
+    clippy::result_large_err,
+    reason = "Callers return the HTTP response directly on invalid headers"
+)]
 pub fn request_headers<E>(
     headers: &hyper::HeaderMap,
 ) -> Result<Vec<Header>, Response<UnsyncBoxBody<Bytes, E>>> {

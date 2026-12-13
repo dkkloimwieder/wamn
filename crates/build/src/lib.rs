@@ -375,7 +375,7 @@ mod cache_tests {
         let output = directory.path();
         let mut marker = Fingerprint {
             input: bytes_sha256(b"input"),
-            outputs: Default::default(),
+            outputs: std::collections::BTreeMap::new(),
         };
         for path in [
             PathBuf::from(COMPILED_MANIFEST_NAME),

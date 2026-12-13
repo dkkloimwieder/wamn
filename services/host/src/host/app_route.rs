@@ -544,7 +544,7 @@ mod tests {
             "00000000-0000-4000-8000-000000000081".parse()?,
             CredentialType::Session,
             false,
-            Default::default(),
+            std::collections::HashSet::new(),
             None,
         );
         for (value, expected_pointer) in [

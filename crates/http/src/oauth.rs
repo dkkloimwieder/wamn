@@ -226,13 +226,13 @@ impl<'a> Request<'a> {
                     tracing::warn!(oauth_error, "OAuth token request refused");
                 }
                 RequestTokenError::Request(_) => {
-                    tracing::warn!(category = "transport", "OAuth token exchange failed")
+                    tracing::warn!(category = "transport", "OAuth token exchange failed");
                 }
                 RequestTokenError::Parse(..) => {
-                    tracing::warn!(category = "parse", "OAuth token exchange failed")
+                    tracing::warn!(category = "parse", "OAuth token exchange failed");
                 }
                 RequestTokenError::Other(_) => {
-                    tracing::warn!(category = "other", "OAuth token exchange failed")
+                    tracing::warn!(category = "other", "OAuth token exchange failed");
                 }
             }
             unavailable()

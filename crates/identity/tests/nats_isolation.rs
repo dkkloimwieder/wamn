@@ -1194,10 +1194,9 @@ async fn reactivation_keeps_unpublished_status_revocations() -> Result<()> {
             .await?
         );
         let (_, revision) = platform.publish("dev", None).await?;
-        assert!(
-            revision["nats"]["revocations"][revoked["sub"].as_str().context("user subject")?]
-                == revoked["iat"]
-        );
+        let subject = revoked["sub"].as_str().context("user subject")?;
+        let revoked_at_issue = revision["nats"]["revocations"][subject] == revoked["iat"];
+        assert!(revoked_at_issue);
     }
     Ok(())
 }

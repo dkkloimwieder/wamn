@@ -165,7 +165,8 @@ impl Web {
             ("index.html", false)
         };
         let config = file == "config.json";
-        let platform_page = row.release.platform_ui.is_some() && file.ends_with(".html");
+        let platform_page =
+            row.release.platform_ui.is_some() && matches!(file.rsplit_once('.'), Some((_, "html")));
         let file = if config {
             let target = if let Some(project) = &row.release.project {
                 let Some(client) = &row.release.client else {

@@ -27,8 +27,11 @@ use wamn_connection::connection_credentials::MissingCredential;
 use wamn_connection::connection_facts::ConnectionFacts;
 use wamn_connection::connection_memory::ConnectionStatus;
 
-fn signature_read_error(error: anyhow::Error) -> AuthRejection {
-    if error.chain().any(|cause| cause.is::<MissingCredential>()) {
+fn signature_read_error(error: &anyhow::Error) -> AuthRejection {
+    if error
+        .chain()
+        .any(<dyn std::error::Error>::is::<MissingCredential>)
+    {
         return signature_unauthorized();
     }
     tracing::warn!("signature authentication read or decryption failed");
@@ -86,7 +89,7 @@ impl PlatformRouteAuthenticator {
         let connections = facts
             .env_connections()
             .await
-            .map_err(signature_read_error)?;
+            .map_err(|error| signature_read_error(&error))?;
         let connection = connections
             .connections
             .get(name)
@@ -94,14 +97,14 @@ impl PlatformRouteAuthenticator {
         let fact = facts
             .connection(connection)
             .await
-            .map_err(signature_read_error)?
+            .map_err(|error| signature_read_error(&error))?
             .filter(|fact| fact.status == ConnectionStatus::Active)
             .ok_or_else(signature_unauthorized)?;
         let credential = fact.credential_id.ok_or_else(signature_unauthorized)?;
         let secret = facts
             .secret(credential, None)
             .await
-            .map_err(signature_read_error)?;
+            .map_err(|error| signature_read_error(&error))?;
         let secret: SignatureSecret =
             serde_json::from_str(secret.expose()).map_err(|_| signature_unauthorized())?;
         if secret.hmac.algorithm != "sha256" {
@@ -215,7 +218,7 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
                 .postgres
                 .principal_grants(project, request.target, &principal)
                 .await
-                .map_err(signature_read_error)?;
+                .map_err(|error| signature_read_error(&error))?;
             if !grants.active || grants.user {
                 return Err(signature_unauthorized());
             }

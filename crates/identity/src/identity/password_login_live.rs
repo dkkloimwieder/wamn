@@ -413,7 +413,8 @@ async fn concurrent_renewals_share_first_use_and_logout_revokes_the_login() {
     tx.commit().await.unwrap();
     let concurrent = racing.await.unwrap().unwrap();
     assert_eq!(concurrent.login.id, replacement.login.id);
-    assert!(concurrent.secret() != replacement.secret());
+    let secrets_differ = concurrent.secret() != replacement.secret();
+    assert!(secrets_differ);
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT consumed_at=$2 FROM identity.renewal_credential WHERE token_hash=$1",
