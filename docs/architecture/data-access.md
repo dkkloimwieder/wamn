@@ -1378,7 +1378,8 @@ Runtime privileges remain the database's responsibility.
 The project publication starts with an empty table list.
 The owning package sets capture when it declares a model. It can set `cdc = "excluded"` to omit the table.
 WAMN refuses a later change before it runs any package migration.
-If a package removes a model and declares it again, WAMN treats it as a new model.
+If a package removes a model and drops its table, WAMN treats a later declaration as a new model.
+A package cannot exclude a table that the project still publishes.
 The publication omits record history, internal relations, platform tables and TRUNCATE operations.
 A Data change workflow cannot use a model that its source package excludes.
 

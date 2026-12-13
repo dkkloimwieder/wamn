@@ -22,7 +22,10 @@ use sqlx::{Connection as _, FromRow as _, PgConnection as Client, Row as _};
 use wamn_app::app_config::AppConfig;
 use wamn_component_policy::PackageManifest;
 use wamn_digest::Digest;
-use wamn_package::{PackageName, package_schema::AppliedPackage};
+use wamn_package::{
+    PackageName,
+    package_schema::{AppliedPackage, PublicationTable},
+};
 use wamn_postgres::connect;
 use wamn_postgres::database::ConnectionConfig;
 use wamn_postgres::provisioning_transaction as provision_project_env;
@@ -213,13 +216,36 @@ pub(crate) async fn host_capacity(
     Ok(capacity)
 }
 
+pub(crate) async fn require_published_capture(
+    owner: &str,
+    publication: &str,
+    previous: &[PublicationTable],
+    manifests: &BTreeMap<PackageName, PackageManifest>,
+) -> anyhow::Result<()> {
+    let mut published = Vec::new();
+    retain_published_tables(owner, publication, previous, &mut published).await?;
+    for (package, manifest) in manifests {
+        for (id, model) in &manifest.models {
+            if &model.owner == package && model.cdc.is_some() {
+                ensure!(
+                    !published
+                        .iter()
+                        .any(|table| table.schema == model.schema && table.name == model.table),
+                    "Package {package} cannot change capture for model {id} after creation"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Removing a declaration does not change capture on a surviving table.
 /// PostgreSQL removes membership when the migration drops the table.
 pub(crate) async fn retain_published_tables(
     owner: &str,
     publication: &str,
-    previous: &[wamn_package::package_schema::PublicationTable],
-    tables: &mut Vec<wamn_package::package_schema::PublicationTable>,
+    previous: &[PublicationTable],
+    tables: &mut Vec<PublicationTable>,
 ) -> anyhow::Result<()> {
     if previous
         .iter()
@@ -242,7 +268,7 @@ pub(crate) async fn retain_published_tables(
     .fetch_all(&mut project)
     .await?;
     for (schema, name) in retained {
-        tables.push(wamn_package::package_schema::PublicationTable {
+        tables.push(PublicationTable {
             schema: schema.parse()?,
             name: name.parse()?,
         });
@@ -255,10 +281,45 @@ pub(crate) async fn retain_published_tables(
 /// PostgreSQL must identify old rows for UPDATE and DELETE on every member.
 pub(crate) async fn require_replica_identity(
     project: &mut sqlx::PgConnection,
-    tables: &[wamn_package::package_schema::PublicationTable],
+    tables: &[PublicationTable],
 ) -> anyhow::Result<()> {
-    let invalid: Option<(String, String)> = sqlx::query_as(
-        "SELECT t.schema, t.name FROM jsonb_to_recordset($1) AS t(schema text, name text)
+    if let Some((schema, table)) = unpublishable_tables(project, tables).await?.first() {
+        bail!(
+            "Cannot publish {schema}.{table}. Capture requires a permanent table with a usable replica identity for UPDATE and DELETE"
+        );
+    }
+    Ok(())
+}
+
+/// A failed migration can leave installed declarations out of date.
+pub(crate) async fn retain_publishable_tables(
+    owner: &str,
+    tables: &mut Vec<PublicationTable>,
+) -> anyhow::Result<()> {
+    let mut project = connect(owner).await?;
+    let invalid = unpublishable_tables(&mut project, tables).await?;
+    tables.retain(|table| {
+        !invalid
+            .iter()
+            .any(|(schema, name)| table.schema.as_str() == schema && table.name.as_str() == name)
+    });
+    Ok(())
+}
+
+async fn unpublishable_tables(
+    project: &mut sqlx::PgConnection,
+    tables: &[PublicationTable],
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH candidates AS (
+             SELECT * FROM jsonb_to_recordset($1) AS t(schema text, name text)
+             UNION
+             SELECT n.nspname::text, c.relname::text
+             FROM pg_publication_rel r JOIN pg_publication p ON p.oid=r.prpubid
+             JOIN pg_class c ON c.oid=r.prrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE p.pubupdate OR p.pubdelete
+         )
+         SELECT t.schema, t.name FROM candidates t
          WHERE NOT EXISTS (
              SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
              WHERE n.nspname=t.schema AND c.relname=t.name AND c.relkind='r'
@@ -267,18 +328,11 @@ pub(crate) async fn require_replica_identity(
                      AND i.indisready AND i.indislive AND i.indimmediate
                      AND ((c.relreplident='d' AND i.indisprimary)
                        OR (c.relreplident='i' AND i.indisreplident))
-               )))
-         LIMIT 1",
+               )))",
     )
     .bind(sqlx::types::Json(tables))
-    .fetch_optional(project)
-    .await?;
-    if let Some((schema, table)) = invalid {
-        bail!(
-            "Cannot publish {schema}.{table}. Capture requires a permanent table with a usable replica identity for UPDATE and DELETE"
-        );
-    }
-    Ok(())
+    .fetch_all(project)
+    .await
 }
 
 /// Whether the environment's CDC is in place, judged by what it observes: the
@@ -291,7 +345,7 @@ pub(crate) async fn require_replica_identity(
 pub(crate) async fn cdc_in_place(
     project: &mut sqlx::PgConnection,
     cdc_name: &str,
-    tables: &[wamn_package::package_schema::PublicationTable],
+    tables: &[PublicationTable],
 ) -> anyhow::Result<bool> {
     sqlx::query_scalar(
         "WITH expected AS (SELECT schema, name FROM jsonb_to_recordset($2) AS t(schema text, name text)),
@@ -317,7 +371,7 @@ pub(crate) async fn cdc_in_place(
 pub(crate) async fn wait_publication(
     owner: &str,
     publication: &str,
-    tables: &[wamn_package::package_schema::PublicationTable],
+    tables: &[PublicationTable],
 ) -> anyhow::Result<()> {
     let mut project = connect(owner).await?;
     tokio::time::timeout(std::time::Duration::from_secs(120), async {

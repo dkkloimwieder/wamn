@@ -337,15 +337,7 @@ pub(super) async fn update_capture(
     let apps = env_sql_effects::app_names(system, triple).await?;
     let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
     let deploying = publication.is_some();
-    if let Some(mut selection) = publication {
-        let name = name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
-        env_sql_effects::retain_published_tables(
-            &connection.to_json()?,
-            &name,
-            applied.tables.as_deref().unwrap_or_default(),
-            &mut selection.tables,
-        )
-        .await?;
+    if let Some(selection) = publication {
         applied.schemas = selection.schemas;
         applied.tables = Some(selection.tables);
     } else if applied.tables.is_none() && !applied.schemas.is_empty() {

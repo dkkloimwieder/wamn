@@ -129,10 +129,77 @@ async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> a
     let mut tables = Vec::new();
     retain_published_tables(url, "changes", &previous, &mut tables).await?;
     assert_eq!(tables, previous);
+    sqlx::query("ALTER TABLE item REPLICA IDENTITY NOTHING")
+        .execute(&mut db)
+        .await?;
+    assert!(require_replica_identity(&mut db, &[]).await.is_err());
     sqlx::query("DROP TABLE item").execute(&mut db).await?;
     let mut empty = Vec::new();
     retain_published_tables(url, "changes", &tables, &mut empty).await?;
     assert!(empty.is_empty());
     assert!(cdc_in_place(&mut db, "changes", &empty).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn failed_migration_keeps_only_publishable_tables() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let url = postgres.admin_url();
+    let mut db = wamn_postgres::connect(url).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE added (id integer PRIMARY KEY);
+         CREATE TABLE removed (id integer PRIMARY KEY);
+         CREATE TABLE retained (id integer PRIMARY KEY);
+         CREATE PUBLICATION changes FOR TABLE removed, retained;
+         DROP TABLE removed;
+         ALTER TABLE retained REPLICA IDENTITY NOTHING",
+    )
+    .execute(&mut db)
+    .await?;
+    let table = |name: &str| PublicationTable {
+        schema: "public".parse().unwrap(),
+        name: name.parse().unwrap(),
+    };
+    let mut tables = vec![table("added"), table("removed")];
+    retain_published_tables(url, "changes", &[table("retained")], &mut tables).await?;
+    retain_publishable_tables(url, &mut tables).await?;
+    assert_eq!(tables, [table("added")]);
+    sqlx::query("DROP TABLE retained").execute(&mut db).await?;
+    require_replica_identity(&mut db, &tables).await?;
+    assert!(
+        require_replica_identity(&mut db, &[table("removed")])
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn excluded_model_can_return_only_after_the_published_table_is_gone() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let url = postgres.admin_url();
+    let mut db = wamn_postgres::connect(url).await?;
+    sqlx::raw_sql(
+        "CREATE SCHEMA inventory;
+         CREATE TABLE inventory.item (id integer PRIMARY KEY);
+         CREATE PUBLICATION changes FOR TABLE inventory.item",
+    )
+    .execute(&mut db)
+    .await?;
+    let mut manifest = source_manifest();
+    let previous = wamn_package::package_schema::captured_tables(&manifest).collect::<Vec<_>>();
+    manifest.models.values_mut().next().unwrap().cdc = Some(CdcDisposition::Excluded);
+    let manifests = BTreeMap::from([(manifest.package.id.clone(), manifest)]);
+    assert!(
+        require_published_capture(url, "changes", &previous, &manifests)
+            .await
+            .is_err()
+    );
+    sqlx::query("DROP TABLE inventory.item")
+        .execute(&mut db)
+        .await?;
+    require_published_capture(url, "changes", &previous, &manifests).await?;
     Ok(())
 }

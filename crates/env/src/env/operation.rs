@@ -402,6 +402,12 @@ async fn apply_sql(
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
     let migration = wamn_postgres::migration_scope::project_configuration(owner).await?;
     let instance = env_sql_effects::instance(system, triple).await?;
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let applied = env_sql_effects::require_project_applied(system, triple).await?;
+    let previous = applied.tables.as_deref().unwrap_or_default();
+    env_sql_effects::require_published_capture(owner, &publication, previous, &packages.manifests)
+        .await?;
     let paused = env_sql_effects::capture_gap_open(system, triple).await?;
     let mut result = Ok(());
     for (id, artifact) in order {
@@ -420,18 +426,31 @@ async fn apply_sql(
         current.insert(id, &packages.manifests[id]);
     }
     // Publish the committed packages even if a later migration failed.
-    let publication = PublicationSelection::from_manifests(current.values().copied());
-    super::release::update_capture(
-        platform,
-        system,
-        triple,
-        &instance,
-        connection,
-        Some(publication),
-        paused,
-    )
-    .await?;
-    result
+    let capture = async {
+        let mut selection = PublicationSelection::from_manifests(current.values().copied());
+        env_sql_effects::retain_published_tables(
+            owner,
+            &publication,
+            previous,
+            &mut selection.tables,
+        )
+        .await?;
+        if result.is_err() {
+            env_sql_effects::retain_publishable_tables(owner, &mut selection.tables).await?;
+        }
+        super::release::update_capture(
+            platform,
+            system,
+            triple,
+            &instance,
+            connection,
+            Some(selection),
+            paused,
+        )
+        .await
+    }
+    .await;
+    result.and(capture)
 }
 
 fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> anyhow::Result<()> {

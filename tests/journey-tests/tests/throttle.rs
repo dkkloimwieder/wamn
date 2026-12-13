@@ -348,7 +348,8 @@ impl Monitor {
             self.during(async {
                 while !pending.is_empty() {
                     let msg = stream.next().await.context("project stream ended")??;
-                    let SourceEvent::Cdc(event) = SourceEvent::decode(&msg.payload)?;
+                    let SourceEvent::Cdc(event) = SourceEvent::decode(&msg.payload)
+                        .map_err(|_| anyhow::anyhow!("invalid capture event"))?;
                     if event.table != "counter" || event.op != Op::Insert {
                         continue;
                     }
