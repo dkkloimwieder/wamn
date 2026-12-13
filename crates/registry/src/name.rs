@@ -31,6 +31,14 @@ pub fn org_host(org: &crate::OrgId, base: &PlatformDomain) -> String {
     format!("{org}.{base}")
 }
 
+/// The DNS label reserved for management in every org.
+pub const MANAGEMENT_LABEL: &str = "mgmt";
+
+/// The public host for administration and OAuth callbacks.
+pub fn management_host(org: &crate::OrgId, base: &PlatformDomain) -> String {
+    format!("{MANAGEMENT_LABEL}.{org}.{base}")
+}
+
 /// The public host of a non-production environment.
 pub fn env_host(org: &crate::OrgId, env: &crate::EnvName, base: &PlatformDomain) -> String {
     format!("{env}.{org}.{base}")

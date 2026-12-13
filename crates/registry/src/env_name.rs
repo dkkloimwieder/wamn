@@ -15,8 +15,10 @@ pub struct ParseEnvNameError;
 
 impl fmt::Display for ParseEnvNameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(
-            "expected a lowercase environment slug of 1 to 40 bytes with isolated hyphens",
+        write!(
+            formatter,
+            "expected a lowercase environment slug of 1 to 40 bytes with isolated hyphens. {} is reserved",
+            crate::name::MANAGEMENT_LABEL,
         )
     }
 }
@@ -26,7 +28,9 @@ impl TryFrom<String> for EnvName {
     type Error = ParseEnvNameError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if crate::identifiers::project_id_reason(&value).is_some() {
+        if value == crate::name::MANAGEMENT_LABEL
+            || crate::identifiers::project_id_reason(&value).is_some()
+        {
             return Err(ParseEnvNameError);
         }
         Ok(Self(value))
@@ -70,6 +74,7 @@ mod tests {
     fn parse_rule() {
         for (value, valid) in [
             ("dev".to_owned(), true),
+            ("mgmt".to_owned(), false),
             ("a-9".to_owned(), true),
             ("wamn".to_owned(), true),
             ("x".repeat(40), true),
