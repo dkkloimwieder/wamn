@@ -370,17 +370,18 @@ impl FileObjects {
             .map_err(|error| backend(operation, error))
     }
 
-    async fn read(
+    async fn read_live(
         &self,
         key: &str,
-        operation: &'static str,
+        permit: &mut impl FilePermit,
     ) -> Result<ObjectStream, FileStorageError> {
+        permit.check("get").await?;
         self.objects
             .store
             .get(&self.path(key)?)
             .await
             .map(|result| store::deadline_stream(result, self.deadline))
-            .map_err(|error| backend(operation, error))
+            .map_err(|error| backend("get", error))
     }
 
     fn public_origin(&self) -> Result<url::Url, FileStorageError> {
@@ -487,14 +488,11 @@ impl FileObjects {
         permit: &mut impl FilePermit,
     ) -> Result<ObjectStream, FileStorageError> {
         self.run("get", async {
-            permit.check("get").await?;
-            match self.read(blob_key, "get").await {
+            match self.read_live(blob_key, permit).await {
                 Err(error) if error.type_ == FileStorageErrorType::NotFound => {
-                    permit.check("get staging").await?;
-                    let staged = self.read(&staging_key(blob_key), "get staging").await?;
                     // Repair is a storage recovery action, also permitted for a read binding.
                     self.repair(blob_key, permit).await?;
-                    Ok(staged)
+                    self.read_live(blob_key, permit).await
                 }
                 result => result,
             }
@@ -722,6 +720,33 @@ mod tests {
 
     async fn allow(_: &'static str) -> Result<(), FileStorageError> {
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_reads_live_after_another_reader_repairs_the_file() {
+        let (files, _) = store(false, None);
+        let staged = files
+            .stage(Uuid::new_v4(), &b"abc"[..], &mut allow)
+            .await
+            .unwrap();
+        let key = &staged.blob_key;
+        let mut other_permit = allow;
+        // Let the second reader finish at the first permit after the live miss.
+        let mut reads = [None, Some(files.get(key, &mut other_permit))].into_iter();
+        let mut permit = |_| {
+            let other = reads.next().flatten();
+            async move {
+                if let Some(read) = other {
+                    drop(read.await?);
+                }
+                Ok(())
+            }
+        };
+        let stream = files.get(key, &mut permit).await.unwrap();
+        assert_eq!(
+            stream.try_collect::<Vec<_>>().await.unwrap().concat(),
+            b"abc"
+        );
     }
 
     #[tokio::test]
