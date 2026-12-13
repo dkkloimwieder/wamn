@@ -230,7 +230,7 @@ pub fn source_dependencies(
     use std::collections::BTreeMap;
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(manifest)
-        .other_options(vec!["--offline".into()])
+        .other_options(vec!["--offline".into(), "--locked".into()])
         .exec()?;
     let graph = metadata
         .resolve
@@ -281,8 +281,7 @@ mod source_dependency_tests {
 
     use super::source_dependencies;
 
-    #[test]
-    fn cargo_closure_includes_transitive_path_dependencies() -> anyhow::Result<()> {
+    fn workspace() -> anyhow::Result<tempfile::TempDir> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         std::fs::write(
@@ -307,6 +306,38 @@ mod source_dependency_tests {
             std::fs::write(package.join("Cargo.toml"), manifest)?;
             std::fs::write(package.join("src/lib.rs"), "")?;
         }
+        anyhow::ensure!(
+            std::process::Command::new("cargo")
+                .current_dir(root)
+                .args(["generate-lockfile", "--offline"])
+                .status()?
+                .success(),
+            "failed to generate the fixture lock file"
+        );
+        Ok(directory)
+    }
+
+    #[test]
+    fn rejects_stale_lock_file_without_rewriting_it() -> anyhow::Result<()> {
+        let directory = workspace()?;
+        let root = directory.path();
+        let lock = root.join("Cargo.lock");
+        let original = std::fs::read(&lock)?;
+        std::fs::write(
+            root.join("scalar/Cargo.toml"),
+            "[package]\nname='scalar'\nversion='0.2.0'\nedition='2024'\n",
+        )?;
+        assert!(
+            source_dependencies(&root.join("Cargo.toml"), &["application".to_owned()]).is_err()
+        );
+        assert_eq!(std::fs::read(lock)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn includes_transitive_path_dependencies() -> anyhow::Result<()> {
+        let directory = workspace()?;
+        let root = directory.path();
         let roots = source_dependencies(&root.join("Cargo.toml"), &["application".to_owned()])?;
         assert_eq!(
             roots,
