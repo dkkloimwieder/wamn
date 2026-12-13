@@ -27,7 +27,6 @@ use hyper_util::client::legacy::{
     connect::{HttpConnector, dns::Name},
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
 };
@@ -787,46 +786,6 @@ pub async fn probe_image(
         })
         .map(str::to_owned)
         .with_context(|| format!("Cluster {namespace}/{cluster} has no digest-pinned imageName"))
-}
-
-/// Scale a Deployment and wait for readiness.
-pub async fn scale_deployment(
-    client: &kube::Client,
-    namespace: &str,
-    name: &str,
-    replicas: i32,
-    deadline: Duration,
-) -> anyhow::Result<()> {
-    let deployments = Api::<Deployment>::namespaced(client.clone(), namespace);
-    let waiting = format!("Deployment {namespace}/{name} reaches {replicas} ready replicas");
-    tokio::time::timeout(deadline, async {
-        deployments
-            .patch_scale(
-                name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({"spec": {"replicas": replicas}})),
-            )
-            .await
-            .with_context(|| format!("scale Deployment {namespace}/{name} to {replicas}"))?;
-        request::until(deadline, &waiting, || async {
-            let deployment = deployments
-                .get(name)
-                .await
-                .with_context(|| format!("read Deployment {namespace}/{name}"))?;
-            Ok(deployment.status.and_then(|status| {
-                (status.observed_generation == deployment.metadata.generation
-                    && deployment.spec.and_then(|spec| spec.replicas) == Some(replicas)
-                    && status.ready_replicas.unwrap_or(0) == replicas
-                    && (replicas != 0
-                        || (status.replicas.unwrap_or(0) == 0
-                            && status.terminating_replicas.unwrap_or(0) == 0)))
-                    .then_some(())
-            }))
-        })
-        .await
-    })
-    .await
-    .with_context(|| format!("{waiting} within {deadline:?}"))?
 }
 
 pub const PROBE: &str = r#"

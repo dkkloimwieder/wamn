@@ -283,7 +283,6 @@ The `smoke` and `waits` targets deploy the platform fixture.
 Every journey requires the cluster and Helm.
 The `control_logins` target needs a kind node that reaches `https://example.com/`.
 Run `prepare-tests` and load its new exports before each `installed_digest` or `capture_window` run.
-Run `capture_window` alone because it stops the CloudNativePG operator during a deploy.
 Read stored results through a read-only login and a port-forward.
 Install the pinned kind binary before you run these commands. [Local platform prerequisites](deployment.md#local-platform)
 For acceptance, let `cargo xtask preflight` create a fresh `wamn-local` cluster from the pinned node image.
