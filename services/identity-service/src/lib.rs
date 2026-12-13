@@ -292,8 +292,9 @@ impl IdentityService {
         .find(|method| *method == request.method().as_str())
         .unwrap_or("unknown");
         let path = request.uri().path();
-        let probe = matches!(path, "/readyz" | "/healthz");
-        let route = (matches!(path, "/readyz" | JWKS_PATH | "/users" | "/users/disable")
+        let probe = path == "/readyz";
+        let route = (probe
+            || matches!(path, JWKS_PATH | "/users" | "/users/disable")
             || path == REFRESH_ACCOUNT_PATH
             || authentication_event::workload_event(path).is_some()
             || authentication_event::password_event(path).is_some())
