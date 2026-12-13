@@ -9,6 +9,26 @@ use super::{upload_platform_ui_to_store, upload_web_to_store};
 use crate::web_artifact::{pack_web_artifact, platform_ui::pack};
 
 #[tokio::test]
+async fn completed_platform_ui_upload_skips_the_registry() {
+    let scratch = tempfile::tempdir().unwrap();
+    let server = Server::start(vec![(404, Vec::new())]).await;
+    let registry = fixture_registry(scratch.path(), &server);
+    let digest = bytes_sha256(b"platform-ui");
+    let root = format!("platform-ui/sha256-{}", digest.hex());
+    let store = InMemory::new();
+    store
+        .put(&format!("{root}/index.html").into(), "index".into())
+        .await
+        .unwrap();
+
+    let result = upload_platform_ui_to_store(&registry, &digest, "", &store)
+        .await
+        .unwrap();
+    assert_eq!(result, (root, false));
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn missing_corrupt_and_app_artifacts_write_nothing() {
     let scratch = tempfile::tempdir().unwrap();
     artifact_fixture(scratch.path(), false);

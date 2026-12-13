@@ -181,12 +181,6 @@ pub(crate) async fn upload_platform_ui_to_store(
     prefix: &str,
     store: &dyn ObjectStore,
 ) -> anyhow::Result<(String, bool)> {
-    let tar = pull_archive(registry, digest, platform_ui::ARTIFACT_TYPE).await?;
-    platform_ui::read_metadata(&tar)?;
-    let mut files = web_dist_files(&tar)?;
-    let index = files
-        .remove("index.html")
-        .expect("verified web archive has an index");
     let base = prefix.trim_matches('/');
     let base = if base.is_empty() {
         String::new()
@@ -200,6 +194,12 @@ pub(crate) async fn upload_platform_ui_to_store(
     {
         return Ok((root, false));
     }
+    let tar = pull_archive(registry, digest, platform_ui::ARTIFACT_TYPE).await?;
+    platform_ui::read_metadata(&tar)?;
+    let mut files = web_dist_files(&tar)?;
+    let index = files
+        .remove("index.html")
+        .expect("verified web archive has an index");
     for (name, bytes) in files {
         publication::put(
             store,
