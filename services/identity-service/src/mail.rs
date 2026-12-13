@@ -86,10 +86,10 @@ impl Mailer {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 let file = std::fs::OpenOptions::new()
                     .append(true)
-                    .create_new(true)
+                    .create(true)
                     .mode(0o600)
                     .open(path)
-                    .map_err(|_| IdentityServiceError::new("create local mail file failed"))?;
+                    .map_err(|_| IdentityServiceError::new("open local mail file failed"))?;
                 Ok(Self::Local(tokio::sync::Mutex::new(
                     tokio::fs::File::from_std(file),
                 )))
@@ -305,6 +305,26 @@ fn reset_text(invite_url: Option<&str>, secret: &str, expires_at: &str) -> Strin
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[tokio::test]
+    async fn local_sender_appends_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.jsonl");
+        let mail = Mailer::new(MailConfig::Local(path.clone())).unwrap();
+        mail.password_changed("first@example.invalid")
+            .await
+            .unwrap();
+        drop(mail);
+        let before = std::fs::read(&path).unwrap();
+
+        let mail = Mailer::new(MailConfig::Local(path.clone())).unwrap();
+        mail.password_changed("second@example.invalid")
+            .await
+            .unwrap();
+        let after = std::fs::read(path).unwrap();
+        assert!(after.starts_with(&before));
+        assert!(after.len() > before.len());
+    }
 
     #[tokio::test]
     async fn local_sender_records_invitation_code_without_a_network_client() {
