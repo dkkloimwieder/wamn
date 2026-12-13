@@ -355,7 +355,7 @@ where
 ///
 /// Confinement errors, intake errors, and refused operations passed to this
 /// function count as refusals before dispatch.
-/// A missing object counts as a store response.
+/// A missing object or an oversized listing counts as a store response.
 /// If the store stops sending the body after it finds the object, the host
 /// records a lost response.
 ///
@@ -370,7 +370,7 @@ fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
         StoreError::Confinement(_) | StoreError::Intake(_) | StoreError::Refused { .. } => {
             EffectOutcome::RefusedBeforeDispatch
         }
-        StoreError::NoSuchObject => EffectOutcome::Responded,
+        StoreError::NoSuchObject | StoreError::ListingTooLarge => EffectOutcome::Responded,
         StoreError::ResponseLost(_) => EffectOutcome::ResponseLost,
         StoreError::Backend(backend) => match backend.type_ {
             ObjectErrorType::NotFound
@@ -501,4 +501,16 @@ where
         .parse()
         .map_err(|_| BindingError::unauthorized())?;
     plugin.container_for(&component_id, &store_alias).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_listing_is_a_response_with_a_guest_quota_error() {
+        let error = StoreError::ListingTooLarge;
+        assert_eq!(store_outcome(Some(&error)), EffectOutcome::Responded);
+        assert!(matches!(to_wit(&error), WitError::QuotaExceeded));
+    }
 }

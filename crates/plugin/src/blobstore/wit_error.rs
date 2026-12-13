@@ -32,6 +32,7 @@ pub fn to_wit(error: &StoreError) -> WitError {
         StoreError::Deadline => WitError::Timeout,
         StoreError::Confinement(_) => WitError::AccessDenied,
         StoreError::NoSuchObject => WitError::NoSuchObject,
+        StoreError::ListingTooLarge => WitError::QuotaExceeded,
         StoreError::Intake(intake) => match intake {
             IntakeError::TooLarge { .. } => WitError::QuotaExceeded,
             IntakeError::Incomplete { .. } => WitError::Other(intake.to_string()),

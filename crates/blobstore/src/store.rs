@@ -11,6 +11,9 @@ use crate::confinement::{self, KeyRefusal};
 use crate::files::{is_file_key, permit_raw_key};
 use crate::intake::{IntakeError, MAX_OBJECT_BYTES};
 
+/// Maximum combined UTF-8 bytes of relative object names buffered for one listing.
+const MAX_LIST_NAME_BYTES: usize = 1024 * 1024;
+
 /// Why a store operation failed.
 ///
 /// The host enforces confinement and intake limits.
@@ -23,6 +26,8 @@ pub enum StoreError {
     Confinement(KeyRefusal),
     /// The body exceeded the ceiling, or the drain did not establish that it was complete.
     Intake(IntakeError),
+    /// The store returned more object name bytes than the host can buffer.
+    ListingTooLarge,
     /// The object does not exist.
     NoSuchObject,
     /// The backend refused or failed.
@@ -47,6 +52,9 @@ impl core::fmt::Display for StoreError {
                 write!(formatter, "object key refused: {}", refusal.code())
             }
             Self::Intake(error) => write!(formatter, "{error}"),
+            Self::ListingTooLarge => {
+                formatter.write_str("object names exceed the listing byte limit")
+            }
             Self::NoSuchObject => formatter.write_str("no such object"),
             Self::Backend(error) => error.fmt(formatter),
             Self::ResponseLost(_) => formatter.write_str("object body did not arrive"),
@@ -309,7 +317,7 @@ impl ContainerObjects {
     {
         self.permit_write("clear")?;
         permit("list").await?;
-        for key in self.list().await? {
+        for key in self.collect_keys(usize::MAX).await? {
             permit("delete").await?;
             self.delete(&key).await?;
         }
@@ -317,6 +325,10 @@ impl ContainerObjects {
     }
 
     pub(super) async fn list(&self) -> Result<Vec<String>, StoreError> {
+        self.collect_keys(MAX_LIST_NAME_BYTES).await
+    }
+
+    async fn collect_keys(&self, limit: usize) -> Result<Vec<String>, StoreError> {
         use futures_util::TryStreamExt as _;
 
         let trimmed = self.prefix.trim_end_matches('/');
@@ -324,18 +336,21 @@ impl ContainerObjects {
         let strip = scope
             .as_ref()
             .map_or_default(|path| format!("{}/", path.as_ref()));
-        let mut keys: Vec<String> = self
-            .store
-            .list(scope.as_ref())
-            .try_filter_map(|meta| {
-                let full = meta.location.as_ref();
-                let key = (!is_file_key(full))
-                    .then(|| full.strip_prefix(&strip).unwrap_or(full).to_owned());
-                std::future::ready(Ok(key))
-            })
-            .try_collect()
-            .await
-            .map_err(backend)?;
+        let mut entries = self.store.list(scope.as_ref());
+        let mut keys = Vec::new();
+        let mut observed = 0usize;
+        while let Some(meta) = entries.try_next().await.map_err(backend)? {
+            let full = meta.location.as_ref();
+            if is_file_key(full) {
+                continue;
+            }
+            let key = full.strip_prefix(&strip).unwrap_or(full);
+            observed = observed.saturating_add(key.len());
+            if observed > limit {
+                return Err(StoreError::ListingTooLarge);
+            }
+            keys.push(key.to_owned());
+        }
         keys.sort_unstable();
         Ok(keys)
     }
@@ -437,7 +452,7 @@ impl BoundContainer {
     ///
     /// # Errors
     ///
-    /// Backend failure.
+    /// The backend failed or the relative names exceeded the listing byte limit.
     pub async fn list(&self) -> Result<Vec<String>, StoreError> {
         self.permit_connection("list").await?;
         self.objects.list().await
@@ -635,6 +650,29 @@ mod tests {
                 "listing leaked the bound prefix in {key:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn listing_limits_the_combined_bytes_of_relative_names() {
+        const NAME_BYTES: usize = 512;
+        let (container, _) = bound("org-a/labels");
+        for index in 0..MAX_LIST_NAME_BYTES / NAME_BYTES {
+            let key = format!("{index:0NAME_BYTES$}");
+            container.put(&key, Vec::new()).await.expect("put");
+        }
+        container.list().await.expect("exactly at the limit");
+
+        container.put("a", Vec::new()).await.expect("put");
+        assert!(matches!(
+            container.list().await,
+            Err(StoreError::ListingTooLarge)
+        ));
+
+        container
+            .clear(|_| ready(Ok(())))
+            .await
+            .expect("clear above the listing limit");
+        assert!(container.list().await.expect("list").is_empty());
     }
 
     #[tokio::test]
