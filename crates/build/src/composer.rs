@@ -295,6 +295,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn composition_keeps_statement_imports_separate_per_member() {
+        use wamn_component_policy::STATEMENTS_INTERFACE;
+        use wasmtime::component::{Component, types::ComponentItem};
+
+        let statements = format!(
+            r#"(import "{STATEMENTS_INTERFACE}" (instance (export "transaction" (type (sub resource)))))"#
+        );
+        let operation = "test:base/op@1.0.0";
+        let base = component(&statements, operation);
+        let overlay = component(
+            &format!("{statements}{}", operation_import(operation)),
+            "test:overlay/main@1.0.0",
+        );
+        let composed = compose(overlay, vec![base]).expect("compose both SQL users");
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model_implements(true);
+        let engine = wasmtime::Engine::new(&config).unwrap();
+        let component = Component::new(&engine, composed).unwrap();
+        let world = component.component_type();
+        let transaction = |name| {
+            let import = world.get_import(&engine, name).unwrap();
+            assert_eq!(import.implements, Some(STATEMENTS_INTERFACE));
+            let ComponentItem::ComponentInstance(instance) = import.ty else {
+                panic!("{name} must import an instance");
+            };
+            let export = instance.get_export(&engine, "transaction").unwrap();
+            let ComponentItem::Resource(resource) = export.ty else {
+                panic!("{name} must export a transaction resource");
+            };
+            resource
+        };
+        assert_ne!(transaction("sql-0"), transaction("sql-1"));
+    }
+
     /// A pinned base that the overlay calls nothing of is no member, and an
     /// overlay that calls no base is returned unchanged.
     #[test]
