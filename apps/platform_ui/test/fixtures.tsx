@@ -59,7 +59,7 @@ export function identity(signedIn: boolean, control = ORG_ADMIN) {
     state.queries.push(Object.fromEntries(address.searchParams));
     state.calls.push(path);
     // A control session calls its host with no prefix.
-    if (path.startsWith("/api/wamn_control/control/mine")) {
+    if (path.startsWith("/wamn_control/control/mine")) {
       return Promise.resolve(
         new Response(JSON.stringify([{ value: { ...control, next_cursor: null, total: null } }]), {
           status: 200,
@@ -74,7 +74,7 @@ export function identity(signedIn: boolean, control = ORG_ADMIN) {
         return Promise.resolve(state.signedIn ? times() : new Response("", { status: 401 }));
       case "/password/logout":
         state.signedIn = false;
-        return Promise.resolve(new Response("", { status: 204 }));
+        return Promise.resolve(new Response(null, { status: 204 }));
       default:
         return Promise.resolve(new Response("", { status: 404 }));
     }
@@ -97,7 +97,7 @@ export function renderControl(
   const session = identity(true, mine);
   vi.stubGlobal("fetch", ((url, init) => {
     const route = new URL(String(url), "http://fixture").pathname;
-    return route.startsWith("/api/wamn_control/") && route !== "/api/wamn_control/control/mine"
+    return route.startsWith("/wamn_control/") && route !== "/wamn_control/control/mine"
       ? fetch(url, init)
       : session.fetch(url, init);
   }) satisfies typeof globalThis.fetch);

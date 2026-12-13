@@ -14,8 +14,6 @@ import { errorMessage, value } from "./outcome";
 
 const Layout = lazy(() => import("./layout"));
 
-const API_BASE = "/api";
-
 export interface ScreenProps {
   readonly transport: Transport;
   readonly holds: Holds;
@@ -96,7 +94,7 @@ export function Shell(props: ShellProps): JSX.Element {
           </Show>
         }
       >
-        {(Identity) => <Identity address={address} />}
+        {(Identity) => <Identity />}
       </Show>
     </Loading>
   );
@@ -123,7 +121,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
     return current?.status === "signedIn" ? current.userId : undefined;
   };
   const sections = props.controlSections ?? [];
-  const transport = createTransport({ baseUrl: API_BASE });
+  const transport = createTransport({ baseUrl: "" });
   const openApp = props.openApp ?? ((url: string) => window.location.replace(url));
   let active = true;
   let generation = 0;
@@ -193,7 +191,7 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
       signingOut = false;
     }
   };
-  void Layout.preload();
+  if (props.address.url().pathname !== "/") void Layout.preload();
   onCleanup(() => {
     active = false;
     keeper.stop();
@@ -218,7 +216,6 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
         fallback={
           <Landing
             page={props.address.url()}
-            navigate={props.address.navigate}
             aud={props.aud}
             transport={transport}
             orgAdmin={view()?.controlMine?.org_admin === true}

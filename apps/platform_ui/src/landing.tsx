@@ -15,7 +15,6 @@ function matches(app: App, choice: AppMineResult["default"]): boolean {
 
 export function Landing(props: {
   page: URL;
-  navigate: (path: string) => void;
   aud: string;
   transport: Transport;
   orgAdmin: boolean;
@@ -117,9 +116,7 @@ export function Landing(props: {
       </Show>
       <Show when={mine() && props.orgAdmin}>
         <p>
-          <NavigationLink href={`/${props.aud}`} navigate={props.navigate}>
-            Org console
-          </NavigationLink>
+          <NavigationLink href={`/${props.aud}`}>Org console</NavigationLink> (separate sign-in)
         </p>
       </Show>
       <Show when={props.signOutError}>{(message) => <p role="alert">{message()}</p>}</Show>

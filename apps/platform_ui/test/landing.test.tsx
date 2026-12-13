@@ -22,15 +22,14 @@ type Choice = Pick<App, "project" | "app">;
 function mount(apps: App[], choice: Choice | null, options: { host?: string; admin?: boolean } = {}) {
   const page = new URL(`https://${options.host ?? apex}/`);
   const openApp = vi.fn();
-  const navigate = vi.fn();
   const signOut = vi.fn(async () => {});
   const writes = vi.fn();
   const fetcher: typeof fetch = async (input, init) => {
     const request = new Request(new URL(String(input), page.origin), init);
     switch (new URL(request.url).pathname) {
-      case "/api/wamn_control/app/mine":
+      case "/wamn_control/app/mine":
         return Response.json([{ value: { default: choice, apps } }]);
-      case "/api/wamn_control/app/default": {
+      case "/wamn_control/app/default": {
         const body = await request.json();
         writes(request.method, body);
         return Response.json([{ request_id: body[0].request_id, value: {} }]);
@@ -42,9 +41,8 @@ function mount(apps: App[], choice: Choice | null, options: { host?: string; adm
   render(() => (
     <Landing
       page={page}
-      navigate={navigate}
       aud={CONTROL}
-      transport={createTransport({ baseUrl: "/api", fetch: fetcher })}
+      transport={createTransport({ baseUrl: "", fetch: fetcher })}
       orgAdmin={options.admin ?? false}
       signOut={signOut}
       openApp={openApp}
@@ -113,7 +111,7 @@ it("links to the org console for an org admin in the chooser", async () => {
 it("opens the landing page at the host root after sign-in and uses control.mine for the console link", async () => {
   const session = identity(false);
   const fetcher: typeof fetch = async (input, init) => {
-    if (String(input) === "/api/wamn_control/app/mine") {
+    if (String(input) === "/wamn_control/app/mine") {
       return Response.json([{ value: { default: null, apps: [] } }]);
     }
     return session.fetch(input, init);
@@ -122,6 +120,8 @@ it("opens the landing page at the host root after sign-in and uses control.mine 
   await signIn();
   const link = await screen.findByRole("link", { name: "Org console" });
   expect(link.getAttribute("href")).toBe(`/${CONTROL}`);
+  const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+  expect(link.dispatchEvent(click)).toBe(true);
   expect(window.location.pathname).toBe("/");
 });
 
@@ -134,7 +134,7 @@ it.each([
   const openApp = vi.fn();
   const session = identity(false);
   const fetcher: typeof fetch = async (input, init) => {
-    if (String(input) === "/api/wamn_control/app/mine") {
+    if (String(input) === "/wamn_control/app/mine") {
       return Response.json([{ value: { default: null, apps: [] } }]);
     }
     return session.fetch(input, init);
@@ -159,6 +159,6 @@ it("follows the return path on renewal before opening the landing page", async (
   vi.stubGlobal("fetch", session.fetch);
   render(() => <Shell title="WAMN" org="acme" openApp={openApp} />);
   await waitFor(() => expect(openApp).toHaveBeenCalledWith(path));
-  expect(session.state.calls).not.toContain("/api/wamn_control/app/mine");
+  expect(session.state.calls).not.toContain("/wamn_control/app/mine");
   expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
 });

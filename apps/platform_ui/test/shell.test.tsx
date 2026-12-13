@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Shell } from "../src/shell";
 // Load the lazy layout before the test starts waiting for its contents.
 import "../src/layout";
-import { CONTROL, identity, open } from "./fixtures";
+import { CONTROL, identity, open, signIn } from "./fixtures";
 
 describe("the control shell", () => {
   it.each(["screen", "error view"])("keeps the current %s when sign-out fails", async (view) => {
@@ -11,7 +11,7 @@ describe("the control shell", () => {
     const controlFails = view === "error view";
     const path = `/${CONTROL}${controlFails ? "" : "/org"}`;
     open(path, async (url, init) => {
-      if (controlFails && url === "/api/wamn_control/control/mine") return new Response(null, { status: 401 });
+      if (controlFails && url === "/wamn_control/control/mine") return new Response(null, { status: 401 });
       if (url === "/password/logout") return new Response(null, { status: 503 });
       return fetch(url, init);
     });
@@ -39,7 +39,7 @@ describe("the control shell", () => {
     render(() => <Shell title="WAMN" org="acme" />);
     expect(await screen.findByText("ACME")).toBeDefined();
     expect(await screen.findByRole("button", { name: "User menu" })).toBeDefined();
-    expect(screen.getByRole("link", { name: "Choose an audience" }).getAttribute("href")).toBe("/");
+    expect(screen.queryByRole("link")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Primary navigation" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Navigation" })).toBeNull();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
@@ -58,12 +58,23 @@ describe("the control shell", () => {
   it("refuses a control address that names another org", async () => {
     const { state, fetch } = identity(false);
     open("/urn:wamn:org:other/projects", fetch);
-    expect(await screen.findByRole("link", { name: "Choose an audience" })).toBeDefined();
-    expect(screen.getByRole("link", { name: "Choose an audience" }).getAttribute("href")).toBe("/");
+    expect((await screen.findByRole("link")).getAttribute("href")).toBe("/");
     {
       const observed = state.calls;
       expect(observed).toHaveProperty(["length"], 0);
     }
+  });
+
+  it.each(["", "/org"])("lets a member without an admin role sign out at the console path %s", async (path) => {
+    const session = identity(false, { org_admin: false, projects: [] });
+    open(`/${CONTROL}${path}`, session.fetch);
+    await signIn();
+    const signOut = await screen.findByRole("button", { name: "Sign out" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(signOut);
+    await screen.findByRole("button", { name: "Sign in" });
+    expect(session.state.signedIn).toBe(false);
   });
 
   it("shows a project-admin only the projects it administers", async () => {
@@ -83,7 +94,7 @@ describe("the control shell", () => {
   it("refuses the control audience of another org", async () => {
     const { state, fetch } = identity(false);
     open("/urn:wamn:org:other/org", fetch);
-    expect(await screen.findByRole("link", { name: "Choose an audience" })).toBeDefined();
+    expect((await screen.findByRole("link")).getAttribute("href")).toBe("/");
     {
       const observed = state.calls;
       expect(observed).toHaveProperty(["length"], 0);

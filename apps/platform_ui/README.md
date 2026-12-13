@@ -1,6 +1,6 @@
 # Platform UI
 
-This application owns the Solid 2 shell for the org console.
+This application owns the Solid 2 shell for the application landing page and the org console.
 [Execution](../../docs/architecture/execution.md) owns those rules.
 The application uses wfe components from the `web/wfe` submodule and the shared session and transport in `web/runtime`.
 The lint, test, and build scripts run `wfe:build` first. Only `tsc` uses the `wfe-source` export condition.
@@ -11,11 +11,15 @@ The shell core owns addresses, permission filtering, navigation, and query value
 Its tests cover the shell, Control screens, and control requests.
 
 Session renewal and the cookie transport retain one owner in `web/runtime`.
-After sign-in, the host root opens the only available app or the saved default.
+On an application host, `/` opens the only available app or the saved default after sign-in.
 When several apps are available, the chooser lets you open an app or save it as the default.
 When no apps are available, the root offers sign-out.
 If the org apex has no available app, the root links to available apps on environment hosts.
+The landing page uses only `app.mine`, `app.default`, and `control.mine`.
 The chooser and empty page give org administrators a link to the org console.
+The browser loads the console path in a new page request.
+Web redirects that request to `mgmt.<org>.<domain>` and keeps the path and query.
+Users sign in separately on the management host because each host has its own session cookie.
 
 DashboardShell and DashboardPanel frame dashboard screens.
 Unknown addresses and missing details show one standalone EntryPanel with a heading, one sentence, and a return link.
@@ -65,12 +69,14 @@ Sign-in, invitation, recovery, and reset use standalone wfe EntryPanel pages wit
 Theme and a main landmark wrap each default viewport panel. These pages contain no dashboard Frame.
 Identity forms use `@wfe/form` and FormView.
 
-The console reads `/config.json` and sends API requests to `/api`.
+On the management host, web redirects `/` to `/urn:wamn:org:<org>`.
+Users without an org or project admin role can sign out there.
+Both hosts serve the identity pages. After enrollment or password reset, the browser loads `/` from the current host.
+The UI reads the org from `/config.json` and calls `/wamn_control/...` directly on the current host.
 It signs in through `/password/session` with `aud=urn:wamn:org:<org>`.
 There is no environment chooser or discovery password check.
 Breadcrumbs appear on dashboard screens and use literal uppercase text, including record names.
 Identity screens omit breadcrumbs.
-An audience with no available screens shows a Choose an audience link to `/`.
 
 Each dashboard uses `Theme` from wfe with its unchanged light defaults.
 WFE owns the theme properties, styles, fonts, and licenses.
@@ -81,10 +87,9 @@ The type test keeps `strict` enabled and omits `exactOptionalPropertyTypes`, whi
 
 From the repository root, run `pnpm --filter @wamn/platform-ui lint`, `test`, or `build`.
 The build writes `apps/platform_ui/dist`.
-The page reads only the org from `/config.json` and signs in directly to that org.
 The platform UI is a platform asset with no `wamn.k` or package artifact.
 [Platform artifacts](../../docs/operations/building.md#platform-artifacts) describes the build.
-[Deployment](../../docs/operations/deployment.md#platform-ui-files) describes upload and routing for the org's control host.
+[Deployment](../../docs/operations/deployment.md#platform-ui-files) describes upload and routing for both hosts.
 
 If the OpenAPI document, types, and wfe build outputs already exist, run these commands from the repository root.
 

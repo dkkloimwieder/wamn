@@ -9,10 +9,6 @@ import type { Address } from "./address";
 import { EntryPage, NavigationLink } from "./page";
 import { errorMessage } from "./outcome";
 
-interface IdentityProps {
-  readonly address: Address;
-}
-
 function signInFailed(error: unknown): string {
   return `Sign in failed: ${errorMessage(error)}.`;
 }
@@ -76,14 +72,12 @@ export function SignInForm(props: {
 }
 
 /** Invitation and reset secrets stay in the fragment until a password POST. */
-function NewPassword(
-  props: IdentityProps & {
-    readonly id: string;
-    readonly missing: string | null;
-    readonly failed: string;
-    readonly submit: (email: string, password: string) => Promise<void>;
-  },
-): JSX.Element {
+function NewPassword(props: {
+  readonly id: string;
+  readonly missing: string | null;
+  readonly failed: string;
+  readonly submit: (email: string, password: string) => Promise<void>;
+}): JSX.Element {
   const defaults = { email: "", password: "", again: "" };
   const [values, setValues] = createSignal(defaults);
   const form = createForm({
@@ -99,7 +93,7 @@ function NewPassword(
     onSubmit: async (snapshot, context) => {
       try {
         await props.submit(snapshot.email, snapshot.password);
-        if (!context.signal.aborted) props.address.navigate("/", true);
+        if (!context.signal.aborted) location.replace("/");
         return { ok: true };
       } catch (error) {
         return { ok: false, errors: { form: `${props.failed}: ${errorMessage(error)}.` } };
@@ -131,12 +125,11 @@ function NewPassword(
   );
 }
 
-function AcceptInvitation(props: IdentityProps): JSX.Element {
+function AcceptInvitation(): JSX.Element {
   const code = window.location.hash.slice(1);
   const split = code.indexOf(":");
   return (
     <NewPassword
-      {...props}
       id="invite"
       missing={split > 0 ? null : "This address holds no invitation code. Open the link in the invitation mail."}
       failed="Sign up failed"
@@ -145,11 +138,10 @@ function AcceptInvitation(props: IdentityProps): JSX.Element {
   );
 }
 
-function ResetPassword(props: IdentityProps): JSX.Element {
+function ResetPassword(): JSX.Element {
   const secret = window.location.hash.slice(1);
   return (
     <NewPassword
-      {...props}
       id="reset"
       missing={secret === "" ? "This address holds no reset code. Open the link in the reset mail." : null}
       failed="Reset failed"
@@ -158,7 +150,7 @@ function ResetPassword(props: IdentityProps): JSX.Element {
   );
 }
 
-function RecoverPassword(props: IdentityProps): JSX.Element {
+function RecoverPassword(): JSX.Element {
   const defaults = { email: "" };
   const [values, setValues] = createSignal(defaults);
   const form = createForm({
@@ -192,20 +184,18 @@ function RecoverPassword(props: IdentityProps): JSX.Element {
       <Show when={form.phase === "success"}>
         <p>If this address has an account, a mail with a reset link is on its way.</p>
       </Show>
-      <NavigationLink href="/" navigate={props.address.navigate}>
-        Sign in
-      </NavigationLink>
+      <NavigationLink href="/">Sign in</NavigationLink>
     </EntryPage>
   );
 }
 
-const pages = new Map<string, Component<IdentityProps>>([
+const pages = new Map<string, Component>([
   ["/invite", AcceptInvitation],
   ["/recover", RecoverPassword],
   ["/reset", ResetPassword],
 ]);
 
 /** The identity pages own their address table. */
-export function identityPage(pathname: string): Component<IdentityProps> | undefined {
+export function identityPage(pathname: string): Component | undefined {
   return pages.get(pathname.replace(/\/$/, ""));
 }

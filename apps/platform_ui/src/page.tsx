@@ -98,7 +98,7 @@ export function NotFound(props: { home?: string }): JSX.Element {
     <EntryPage title="No page here">
       <p>This address names no page.</p>
       <a style={{ color: "var(--ui-accent)" }} href={props.home ?? "/"}>
-        {props.home ? "Go to audience home" : "Choose an audience"}
+        {props.home ? "Go to audience home" : "Go home"}
       </a>
     </EntryPage>
   );

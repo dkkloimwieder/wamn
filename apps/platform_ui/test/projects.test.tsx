@@ -118,8 +118,8 @@ describe("Projects and Project", () => {
       const observed = session.state.calls;
       expect(observed).toHaveProperty(["length"], 3);
       expect(observed).toHaveProperty(["0"], "/password/renew");
-      expect(observed).toHaveProperty(["1"], "/api/wamn_control/control/mine");
-      expect(observed).toHaveProperty(["2"], "/api/wamn_control/control/mine");
+      expect(observed).toHaveProperty(["1"], "/wamn_control/control/mine");
+      expect(observed).toHaveProperty(["2"], "/wamn_control/control/mine");
     }
     expect(session.state.queries[1]).toEqual({});
     {
@@ -132,7 +132,7 @@ describe("Projects and Project", () => {
   it("lands Control on its splash and reads control.mine once", async () => {
     const session = identity(true);
     const fetch: typeof globalThis.fetch = async (url, init) =>
-      String(url).startsWith("/api/wamn_control/project/list")
+      String(url).startsWith("/wamn_control/project/list")
         ? new Response(JSON.stringify([{ value: { projects: [{ name: "widgets", active: true }] } }]))
         : session.fetch(url, init);
     window.history.pushState({}, "", `/${CONTROL}`);
@@ -156,7 +156,7 @@ describe("Projects and Project", () => {
     const writes: unknown[] = [];
     const session = identity(true);
     const fetch: typeof globalThis.fetch = async (url, init) => {
-      if (!String(url).includes("/api/wamn_control/project/")) return session.fetch(url, init);
+      if (!String(url).includes("/wamn_control/project/")) return session.fetch(url, init);
       if (String(url).endsWith("/project/create")) {
         const body = JSON.parse(String(init?.body));
         writes.push(body);
@@ -214,7 +214,7 @@ describe("Projects and Project", () => {
       const observed = session.state.calls;
       expect(observed).toHaveProperty(["length"], 2);
       expect(observed).toHaveProperty(["0"], "/password/renew");
-      expect(observed).toHaveProperty(["1"], "/api/wamn_control/control/mine");
+      expect(observed).toHaveProperty(["1"], "/wamn_control/control/mine");
     }
   });
 
@@ -271,8 +271,8 @@ describe("Projects and Project", () => {
     {
       const observed = calls.sort();
       expect(observed).toHaveProperty(["length"], 2);
-      expect(observed).toHaveProperty(["0"], "/api/wamn_control/member/list");
-      expect(observed).toHaveProperty(["1"], "/api/wamn_control/project/list");
+      expect(observed).toHaveProperty(["0"], "/wamn_control/member/list");
+      expect(observed).toHaveProperty(["1"], "/wamn_control/project/list");
     }
     fireEvent.click(within(members).getByRole("link", { name: "Alex" }));
     await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/members/${principalId}`));
@@ -436,11 +436,11 @@ describe("Project member", () => {
     {
       const observed = writes;
       expect(observed).toHaveProperty(["length"], 2);
-      expect(observed).toHaveProperty(["0", "path"], "/api/wamn_control/member/revoke");
+      expect(observed).toHaveProperty(["0", "path"], "/wamn_control/member/revoke");
       expect(observed).toHaveProperty(["0", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["0", "value", "env"], "dev");
       expect(observed).toHaveProperty(["0", "value", "principal_id"], principalId);
-      expect(observed).toHaveProperty(["1", "path"], "/api/wamn_control/member/grant");
+      expect(observed).toHaveProperty(["1", "path"], "/wamn_control/member/grant");
       expect(observed).toHaveProperty(["1", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["1", "value", "env"], "dev");
       expect(observed).toHaveProperty(["1", "value", "principal_id"], principalId);
@@ -449,7 +449,7 @@ describe("Project member", () => {
       const observed = session.state.calls;
       expect(observed).toHaveProperty(["length"], 2);
       expect(observed).toHaveProperty(["0"], "/password/renew");
-      expect(observed).toHaveProperty(["1"], "/api/wamn_control/control/mine");
+      expect(observed).toHaveProperty(["1"], "/wamn_control/control/mine");
     }
   });
 });
@@ -494,7 +494,7 @@ describe("project state action", () => {
         expect(observed).toHaveProperty(["length"], 1);
         expect(observed).toHaveProperty(
           ["0"],
-          initial === "active" ? "/api/wamn_control/project/deactivate" : "/api/wamn_control/project/activate",
+          initial === "active" ? "/wamn_control/project/deactivate" : "/wamn_control/project/activate",
         );
       }
     },

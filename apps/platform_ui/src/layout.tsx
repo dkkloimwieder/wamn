@@ -4,7 +4,7 @@ import { Breadcrumbs, DropdownMenu, Theme } from "@wfe/components";
 import { ControlNavigation } from "./control-navigation";
 import type { Transport } from "@wamn/web-runtime";
 import { defineShell, ShellView } from "@wfe/shell";
-import { MissingPage, NavigationLink, Page } from "./page";
+import { EntryPage, MissingPage, NavigationLink, Page } from "./page";
 import { matchPath, queryValues, type Address } from "./address";
 import type { ScreenProps, ShellSection } from "./shell";
 
@@ -21,6 +21,17 @@ export default function Layout(props: {
   signOutError?: string;
   routes: readonly ShellSection[];
 }): JSX.Element {
+  const mine = props.controlMine;
+  if (!mine)
+    return (
+      <EntryPage title="Org console">
+        <p>You need an org or project admin role to use this console.</p>
+        <Show when={props.signOutError}>{(text) => <p role="alert">{text()}</p>}</Show>
+        <button type="button" onClick={() => void props.signOut()}>
+          Sign out
+        </button>
+      </EntryPage>
+    );
   const root = () => `/${props.aud}`;
   const base = () => `${root()}/`;
   const path = () => props.address.url().pathname.slice(base().length);
@@ -50,21 +61,13 @@ export default function Layout(props: {
   );
   function Destination(): JSX.Element {
     const current = selected();
-    if (!current)
-      return (
-        <Page title="No screens available">
-          <p>This audience has no available screens.</p>
-          <NavigationLink href="/" navigate={props.address.navigate}>
-            Choose an audience
-          </NavigationLink>
-        </Page>
-      );
+    if (!current) return <Page title="No screens available" />;
     const { route, params } = current;
     return (
       <route.component
         transport={props.transport}
         holds={(operation, project) => props.holds(operation, project ?? params.project)}
-        controlMine={props.controlMine}
+        controlMine={mine}
         params={params}
         search={queryValues(props.address.url().searchParams)}
         open={(path) => props.address.navigate(`${base()}${path}`)}
@@ -171,12 +174,12 @@ export default function Layout(props: {
             </>
           }
           navigation={
-            props.sections.length && props.controlMine
+            props.sections.length
               ? (navigation) => (
                   <ControlNavigation
                     org={props.title}
                     aud={props.aud}
-                    mine={props.controlMine!}
+                    mine={mine}
                     holds={props.holds}
                     params={selected()?.params ?? {}}
                     address={props.address}

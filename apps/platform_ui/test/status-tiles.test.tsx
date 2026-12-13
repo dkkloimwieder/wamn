@@ -89,7 +89,7 @@ describe("Control splash", () => {
         ["gadgets", ["dev"]],
       ]);
       const transport = createTransport({
-        baseUrl: "/api",
+        baseUrl: "",
         fetch: async (url) => {
           const address = new URL(String(url), "http://localhost");
           const path = address.pathname;
@@ -168,7 +168,7 @@ describe("Control splash", () => {
       }
       expect(calls.filter((call) => call.includes("/env/status:")).sort()).toEqual(
         [...envs]
-          .flatMap(([project, names]) => names.map((name) => `/api/wamn_control/env/status:${project}/${name}`))
+          .flatMap(([project, names]) => names.map((name) => `/wamn_control/env/status:${project}/${name}`))
           .sort(),
       );
       expect(calls.filter((call) => call.includes("/project/list:"))).toHaveLength(orgAdmin ? 1 : 0);

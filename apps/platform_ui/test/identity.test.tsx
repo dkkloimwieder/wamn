@@ -23,9 +23,10 @@ describe("identity pages", () => {
     input(screen.getByLabelText("Password"), "a long password string");
     input(screen.getByLabelText("Password again"), "a long password string");
     flush();
+    const replace = vi.fn();
+    vi.stubGlobal("location", { replace });
     fireEvent.click(screen.getByText("Set password"));
-    expect(await screen.findByRole("button", { name: "Sign in" })).toBeDefined();
-    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/"));
     {
       const observed = seen;
       expect(observed).toHaveProperty(["length"], 1);
@@ -73,9 +74,10 @@ describe("identity pages", () => {
     input(screen.getByLabelText("Password"), "a long password string");
     input(screen.getByLabelText("Password again"), "a long password string");
     flush();
+    const replace = vi.fn();
+    vi.stubGlobal("location", { replace });
     fireEvent.click(screen.getByText("Set password"));
-    expect(await screen.findByRole("button", { name: "Sign in" })).toBeDefined();
-    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/"));
     {
       const observed = seen;
       expect(observed).toHaveProperty(["length"], 1);
@@ -155,10 +157,13 @@ describe("identity refusals", () => {
     window.history.pushState({}, "", "/recover");
     window.dispatchEvent(new PopStateEvent("popstate"));
     await screen.findByText("Send reset link");
+    const replace = vi.fn();
+    vi.stubGlobal("location", { ...window.location, replace });
     finish(new Response(null, { status: 204 }));
     await Promise.resolve();
     await Promise.resolve();
     flush();
+    expect(replace).not.toHaveBeenCalled();
     expect(window.location.pathname).toBe("/recover");
   });
 });

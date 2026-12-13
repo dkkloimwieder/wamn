@@ -172,7 +172,7 @@ describe("Users decisions", () => {
         expect(observed).toHaveProperty(["length"], 1);
         expect(observed).toHaveProperty(
           ["0"],
-          `/api/wamn_control/${action.includes("org admin") ? "org_admin" : "user"}/${action.split(" ")[0]!.toLowerCase()}`,
+          `/wamn_control/${action.includes("org admin") ? "org_admin" : "user"}/${action.split(" ")[0]!.toLowerCase()}`,
         );
       }
     },
@@ -263,7 +263,7 @@ describe("User decisions", () => {
     const beforeGrant = reads.length;
     fireEvent.click(grant);
     fireEvent.keyDown(await screen.findByRole("button", { name: "Project" }), { key: "Enter" });
-    expect(reads.slice(beforeGrant)).toEqual([`/api${user.access.route.template}`]);
+    expect(reads.slice(beforeGrant)).toEqual([user.access.route.template]);
     fireEvent.keyDown(await screen.findByRole("option", { name: project }), { key: "Enter" });
     flush();
     fireEvent.keyDown(screen.getByRole("button", { name: "Environment" }), { key: "Enter" });
@@ -345,7 +345,7 @@ describe("User decisions", () => {
     expect(row.getByRole("cell", { name: invitedUser.email })).toBeTruthy();
     expect(row.getByTitle(principalId)).toBeTruthy();
     expect(row.getAllByRole("img", { name: "No" })).toHaveLength(2);
-    expect(calls.slice(before)).toEqual([`/api${user.access.route.template}`]);
+    expect(calls.slice(before)).toEqual([user.access.route.template]);
     fireEvent.click(within(table).getByRole("link", { name: "widgets" }));
     await screen.findByRole("table", { name: "Memberships" });
     fireEvent.click(screen.getByRole("button", { name: "Grant membership" }));
@@ -373,17 +373,17 @@ describe("User decisions", () => {
     {
       const observed = writes;
       expect(observed).toHaveProperty(["length"], 4);
-      expect(observed).toHaveProperty(["0", "path"], "/api/wamn_control/member/grant");
+      expect(observed).toHaveProperty(["0", "path"], "/wamn_control/member/grant");
       expect(observed).toHaveProperty(["0", "value", "principal_id"], principalId);
       expect(observed).toHaveProperty(["0", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["0", "value", "env"], "dev");
-      expect(observed).toHaveProperty(["1", "path"], "/api/wamn_control/project_admin/grant");
+      expect(observed).toHaveProperty(["1", "path"], "/wamn_control/project_admin/grant");
       expect(observed).toHaveProperty(["1", "value", "principal_id"], principalId);
       expect(observed).toHaveProperty(["1", "value", "project"], "widgets");
-      expect(observed).toHaveProperty(["2", "path"], "/api/wamn_control/project_admin/revoke");
+      expect(observed).toHaveProperty(["2", "path"], "/wamn_control/project_admin/revoke");
       expect(observed).toHaveProperty(["2", "value", "principal_id"], principalId);
       expect(observed).toHaveProperty(["2", "value", "project"], "widgets");
-      expect(observed).toHaveProperty(["3", "path"], "/api/wamn_control/member/revoke");
+      expect(observed).toHaveProperty(["3", "path"], "/wamn_control/member/revoke");
       expect(observed).toHaveProperty(["3", "value", "principal_id"], principalId);
       expect(observed).toHaveProperty(["3", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["3", "value", "env"], "dev");

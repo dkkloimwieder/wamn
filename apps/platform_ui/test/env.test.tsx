@@ -232,7 +232,7 @@ describe("Environment", () => {
         const observed = session.state.calls;
         expect(observed).toHaveProperty(["length"], 2);
         expect(observed).toHaveProperty(["0"], "/password/renew");
-        expect(observed).toHaveProperty(["1"], "/api/wamn_control/control/mine");
+        expect(observed).toHaveProperty(["1"], "/wamn_control/control/mine");
       }
     },
   );
@@ -564,7 +564,7 @@ describe("environment operation controls", () => {
         }
         await waitFor(() => expect(screen.getByRole("status").textContent).toContain(data.statuses.at(-1)!.state!));
         const write = data.writes[0]!;
-        expect(write.route).toBe(`/api${path}`);
+        expect(write.route).toBe(path);
         expect(Object.keys(write.body[0]!).sort()).toEqual(Object.keys(properties).sort());
         expect(write.body[0]!.request_id).toBeTruthy();
         const expectedValues: Record<string, unknown> = {
