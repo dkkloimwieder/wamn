@@ -1375,13 +1375,17 @@ Runtime privileges remain the database's responsibility.
 
 ## Event capture
 
-The project publication lists the captured tables from the installed package manifests.
-After each package install, WAMN compares the actual publication with those manifests and repairs any difference.
-The package that owns a model can set `cdc = "excluded"` to omit its table.
-The publication also omits record-history tables and internal relations.
+The project publication starts with an empty table list.
+The owning package sets capture when it declares a model. It can set `cdc = "excluded"` to omit the table.
+WAMN refuses a later change before it runs any package migration.
+The publication omits record history, internal relations, platform tables and TRUNCATE operations.
 A Data change workflow cannot use a model that its source package excludes.
-Project apply and refresh reuse the table list recorded for the current database instance.
-When no captured tables remain, WAMN removes the reader, the publication, and the replication slot.
+
+Each package commits its relation maps and reader grants with its installed digest.
+WAMN updates the publication once for all committed packages, even if a later package fails.
+Each published table needs a replica identity for UPDATE and DELETE.
+Removing a model or package leaves its published table in capture until a migration drops the table.
+Project apply and refresh reuse the recorded table list. An empty list keeps the publication, position and reader.
 
 ## Model versions
 

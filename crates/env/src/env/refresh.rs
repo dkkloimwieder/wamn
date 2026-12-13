@@ -180,7 +180,7 @@ pub(super) async fn configure_broker(
     org: &OrgId,
     env: &EnvName,
 ) -> anyhow::Result<()> {
-    let count = env_sql_effects::project_count(lock, org, env).await?;
+    let count = env_sql_effects::project_count(lock, org, env, true).await?;
     broker::configure(platform, org, env, count).await
 }
 
@@ -395,8 +395,7 @@ async fn apply_project<'a>(
     )?;
     values["cdcReader"]["pause"] = paused.into();
     release.require_current_runs_finished(None).await?;
-    super::release::reconcile_publication(platform, lock, triple, instance, connection, &applied)
-        .await?;
+    super::release::reconcile_publication(platform, triple, instance, connection, &applied).await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
@@ -426,17 +425,29 @@ async fn apply_project<'a>(
             )
             .await?;
             let tables = applied.tables.as_deref().unwrap_or_default();
-            super::release::prepare_capture(
-                platform,
-                triple,
+            let publication = wamn_registry::name::cdc_object_name(
+                &triple.org,
+                &triple.project,
+                &triple.env,
                 instance,
-                connection,
-                &applied.schemas,
-                tables,
-            )
-            .await?;
+            );
+            env_sql_effects::wait_publication(&owner, &publication, tables).await?;
+            if env_sql_effects::capture_registration(lock, triple)
+                .await?
+                .is_none()
+            {
+                platform.prepare_database(&capture).await?;
+                crate::capture_sql::apply_cdc_sql(
+                    &owner,
+                    &capture.to_json()?,
+                    &applied.schemas,
+                    &publication,
+                    &connection.database,
+                )
+                .await?;
+            }
             resources::ensure_stream(platform, triple).await?;
-            if !tables.is_empty() && !paused {
+            if !paused {
                 platform.cluster.wait_reader_ready(triple).await?;
             }
             if let Some((document, _)) = configure {

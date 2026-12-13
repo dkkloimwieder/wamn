@@ -1016,7 +1016,7 @@ async fn recovery_account_cannot_sign_for_another_project_or_env() -> Result<()>
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn revocation_disconnects_the_project_and_preserves_its_sibling_and_account() -> Result<()> {
+async fn deactivation_keeps_only_the_registered_reader_and_unrelated_users() -> Result<()> {
     let platform = platform().await?;
     register_projects(&platform).await?;
     let (account, _) = platform.publish("dev", Some(2)).await?;
@@ -1038,6 +1038,7 @@ async fn revocation_disconnects_the_project_and_preserves_its_sibling_and_accoun
             .await
     };
     let (claims, creds) = project_creds("billing").await?;
+    let (reader, reader_creds) = project_creds("billing").await?;
     let (_, sibling) = project_creds("inventory").await?;
     let sibling_connection = platform.connect(&sibling).await?;
     let mut messages = subscribed(&sibling_connection, SUBJECT).await?;
@@ -1058,8 +1059,14 @@ async fn revocation_disconnects_the_project_and_preserves_its_sibling_and_accoun
     let mut admin = platform.system.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
-    sqlx::query("UPDATE registry.project_env SET active = false WHERE org = $1 AND env = 'dev' AND project = 'billing'")
-        .bind(ORG).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE registry.project_env SET active = false, applied=jsonb_build_object('nats_public_key', $2::text)
+         WHERE org = $1 AND env = 'dev' AND project = 'billing'",
+    )
+    .bind(ORG)
+    .bind(reader["sub"].as_str().context("reader subject")?)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     let (retained, revision) = platform.publish("dev", None).await?;
     assert_eq!(retained, account);
@@ -1074,6 +1081,14 @@ async fn revocation_disconnects_the_project_and_preserves_its_sibling_and_accoun
         platform.connect(&creds).await.is_err(),
         "a revoked key reconnected"
     );
+    platform.connect(&reader_creds).await?.flush().await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    sqlx::query("UPDATE registry.project_env SET applied=NULL WHERE org=$1 AND env='dev' AND project='billing'")
+        .bind(ORG).execute(&mut *tx).await?;
+    tx.commit().await?;
+    platform.publish("dev", Some(1)).await?;
+    assert!(platform.connect(&reader_creds).await.is_err());
     let sibling = platform.connect(&sibling).await?;
     sibling.publish(SUBJECT, "still active".into()).await?;
     assert_eq!(next_payload(&mut messages).await?, b"still active");

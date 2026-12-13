@@ -14,7 +14,7 @@ use common::host::{FIXTURE, FIXTURE_PACKAGE, Forward, app_get, control, fixture,
 use common::request::{delete_host, until, wait_host_restarted, wamn};
 use common::{
     App, Env, Org, PLATFORM, Routes, active_project_cluster, observe_project_cluster,
-    prepare_caller, probe_image, probe_template, run, run_job, secret_key,
+    probe_image, probe_template, run, run_job, secret_key,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::try_join_all;
@@ -48,7 +48,7 @@ common::journey! {
     async fn package_capture_and_recovery_follow_published_changes() -> anyhow::Result<()> {
         let filtered = rollback_source("WAMN_CAPTURE_FILTERED_SOURCE")?;
         let disabled = rollback_source("WAMN_CAPTURE_DISABLED_SOURCE")?;
-        let app = App::prepare(&fixture(), FIXTURE).await?;
+        let app = App::prepare(&filtered, FIXTURE).await?;
         let env = &app.env;
         let triple = &env.triple;
         let mut system = env.org.cluster.observe_system().await?;
@@ -56,7 +56,6 @@ common::journey! {
             .await?.context("active project instance")?;
         let capture = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
 
-        apply_capture_fixture(env, &filtered).await?;
         // Simulate the membership lost when PostgreSQL drops and recreates a table.
         let quoted = postgres_protocol::escape::escape_identifier(&capture);
         common::inject_project_fault(env, &format!("ALTER PUBLICATION {quoted} DROP TABLE inventory.widget")).await?;
@@ -142,12 +141,12 @@ common::journey! {
         let mut close = env.org.command().await?;
         close.args(["close-capture-gap", "--project", triple.project.as_str(), "--env"]).arg(&env.file);
         run(close).await?;
-        apply_capture_fixture(env, &disabled).await?;
-        assert!(deployments.get_opt(&reader).await?.is_none());
+        assert!(apply_capture_fixture(env, &disabled).await.is_err());
+        assert!(deployments.get_opt(&reader).await?.is_some());
         let mut project = env.observe().await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1)")
             .bind(&capture).fetch_one(&mut project.connection).await?;
-        assert!(!exists);
+        assert!(exists);
         Ok(())
     }
 }
@@ -571,7 +570,7 @@ fn workload_ready(workload: &DynamicObject) -> bool {
 }
 
 common::journey! {
-    async fn plain_delete_keeps_data_and_apply_creates_a_new_cluster() -> anyhow::Result<()> {
+    async fn plain_delete_keeps_capture_and_apply_reuses_the_cluster() -> anyhow::Result<()> {
         let app = App::prepare(&fixture(), FIXTURE).await.context("prepare the fixture")?;
         let env = &app.env;
         let platform = &env.org.cluster;
@@ -618,6 +617,9 @@ common::journey! {
         )
         .await?;
 
+        let reader = name::cdc_reader_name(&env.triple.org, &env.triple.project, &env.triple.env);
+        let readers = Api::<Deployment>::namespaced(platform.client.clone(), namespace);
+        let reader_uid = readers.get_metadata(&reader).await?.metadata.uid.context("reader UID")?;
         plain_delete(env).await?;
         let routes = &app.routes;
         let create = format!("{}/widget/create", routes.endpoint);
@@ -651,6 +653,15 @@ common::journey! {
                 );
             }
             let mut database = observe_project_cluster(platform, namespace, &kept).await?;
+            let retained_reader = readers.get(&reader).await?;
+            ensure!(retained_reader.metadata.uid.as_ref() == Some(&reader_uid)
+                && retained_reader.status.and_then(|status| status.ready_replicas) == Some(1),
+                "plain delete must retain the ready reader");
+            let streaming: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_replication_slots s JOIN pg_publication p ON p.pubname=s.slot_name
+                 WHERE s.database=current_database() AND s.active AND s.confirmed_flush_lsn IS NOT NULL)"
+            ).fetch_one(&mut database.connection).await?;
+            ensure!(streaming, "retained reader lost its publication or position");
             let code: String =
                 sqlx::query_scalar("SELECT code::text FROM inventory.widget WHERE id = $1::uuid")
                     .bind(&widget)
@@ -676,20 +687,20 @@ common::journey! {
         env.apply().await.context("apply the same environment file again")?;
         let after_apply = async {
             let active = active_project_cluster(platform, &env.triple).await?;
-            ensure!(active != kept, "apply reused retained Cluster {kept}");
+            ensure!(active == kept, "apply replaced the retained Cluster");
             wait_cluster_ready(&clusters, &active).await?;
             require_present(&clusters, &kept).await
         };
         within(
             OBSERVE_DEADLINE,
-            "observe the new and retained Clusters",
+            "observe the reactivated Cluster",
             after_apply,
         )
         .await?;
 
         env.deploy(&fixture(), FIXTURE)
             .await
-            .context("redeploy the fixture in the new project")?;
+            .context("redeploy the fixture in the reactivated project")?;
         let org = &env.org;
         run(platform.env_create_command(&env.file))
             .await
@@ -725,15 +736,16 @@ common::journey! {
             triple.env,
             triple.project
         );
-        let (_, bearer) = prepare_caller(
+        // The retained database already contains the fixture role and grants.
+        let (_, bearer) = common::request::caller(
             org,
             triple,
             &env.file,
-            &fixture(),
-            &env.app_api_url(FIXTURE)?,
+            "reactivated",
+            "Reactivated fixture writer",
         )
         .await
-        .context("authorize a fixture writer in the new project")?;
+        .context("authorize a fixture writer in the reactivated project")?;
         let routes = Routes {
             endpoint: app.routes.endpoint.clone(),
             host: app.routes.host.clone(),

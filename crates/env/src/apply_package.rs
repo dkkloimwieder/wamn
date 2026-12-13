@@ -169,6 +169,18 @@ async fn apply(
     wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;
     let mut tx = migration::begin(client).await?;
     entity_maps::reconcile_entity_maps(&mut tx, &schemas, &plan, &package.manifest).await?;
+    for schema in &schemas {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(
+            crate::capture_sql::grant_replication_access_sql(
+                &catalog_database,
+                wamn_role::CDC_LOGIN,
+                schema,
+            ),
+        ))
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("grant CDC access to {schema}"))?;
+    }
     package_version::record_package_schema(&mut tx, &plan.coordinate, artifact_digest).await?;
     if applied.is_none() {
         operation_grants::ensure_admin_role(&mut tx, project_env_key).await?;

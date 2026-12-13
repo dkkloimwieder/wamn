@@ -73,3 +73,66 @@ async fn package_apply_refuses_excluding_an_enabled_data_change_source() -> anyh
     assert!(refusal.to_string().contains(&format!("{package}/{model}")));
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn publication_requires_a_usable_replica_identity() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let mut db = wamn_postgres::connect(postgres.admin_url()).await?;
+    let tables = [wamn_package::package_schema::PublicationTable {
+        schema: "public".parse()?,
+        name: "item".parse()?,
+    }];
+    sqlx::raw_sql(
+        "CREATE TABLE item (id integer PRIMARY KEY); ALTER TABLE item REPLICA IDENTITY NOTHING",
+    )
+    .execute(&mut db)
+    .await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
+    sqlx::query("ALTER TABLE item REPLICA IDENTITY DEFAULT")
+        .execute(&mut db)
+        .await?;
+    require_replica_identity(&mut db, &tables).await?;
+    sqlx::raw_sql(
+        "ALTER TABLE item DROP CONSTRAINT item_pkey; CREATE UNIQUE INDEX item_id ON item(id)",
+    )
+    .execute(&mut db)
+    .await?;
+    assert!(require_replica_identity(&mut db, &tables).await.is_err());
+    sqlx::query("ALTER TABLE item REPLICA IDENTITY USING INDEX item_id")
+        .execute(&mut db)
+        .await?;
+    require_replica_identity(&mut db, &tables).await?;
+    sqlx::query("ALTER TABLE item REPLICA IDENTITY FULL")
+        .execute(&mut db)
+        .await?;
+    require_replica_identity(&mut db, &tables).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker"]
+async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> anyhow::Result<()> {
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let url = postgres.admin_url();
+    let mut db = wamn_postgres::connect(url).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE item (id integer PRIMARY KEY);
+        CREATE PUBLICATION changes FOR TABLE ONLY item WITH (publish='insert,update,delete')",
+    )
+    .execute(&mut db)
+    .await?;
+    let previous = [wamn_package::package_schema::PublicationTable {
+        schema: "public".parse()?,
+        name: "item".parse()?,
+    }];
+    let mut tables = Vec::new();
+    retain_published_tables(url, "changes", &previous, &mut tables).await?;
+    assert_eq!(tables, previous);
+    sqlx::query("DROP TABLE item").execute(&mut db).await?;
+    let mut empty = Vec::new();
+    retain_published_tables(url, "changes", &tables, &mut empty).await?;
+    assert!(empty.is_empty());
+    assert!(cdc_in_place(&mut db, "changes", &empty).await?);
+    Ok(())
+}

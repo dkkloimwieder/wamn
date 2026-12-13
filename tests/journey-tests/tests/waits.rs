@@ -259,14 +259,12 @@ impl Watches {
             self.certificates.check(&cert, returned, fresh, ready)?;
         }
 
+        let reader_name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+        let reader = self.deployments.get(&reader_name).await?;
+        self.deployments
+            .check(&reader, returned, fresh, deployment_available)?;
         if !fresh {
-            let reader_name = name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
-            let reader = self.deployments.get(&reader_name).await?;
-            let deploying = stage == Stage::Deploy;
-            // The readiness probe reports when the replication session opens.
-            self.deployments
-                .check(&reader, returned, deploying, deployment_available)?;
-            self.check_workloads(returned, deploying).await?;
+            self.check_workloads(returned, stage == Stage::Deploy).await?;
         }
         Ok(())
     }

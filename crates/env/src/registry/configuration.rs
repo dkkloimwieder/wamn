@@ -566,7 +566,7 @@ mod tests {
         transaction.commit().await?;
         assert_eq!(
             read_applied(&mut observer, &triple).await?,
-            Some((instance, settings))
+            Some((instance.clone(), settings.clone()))
         );
         let mut transaction = provisioning_transaction(&mut client).await?;
         crate::env_registry::record_project_env(
@@ -579,7 +579,10 @@ mod tests {
         )
         .await?;
         transaction.commit().await?;
-        assert!(read_applied(&mut observer, &triple).await?.is_none());
+        assert_eq!(
+            read_applied(&mut observer, &triple).await?,
+            Some((instance, settings))
+        );
         Ok(())
     }
 }

@@ -24,6 +24,27 @@ common::journey! {
     async fn a_failed_overlay_leaves_the_installed_base_publication() -> anyhow::Result<()> {
         let overlay = "platform-fixture-overlay";
         let env = Org::create().await?.apply(overlay).await?;
+        let triple = &env.triple;
+        let mut system = env.org.cluster.observe_system().await?;
+        let instance = wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
+            .await?.context("active project instance")?;
+        let capture = wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+        let readers = kube::Api::<k8s_openapi::api::apps::v1::Deployment>::namespaced(
+            env.org.cluster.client.clone(), &env.namespace());
+        let reader = wamn_registry::name::cdc_reader_name(&triple.org, &triple.project, &triple.env);
+        let ready_reader = async || -> anyhow::Result<String> {
+            let deployment = readers.get(&reader).await?;
+            ensure!(deployment.status.and_then(|s| s.ready_replicas) == Some(1), "capture reader is not ready");
+            deployment.metadata.uid.context("reader UID")
+        };
+        let uid = ready_reader().await?;
+        let mut empty = env.observe().await?;
+        ensure!(publication_tables(&env, &mut empty.connection).await?.is_empty(), "new project published tables");
+        let (oid, pid, position): (i64, i32, String) = sqlx::query_as(
+            "SELECT p.oid::bigint, s.active_pid, s.confirmed_flush_lsn::text
+             FROM pg_publication p JOIN pg_replication_slots s ON s.slot_name=p.pubname
+             WHERE p.pubname=$1 AND NOT p.puballtables AND NOT p.pubtruncate AND s.active"
+        ).bind(&capture).fetch_one(&mut empty.connection).await?;
         common::inject_project_fault(&env,
             "CREATE FUNCTION public.refuse_overlay() RETURNS event_trigger LANGUAGE plpgsql
               AS $$ BEGIN IF strpos(current_query(), 'ADD COLUMN overlay_note') > 0 THEN
@@ -31,10 +52,18 @@ common::journey! {
              CREATE EVENT TRIGGER refuse_overlay ON ddl_command_start
               WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION public.refuse_overlay()"
         ).await?;
+        drop(empty);
         let result = env.deploy(&common::request::fixture("platform_fixture_overlay"), overlay).await;
         ensure!(result.is_err(), "the fault must stop the overlay migration");
 
         let mut project = env.observe().await?;
+        ensure!(ready_reader().await? == uid, "failed deploy replaced the reader");
+        let continued: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_publication p JOIN pg_replication_slots s ON s.slot_name=p.pubname
+             WHERE p.pubname=$1 AND p.oid::bigint=$2 AND s.active_pid=$3
+             AND s.confirmed_flush_lsn >= $4::text::pg_lsn)"
+        ).bind(&capture).bind(oid).bind(pid).bind(&position).fetch_one(&mut project.connection).await?;
+        ensure!(continued, "first captured package lost the original publication or replication session");
         let base = installed_digest(&mut project.connection).await?;
         let overlay_installed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM catalog.package WHERE package_id = $1)",

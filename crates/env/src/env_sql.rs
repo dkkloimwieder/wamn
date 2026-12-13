@@ -40,5 +40,5 @@ pub fn close_capture_gap_sql() -> &'static str {
 }
 
 /// Read the instance suffix and drain bound before project deactivation.
-pub const PROJECT_ENV_DEACTIVATE_INPUTS: &str = "SELECT instance_suffix, drain_bound_seconds FROM registry.project_env p JOIN registry.env USING (org,env) \
-              WHERE org = $1 AND project = $2 AND env = $3 AND p.active";
+pub const PROJECT_ENV_DEACTIVATE_INPUTS: &str = "SELECT instance_suffix, drain_bound_seconds, p.active FROM registry.project_env p JOIN registry.env USING (org,env) \
+              WHERE org = $1 AND project = $2 AND env = $3 AND (p.active OR ($4 AND p.applied IS NOT NULL))";

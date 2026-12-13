@@ -14,7 +14,7 @@ GRANT EXECUTE ON FUNCTION identity.is_project_admin(uuid,text,text),
 
 GRANT SELECT (id, type, subject, display_name, active, email) ON identity.principal TO wamn_identity_issuer;
 GRANT SELECT (principal_id, org, project, env) ON identity.project_env_membership TO wamn_identity_issuer;
-GRANT SELECT (org, env, project, instance_suffix, active) ON registry.project_env TO wamn_identity_issuer;
+GRANT SELECT (org, env, project, instance_suffix, active, applied) ON registry.project_env TO wamn_identity_issuer;
 GRANT SELECT (principal_id, org, project, role) ON identity.project_role TO wamn_identity_issuer;
 GRANT SELECT (id, active) ON registry.org TO wamn_identity_issuer;
 GRANT SELECT (org, id, active) ON registry.project TO wamn_identity_issuer;

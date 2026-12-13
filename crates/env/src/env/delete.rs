@@ -4,10 +4,7 @@
 //! Each step accepts absent resources so interrupted deactivation can resume.
 //! Under the lifecycle lock, test ownership and existing unfinished runs before
 //! uninstalling application releases. Drain their hosts and test runs again.
-//! Delete and drain the CDC reader before removing credentials or replication.
-//! Retire the host when empty and remove the project stream before revoking the project users.
-//! Then remove the replication slot, Publication CR, and Database CR.
-//! With `--data`, remove the instance roles.
+//! Only --data stops capture and removes the project stream and database.
 //! In a retained database, disable connection principals and delete their encrypted values.
 //! The final transaction marks the deployment inactive and removes its
 //! app bindings and memberships.
@@ -69,34 +66,25 @@ async fn deactivate_locked(
     let deadline = super::operation::operation_job_deadline(platform).await?;
     let release = name::project_env_resource_name(org, project, env);
     let mut lines = Vec::new();
-    let active = env_sql_effects::deactivation_inputs(system, triple).await?;
+    let deployment = env_sql_effects::deactivation_inputs(system, triple, data).await?;
     let release_present =
-        (data || active.is_some()) && platform.cluster.project_release_exists(&release).await?;
-    let Some((instance, drain_bound_seconds)) = active else {
+        (data || deployment.is_some()) && platform.cluster.project_release_exists(&release).await?;
+    let Some((instance, drain_bound_seconds, active)) = deployment else {
         if data {
-            lines.extend(
-                remove_release(platform, triple, data, release_present, deadline, None).await?,
-            );
+            lines.extend(remove_release(platform, triple, release_present, deadline, None).await?);
         } else {
             lines.push(format!("{triple} has no active deployment"));
         }
-        let remaining = env_sql_effects::project_count(system, org, env).await?;
+        let remaining = env_sql_effects::project_count(system, org, env, true).await?;
         super::broker::after_delete(platform, org, env, remaining).await?;
         return Ok(lines);
     };
-    let reader_applied =
-        if !data && release_present && platform.cluster.has_reader_deployment(triple).await? {
-            Some(env_sql_effects::require_project_applied(system, triple).await?)
-        } else {
-            None
-        };
     let database = project_env_database_name(org, project, env, &instance);
 
     let reader_uid = platform
         .cluster
         .require_ownership(triple, &database)
         .await?;
-    let apps = app_releases(platform, system, triple).await?;
     let cr_present = platform.cluster.database_exists(&database).await?;
     let (project_connection, project_lock) = if data && (!cr_present || !release_present) {
         (None, None)
@@ -107,43 +95,31 @@ async fn deactivate_locked(
         .await?
     };
     let deleting = async {
-        lines.extend(
-            drain_apps(
-                platform,
-                system,
-                triple,
-                &apps,
-                project_lock.as_ref(),
-                drain_bound_seconds,
-                data,
-            )
-            .await?,
-        );
+        if active {
+            let apps = app_releases(platform, system, triple).await?;
+            lines.extend(
+                drain_apps(
+                    platform,
+                    system,
+                    triple,
+                    &apps,
+                    project_lock.as_ref(),
+                    drain_bound_seconds,
+                    data,
+                )
+                .await?,
+            );
+        }
         if data {
             platform.cluster.stop_reader(triple, reader_uid).await?;
+            remove_capture(platform, triple, &instance, project_connection, &mut lines).await?;
         } else {
-            super::release::delete_reader(
-                platform,
-                system,
-                triple,
-                &instance,
-                reader_applied.as_ref(),
-            )
-            .await?;
-        }
-        remove_capture(
-            platform,
-            triple,
-            &instance,
-            project_connection,
-            data,
-            &mut lines,
-        )
-        .await?;
-        if let Some(lock) = &project_lock
-            && !data
-        {
-            env_sql_effects::revoke_project_connections(lock).await?;
+            if release_present {
+                super::release::retain_reader(platform, system, triple, &instance).await?;
+            }
+            if let Some(lock) = &project_lock {
+                env_sql_effects::revoke_project_connections(lock).await?;
+            }
         }
         Ok(())
     };
@@ -155,25 +131,17 @@ async fn deactivate_locked(
     if let Some(lock) = project_lock {
         lock.release().await;
     }
-    lines.extend(
-        remove_release(
-            platform,
-            triple,
-            data,
-            release_present,
-            deadline,
-            Some(&database),
-        )
-        .await?,
-    );
-    let remaining = env_sql_effects::project_count(system, org, env)
-        .await?
-        .saturating_sub(1);
-    if remaining == 0 {
+    if data {
+        lines.extend(
+            remove_release(platform, triple, release_present, deadline, Some(&database)).await?,
+        );
+    }
+    if active && env_sql_effects::project_count(system, org, env, false).await? == 1 {
         let host = name::env_host_name(org, env);
         platform.cluster.uninstall(&host).await?;
     }
-    lines.extend(env_sql_effects::deactivate_registry_row(system, triple).await?);
+    lines.extend(env_sql_effects::deactivate_registry_row(system, triple, data).await?);
+    let remaining = env_sql_effects::project_count(system, org, env, true).await?;
     super::broker::after_delete(platform, org, env, remaining).await?;
     Ok(lines)
 }
@@ -279,7 +247,6 @@ async fn remove_capture(
     triple: &Triple,
     instance: &InstanceSuffix,
     project_connection: Option<ConnectionConfig>,
-    data: bool,
     lines: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let (org, project, env) = (&triple.org, &triple.project, &triple.env);
@@ -304,19 +271,18 @@ async fn remove_capture(
         let database = name::project_env_database_name(org, project, env, instance);
         let replication_name = cdc_object_name(org, project, env, instance);
         let drop_capture = async {
-            if env_sql_effects::capture_exists(&project_connection, &replication_name, data).await?
-            {
+            if env_sql_effects::capture_exists(&project_connection, &replication_name).await? {
                 let mut capture =
                     wamn_postgres::database::capture_configuration(project_connection)?;
                 capture.database = "postgres".into();
                 platform.prepare_database(&capture).await?;
-                env_sql_effects::drop_capture(&capture, &replication_name, data).await?;
+                env_sql_effects::drop_capture(&capture, &replication_name).await?;
             }
             Ok(())
         };
         match drop_capture.await {
             Ok(()) => {}
-            Err(error) if data && env_sql_effects::database_unreachable(&error) => lines.push(format!(
+            Err(error) if env_sql_effects::database_unreachable(&error) => lines.push(format!(
                 "--data: project database {database} unreachable ({error:#}). Deleted without replication slot cleanup."
             )),
             Err(error) => return Err(error),
@@ -329,7 +295,6 @@ async fn remove_capture(
 async fn remove_release(
     platform: &Platform,
     triple: &Triple,
-    data: bool,
     release_present: bool,
     deadline: Instant,
     active_database: Option<&str>,
@@ -337,39 +302,29 @@ async fn remove_release(
     let target = &platform.cluster;
     let release = name::project_env_resource_name(&triple.org, &triple.project, &triple.env);
     let namespace = helm::org_release_namespace(&target.namespace);
-    let wait = if data {
-        Wait::DeleteUntil(deadline)
-    } else {
-        Wait::None
-    };
+    let wait = Wait::DeleteUntil(deadline);
     let remove = async {
         let mut lines = Vec::new();
         if release_present {
             helm::uninstall(target, &namespace, &release, wait).await?;
             lines.push("uninstalled the project release".into());
         }
-        if data {
-            let mut pairs = target.kept_project_clusters(triple, &release).await?;
-            if let Some(database) = active_database {
-                let pair = (name::project_cluster(database), database.to_owned());
-                if !pairs.contains(&pair) {
-                    pairs.push(pair);
-                }
+        let mut pairs = target.kept_project_clusters(triple, &release).await?;
+        if let Some(database) = active_database {
+            let pair = (name::project_cluster(database), database.to_owned());
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
             }
-            for (cluster, database) in pairs {
-                let values = delete_values(&target.namespace, &cluster, &database);
-                super::release::submit_project(platform, &namespace, &release, &values).await?;
-                helm::uninstall(target, &namespace, &release, wait).await?;
-            }
-            lines.push(format!("removed retained project resources for {triple}"));
         }
+        for (cluster, database) in pairs {
+            let values = delete_values(&target.namespace, &cluster, &database);
+            super::release::submit_project(platform, &namespace, &release, &values).await?;
+            helm::uninstall(target, &namespace, &release, wait).await?;
+        }
+        lines.push(format!("removed retained project resources for {triple}"));
         Ok(lines)
     };
-    if data {
-        timeout_at(deadline, remove)
-            .await
-            .context("operation Job deadline reached removing project data")?
-    } else {
-        remove.await
-    }
+    timeout_at(deadline, remove)
+        .await
+        .context("operation Job deadline reached removing project data")?
 }

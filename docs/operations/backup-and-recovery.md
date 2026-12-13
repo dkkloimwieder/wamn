@@ -160,7 +160,7 @@ Make sure that the live database contains the expected rows before you resume wr
 ## Recover after deactivation
 
 `wamn env deactivate-project ORG/ENV/PROJECT` keeps the Cluster and ObjectStore for a manual dump.
-The next `wamn env apply` creates a new database generation with a new Cluster.
+The next `wamn env apply` reuses the retained Cluster, publication, replication slot and reader.
 When you no longer need the kept data, run `wamn env deactivate-project ORG/ENV/PROJECT --data`.
 If an older instance's Cluster is gone, its other kept resources remain.
 

@@ -1765,8 +1765,8 @@ Keep the old key active until the recipient receives the recovery email.
 
 ### Deactivate a project deployment
 
-`wamn env deactivate-project ORG/ENV/PROJECT` uninstalls releases and removes credentials, streams, and replication slots. It marks the registry deployment inactive and removes its project env memberships.
-Pass `--data` to also remove the retained database and its roles.
+`wamn env deactivate-project ORG/ENV/PROJECT` uninstalls application releases and keeps the project database and capture. It marks the registry deployment inactive and removes its project env memberships.
+Pass `--data` to remove the database, roles, stream, publication, replication slot and reader.
 
 ### Inventory bench on GKE
 

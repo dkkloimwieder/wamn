@@ -95,8 +95,7 @@ pub async fn target_id(
         .await
 }
 
-/// Reserve a deployment in a provisioned env, retaining the suffix on an active retry.
-/// Re-add starts a new generation with no applied schema or capture registration.
+/// Reserve a deployment in a provisioned env, retaining the database until data deletion.
 pub(crate) async fn record(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     registration: &Registration<'_>,
@@ -113,7 +112,6 @@ pub(crate) async fn record(
         .fetch_one(&mut **transaction)
         .await?;
     if reactivated {
-        super::configuration::write_applied(transaction, r.triple, None).await?;
         // The gap rows reference the registration. History preserves their old images.
         sqlx::query("DELETE FROM registry.capture_gap WHERE org=$1 AND project=$2 AND env=$3")
             .bind(r.triple.org.as_str())
@@ -176,7 +174,7 @@ fn upsert_project_env_sql() -> &'static str {
        (org,env,project,instance_suffix) \
        SELECT org,env,$2,$4 FROM parent \
        ON CONFLICT (org,env,project) DO UPDATE SET active=true, \
-         instance_suffix=CASE WHEN deployment.active THEN deployment.instance_suffix ELSE EXCLUDED.instance_suffix END, \
-         schema_mode=CASE WHEN deployment.active THEN deployment.schema_mode END \
-       RETURNING new.instance_suffix, old.active IS FALSE"
+         instance_suffix=CASE WHEN deployment.active OR deployment.applied IS NOT NULL THEN deployment.instance_suffix ELSE EXCLUDED.instance_suffix END, \
+         schema_mode=CASE WHEN deployment.active OR deployment.applied IS NOT NULL THEN deployment.schema_mode END \
+       RETURNING new.instance_suffix, old.active IS FALSE AND old.applied IS NULL"
 }
