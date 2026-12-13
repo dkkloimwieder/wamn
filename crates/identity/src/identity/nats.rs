@@ -68,6 +68,23 @@ pub async fn bootstrap(
     )
 }
 
+/// NATS allocates streams for retained projects too. Only active projects need a host.
+pub async fn project_count(
+    client: &mut PgConnection,
+    org: &OrgId,
+    env: &EnvName,
+    include_retained: bool,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM registry.project_env WHERE org=$1 AND env=$2 AND (active OR ($3 AND applied IS NOT NULL))",
+    )
+    .bind(org.as_str())
+    .bind(env.as_str())
+    .bind(include_retained)
+    .fetch_one(client)
+    .await
+}
+
 /// List registered accounts with an unpublished revision or changed limits.
 pub async fn accounts_to_refresh(
     client: &mut PgConnection,

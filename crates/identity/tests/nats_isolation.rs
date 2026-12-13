@@ -1017,7 +1017,7 @@ async fn recovery_account_cannot_sign_for_another_project_or_env() -> Result<()>
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn deactivation_keeps_only_the_registered_reader_and_unrelated_users() -> Result<()> {
-    let platform = platform().await?;
+    let mut platform = platform().await?;
     register_projects(&platform).await?;
     let (account, _) = platform.publish("dev", Some(2)).await?;
     let project_creds = async |project: &str| -> Result<(Value, String)> {
@@ -1068,6 +1068,10 @@ async fn deactivation_keeps_only_the_registered_reader_and_unrelated_users() -> 
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    let org = ORG.parse()?;
+    let env = "dev".parse()?;
+    let count = key_store::project_count(&mut platform.db, &org, &env, true).await?;
+    assert_eq!(count, 2);
     let (retained, revision) = platform.publish("dev", None).await?;
     assert_eq!(retained, account);
     assert_eq!(
@@ -1087,6 +1091,10 @@ async fn deactivation_keeps_only_the_registered_reader_and_unrelated_users() -> 
     sqlx::query("UPDATE registry.project_env SET applied=NULL WHERE org=$1 AND env='dev' AND project='billing'")
         .bind(ORG).execute(&mut *tx).await?;
     tx.commit().await?;
+    assert_eq!(
+        key_store::project_count(&mut platform.db, &org, &env, true).await?,
+        1
+    );
     platform.publish("dev", Some(1)).await?;
     assert!(platform.connect(&reader_creds).await.is_err());
     let sibling = platform.connect(&sibling).await?;

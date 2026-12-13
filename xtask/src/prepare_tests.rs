@@ -139,6 +139,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     )
     .await
     .context("prepare the second installed-digest fixture build")?;
+    let single = ".capture-single";
     let mut capture_fixtures = Vec::new();
     for (directory, export, variant) in [
         (
@@ -146,7 +147,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             Some("WAMN_CAPTURE_FILTERED_SOURCE"),
             "filtered",
         ),
-        (".capture-single", None, "single"),
+        (single, None, "single"),
         (
             ".capture-disabled",
             Some("WAMN_CAPTURE_DISABLED_SOURCE"),
@@ -188,7 +189,13 @@ pub(super) async fn run(root: &Path) -> Result<()> {
                     if variant == "single" {
                         add_fixture_model(staged, &fixtures)?;
                     } else {
-                        let drop_entry = "0101_drop_entry.sql";
+                        // Keep the history that the previous build generated for entry.
+                        let history = root.join(single).join(PLATFORM_FIXTURE).join("history");
+                        for file in fs::read_dir(history)? {
+                            let file = file?;
+                            fs::copy(file.path(), staged.join("history").join(file.file_name()))?;
+                        }
+                        let drop_entry = "0102_drop_entry.sql";
                         fs::copy(fixtures.join(drop_entry), migrations.join(drop_entry))?;
                     }
                 }

@@ -140,14 +140,8 @@ pub(crate) async fn project_count(
 ) -> anyhow::Result<u32> {
     let db = &mut *system.client().await;
     let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(db).await?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM registry.project_env WHERE org=$1 AND env=$2 AND (active OR ($3 AND applied IS NOT NULL))",
-    )
-    .bind(org.as_str())
-    .bind(env.as_str())
-    .bind(include_retained)
-    .fetch_one(&mut *tx)
-    .await?;
+    let count =
+        wamn_identity::identity::nats::project_count(&mut tx, org, env, include_retained).await?;
     tx.commit().await?;
     Ok(u32::try_from(count)?)
 }

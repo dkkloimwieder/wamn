@@ -270,14 +270,7 @@ pub(super) async fn ensure_account(
         event.outcome = Some(Outcome::RequestInvalid);
         return invalid();
     };
-    // An inactive project can still have a retained deployment and streams.
-    let deployed: Result<i64, _> = sqlx::query_scalar(
-        "SELECT count(*) FROM registry.project_env WHERE org = $1 AND env = $2 AND active",
-    )
-    .bind(mapping.org.as_str())
-    .bind(mapping.env.as_str())
-    .fetch_one(&mut client)
-    .await;
+    let deployed = key_store::project_count(&mut client, &mapping.org, &mapping.env, true).await;
     match deployed {
         Ok(deployed) if deployed == i64::from(count) => (),
         Ok(_) => return scope_refused(event),
