@@ -3,8 +3,8 @@
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
+use wamn_app::ingress::AuthenticatedCaller;
 use wamn_connection::connection_facts::ConnectionSource;
-use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_registry::{AppName, ProjectId};
 use wamn_routes::host_wire::FileLookupResultFile;
@@ -99,11 +99,11 @@ pub(crate) struct FileLock {
 pub(crate) async fn lock(
     postgres: &WamnPostgres,
     project: &ProjectId,
-    principal: &PrincipalId,
+    caller: &AuthenticatedCaller,
     operation: &CanonicalName,
     id: Uuid,
 ) -> Result<FileLock, FileError> {
-    let (connection, identity) = prepare_administration(postgres, project, principal, operation)
+    let (connection, identity) = prepare_administration(postgres, project, caller, operation)
         .await
         .map_err(|error| failed("administration", error))?;
     let mut lock = FileLock {
@@ -190,12 +190,12 @@ impl Drop for FileLock {
 pub(crate) async fn record(
     postgres: &WamnPostgres,
     project: &ProjectId,
-    principal: &PrincipalId,
+    caller: &AuthenticatedCaller,
     operation: &CanonicalName,
     app: &wamn_registry::AppName,
     id: Uuid,
 ) -> Result<FileRecord, FileError> {
-    administration_transaction(postgres, project, principal, operation, async |client| {
+    administration_transaction(postgres, project, caller, operation, async |client| {
         read_record(client, app, id).await
     })
     .await
@@ -222,11 +222,11 @@ async fn read_record(
 pub(crate) async fn insert(
     postgres: &WamnPostgres,
     project: &ProjectId,
-    principal: &PrincipalId,
+    caller: &AuthenticatedCaller,
     operation: &CanonicalName,
     file: FileInsert<'_>,
 ) -> Result<(), FileError> {
-    administration_transaction(postgres, project, principal, operation, async |client| {
+    administration_transaction(postgres, project, caller, operation, async |client| {
         sqlx::query(
             "INSERT INTO platform.file (id, app, connection_id, name, media_type, size, sha256, blob_key, exposure) VALUES ($1::text::uuid,$2,$3,$4,$5,$6,$7,$8,'app')",
         )

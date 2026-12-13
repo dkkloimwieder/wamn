@@ -36,7 +36,6 @@ use wamn_blobstore::files::{FileStorageError, FileStorageErrorType, StoredFiles}
 use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionSource};
 use wamn_engine::ingress::IngressRouting;
 use wamn_http::native_routes::{error_response, json_response};
-use wamn_identity_protocol::PrincipalId;
 use wamn_package::canonical_name::CanonicalName;
 use wamn_package::{ComponentConnectionType, ConnectionMode, PackageName};
 use wamn_postgres::WamnPostgres;
@@ -284,7 +283,7 @@ impl FileRoutes {
 
     async fn record(
         &self,
-        principal: &PrincipalId,
+        caller: &AuthenticatedCaller,
         app: &wamn_registry::AppName,
         id: Uuid,
         attachment: &HostAttachment,
@@ -293,7 +292,7 @@ impl FileRoutes {
         file_catalog::record(
             &self.database,
             &self.context.release.project,
-            principal,
+            caller,
             &file_operation(attachment),
             app,
             id,
@@ -311,7 +310,7 @@ impl FileRoutes {
     /// Stage bytes, commit one row, then promote staging to the live key.
     async fn put(
         &self,
-        principal: &PrincipalId,
+        caller: &AuthenticatedCaller,
         attachment: &HostAttachment,
         app: &wamn_registry::AppName,
         binding: &CanonicalName,
@@ -338,7 +337,7 @@ impl FileRoutes {
         file_catalog::insert(
             &self.database,
             &self.context.release.project,
-            principal,
+            caller,
             &file_operation(attachment),
             FileInsert {
                 id,
@@ -362,17 +361,16 @@ impl FileRoutes {
     /// Only a session with file.get reaches the application URL, including public files.
     async fn get(
         &self,
-        principal: &PrincipalId,
+        caller: &AuthenticatedCaller,
         attachment: &HostAttachment,
-        credential: CredentialType,
         app: &wamn_registry::AppName,
         id: Uuid,
     ) -> Result<hyper::Response<WasiBody>, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        if credential != CredentialType::Session {
+        if caller.credential_type() != CredentialType::Session {
             return Err(refused(FileRefusal::PermissionDenied, "session"));
         }
-        let row = self.record(principal, app, id, attachment).await?;
+        let row = self.record(caller, app, id, attachment).await?;
         require_exposure(row.exposure)?;
         let (_, store) = self
             .store(
@@ -411,11 +409,11 @@ impl FileRoutes {
         request: FileDeleteRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let principal = principal(caller, attachment)?;
+        require_permission(caller, attachment)?;
         let mut lock = file_catalog::lock(
             &self.database,
             &self.context.release.project,
-            &principal,
+            caller,
             &file_operation(attachment),
             request.file_id,
         )
@@ -467,11 +465,11 @@ impl FileRoutes {
         request: FileExposeRequest,
     ) -> Result<Value, FileError> {
         let deadline = tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION;
-        let principal = principal(caller, attachment)?;
+        require_permission(caller, attachment)?;
         let mut lock = file_catalog::lock(
             &self.database,
             &self.context.release.project,
-            &principal,
+            caller,
             &file_operation(attachment),
             request.file_id,
         )
@@ -546,14 +544,14 @@ impl FileRoutes {
     /// Sign a file under the operation authority retained by SQL after commit or replay.
     pub(super) async fn signed_url(
         &self,
-        principal: &PrincipalId,
+        caller: &AuthenticatedCaller,
         id: Uuid,
         lifetime: Duration,
         deadline: tokio::time::Instant,
     ) -> Result<String, FileError> {
         let app = &self.context.release.app;
         let (_, attachment) = file_attachment(HostOperation::FileGet);
-        let row = self.record(principal, app, id, attachment).await?;
+        let row = self.record(caller, app, id, attachment).await?;
         let (_, store) = self
             .store(
                 app,
@@ -581,9 +579,9 @@ impl FileRoutes {
                 let request = routes::FILE_GET
                     .parse(payload)
                     .map_err(|_| invalid_input())?;
-                let principal = principal(caller, attachment)?;
+                require_permission(caller, attachment)?;
                 let row = self
-                    .record(&principal, &request.app, request.file_id, attachment)
+                    .record(caller, &request.app, request.file_id, attachment)
                     .await?;
                 require_exposure(row.exposure)?;
                 routes::FILE_GET
@@ -678,13 +676,10 @@ impl FileRoutes {
                 return Ok(error_response(error.status, &error.code));
             }
         };
-        let principal = principal(&caller, attachment)?;
+        require_permission(&caller, attachment)?;
         let response = match route {
             NativeRoute::Invalid => Err(refused(FileRefusal::InvalidInput, "path")),
-            NativeRoute::Get { app, id } => {
-                self.get(&principal, attachment, caller.credential_type(), &app, id)
-                    .await
-            }
+            NativeRoute::Get { app, id } => self.get(&caller, attachment, &app, id).await,
             NativeRoute::Upload { app } => {
                 if let Some(ms) = retry_ms() {
                     return Ok(wamn_http::native_routes::retry_response(ms));
@@ -713,7 +708,7 @@ impl FileRoutes {
                     .to_owned();
                 let id = self
                     .put(
-                        &principal,
+                        &caller,
                         attachment,
                         &app,
                         &query.binding,
@@ -779,14 +774,14 @@ fn file_operation(attachment: &HostAttachment) -> CanonicalName {
         .expect("a registered operation must be a canonical name")
 }
 
-fn principal(
+fn require_permission(
     caller: &AuthenticatedCaller,
     attachment: &HostAttachment,
-) -> Result<PrincipalId, FileError> {
+) -> Result<(), FileError> {
     if !caller.permits(&attachment.reference) {
         return Err(refused(FileRefusal::PermissionDenied, "operation"));
     }
-    Ok(*caller.principal_id())
+    Ok(())
 }
 
 fn declares_store(app: &AppConfig, alias: &wamn_package::canonical_name::CanonicalName) -> bool {
@@ -985,13 +980,13 @@ pub(crate) mod tests {
                 continue;
             }
             assert_eq!(
-                principal(&caller(None, false, CredentialType::Session), attachment)
+                require_permission(&caller(None, false, CredentialType::Session), attachment)
                     .unwrap_err()
                     .refusal,
                 Some(FileRefusal::PermissionDenied)
             );
             assert!(
-                principal(
+                require_permission(
                     &caller(Some(&attachment.reference), false, CredentialType::Session),
                     attachment
                 )
@@ -1073,14 +1068,9 @@ pub(crate) mod tests {
         let context = Arc::new(ReleaseContext::new(app, facts)?);
         let files = FileRoutes::new(context, database, Arc::new(ObjectStorage::default()));
         let (_, attachment) = file_attachment(HostOperation::FileGet);
+        require_permission(&caller, attachment)?;
         let error = files
-            .get(
-                &principal(&caller, attachment)?,
-                attachment,
-                caller.credential_type(),
-                &files.app_config().app,
-                id,
-            )
+            .get(&caller, attachment, &files.app_config().app, id)
             .await
             .expect_err("the native GET must refuse a private file");
         assert_eq!(error.refusal.map(FileRefusal::code), Some("file_private"));

@@ -164,6 +164,7 @@ pub async fn set_number(
         project_env_key: Some(project_env_key.to_owned()),
         project: Some(project.to_owned()),
         user_id: Some(*caller.principal_id()),
+        role: caller.active_role().map(String::from),
         operation: Some(operation.clone().into()),
         app: Some(set.sequence().0.clone()),
         ..SessionIdentity::default()

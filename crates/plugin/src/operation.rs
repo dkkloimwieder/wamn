@@ -753,6 +753,9 @@ fn authorize_entry(
             .or_else(|| facts.identity.schema.clone()),
         written_join_order: component.written_join_order,
         user_id: caller.map(|caller| caller.principal_id().to_owned()),
+        role: caller
+            .and_then(AuthenticatedCaller::active_role)
+            .map(String::from),
         operation: Some(operation.clone()),
         ..facts.identity.clone()
     };

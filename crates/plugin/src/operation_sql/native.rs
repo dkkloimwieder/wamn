@@ -1,6 +1,7 @@
 //! Authorized Postgres transactions for native callers.
 
 use anyhow::Context as _;
+use wamn_app::ingress::AuthenticatedCaller;
 use wamn_identity_protocol::{AuthorityClass, PrincipalId};
 use wamn_package::canonical_name::CanonicalName;
 use wamn_postgres::{
@@ -31,11 +32,36 @@ where
     .await
 }
 
+/// The identity for an administration transaction.
+#[derive(Debug)]
+pub struct AdministrationCaller<'a> {
+    principal: &'a PrincipalId,
+    role: Option<&'a str>,
+}
+
+impl<'a> From<&'a AuthenticatedCaller> for AdministrationCaller<'a> {
+    fn from(caller: &'a AuthenticatedCaller) -> Self {
+        Self {
+            principal: caller.principal_id(),
+            role: caller.active_role(),
+        }
+    }
+}
+
+impl<'a> From<&'a PrincipalId> for AdministrationCaller<'a> {
+    fn from(principal: &'a PrincipalId) -> Self {
+        Self {
+            principal,
+            role: None,
+        }
+    }
+}
+
 /// Check out an administration connection and prepare its transaction identity.
-pub async fn prepare_administration(
+pub async fn prepare_administration<'a>(
     postgres: &WamnPostgres,
     project: &ProjectId,
-    principal_id: &PrincipalId,
+    caller: impl Into<AdministrationCaller<'a>>,
     operation: &CanonicalName,
 ) -> anyhow::Result<(ConnectionGuard, BoundIdentity)> {
     let (connection, policy) = postgres
@@ -43,8 +69,10 @@ pub async fn prepare_administration(
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let connection = ConnectionGuard::new(connection);
+    let caller = caller.into();
     let identity = TransactionIdentity {
-        principal: Some(principal_id),
+        principal: Some(caller.principal),
+        role: caller.role,
         operation: Some(operation),
         ..TransactionIdentity::default()
     };
@@ -62,15 +90,15 @@ pub async fn prepare_administration(
 ///
 /// # Errors
 /// Returns a session error if opening or settling the transaction fails.
-pub async fn administration_transaction<T, E>(
+pub async fn administration_transaction<'a, T, E>(
     postgres: &WamnPostgres,
     project: &ProjectId,
-    principal: &PrincipalId,
+    caller: impl Into<AdministrationCaller<'a>>,
     operation: &CanonicalName,
     work: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, E>,
 ) -> anyhow::Result<Result<T, E>> {
     let (mut session, identity) =
-        prepare_administration(postgres, project, principal, operation).await?;
+        prepare_administration(postgres, project, caller, operation).await?;
     let result = run_administration_transaction(session.connection(), &identity, work).await?;
     session.repool();
     Ok(result)

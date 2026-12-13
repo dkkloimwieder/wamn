@@ -21,7 +21,7 @@ use wamn_identity_protocol::AuthorityClass;
 use wamn_package::canonical_name::CanonicalName;
 
 pub use native::{
-    administration_transaction, executor_write, prepare_administration,
+    AdministrationCaller, administration_transaction, executor_write, prepare_administration,
     run_administration_transaction,
 };
 pub(crate) use transaction::{NumberSequenceLock, Transaction};

@@ -132,6 +132,29 @@ async fn request_refuses_before_claim_or_begin() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn http_session_uses_the_callers_active_role() -> anyhow::Result<()> {
+    let operation: CanonicalName = "fixture:order/get@1.0.0".parse()?;
+    let host = throttled(
+        WamnPostgres::with_provider(Arc::new(NoCheckout)),
+        Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?),
+        operation.clone(),
+        policy(AppOperationType::Read, true),
+    )?;
+    let caller = AuthenticatedCaller::new(
+        "fixture".parse()?,
+        uuid::Uuid::new_v4().into(),
+        wamn_app::ingress::CredentialType::Session,
+        false,
+        Default::default(),
+        Some("reader".into()),
+    );
+    let (open, _) = authorize_entry(&host, "fixture", Some(&caller), &operation, false).unwrap();
+    let identity = scope_registry::session_identity(&host.scopes, open.scope()).unwrap();
+    assert_eq!(identity.role.as_deref(), caller.active_role());
+    Ok(())
+}
+
 // The private test server listens on a local port.
 struct LocalProject(ProjectConfig);
 

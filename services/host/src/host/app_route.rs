@@ -14,7 +14,6 @@
 //!
 use std::collections::{BTreeMap, BTreeSet};
 use wamn_identity_protocol::ADMIN_ROLE;
-use wamn_identity_protocol::PrincipalId;
 use wamn_package::sealed_operation_reference;
 use wamn_postgres::operation_grant_lock::lock_operation_grants;
 use wamn_routes::HostAttachment;
@@ -156,7 +155,7 @@ impl AppRoutes<'_> {
                     .await
             }
             _ => {
-                self.serve(attachment, caller.principal_id(), payload, self.project_env_key)
+                self.serve(attachment, &caller, payload, self.project_env_key)
                     .await
             }
         }
@@ -165,14 +164,14 @@ impl AppRoutes<'_> {
     async fn serve(
         &self,
         attachment: &HostAttachment,
-        principal: &PrincipalId,
+        caller: &AuthenticatedCaller,
         payload: &Value,
         project_env_key: &wamn_registry::ProjectEnvKey,
     ) -> Result<Value, Refusal> {
         match attachment.route.operation {
             HostOperation::AppUserLookup => {
                 parse_route(&routes::APP_USER_LOOKUP, payload)?;
-                self.run(attachment, principal, false, async |client| {
+                self.run(attachment, caller, false, async |client| {
                     let users = user_lookup(client).await.map_err(anyhow::Error::from)?;
                     Ok(routes::APP_USER_LOOKUP
                         .answer(AppUserLookupResult { users })
@@ -195,7 +194,7 @@ impl AppRoutes<'_> {
                         message: None,
                     }
                 })?;
-                self.run(attachment, principal, false, async |client| {
+                self.run(attachment, caller, false, async |client| {
                     let files = wamn_plugin::blobstore::lookup_metadata(
                         client,
                         &self.config.app,
@@ -211,7 +210,7 @@ impl AppRoutes<'_> {
             }
             HostOperation::AppUserList => {
                 parse_route(&routes::APP_USER_LIST, payload)?;
-                self.run(attachment, principal, false, async |client| {
+                self.run(attachment, caller, false, async |client| {
                     let mut listed = Vec::new();
                     for user in app_users(client).await.map_err(administration_refusal)? {
                         let admin_covered = user.roles.iter().any(|role| role == ADMIN_ROLE);
@@ -231,7 +230,7 @@ impl AppRoutes<'_> {
             }
             HostOperation::RoleList => {
                 parse_route(&routes::ROLE_LIST, payload)?;
-                self.run(attachment, principal, false, async |client| {
+                self.run(attachment, caller, false, async |client| {
                     Ok(routes::ROLE_LIST
                         .answer(RoleListResult {
                             roles: role_names(client).await.map_err(administration_refusal)?,
@@ -242,7 +241,7 @@ impl AppRoutes<'_> {
             }
             HostOperation::RoleCreate => {
                 let request = parse_route(&routes::ROLE_CREATE, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     let created = create_role(client, &request.role)
                         .await
                         .map_err(administration_refusal)?;
@@ -254,7 +253,7 @@ impl AppRoutes<'_> {
             }
             HostOperation::RoleDeactivate => {
                 let request = parse_route(&routes::ROLE_DEACTIVATE, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     let deactivated = deactivate_role(client, &request.role)
                         .await
                         .map_err(administration_refusal)?;
@@ -266,7 +265,7 @@ impl AppRoutes<'_> {
             }
             HostOperation::RoleActivate => {
                 let request = parse_route(&routes::ROLE_ACTIVATE, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     let activated = activate_role(client, &request.role)
                         .await
                         .map_err(administration_refusal)?;
@@ -278,7 +277,7 @@ impl AppRoutes<'_> {
             }
             HostOperation::PermissionList => {
                 let request = parse_route(&routes::PERMISSION_LIST, payload)?;
-                self.run(attachment, principal, false, async |client| {
+                self.run(attachment, caller, false, async |client| {
                     let rows = if request.role == ADMIN_ROLE {
                         Vec::new()
                     } else {
@@ -297,11 +296,11 @@ impl AppRoutes<'_> {
             }
             HostOperation::PermissionGrant => {
                 let request = parse_route(&routes::PERMISSION_GRANT, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     let outcome = mutate_grant(
                         client,
                         project_env_key,
-                        GrantAuthority::User(principal),
+                        GrantAuthority::User(caller.principal_id()),
                         GrantChange::Permission {
                             role: &request.role,
                             reference: request.operation.as_str(),
@@ -320,11 +319,11 @@ impl AppRoutes<'_> {
             }
             HostOperation::PermissionRevoke => {
                 let request = parse_route(&routes::PERMISSION_REVOKE, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     mutate_grant(
                         client,
                         project_env_key,
-                        GrantAuthority::User(principal),
+                        GrantAuthority::User(caller.principal_id()),
                         GrantChange::Permission {
                             role: &request.role,
                             reference: request.operation.as_str(),
@@ -341,11 +340,11 @@ impl AppRoutes<'_> {
             }
             HostOperation::UserRoleGrant => {
                 let request = parse_route(&routes::USER_ROLE_GRANT, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     let granted = mutate_grant(
                         client,
                         project_env_key,
-                        GrantAuthority::User(principal),
+                        GrantAuthority::User(caller.principal_id()),
                         GrantChange::UserRole {
                             user_id: &request.user_id,
                             role: &request.role,
@@ -364,11 +363,11 @@ impl AppRoutes<'_> {
             }
             HostOperation::UserRoleRevoke => {
                 let request = parse_route(&routes::USER_ROLE_REVOKE, payload)?;
-                self.run(attachment, principal, true, async |client| {
+                self.run(attachment, caller, true, async |client| {
                     let revoked = mutate_grant(
                         client,
                         project_env_key,
-                        GrantAuthority::User(principal),
+                        GrantAuthority::User(caller.principal_id()),
                         GrantChange::UserRole {
                             user_id: &request.user_id,
                             role: &request.role,
@@ -419,7 +418,7 @@ impl AppRoutes<'_> {
     async fn run(
         &self,
         attachment: &HostAttachment,
-        principal: &PrincipalId,
+        caller: &AuthenticatedCaller,
         lock: bool,
         work: impl AsyncFnOnce(&mut Client) -> Result<Value, Refusal>,
     ) -> Result<Value, Refusal> {
@@ -427,7 +426,7 @@ impl AppRoutes<'_> {
         administration_transaction(
             self.pools,
             self.project,
-            principal,
+            caller,
             &attachment.operation.clone().into(),
             async |client| {
                 if lock {
@@ -504,7 +503,7 @@ mod tests {
     use std::sync::Arc;
     use wamn_app::ingress::CredentialType;
     use wamn_app::native_routes::{http_result, resolve_authorized_host_route, serve};
-    use wamn_identity_protocol::{AuthorityClass, workload_role::WorkloadRoleFamily};
+    use wamn_identity_protocol::{AuthorityClass, PrincipalId, workload_role::WorkloadRoleFamily};
     use wamn_package::canonical_name::CanonicalName;
     use wamn_postgres::{CredentialProvider, ResolvedCredential, WamnPostgres};
     use wamn_registry::{ProjectEnvKey, ProjectId};
@@ -549,18 +548,25 @@ mod tests {
             config: &config,
             project_env_key: &project_env_key,
         };
-        let (_, attachment) = HostRouteSet::App
+        let (id, attachment) = HostRouteSet::App
             .attachments()
             .find(|(_, attachment)| attachment.route.operation == HostOperation::FileLookup)
             .expect("file lookup attachment");
-        let actor = "00000000-0000-4000-8000-000000000081".parse()?;
+        let caller = AuthenticatedCaller::new(
+            id.clone(),
+            "00000000-0000-4000-8000-000000000081".parse()?,
+            CredentialType::Session,
+            false,
+            Default::default(),
+            None,
+        );
         for (value, expected_field) in [
             (json!({"ids": []}), "ids"),
             (json!({"ids": ["invalid"]}), "ids"),
             (json!({"ids": [uuid::Uuid::nil()], "extra": true}), "input"),
         ] {
             let error = host
-                .serve(attachment, &actor, &value, &project_env_key)
+                .serve(attachment, &caller, &value, &project_env_key)
                 .await
                 .unwrap_err();
             let Refusal::Declared(error) = error else {

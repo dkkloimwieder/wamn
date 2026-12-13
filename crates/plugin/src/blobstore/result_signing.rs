@@ -100,9 +100,7 @@ impl OperationHost {
                     let id = serde_json::from_str::<Cow<'_, str>>(file)
                         .context("signed result field is not a file UUID")?
                         .parse()?;
-                    let url = routes
-                        .signed_url(caller.principal_id(), id, lifetime, deadline)
-                        .await?;
+                    let url = routes.signed_url(caller, id, lifetime, deadline).await?;
                     response_bytes -= file.len();
                     let remaining = request.response_bytes - response_bytes;
                     let url = wamn_engine::operation::logged::encode_result(&url, remaining)?;
