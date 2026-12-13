@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{Env, PLATFORM, host::Forward, secret_key};
 use anyhow::Context as _;
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
+use async_nats::jetstream::stream::Stream;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::Api;
@@ -36,7 +37,10 @@ pub async fn members(pods: &Api<Pod>, set: &StatefulSet) -> anyhow::Result<Vec<P
         .collect())
 }
 
-pub async fn capture_messages(env: &Env) -> anyhow::Result<(Forward, pull::Stream)> {
+pub async fn capture_stream(
+    env: &Env,
+    filter_subject: String,
+) -> anyhow::Result<(Forward, Stream<()>, pull::Stream)> {
     let triple = &env.triple;
     let client = &env.org.cluster.client;
     let namespace = env.namespace();
@@ -64,23 +68,25 @@ pub async fn capture_messages(env: &Env) -> anyhow::Result<(Forward, pull::Strea
     )
     .await?;
     let stream = name::stream_name(&triple.org, &triple.project, &triple.env);
-    let consumer = async_nats::jetstream::new(broker)
-        .create_consumer_on_stream(
-            pull::Config {
-                ack_policy: AckPolicy::None,
-                deliver_policy: DeliverPolicy::New,
-                // CDC subjects have an entity and operation after the project prefix.
-                filter_subject: name::event_subject(
-                    &triple.org,
-                    &triple.project,
-                    &triple.env,
-                    "*.*",
-                ),
-                inactive_threshold: NATS_DEADLINE,
-                ..Default::default()
-            },
-            &stream,
-        )
+    let stream = async_nats::jetstream::new(broker)
+        .get_stream_no_info(stream)
         .await?;
-    Ok((forward, consumer.messages().await?))
+    let consumer = stream
+        .create_consumer(pull::Config {
+            ack_policy: AckPolicy::None,
+            deliver_policy: DeliverPolicy::New,
+            filter_subject,
+            inactive_threshold: NATS_DEADLINE,
+            ..Default::default()
+        })
+        .await?;
+    Ok((forward, stream, consumer.messages().await?))
+}
+
+pub async fn capture_messages(env: &Env) -> anyhow::Result<(Forward, pull::Stream)> {
+    let triple = &env.triple;
+    // CDC subjects have an entity and operation after the project prefix.
+    let filter = name::event_subject(&triple.org, &triple.project, &triple.env, "*.*");
+    let (forward, _, messages) = Box::pin(capture_stream(env, filter)).await?;
+    Ok((forward, messages))
 }

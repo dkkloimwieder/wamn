@@ -9,9 +9,9 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use async_nats::jetstream::consumer::pull;
 use common::host::FIXTURE;
-use common::nats::{NATS_DEADLINE, capture_messages};
+use common::nats::{NATS_DEADLINE, capture_stream};
 use common::request::{until, until_with_interval};
-use common::{App, Env, PLATFORM, Routes, run, scale_deployment};
+use common::{App, Env, PLATFORM, run, scale_deployment};
 use futures_util::{FutureExt as _, StreamExt as _};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::Api;
@@ -44,10 +44,40 @@ common::journey! {
         let capture = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
         let mut project = env.observe().await?;
         let db = &mut project.connection;
-        let (_forward, mut messages) = capture_messages(env).await?;
+        // Consume every subject so the stream's last sequence is reachable.
+        let (_forward, stream, mut messages) = capture_stream(env, String::new()).await?;
         let mut events = HashSet::new();
-        let first = marker(&app.routes, "standard", &mut messages, &mut events).await?;
-        let before = position(env, db, &mut system.connection, &capture, &first).await?;
+        let mut observe = async |db: &mut PgConnection, code: &str| -> anyhow::Result<Position> {
+            let id = uuid::Uuid::now_v7().to_string();
+            app.routes.create(&id, &id, &id, code).await
+                .map_err(|_| anyhow::anyhow!("widget write failed"))?;
+            let (mut sequence, commit) = tokio::time::timeout(NATS_DEADLINE, async {
+                loop {
+                    let (sequence, marker) = read_event(&mut messages, &mut events, &id).await?;
+                    if let Some(commit) = marker {
+                        return anyhow::Ok((sequence, commit));
+                    }
+                }
+            }).await.context("waiting for the widget event")??;
+            let marker = format!("{:X}/{:X}", commit >> 32, commit & 0xffff_ffff);
+            let confirmed = position(env, db, &mut system.connection, &capture, &marker).await?;
+            // The reader confirms commits in order, but an earlier insert can arrive after the widget.
+            let last = stream.get_info().await?.state.last_sequence;
+            tokio::time::timeout(NATS_DEADLINE, async {
+                while sequence < last {
+                    (sequence, _) = read_event(&mut messages, &mut events, &id).await?;
+                }
+                anyhow::Ok(())
+            }).await.context("reading through the confirmed stream sequence")??;
+            Ok(confirmed)
+        };
+        // Mark the logical slot that shares its name with the project publication.
+        common::inject_project_fault(env,
+            "SELECT pg_stat_reset_replication_slot(slot_name) FROM pg_replication_slots
+             WHERE database = current_database() AND slot_type = 'logical'
+               AND slot_name IN (SELECT pubname FROM pg_publication)")
+            .await.map_err(|_| anyhow::anyhow!("reset replication statistics failed"))?;
+        let before = observe(db, "standard").await?;
         ensure!(!exists(db).await?, "the new table already exists");
 
         // The existing project needs only database connections and release reads before SQL.
@@ -69,15 +99,17 @@ common::journey! {
                 result = held_writes(env, db, &capture) => result,
             }
         }).catch_unwind().await;
-        let restored = scale_deployment(client, PLATFORM, OPERATOR, replicas, DEADLINE).await;
-        restored.context("restore the CloudNativePG operator")?;
+        tokio::time::timeout(DEADLINE, async {
+            while scale_deployment(client, PLATFORM, OPERATOR, replicas, DEADLINE).await.is_err() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }).await.context("restore the CloudNativePG operator")?;
         let (migration, held, evidence) = held.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         deploy.await?;
 
         ensure!(published(db, &capture).await?, "deploy returned without publication membership");
         let after_deploy = write_entries(env, db).await?;
-        let last = marker(&app.routes, "priority", &mut messages, &mut events).await?;
-        let after = position(env, db, &mut system.connection, &capture, &last).await?;
+        let after = observe(db, "priority").await?;
         let case = |writes: &HashSet<String>| {
             let found = writes.intersection(&events).count();
             json!({"writes": writes.len(), "events_found": found,
@@ -189,50 +221,39 @@ async fn held_writes(
     ))
 }
 
-// The reader publishes in commit order. A later widget bounds both observations,
-// including the case where the new table produced no events.
-async fn marker(
-    routes: &Routes,
-    code: &str,
+async fn read_event(
     messages: &mut pull::Stream,
     events: &mut HashSet<String>,
-) -> anyhow::Result<String> {
-    let id = uuid::Uuid::now_v7().to_string();
-    routes
-        .create(&id, &id, &id, code)
-        .await
-        .map_err(|_| anyhow::anyhow!("widget write failed"))?;
-    tokio::time::timeout(NATS_DEADLINE, async {
-        loop {
-            let message = messages.next().await.context("event stream ended")??;
-            let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)?;
-            if event.op != Op::Insert {
-                continue;
-            }
-            let Some(row_id) = event
-                .new
-                .as_ref()
-                .and_then(|row| row.get("id"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            if event.entity == "widget" && row_id == id {
-                let commit = event.identity.commit_lsn;
-                return Ok(format!("{:X}/{:X}", commit >> 32, commit & 0xffff_ffff));
-            }
-            if event.entity == "digest_entry" {
-                events.insert(row_id.to_owned());
-            }
+    marker: &str,
+) -> anyhow::Result<(u64, Option<u64>)> {
+    let message = messages.next().await.context("event stream ended")??;
+    let sequence = message
+        .info()
+        .map_err(|_| anyhow::anyhow!("missing stream sequence"))?
+        .stream_sequence;
+    let SourceEvent::Cdc(event) = SourceEvent::decode(&message.payload)
+        .map_err(|_| anyhow::anyhow!("invalid capture event"))?;
+    if event.op == Op::Insert
+        && let Some(id) = event
+            .new
+            .as_ref()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+    {
+        if event.entity == "widget" && id == marker {
+            return Ok((sequence, Some(event.identity.commit_lsn)));
         }
-    })
-    .await
-    .context("waiting for the widget event")?
+        if event.entity == "digest_entry" {
+            events.insert(id.to_owned());
+        }
+    }
+    Ok((sequence, None))
 }
 
 #[derive(Serialize)]
 struct Position {
     identity: Value,
+    wal_sender: Value,
     confirmed_flush_lsn: i64,
 }
 
@@ -250,17 +271,16 @@ async fn position(
          (SELECT FROM registry.capture_gap g WHERE (g.org,g.project,g.env) = (r.org,r.project,r.env))")
         .bind(triple.org.as_str()).bind(triple.project.as_str()).bind(triple.env.as_str())
         .fetch_optional(system).await?.context("missing reader registration or recorded capture gap")?;
-    // PG19 gives a logical slot no OID. The same active WAL sender cannot
-    // keep streaming through a drop and recreation under the same name.
-    let (pid, started, publication, confirmed) =
+    let (reset, pid, started, publication, confirmed) =
         until(DEADLINE, "reader confirms marker", async || {
-            Ok(sqlx::query_as::<_, (i32, String, i64, i64)>(
-                "SELECT s.active_pid, a.backend_start::text, p.oid::bigint,
+            Ok(sqlx::query_as::<_, (String, Option<i32>, Option<String>, i64, i64)>(
+                "SELECT stats.stats_reset::text, s.active_pid, a.backend_start::text, p.oid::bigint,
                     (s.confirmed_flush_lsn - '0/0'::pg_lsn)::bigint
-             FROM pg_replication_slots s JOIN pg_stat_activity a ON a.pid = s.active_pid
+             FROM pg_replication_slots s JOIN pg_stat_replication_slots stats USING (slot_name)
+             LEFT JOIN pg_stat_activity a ON a.pid = s.active_pid
              JOIN pg_publication p ON p.pubname = s.slot_name
              WHERE s.slot_name = $1 AND s.database = current_database()
-               AND s.confirmed_flush_lsn >= $2::text::pg_lsn AND s.invalidation_reason IS NULL",
+               AND s.confirmed_flush_lsn > $2::text::pg_lsn AND s.invalidation_reason IS NULL",
             )
             .bind(capture)
             .bind(marker)
@@ -269,8 +289,9 @@ async fn position(
         })
         .await?;
     Ok(Position {
-        identity: json!({"slot_name": capture, "active_pid": pid,
-        "backend_start": started, "publication_oid": publication, "reader_created_at": registration}),
+        identity: json!({"slot_name": capture, "stats_reset": reset,
+        "publication_oid": publication, "reader_created_at": registration}),
+        wal_sender: json!({"active_pid": pid, "backend_start": started}),
         confirmed_flush_lsn: confirmed,
     })
 }
