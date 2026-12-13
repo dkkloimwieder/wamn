@@ -197,3 +197,113 @@ async fn retention_deletes_only_values_with_a_successor_at_least_five_minutes_ol
     assert!(retained);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn maintenance_repairs_status_and_rejects_late_copies() -> anyhow::Result<()> {
+    use crate::control_sql::{set_project_status, status_mirrors};
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = common::system(&postgres).await;
+    let mut admin = wamn_postgres::connect(system.as_str()).await?;
+    let org = "fill".parse()?;
+    let project = "fixture".parse()?;
+    let env = "dev".parse()?;
+    let login = create_org_control_login(&mut admin, &org).await?;
+    let url = postgres.database_url(SYSTEM_DATABASE, login.login.as_str(), &login.password)?;
+    let control = wamn_postgres::pool(url.as_str(), 1).await?;
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    sqlx::raw_sql(
+        "INSERT INTO registry.project (org,id) VALUES ('fill','fixture');
+         SELECT registry.provision_env('fill','dev');
+         INSERT INTO registry.project_env (org,project,env,instance_suffix)
+         VALUES ('fill','fixture','dev','aaaaaaa1');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let database = common::project(&postgres, "fixture_dev").await;
+    let mut target = wamn_test_infrastructure::database::observer(&postgres, "fixture_dev").await?;
+    let login = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let repair = async || {
+        super::identities(
+            &control,
+            &org,
+            "https://identity.example.invalid",
+            &mut super::HistoryPositions::default(),
+            |triple, instance| {
+                std::future::ready((
+                    triple,
+                    instance,
+                    login.as_str().parse().map_err(anyhow::Error::from),
+                ))
+            },
+        )
+        .await
+    };
+
+    let initial = status_mirrors(&control, &org, Some(&project), None)
+        .await?
+        .remove(0);
+    let mut writer = wamn_postgres::connect(url.as_str()).await?;
+    let mut deactivate = provisioning_transaction(&mut writer).await?;
+    wamn_env::env_org::set_env_status(
+        &mut deactivate,
+        &org,
+        &project,
+        std::slice::from_ref(&env),
+        false,
+    )
+    .await?;
+    let mut project_writer = wamn_postgres::connect(url.as_str()).await?;
+    let mut activate = provisioning_transaction(&mut project_writer).await?;
+
+    // Project activation waits for the environment change on the org row.
+    // Queue behind the first read on the single-connection pool. A separate
+    // version query would run after deactivation commits and see a newer version.
+    let (updated, delayed, committed) = tokio::join!(
+        biased;
+        set_project_status(&mut activate, &org, &project, true),
+        status_mirrors(&control, &org, Some(&project), None),
+        async {
+            let _reader = control.acquire().await?;
+            deactivate.commit().await
+        },
+    );
+    committed?;
+    assert!(updated?);
+    let delayed = delayed?.remove(0);
+    assert!(delayed.active && delayed.version == initial.version);
+    let off = status_mirrors(&control, &org, None, Some(&env))
+        .await?
+        .remove(0);
+    assert!(!off.active);
+    activate.commit().await?;
+
+    repair().await?;
+    let state = "SELECT active, version FROM platform.env";
+    let (active, version): (bool, i64) = sqlx::query_as(state).fetch_one(&mut target).await?;
+    assert!(!active && version > off.version && off.version > delayed.version);
+    let mut writer = wamn_postgres::connect(database.as_str()).await?;
+    let mut tx = provisioning_transaction(&mut writer).await?;
+    wamn_authentication::administration::write_env_status(&mut tx, delayed.active, delayed.version)
+        .await?;
+    tx.commit().await?;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(state)
+            .fetch_one(&mut target)
+            .await?
+    );
+
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    wamn_env::env_org::set_env_status(&mut tx, &org, &project, &[env], true).await?;
+    tx.commit().await?;
+    repair().await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(state)
+            .fetch_one(&mut target)
+            .await?
+    );
+    Ok(())
+}

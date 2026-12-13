@@ -24,9 +24,9 @@ const DROP_USER_ROLE_SQL: &str = "DELETE FROM platform.user_role \
 
 /// The project database admission mirror. No row means active.
 const ENV_STATUS_ROW_SQL: &str = "INSERT INTO platform.env \
-    (active) VALUES ($1) \
-    ON CONFLICT (id) DO UPDATE SET active = EXCLUDED.active \
-    WHERE platform.env.active <> EXCLUDED.active";
+    (active, version) VALUES ($1, $2) \
+    ON CONFLICT (id) DO UPDATE SET active = EXCLUDED.active, version = EXCLUDED.version \
+    WHERE platform.env.version < EXCLUDED.version";
 
 /// Refuse a project database without platform rows. The database is the org
 /// boundary, so its rows name no project: the caller derives the project of
@@ -51,9 +51,11 @@ pub async fn require_platform_rows(client: &mut sqlx::PgConnection) -> Result<()
 pub async fn write_env_status(
     client: &mut sqlx::PgConnection,
     active: bool,
+    version: i64,
 ) -> Result<(), IdentityError> {
     sqlx::query(ENV_STATUS_ROW_SQL)
         .bind(active)
+        .bind(version)
         .execute(&mut *client)
         .await
         .map(|result| result.rows_affected())

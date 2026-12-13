@@ -156,7 +156,7 @@ where
             .await
             .map_err(|source| Error::new("publish NATS environment account", source))?;
         let disk_bytes = per_member_disk_bytes(limits.disk_storage, authority.nats_members());
-        nats_store::acknowledge(client, issuer, (org, env), limits, disk_bytes).await?;
+        nats_store::acknowledge(client, issuer, (org, env), issued_at, limits, disk_bytes).await?;
         Ok(Some(public_key))
     })
     .await

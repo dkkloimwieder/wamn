@@ -265,7 +265,7 @@ Projection records inherited administration as an `admin` assignment in each pro
 First-owner setup projects the grant into each active project database with an applied configuration.
 
 A user with a retained grant, including an org admin, stays active in every covered project database, even while the project is inactive.
-In the project database, only `platform.env.active` records whether the project is active. Project deactivation leaves user rows unchanged.
+In the project database, `platform.env` stores the combined project and environment status and its org version. Project deactivation leaves user rows unchanged.
 Every project database write carries the stamp of an active system user or a user with a row in that database.
 
 Org token issuance requires active org membership.

@@ -21,9 +21,7 @@
 //!
 //! The status routes mirror the combined project and env flags into
 //! `platform.env` in each affected project database
-//! (docs/architecture/execution.md#routing-and-availability): an inactivation
-//! writes the environments first and commits the system rows last, and an
-//! activation commits the system rows first.
+//! after committing the flag and the org status version.
 //!
 //! `project.create` writes a project of the org with no environment and no
 //! copied administrator grants (docs/architecture/execution.md#host-run-routes).
@@ -881,55 +879,6 @@ impl ControlRoutes<'_> {
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
         let project_scope = env.is_none().then_some(project);
         if let Some(env) = env {
-            status_envs(&mut transaction, self.org, project, env)
-                .await
-                .map_err(identity_refusal)?;
-        }
-        let mut before =
-            crate::control_sql::status_mirrors(&mut transaction, self.org, project_scope, env)
-                .await
-                .map_err(anyhow::Error::from)?;
-        transaction.commit().await.map_err(anyhow::Error::from)?;
-        let logins = async {
-            let mut logins = Vec::with_capacity(before.len());
-            for mirror in &before {
-                let triple = wamn_registry::Triple::new(
-                    self.org.clone(),
-                    mirror.env.clone(),
-                    mirror.project.clone(),
-                );
-                let login =
-                    self.logins
-                        .login(&triple, &mirror.instance)
-                        .await
-                        .map_err(|error| {
-                            tracing::warn!(%error, %triple, "no administration login");
-                            incomplete(&mirror.project, &mirror.env, &[])
-                        })?;
-                logins.push(ConnectionInput::from(login));
-            }
-
-            Ok::<_, Refusal>(logins)
-        }
-        .await;
-
-        // Finish pending revocations before making the project or environment active again.
-        if active {
-            self.refresh_nats_revocations(env, &before).await?;
-        }
-        let activation_logins = if active {
-            Some(logins)
-        } else {
-            for mirror in &mut before {
-                mirror.active = false;
-            }
-            self.write_statuses(attachment, caller, &before, logins?)
-                .await?;
-            None
-        };
-
-        let mut transaction = self.begin(&mut writer, attachment, caller).await?;
-        if let Some(env) = env {
             let envs = status_envs(&mut transaction, self.org, project, env)
                 .await
                 .map_err(identity_refusal)?;
@@ -947,25 +896,16 @@ impl ControlRoutes<'_> {
                 }));
             }
         }
+        transaction.commit().await.map_err(anyhow::Error::from)?;
+        drop(writer);
+
         let mirrors =
-            crate::control_sql::status_mirrors(&mut transaction, self.org, project_scope, env)
+            crate::control_sql::status_mirrors(self.control, self.org, project_scope, env)
                 .await
                 .map_err(anyhow::Error::from)?;
-        let stable = before.len() == mirrors.len()
-            && before.iter().zip(&mirrors).all(|(old, new)| {
-                old.project == new.project && old.env == new.env && old.instance == new.instance
-            });
-        if !stable {
-            return Err(anyhow::anyhow!("project deployment changed during status update").into());
-        }
-        transaction.commit().await.map_err(anyhow::Error::from)?;
-        if let Some(logins) = activation_logins {
-            self.write_statuses(attachment, caller, &mirrors, logins?)
-                .await?;
-        } else {
-            self.refresh_nats_revocations(env, &mirrors).await?;
-        }
-        Ok(())
+        let refresh = self.refresh_nats_revocations(env, &mirrors).await;
+        self.write_statuses(attachment, caller, &mirrors).await?;
+        refresh
     }
 
     async fn refresh_nats_revocations(
@@ -991,29 +931,38 @@ impl ControlRoutes<'_> {
         attachment: &HostAttachment,
         caller: &PrincipalId,
         mirrors: &[crate::control_sql::StatusMirror],
-        logins: Vec<ConnectionInput<'static>>,
     ) -> Result<(), Refusal> {
-        let mut completed: Vec<String> = Vec::new();
-        for (mirror, login) in mirrors.iter().zip(logins) {
-            let crate::control_sql::StatusMirror {
-                project,
-                env,
-                active,
-                ..
-            } = mirror;
-            match write_status(login, attachment, caller, *active).await {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        error = format!("{error:#}"),
-                        %project,
-                        %env,
-                        reference = attachment.reference,
-                        "a project database status write failed"
-                    );
-                    return Err(incomplete(project, env, &completed));
-                }
-            }
+        let mut completed = Vec::new();
+        for mirror in mirrors {
+            let project = &mirror.project;
+            let env = &mirror.env;
+            let triple = wamn_registry::Triple::new(self.org.clone(), env.clone(), project.clone());
+            let login = self
+                .logins
+                .login(&triple, &mirror.instance)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, %triple, "no administration login");
+                    incomplete(project, env, &completed)
+                })?;
+            write_status(
+                login.into(),
+                attachment,
+                caller,
+                mirror.active,
+                mirror.version,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    %project,
+                    %env,
+                    reference = attachment.reference,
+                    "a project database status write failed"
+                );
+                incomplete(project, env, &completed)
+            })?;
             completed.push(format!("{project}/{env}"));
         }
         Ok(())
@@ -1314,6 +1263,7 @@ async fn write_status(
     attachment: &HostAttachment,
     caller: &PrincipalId,
     active: bool,
+    version: i64,
 ) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(login)
         .await
@@ -1331,7 +1281,7 @@ async fn write_status(
         )
         .await?;
         require_platform_rows(&mut transaction).await?;
-        write_env_status(&mut transaction, active).await?;
+        write_env_status(&mut transaction, active, version).await?;
         transaction.commit().await?;
         anyhow::Ok(())
     }

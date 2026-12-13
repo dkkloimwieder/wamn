@@ -92,7 +92,7 @@ pub async fn set_env_status(
     envs: &[wamn_registry::EnvName],
     active: bool,
 ) -> Result<(), IdentityError> {
-    sqlx::query("UPDATE registry.env SET active = $4 \
+    let updated = sqlx::query("UPDATE registry.env SET active = $4 \
     WHERE org = $1 AND env = ANY($3) AND EXISTS (SELECT FROM registry.project_env p WHERE p.org=$1 AND p.env=registry.env.env AND p.project=$2 AND p.active)")
         .bind(org.as_str())
         .bind(project.as_str())
@@ -104,7 +104,13 @@ pub async fn set_env_status(
         .bind(active)
         .execute(&mut *client)
         .await
-        .map(|result| result.rows_affected())
         .map_err(|error| database_error(&error))?;
+    if updated.rows_affected() == 0 {
+        return Err(IdentityError::refused(
+            IdentityErrorType::NotFound,
+            IdentityRefusal::EnvNotFound,
+            "no active deployment matched the environment status change",
+        ));
+    }
     Ok(())
 }

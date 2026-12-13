@@ -1138,3 +1138,66 @@ async fn nats_refuses_a_job_jwt_at_its_deadline() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn reactivation_keeps_unpublished_status_revocations() -> Result<()> {
+    let platform = platform().await?;
+    register_projects(&platform).await?;
+    platform.publish("dev", Some(2)).await?;
+    let (user, _) = platform.env_user("dev").await?;
+    let (project_user, _) = platform
+        .sign_user(
+            "dev",
+            name::ENV_WORKER_ACCOUNT,
+            SignUser {
+                purpose: UserPurpose::Cdc {
+                    project: "billing".parse()?,
+                },
+                ..recovery("dev", "billing")?
+            },
+            &every_subject(),
+            None,
+        )
+        .await?;
+    let mut admin = platform.system.admin().await?;
+    let org = ORG.parse()?;
+    let env = "dev".parse()?;
+    for (statement, revoked) in [
+        (
+            "UPDATE registry.project SET active=$2 WHERE org=$1 AND id='billing'",
+            project_user,
+        ),
+        (
+            "UPDATE registry.env SET active=$2 WHERE org=$1 AND env='dev'",
+            user,
+        ),
+    ] {
+        for active in [false, true] {
+            let mut tx =
+                wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin)
+                    .await?;
+            sqlx::query(statement)
+                .bind(ORG)
+                .bind(active)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        assert!(
+            key_store::account_needs_refresh(
+                connect_identity(&platform.system, &platform.database_login).await?,
+                &platform.issuer,
+                &org,
+                &env
+            )
+            .await?
+        );
+        let (_, revision) = platform.publish("dev", None).await?;
+        assert!(
+            revision["nats"]["revocations"][revoked["sub"].as_str().context("user subject")?]
+                == revoked["iat"]
+        );
+    }
+    Ok(())
+}

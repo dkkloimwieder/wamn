@@ -74,6 +74,7 @@ pub(crate) struct StatusMirror {
     pub(crate) project: ProjectId,
     pub(crate) env: EnvName,
     pub(crate) active: bool,
+    pub(crate) version: i64,
     pub(crate) instance: InstanceSuffix,
 }
 
@@ -91,14 +92,15 @@ pub(crate) async fn platform_domain(
 
 /// Read effective admission for active deployments in the selected project or env.
 pub(crate) async fn status_mirrors(
-    connection: &mut PgConnection,
+    pool: &PgPool,
     org: &OrgId,
     project: Option<&ProjectId>,
     env: Option<&EnvName>,
 ) -> Result<Vec<StatusMirror>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String, bool, String)>(
-        "SELECT d.project, d.env, p.active AND e.active, d.instance_suffix
+    sqlx::query_as::<_, (String, String, bool, String, i64)>(
+        "SELECT d.project, d.env, p.active AND e.active, d.instance_suffix, o.status_version
          FROM registry.project_env d
+         JOIN registry.org o ON o.id=d.org
          JOIN registry.project p ON p.org=d.org AND p.id=d.project
          JOIN registry.env e ON e.org=d.org AND e.env=d.env
          WHERE d.org=$1 AND d.active AND ($2::text IS NULL OR d.project=$2)
@@ -108,35 +110,19 @@ pub(crate) async fn status_mirrors(
     .bind(org.as_str())
     .bind(project.map(ProjectId::as_str))
     .bind(env.map(EnvName::as_str))
-    .fetch_all(connection)
+    .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(project, env, active, instance)| {
+    .map(|(project, env, active, instance, version)| {
         Ok(StatusMirror {
             project: wamn_postgres::decode_text(project, 0)?,
             env: wamn_postgres::decode_text(env, 1)?,
             instance: wamn_postgres::decode_text(instance, 3)?,
             active,
+            version,
         })
     })
     .collect()
-}
-
-/// List the active database generations for an organization.
-///
-/// # Errors
-/// Returns an error if the query fails or a stored name cannot be decoded.
-pub(crate) async fn project_deployments(
-    pool: &PgPool,
-    org: &OrgId,
-) -> Result<Vec<(Triple, InstanceSuffix)>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT project, env, instance_suffix FROM registry.project_env WHERE org=$1 AND active ORDER BY project, env",
-    )
-    .bind(org.as_str())
-    .fetch_all(pool)
-    .await?;
-    deployment_coordinates(org, rows)
 }
 
 /// List active project databases with applied configuration.

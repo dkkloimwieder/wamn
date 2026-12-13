@@ -13,7 +13,7 @@ REVOKE INSERT, UPDATE ON identity.principal FROM wamn_control;
 GRANT SELECT ON identity.principal TO wamn_control;
 GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wamn_control;
 GRANT SELECT (platform_domain) ON registry.meta TO wamn_control;
-GRANT SELECT (id, active) ON registry.org TO wamn_control;
+GRANT SELECT (id, active, status_version) ON registry.org TO wamn_control;
 GRANT SELECT ON registry.integration_type, registry.integration_type_version,
     registry.integration_type_auth, registry.auth_type, registry.project_env, registry.env_app,
     registry.env_app_connection, registry.env_integration, registry.target, registry.env TO wamn_control;

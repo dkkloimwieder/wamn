@@ -5,8 +5,9 @@ use sqlx::Connection as _;
 use sqlx::postgres::PgConnectOptions;
 use std::{collections::HashMap, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
-use wamn_authentication::administration::AppTarget;
+use wamn_authentication::administration::{AppTarget, write_env_status};
 use wamn_env::prune_record_history::{expire_write_log, prune};
+use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_registry::{OrgId, Triple, instance_suffix::InstanceSuffix};
 
 #[cfg(test)]
@@ -49,9 +50,13 @@ pub(crate) async fn identities<F>(
 where
     F: Future<Output = (Triple, InstanceSuffix, anyhow::Result<PgConnectOptions>)>,
 {
-    let deployments = crate::control_sql::project_deployments(system, org).await?;
+    let deployments = crate::control_sql::status_mirrors(system, org, None, None).await?;
     let mut previous = std::mem::take(history);
-    for deployment in deployments {
+    for mirror in deployments {
+        let deployment = (
+            Triple::new(org.clone(), mirror.env, mirror.project),
+            mirror.instance,
+        );
         let mut position = previous.remove(&deployment);
         let (triple, instance, login) = login(deployment.0, deployment.1).await;
         let result = async {
@@ -63,6 +68,17 @@ where
                 .unwrap_or_else(|error| Err(error.into()))
             {
                 tracing::warn!(%error, %triple, "credential retention failed");
+            }
+            if let Err(error) = timeout(DATABASE_TIMEOUT, async {
+                let mut tx = provisioning_transaction(&mut project).await?;
+                write_env_status(&mut tx, mirror.active, mirror.version).await?;
+                tx.commit().await?;
+                anyhow::Ok(())
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()))
+            {
+                tracing::warn!(%error, %triple, "project status reconciliation failed");
             }
             let authority = timeout(DATABASE_TIMEOUT, async {
                 let mut system = system.acquire().await?;

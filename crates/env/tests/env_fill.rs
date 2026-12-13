@@ -45,6 +45,32 @@ async fn provisioner(connection: &mut sqlx::PgConnection) -> sqlx::Result<Princi
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn status_change_refuses_a_deployment_removed_after_lookup() -> anyhow::Result<()> {
+    use wamn_authentication::identity_error::IdentityRefusal;
+    use wamn_env::env_org::{set_env_status, status_envs};
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+
+    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+    let system = common::system(&postgres).await;
+    let mut control = wamn_postgres::connect(system.as_str()).await?;
+    let mut teardown = wamn_postgres::connect(system.as_str()).await?;
+    seed_org_project_env(&mut control).await?;
+    let target = wamn_registry::Triple::new("fill".parse()?, "dev".parse()?, "fixture".parse()?);
+    let mut tx = provisioning_transaction(&mut control).await?;
+    let envs = status_envs(&mut tx, &target.org, &target.project, &target.env).await?;
+    let mut removal = provisioning_transaction(&mut teardown).await?;
+    wamn_env::registry::deployment::deactivate(&mut removal, &target).await?;
+    removal.commit().await?;
+
+    let error = set_env_status(&mut tx, &target.org, &target.project, &envs, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.refusal(), Some(IdentityRefusal::EnvNotFound));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let system = common::system(&postgres).await;
@@ -81,7 +107,7 @@ async fn fill_copies_org_admins_into_inactive_projects() -> anyhow::Result<()> {
     let project = common::project(&postgres, "fixture_inactive").await;
     let mut client = wamn_postgres::connect(project.as_str()).await?;
     let mut mirror = common::transaction(&mut client, &provisioner, "admin:env-fill").await?;
-    write_env_status(&mut mirror, false).await?;
+    write_env_status(&mut mirror, false, 1).await?;
     mirror.commit().await?;
     fill(
         &mut authority_connection,

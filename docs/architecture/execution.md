@@ -240,8 +240,14 @@ It reads versioned authority under the org membership locks and commits before i
 The project transaction skips an older version, so a stale read cannot undo a revoke that the project database already applied.
 The provisional period is 60 seconds. An unavailable database does not stop the other copies.
 The four status routes need `org-admin`. A route updates the flag on its target in `registry.env` or `registry.project`.
-Control uses each affected project's administration login to write the combined project and env status to its row of `platform.env`.
-A deactivation commits the project database writes first. An activation commits the system row first.
+The same transaction advances `registry.org.status_version` and records any NATS revocations for identity to publish.
+Control commits and releases its writer before it contacts identity or a project database.
+One query reads both flags and the org version together. A project environment is active only if both flags are true.
+Control writes the result to `platform.env` only if the row is absent or the version is newer.
+If a copy fails, the route returns `app_write_incomplete`. The system change stays committed.
+The maintenance pass repairs missing or stale copies one database at a time. Identity retries unpublished revocations.
+There is no fixed delay for status changes. The host caches an active answer for `revocation_seconds`.
+A read that started before the write can cache the old answer after the write.
 If control admits a connection administration request before a grant revoke or project deactivation commits, the request can finish.
 Data, membership and role rows do not change with the status, and CDC stays attached.
 Control calls identity over HTTPS with a projected service account token for the `wamn-identity` audience.

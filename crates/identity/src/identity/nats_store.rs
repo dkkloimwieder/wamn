@@ -236,7 +236,7 @@ async fn read_env(
         "SELECT private_key_envelope, public_key, issued_at, project_count, claim_limits,
                 reserved_disk_bytes, published
          FROM identity.nats_key
-         WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3",
+         WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3 FOR UPDATE",
     )
     .bind(issuer)
     .bind(org.as_str())
@@ -484,15 +484,17 @@ pub(super) async fn acknowledge(
     client: &mut PgConnection,
     issuer: &str,
     (org, env): (&OrgId, &EnvName),
+    issued_at: i64,
     limits: Limits,
     disk_bytes: i64,
 ) -> Result<(), Error> {
     let mut tx = client.begin().await.map_err(database_error)?;
     bind_actor(&mut tx).await?;
+    // A status change can stage a newer revision while the resolver publishes this one.
     sqlx::query(
         "UPDATE identity.nats_key SET published = true, claim_limits = $4, reserved_disk_bytes = $5
          WHERE issuer = $1 AND key_type = 'env' AND org = $2 AND env = $3
-           AND (NOT published OR claim_limits <> $4 OR reserved_disk_bytes <> $5)",
+           AND issued_at = $6 AND (NOT published OR claim_limits <> $4 OR reserved_disk_bytes <> $5)",
     )
     .bind(issuer)
     .bind(org.as_str())
@@ -502,6 +504,7 @@ pub(super) async fn acknowledge(
         pending: None,
     }))
     .bind(disk_bytes)
+    .bind(issued_at)
     .execute(&mut *tx)
     .await
     .map_err(database_error)?;
@@ -565,6 +568,7 @@ async fn revoked_users(
     Ok(rows.into_iter().collect())
 }
 
+// The insert trigger locks and checks the environment and project flags.
 pub(super) async fn record_user(
     client: &mut PgConnection,
     issuer: &str,
@@ -577,9 +581,8 @@ pub(super) async fn record_user(
          SELECT $1, $2, $3, $4, $5, d.instance_suffix, $6
          FROM registry.env e JOIN registry.org o ON o.id = e.org
          LEFT JOIN registry.project_env d ON (d.org, d.env, d.project) = (e.org, e.env, $4)
-         LEFT JOIN registry.project p ON p.org = d.org AND p.id = d.project
-         WHERE (e.org, e.env) = ($2, $3) AND e.active AND o.active
-           AND ($4 IS NULL OR (d.active AND p.active))
+         WHERE (e.org, e.env) = ($2, $3) AND o.active
+           AND ($4 IS NULL OR d.active)
          ON CONFLICT (issuer, org, env, public_key) DO UPDATE
            SET issued_at = GREATEST(identity.nats_user.issued_at, EXCLUDED.issued_at)
            WHERE identity.nats_user.project IS NOT DISTINCT FROM EXCLUDED.project
