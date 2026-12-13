@@ -195,16 +195,31 @@ async fn app_credentials_prefer_the_token_then_the_saved_origin() -> anyhow::Res
         .await;
     assert!(result.is_err());
 
-    let environment = ControlHost::select(
-        "https://dev.stock.example:8443/shop/stock/api".into(),
-        Err(VarError::NotPresent),
-        Ok(origin.into()),
-        session_file,
-    )?;
-    let Credentials::Saved(file) = &environment.credentials else {
-        panic!("use the org session for the environment host");
-    };
-    assert_eq!(file.path, expected.path);
+    let management = "https://mgmt.stock.example:8443";
+    let dev = "https://dev.stock.example:8443";
+    for (target, configured, expected) in [
+        (app_url, management, management),
+        (dev, management, management),
+        (dev, origin, dev),
+        (dev, "https://mgmt.stock.example", dev),
+        (dev, "https://mgmt.other.example:8443", dev),
+        (
+            "https://a.dev.stock.example:8443",
+            management,
+            "https://a.dev.stock.example:8443",
+        ),
+    ] {
+        let client = ControlHost::select(
+            target.into(),
+            Err(VarError::NotPresent),
+            Ok(configured.into()),
+            session_file,
+        )?;
+        let Credentials::Saved(file) = client.credentials else {
+            panic!("use a saved session without a supplied token");
+        };
+        assert_eq!(file.origin, session_url(expected)?);
+    }
     Ok(())
 }
 

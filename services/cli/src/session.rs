@@ -38,7 +38,7 @@ const WEB_RESPONSE_LIMIT: usize = 8192;
 
 #[derive(Debug, Args)]
 pub struct LoginArgs {
-    /// HTTPS address of the org.
+    /// Management URL https://mgmt.<org>.<domain>.
     #[arg(long)]
     url: String,
     /// Account email. Omit this to enter it on the terminal.
@@ -51,7 +51,7 @@ pub struct LoginArgs {
 
 #[derive(Debug, Args)]
 pub struct LogoutArgs {
-    /// HTTPS address of the org. Defaults to WAMN_CONTROL_URL.
+    /// Management URL https://mgmt.<org>.<domain>. Defaults to WAMN_CONTROL_URL.
     #[arg(long)]
     url: Option<String>,
 }
@@ -70,8 +70,12 @@ pub(crate) struct SessionFile {
 }
 
 pub(crate) fn control_url() -> anyhow::Result<String> {
-    let url = env::var("WAMN_CONTROL_URL").context("set WAMN_CONTROL_URL")?;
-    ensure!(!url.trim().is_empty(), "WAMN_CONTROL_URL is empty");
+    let url = env::var("WAMN_CONTROL_URL")
+        .context("set WAMN_CONTROL_URL to https://mgmt.<org>.<domain>")?;
+    ensure!(
+        !url.trim().is_empty(),
+        "WAMN_CONTROL_URL is empty. Use https://mgmt.<org>.<domain>"
+    );
     Ok(url)
 }
 
@@ -213,7 +217,7 @@ impl SessionFile {
             let origin = self.origin.origin().ascii_serialization();
             if target != origin {
                 anyhow::bail!(
-                    "no saved session. Run `wamn login --url {origin}`, or unset WAMN_CONTROL_URL and run `wamn login --url {target}`. For automation, set WAMN_TOKEN"
+                    "no saved management session. Run `wamn login --url {origin}`, or unset WAMN_CONTROL_URL and run `wamn login --url {target}`. For automation, set WAMN_TOKEN"
                 );
             }
             anyhow::bail!(

@@ -7,7 +7,10 @@ use hyper::StatusCode;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
 use url::Url;
-use wamn_registry::{OrgId, name::org_audience};
+use wamn_registry::{
+    EnvName, OrgId,
+    name::{MANAGEMENT_LABEL, org_audience},
+};
 
 use crate::{component_verbs, route_request};
 
@@ -22,6 +25,21 @@ pub(crate) struct ControlHost {
 enum Credentials {
     Supplied(SecretString),
     Saved(SessionFile),
+}
+
+fn shares_management_session(origin: &Url, target: &Url) -> bool {
+    let Some((MANAGEMENT_LABEL, apex)) = origin.domain().and_then(|host| host.split_once('.'))
+    else {
+        return false;
+    };
+    let Some(host) = target.domain() else {
+        return false;
+    };
+    origin.port() == target.port()
+        && (host == apex
+            || host
+                .split_once('.')
+                .is_some_and(|(env, suffix)| suffix == apex && env.parse::<EnvName>().is_ok()))
 }
 
 impl ControlHost {
@@ -57,21 +75,8 @@ impl ControlHost {
                     Err(error) => return Err(error).context("read WAMN_CONTROL_URL"),
                 };
                 let url = target.to_string();
-                // An environment host can use its org's sign-in on the same HTTPS port.
                 let origin = origin
-                    .filter(|origin| {
-                        origin.port() == target.port()
-                            && origin.host_str().zip(target.host_str()).is_some_and(
-                                |(org_host, app_host)| {
-                                    org_host == app_host
-                                        || app_host
-                                            .strip_suffix(&format!(".{org_host}"))
-                                            .is_some_and(|prefix| {
-                                                prefix.parse::<wamn_registry::EnvName>().is_ok()
-                                            })
-                                },
-                            )
-                    })
+                    .filter(|origin| shares_management_session(origin, &target))
                     .unwrap_or(target);
                 (url, Credentials::Saved(session_file(origin)?))
             }
