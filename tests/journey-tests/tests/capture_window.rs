@@ -142,7 +142,7 @@ fn prepared(export: &str) -> anyhow::Result<PathBuf> {
 
 async fn exists(db: &mut PgConnection) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT to_regclass('digest_extra.entry') IS NOT NULL")
+        sqlx::query_scalar("SELECT to_regclass('inventory.entry') IS NOT NULL")
             .fetch_one(db)
             .await?,
     )
@@ -151,7 +151,7 @@ async fn exists(db: &mut PgConnection) -> anyhow::Result<bool> {
 async fn published(db: &mut PgConnection, capture: &str) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM pg_publication_tables
-        WHERE pubname = $1 AND schemaname = 'digest_extra' AND tablename = 'entry')",
+        WHERE pubname = $1 AND schemaname = 'inventory' AND tablename = 'entry')",
     )
     .bind(capture)
     .fetch_one(db)
@@ -159,13 +159,11 @@ async fn published(db: &mut PgConnection, capture: &str) -> anyhow::Result<bool>
 }
 
 async fn entries(db: &mut PgConnection) -> anyhow::Result<HashSet<String>> {
-    Ok(
-        sqlx::query_scalar("SELECT id::text FROM digest_extra.entry")
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect(),
-    )
+    Ok(sqlx::query_scalar("SELECT id::text FROM inventory.entry")
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 // The fixture declares no operations for digest_entry. Use the existing primary's
@@ -174,10 +172,10 @@ async fn write_entries(env: &Env, db: &mut PgConnection) -> anyhow::Result<HashS
     let before = entries(db).await?;
     common::inject_project_fault(
         env,
-        "INSERT INTO digest_extra.entry (id) VALUES (uuidv7()), (uuidv7())",
+        "INSERT INTO inventory.entry (id) VALUES (uuidv7()), (uuidv7())",
     )
     .await
-    .map_err(|_| anyhow::anyhow!("insert into digest_extra.entry failed"))?;
+    .map_err(|_| anyhow::anyhow!("insert into inventory.entry failed"))?;
     let mut inserted = entries(db).await?;
     inserted.retain(|id| !before.contains(id));
     ensure!(inserted.len() == 2, "the two inserts did not commit");
