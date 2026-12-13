@@ -29,7 +29,7 @@ mimalloc = { workspace = true }
 wamn-registry = { workspace = true }
 wamn-identity-client.workspace = true
 wamn-identity-protocol = { workspace = true }
-wamn-plugin = { workspace = true, features = ["wasm_component_model_implements"] }
+wamn-plugin = { workspace = true }
 wamn-postgres.workspace = true
 wamn-authentication = { workspace = true }
 wamn-digest.workspace = true

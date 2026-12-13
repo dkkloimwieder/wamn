@@ -153,10 +153,8 @@ fn lend_operation_transaction<T: 'static>(
     })
 }
 
-#[cfg(feature = "wasm_component_model_implements")]
 impl super::bindings::named_imports::wamn::postgres::statements::Host for ActiveCtx<'_> {}
 
-#[cfg(feature = "wasm_component_model_implements")]
 impl<T: 'static + Send> super::bindings::named_imports::wamn::postgres::statements::HostWithStore<T>
     for SharedCtx
 {
@@ -169,7 +167,6 @@ impl<T: 'static + Send> super::bindings::named_imports::wamn::postgres::statemen
         std::future::ready(lend_operation_transaction(accessor))
     }
 }
-#[cfg(feature = "wasm_component_model_implements")]
 impl<T: 'static + Send>
     super::bindings::named_imports::wamn::postgres::statements::HostTransactionWithStore<T>
     for SharedCtx
@@ -184,7 +181,6 @@ impl<T: 'static + Send>
         super::query::transaction_query(accessor, &rep, sql, params).await
     }
 }
-#[cfg(feature = "wasm_component_model_implements")]
 #[expect(
     clippy::unused_async_trait_impl,
     reason = "the generated destructor only releases a borrowed handle"

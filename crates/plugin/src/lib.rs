@@ -44,32 +44,6 @@ pub use resources::PgStatementTransaction;
 pub use status::{FailType, RunStatus};
 pub use write_log::WriteLogStore;
 
-#[cfg(not(feature = "wasm_component_model_implements"))]
-mod bindings {
-    wash_runtime::wasmtime::component::bindgen!({
-        path: [
-            "../../wit/wamn-connection",
-            "../../wit/wamn-ingress",
-            "../../wit/wamn-postgres",
-            "../../wit/wamn-node",
-            "../../wit/wamn-operation",
-            "../../wit/wasmcloud-blobstore",
-            "wit",
-        ],
-        world: "wamn:host/postgres-plugin@0.1.0",
-        imports: { default: async | trappable | tracing },
-        with: {
-            "wamn:postgres/statements.transaction": super::PgStatementTransaction,
-            "wamn:ingress/routing.authenticated-caller": wamn_app::ingress::AuthenticatedCaller,
-            // The engine owns the operation binding and the types its refusal names.
-            "wamn:postgres/types": wamn_engine::entry_operation::postgres_types,
-            "wamn:operation/operation": wamn_engine::entry_operation::operation,
-        },
-        wasmtime_crate: wash_runtime::wasmtime,
-    });
-}
-
-#[cfg(feature = "wasm_component_model_implements")]
 mod bindings {
     wash_runtime::wasmtime::component::bindgen!({
         path: [
@@ -98,7 +72,6 @@ mod bindings {
 }
 
 /// Each named SQL import borrows the same operation transaction.
-#[cfg(feature = "wasm_component_model_implements")]
 #[derive(Clone, Debug)]
 pub struct NamedStatements;
 
@@ -185,10 +158,7 @@ impl OperationHost {
         }
         statement_wit::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
 
-        #[cfg(not(feature = "wasm_component_model_implements"))]
-        let _ = component;
         // The component declares each named import. The host interface entry has no name.
-        #[cfg(feature = "wasm_component_model_implements")]
         bindings::named_imports::wamn::postgres::statements::add_to_linker::<_, SharedCtx>(
             linker,
             component,
@@ -224,7 +194,6 @@ impl HostPlugin for OperationHost {
         }
     }
 
-    #[cfg(feature = "wasm_component_model_implements")]
     fn supports_named_instances(&self) -> bool {
         true
     }
@@ -279,5 +248,5 @@ impl HostPlugin for OperationHost {
 #[path = "session_identity/tests.rs"]
 mod session_identity_tests;
 
-#[cfg(all(test, feature = "wasm_component_model_implements"))]
+#[cfg(test)]
 mod composed_statements_link;

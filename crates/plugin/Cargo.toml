@@ -5,9 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-wasm_component_model_implements = ["wash-runtime/wasm_component_model_implements", "wamn-engine/wasm_component_model_implements"]
-
 [dependencies]
 chrono = { workspace = true, features = ["std"] }
 postgres-protocol.workspace = true
@@ -40,14 +37,14 @@ wamn-authority = { workspace = true }
 wamn-connection = { workspace = true }
 wamn-connection-type.workspace = true
 wamn-digest = { workspace = true }
-wamn-engine = { workspace = true }
+wamn-engine = { workspace = true, features = ["wasm_component_model_implements"] }
 wamn-http.workspace = true
 wamn-event = { workspace = true }
 wamn-identity-protocol.workspace = true
 wamn-registry = { workspace = true }
 wamn-routes.workspace = true
 wamn-role.workspace = true
-wash-runtime = { workspace = true }
+wash-runtime = { workspace = true, features = ["wasm_component_model_implements"] }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
