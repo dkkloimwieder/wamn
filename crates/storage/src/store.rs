@@ -20,9 +20,13 @@ use tokio::time::Instant;
 pub struct ObjectPath(Path);
 
 impl ObjectPath {
-    /// Canonicalize the supplied key according to the object store's rules.
-    pub fn new(key: &str) -> Self {
-        Self(Path::from(key))
+    /// Parse a key without encoding or decoding its segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key contains an invalid segment.
+    pub fn new(key: &str) -> Result<Self, ObjectError> {
+        Ok(Self(Path::parse(key).map_err(object_store::Error::from)?))
     }
 }
 

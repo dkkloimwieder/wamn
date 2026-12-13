@@ -223,7 +223,7 @@ impl ContainerObjects {
     pub(super) fn path(&self, author_key: &str) -> Result<ObjectPath, StoreError> {
         let resolved =
             confinement::resolve_key(&self.prefix, author_key).map_err(StoreError::Confinement)?;
-        Ok(ObjectPath::new(&resolved))
+        ObjectPath::new(&resolved).map_err(|_| StoreError::Confinement(KeyRefusal::InvalidSegment))
     }
 
     fn raw_mutation_path(&self, author_key: &str) -> Result<ObjectPath, StoreError> {
@@ -332,7 +332,10 @@ impl ContainerObjects {
         use futures_util::TryStreamExt as _;
 
         let trimmed = self.prefix.trim_end_matches('/');
-        let scope = (!trimmed.is_empty()).then(|| ObjectPath::new(trimmed));
+        let scope = (!trimmed.is_empty())
+            .then(|| ObjectPath::new(trimmed))
+            .transpose()
+            .map_err(|_| StoreError::Confinement(KeyRefusal::InvalidSegment))?;
         let strip = scope
             .as_ref()
             .map_or_default(|path| format!("{}/", path.as_ref()));
@@ -649,6 +652,48 @@ mod tests {
                 !key.contains("org-a/labels"),
                 "listing leaked the bound prefix in {key:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn listed_keys_address_the_original_objects() {
+        let (container, _) = bound("/p");
+        let limit = "é".repeat((confinement::MAX_KEY_BYTES - "p/".len()) / "é".len());
+        let keys = ["%", "%25", &limit];
+        for key in keys {
+            container
+                .put(key, key.as_bytes().to_vec())
+                .await
+                .expect("put");
+        }
+
+        let listed = container.list().await.expect("list");
+        assert_eq!(listed, keys);
+        for key in listed {
+            assert_eq!(
+                container.head(&key).await.expect("head").size,
+                key.len() as u64
+            );
+            assert_eq!(
+                container
+                    .get_range(&key, 0, u64::MAX, ready(Ok(())))
+                    .await
+                    .expect("get"),
+                key.as_bytes()
+            );
+        }
+        container.clear(|_| ready(Ok(()))).await.expect("clear");
+        assert!(container.list().await.expect("list").is_empty());
+    }
+
+    #[test]
+    fn keys_with_empty_or_dot_segments_are_refused() {
+        let (container, _) = bound("p");
+        for key in ["a/", "a//b", "a/./b"] {
+            assert!(matches!(
+                container.path(key),
+                Err(StoreError::Confinement(KeyRefusal::InvalidSegment))
+            ));
         }
     }
 

@@ -367,7 +367,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let path = ObjectPath::new("item");
+        let path = ObjectPath::new("item").expect("valid key");
         let read = client.store.head(&path);
         tokio::select! {
             biased;

@@ -18,7 +18,7 @@ async fn rustfs_round_trips_objects_and_serves_a_presigned_get() -> anyhow::Resu
         address == Ipv4Addr::LOCALHOST
     })?;
 
-    let path = ObjectPath::new("files/plain.txt");
+    let path = ObjectPath::new("files/plain.txt")?;
     let contents = b"plain object";
     client.store.put(&path, contents.to_vec()).await?;
     assert_eq!(
@@ -26,7 +26,7 @@ async fn rustfs_round_trips_objects_and_serves_a_presigned_get() -> anyhow::Resu
         contents.as_slice()
     );
 
-    let multipart = ObjectPath::new("files/multipart.bin");
+    let multipart = ObjectPath::new("files/multipart.bin")?;
     // S3 requires at least 5 MiB for each part before the last part.
     let mut parts = vec![b'a'; 5 * 1024 * 1024];
     let mut upload = client

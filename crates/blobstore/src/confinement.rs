@@ -26,6 +26,8 @@ pub enum KeyRefusal {
     ParentTraversal,
     /// The key contained a NUL or other control character.
     ControlCharacter,
+    /// The key contained an empty or invalid segment.
+    InvalidSegment,
     /// The key exceeded [`MAX_KEY_BYTES`].
     TooLong,
 }
@@ -39,6 +41,7 @@ impl KeyRefusal {
             Self::Absolute => "key_absolute",
             Self::ParentTraversal => "key_parent_traversal",
             Self::ControlCharacter => "key_control_character",
+            Self::InvalidSegment => "key_invalid_segment",
             Self::TooLong => "key_too_long",
         }
     }
@@ -73,13 +76,18 @@ pub fn resolve_key(prefix: &str, author_key: &str) -> Result<String, KeyRefusal>
         return Err(KeyRefusal::ParentTraversal);
     }
 
+    if author_key.ends_with('/') {
+        return Err(KeyRefusal::InvalidSegment);
+    }
+
     let trimmed_prefix = prefix.trim_end_matches('/');
     let resolved = if trimmed_prefix.is_empty() {
         author_key.to_owned()
     } else {
         format!("{trimmed_prefix}/{author_key}")
     };
-    if resolved.len() > MAX_KEY_BYTES {
+    // Path::parse removes one leading slash from the bound prefix.
+    if resolved.strip_prefix('/').unwrap_or(&resolved).len() > MAX_KEY_BYTES {
         return Err(KeyRefusal::TooLong);
     }
     Ok(resolved)
