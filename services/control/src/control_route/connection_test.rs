@@ -72,10 +72,11 @@ impl ControlRoutes<'_> {
                 .await
                 .map_err(connection_refusal)?;
             authorized.commit().await.map_err(anyhow::Error::from)?;
+            drop(writer);
             let login = self.login(&project, &env).await?;
             let mut client = wamn_postgres::connect(login).await?;
             let mut facts = administration::read_system_facts(
-                &mut *writer,
+                self.control,
                 &mut client,
                 *caller,
                 self.org,
