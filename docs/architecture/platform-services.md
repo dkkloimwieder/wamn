@@ -239,7 +239,7 @@ Otherwise, it drops the store and aborts its socket work before returning.
 A queued caller starts a fresh store after it acquires the instance mutex.
 Dropping the invocation cancels its HTTP requests and connection tasks.
 Blob storage follows the [same invocation lifetime](#object-storage).
-HTTP clients pool connections within one invocation. Requests still share host and connection capacity limits.
+Requests share host and connection capacity limits.
 The host preserves the distinction between refusal before dispatch and a lost response after dispatch.
 An idempotency key alone creates no remote same-result guarantee.
 

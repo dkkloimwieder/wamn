@@ -1,4 +1,4 @@
-//! Pinned HTTP transport with pooling and response collection.
+//! Pinned HTTP transport with response collection.
 
 use std::{
     error::Error as StdError,
@@ -45,7 +45,6 @@ pub(crate) const MAX_HEADERS: usize = 100;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
-/// Shares pinned clients across host stores.
 #[derive(Clone)]
 pub struct HttpTransport {
     inner: Arc<Inner>,
