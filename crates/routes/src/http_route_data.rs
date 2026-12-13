@@ -19,6 +19,15 @@ pub struct RouteDefinition {
     pub auth_policy: serde_json::Value,
 }
 
+impl RouteDefinition {
+    pub fn requires_body_signature(&self) -> bool {
+        matches!(
+            parse_attachment_auth_policy(&self.auth_policy),
+            Some(AttachmentAuthPolicy::Signature { .. })
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Relation {
     pub schema: String,

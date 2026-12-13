@@ -265,12 +265,24 @@ async fn try_handle(
     let body_limit = usize::try_from(route.body_limit)
         .unwrap_or(usize::MAX)
         .min(BODY_BYTES);
-    let raw_body = read_bounded(body, body_limit).await?;
+    let signed_body = if route.requires_body_signature() {
+        Some(read_bounded(body, body_limit).await?)
+    } else {
+        None
+    };
     let caller = backend
-        .authenticate(&route, &head.headers, &raw_body)
+        .authenticate(
+            &route,
+            &head.headers,
+            signed_body.as_deref().unwrap_or_default(),
+        )
         .await
         .map_err(|rejection| rejection_response(&rejection))?;
 
+    let raw_body = match signed_body {
+        Some(bytes) => bytes,
+        None => read_bounded(body, body_limit).await?,
+    };
     let body_json = if method == "GET" {
         // A read carries its one request element in the query string, in the one
         // canonical encoding (docs/architecture/execution.md).

@@ -91,7 +91,7 @@ struct WasiBody {
 
 impl BodyReader for WasiBody {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyReadError> {
-        // The adapter calls this only after route selection and authentication.
+        // Only signature routes read the body before authentication.
         if let Some(request) = self.request.take() {
             let (result, receiver) = bindings::wit_future::new(|| Ok(()));
             let (stream, trailers) = Request::consume_body(request, receiver);

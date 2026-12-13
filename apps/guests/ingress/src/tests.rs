@@ -85,6 +85,7 @@ struct FakeBackend {
     etag: Option<String>,
     fault: Fault,
     authenticated_attachments: Vec<String>,
+    authenticated_body: Vec<u8>,
     validated_inputs: Vec<(String, String)>,
     invocations: Vec<OperationRequest<String>>,
 }
@@ -98,6 +99,7 @@ impl FakeBackend {
             response: response(200, r#"{"ok":true}"#),
             fault: Fault::None,
             authenticated_attachments: Vec::new(),
+            authenticated_body: Vec::new(),
             validated_inputs: Vec::new(),
             invocations: Vec::new(),
         }
@@ -130,10 +132,11 @@ impl Backend for FakeBackend {
         &mut self,
         route: &RouteDefinition,
         _headers: &[Header],
-        _body: &[u8],
+        body: &[u8],
     ) -> Result<Option<String>, AuthRejection> {
         self.authenticated_attachments
             .push(route.attachment_id.clone());
+        self.authenticated_body.extend_from_slice(body);
         self.auth.clone()
     }
 
@@ -275,7 +278,7 @@ fn an_authentication_refusal_never_reaches_invocation() {
     let output = block_on(handle_request(&mut backend, &mut body, &head()));
 
     assert_eq!(output.status, 401);
-    assert_eq!(body.reads, 2, "authentication follows bounded body reads");
+    assert_eq!(body.reads, 0);
     assert!(backend.invocations.is_empty());
 }
 
@@ -322,7 +325,7 @@ fn cancellation_while_awaiting_the_body_never_starts_invocation() {
     );
 
     assert_eq!(body.reads, 2, "the request awaited another body chunk");
-    assert!(backend.authenticated_attachments.is_empty());
+    assert!(!backend.authenticated_attachments.is_empty());
     assert!(backend.validated_inputs.is_empty());
     assert!(backend.invocations.is_empty());
 }
@@ -358,9 +361,6 @@ fn malformed_oversize_and_auth_refusals_never_invoke() {
             backend.invocations.is_empty(),
             "{name} unexpectedly invoked"
         );
-        if name == "auth" {
-            assert_eq!(body.reads, 2, "authentication follows bounded body reads");
-        }
     }
 }
 
@@ -450,6 +450,7 @@ fn a_read_authenticates_its_body_and_accepts_query_parameter_order() {
     let mut read = route();
     read.method = "GET".to_string();
     read.path = "/receipts/get".to_string();
+    read.auth_policy = json!({"modes":["signature"],"header":"X-Signature","credential":"test"});
     let request_element = json!({"filter": {"status": ["open"]}, "id": "r-1"});
     let query = read_query(request_element.as_object().unwrap());
     let mut get = head();
@@ -457,13 +458,11 @@ fn a_read_authenticates_its_body_and_accepts_query_parameter_order() {
     get.target = format!("/receipts/get?{query}");
 
     let mut backend = FakeBackend::new(read.clone());
-    let mut body = Chunks::json(&[b"{\"ignored\":true}"]);
+    let bytes = br#"{ "ignored": true }"#;
+    let mut body = Chunks::json(&[bytes]);
     let output = block_on(handle_request(&mut backend, &mut body, &get));
     assert_eq!(output.status, 200);
-    assert_eq!(
-        body.reads, 2,
-        "a read bounds its body before authentication"
-    );
+    assert_eq!(backend.authenticated_body, bytes);
     assert!(
         serde_json::from_str::<Value>(&backend.invocations[0].payload)
             .unwrap()

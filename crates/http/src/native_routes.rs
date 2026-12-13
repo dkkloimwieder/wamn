@@ -18,7 +18,7 @@ use wamn_routes::{HOST_ROUTE_BODY_LIMIT, HostAttachment, HostRouteSet, read_quer
 pub const CONTROL_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Admit and deliver one native JSON route request.
-/// Control authenticates headers before it reads the body. App authentication can use the body.
+/// Both native route sets authenticate headers before reading the body.
 pub async fn respond<E>(
     routes: HostRouteSet,
     request: Request<UnsyncBoxBody<Bytes, E>>,
@@ -55,12 +55,13 @@ where
             })
         })
         .collect();
-    let (caller, authenticate_body, timeout) = match routes {
-        HostRouteSet::Control => match authenticate(id, attachment, &headers, &[]).await {
-            Ok(caller) => (caller, None, CONTROL_BODY_READ_TIMEOUT),
-            Err(error) => return error_response(error.status, &error.code),
-        },
-        HostRouteSet::App => (None, Some(authenticate), wamn_app::MAX_HOST_CALL_DURATION),
+    let caller = match authenticate(id, attachment, &headers, &[]).await {
+        Ok(caller) => caller,
+        Err(error) => return error_response(error.status, &error.code),
+    };
+    let timeout = match routes {
+        HostRouteSet::Control => CONTROL_BODY_READ_TIMEOUT,
+        HostRouteSet::App => wamn_app::MAX_HOST_CALL_DURATION,
     };
     let read = Limited::new(body, HOST_ROUTE_BODY_LIMIT).collect();
     let body = match tokio::time::timeout(timeout, read).await {
@@ -76,13 +77,6 @@ where
             return error_response(413, "body-too-large");
         }
         Err(_) => return error_response(400, "invalid-body"),
-    };
-    let caller = match authenticate_body {
-        Some(authenticate) => match authenticate(id, attachment, &headers, &bytes).await {
-            Ok(caller) => caller,
-            Err(error) => return error_response(error.status, &error.code),
-        },
-        None => caller,
     };
     let authorized = resolve_authorized_host_route(routes, id, caller.as_ref());
     // File routes refuse missing callers before they decode the request.
@@ -155,4 +149,26 @@ pub fn response<E>(status: u16, json: impl Into<Bytes>) -> Response<UnsyncBoxBod
                 .boxed_unsync(),
         )
         .expect("native JSON response has a valid HTTP status")
+}
+
+#[tokio::test]
+async fn app_refuses_missing_credentials_before_reading_an_oversized_body() {
+    let routes = HostRouteSet::App;
+    let (_, route) = routes
+        .attachments()
+        .find(|(_, route)| route.path().is_some())
+        .unwrap();
+    let request = Request::builder()
+        .method(route.method())
+        .uri(route.path().unwrap())
+        .body(Full::new(Bytes::from(vec![0; HOST_ROUTE_BODY_LIMIT + 1])).boxed_unsync())
+        .unwrap();
+    let response = respond(
+        routes,
+        request,
+        async |_, _, _, _| Err(ingress::unauthorized()),
+        async |_, _, _, _| unreachable!(),
+    )
+    .await;
+    assert_eq!(response.status(), 401);
 }

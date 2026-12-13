@@ -38,7 +38,8 @@ An authored attachment selects signature authentication with `{"modes":["signatu
 The host resolves the handle through the connection facts reader for its project.
 The secret is `{"hmac":{"algorithm":"sha256","secret":"…"}}`.
 
-The ingress reads the body under the route and adapter limits before authentication.
+The ingress authenticates requests before it reads the body except on signature routes.
+On signature routes, the ingress first reads the body under the route and adapter limits.
 The host computes HMAC-SHA256, a keyed body digest, over these exact bytes.
 It compares the digest with the header signature in constant time.
 The header value is `sha256=<lowercase hex>`.
@@ -52,7 +53,7 @@ Signature authentication adds no timestamp or replay window.
 The method of a route follows from the type of its operation, and no author writes it.
 Deployment uses GET for a route to a `get`, `query` or `projection` operation. It uses POST for other routes.
 A GET carries exactly one request item in its query string.
-The router reads its bounded body for authentication, but takes the operation input from the query string.
+The router applies the body limit even though it takes the operation input from the query string.
 Each top-level member is one parameter, and its value is the compact JSON text of the member.
 The client encoder sorts parameter names and uses one escaping format so its requests share cache entries.
 The parser accepts any parameter order and valid escaping, and parses each value as JSON.
