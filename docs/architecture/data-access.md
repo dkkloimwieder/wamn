@@ -353,9 +353,12 @@ These rulings of the owner (2026-12-10) decide what the platform defends against
 4. No reply goes out before the commit of a read answers. A read stays three database trips and a write four.
 
 The begin batch, which sets the caller, and the write log claim stay SQL text with values escaped by PostgreSQL's literal rules.
-The owner names them as the only exception to the rule against building SQL text from values.
+The owner names them as exceptions to the rule against building SQL text from values.
 The `platform.finish_write_log` call of the commit batch is part of the write log claim exception.
-The exception keeps the begin of a transaction to one simple-protocol message.
+These exceptions keep the begin of a transaction to one simple-protocol message.
+The owner names one more exception: `crates/env/src/capture_sql.rs::ensure_publication`.
+PostgreSQL takes no parameters in `GRANT`, `CREATE PUBLICATION` and `REVOKE`, so this function escapes each name and value into the SQL text.
+There are no other exceptions.
 
 ### Guest session reset
 
