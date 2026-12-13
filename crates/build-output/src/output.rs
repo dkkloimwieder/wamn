@@ -73,11 +73,13 @@ fn is_build_output(directory: &Path) -> bool {
 #[must_use]
 pub fn is_input_path(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|relative| {
-        relative.components().all(|component| {
-            !["target", "node_modules", "dist"]
-                .iter()
-                .any(|excluded| component.as_os_str() == *excluded)
-        })
+        !relative.ancestors().any(|path| path.ends_with("web/dist"))
+            && relative.components().all(|component| {
+                !matches!(
+                    component.as_os_str().to_str(),
+                    Some("target" | "generated" | "node_modules" | ".git")
+                )
+            })
     })
 }
 

@@ -63,7 +63,7 @@ pub(crate) fn digest(
     let repository = workspace.parent().context("package workspace parent")?;
     let mut files = BTreeMap::new();
     for input in inputs {
-        hash_tree(repository, source.root(), input, &mut files)?;
+        hash_tree(repository, source.root(), input, input, &mut files)?;
     }
     let baseline = wamn_codegen::migrations::committed_tree(source.root())?;
     let environment = std::env::vars_os()
@@ -94,6 +94,7 @@ pub(crate) fn digest(
 
 fn hash_tree(
     repository: &Path,
+    package: &Path,
     root: &Path,
     path: &Path,
     files: &mut BTreeMap<String, Digest>,
@@ -107,15 +108,13 @@ fn hash_tree(
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            let name = entry.file_name();
-            if matches!(
-                name.to_str(),
-                Some("target" | "generated" | "node_modules" | "dist" | ".git")
-            ) || (path == root && matches!(name.to_str(), Some("web" | "tests")))
-            {
+            if path == package && matches!(entry.file_name().to_str(), Some("web" | "tests")) {
                 continue;
             }
-            hash_tree(repository, root, &entry.path(), files)?;
+            let child = entry.path();
+            if wamn_build_output::is_input_path(root, &child) {
+                hash_tree(repository, package, root, &child, files)?;
+            }
         }
     } else {
         let relative = path
@@ -139,5 +138,29 @@ fn file_digest(path: &Path) -> Result<Digest> {
             return Ok(format_sha256(&digest.finalize()));
         }
         digest.update(&buffer[..read]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_sql_in_a_dist_group_changes_the_build_inputs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("apps/example");
+        let group = root.join("query/dist");
+        fs::create_dir_all(&group)?;
+        let sql = group.join("list.sql");
+        let inputs = || -> Result<_> {
+            let mut files = BTreeMap::new();
+            hash_tree(directory.path(), &root, &root, &root, &mut files)?;
+            Ok(files)
+        };
+        fs::write(&sql, "SELECT 1")?;
+        let original = inputs()?;
+        fs::write(sql, "SELECT 2")?;
+        assert_ne!(original, inputs()?);
+        Ok(())
     }
 }

@@ -13,7 +13,7 @@ use wamn_package::manifest::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint, package_workspace};
+use wamn_build_output::{COMPILED_MANIFEST_NAME, fingerprint, is_input_path, package_workspace};
 use wamn_component_policy::PackageManifest;
 use wamn_digest::{Digest, bytes_sha256, canonical_json_bytes};
 use wamn_scalar::postgres_type;
@@ -366,6 +366,9 @@ fn source_paths(root: &Path) -> Result<Vec<PathBuf>> {
         for entry in fs::read_dir(root.join(&relative))? {
             let entry = entry?;
             let path = relative.join(entry.file_name());
+            if !is_input_path(Path::new(""), &path) {
+                continue;
+            }
             let type_ = entry.file_type()?;
             if path.starts_with("component") {
                 if type_.is_dir()
@@ -391,19 +394,7 @@ fn source_paths(root: &Path) -> Result<Vec<PathBuf>> {
                 || path.starts_with("command")
                 || path.starts_with("query");
             if type_.is_dir() {
-                if !matches!(
-                    entry.file_name().to_str(),
-                    Some(
-                        "target"
-                            | "node_modules"
-                            | ".git"
-                            | "web"
-                            | "component"
-                            | "data"
-                            | "tests"
-                            | "generated"
-                    )
-                ) {
+                if !matches!(path.to_str(), Some("web" | "data" | "tests")) {
                     directories.push(path);
                 }
             } else if authored_tree
