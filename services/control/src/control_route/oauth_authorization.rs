@@ -185,7 +185,7 @@ impl Authorization {
             .as_deref()
             .filter(|state| !state.is_empty())
             .ok_or_else(|| refused("missing state"))?;
-        let code = match query.error {
+        let code = match query.error.as_deref() {
             Some(error) => Err(refused(format!("provider refused authorization: {error}"))),
             None => query
                 .code
@@ -208,6 +208,19 @@ impl Authorization {
         let code = match code {
             Ok(code) => code,
             Err(error) => {
+                if let Some(error) = query.error.as_deref() {
+                    let oauth_error = match error {
+                        "invalid_request"
+                        | "unauthorized_client"
+                        | "access_denied"
+                        | "unsupported_response_type"
+                        | "invalid_scope"
+                        | "server_error"
+                        | "temporarily_unavailable" => error,
+                        _ => "other",
+                    };
+                    tracing::warn!(oauth_error, "OAuth authorization refused");
+                }
                 record_refusal(&event, &mut database, EventOutcome::Refused).await;
                 return Err(error);
             }
@@ -226,7 +239,10 @@ impl Authorization {
                 self.exchange(envelope, database, &code, &context, &authorization, state),
             )
             .await
-            .map_err(|error| failed("authorization exchange timed out", error))??;
+            .map_err(|error| {
+                tracing::warn!(category = "timeout", "OAuth authorization exchange failed");
+                failed("authorization exchange timed out", error)
+            })??;
             publish_callback(login, state, &authorization, &event, &lease, &token).await
         }
         .await;

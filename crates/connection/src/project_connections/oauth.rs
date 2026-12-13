@@ -299,6 +299,7 @@ async fn refresh(
                 fetch_and_encrypt(envelope, old?, fetch, lease.connection).await
             })
             .await
+            .inspect_err(|_| tracing::warn!(category = "timeout", "OAuth refresh failed"))
             .context("OAuth refresh timed out")??;
         let published = database
             .oauth_transaction(async |tx| {
@@ -463,6 +464,7 @@ async fn fetch_and_encrypt(
     let fetched_at = Instant::now();
     let mut fetched = fetch(old)
         .await
+        .inspect_err(|_| tracing::warn!(category = "fetch", "OAuth refresh failed"))
         .map_err(|_| anyhow::anyhow!("OAuth provider unavailable"))?;
     let seconds = fetched
         .expires_in

@@ -4,7 +4,7 @@ use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
     EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope,
     TokenResponse as _, TokenUrl,
-    basic::{BasicClient, BasicTokenType},
+    basic::{BasicClient, BasicErrorResponseType, BasicTokenType},
 };
 use serde::Deserialize;
 
@@ -106,6 +106,12 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Transport<'_> {
             let (parts, body) = request.into_parts();
             let request = hyper::Request::from_parts(parts, bytes::Bytes::from(body));
             let response = self.http.send_once(&self.decision, request).await?;
+            if response.status() != hyper::StatusCode::OK {
+                tracing::warn!(
+                    http_status = response.status().as_u16(),
+                    "OAuth token endpoint refused request"
+                );
+            }
             Ok(response.map(Vec::from))
         })
     }
@@ -209,7 +215,28 @@ impl<'a> Request<'a> {
                     .await
             }
         }
-        .map_err(|_| unavailable())?;
+        .map_err(|error| {
+            use oauth2::RequestTokenError;
+            match error {
+                RequestTokenError::ServerResponse(response) => {
+                    let oauth_error = match response.error() {
+                        BasicErrorResponseType::Extension(_) => "other",
+                        code => code.as_ref(),
+                    };
+                    tracing::warn!(oauth_error, "OAuth token request refused");
+                }
+                RequestTokenError::Request(_) => {
+                    tracing::warn!(category = "transport", "OAuth token exchange failed")
+                }
+                RequestTokenError::Parse(..) => {
+                    tracing::warn!(category = "parse", "OAuth token exchange failed")
+                }
+                RequestTokenError::Other(_) => {
+                    tracing::warn!(category = "other", "OAuth token exchange failed")
+                }
+            }
+            unavailable()
+        })?;
         let access = token.access_token().secret();
         if token.token_type() != &BasicTokenType::Bearer
             || access.is_empty()
@@ -217,6 +244,7 @@ impl<'a> Request<'a> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
         {
+            tracing::warn!(category = "invalid_token", "OAuth token exchange failed");
             return Err(unavailable());
         }
         Ok(Response {
@@ -332,4 +360,51 @@ pub async fn exchange_code(
         },
         expires_in: token.expires_in,
     })
+}
+
+#[tokio::test]
+async fn oauth_failure_logs_only_standard_provider_codes() {
+    use std::io::Read as _;
+    use tracing::instrument::WithSubscriber as _;
+
+    let request = Request::assertion(
+        "client",
+        "https://example.com/token",
+        None,
+        None,
+        String::new(),
+    )
+    .unwrap();
+    for (code, expected) in [
+        ("invalid_grant", "invalid_grant"),
+        ("private-extension", "other"),
+    ] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(writer))
+            .finish();
+        let send = |_: oauth2::HttpRequest| {
+            let body =
+                serde_json::json!({"error": code, "error_description": "private-description"});
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                hyper::Response::builder()
+                    .status(400)
+                    .body(serde_json::to_vec(&body).unwrap())
+                    .unwrap(),
+            ))
+        };
+        assert!(
+            request
+                .exchange(&send)
+                .with_subscriber(subscriber)
+                .await
+                .is_err()
+        );
+        let mut log = String::new();
+        reader.read_to_string(&mut log).unwrap();
+        assert!(log.contains(expected));
+        assert!(!log.contains("private-"));
+    }
 }

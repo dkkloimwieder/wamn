@@ -5,8 +5,8 @@ use hyper::header::{AUTHORIZATION, HeaderMap};
 use wamn_authority::CanonicalHttpTarget;
 use wamn_authority::connection::ConnectionError;
 use wamn_authority::connection_authority::{
-    AuthorityDecision, AuthorityError, HttpConnectionAuthority, HttpScheme, bound_http_target,
-    bound_oauth_token, resolve_http_request,
+    AuthorityDecision, AuthorityError, AuthorityErrorType, HttpConnectionAuthority, HttpScheme,
+    bound_http_target, bound_oauth_token, resolve_http_request,
 };
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Header, Request, Response};
 use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionFacts};
@@ -292,7 +292,16 @@ pub(crate) async fn token_endpoint(
     transport: &HttpTransport,
 ) -> Result<AuthorityDecision, AuthorityError> {
     let (authority, target, endpoint) = bound_oauth_token(connection, token_authority, token_url)?;
-    let mut decision = resolve(transport, &authority, &target).await?;
+    let mut decision = resolve(transport, &authority, &target)
+        .await
+        .inspect_err(|error| {
+            if error.error_type() == AuthorityErrorType::DnsResolutionFailed {
+                tracing::warn!(
+                    category = "transport",
+                    "OAuth token endpoint DNS resolution failed"
+                );
+            }
+        })?;
     decision.logical_url = endpoint;
     Ok(decision)
 }
