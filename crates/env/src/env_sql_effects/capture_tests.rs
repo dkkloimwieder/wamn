@@ -75,6 +75,40 @@ async fn package_apply_refuses_excluding_an_enabled_data_change_source() -> anyh
 }
 
 #[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn empty_publication_keeps_its_tables_on_retry() -> anyhow::Result<()> {
+    use crate::capture_sql::ensure_publication;
+
+    let project = database::project().await?;
+    let mut owner = connect(project.login_url(wamn_role::MIGRATION_ROLE)?.as_str()).await?;
+    let mut capture = connect(project.login_url(wamn_role::CDC_LOGIN)?.as_str()).await?;
+    ensure_publication(&mut owner, &mut capture, &project.database, "changes").await?;
+    assert!(cdc_in_place(&mut owner, "changes", &[]).await?);
+    let isolated: bool = sqlx::query_scalar(
+        "SELECT pubowner = current_user::regrole
+            AND NOT has_database_privilege(current_database(), 'CREATE')
+         FROM pg_publication WHERE pubname = 'changes'",
+    )
+    .fetch_one(&mut capture)
+    .await?;
+    assert!(isolated);
+
+    sqlx::raw_sql(
+        "CREATE TABLE public.item (id integer PRIMARY KEY);
+         ALTER PUBLICATION changes SET TABLE ONLY public.item",
+    )
+    .execute(&mut project.admin().await?)
+    .await?;
+    ensure_publication(&mut owner, &mut capture, &project.database, "changes").await?;
+    let tables = [PublicationTable {
+        schema: "public".parse()?,
+        name: "item".parse()?,
+    }];
+    assert!(cdc_in_place(&mut owner, "changes", &tables).await?);
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires: docker"]
 async fn publication_requires_a_usable_replica_identity() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;

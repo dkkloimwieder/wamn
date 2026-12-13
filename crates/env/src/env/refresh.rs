@@ -449,8 +449,9 @@ async fn apply_project<'a>(
             )
             .await?;
             let tables = applied.tables.as_deref().unwrap_or_default();
-            env_sql_effects::wait_publication(&owner, &publication, tables).await?;
-            if !registered {
+            if registered {
+                env_sql_effects::wait_publication(&owner, &publication, tables).await?;
+            } else {
                 platform.prepare_database(&capture).await?;
                 crate::capture_sql::apply_cdc_sql(
                     &owner,
@@ -458,6 +459,7 @@ async fn apply_project<'a>(
                     &applied.schemas,
                     &publication,
                     &connection.database,
+                    tables,
                 )
                 .await?;
             }

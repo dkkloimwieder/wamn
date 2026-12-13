@@ -2,7 +2,6 @@
 use super::Platform;
 use crate::env_sql_effects;
 use crate::registry::lifecycle_lock::LifecycleLock;
-use anyhow::{Context as _, ensure};
 pub use recovery::{ClosedCaptureGap, RecoveredCaptureGap};
 use wamn_postgres::database::connection_for;
 use wamn_registry::{Triple, instance_suffix::InstanceSuffix};
@@ -35,15 +34,6 @@ pub(super) async fn recover(
     let instance = env_sql_effects::instance(system, triple).await?;
     let owner =
         wamn_postgres::database::connection_for(triple, &instance, &platform.cluster.namespace);
-    let publication_exists = platform
-        .cluster
-        .publication_exists(&owner.database)
-        .await
-        .with_context(|| format!("read CDC Publication for {triple}"))?;
-    ensure!(
-        publication_exists,
-        "{triple} has no CDC Publication to recover"
-    );
     let capture = wamn_postgres::database::capture_configuration(owner)?;
     platform.prepare_database(&capture).await?;
     recovery::recover_capture_gap(triple, &instance, &capture.to_json()?, platform, system).await

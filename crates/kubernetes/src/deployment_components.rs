@@ -416,11 +416,7 @@ impl Target {
             .with_context(|| format!("read CDC reader Deployment {reader}"))
     }
 
-    pub async fn publication_exists(&self, database: &str) -> anyhow::Result<bool> {
-        Ok(self.publication_target(database).await?.is_some())
-    }
-
-    /// Read the current target so that a reclaim policy change can preserve it.
+    /// Read the table target when the project chart declares a Publication.
     pub async fn publication_target(&self, database: &str) -> anyhow::Result<Option<Value>> {
         Ok(request(self.publications().get_opt(database))
             .await?

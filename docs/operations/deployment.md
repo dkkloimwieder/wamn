@@ -854,11 +854,15 @@ Project upgrades omit the Helm wait flag. The worker saves the project's chart s
 Each project Cluster has a CA that signs four login certificates and a separate certificate for streaming replication.
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
-The project chart creates the PostgreSQL publication for change data capture (CDC).
+The project chart declares a CloudNativePG Publication only when change data capture (CDC) includes tables.
 During environment apply, the worker reads the publication tables from the installed package manifests.
 It uses an empty list for a new project.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
-CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
+CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema.
+For a new project, the worker temporarily grants `CREATE` on the database to `wamn_cdc`.
+That login creates and owns the empty publication. The worker revokes `CREATE` before it creates the replication slot.
+CloudNativePG updates the same publication when the first captured table appears.
+When the last table drops, Helm removes the Publication object. The `retain` policy keeps the SQL publication.
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
 The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project configuration, including app removals.
 The reader stays paused while a capture gap is open.

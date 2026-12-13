@@ -1,4 +1,5 @@
 {{- with and (not .Values.deleteData) .Values.publication }}
+{{- if .tables }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Publication
 metadata:
@@ -13,7 +14,6 @@ spec:
   cluster: {name: {{ .cluster }}}
   dbname: {{ .database }}
   target:
-    {{- if .tables }}
     objects:
     {{- range .tables }}
       - table:
@@ -21,10 +21,8 @@ spec:
           name: {{ .name | quote }}
           only: true
     {{- end }}
-    {{- else }}
-    objects: []
-    {{- end }}
   parameters:
     publish: {{ .publish | quote }}
   publicationReclaimPolicy: retain
+{{- end }}
 {{- end }}

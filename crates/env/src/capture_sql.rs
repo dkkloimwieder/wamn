@@ -141,13 +141,66 @@ pub fn drop_capture_sql(name: &str) -> String {
     )
 }
 
-/// Restore the CDC position, maps and grants after package SQL creates the model schemas.
+pub(crate) async fn publication_exists(
+    project: &mut sqlx::PgConnection,
+    name: &str,
+) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_publication WHERE pubname = $1)")
+            .bind(name)
+            .fetch_one(project)
+            .await?,
+    )
+}
+
+/// The capture login owns the publication so package migrations cannot alter it.
+pub(crate) async fn ensure_publication(
+    owner: &mut sqlx::PgConnection,
+    capture: &mut sqlx::PgConnection,
+    database: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let database = escape_identifier(database);
+    let role = escape_identifier(wamn_role::CDC_LOGIN);
+    let create = if publication_exists(capture, name).await? {
+        Ok(())
+    } else {
+        sqlx::QueryBuilder::new("GRANT CREATE ON DATABASE ")
+            .push(&database)
+            .push(" TO ")
+            .push(&role)
+            .build()
+            .execute(&mut *owner)
+            .await?;
+        sqlx::QueryBuilder::new("CREATE PUBLICATION ")
+            .push(escape_identifier(name))
+            .push(" WITH (publish = ")
+            .push(escape_literal(wamn_event::reader::CDC_PUBLISH))
+            .push(")")
+            .build()
+            .execute(capture)
+            .await
+            .map(drop)
+    };
+    // Also revoke on retry after an interruption between creation and revocation.
+    sqlx::QueryBuilder::new("REVOKE CREATE ON DATABASE ")
+        .push(database)
+        .push(" FROM ")
+        .push(role)
+        .build()
+        .execute(owner)
+        .await?;
+    create.context("create the project publication")
+}
+
+/// Prepare the publication, maps and grants before creating the capture position.
 pub async fn apply_cdc_sql(
     admin_database_url: &str,
     capture_database_url: &str,
     schemas: &[wamn_package::canonical_name::CanonicalName],
     cdc_name: &str,
     database: &str,
+    tables: &[wamn_package::package_schema::PublicationTable],
 ) -> anyhow::Result<()> {
     let mut client = wamn_postgres::connect(admin_database_url).await?;
     let connected: String = sqlx::query("SELECT current_database()")
@@ -168,6 +221,11 @@ pub async fn apply_cdc_sql(
     .map(drop)
     .context("restore CDC maps and grants")?;
     let mut capture = wamn_postgres::connect(capture_database_url).await?;
+    if tables.is_empty() {
+        ensure_publication(&mut client, &mut capture, database, cdc_name).await?;
+    }
+    drop(client);
+    crate::env_sql_effects::wait_publication(admin_database_url, cdc_name, tables).await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         crate::capture_sql::create_failover_capture_sql(cdc_name),
     ))

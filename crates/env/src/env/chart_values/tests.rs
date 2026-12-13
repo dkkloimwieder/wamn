@@ -702,7 +702,7 @@ fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
         }))?,
     );
 
-    for expected in [expected, json!([])] {
+    for expected in [Some(json!({"objects": expected})), None] {
         let tables: Vec<_> = captured_tables(&manifest).collect();
         let namespace = name::env_key(&triple.org, &triple.env);
         let mut values = super::publication_values(
@@ -720,7 +720,7 @@ fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
             .find(|object| object["kind"] == "Publication");
         assert_eq!(
             publication.map(|object| &object["spec"]["target"]).cloned(),
-            Some(json!({"objects": expected}))
+            expected
         );
         for model in manifest.models.values_mut() {
             model.cdc = Some(CdcDisposition::Excluded);

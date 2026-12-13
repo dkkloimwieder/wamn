@@ -52,13 +52,18 @@ pub(super) async fn recover_capture_gap(
         .await?
         .with_context(|| format!("{triple} has no CDC reader registration"))?;
     let pending = env_sql_effects::pending_capture_gap(system, triple).await?;
-    let (preflight, _) = env_sql_effects::inspect_capture(
+    let (preflight, mut project) = env_sql_effects::inspect_capture(
         admin_database_url,
         &database,
         &replication_name,
         pending.clone(),
     )
     .await?;
+    anyhow::ensure!(
+        crate::capture_sql::publication_exists(&mut project, &replication_name).await?,
+        "{triple} has no CDC publication to recover"
+    );
+    drop(project);
     anyhow::ensure!(
         !matches!(preflight, CaptureStatus::Healthy),
         "slot {replication_name} is healthy: {triple} has no capture gap"

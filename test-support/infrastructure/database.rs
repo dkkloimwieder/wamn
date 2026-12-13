@@ -390,6 +390,7 @@ pub async fn project_for(capacity: HostCapacity) -> Result<Project> {
         &[MODEL_SCHEMA.parse()?],
         &cdc_name,
         &database,
+        &[],
     )
     .await?;
     Ok(Project {

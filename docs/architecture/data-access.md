@@ -60,7 +60,7 @@ The role can read model history tables. It has no access to their position seque
 The platform owner creates model schemas. Package apply grants USAGE on each model schema to `wamn_app` and `wamn_platform`.
 It grants USAGE and CREATE on that schema to the migration login. These grants do not apply to future platform schemas.
 The separate catalog connection creates platform-owned relations. The table and sequence defaults do not cover those relations.
-CDC requires model schemas to exist. It prepares capture after package SQL runs.
+The worker prepares capture before model schemas exist. Each package adds its model tables after migration.
 
 The project database retains an immutable history in `platform.connection_event`.
 The platform login can append events and read the history and its lookup tables.
@@ -1375,7 +1375,7 @@ Runtime privileges remain the database's responsibility.
 
 ## Event capture
 
-The project publication starts with an empty table list.
+The worker creates an empty PostgreSQL publication as `wamn_cdc`. CloudNativePG manages membership only while the table list contains tables.
 The owning package sets capture when it declares a model. It can set `cdc = "excluded"` to omit the table.
 WAMN refuses a later change before it runs any package migration.
 If a package removes a model and drops its table, WAMN treats a later declaration as a new model.

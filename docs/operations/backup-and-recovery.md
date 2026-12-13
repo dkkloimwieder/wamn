@@ -167,10 +167,10 @@ If an older instance's Cluster is gone, its other kept resources remain.
 ## Recover after total loss of the live Cluster
 
 1. Follow [Restore to a separate Cluster](#restore-to-a-separate-cluster) to recover the archive into `<cluster>-restore`.
-2. Read the restored superuser URI as shown above. Dump the entire project database.
+2. Read the restored superuser URI as shown above. Exclude the old publication from the project dump.
 
    ```bash
-   pg_dump --dbname="$restored_db_uri" --format=custom --file=project.dump
+   pg_dump --dbname="$restored_db_uri" --format=custom --no-publications --file=project.dump
    ```
 
 3. After the restore and dump finish, delete the old project generation. This deletes the old ObjectStore.
@@ -234,7 +234,14 @@ If an older instance's Cluster is gone, its other kept resources remain.
    After the load, `wamn_migration` owns every restored relation.
    The two existing `pg_stat_statements` views belong to the extension.
 
-The project is down from the loss until the load finishes.
+6. Before you resume writes, apply the environment file again.
+   The worker reads the restored package manifests and updates the new publication.
+
+   ```bash
+   wamn env apply --env env.yaml
+   ```
+
+The project is down from the loss until the second apply finishes.
 Writes after the last archived WAL segment are lost.
 The new generation uses new logins and a new CDC slot.
 The old archive prefix stays in the bucket.
