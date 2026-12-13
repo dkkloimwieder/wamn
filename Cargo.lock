@@ -6408,6 +6408,7 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "url",
+ "uuid",
  "wamn-build",
  "wamn-component-admission",
  "wamn-digest",

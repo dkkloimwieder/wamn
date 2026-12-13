@@ -23,10 +23,7 @@ pub(crate) fn request(
         }
         Vec::new()
     } else {
-        let request_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-            .to_string();
+        let request_id = uuid::Uuid::new_v4().to_string();
         serde_json::to_vec(&json!([{"request_id":request_id,"value":value}]))?
     };
     hyper::Request::builder()

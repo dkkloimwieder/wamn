@@ -30,6 +30,7 @@ rustix = { workspace = true, features = ["termios"] }
 secrecy.workspace = true
 tempfile.workspace = true
 url.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 wamn-release.workspace = true
 wamn-component-admission = { workspace = true, features = ["wasm_component_model_implements"] }
 wamn-env = { workspace = true }
