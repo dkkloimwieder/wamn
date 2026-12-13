@@ -1339,6 +1339,7 @@ The host bounds its wait for queue commits before it stops workloads. The host r
 NATS keeps unadmitted events for redelivery. The host defers operator stops for resident workloads.
 At the end of the delay, the host stops accepting connections and refuses new HTTP requests on existing connections.
 The host waits for ingress connections to close and reserves time to stop workloads and clean up the native runtime.
+The host stops workloads locally and proceeds to native cleanup without waiting for the operator to send stop requests.
 After refusal, the edge closes idle upstream connections within about one renewal period (three seconds by default) plus its cleanup interval.
 At the start of drain, the host closes idle PostgreSQL connections for both logins in every project.
 Active connections close when their work ends. Requests can acquire fresh connections during drain.

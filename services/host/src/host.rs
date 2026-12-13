@@ -896,11 +896,11 @@ async fn stop_combined_after(
     shutdown: Shutdown<'_>,
 ) -> anyhow::Result<()> {
     tokio::pin!(listener_gone, control_gone);
-    let (mut result, mut control_failed) = tokio::select! {
+    let mut result = tokio::select! {
         biased;
-        error = &mut control_gone => (error, true),
-        error = &mut listener_gone => (error, false),
-        result = signal => (result, false),
+        error = &mut control_gone => error,
+        error = &mut listener_gone => error,
+        result = signal => result,
     };
     let started = Instant::now();
     let deadline = started + shutdown.budget;
@@ -925,10 +925,7 @@ async fn stop_combined_after(
             if !delay.is_zero() {
                 tokio::select! {
                     biased;
-                    error = &mut control_gone => {
-                        result = error;
-                        control_failed = true;
-                    }
+                    error = &mut control_gone => result = error,
                     error = &mut listener_gone => result = error,
                     () = async {
                         // Keep the full routing delay after the last workload report.
@@ -953,24 +950,15 @@ async fn stop_combined_after(
             )
             .await
             .context("admitted workflow commits exceeded the drain bound");
-            let workloads = tokio::time::timeout_at(workload_deadline, async {
-                let stopped = stop_workloads.await;
-                if !control_failed {
-                    tokio::select! {
-                        biased;
-                        error = &mut control_gone => {
-                            if result.is_ok() {
-                                result = error;
-                            }
-                        }
-                        result = shutdown.workload_drain.wait_for_operator_stops() => result?,
-                    }
-                }
-                stopped
-            })
-            .await
-            .context("workload stops exceeded the drain bound")
-            .and_then(std::convert::identity);
+            let workloads = tokio::time::timeout_at(workload_deadline, stop_workloads)
+                .await
+                .context("workload stops exceeded the drain bound")
+                .and_then(std::convert::identity);
+            if result.is_ok()
+                && let std::task::Poll::Ready(error) = futures_util::poll!(&mut control_gone)
+            {
+                result = error;
+            }
             let native = tokio::time::timeout_at(deadline, cleanup)
                 .await
                 .context("native cleanup exceeded the drain bound")

@@ -1,6 +1,6 @@
 //! Workload identity policy around the runtime's default OCI start.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -33,7 +33,6 @@ enum Owner {
 struct WorkloadAdmission {
     draining: bool,
     workloads: BTreeMap<Arc<str>, Owner>,
-    pending_operator_stops: BTreeSet<Arc<str>>,
 }
 
 /// Owns each workload from admission through teardown.
@@ -149,7 +148,6 @@ impl WorkloadCommand<'_> {
                     *owner = Owner::Resident;
                 } else {
                     state.workloads.remove(&self.id);
-                    state.pending_operator_stops.remove(&self.id);
                 }
                 self.active = false;
             }
@@ -283,7 +281,6 @@ impl WorkloadDrain {
         let mut command = None;
         let mut found = false;
         self.state.send_if_modified(|state| {
-            let changed = state.pending_operator_stops.remove(id);
             if let Some((key, owner)) = state.workloads.get_key_value(id) {
                 found = true;
                 let next = match *owner {
@@ -300,12 +297,12 @@ impl WorkloadDrain {
                         });
                         Owner::OperatorStop
                     }
-                    _ => return changed,
+                    _ => return false,
                 };
                 *state.workloads.get_mut(id).expect("stop found workload") = next;
                 return true;
             }
-            changed
+            false
         });
         command.ok_or_else(|| {
             let (workload_state, message) = if found {
@@ -331,12 +328,6 @@ impl WorkloadDrain {
     pub(super) fn begin_drain(&self) {
         self.state.send_modify(|state| {
             state.draining = true;
-            state.pending_operator_stops = state
-                .workloads
-                .iter()
-                .filter(|(_, owner)| matches!(owner, Owner::Resident | Owner::Starting))
-                .map(|(id, _)| Arc::clone(id))
-                .collect();
             for owner in state.workloads.values_mut() {
                 if *owner == Owner::Resident {
                     *owner = Owner::AwaitingDrainReport;
@@ -462,14 +453,6 @@ impl WorkloadDrain {
             })
             .await?;
         result
-    }
-
-    pub(super) async fn wait_for_operator_stops(&self) -> anyhow::Result<()> {
-        self.state
-            .subscribe()
-            .wait_for(|state| state.pending_operator_stops.is_empty())
-            .await?;
-        Ok(())
     }
 }
 
@@ -658,7 +641,6 @@ mod tests {
             .await
             .unwrap();
         local.await.unwrap();
-        drain.wait_for_operator_stops().await.unwrap();
         let reply = drain.stop_action("app").err().unwrap();
         assert_eq!(
             reply.workload_status.unwrap().workload_state(),
@@ -793,10 +775,8 @@ mod tests {
         assert!(futures_util::poll!(&mut shutdown).is_pending());
         assert!(!*stopping.borrow());
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(futures_util::poll!(&mut shutdown).is_pending());
-        assert!(*stopping.borrow());
-        assert!(drain.stop_action("app").is_err());
         shutdown.await.unwrap();
+        assert!(*stopping.borrow());
     }
 
     #[tokio::test(start_paused = true)]
@@ -968,7 +948,6 @@ mod tests {
             reply.workload_status.unwrap().workload_state(),
             v2::WorkloadState::Stopping
         );
-        drain.wait_for_operator_stops().await.unwrap();
         finish_other.notify_one();
         assert!(local.await.is_err());
     }
