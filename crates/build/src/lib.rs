@@ -108,9 +108,8 @@ async fn build_with_inputs(
     if matches!(request.describe, DescribeMode::Cached)
         && let Ok(marker) = fingerprint::read(&output)
         && marker.input == before
+        && let Ok((bytes, manifest_digest)) = cached_manifest(&output, &marker)
     {
-        let (bytes, manifest_digest) =
-            fingerprint::read_artifact(&output, &marker, Path::new(COMPILED_MANIFEST_NAME))?;
         let manifest = PackageManifest::from_slice(&bytes)?;
         return Ok(BuiltPackage {
             package: manifest.package,
@@ -175,6 +174,21 @@ async fn build_with_inputs(
         package: manifest.package,
         manifest_digest,
     })
+}
+
+fn cached_manifest(output: &Path, marker: &Fingerprint) -> Result<(Vec<u8>, Digest)> {
+    // fingerprint::read already requires every recorded file to exist.
+    for path in wamn_release::package_source::migration_paths(output)? {
+        anyhow::ensure!(
+            marker.outputs.contains_key(Path::new(&path)),
+            "unrecorded migration {path}"
+        );
+    }
+    let manifest = Path::new(COMPILED_MANIFEST_NAME);
+    for path in marker.outputs.keys().filter(|path| *path != manifest) {
+        fingerprint::read_artifact(output, marker, path)?;
+    }
+    fingerprint::read_artifact(output, marker, manifest)
 }
 
 /// Derive the development version from the complete build fingerprint.
@@ -345,6 +359,44 @@ mod source_dependency_tests {
                 .map(|name| root.join(name))
                 .into()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::fs;
+    use wamn_digest::bytes_sha256;
+
+    #[test]
+    fn reuse_requires_matching_outputs_and_migration_list() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path();
+        let mut marker = Fingerprint {
+            input: bytes_sha256(b"input"),
+            outputs: Default::default(),
+        };
+        for path in [
+            PathBuf::from(COMPILED_MANIFEST_NAME),
+            wamn_build_output::component_path("example"),
+            PathBuf::from("migrations/1_initial.sql"),
+        ] {
+            let file = output.join(&path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::write(file, b"original")?;
+            marker.outputs.insert(path, bytes_sha256(b"original"));
+        }
+        cached_manifest(output, &marker)?;
+        for path in marker.outputs.keys() {
+            let file = output.join(path);
+            fs::write(&file, b"changed")?;
+            assert!(cached_manifest(output, &marker).is_err());
+            fs::write(file, b"original")?;
+        }
+        fs::create_dir(output.join("history"))?;
+        fs::write(output.join("history/2_extra.sql"), b"extra")?;
+        assert!(cached_manifest(output, &marker).is_err());
         Ok(())
     }
 }

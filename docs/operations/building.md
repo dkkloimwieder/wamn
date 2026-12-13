@@ -307,7 +307,8 @@ Build the packages before compiling the apps workspace. Its sources include file
 
 A `<package>.fingerprint` file sits beside each package output directory.
 The build writes it after generation and guest compilation finish.
-A matching signature and all expected output files let the next build reuse the output.
+The next build reuses the output only if the input signature, every output digest, and the migration file list match.
+Any mismatch triggers a full build.
 Artifact readers use the finished output even if the authored sources change later.
 An overlay reads its base manifest and component bytes from the base output.
 The build calls the composer library directly.

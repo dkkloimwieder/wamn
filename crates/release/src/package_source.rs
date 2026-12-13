@@ -56,6 +56,20 @@ pub(super) fn is_migration_path(path: &Path) -> bool {
 /// Read regular files at the depth SQLx uses for migrations.
 pub(super) fn read_migrations(root: &Path) -> anyhow::Result<Vec<MigrationSource>> {
     let root = migration_root(root);
+    migration_paths(&root)?
+        .into_iter()
+        .map(|relative_path| {
+            let path = root.join(&relative_path);
+            Ok(MigrationSource {
+                relative_path,
+                bytes: std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+            })
+        })
+        .collect()
+}
+
+/// List migration files relative to a resolved migration directory.
+pub fn migration_paths(root: &Path) -> anyhow::Result<Vec<String>> {
     let mut migrations = Vec::new();
     for relative in MIGRATION_DIRECTORIES {
         let directory = root.join(relative);
@@ -87,13 +101,10 @@ pub(super) fn read_migrations(root: &Path) -> anyhow::Result<Vec<MigrationSource
             let file_name = name
                 .to_str()
                 .with_context(|| format!("{} is not UTF-8", path.display()))?;
-            migrations.push(MigrationSource {
-                relative_path: format!("{relative}/{file_name}"),
-                bytes: std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-            });
+            migrations.push(format!("{relative}/{file_name}"));
         }
     }
-    migrations.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    migrations.sort_unstable();
     Ok(migrations)
 }
 
