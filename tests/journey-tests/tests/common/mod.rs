@@ -57,6 +57,7 @@ use wamn_package::local_operation::LocalOperation;
 use wamn_package::registered_operation::RegisteredOperation;
 use wamn_registry::{OrgId, Triple, name};
 
+pub(crate) mod capture;
 pub(crate) mod cluster;
 pub(crate) use cluster::{Cluster, Observed, exec, run};
 #[path = "../../support/cluster.rs"]

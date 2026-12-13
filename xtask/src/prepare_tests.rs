@@ -140,15 +140,21 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     .await
     .context("prepare the second installed-digest fixture build")?;
     let mut capture_fixtures = Vec::new();
-    for (directory, export, all) in [
-        (".capture-filtered", "WAMN_CAPTURE_FILTERED_SOURCE", false),
-        (".capture-disabled", "WAMN_CAPTURE_DISABLED_SOURCE", true),
+    for (directory, export, variant) in [
+        (
+            ".capture-filtered",
+            Some("WAMN_CAPTURE_FILTERED_SOURCE"),
+            "filtered",
+        ),
+        (".capture-disabled/single", None, "single"),
+        (
+            ".capture-disabled",
+            Some("WAMN_CAPTURE_DISABLED_SOURCE"),
+            "empty",
+        ),
     ] {
         let version = Version {
-            pre: Prerelease::new(&format!(
-                "capture-{timestamp}-{}",
-                if all { "disabled" } else { "filtered" }
-            ))?,
+            pre: Prerelease::new(&format!("capture-{timestamp}-{variant}"))?,
             ..fixture_version.clone()
         };
         let prepared = fixture_variant(
@@ -161,10 +167,10 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             |staged| {
                 let manifest = staged.join("wamn.k");
                 let source = fs::read_to_string(&manifest)?;
-                let marker = if all {
-                    "            owner = \"platform_fixture\""
-                } else {
+                let marker = if variant == "filtered" {
                     "        small_counter = manifest.Model(\"small_counter\", _schema) {"
+                } else {
+                    "            owner = \"platform_fixture\""
                 };
                 ensure!(
                     source.contains(marker),
@@ -174,12 +180,26 @@ pub(super) async fn run(root: &Path) -> Result<()> {
                     manifest,
                     source.replace(marker, &format!("{marker}\n            cdc = \"excluded\"")),
                 )?;
+                let fixtures = root.join("tests/journey-tests/fixtures/capture");
+                if variant != "filtered" {
+                    let migrations = staged.join("migrations");
+                    let create = "0100_entry.sql";
+                    fs::copy(fixtures.join(create), migrations.join(create))?;
+                    if variant == "single" {
+                        add_fixture_model(staged, &fixtures)?;
+                    } else {
+                        let drop_entry = "0101_drop_entry.sql";
+                        fs::copy(fixtures.join(drop_entry), migrations.join(drop_entry))?;
+                    }
+                }
                 Ok(())
             },
         )
         .await
-        .with_context(|| format!("prepare {export}"))?;
-        capture_fixtures.push((export, prepared));
+        .with_context(|| format!("prepare {variant} capture fixture"))?;
+        if let Some(export) = export {
+            capture_fixtures.push((export, prepared));
+        }
     }
     let workflow = wamn_build::build_guest(
         root,
@@ -536,6 +556,10 @@ fn installed_digest_edits(root: &Path, staged: &Path) -> Result<()> {
         "missing installed-digest migrations in {}",
         fixtures.display()
     );
+    add_fixture_model(staged, &fixtures)
+}
+
+fn add_fixture_model(staged: &Path, fixtures: &Path) -> Result<()> {
     let model = fs::read_to_string(fixtures.join("model.k"))?;
     let manifest = staged.join("wamn.k");
     let authored = fs::read_to_string(&manifest)?;

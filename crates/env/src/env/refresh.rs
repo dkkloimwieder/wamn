@@ -369,11 +369,33 @@ async fn apply_project<'a>(
     let triple = release.triple;
     let connection = release.connection;
     let owner = connection.to_json()?;
-    if project.tables.is_none() && !project.schemas.is_empty() {
+    let registered = env_sql_effects::capture_registration(lock, triple)
+        .await?
+        .is_some();
+    let publication =
+        wamn_registry::name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+    // A package can commit before the deploy saves its publication.
+    if registered
+        || (!project.schemas.is_empty()
+            && platform
+                .cluster
+                .database_exists(&connection.database)
+                .await?)
+    {
         platform.prepare_database(connection).await?;
-        let selection = super::operation::publication_selection(platform, &owner).await?;
+        let mut selection = super::operation::publication_selection(platform, &owner).await?;
+        env_sql_effects::retain_published_tables(
+            &owner,
+            &publication,
+            project.tables.as_deref().unwrap_or_default(),
+            &mut selection.tables,
+        )
+        .await?;
         project.schemas = selection.schemas;
         project.tables = Some(selection.tables);
+    } else {
+        project.schemas.clear();
+        project.tables = Some(Vec::new());
     }
 
     let sizing = project.sizing;
@@ -425,17 +447,8 @@ async fn apply_project<'a>(
             )
             .await?;
             let tables = applied.tables.as_deref().unwrap_or_default();
-            let publication = wamn_registry::name::cdc_object_name(
-                &triple.org,
-                &triple.project,
-                &triple.env,
-                instance,
-            );
             env_sql_effects::wait_publication(&owner, &publication, tables).await?;
-            if env_sql_effects::capture_registration(lock, triple)
-                .await?
-                .is_none()
-            {
+            if !registered {
                 platform.prepare_database(&capture).await?;
                 crate::capture_sql::apply_cdc_sql(
                     &owner,
@@ -459,6 +472,8 @@ async fn apply_project<'a>(
                     document,
                 )
                 .await?;
+            } else if !registered {
+                env_sql_effects::save_deployment(lock, triple, None).await?;
             }
             Ok(())
         },

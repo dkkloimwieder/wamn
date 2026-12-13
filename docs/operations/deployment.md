@@ -855,7 +855,7 @@ Each project Cluster has a CA that signs four login certificates and a separate 
 See [Backup and recovery](backup-and-recovery.md) for backup settings.
 The worker reads each required PostgreSQL cluster, Database, and reader Deployment by name.
 The project chart creates the PostgreSQL publication for change data capture (CDC).
-During environment apply, the worker uses the publication tables from the saved settings for the project database instance.
+During environment apply, the worker reads the publication tables from the installed package manifests.
 It uses an empty list for a new project.
 For each project, the worker waits for the database to be applied and allows up to 120 seconds for it to accept a SQL connection.
 CloudNativePG creates the database and assigns ownership to `wamn_migration`. The worker installs the project schema. It checks the publication in SQL before it creates the replication slot.
@@ -878,7 +878,8 @@ Type the same `ORG/ENV/PROJECT` at the terminal prompt, or pass `--confirm ORG/E
 Plain deactivation keeps the project stream and the registered reader credential. Identity revokes other project users.
 The worker removes application access to the retained database.
 For the last active project, the worker removes the host group. The environment boundary release keeps the shared host credentials.
-With `--data`, the worker stops the reader before it removes the stream, replication slot and database.
+With `--data`, the worker stops the reader and clears its registration.
+It then removes the stream, the project credential from the shared Secret, the replication slot and the database.
 The next apply creates a new Cluster and reader.
 
 These lifecycle requests return Jobs. The CLI polls `env.operation_status`.

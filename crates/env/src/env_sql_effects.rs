@@ -221,6 +221,12 @@ pub(crate) async fn retain_published_tables(
     previous: &[wamn_package::package_schema::PublicationTable],
     tables: &mut Vec<wamn_package::package_schema::PublicationTable>,
 ) -> anyhow::Result<()> {
+    if previous
+        .iter()
+        .all(|table| tables.binary_search(table).is_ok())
+    {
+        return Ok(());
+    }
     let mut project = connect(owner).await?;
     let retained: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname::text, c.relname::text
@@ -849,6 +855,17 @@ pub(crate) async fn clear_applied_bundle(
         .context("clear the applied bundle before changing the environment")
 }
 
+pub(crate) async fn clear_capture_registration(
+    system: &LifecycleLock,
+    triple: &Triple,
+) -> anyhow::Result<()> {
+    let mut client = system.client().await;
+    let mut transaction = provision_project_env::provisioning_transaction(&mut client).await?;
+    crate::registry::deployment::clear_capture_registration(&mut transaction, triple).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 /// Record deactivation after teardown while the caller holds the lifecycle lock.
 pub(crate) async fn deactivate_registry_row(
     system: &LifecycleLock,
@@ -945,14 +962,16 @@ async fn reserve_project(
 pub(crate) async fn save_deployment(
     system: &LifecycleLock,
     triple: &Triple,
-    configuration: &EnvConfiguration,
+    configuration: Option<&EnvConfiguration>,
 ) -> anyhow::Result<()> {
     let mut connection = system.client().await;
     let mut tx = provision_project_env::provisioning_transaction(&mut connection).await?;
-    ensure!(
-        crate::registry::configuration::write(&mut tx, configuration).await?,
-        "provision the environment before applying configuration"
-    );
+    if let Some(configuration) = configuration {
+        ensure!(
+            crate::registry::configuration::write(&mut tx, configuration).await?,
+            "provision the environment before applying configuration"
+        );
+    }
     sqlx::query(sqlx::AssertSqlSafe(upsert_event_reader_sql()))
         .bind(triple.org.as_str())
         .bind(triple.project.as_str())

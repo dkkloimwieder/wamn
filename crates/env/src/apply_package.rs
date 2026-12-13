@@ -168,6 +168,9 @@ async fn apply(
     tx.commit().await?;
     wamn_postgres::migrations::run(&mut executor, package.migrations, table).await?;
     let mut tx = migration::begin(client).await?;
+    let tables =
+        wamn_package::package_schema::captured_tables(&package.manifest).collect::<Vec<_>>();
+    crate::env_sql_effects::require_replica_identity(&mut tx, &tables).await?;
     entity_maps::reconcile_entity_maps(&mut tx, &schemas, &plan, &package.manifest).await?;
     for schema in &schemas {
         sqlx::raw_sql(sqlx::AssertSqlSafe(

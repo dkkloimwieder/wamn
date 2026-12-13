@@ -44,6 +44,30 @@ const OBSERVE_DEADLINE: Duration = Duration::from_mins(5);
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
 
 common::journey! {
+    "requires: cluster, bin:helm, env:WAMN_CAPTURE_DISABLED_SOURCE",
+    async fn deploying_the_first_and_removing_the_last_table_preserves_capture() -> anyhow::Result<()> {
+        let empty = rollback_source("WAMN_CAPTURE_DISABLED_SOURCE")?;
+        let single = empty.parent().context("capture fixture workspace")?.join("single").join(FIXTURE_PACKAGE);
+        let env = Org::create().await?.apply(FIXTURE).await?;
+        let original = common::capture::mark(&env).await?;
+        let publishes_tables = async || -> anyhow::Result<bool> {
+            let mut project = env.observe().await?;
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_publication_tables WHERE pubname=$1)",
+            ).bind(&original.name).fetch_one(&mut project.connection).await?)
+        };
+        ensure!(!publishes_tables().await?, "new project published tables");
+        env.deploy(&single, FIXTURE).await?;
+        ensure!(publishes_tables().await?, "first deploy published no tables");
+        ensure!(common::capture::observe(&env).await? == original, "first deploy changed capture");
+        env.deploy(&empty, FIXTURE).await?;
+        ensure!(!publishes_tables().await?, "last table remained published");
+        ensure!(common::capture::observe(&env).await? == original, "empty deploy changed capture");
+        Ok(())
+    }
+}
+
+common::journey! {
     "requires: cluster, bin:helm, env:WAMN_CAPTURE_FILTERED_SOURCE, env:WAMN_CAPTURE_DISABLED_SOURCE",
     async fn package_capture_and_recovery_follow_published_changes() -> anyhow::Result<()> {
         let filtered = rollback_source("WAMN_CAPTURE_FILTERED_SOURCE")?;

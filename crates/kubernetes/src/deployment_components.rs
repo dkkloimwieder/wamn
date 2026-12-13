@@ -468,6 +468,19 @@ impl Target {
         )
     }
 
+    /// Remove only this project's entry from the shared environment Secret.
+    pub async fn remove_credentials(&self, name: &str, key: &str) -> anyhow::Result<()> {
+        use kube::api::{Patch, PatchParams};
+
+        let secrets = Api::<Secret>::namespaced(self.client.client(), &self.namespace);
+        let patch = Patch::Merge(serde_json::json!({"data": {key: null}}));
+        match request(secrets.patch(name, &PatchParams::default(), &patch)).await {
+            Ok(_) => Ok(()),
+            Err(error) if status_matches(&error, 404, "NotFound") => Ok(()),
+            Err(error) => Err(error).context("remove project reader credentials"),
+        }
+    }
+
     /// Read credentials if the Secret and its data key exist.
     ///
     /// # Errors

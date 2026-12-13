@@ -112,6 +112,7 @@ async fn deactivate_locked(
         }
         if data {
             platform.cluster.stop_reader(triple, reader_uid).await?;
+            env_sql_effects::clear_capture_registration(system, triple).await?;
             remove_capture(platform, triple, &instance, project_connection, &mut lines).await?;
         } else {
             if release_present {
@@ -265,6 +266,9 @@ async fn remove_capture(
         }
         Err(error) => return Err(error),
     }
+
+    let (secret, entry) = super::broker::cdc_secret_entry(triple);
+    platform.cluster.remove_credentials(&secret, &entry).await?;
 
     // Slot administration belongs to the capture login on the recorded cluster.
     if let Some(project_connection) = project_connection {
