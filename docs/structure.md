@@ -133,7 +133,7 @@ Trust `x-forwarded-for` only from configured proxy hops. Use one Argon2 check pe
 Keep the token, key freshness, cookie, and CSRF contracts in [Request execution](architecture/execution.md#caller-authentication).
 Use cert-manager for the identity, NATS, and system database CAs. Distribute their public roots with trust-manager. Keep CA private keys out of Helm release records.
 
-The runtime operator watches all namespaces. Keep its `-host-namespaces` argument fixed. Use one NATS deployment for scheduling and data. Split them only if measurement shows that data traffic delays scheduling.
+The runtime operator watches all namespaces. Omit the `-host-namespaces` argument. Use one NATS deployment for scheduling and data. Split them only if measurement shows that data traffic delays scheduling.
 Use NATS operator JWT mode with the full resolver. Identity pushes signed account JWTs and returns signed user JWTs.
 Identity uses the operator root key to sign the operator JWT and every account JWT. Each account key signs its own user JWTs.
 Use an account per environment, the `PLATFORM` account, and the system account. Store limits and subject permissions in JWTs, including each user's inbox prefix. Clients use TLS and a credentials file or a JWT with a local user key.

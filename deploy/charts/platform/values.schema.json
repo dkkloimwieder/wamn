@@ -421,7 +421,7 @@
               "items": {
                 "type": "string",
                 "not": {
-                  "pattern": "^-{1,2}(watch|host)-namespaces($|=.+$)"
+                  "pattern": "^-{1,2}(host-namespaces($|=)|watch-namespaces($|=.+$))"
                 }
               }
             }

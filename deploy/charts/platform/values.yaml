@@ -38,7 +38,6 @@ runtime-operator:
       - --nats-inbox-prefix=_INBOX_wasmcloud-operator
       - -nats-creds=/etc/wamn/nats/operator.creds
       - -nats-ca=/etc/wamn/nats/ca.crt
-      - -host-namespaces=
     volumes:
       - name: nats-operator
         projected:
