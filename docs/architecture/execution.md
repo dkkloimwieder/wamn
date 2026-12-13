@@ -224,7 +224,7 @@ The native HTTP contract is version 0.10.0. `env.status` returns the whole resul
 `control.mine` reads `wamn_system` through the `control` login of the org.
 An org member can read this summary. The console shows administrative pages only to org admins and project admins.
 
-The two landing routes are open to org members. App discovery uses current project access in each environment.
+Application hostnames serve control routes with `Member` authority for the landing page. App discovery uses current project access in each environment.
 Org administration routes need a current `org-admin` row of the caller in the token's org. They answer 403 `permission-denied` without it.
 A project route needs that row, or a current `project-admin` row of the caller in the project that the request names.
 A write runs in one transaction on a second `control` login, which holds one write at a time.
@@ -751,7 +751,9 @@ PAT and signature policies on the application host retain their existing behavio
 Identity returns tokens as JSON to `wamn-web`, which sets the browser cookies and returns only the principal ID and expiry times.
 The web proxy checks the source of unsafe cookie-authenticated requests before forwarding the session as a bearer token.
 Host and control admit sessions only through `Authorization: Bearer`.
-The browser stores access and renewal tokens in HttpOnly cookies.
+The browser stores access and renewal tokens in host-only HttpOnly cookies.
+Applications on one hostname share one browser session. A script in one application can call another with the current user’s permissions.
+An administrator signs in separately at `https://mgmt.<org>.<domain>`.
 The shared browser runtime signs in to the deployment's org and renews on load.
 If it can extend the token, it aims to renew a minute before token expiry.
 At the login limit, it waits until login expiry.
@@ -832,8 +834,8 @@ Calls return `unauthorized` until a callback stores the first token.
 Candidate `connection.test` returns `needs an authorized token` for this authentication type.
 
 The public control origin serves `GET /oauth/callback` without a session.
-The control configuration supplies that origin from `route_hosts.control`, including during development on `kind`.
-The host appends `/oauth/callback` to that origin.
+Control appends `/oauth/callback` to the management origin from `public_origin`.
+Register `https://mgmt.<org>.<domain>/oauth/callback` with each provider. Update existing registrations.
 `connection.authorize` stores 32 random bytes as base64url state and an encrypted PKCE verifier for ten minutes.
 PKCE binds the authorization code to the verifier through a SHA-256 challenge.
 The authorization URL preserves existing query parameters and adds the state, callback address, scopes, and S256 challenge.
@@ -1220,7 +1222,7 @@ The [address owner](../../apps/platform_ui/src/address.ts) keeps the audience in
 A screen receives the transport, address parameters, query values, permitted actions, `open(path)`, and `close()`.
 The shell fills action paths from the address parameters.
 Reloading a screen renews its cookie session without browser storage. A screen without a session asks for the password at that address.
-The host root uses the org from `/config.json` to sign in. It opens the landing page after sign-in.
+The application hostname at `/` uses the org from `/config.json` to sign in. It opens the landing page after sign-in.
 A member opens an app from that page. An org administrator can open the org console from the chooser or empty page.
 
 The [page components](../../apps/platform_ui/src/page.tsx) wrap dashboards in wfe `Theme` and `DashboardShell` at viewport height.
@@ -1270,7 +1272,10 @@ Its navigation override keeps the organization, project, and environment hierarc
 An empty audience sets `navigation={false}` to omit the pane and its toggle.
 The application owns addresses, permission filtering, and page actions.
 
-The platform UI calls `/api/wamn_control` on the org's control host.
+The platform UI calls `/wamn_control/...` directly on its current hostname.
+Web redirects the management root to `/urn:wamn:org:<org>`.
+On an application hostname, web redirects this path and its descendants to the management host.
+Both redirects preserve the query and return HTTP 307 with `Cache-Control: no-store`.
 Its [deployment](../operations/deployment.md#platform-ui-files) owns the edge routing and the org-only configuration.
 
 A revision-bearing operation needs a declared compatible record read and revision mapping.

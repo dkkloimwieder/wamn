@@ -5,6 +5,10 @@ It authenticates org sessions and checks current authority before each operation
 It has no application release, route guest, runtime operator registration, or host heartbeat.
 The org chart deploys the `control` image.
 
+Web serves all control routes at `https://mgmt.<org>.<domain>` for every environment in the org.
+Application hostnames serve only control routes with `Member` authority.
+Web returns HTTP 404 for administration routes and the OAuth callback on application hostnames.
+
 Start the service with `wamn-control platform`. Control reads `/etc/wamn/control/settings.json`.
 The org chart renders the control settings and mounts the org control login and system database CA.
 Control reads the mounted identity CA from `/etc/identity-ca/ca.crt`.
@@ -17,7 +21,7 @@ The worker verifies that its apply login, pod namespace, and registry mapping be
 | Field | Meaning |
 | --- | --- |
 | `org` | Org served by this process |
-| `public_origin` | Public control origin |
+| `public_origin` | Management origin for control and the environment worker |
 | `database`, `apply_database` | Public connection objects for control SQL and worker lifecycle locks |
 | `apply_transaction_host` | Worker endpoint for SQL that needs no session state. It uses the port, login, and TLS settings from `apply_database`. |
 | `identity_issuer` | Shared identity endpoint for token verification and user administration |

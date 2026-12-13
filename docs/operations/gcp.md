@@ -1137,10 +1137,11 @@ The owner runs step 1. The agent runs steps 2 through 7.
    Make sure that the ResourceQuota and LimitRange each have the name `wamn-env` in `<org>--<env>`.
    Make sure that both namespaces have the `default-deny` network policy.
    Send these requests through the Gateway. Make sure that curl accepts the certificate.
-   Control answers `/api/session` with a JSON `route-not-found` error.
+   Web returns HTTP 404 for `/api/session`. The management root redirects to the org console with HTTP 307.
    The `/` path returns HTTP 404 with an empty body until you upload the UI and the org chart selects its digest. [Platform UI files](deployment.md#platform-ui-files)
 
    ```bash
+   curl -i "https://mgmt.$ORG.wamn.dev/"
    curl -i "https://$ORG.wamn.dev/api/session"
    curl -i "https://$ORG.wamn.dev/"
    ```
@@ -1784,7 +1785,8 @@ curl -sv --trace-config http/2 -o /dev/null -I \
 Sign in with your own user just before the run, so that the session is new.
 
 ```bash
-wamn login --url https://dkk.wamn.dev
+export WAMN_CONTROL_URL=https://mgmt.dkk.wamn.dev
+wamn login --url "$WAMN_CONTROL_URL"
 cargo xtask inventory-bench --app-url https://dkk.wamn.dev/inventory/wamn-inventory/api \
   --config apps/wamn_inventory/bench/default.yaml --out /var/tmp/inventory-bench \
   --protocol h2 --stream-limit 100

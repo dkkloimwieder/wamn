@@ -38,15 +38,16 @@ Use a new installation and an org user with the following permissions. Add `wamn
 | Open stock | `inventory/open` |
 | Read current stock with `--rows` | `inventory/current` |
 
-For kind, follow the [local TLS instructions](../../docs/operations/deployment.md#local-access-and-owner-invitation) to trust the local CA. Sign in once at the org URL.
+For kind, follow the [local TLS instructions](../../docs/operations/deployment.md#local-access-and-owner-invitation) to trust the local CA. Sign in at the management URL.
 
 ```bash
-wamn login --url 'https://<org host>'
+export WAMN_CONTROL_URL='https://mgmt.<org>.<domain>'
+wamn login --url "$WAMN_CONTROL_URL"
 ```
 
 Enter your password at the prompt. To read it from standard input, pass `--password-stdin` and `--email`.
 Unset `WAMN_TOKEN` before you use the saved login.
-Set `WAMN_CONTROL_URL` to the same org URL when the app uses an environment host.
+Use the same HTTPS port for management and application calls.
 Set `WAMN_APP_URL` to the HTTPS app URL ending in `/<project>/wamn-inventory/api`.
 
 ```bash

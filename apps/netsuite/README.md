@@ -111,7 +111,7 @@ See [integration administration](../../docs/operations/deployment.md#project-int
 2. Set the control URL, session token, and target project and environment:
 
    ```sh
-   export WAMN_CONTROL_URL='https://<organization-control-host>'
+   export WAMN_CONTROL_URL='https://mgmt.<org>.<domain>'
    export WAMN_TOKEN='<project-administrator-session-token>'
    NETSUITE_PROJECT=example
    NETSUITE_ENV=dev

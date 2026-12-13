@@ -395,8 +395,8 @@ The local outbox is temporary pod storage. Keep invitation codes and passwords o
 
 A port-forward connects a local port to a pod.
 The control Service selects the org's control Deployment, `c-<org>`.
-Use `<org>.<base>`, where `<base>` is the platform chart's `platformDomain`.
-The example uses org `local` and host `local.wamn.localhost`.
+Use `mgmt.<org>.<base>`, where `<base>` is the platform chart's `platformDomain`.
+The example uses org `local` and host `mgmt.local.wamn.localhost`.
 Export the cluster access file to a private directory:
 
 ```bash
@@ -408,18 +408,18 @@ kubectl --kubeconfig /tmp/wamn-local-access/kubeconfig -n local \
 ```
 
 Keep that command running while you use the service.
-Send control requests to `http://127.0.0.1:8080` with `Host: local.wamn.localhost`.
+Send control requests to `http://127.0.0.1:8080` with `Host: mgmt.local.wamn.localhost`.
 From another terminal, read the unauthenticated control response:
 
 ```bash
-curl -i -H 'Host: local.wamn.localhost' http://127.0.0.1:8080/wamn_control/control/mine
+curl -i -H 'Host: mgmt.local.wamn.localhost' http://127.0.0.1:8080/wamn_control/control/mine
 ```
 
 This request must return HTTP 401.
 A permitted control query requires a password-login token for the org audience.
 The local TLS ingress listens on host port 443.
 Port 80 reaches the same ingress controller.
-For the same control call through web on port 80, use `http://local.wamn.localhost/wamn_control/control/mine`.
+For the same control call through web on port 80, use `http://mgmt.local.wamn.localhost/wamn_control/control/mine`.
 On port 443, the org certificate covers `local.wamn.localhost` and `*.local.wamn.localhost`.
 To use HTTPS, export the public CA from the kind cluster and pass it to curl.
 If you use HTTPS with `wamn` or a browser, add the CA to the client's trust store.
@@ -428,11 +428,11 @@ If you use HTTPS with `wamn` or a browser, add the CA to the client's trust stor
 kubectl --context kind-wamn-local -n hosts get secret wamn-edge-ca \
   -o 'jsonpath={.data.tls\.crt}' | base64 --decode > /tmp/wamn-local-access/edge-ca.crt
 curl -i --cacert /tmp/wamn-local-access/edge-ca.crt \
-  https://local.wamn.localhost/wamn_control/control/mine
+  https://mgmt.local.wamn.localhost/wamn_control/control/mine
 ```
 
 Kind selects no hosted UI artifact.
-After you trust the local CA, [sign in with the CLI](#sign-in-with-the-cli) at `https://local.wamn.localhost`.
+After you trust the local CA, [sign in with the CLI](#sign-in-with-the-cli) at `https://mgmt.local.wamn.localhost`.
 
 Call an application route through web at `/<project>/<app>/api/<route path>` on the environment host.
 Web removes the app mount and the `/api` prefix before it forwards a route declared by the app.
@@ -629,8 +629,8 @@ Apply a change in the same way as `nodeRoles`.
 
 ## Sign in with the CLI
 
-Set `WAMN_CONTROL_URL` to `https://<org host>` for control commands.
-Run `wamn login --url 'https://<org host>'` with the same URL.
+Set `WAMN_CONTROL_URL` to `https://mgmt.<org>.<domain>` for control commands.
+Run `wamn login --url 'https://mgmt.<org>.<domain>'` with the same URL.
 Enter your email at the prompt or pass `--email '<email>'`.
 At the `Password:` prompt, type your password. The terminal hides what you type.
 If you pipe the password through standard input, pass both `--password-stdin` and `--email`.
@@ -645,10 +645,11 @@ If a request with a saved session returns HTTP 401, the CLI renews the session a
 For scripts, CI, and journeys, supply `WAMN_TOKEN`. When set, it takes precedence over the saved session.
 
 If a command takes `--app-url`, use HTTPS on the org host or one of its environment hosts.
-Use the same port as `WAMN_CONTROL_URL`.
+Use the same port as `WAMN_CONTROL_URL` to reuse the management session.
+Without `WAMN_CONTROL_URL`, the CLI uses the session for the application origin.
 
 Run `wamn logout` to revoke the saved session for `WAMN_CONTROL_URL` and remove its file.
-To select another org, run `wamn logout --url 'https://<org host>'`.
+To select another org, run `wamn logout --url 'https://mgmt.<org>.<domain>'`.
 
 ## Apply projects to an environment
 
@@ -657,7 +658,7 @@ Sign in as an org administrator to apply the environment.
 
 | Web | CLI |
 | --- | --- |
-| 1. Sign in at `https://<org host>`. In *Projects*, select a project. Under *Environments*, enter the *Environment name*. Select *Open environment*. | 1. Run `wamn login --url 'https://<org host>'`. Set `WAMN_CONTROL_URL` to the same URL. |
+| 1. Sign in at `https://mgmt.<org>.<domain>`. In *Projects*, select a project. Under *Environments*, enter the *Environment name*. Select *Open environment*. | 1. Run `wamn login --url 'https://mgmt.<org>.<domain>'`. Set `WAMN_CONTROL_URL` to the same URL. |
 | 2. In *Projects in this environment*, select *Add project*. Select the project. Enter its database size and applications. Select *Save project*. | 2. Add the project, its database size, and its applications to `projects` in [the environment file](#application-and-schema-operations). |
 | 3. To change a project, select *Edit*. Update its fields. Select *Save project*. Select *Apply* to apply the projects. | 3. To change a project, edit its entry in `env.yaml`. Run `wamn env apply --env env.yaml` to apply the projects. |
 | 4. To deactivate a project deployment, select *Remove from environment* for that project. | 4. To deactivate a project deployment, run `wamn env deactivate-project ORG/ENV/PROJECT`. If you apply the file again, omit that project. |
@@ -716,6 +717,7 @@ It prints one line when the state changes and prints the log tail once when the 
 A refused route or failed Job exits nonzero.
 The CLI never retries a refused route through direct access.
 Remote operations need no kubeconfig, target database URL, or local chart.
+`mgmt` is not a valid environment name.
 The environment file names the environment, its projects, and their applications.
 An application command finds the project from the application name.
 Control selects the runtime inputs.
@@ -1119,7 +1121,8 @@ wamn connection get --file /private/target.json
 ```
 
 Register its `redirect_uri` with the provider.
-The deployed control host uses `https://<route_hosts.control>/oauth/callback`.
+Use `https://mgmt.<org>.<domain>/oauth/callback`.
+Update each existing provider registration to use this address.
 Development uses the installed control service and its public `/oauth/callback` URL.
 Start authorization:
 
@@ -1277,18 +1280,22 @@ The edge selects shared files by that digest and generates the org configuration
 Deployment needs no source checkout, pnpm installation, or local UI output.
 The kind deployment selects no platform UI.
 
-The control root is `https://<org>.<base>`, where `<base>` is the platform chart's `platformDomain`.
+The control root is `https://mgmt.<org>.<domain>`, where `<domain>` is the platform chart's `platformDomain`.
 The org chart runs `wamn-control platform` in the org namespace.
 The native service has no route guest or application release.
 The control Service selects that Deployment.
 Local platform deployment installs control without a UI upload.
 
-The control Service annotation contains the control host and Service address.
-The edge forwards `/api/` to the control Service.
+Web discovers the management and application hostnames from the org and environment namespaces.
+The management hostname serves all control routes under `/wamn_control/` and the OAuth callback.
+Application hostnames serve only control routes with `Member` authority.
+Web returns HTTP 404 for `/api/<path>` outside an application mount.
 It forwards only listed browser routes under `/password/` to the identity password listener.
 It returns 404 for unlisted paths, including `/password/logout-all`.
 The Rust web front serves platform UI files and generates its org configuration.
-Every other page reaches that prefix's `index.html`, including `/`, `/invite`, `/recover`, `/reset`, and org control pages.
+Both host types serve `/invite`, `/recover` and `/reset`.
+The application root opens the landing page. The management root redirects to the org console.
+Applications on one hostname share a browser session. Administrators sign in separately on the management hostname.
 
 ## Google Cloud edge
 

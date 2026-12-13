@@ -118,6 +118,7 @@ SQLx reads and writes it as text. `platform.login_principal` keeps its login-to-
 Each name is one URL-safe segment of 1 to 40 bytes.
 Names contain lowercase ASCII letters, digits, and single hyphens.
 Names start and end with a letter or digit.
+Environment names exclude `mgmt` because the org uses that hostname for management.
 Org and project IDs also refuse `wamn` and the `wamn-` prefix.
 Projects also reserve the whole names `api`, `password`, `oauth`, `assets`, `clients`, `platform-ui`, `healthz`, `invite`, `recover`, and `reset`.
 For example, `api-v2` is a valid project name.

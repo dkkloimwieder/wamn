@@ -232,7 +232,8 @@ Applications are releases under those project deployments.
 `registry.env_app` stores each app's active flag and client pin.
 Web uses the Namespace labels and name to derive each app's public host.
 Prod serves at `<org>.<domain>`. An environment without the prod marker serves at `<env>.<org>.<domain>`.
-Each app serves under `/<project>/<app>/` on that host. Org control serves at the root of the apex and each environment host.
+Each app serves under `/<project>/<app>/` on that host. Application hosts serve the member routes for the landing page.
+The management host `mgmt.<org>.<domain>` serves all control routes and the OAuth callback.
 Web sends the app's Service DNS name as the upstream Host.
 Environment coordinates contain org and environment.
 Project database coordinates also contain the project.

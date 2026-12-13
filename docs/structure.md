@@ -121,7 +121,9 @@ When reviewing a chart upgrade, make sure that the admission refusal test still 
 
 ## Routing, identity, and NATS
 
-Use one public application mount at `/<project>/<app>/` for pages, assets, `config.json`, and API. Keep application routes under `/api/` within the mount, including `/api/files`, `/api/flow`, and `/api/health` for native routes. Keep org control, identity, and OAuth callbacks at the host root. Use one URL-safe slug segment for application names, with the project slug rules. Reserve the platform's path prefixes in project names. [Registry identifiers](../crates/registry/src/identifiers.rs) own the reserved names.
+Use one public application mount at `/<project>/<app>/` for pages, assets, `config.json`, and API. Keep application routes under `/api/` within the mount, including `/api/files`, `/api/flow`, and `/api/health` for native routes. Use `mgmt.<org>.<domain>` for all control routes and the OAuth callback. Reserve `mgmt` as an environment name.
+Serve identity on both host types. On application hostnames, serve only control routes with `Member` authority.
+Return 404 for `/api/<path>` outside an application mount. Use one URL-safe slug segment for application names, with the project slug rules. Reserve the platform's path prefixes in project names. [Registry identifiers](../crates/registry/src/identifiers.rs) own the reserved names.
 Record prod at first environment provisioning and label the namespace. An org can have no prod environment. Prod uses `<org>.<domain>` and other environments use `<env>.<org>.<domain>`.
 Web watches Services and Namespaces for routes and checks annotations on application and control Services against the environment namespace and prod label. It translates the public path and sends the application Service DNS name as the upstream Host. Give web no ConfigMap access for route discovery. Retry failed connects only before forwarding the request, with a one-second connect timeout.
 Web answers 503 until both initial route lists load. If two Services claim one mount, web uses the first claim in Service name order, then namespace order. Web redirects a mount without its trailing slash with 308.
