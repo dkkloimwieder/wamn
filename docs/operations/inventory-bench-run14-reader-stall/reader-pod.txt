@@ -1,0 +1,75 @@
+reader pod and container state 2026-12-11T20:39:06Z
+{
+  "node": "gke-wamn-platform-fefd4a57-qvtj",
+  "podIP": "10.20.5.24",
+  "phase": "Running",
+  "conditions": [
+    {
+      "lastProbeTime": null,
+      "lastTransitionTime": "2026-12-11T18:50:52Z",
+      "observedGeneration": 1,
+      "status": "True",
+      "type": "PodReadyToStartContainers"
+    },
+    {
+      "lastProbeTime": null,
+      "lastTransitionTime": "2026-12-11T18:50:52Z",
+      "observedGeneration": 1,
+      "status": "True",
+      "type": "Initialized"
+    },
+    {
+      "lastProbeTime": null,
+      "lastTransitionTime": "2026-12-11T18:54:51Z",
+      "observedGeneration": 1,
+      "status": "True",
+      "type": "Ready"
+    },
+    {
+      "lastProbeTime": null,
+      "lastTransitionTime": "2026-12-11T18:54:51Z",
+      "observedGeneration": 1,
+      "status": "True",
+      "type": "ContainersReady"
+    },
+    {
+      "lastProbeTime": null,
+      "lastTransitionTime": "2026-12-11T18:50:52Z",
+      "observedGeneration": 1,
+      "status": "True",
+      "type": "PodScheduled"
+    }
+  ],
+  "containerStatuses": [
+    {
+      "name": "reader",
+      "ready": true,
+      "restartCount": 1,
+      "started": true,
+      "state": {
+        "running": {
+          "startedAt": "2026-12-11T18:54:40Z"
+        }
+      },
+      "lastState": {
+        "terminated": {
+          "containerID": "containerd://c5830de511c544d0dd6cf22150033185693fde225443ec7b702615212837cf60",
+          "exitCode": 1,
+          "finishedAt": "2026-12-11T18:54:39Z",
+          "reason": "Error",
+          "startedAt": "2026-12-11T18:50:53Z"
+        }
+      }
+    }
+  ]
+}
+database pod IP 10.20.0.8
+NATS pod IPs
+wamn-nats-0   10.20.3.34
+wamn-nats-1   10.20.4.14
+wamn-nats-2   10.20.5.12
+NATS service
+wamn-nats                   ClusterIP   10.30.10.188   <none>        4222/TCP                                                  5d3h   app.kubernetes.io/component=nats,app.kubernetes.io/instance=wamn,app.kubernetes.io/name=nats
+wamn-nats-headless          ClusterIP   None           <none>        4222/TCP,6222/TCP,8222/TCP                                5d3h   app.kubernetes.io/component=nats,app.kubernetes.io/instance=wamn,app.kubernetes.io/name=nats
+readiness probe: GET /readyz answers 200 while the replication session is open (services/cdc-reader/src/readiness.rs:57).
+The reader exposes no count of batches in flight or of unsettled transactions: /readyz is its only endpoint.

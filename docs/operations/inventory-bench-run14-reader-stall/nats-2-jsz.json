@@ -1,0 +1,48 @@
+{
+  "server": "wamn-nats-2",
+  "now": "2026-12-11T20:39:10.454546821Z",
+  "streams": [
+    {
+      "name": "EVT_3_dkk_4_prod_9_inventory",
+      "created": "2026-12-07T17:07:30.227911724Z",
+      "cluster": {
+        "name": "wamn-nats",
+        "raft_group": "S-R3F-MqQcIa1Y",
+        "leader": "wamn-nats-1",
+        "system_account": true,
+        "traffic_account": "AA67WC2KWI6MIHKUI2CK7IBRDLA3BJSFYQUFHSCW74HZCA633OLE4TAD",
+        "replicas": [
+          {
+            "name": "wamn-nats-0",
+            "current": false,
+            "active": 0,
+            "peer": "Xy0WOYI2"
+          },
+          {
+            "name": "wamn-nats-1",
+            "current": true,
+            "active": 194897925,
+            "peer": "Uwvu3S1g"
+          }
+        ]
+      },
+      "config": {
+        "max_bytes": 268435456,
+        "max_msgs": -1,
+        "discard": "old",
+        "allow_atomic": true,
+        "duplicate_window": 120000000000,
+        "num_replicas": 3
+      },
+      "state": {
+        "messages": 250525,
+        "bytes": 268434301,
+        "first_seq": 23871131,
+        "last_seq": 24121655,
+        "last_ts": "2026-12-11T19:34:40.886541684Z",
+        "num_deleted": null
+      },
+      "consumers": []
+    }
+  ]
+}

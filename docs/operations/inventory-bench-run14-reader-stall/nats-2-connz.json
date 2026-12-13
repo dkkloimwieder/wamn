@@ -1,0 +1,36 @@
+{
+  "server": "wamn-nats-2",
+  "now": "2026-12-11T20:39:10.044848142Z",
+  "connections": [
+    {
+      "cid": 71,
+      "kind": "Client",
+      "type": "nats",
+      "ip": "10.20.5.24",
+      "port": 34474,
+      "start": "2026-12-11T18:54:41.926027056Z",
+      "last_activity": "2026-12-11T19:34:40.888921257Z",
+      "rtt": "813µs",
+      "uptime": "1h44m28s",
+      "idle": "1h4m29s",
+      "pending_bytes": 0,
+      "in_msgs": 1954158,
+      "out_msgs": 283759,
+      "in_bytes": 1954154103,
+      "out_bytes": 28161835,
+      "subscriptions": 1,
+      "lang": "rust",
+      "version": "0.49.1",
+      "tls_version": "1.3",
+      "tls_cipher_suite": "TLS_AES_128_GCM_SHA256",
+      "subscriptions_list_detail": [
+        {
+          "subject": "_INBOX_wamn.UBWCY2KSEXZNX7PAJJLIC4AC4RQ5I573KIBBYG7BKHZYB6HPDA4SCLSN.tjX4YX0aq9H11g6wUfSPiM.*",
+          "sid": "0",
+          "msgs": 283759,
+          "cid": 71
+        }
+      ]
+    }
+  ]
+}
