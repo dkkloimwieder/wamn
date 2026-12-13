@@ -219,22 +219,6 @@ async fn execute(
     {
         return Err(ConnectionError::Incompatible);
     }
-    // Bound guest-controlled fields before copying them into a HeaderMap.
-    // The transport repeats these bounds after credentials and trace injection.
-    let header_bytes = request.headers.iter().try_fold(0usize, |total, header| {
-        total
-            .checked_add(header.name.len())?
-            .checked_add(header.value.len())
-    });
-    if request.headers.len() > transport::MAX_HEADERS
-        || header_bytes.is_none_or(|size| size > transport::MAX_HEADER_BYTES)
-        || request
-            .idempotency_key
-            .as_ref()
-            .is_some_and(|key| key.len() > transport::MAX_HEADER_BYTES)
-    {
-        return Err(ConnectionError::Incompatible);
-    }
     let method = hyper::Method::from_bytes(request.method.as_bytes())
         .map_err(|_| ConnectionError::Incompatible)?;
     let headers = outbound_headers(request, credentials)?;
@@ -335,6 +319,22 @@ fn outbound_headers(
     request: &Request,
     credentials: HeaderMap,
 ) -> Result<HeaderMap, ConnectionError> {
+    // Bound guest-controlled fields before copying them into a HeaderMap.
+    // The transport repeats these bounds after credentials and trace injection.
+    let header_bytes = request.headers.iter().try_fold(0usize, |total, header| {
+        total
+            .checked_add(header.name.len())?
+            .checked_add(header.value.len())
+    });
+    if request.headers.len() > transport::MAX_HEADERS
+        || header_bytes.is_none_or(|size| size > transport::MAX_HEADER_BYTES)
+        || request
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|key| key.len() > transport::MAX_HEADER_BYTES)
+    {
+        return Err(ConnectionError::Incompatible);
+    }
     let mut headers = HeaderMap::new();
     for header in &request.headers {
         let name = hyper::header::HeaderName::from_bytes(header.name.as_bytes())

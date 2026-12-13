@@ -176,16 +176,14 @@ pub(super) fn headers(
                 .map_err(|_| unavailable())?;
             *signed.headers_mut() = outbound_headers(request, HeaderMap::new())?;
             signed.headers_mut().remove("authorization");
+            for value in signed.headers().values() {
+                value.to_str().map_err(|_| unavailable())?;
+            }
             object_store::aws::AwsAuthorizer::new(&credential, service, region)
                 .try_authorize(&mut signed, None)
                 .map_err(|_| unavailable())?;
             signed.headers_mut().remove(hyper::header::HOST);
-            let mut headers = HeaderMap::new();
-            for (name, value) in signed.headers() {
-                value.to_str().map_err(|_| unavailable())?;
-                headers.insert(name.clone(), value.clone());
-            }
-            Ok(headers)
+            Ok(signed.into_parts().0.headers)
         }
         _ => Err(unavailable()),
     }
@@ -448,6 +446,48 @@ mod tests {
         assert_eq!(result["authorization"], "Bearer host-token");
         assert_eq!(result.get_all("authorization").iter().count(), 1);
     }
+    fn sign_aws(request: &Request) -> Result<HeaderMap, ConnectionError> {
+        headers(
+            "aws_sigv4",
+            &json!({"region":"us-east-1","service":"execute-api"}),
+            Some(r#"{"access_key_id":"AKID","secret_access_key":"private"}"#),
+            request,
+            &mut decision(),
+        )
+    }
+
+    #[test]
+    fn aws_refuses_oversized_and_non_text_headers_before_signing() {
+        let mut request = request();
+        request.headers.push(crate::Header {
+            name: "x-a".into(),
+            value: vec![0xff; crate::transport::MAX_HEADER_BYTES],
+        });
+        assert!(matches!(
+            sign_aws(&request),
+            Err(ConnectionError::Incompatible)
+        ));
+        request.headers[0].value.truncate(1);
+        assert!(matches!(
+            sign_aws(&request),
+            Err(ConnectionError::CredentialUnavailable)
+        ));
+    }
+
+    #[test]
+    fn aws_sends_repeated_header_values_in_signed_order() {
+        let mut request = request();
+        request.headers = [b'1', b'2']
+            .map(|byte| crate::Header {
+                name: "x-a".into(),
+                value: vec![byte],
+            })
+            .into();
+        let signed = sign_aws(&request).unwrap();
+        let sent = outbound_headers(&request, signed).unwrap();
+        assert!(sent.get_all("x-a").iter().eq(["1", "2"]));
+    }
+
     #[test]
     fn aws_signature_covers_the_body_and_declared_service() {
         let signed = headers(
