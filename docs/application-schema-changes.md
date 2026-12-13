@@ -8,6 +8,8 @@ The deploy worker applies SQL before it upgrades the application. Earlier code c
 
 If earlier code must keep serving, make the first migration compatible with both versions. For example, add a column, deploy code that uses it, and remove the old column in a later release. Test earlier code against the migrated schema before you deploy a change that relies on this compatibility.
 
+Rows that a migration writes into a table it creates in the same deploy are not Data change events. To get events for seed rows, seed the table after the deploy, through the application's routes or in a later deploy.
+
 ## Mark the package version
 
 Use a new `package.version` to mark a breaking schema change. If you use semantic versions, increase the major version, for example from `1.4.2` to `2.0.0`. WAMN treats the version as tag text. The package digest identifies the exact published content.
