@@ -1,6 +1,6 @@
 {{- if eq .Values.provider "kind" }}
 {{- $name := required "Set controlName." .Values.controlName }}
-{{- $host := include "org.controlHost" . }}
+{{- $host := include "org.apex" . }}
 {{- $hosts := list $host (printf "*.%s" $host) }}
 apiVersion: cert-manager.io/v1
 kind: Certificate

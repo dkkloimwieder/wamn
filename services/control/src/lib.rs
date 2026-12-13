@@ -487,6 +487,10 @@ mod tests {
             // The env SQL Job adds the apply login before the worker reads its settings.
             worker["apply_database"]["username"] = "wamn_apply".into();
             let configuration: super::Configuration = serde_json::from_value(worker.take())?;
+            assert_eq!(
+                configuration.public_origin,
+                "https://mgmt.acme.wamn.example"
+            );
             assert_eq!(configuration.node_roles, expected == Some(true));
         }
         Ok(())

@@ -215,7 +215,7 @@ pub fn chart_inputs(
     if provider == Provider::Gcp {
         values["networkPolicy"]["gcpMetadata"] = Value::Array(gcp_metadata_destinations().into());
     }
-    let base = field(inputs, "base")?;
+    let base = field(inputs, "base")?.parse()?;
     let apply_host = field(inputs, "applyDatabaseHost")?;
     let transaction_host = field(inputs, "applyTransactionDatabaseHost")?;
     let mut configuration = values["control"]["configuration"].take();
@@ -223,7 +223,8 @@ pub fn chart_inputs(
         .as_object_mut()
         .context("missing worker settings")?
         .remove("database");
-    configuration["public_origin"] = format!("https://{org}.{base}").into();
+    configuration["public_origin"] =
+        format!("https://{}", name::management_host(org, &base)).into();
     if inputs.get("objectStore").is_some() {
         configuration["object_store"] = serde_json::from_str(field(inputs, "objectStore")?)
             .context("decode objectStore from wamn-org-inputs")?;

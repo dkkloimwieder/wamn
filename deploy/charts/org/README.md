@@ -24,7 +24,7 @@ Set `control.configuration.nats_members` to the numeric value of `data.natsMembe
 For a direct Helm install, read `data.workloadNetwork` from the platform's `wamn-org-inputs` ConfigMap.
 Decode its JSON and set the resulting object as `control.configuration.workload_network`.
 The chart allows control to reach public IPv4 on TCP port 443 and uses `excludedIpv4Ranges` from that object.
-The control API route uses `<org>.<base>`. The `wamn org create` command reads the domain and provider from `wamn-org-inputs`.
+The control API and OAuth callback use `mgmt.<org>.<base>`. The `wamn org create` command reads the domain and provider from `wamn-org-inputs`.
 On kind, the org release owns an Ingress and a Certificate in `hosts`.
 The certificate covers `<org>.<base>` and `*.<org>.<base>`. The shared `wamn-edge-ca` Issuer signs it.
 For a direct Helm install on kind, set `provider: kind`.
@@ -34,7 +34,7 @@ Set `WAMN_REGISTRY` to that org origin when you publish. On kind, use `localhost
 Set `control.configuration.platform_registry` to the platform origin for integrations.
 `wamn org create` currently initializes both from `registry` in `wamn-org-inputs`.
 Pin `control.image` by digest. Set `control.platformUi` to publish the UI release at that host.
-The control Service publishes its release digest and UI pin in the `wamn.dev/web-release` annotation. Web serves them at the root of the org apex and each environment host.
+The control Service publishes its release digest and UI pin in the `wamn.dev/web-release` annotation. Web serves the UI on the management and application hostnames. Only management serves administrative routes.
 Control mounts its login from the Secret named by `controlLoginSecret`.
 The org chart creates the Secret with type `Opaque` and no data.
 The SQL Job in `platform` writes the username and password.
