@@ -84,7 +84,7 @@ pub async fn status_envs(
 }
 
 /// Write the status of the named environments of one project of `org`.
-/// The control routes read them with [`status_envs`] first.
+/// After the last deletion, activation can use the recorded project coordinate.
 pub async fn set_env_status(
     client: &mut sqlx::PgConnection,
     org: &wamn_registry::OrgId,
@@ -92,24 +92,32 @@ pub async fn set_env_status(
     envs: &[wamn_registry::EnvName],
     active: bool,
 ) -> Result<(), IdentityError> {
-    let updated = sqlx::query("UPDATE registry.env SET active = $4 \
-    WHERE org = $1 AND env = ANY($3) AND EXISTS (SELECT FROM registry.project_env p WHERE p.org=$1 AND p.env=registry.env.env AND p.project=$2 AND p.active)")
-        .bind(org.as_str())
-        .bind(project.as_str())
-        .bind(
-            envs.iter()
-                .map(wamn_registry::EnvName::as_str)
-                .collect::<Vec<_>>(),
-        )
-        .bind(active)
-        .execute(&mut *client)
-        .await
-        .map_err(|error| database_error(&error))?;
+    let updated = sqlx::query(
+        "UPDATE registry.env e SET active = $4
+         WHERE e.org = $1 AND e.env = ANY($3) AND EXISTS (
+             SELECT FROM registry.project_env p
+             WHERE p.org=e.org AND p.env=e.env AND p.project=$2
+               AND (p.active OR ($4 AND NOT EXISTS (
+                   SELECT FROM registry.project_env d WHERE d.org=e.org AND d.env=e.env AND d.active
+               )))
+         )",
+    )
+    .bind(org.as_str())
+    .bind(project.as_str())
+    .bind(
+        envs.iter()
+            .map(wamn_registry::EnvName::as_str)
+            .collect::<Vec<_>>(),
+    )
+    .bind(active)
+    .execute(&mut *client)
+    .await
+    .map_err(|error| database_error(&error))?;
     if updated.rows_affected() == 0 {
         return Err(IdentityError::refused(
             IdentityErrorType::NotFound,
             IdentityRefusal::EnvNotFound,
-            "no active deployment matched the environment status change",
+            "no deployment matched the environment status change",
         ));
     }
     Ok(())

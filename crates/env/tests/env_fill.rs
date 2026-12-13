@@ -58,6 +58,10 @@ async fn status_change_refuses_a_deployment_removed_after_lookup() -> anyhow::Re
     let target = wamn_registry::Triple::new("fill".parse()?, "dev".parse()?, "fixture".parse()?);
     let mut tx = provisioning_transaction(&mut control).await?;
     let envs = status_envs(&mut tx, &target.org, &target.project, &target.env).await?;
+    set_env_status(&mut tx, &target.org, &target.project, &envs, false).await?;
+    tx.commit().await?;
+    let mut tx = provisioning_transaction(&mut control).await?;
+    let envs = status_envs(&mut tx, &target.org, &target.project, &target.env).await?;
     let mut removal = provisioning_transaction(&mut teardown).await?;
     wamn_env::registry::deployment::deactivate(&mut removal, &target).await?;
     removal.commit().await?;
@@ -66,6 +70,11 @@ async fn status_change_refuses_a_deployment_removed_after_lookup() -> anyhow::Re
         .await
         .unwrap_err();
     assert_eq!(error.refusal(), Some(IdentityRefusal::EnvNotFound));
+    set_env_status(&mut tx, &target.org, &target.project, &envs, true).await?;
+    assert_eq!(
+        wamn_env::registry::deployment::env_active(&mut tx, &target.org, &target.env).await?,
+        Some(true)
+    );
     Ok(())
 }
 

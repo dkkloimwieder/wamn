@@ -33,10 +33,7 @@ pub(super) async fn suspend_project(
     let connection = env_sql_effects::connection(system, triple).await?;
     let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
     wait_for_hosts(platform, &name, |pod| {
-        !matches!(
-            pod["status"]["phase"].as_str(),
-            Some("Succeeded" | "Failed")
-        ) && pod["spec"]["volumes"]
+        pod["spec"]["volumes"]
             .as_array()
             .into_iter()
             .flatten()
@@ -74,7 +71,11 @@ pub(super) async fn wait_for_hosts(
             .as_array()
             .context("host pod list has no items")?
             .iter()
-            .filter(|pod| remaining(pod))
+            .filter(|pod| {
+                !wamn_kubernetes::deployment_components::pod_finished(
+                    pod["status"]["phase"].as_str(),
+                ) && remaining(pod)
+            })
             .map(|pod| {
                 pod["spec"]["terminationGracePeriodSeconds"]
                     .as_u64()
@@ -101,7 +102,17 @@ pub(super) async fn read_host_values(
     let (projects, drain_bound_seconds) =
         read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
     let capacity = env_sql_effects::host_capacity(system, org, env).await?;
-    render_host_values(platform, org, env, &projects, drain_bound_seconds, capacity).await
+    let stop = !env_sql_effects::env_active(system, org, env).await?;
+    render_host_values(
+        platform,
+        org,
+        env,
+        &projects,
+        drain_bound_seconds,
+        capacity,
+        stop,
+    )
+    .await
 }
 
 pub(super) async fn read_host_projects(
@@ -132,6 +143,7 @@ pub(super) async fn render_host_values(
     projects: &Map<String, Value>,
     drain_bound_seconds: i32,
     capacity: HostCapacity,
+    stop: bool,
 ) -> anyhow::Result<Value> {
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
@@ -144,7 +156,7 @@ pub(super) async fn render_host_values(
         .image("host")?;
 
     let workflow = super::broker::workflow_inbox(platform, org, env).await?;
-    Ok(host_values(
+    let mut values = host_values(
         org,
         env,
         &platform.cluster.namespace,
@@ -165,7 +177,11 @@ pub(super) async fn render_host_values(
         platform.node_roles,
         platform.host_core_instances,
         platform.host_capture_throttle.as_ref(),
-    ))
+    );
+    if stop {
+        values["placement"]["replicas"] = 0.into();
+    }
+    Ok(values)
 }
 
 /// Build the host chart values for one project's connection and workload logins.

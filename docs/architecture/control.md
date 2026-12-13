@@ -120,6 +120,9 @@ The service selects the worker image.
 Cloud node pool administration belongs to the platform infrastructure tooling.
 
 `wamn env create` provisions the environment boundary. The `env.configure` Job applies the project configuration.
+Control refuses application, schema, capture-gap, and environment configuration Jobs in an inactive environment.
+The worker repeats this test under the environment lock. Status reads and project deletion remain available.
+After the last project deletion, an org administrator can reactivate the environment with a recorded project coordinate.
 After committing the environment flag, Control submits an `env.compute` Job for both `env.activate` and `env.deactivate`.
 Control submits the Job even if the NATS refresh or a status copy fails. It returns without waiting for the Job.
 The worker waits for the environment lock until its task deadline and reads the current flag under that lock.

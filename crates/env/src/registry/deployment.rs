@@ -29,6 +29,19 @@ pub async fn instance_suffix(
         .transpose()
 }
 
+/// Read the environment flag independently of its project deployments.
+pub async fn env_active(
+    connection: &mut sqlx::PgConnection,
+    org: &wamn_registry::OrgId,
+    env: &wamn_registry::EnvName,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT active FROM registry.env WHERE org=$1 AND env=$2")
+        .bind(org.as_str())
+        .bind(env.as_str())
+        .fetch_optional(connection)
+        .await
+}
+
 /// Read the environment's provisioned Kubernetes namespace.
 pub async fn namespace(
     connection: &mut sqlx::PgConnection,

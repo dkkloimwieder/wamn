@@ -9,7 +9,7 @@
 //! In a retained database, disable connection principals and delete their encrypted values.
 //! The final transaction marks the deployment inactive and removes its
 //! app bindings and memberships.
-//! After commit, refresh the retained environment account and publish revocations.
+//! After commit, refresh the account if the environment is active.
 //!
 //! Helm preserves the Cluster, ObjectStore, and certificates unless deletion includes data.
 //! With `--data`, remove kept generations after deactivation.
@@ -76,8 +76,7 @@ async fn deactivate_locked(
         } else {
             lines.push(format!("{triple} has no active deployment"));
         }
-        let remaining = env_sql_effects::project_count(system, org, env, true).await?;
-        super::broker::after_delete(platform, org, env, remaining).await?;
+        super::broker::after_delete(platform, org, env, system).await?;
         return Ok(lines);
     };
     let database = project_env_database_name(org, project, env, &instance);
@@ -143,8 +142,7 @@ async fn deactivate_locked(
         platform.cluster.uninstall(&host).await?;
     }
     lines.extend(env_sql_effects::deactivate_registry_row(system, triple, data).await?);
-    let remaining = env_sql_effects::project_count(system, org, env, true).await?;
-    super::broker::after_delete(platform, org, env, remaining).await?;
+    super::broker::after_delete(platform, org, env, system).await?;
     Ok(lines)
 }
 

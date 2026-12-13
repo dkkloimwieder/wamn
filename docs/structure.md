@@ -141,7 +141,8 @@ Use the pod name as the runtime ID. Identity checks the pod-bound token and host
 The default environment host data user cannot publish. Create the environment account at environment apply. Org creation makes no NATS calls.
 Keep environment limits in the system database and set the JetStream store size in bytes. Reserve storage in a short SQL-only transaction. Refuse reservations beyond capacity and shrinks below current use. Identity retries unpublished revisions. Leave the environment account JWT `data` limit at `-1`. [Events](architecture/platform-services.md#events) details the account limits and defaults.
 Identity checks environment limits for changes every 30 seconds. Revocation entries never clear (`wamn-der5n.1`). The stream administration and recovery Jobs make their keys in memory and receive JWTs that expire with the Job.
-`project_env.deactivate` revokes project NATS users except the retained reader. Data deletion also revokes the reader. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment and blocks new credentials. It keeps the namespace, account, and streams.
+`project_env.deactivate` revokes project NATS users except the retained reader. Data deletion also revokes the reader. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment. The environment keeps its namespace, account, and streams.
+Only the environment worker can obtain a Job-bound stream administration credential for deletion in an active org.
 The environment worker sets host replicas to zero and pauses the readers through the charts.
 It keeps the stored host count, connection limits, application releases, databases, Secrets, publication, and replication slot.
 Activation restores hosts, application workloads, and readers from the stored settings.

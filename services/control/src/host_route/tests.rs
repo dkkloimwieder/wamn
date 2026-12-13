@@ -205,6 +205,28 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
         assert_eq!(user["principal_status"], principal);
     }
 
+    for (line, value) in [
+        (
+            "POST /wamn_control/app/stop",
+            json!({"project":"alpha","env":"paused","app":"reports"}),
+        ),
+        (
+            "POST /wamn_control/env/configure",
+            json!({"project":"alpha","env":"paused","document":{}}),
+        ),
+    ] {
+        let input = json!([{"request_id":"paused", "value":value}]);
+        let (status, body) = request(address, &tokens[0], line, &input.to_string()).await?;
+        assert_eq!(status, 200);
+        assert_eq!(body[0]["error"]["code"], "invalid_input");
+        assert_eq!(body[0]["error"]["detail"]["field"], "env");
+        assert_eq!(
+            body[0]["error"]["detail"]["message"],
+            wamn_env::env::worker::INACTIVE_ENV
+        );
+        assert!(server.created.is_empty());
+    }
+
     // The test has no project database. A failed status copy must still submit the Job.
     let env = "dev".parse()?;
     let target = name::project_env_resource_name(&org, &"alpha".parse()?, &env);

@@ -6,8 +6,8 @@ use wamn_env::env::worker::{EnvOperation, Task};
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::ProjectId;
 use wamn_routes::host_wire::{
-    AppDeployResult, EnvConfigureRequest, EnvOperationStatusRequest, EnvOperationStatusResult,
-    ProjectEnvDeactivateRequest,
+    AppDeployResult, DeclaredRefusal, EnvConfigureRequest, EnvOperationStatusRequest,
+    EnvOperationStatusResult, ProjectEnvDeactivateRequest,
 };
 use wamn_routes::{HostAttachment, HostOperation, HostRouteAuthority, host_operations as routes};
 
@@ -40,6 +40,28 @@ impl Request {
 }
 
 impl Execution<'_> {
+    pub(crate) async fn require_active_env(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        env: &wamn_registry::EnvName,
+    ) -> Result<(), Refusal> {
+        match wamn_env::registry::deployment::env_active(connection, &self.handlers.org, env)
+            .await
+            .map_err(anyhow::Error::from)?
+        {
+            Some(true) => Ok(()),
+            Some(false) => Err(DeclaredRefusal::InvalidInput {
+                field: "env".into(),
+                message: Some(wamn_env::env::worker::INACTIVE_ENV.into()),
+            }
+            .into()),
+            None => Err(DeclaredRefusal::EnvNotFound {
+                field: "env".into(),
+            }
+            .into()),
+        }
+    }
+
     /// Authorize the target, then decode and execute the route request.
     pub(crate) async fn execute(
         &self,
@@ -156,6 +178,14 @@ impl Execution<'_> {
 
         let result = match request {
             Request::Configure(request) => {
+                let mut connection = self
+                    .handlers
+                    .control
+                    .acquire()
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                self.require_active_env(&mut connection, &env).await?;
+                drop(connection);
                 let app = request
                     .app
                     .map(|app| app.parse())

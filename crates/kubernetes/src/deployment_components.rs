@@ -22,6 +22,11 @@ use wamn_registry::{AppName, Triple, name};
 use crate::web_release::{PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION};
 use crate::{Target, helm};
 
+/// A terminal pod can remain listed after its containers stop.
+pub fn pod_finished(phase: Option<&str>) -> bool {
+    matches!(phase, Some("Succeeded" | "Failed"))
+}
+
 /// The environment ConfigMap that carries installation settings for PostgreSQL.
 pub const POSTGRES_SETTINGS_CONFIG_MAP: &str = "wamn-platform";
 
@@ -369,7 +374,15 @@ impl Target {
                     Some(replica_sets) => replica_sets.list(&params).await?.items.is_empty(),
                     None => true,
                 };
-                if no_replica_sets && pods.list(&params).await?.items.is_empty() {
+                if no_replica_sets
+                    && pods.list(&params).await?.items.iter().all(|pod| {
+                        pod_finished(
+                            pod.status
+                                .as_ref()
+                                .and_then(|status| status.phase.as_deref()),
+                        )
+                    })
+                {
                     break Ok::<_, anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -707,6 +720,14 @@ mod tests {
     use serde_json::json;
 
     const DAEMON_SET_UID: &str = "0b6f3c1e-daemon-set";
+
+    #[test]
+    fn shutdown_waits_for_pods_until_their_phase_is_terminal() {
+        assert!(pod_finished(Some("Succeeded")));
+        assert!(pod_finished(Some("Failed")));
+        assert!(!pod_finished(Some("Running")));
+        assert!(!pod_finished(None));
+    }
 
     /// A WorkloadDaemonSet with its status as runtime operator 2.13.1 writes it:
     /// the Ready condition carries no observedGeneration.

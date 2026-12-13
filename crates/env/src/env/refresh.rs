@@ -221,9 +221,8 @@ async fn stop_compute(
     super::runtime::resolve_platform(platform).await?;
     let capacity = env_sql_effects::host_capacity(lock, org, env).await?;
     let (projects, drain) = read_host_projects(lock, org, env, None).await?;
-    let mut values =
-        resources::render_host_values(platform, org, env, &projects, drain, capacity).await?;
-    values["placement"]["replicas"] = 0.into();
+    let values =
+        resources::render_host_values(platform, org, env, &projects, drain, capacity, true).await?;
     super::release::upgrade_host(platform, org, env, &values).await?;
     resources::wait_for_hosts(platform, &name::env_host_name(org, env), |_| true).await?;
 
@@ -368,9 +367,16 @@ pub(super) async fn apply(
     }
     let (projects, drain_bound_seconds) =
         read_host_projects(lock, org, env, drain_bound_seconds).await?;
-    let values =
-        resources::render_host_values(platform, org, env, &projects, drain_bound_seconds, capacity)
-            .await?;
+    let values = resources::render_host_values(
+        platform,
+        org,
+        env,
+        &projects,
+        drain_bound_seconds,
+        capacity,
+        false,
+    )
+    .await?;
     super::release::upgrade_host(platform, org, env, &values).await
 }
 

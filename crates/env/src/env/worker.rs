@@ -15,6 +15,20 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use wamn_registry::{EnvName, OrgId, Triple};
 
+pub const INACTIVE_ENV: &str = "The environment is inactive. Activate it first.";
+
+async fn require_active_env(
+    lock: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<()> {
+    ensure!(
+        crate::env_sql_effects::env_active(lock, org, env).await?,
+        INACTIVE_ENV
+    );
+    Ok(())
+}
+
 // Leave time to record the outcome and return it before Kubernetes stops the Job.
 const ENV_RESULT_TIME: Duration = Duration::from_secs(30);
 
@@ -97,6 +111,7 @@ async fn execute(
         async |system| {
             let mut release = None;
             let result = async {
+                require_active_env(system, org, &triple.env).await?;
                 if matches!(
                     operation,
                     Operation::Deploy | Operation::Apply | Operation::Reset | Operation::Recover | Operation::Close
@@ -306,6 +321,7 @@ pub async fn execute_task(
                 deadline,
                 false,
                 async |platform, lock| {
+                    require_active_env(lock, org, &triple.env).await?;
                     super::lifecycle::configure(platform, lock, document, app.as_ref()).await?;
                     Ok(json!({"configured":true}))
                 },

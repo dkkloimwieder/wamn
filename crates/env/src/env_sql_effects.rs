@@ -200,12 +200,9 @@ pub(crate) async fn env_active(
     org: &OrgId,
     env: &EnvName,
 ) -> anyhow::Result<bool> {
-    sqlx::query_scalar("SELECT active FROM registry.env WHERE org=$1 AND env=$2")
-        .bind(org.as_str())
-        .bind(env.as_str())
-        .fetch_one(&mut *system.client().await)
-        .await
-        .context("read environment activity")
+    crate::registry::deployment::env_active(&mut *system.client().await, org, env)
+        .await?
+        .context("environment is not registered")
 }
 
 pub(crate) async fn host_capacity(

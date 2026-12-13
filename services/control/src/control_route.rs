@@ -861,9 +861,13 @@ impl ControlRoutes<'_> {
         let mut transaction = self.begin(&mut writer, attachment, caller).await?;
         let project_scope = env.is_none().then_some(project);
         if let Some(env) = env {
-            let envs = status_envs(&mut transaction, self.org, project, env)
-                .await
-                .map_err(identity_refusal)?;
+            let envs = if active {
+                vec![env.clone()]
+            } else {
+                status_envs(&mut transaction, self.org, project, env)
+                    .await
+                    .map_err(identity_refusal)?
+            };
             set_env_status(&mut transaction, self.org, project, &envs, active)
                 .await
                 .map_err(identity_refusal)?;
