@@ -1,0 +1,16 @@
+{
+  "load_start": 1797263086708,
+  "rollout_start": 1797263206710,
+  "rollout_end": 1797263265782,
+  "error": null,
+  "template_changes": [
+    {
+      "image": "localhost:5001/wamn-host:0.1.159@sha256:14775f11f526ad1d03d1c048b865a4434f4185288cd209442e1adc9a9bb4926b",
+      "time": 1797263250322
+    }
+  ],
+  "exit": 0,
+  "template_changed": 1797263250322,
+  "settled": 1797263387043,
+  "load_end": 1797263567145
+}

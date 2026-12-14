@@ -1,0 +1,197 @@
+{
+  "database_restart": false,
+  "deployment": {
+    "available": 2,
+    "creation": 1797262899000,
+    "deletion": null,
+    "desired": 2,
+    "generation": 2,
+    "image": "localhost:5001/wamn-host:0.1.159@sha256:132d5f516fb0ad5cdbdcbd59fc94ef40ef19ad7bfbd6201ed550c3fd3ca9d17a",
+    "minReadySeconds": 0,
+    "observed": 2,
+    "ready": 2,
+    "replicas": 2,
+    "strategy": {
+      "rollingUpdate": {
+        "maxSurge": "25%",
+        "maxUnavailable": "25%"
+      },
+      "type": "RollingUpdate"
+    },
+    "template": 9499939542472998478,
+    "terminationGracePeriodSeconds": 300,
+    "uid": "e7dbf59e-be4e-4b49-a38f-cfc174eb2bc6",
+    "unavailable": null,
+    "updated": 2
+  },
+  "failed": 0,
+  "first_failure": null,
+  "first_to_last_ms": null,
+  "host_count_changed": false,
+  "images_replaced": true,
+  "last_failure": null,
+  "latency_ms": {
+    "after": {
+      "200": {
+        "count": 1801,
+        "max": 13,
+        "p50": 3,
+        "p95": 4,
+        "p99": 6
+      },
+      "all": {
+        "count": 1801,
+        "max": 13,
+        "p50": 3,
+        "p95": 4,
+        "p99": 6
+      }
+    },
+    "before": {
+      "200": {
+        "count": 1637,
+        "max": 51,
+        "p50": 3,
+        "p95": 6,
+        "p99": 9
+      },
+      "all": {
+        "count": 1637,
+        "max": 51,
+        "p50": 3,
+        "p95": 6,
+        "p99": 9
+      }
+    },
+    "during": {
+      "200": {
+        "count": 1367,
+        "max": 27,
+        "p50": 3,
+        "p95": 8,
+        "p99": 11
+      },
+      "all": {
+        "count": 1367,
+        "max": 27,
+        "p50": 3,
+        "p95": 8,
+        "p99": 11
+      }
+    }
+  },
+  "longest_failure_run": 0,
+  "new": [
+    {
+      "address_listed": 1797263254848,
+      "address_ready": 1797263254848,
+      "container_start": 1797263250000,
+      "created": 1797263250000,
+      "host_id": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-5b65475c5c-xjvjs",
+      "image": "sha256:14775f11f526ad1d03d1c048b865a4434f4185288cd209442e1adc9a9bb4926b",
+      "ip": "10.244.2.38",
+      "name": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-5b65475c5c-xjvjs",
+      "node": "wamn-local-worker",
+      "pod_ready": 1797263255855,
+      "registered": 1797263252116,
+      "restart_count_changed": false,
+      "restart_counts": [
+        0
+      ],
+      "uid": "09d126f3-85c8-4633-b4c6-9dda232a93a5",
+      "workload_ready": 1797263254738
+    },
+    {
+      "address_listed": 1797263260870,
+      "address_ready": 1797263260870,
+      "container_start": 1797263256000,
+      "created": 1797263255000,
+      "host_id": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-5b65475c5c-jt9h7",
+      "image": "sha256:14775f11f526ad1d03d1c048b865a4434f4185288cd209442e1adc9a9bb4926b",
+      "ip": "10.244.1.23",
+      "name": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-5b65475c5c-jt9h7",
+      "node": "wamn-local-worker2",
+      "pod_ready": 1797263261687,
+      "registered": 1797263258011,
+      "restart_count_changed": false,
+      "restart_counts": [
+        0
+      ],
+      "uid": "b09159ad-62af-40da-a65a-5ea857469913",
+      "workload_ready": 1797263260763
+    }
+  ],
+  "no_ready_address": [],
+  "no_running_application": [],
+  "observer_gaps": [],
+  "old": [
+    {
+      "address_removed": 1797263270137,
+      "address_spans": [
+        {
+          "end": 1797263270137,
+          "ms": 183429,
+          "start": 1797263086708
+        }
+      ],
+      "container_end": 1797263275000,
+      "container_end_from_removal": false,
+      "deletion_seen": 1797263261728,
+      "deletion_timestamp": 1797263275000,
+      "host_id": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-7f9c7db66b-tt8c9",
+      "host_removed": 1797263361034,
+      "image": "sha256:132d5f516fb0ad5cdbdcbd59fc94ef40ef19ad7bfbd6201ed550c3fd3ca9d17a",
+      "ip": "10.244.1.22",
+      "listed_after_container_end_ms": 0,
+      "listed_after_deletion_ms": 8409,
+      "listed_unready": [],
+      "name": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-7f9c7db66b-tt8c9",
+      "node": "wamn-local-worker2",
+      "pod_removed": 1797263275736,
+      "ready_false": 1797263275156,
+      "restart_count_changed": false,
+      "restart_counts": [
+        0
+      ],
+      "uid": "2b40f135-e133-4f06-9867-b9b0b6cbd355",
+      "workload_unready_or_removed": 1797263270052
+    },
+    {
+      "address_removed": 1797263285478,
+      "address_spans": [
+        {
+          "end": 1797263285478,
+          "ms": 198770,
+          "start": 1797263086708
+        }
+      ],
+      "container_end": 1797263290000,
+      "container_end_from_removal": false,
+      "deletion_seen": 1797263255920,
+      "deletion_timestamp": 1797263290000,
+      "host_id": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-7f9c7db66b-s8cbs",
+      "host_removed": 1797263387031,
+      "image": "sha256:132d5f516fb0ad5cdbdcbd59fc94ef40ef19ad7bfbd6201ed550c3fd3ca9d17a",
+      "ip": "10.244.2.26",
+      "listed_after_container_end_ms": 0,
+      "listed_after_deletion_ms": 29558,
+      "listed_unready": [],
+      "name": "hostgroup-h-dev-8c10a8ee0e3bf8c9ef79-7f9c7db66b-s8cbs",
+      "node": "wamn-local-worker",
+      "pod_removed": 1797263290931,
+      "ready_false": 1797263276020,
+      "restart_count_changed": false,
+      "restart_counts": [
+        0
+      ],
+      "uid": "b221c1bd-1b42-4ef4-abbb-1b8ed9704dcd",
+      "workload_unready_or_removed": 1797263285386
+    }
+  ],
+  "only_ended_addresses": [],
+  "statuses": {
+    "200": 4805
+  },
+  "timeouts": 0,
+  "total": 4805
+}
