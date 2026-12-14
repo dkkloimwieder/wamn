@@ -261,11 +261,11 @@ fn parameters(database: &Database, capacity: HostCapacity) -> anyhow::Result<Val
     let memory = quantity_bytes(&database.memory)
         .context("database memory must be a positive Kubernetes quantity")?
         / 1_048_576.0;
-    let mb = |share: f64, minimum: f64| format!("{}MB", (memory * share).floor().max(minimum));
+    let mb = |size: f64| format!("{}MB", size.floor());
     let mut map = json!({
-        "shared_buffers": mb(0.25, 128.0),
-        "effective_cache_size": mb(0.75, 4096.0),
-        "maintenance_work_mem": mb(0.0625, 64.0),
+        "shared_buffers": mb((memory / 4.0).max(128.0)),
+        "effective_cache_size": mb(memory * 0.75),
+        "maintenance_work_mem": mb((memory / 16.0).max(64.0)),
         "io_method": "worker",
         "max_wal_size": format!("{checkpoint}MB"),
         "wal_keep_size": "512MB",
@@ -377,7 +377,7 @@ projects:
         let capacity = file.host_capacity();
         let database = &mut file.projects[0].database;
         for (memory, shared, cache, maintenance) in [
-            ("512Mi", "128MB", "4096MB", "64MB"),
+            ("512Mi", "128MB", "384MB", "64MB"),
             ("8Gi", "2048MB", "6144MB", "512MB"),
             ("64Gi", "16384MB", "49152MB", "4096MB"),
         ] {
