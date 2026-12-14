@@ -359,6 +359,18 @@ kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
 ```
 
+### Database tuning
+
+Complete the journey prerequisites and [set `WAMN_RESULTS`](#capture-a-run).
+Run this test alone on a fresh cluster.
+
+```bash
+cargo xtask journey-cluster --chart <bundle>
+cargo test -p wamn-journey-tests --test database_tuning -- --ignored
+```
+
+Find the apply times, Cluster changes and per-instance settings in `$WAMN_RESULTS/database-tuning/steps.json`.
+
 ### Host handover
 
 Prepare two platform bundles that differ only in the host image.
