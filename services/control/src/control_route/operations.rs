@@ -158,15 +158,19 @@ impl ControlRoutes<'_> {
             request.env.clone(),
             request.project.clone(),
         );
-        if operation.is_some()
-            && wamn_env::registry::configuration::read(&mut transaction, &triple)
+        if operation.is_some() {
+            self.execution
+                .require_active_env(&mut transaction, &request.env)
+                .await?;
+            if wamn_env::registry::configuration::read(&mut transaction, &triple)
                 .await
                 .map_err(anyhow::Error::from)?
                 .is_none()
-        {
-            return Err(Refusal::from(DeclaredRefusal::EnvNotFound {
-                field: json!("env"),
-            }));
+            {
+                return Err(Refusal::from(DeclaredRefusal::EnvNotFound {
+                    field: json!("env"),
+                }));
+            }
         }
         let namespace =
             wamn_env::registry::deployment::namespace(&mut transaction, self.org, &request.env)

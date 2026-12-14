@@ -29,15 +29,19 @@ async fn a_second_verb_refuses_until_the_holder_is_gone() {
     let held = LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &prod.env)
         .await
         .unwrap();
-    assert!(
-        timeout(
+    let waiting = LifecycleLock::wait_for_env(
+        wamn_postgres::connect(url).await.unwrap(),
+        &prod.org,
+        &prod.env,
+    );
+    tokio::pin!(waiting);
+    tokio::select! {
+        result = &mut waiting => panic!("wait ended before release: {result:?}"),
+        result = timeout(
             Duration::from_secs(7),
             LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &prod.env),
-        )
-        .await
-        .unwrap()
-        .is_err()
-    );
+        ) => assert!(result.unwrap().is_err()),
+    }
     let dev = "dev".parse().unwrap();
     let other = LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &dev)
         .await
@@ -45,6 +49,12 @@ async fn a_second_verb_refuses_until_the_holder_is_gone() {
     other.release().await;
 
     held.release().await;
+    timeout(Duration::from_secs(7), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .release()
+        .await;
     LifecycleLock::open(DatabaseConnection::Direct(url), &prod.org, &prod.env)
         .await
         .unwrap()

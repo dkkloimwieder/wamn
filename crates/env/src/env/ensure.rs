@@ -19,9 +19,6 @@ pub(super) async fn suspend_project(
     triple: &Triple,
     drain_bound_seconds: Option<i32>,
 ) -> anyhow::Result<()> {
-    use std::time::Duration;
-    use tokio::time::{Instant, sleep_until, timeout_at};
-
     let name = name::env_host_name(&triple.org, &triple.env);
     let values = read_host_values(
         platform,
@@ -35,36 +32,49 @@ pub(super) async fn suspend_project(
     super::release::upgrade_host(platform, &triple.org, &triple.env, &values).await?;
     let connection = env_sql_effects::connection(system, triple).await?;
     let login = name::project_login_certificate(&connection.database, wamn_role::PLATFORM_LOGIN);
+    wait_for_hosts(platform, &name, |pod| {
+        pod["spec"]["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|volume| {
+                volume["name"] == "project-database"
+                    && volume["projected"]["sources"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|source| source["secret"]["name"] == login)
+            })
+    })
+    .await
+}
+
+pub(super) async fn wait_for_hosts(
+    platform: &Platform,
+    name: &str,
+    remaining: impl Fn(&Value) -> bool,
+) -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
     let started = Instant::now();
     let mut deadline = started + Duration::from_secs(120);
     let mut next_check = started;
     loop {
         let pods = timeout_at(deadline, async {
             sleep_until(next_check).await;
-            platform.cluster.host_pods(&name).await
+            platform.cluster.host_pods(name).await
         })
         .await
-        .context("project still has active runtime resources")??;
+        .context("host pods are still present")??;
         let grace = pods["items"]
             .as_array()
             .context("host pod list has no items")?
             .iter()
             .filter(|pod| {
-                !matches!(
+                !wamn_kubernetes::deployment_components::pod_finished(
                     pod["status"]["phase"].as_str(),
-                    Some("Succeeded" | "Failed")
-                ) && pod["spec"]["volumes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|volume| {
-                        volume["name"] == "project-database"
-                            && volume["projected"]["sources"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|source| source["secret"]["name"] == login)
-                    })
+                ) && remaining(pod)
             })
             .map(|pod| {
                 pod["spec"]["terminationGracePeriodSeconds"]
@@ -92,7 +102,17 @@ pub(super) async fn read_host_values(
     let (projects, drain_bound_seconds) =
         read_host_projects(system, org, env, excluded, drain_bound_seconds).await?;
     let capacity = env_sql_effects::host_capacity(system, org, env).await?;
-    render_host_values(platform, org, env, &projects, drain_bound_seconds, capacity).await
+    let stop = !env_sql_effects::env_active(system, org, env).await?;
+    render_host_values(
+        platform,
+        org,
+        env,
+        &projects,
+        drain_bound_seconds,
+        capacity,
+        stop,
+    )
+    .await
 }
 
 pub(super) async fn read_host_projects(
@@ -123,6 +143,7 @@ pub(super) async fn render_host_values(
     projects: &Map<String, Value>,
     drain_bound_seconds: i32,
     capacity: HostCapacity,
+    stop: bool,
 ) -> anyhow::Result<Value> {
     if projects.is_empty() {
         return Ok(json!({"org":org, "env":env}));
@@ -135,7 +156,7 @@ pub(super) async fn render_host_values(
         .image("host")?;
 
     let workflow = super::broker::workflow_inbox(platform, org, env).await?;
-    Ok(host_values(
+    let mut values = host_values(
         org,
         env,
         &platform.cluster.namespace,
@@ -156,7 +177,11 @@ pub(super) async fn render_host_values(
         platform.node_roles,
         platform.host_core_instances,
         platform.host_capture_throttle.as_ref(),
-    ))
+    );
+    if stop {
+        values["placement"]["replicas"] = 0.into();
+    }
+    Ok(values)
 }
 
 /// Build the host chart values for one project's connection and workload logins.
@@ -263,11 +288,6 @@ pub(super) async fn ensure_stream(platform: &Platform, triple: &Triple) -> anyho
         wamn_identity_protocol::nats::UserPurpose::StreamAdmin,
     )
     .await?;
-    wamn_broker::deployment::provision(
-        &platform.nats_url,
-        &broker,
-        triple,
-        platform.nats_members,
-    )
-    .await
+    wamn_broker::deployment::provision(&platform.nats_url, &broker, triple, platform.nats_members)
+        .await
 }

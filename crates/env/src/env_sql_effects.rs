@@ -195,6 +195,16 @@ pub(crate) async fn host_projects(
     Ok((projects, drain_bound_seconds))
 }
 
+pub(crate) async fn env_active(
+    system: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<bool> {
+    crate::registry::deployment::env_active(&mut *system.client().await, org, env)
+        .await?
+        .context("environment is not registered")
+}
+
 pub(crate) async fn host_capacity(
     system: &LifecycleLock,
     org: &OrgId,

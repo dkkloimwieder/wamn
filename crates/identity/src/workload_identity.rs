@@ -13,7 +13,7 @@ pub fn org(namespace: String, account: &str) -> Option<OrgId> {
     (account == name::control_service_account(&org)).then_some(org)
 }
 
-/// Registry mapping for the namespace authenticated by TokenReview.
+/// A namespace in an active org. The flag describes the environment alone.
 #[derive(Debug)]
 pub struct Env {
     pub org: OrgId,
@@ -27,8 +27,8 @@ pub async fn mapped_env(
 ) -> Result<Option<Env>, sqlx::Error> {
     // A standalone read finishes before any further Kubernetes or KMS call.
     sqlx::query_as::<_, (String, String, bool)>(
-        "SELECT e.org, e.env, e.active AND o.active
-         FROM registry.env e JOIN registry.org o ON o.id = e.org WHERE e.namespace = $1",
+        "SELECT e.org, e.env, e.active
+         FROM registry.env e JOIN registry.org o ON o.id = e.org WHERE e.namespace = $1 AND o.active",
     )
     .bind(namespace)
     .fetch_optional(client)
@@ -59,7 +59,10 @@ pub fn project(purpose: &UserPurpose) -> Option<&ProjectId> {
 }
 
 pub fn user_allowed(env: &Env, account: &str, request: &SignUser, project_active: bool) -> bool {
-    if !env.active || env.org != request.org || env.env != request.env {
+    if env.org != request.org
+        || env.env != request.env
+        || (!env.active && !matches!(request.purpose, UserPurpose::StreamAdmin))
+    {
         return false;
     }
     match &request.purpose {
@@ -232,7 +235,7 @@ mod tests {
 
     #[test]
     fn user_purpose_must_match_the_account_and_active_project() {
-        let mapping = mapping();
+        let mut mapping = mapping();
         let project: ProjectId = "billing".parse().unwrap();
         let project_account = name::project_operation_account(&mapping.org, &project, &mapping.env);
         let mut request = SignUser {
@@ -250,7 +253,11 @@ mod tests {
         };
         assert!(user_allowed(&mapping, worker, &request, true));
         assert!(!user_allowed(&mapping, &project_account, &request, true));
+        mapping.active = false;
+        assert!(!user_allowed(&mapping, worker, &request, true));
         request.purpose = UserPurpose::StreamAdmin;
+        assert!(user_allowed(&mapping, worker, &request, false));
+        mapping.active = true;
         assert!(user_allowed(&mapping, worker, &request, false));
         assert!(!user_allowed(&mapping, &project_account, &request, false));
     }

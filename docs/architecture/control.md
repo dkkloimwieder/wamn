@@ -124,11 +124,19 @@ The service selects the worker image.
 Cloud node pool administration belongs to the platform infrastructure tooling.
 
 `wamn env create` provisions the environment boundary. The `env.configure` Job applies the project configuration.
-`env.refresh` uses the pinned platform bundle and registry settings to upgrade the project and host releases.
+Control refuses application, schema, capture-gap, and environment configuration Jobs in an inactive environment.
+The worker repeats this test under the environment lock. Status reads and project deletion remain available.
+After the last project deletion, an org administrator can reactivate the environment with a recorded project coordinate.
+After committing the environment flag, Control submits an `env.compute` Job for both `env.activate` and `env.deactivate`.
+Control submits the Job even if the NATS refresh or a status copy fails. It returns without waiting for the Job.
+The worker waits for the environment lock until its task deadline and reads the current flag under that lock.
+For an active environment, `env.compute` and `env.refresh` upgrade the project and host releases from the pinned bundle and registry settings.
+For an inactive environment, both tasks stop hosts and their workloads before they pause the CDC readers.
+Both tasks record `env_refresh` events.
 The CLI uses the operator's kubeconfig to start and wait for the Job during `wamn env create` and `wamn platform rollout`.
 The env worker records the start and result in the platform journal as `wamn:provisioning`.
 It records the start after it takes the environment lock.
-Only a standalone `env.refresh` Job sets the bundle digest, in the same transaction as its success event.
+Only `env.refresh` on an active environment sets the bundle digest in the same transaction as its success event.
 `wamn env create` and `project_env.deactivate` clear the digest at the start. `env.configure` clears it when it reserves the selected projects.
 The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
 

@@ -391,13 +391,16 @@ A replacement resumes at the position that PostgreSQL confirmed. It needs no rec
 If PostgreSQL loses that position, the reader stays live but unready until [recovery](../operations/backup-and-recovery.md#recover-a-lost-cdc-slot).
 
 Identity records the public keys of shared host users and project users in `identity.nats_user`.
-Project deactivation revokes its project user keys. The Secret keeps the revoked credential until the next apply for that project replaces it.
+Plain project deletion keeps the registered reader key. Data deletion revokes it.
+Both operations revoke the other project user keys. Each Secret keeps its revoked credential until the next apply replaces it.
 The account key and shared host credentials stay when the last project deactivates.
 
-Environment deactivation revokes all recorded user keys for that environment and blocks new credentials.
+Environment deactivation revokes all recorded user keys for that environment.
+In an inactive environment of an active org, identity issues only the worker Job's short-lived `StreamAdmin` credential for data deletion.
+Activation sets the account limits from the current project count, including retained streams.
 An issued `StreamAdmin` credential remains valid until its Job deadline.
 Identity publishes project and environment revocations in the retained account JWT. The environment keeps its namespace and streams.
-After reactivation, apply the environment again to replace revoked credentials.
+On reactivation, the worker replaces revoked host and reader credentials before it starts the pods.
 
 The host group mounts shared data credentials and separate credentials for the `workflow` binding and the native workflow client.
 The NATS plugin sets `workloadConfig: deny`.

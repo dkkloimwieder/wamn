@@ -215,6 +215,30 @@ async fn wait(jobs: &Api<Job>, name: &str, timeout: Duration) -> anyhow::Result<
     Ok(())
 }
 
+fn unfinished_worker(job: &Job) -> bool {
+    job.metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|annotations| annotations.contains_key(OPERATION_ANNOTATION))
+        && matches!(state(job), State::Pending | State::Running)
+}
+
+/// Wait until all operation Jobs in an environment finish, including failed Jobs.
+pub(crate) async fn wait_for_workers(api: &KubernetesApi, namespace: &str) -> anyhow::Result<()> {
+    let jobs = Api::<Job>::namespaced(api.client(), namespace);
+    tokio::time::timeout(WORKER_JOB_DEADLINE + REQUEST_TIMEOUT, async {
+        loop {
+            let listed = jobs.list(&ListParams::default()).await?;
+            if !listed.items.iter().any(unfinished_worker) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .context("worker Jobs did not finish")?
+}
+
 /// Wait for a submitted Job to succeed.
 ///
 /// # Errors
@@ -721,4 +745,35 @@ fn kubernetes_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENV_OPERATION, Job, OPERATION_ANNOTATION, unfinished_worker};
+    use k8s_openapi::api::batch::v1::{JobCondition, JobStatus};
+
+    #[test]
+    fn shutdown_waits_only_for_unfinished_operation_jobs() {
+        let mut job = Job::default();
+        assert!(!unfinished_worker(&job));
+        job.metadata.annotations =
+            Some([(OPERATION_ANNOTATION.into(), ENV_OPERATION.into())].into());
+        assert!(unfinished_worker(&job));
+        job.status = Some(JobStatus {
+            active: Some(1),
+            ..Default::default()
+        });
+        assert!(unfinished_worker(&job));
+        for outcome in ["Complete", "Failed"] {
+            job.status = Some(JobStatus {
+                conditions: Some(vec![JobCondition {
+                    type_: outcome.into(),
+                    status: "True".into(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            assert!(!unfinished_worker(&job));
+        }
+    }
 }

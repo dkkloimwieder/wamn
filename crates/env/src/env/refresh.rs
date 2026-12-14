@@ -33,11 +33,24 @@ use crate::{
 
 const FAILURE_SUMMARY: &str = "The environment refresh Job failed.";
 
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Refresh,
+    Compute { stop: bool },
+}
+
+impl Mode {
+    fn stops(self, active: bool) -> bool {
+        !active || matches!(self, Self::Compute { stop: true })
+    }
+}
+
 pub(super) async fn run(
     platform: &mut Platform,
     org: &OrgId,
     env: &EnvName,
     command_id: uuid::Uuid,
+    mode: Mode,
 ) -> anyhow::Result<Value> {
     let job = platform.cluster.current_job().await?;
     let deadline = super::operation::job_deadline(&job)?;
@@ -64,6 +77,7 @@ pub(super) async fn run(
         org,
         env,
         deadline,
+        matches!(mode, Mode::Compute { .. }),
         async |platform, lock| {
             let terminal = {
                 let mut client = lock.client().await;
@@ -103,24 +117,40 @@ pub(super) async fn run(
                 Some(outcome) => anyhow::bail!("unexpected refresh result: {outcome}"),
                 None => {}
             }
-            super::runtime::resolve_platform(platform).await?;
-            let digest = platform
-                .selected_chart
-                .as_ref()
-                .and_then(|chart| chart.digest())
-                .context("environment refresh requires a chart selected by digest")?;
-            let settings = platform.cluster.postgres_settings().await?;
-            configure_broker(platform, lock, org, env).await?;
-            let sizing =
-                HostSizing::deployed(env_sql_effects::host_capacity(lock, org, env).await?);
-            let projects = active_projects(lock, org, env, &settings, sizing).await?;
-            apply(platform, lock, org, env, None, sizing.requested, projects).await?;
+            let stop = mode.stops(env_sql_effects::env_active(lock, org, env).await?);
+            let applied = if stop {
+                stop_compute(platform, lock, org, env).await?;
+                None
+            } else {
+                super::runtime::resolve_platform(platform).await?;
+                let digest = match mode {
+                    Mode::Refresh => Some(
+                        platform
+                            .selected_chart
+                            .as_ref()
+                            .and_then(super::SelectedChart::digest)
+                            .context("environment refresh requires a chart selected by digest")?,
+                    ),
+                    Mode::Compute { .. } => None,
+                };
+                let settings = platform.cluster.postgres_settings().await?;
+                configure_broker(platform, lock, org, env).await?;
+                let capacity = env_sql_effects::host_capacity(lock, org, env).await?;
+                let projects =
+                    active_projects(lock, org, env, &settings, HostSizing::deployed(capacity))
+                        .await?;
+                apply(platform, lock, org, env, None, capacity, projects).await?;
+                Some((capacity, digest))
+            };
 
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction = provisioning_transaction(&mut connection).await?;
-            configuration::finish_project_applies(&mut transaction, org, env, sizing.requested)
-                .await?;
-            record_applied_bundle(&mut transaction, org, env, Some(digest)).await?;
+            if let Some((capacity, digest)) = applied {
+                configuration::finish_project_applies(&mut transaction, org, env, capacity).await?;
+                if let Some(digest) = digest {
+                    record_applied_bundle(&mut transaction, org, env, Some(digest)).await?;
+                }
+            }
             platform_event::record_in(
                 &mut transaction,
                 org,
@@ -169,11 +199,51 @@ pub(super) async fn run(
             .await;
             match recorded {
                 Ok(()) => Err(error),
-                Err(journal) => Err(error.context(format!("record the failed refresh: {journal:#}"))),
+                Err(journal) => {
+                    Err(error.context(format!("record the failed refresh: {journal:#}")))
+                }
             }
         },
     )
     .await
+}
+
+async fn stop_compute(
+    platform: &mut Platform,
+    lock: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<()> {
+    let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    super::runtime::resolve_platform(platform).await?;
+    let capacity = env_sql_effects::host_capacity(lock, org, env).await?;
+    let (projects, drain) = read_host_projects(lock, org, env, None).await?;
+    let values =
+        resources::render_host_values(platform, org, env, &projects, drain, capacity, true).await?;
+    super::release::upgrade_host(platform, org, env, &values).await?;
+    resources::wait_for_hosts(platform, &name::env_host_name(org, env), |_| true).await?;
+
+    for (project, instance, applied) in active {
+        let triple = Triple::new(org.clone(), env.clone(), project);
+        let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
+        let apps = env_sql_effects::app_names(lock, &triple).await?;
+        let mut values = chart_values::project_values(
+            platform,
+            &triple,
+            &instance,
+            &connection,
+            &applied,
+            capacity,
+            apps.iter(),
+        )?;
+        values["cdcReader"]["pause"] = true.into();
+        let release = ProjectRelease::new(platform, &triple, &connection, capacity)?;
+        release.pause_reader(&values).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn configure_broker(
@@ -297,9 +367,16 @@ pub(super) async fn apply(
     }
     let (projects, drain_bound_seconds) =
         read_host_projects(lock, org, env, drain_bound_seconds).await?;
-    let values =
-        resources::render_host_values(platform, org, env, &projects, drain_bound_seconds, capacity)
-            .await?;
+    let values = resources::render_host_values(
+        platform,
+        org,
+        env,
+        &projects,
+        drain_bound_seconds,
+        capacity,
+        false,
+    )
+    .await?;
     super::release::upgrade_host(platform, org, env, &values).await
 }
 
@@ -478,4 +555,13 @@ async fn apply_project<'a>(
         },
     )
     .await
+}
+
+#[test]
+fn compute_and_refresh_follow_current_activity_unless_forced_to_stop() {
+    for mode in [Mode::Refresh, Mode::Compute { stop: false }] {
+        assert!(mode.stops(false));
+        assert!(!mode.stops(true));
+    }
+    assert!(Mode::Compute { stop: true }.stops(true));
 }

@@ -1278,7 +1278,7 @@ A platform upgrade changes the current digest. The rollout refreshes environment
 The environment apply role can update this column under the existing environment row policy.
 At the start of `wamn env create`, the record Job clears the digest.
 For `env.configure`, the env worker clears the digest in the project reservation transaction. For `project_env.deactivate`, it clears the digest after it takes the environment lock.
-Only a standalone `env.refresh` Job sets the digest. It records the digest and success event in the same transaction.
+Only `env.refresh` on an active environment sets the digest. It records the digest and success event in the same transaction.
 The column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
 The environment history trigger includes the column in its JSON row images.
 

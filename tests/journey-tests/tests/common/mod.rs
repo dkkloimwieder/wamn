@@ -336,11 +336,12 @@ fn env_document(org: &OrgId, env: &str, app: &str, prod: bool) -> Value {
 
 /// An authored project with the standard journey database size.
 pub(crate) fn project_input(name: &str, apps: Value) -> Value {
-    json!({
+    let mut project = json!({
         "name": name,
         "database": {"instances": 1, "storage": "1Gi", "cpu": "100m", "memory": "256Mi"},
-        "apps": apps,
-    })
+    });
+    project["apps"] = apps;
+    project
 }
 
 /// One test environment. Schedules `wamn env deactivate-project` when dropped.

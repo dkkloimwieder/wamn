@@ -76,9 +76,9 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum OrgCommand {
-    /// Refuse new commands and logins for an org.
+    /// Stop compute and refuse new commands and logins for an org.
     Deactivate { org: wamn_registry::OrgId },
-    /// Restore admission for an org.
+    /// Restore admission and compute for the active environments of an org.
     Activate { org: wamn_registry::OrgId },
     /// Install an org and invite its first owner using the active kubeconfig.
     Create {

@@ -143,7 +143,15 @@ Use the pod name as the runtime ID. Identity checks the pod-bound token and host
 The default environment host data user cannot publish. Create the environment account at environment apply. Org creation makes no NATS calls.
 Keep environment limits in the system database and set the JetStream store size in bytes. Reserve storage in a short SQL-only transaction. Refuse reservations beyond capacity and shrinks below current use. Identity retries unpublished revisions. Leave the environment account JWT `data` limit at `-1`. [Events](architecture/platform-services.md#events) details the account limits and defaults.
 Identity checks environment limits for changes every 30 seconds. Revocation entries never clear (`wamn-der5n.1`). The stream administration and recovery Jobs make their keys in memory and receive JWTs that expire with the Job.
-`project_env.deactivate` revokes project NATS users except the retained reader. Data deletion also revokes the reader. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment and blocks new credentials. It keeps the namespace, account, and streams.
+`project_env.deactivate` revokes project NATS users except the retained reader. Data deletion also revokes the reader. Store public keys for that purpose without private credentials. Environment deactivation revokes all recorded NATS users for that environment. The environment keeps its namespace, account, and streams.
+Only the environment worker can obtain a Job-bound stream administration credential for deletion in an active org.
+For org deactivation, the CLI stops compute in every environment with applied projects before it closes admission.
+It then waits for worker Jobs and looks for remaining host and reader pods.
+If admission is already closed, the CLI repeats the inspection without starting worker Jobs.
+Org activation opens admission before it restores compute in active environments with applied projects.
+The environment worker sets host replicas to zero and pauses the readers through the charts.
+It keeps the stored host count, connection limits, application releases, databases, Secrets, publication, and replication slot.
+Activation restores hosts, application workloads, and readers from the stored settings.
 Each CDC reader has an environment user that can publish its project events and receive its own replies. Recovery users cannot publish or subscribe to any NATS subject. Narrow workload grants to the project's stream and subjects. The project chart supplies the publication and reader when deployed models need capture. Pause the reader while a capture gap is open. Use operation Jobs for recovery and close. The capture format and oversize contract are in [Events](architecture/platform-services.md#events). The replication dependency is pinned as described in [Native alignment](architecture/native-alignment.md#postgresql-replication-dependency).
 
 ## Deployment and configuration
@@ -189,10 +197,11 @@ Rollback restores code on the migrated schema. The application developer owns sc
 Use bounded named waits for org and project charts. Use the kstatus watcher for the environment and application charts. Wait for the database before SQL. After a successful application upgrade or explicit rollback, check that the WorkloadDaemonSet template carries the selected content and that every desired host runs a ready instance of it.
 Skip a separate `helm template` step in deployment. Render the full project values from the project configuration on every update.
 Environment apply removes unlisted application releases by their labels and keeps data. Apply projects in file order. Commit the host pod count, the guest pool size and environment timing settings only after apply succeeds. A retry finishes projects left reserved. Keep the applied environment document in the registry. Save each project's database sizing, PostgreSQL settings, CDC public key, and publication tables in the registry before submitting its chart. Environment apply registers the project reader in `registry.event_reader`.
-Both `wamn env apply` and `env.refresh` apply the PostgreSQL image from the environment's `wamn-platform` ConfigMap.
+In active environments, `wamn env apply`, `env.compute`, and `env.refresh` apply the PostgreSQL image from the environment's `wamn-platform` ConfigMap.
 `wamn env create` and `wamn platform rollout` use `env.refresh` for this update.
 Use `initdb` to initialize the project Cluster. When backup is enabled, the chart creates its ObjectStore and ScheduledBackup.
-By default, `project_env.deactivate` keeps the Cluster, ObjectStore, reader, stream, publication and replication slot.
+By default, `project_env.deactivate` pauses the reader and keeps the Cluster, ObjectStore, stream, publication and replication slot.
+The next apply restarts the same reader Deployment at the retained position.
 It removes application access and retains access for the reader, worker and CloudNativePG operator.
 The next environment apply reuses the database.
 To remove project data and capture, use `wamn env deactivate-project ORG/ENV/PROJECT --data`.

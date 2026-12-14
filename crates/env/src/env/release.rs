@@ -21,6 +21,16 @@ use crate::{
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
 
+fn host_recovery_wait(values: &Value) -> Wait {
+    // A rollback can restore hosts with revoked NATS credentials. An empty release
+    // has no placement and removes the host Deployment altogether.
+    if values["placement"]["replicas"].as_u64().unwrap_or(0) == 0 {
+        Wait::None
+    } else {
+        Wait::Watcher
+    }
+}
+
 /// Recover and upgrade the host release, then wait for readiness.
 pub(super) async fn upgrade_host(
     platform: &Platform,
@@ -35,7 +45,7 @@ pub(super) async fn upgrade_host(
     std::fs::write(&path, serde_json::to_vec(values)?)?;
     let chart = platform.chart_directory()?.join("platform/env");
     let namespace = helm::org_release_namespace(&target.namespace);
-    helm::recover_pending(target, &namespace, &name, Wait::Watcher).await?;
+    helm::recover_pending(target, &namespace, &name, host_recovery_wait(values)).await?;
     helm::upgrade(
         target,
         &namespace,
@@ -178,6 +188,14 @@ impl<'a> ProjectRelease<'a> {
 
     pub(super) async fn submit(&self, values: &Value) -> anyhow::Result<()> {
         submit_project(self.platform, &self.namespace, &self.name, values).await
+    }
+
+    pub(super) async fn pause_reader(&self, values: &Value) -> anyhow::Result<()> {
+        // Stopping compute keeps unfinished runs and their application releases.
+        let cluster = &self.platform.cluster;
+        helm::recover_pending(cluster, &self.namespace, &self.name, Wait::None).await?;
+        self.submit(values).await?;
+        cluster.wait_reader_stopped(self.triple).await
     }
 
     pub(super) async fn wait_for_limits(&self, owner: &str) -> anyhow::Result<()> {
@@ -446,7 +464,7 @@ pub(super) async fn wait_database(
         .await
 }
 
-pub(super) async fn retain_reader(
+pub(super) async fn retain_capture(
     platform: &Platform,
     system: &LifecycleLock,
     triple: &Triple,
@@ -464,9 +482,7 @@ pub(super) async fn retain_reader(
         capacity,
         std::iter::empty(),
     )?;
-    values["cdcReader"]["pause"] = env_sql_effects::capture_gap_open(system, triple)
-        .await?
-        .into();
+    values["cdcReader"]["pause"] = true.into();
     // Remove the application database configuration and host access.
     values["databaseConfig"] = Value::Null;
     values["controlLogin"] = Value::Null;
@@ -474,5 +490,16 @@ pub(super) async fn retain_reader(
     release.recover(None).await?;
     release.require_installed().await?;
     release.require_current_runs_finished(None).await?;
-    release.submit(&values).await
+    release.submit(&values).await?;
+    platform.cluster.wait_reader_stopped(triple).await
+}
+
+#[test]
+fn only_recovery_to_a_running_host_waits_for_readiness() {
+    let mut values = serde_json::json!({});
+    assert!(matches!(host_recovery_wait(&values), Wait::None));
+    values["placement"]["replicas"] = 0.into();
+    assert!(matches!(host_recovery_wait(&values), Wait::None));
+    values["placement"]["replicas"] = 1.into();
+    assert!(matches!(host_recovery_wait(&values), Wait::Watcher));
 }

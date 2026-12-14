@@ -23,6 +23,10 @@ pub(super) async fn configure(
 ) -> anyhow::Result<()> {
     let identity = identity_client(&platform.identity_issuer)?;
     set_limit(&identity, org, env, count).await?;
+    // An empty account accepts limit updates but cannot issue users.
+    if count == 0 {
+        return Ok(());
+    }
     for (purpose_name, user) in ENV_USERS {
         ensure_user(
             platform,
@@ -68,8 +72,12 @@ pub(super) async fn after_delete(
     platform: &Platform,
     org: &OrgId,
     env: &EnvName,
-    remaining: u32,
+    system: &crate::registry::lifecycle_lock::LifecycleLock,
 ) -> anyhow::Result<()> {
+    if !crate::env_sql_effects::env_active(system, org, env).await? {
+        return Ok(());
+    }
+    let remaining = crate::env_sql_effects::project_count(system, org, env, true).await?;
     let identity = identity_client(&platform.identity_issuer)?;
     set_limit(&identity, org, env, remaining).await
 }

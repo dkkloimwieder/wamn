@@ -4,7 +4,7 @@ use super::{
     Platform, capture_gap,
     database::DatabaseConnection,
     document::{EnvDocument, EnvFile, WorkloadRelease},
-    operation,
+    operation, refresh,
     runtime::resolve_platform,
 };
 use crate::registry::lifecycle_lock::LifecycleLock;
@@ -14,6 +14,20 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use wamn_registry::{EnvName, OrgId, Triple};
+
+pub const INACTIVE_ENV: &str = "The environment is inactive. Activate it first.";
+
+async fn require_active_env(
+    lock: &LifecycleLock,
+    org: &OrgId,
+    env: &EnvName,
+) -> anyhow::Result<()> {
+    ensure!(
+        crate::env_sql_effects::env_active(lock, org, env).await?,
+        INACTIVE_ENV
+    );
+    Ok(())
+}
 
 // Leave time to record the outcome and return it before Kubernetes stops the Job.
 const ENV_RESULT_TIME: Duration = Duration::from_secs(30);
@@ -97,6 +111,7 @@ async fn execute(
         async |system| {
             let mut release = None;
             let result = async {
+                require_active_env(system, org, &triple.env).await?;
                 if matches!(
                     operation,
                     Operation::Deploy | Operation::Apply | Operation::Reset | Operation::Recover | Operation::Close
@@ -187,6 +202,12 @@ pub enum Task {
         env: EnvName,
         command_id: uuid::Uuid,
     },
+    #[serde(rename = "env.compute")]
+    EnvCompute {
+        env: EnvName,
+        command_id: uuid::Uuid,
+        stop: bool,
+    },
     ProjectOperation {
         operation: Operation,
         request: Request,
@@ -213,7 +234,7 @@ pub async fn execute_task(
 ) -> anyhow::Result<Value> {
     let env = match &request {
         Task::ProjectOperation { request, .. } => &request.env,
-        Task::Env { env, .. } | Task::EnvRefresh { env, .. } => env,
+        Task::Env { env, .. } | Task::EnvRefresh { env, .. } | Task::EnvCompute { env, .. } => env,
     };
     let mut system = wamn_postgres::connect(&platform.system_transaction_url).await?;
     let (login_env, namespace): (bool, String) = sqlx::query_as(
@@ -232,7 +253,21 @@ pub async fn execute_task(
     drop(system);
     match request {
         Task::EnvRefresh { env, command_id } => {
-            super::refresh::run(&mut platform, org, &env, command_id).await
+            refresh::run(&mut platform, org, &env, command_id, refresh::Mode::Refresh).await
+        }
+        Task::EnvCompute {
+            env,
+            command_id,
+            stop,
+        } => {
+            refresh::run(
+                &mut platform,
+                org,
+                &env,
+                command_id,
+                refresh::Mode::Compute { stop },
+            )
+            .await
         }
         Task::ProjectOperation { operation, request } => {
             execute(
@@ -284,7 +319,9 @@ pub async fn execute_task(
                 org,
                 &triple.env,
                 deadline,
+                false,
                 async |platform, lock| {
+                    require_active_env(lock, org, &triple.env).await?;
                     super::lifecycle::configure(platform, lock, document, app.as_ref()).await?;
                     Ok(json!({"configured":true}))
                 },
@@ -303,19 +340,20 @@ pub(super) async fn run_environment_task(
     org: &OrgId,
     env: &EnvName,
     job_deadline: Instant,
+    wait_for_lock: bool,
     task: impl AsyncFnOnce(&mut Platform, &LifecycleLock) -> anyhow::Result<Value>,
     complete: impl AsyncFnOnce(&str, anyhow::Result<Value>) -> anyhow::Result<Value>,
 ) -> anyhow::Result<Value> {
     let deadline = job_deadline - ENV_RESULT_TIME;
     let limit = "environment task reached its time limit";
-    let lock = timeout_at(
-        deadline,
-        LifecycleLock::open(
-            DatabaseConnection::Direct(&platform.system_database_url),
-            org,
-            env,
-        ),
-    )
+    let lock = timeout_at(deadline, async {
+        let url = &platform.system_database_url;
+        if wait_for_lock {
+            LifecycleLock::wait_for_env(wamn_postgres::connect(url).await?, org, env).await
+        } else {
+            LifecycleLock::open(DatabaseConnection::Direct(url), org, env).await
+        }
+    })
     .await
     .context(limit)??;
     let result = timeout_at(deadline, lock.protect(task(platform, &lock)))
