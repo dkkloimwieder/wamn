@@ -32,7 +32,7 @@ use wamn_platform_install::{
     org::{Provider, field},
     org_install::ORG_RELEASE,
     platform_install::PLATFORM_RELEASE,
-    provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET},
+    provision_org::{OAUTH_ENCRYPTION_INPUT, OAUTH_SECRET, OAUTH_STATE_SECRET},
 };
 use wamn_registry::{EnvName, OrgId, name};
 
@@ -388,6 +388,8 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
         if encryption["provider"] == "local" {
             ensure_oauth_key(&client, &namespace, OAUTH_SECRET).await?;
         }
+    } else {
+        ensure_oauth_key(&client, &namespace, OAUTH_STATE_SECRET).await?;
     }
     Ok(())
 }

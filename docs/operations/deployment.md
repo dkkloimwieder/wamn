@@ -32,6 +32,7 @@ If a member is down or refuses the connection, stream provisioning stops and nam
 Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 
+Before the first rollout with signed OAuth state, [prepare the signing Secret](#org-oauth-state-key) in each existing org namespace.
 After a platform upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
 It brings each of those environments to the chart bundle pinned by the platform.
@@ -261,7 +262,8 @@ kubectl -n "$org" create secret generic wamn-registry-pull \
   --from-file=.dockerconfigjson=/private/registry-auth.json
 ```
 
-If removing a pending org install deletes the namespace, prepare the namespace and its Secret again.
+On kind and GKE, [prepare the OAuth state key](#org-oauth-state-key) before you create the org.
+If removal of a pending org install deletes the namespace, prepare the namespace and its Secrets again.
 A user can belong to only one org. Use an owner email that does not belong to a user in another org.
 An inactive membership in another org also blocks the invitation.
 Run `wamn org create <org> --owner <email>` with the admin kubeconfig.
@@ -400,6 +402,46 @@ If migration history is missing from an existing database, restore its matching 
 Before you reopen control or resume application traffic, restore [authority versions in the project databases](backup-and-recovery.md#recover-authority-after-a-system-database-restore).
 Rebuild old bootstrap databases on kind and in development. [Cleanup](#cleanup)
 
+### Org OAuth state key
+
+On kind and GKE, use the administrator kubeconfig and set `org` to the prepared org namespace.
+On GKE, first [give Helm ownership of the namespace](gcp.md#fresh-install-procedure).
+Each org needs its own signing key with either local encryption or Cloud KMS.
+Keep this key separate from the environment encryption key.
+Before `wamn org create`, create the Secret if it is missing.
+Retries and ordinary rollouts keep the same key.
+
+```bash
+(
+  set -e
+  secret=$(kubectl -n "$org" get secret wamn-oauth-state --ignore-not-found -o name)
+  if [ -z "$secret" ]; then
+    key_file=$(mktemp)
+    trap 'rm -f "$key_file"' EXIT
+    openssl rand -out "$key_file" 32
+    kubectl -n "$org" create secret generic wamn-oauth-state --from-file="key=$key_file"
+  fi
+)
+```
+
+To change the key, pause new OAuth authorizations for the org.
+Replace the Secret and restart all control pods together.
+Wait for the rollout to finish before you allow new authorizations.
+Flows in progress fail. The admin must start them again.
+
+```bash
+(
+  set -e -o pipefail
+  key_file=$(mktemp)
+  trap 'rm -f "$key_file"' EXIT
+  openssl rand -out "$key_file" 32
+  kubectl -n "$org" create secret generic wamn-oauth-state --from-file="key=$key_file" \
+    --dry-run=client -o yaml | kubectl -n "$org" replace -f -
+  kubectl -n "$org" rollout restart "deployment/c-$org"
+  kubectl -n "$org" rollout status "deployment/c-$org"
+)
+```
+
 ### Local access and owner invitation
 
 When identity uses local mail, it writes invitations inside the identity pod.
@@ -534,7 +576,8 @@ wamn platform deploy platform-gcp.yaml --only platform
 
 After platform deployment, run the [identity, image pull, and trace tests](gcp.md#gke-platform-tests).
 On a first install, resume at step 4 only after steps 1 through 3 finish and the tests pass. [GKE org and environment procedure](gcp.md#fresh-install-procedure)
-On an upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
+On an upgrade, first [prepare the OAuth state key](#org-oauth-state-key) for each existing org.
+Then run `wamn platform rollout` with the same administrator kubeconfig.
 For the invitation failure and retry, see the [2026-12-06 GKE account](gcp.md#create-an-org-and-environment-on-gke).
 
 The GCP collector uses a persistent queue and exports traces and logs to the telemetry bucket through its direct grants. See [owner input 5](gcp.md#1-owner-inputs).
@@ -1148,7 +1191,8 @@ Open the returned `authorization_url` within ten minutes.
 The provider returns to `GET /oauth/callback` on the control host.
 A success page means that the connection can serve calls.
 Until then, calls return `unauthorized`.
-The callback uses its random state as authority and needs no session.
+The callback needs no session. Control checks the state signature before it reads the pending authorization.
+The pending row permits one exchange before expiry.
 
 A failed provider exchange leaves the state available for another attempt.
 A replay, an expired state, or a generation change returns an error page.

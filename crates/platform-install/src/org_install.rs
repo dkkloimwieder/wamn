@@ -11,7 +11,9 @@ use wamn_registry::{EnvName, OrgId, name};
 use crate::{
     env_install::EnvSqlStep,
     org::{OrgInputs, SYSTEM_DATABASE_CA, control_image, field},
-    provision_org::{CONTROL_AUDIENCE, INVITATION_ACCOUNT, OrgActivity, SQL_ACCOUNT},
+    provision_org::{
+        CONTROL_AUDIENCE, INVITATION_ACCOUNT, OAUTH_STATE_SECRET, OrgActivity, SQL_ACCOUNT,
+    },
 };
 
 pub(crate) const PLATFORM: &str = "platform";
@@ -143,6 +145,10 @@ impl OrgInstaller {
             chart: bundle.directory().join("platform/org"),
             target,
         }
+    }
+
+    pub(crate) async fn require_oauth_state_key(&self, org: &OrgId) -> anyhow::Result<()> {
+        require_oauth_key(&self.target, org.as_str(), OAUTH_STATE_SECRET).await
     }
 
     pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
@@ -407,4 +413,39 @@ fn org_job(account: &str, image: &str, args: &[&str]) -> Value {
     template["spec"]["serviceAccountName"] = account.into();
     job::container(&mut manifest)["name"] = account.into();
     manifest
+}
+
+pub(crate) async fn require_oauth_key(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let mut api = target.client.clone();
+    namespace.clone_into(&mut api.namespace);
+    let secret = api.secret(name).await.with_context(|| {
+        format!("read operator OAuth Secret {namespace}/{name}. Create it with a 32-byte key entry if missing")
+    })?;
+    let key = secret.data.as_ref().and_then(|data| data.get("key"));
+    validate_oauth_key(key.map(|key| key.0.as_slice()), namespace, name)
+}
+
+fn validate_oauth_key(key: Option<&[u8]>, namespace: &str, name: &str) -> anyhow::Result<()> {
+    ensure!(
+        key.is_some_and(|key| key.len() == 32),
+        "operator OAuth Secret {namespace}/{name} needs a 32-byte key"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_secret_requires_a_32_byte_key() {
+        for key in [None, Some(&[0; 31][..]), Some(&[0; 33][..])] {
+            assert!(validate_oauth_key(key, "acme", OAUTH_STATE_SECRET).is_err());
+        }
+        assert!(validate_oauth_key(Some(&[0; 32]), "acme", OAUTH_STATE_SECRET).is_ok());
+    }
 }

@@ -1120,7 +1120,7 @@ The owner runs step 1. The agent runs steps 2 through 7.
 4. Set `ENV` to the environment name. Create both namespaces and give Helm ownership.
    If a namespace already exists, require both matching Helm release annotations and `app.kubernetes.io/managed-by=Helm`.
    If a command fails, stop.
-   Omit the `wamn-registry-pull` Secret and the local OAuth key. GCP uses Cloud KMS for OAuth encryption.
+   Omit the `wamn-registry-pull` Secret and the local environment encryption key. GCP uses Cloud KMS for OAuth encryption.
 
    ```bash
    ENV_NAMESPACE="$ORG--$ENV"
@@ -1156,6 +1156,9 @@ The owner runs step 1. The agent runs steps 2 through 7.
      prepare_namespace "$ENV_NAMESPACE" "env-boundary-$ENV"
    )
    ```
+
+   After Helm ownership is in place, set `org="$ORG"`.
+   [Create the OAuth state signing Secret](deployment.md#org-oauth-state-key) in that org namespace.
 
 5. Make sure that `PATH` selects a `wamn` build with the `env create` file fix from commit `254f3d2f3`.
    That build must also include the `org create` fix from commit `b200044b0`.
@@ -1212,6 +1215,7 @@ A build without `--cluster` pins no UI.
 The build commands need the release checkout root, and `wamn platform deploy`, `wamn platform rollout`, `wamn org create`, and `wamn web upload` need no checkout.
 The Docker configuration under `DOCKER_CONFIG` listed only the gcloud credential helper.
 The platform values file sets `gcp.buckets.web` to `wamn-dev-web`.
+Before rollout, [prepare the OAuth state key](deployment.md#org-oauth-state-key) for each existing org.
 
 ```bash
 pnpm install --offline

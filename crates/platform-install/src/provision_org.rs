@@ -19,6 +19,8 @@ pub const CONTROL_SECRET: &str = "wamn-control-db";
 pub const APPLY_SECRET: &str = "wamn-apply-db";
 /// The local OAuth wrapping key Secret in the environment namespace.
 pub const OAUTH_SECRET: &str = "wamn-oauth";
+/// The OAuth state signing key Secret in the org namespace.
+pub const OAUTH_STATE_SECRET: &str = "wamn-oauth-state";
 pub const OAUTH_ENCRYPTION_INPUT: &str = "oauthEncryption";
 pub const SQL_ACCOUNT: &str = "wamn-org-sql";
 pub const INVITATION_ACCOUNT: &str = "wamn-org-invitation";

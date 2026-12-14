@@ -43,6 +43,12 @@ async fn file_round_trip_uses_fresh_data_keys_and_redacts_plaintext() {
 }
 
 #[test]
+fn missing_key_file_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(read_key(&directory.path().join("key")).is_err());
+}
+
+#[test]
 fn key_file_requires_exact_length_and_private_permissions() {
     for (bytes, mode) in [
         (vec![7; 31], 0o600),

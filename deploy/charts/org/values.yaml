@@ -1,6 +1,7 @@
 org: ""
 controlName: ""
 controlAccount: ""
+oauthStateSecret: ""
 base: ""
 provider: ""
 networkPolicy:

@@ -14,7 +14,9 @@ use wamn_registry::{OrgId, name};
 
 use crate::env_install::select_bundle;
 use crate::org_install::{OrgInstaller, PLATFORM, provisioning_inputs};
-use crate::provision_org::{CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT, SQL_ACCOUNT};
+use crate::provision_org::{
+    CONTROL_SECRET, OAUTH_ENCRYPTION_INPUT, OAUTH_STATE_SECRET, SQL_ACCOUNT,
+};
 use crate::release_chart::{PodRegistry, oci_chart_digest, pod_registry_reference};
 use wamn_postgres::database::ConnectionConfig;
 
@@ -128,6 +130,7 @@ pub async fn install(
     let image = control_image(inputs)?;
     let provider = Provider::from_inputs(inputs)?;
     let values = org_values(inputs, provider, database, org, api_server)?;
+    installation.require_oauth_state_key(org).await?;
     installation.install_release(org, &values).await?;
     let job_uid = installation.provision_logins(org, image, database).await?;
     installation.wait_for_trust(org).await?;
@@ -186,6 +189,7 @@ pub fn org_values(
         "controlName": name::control_resource(org),
         "controlAccount": name::control_service_account(org),
         "controlLoginSecret": CONTROL_SECRET,
+        "oauthStateSecret": OAUTH_STATE_SECRET,
         "orgSqlAccount": SQL_ACCOUNT,
         "networkPolicy": network_policy,
         "traceEndpoint": tracing.endpoint,

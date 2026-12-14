@@ -86,6 +86,7 @@ spec:
             - {name: configuration, mountPath: /etc/wamn/control, readOnly: true}
             - {name: work, mountPath: /work}
             - {name: database, mountPath: {{ $databaseRoot | quote }}, readOnly: true}
+            - {name: oauth-state, mountPath: /etc/wamn/oauth-state, readOnly: true}
             - {name: identity-ca, mountPath: "/etc/identity-ca", readOnly: true}
             - {name: identity-token, mountPath: /var/run/secrets/wamn-identity, readOnly: true}
             - {name: registry, mountPath: /credentials/registry, readOnly: true}
@@ -106,6 +107,11 @@ spec:
                   name: {{ $ca | quote }}
                   items:
                     - {key: ca.crt, path: {{ printf "%s/ca.crt" $login | quote }}}
+        - name: oauth-state
+          secret:
+            secretName: {{ required "Set oauthStateSecret to the org OAuth state signing Secret." .Values.oauthStateSecret | quote }}
+            defaultMode: 0400
+            items: [{key: key, path: key}]
         - name: identity-ca
           configMap:
             name: identity-ca

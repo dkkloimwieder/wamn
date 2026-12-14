@@ -21,7 +21,7 @@ use crate::{
     org::{OrgInputs, Provider, control_image, field, gcp_metadata_destinations, org_values},
     org_install::{
         DEADLINE, ENV_SQL_COMPONENT, ENV_SQL_RESULT_PATH, PLATFORM, env_provision_job,
-        env_sql_account, provisioning_inputs,
+        env_sql_account, provisioning_inputs, require_oauth_key,
     },
     platform_database::lock_env_login,
     provision_org::{
@@ -113,19 +113,7 @@ pub(crate) async fn create_in(
         .context("decode the platform OAuth encryption configuration")?;
     let namespace = name::env_key(org, env);
     if encryption["provider"] == "local" {
-        let mut api = target.client.clone();
-        api.namespace.clone_from(&namespace);
-        let secret = api
-            .secret(OAUTH_SECRET)
-            .await
-            .with_context(|| format!("read operator OAuth Secret {namespace}/{OAUTH_SECRET}"))?;
-        ensure!(
-            secret
-                .data
-                .and_then(|mut data| data.remove("key"))
-                .is_some_and(|key| key.0.len() == 32),
-            "operator OAuth Secret {namespace}/{OAUTH_SECRET} needs a 32-byte key"
-        );
+        require_oauth_key(target, &namespace, OAUTH_SECRET).await?;
     }
     let mut values = chart_inputs(org, env, inputs, database, api_server)?;
     let chart = bundle.directory().join("platform/env-boundary");

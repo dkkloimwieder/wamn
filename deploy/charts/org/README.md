@@ -40,6 +40,9 @@ The org chart creates the Secret with type `Opaque` and no data.
 The SQL Job in `platform` writes the username and password.
 `wamn org create` supplies the Secret and SQL account names.
 For a direct Helm install, set `controlLoginSecret` to `wamn-control-db` and `orgSqlAccount` to `wamn-org-sql`.
+Before org creation on kind or GKE, create `wamn-oauth-state` in the org namespace with 32 random bytes under `key`.
+`wamn org create` sets `oauthStateSecret` to this Secret name. For a direct Helm install, set it yourself.
+Only control mounts the key, read-only at `/etc/wamn/oauth-state/key`. Workers do not need it.
 On kind, create `wamn-registry-pull` in the org namespace before you run `wamn org create`.
 See the [deployment steps](../../../docs/operations/deployment.md) for the org namespace ownership metadata.
 Then `wamn org create` upgrades the release with the Job UID to restart control.

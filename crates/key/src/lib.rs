@@ -37,7 +37,8 @@ pub fn from_kms(project: &str, region: &str) -> Result<Envelope, Error> {
 
 /// Open a local key shared by all hosts of one target.
 pub fn from_file(path: &Path) -> Result<Envelope, Error> {
-    Ok(Envelope::new(Box::new(Backend::File(file_key(path)?))))
+    let key = read_key(path)?;
+    Ok(Envelope::new(Box::new(Backend::File(local_key(key)))))
 }
 
 /// Open the local envelope key read from the environment's Kubernetes Secret.
@@ -101,7 +102,8 @@ impl Key for Backend {
     }
 }
 
-fn file_key(path: &Path) -> Result<FileKey, Error> {
+/// Read a private 32-byte key from a mounted file.
+pub fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, Error> {
     use std::io::Read as _;
     let mut file =
         std::fs::File::open(path).map_err(|_| Error::new("open", "key file unavailable"))?;
@@ -121,7 +123,7 @@ fn file_key(path: &Path) -> Result<FileKey, Error> {
     let mut key = Zeroizing::new([0; 32]);
     file.read_exact(key.as_mut())
         .map_err(|_| Error::new("open", "key file unavailable"))?;
-    Ok(local_key(key))
+    Ok(key)
 }
 
 fn local_key(key: Zeroizing<[u8; 32]>) -> FileKey {
