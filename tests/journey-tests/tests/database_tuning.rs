@@ -6,7 +6,7 @@ use std::{fs, path::Path, time::Duration};
 use anyhow::{Context as _, Result, ensure};
 use common::{
     App, Env,
-    host::{FIXTURE, fixture, reapply},
+    host::{FIXTURE, fixture},
     request,
 };
 use futures_util::future::join_all;
@@ -19,7 +19,7 @@ use kube::{
     api::{AttachParams, DeleteParams, DynamicObject, ListParams},
 };
 use serde_json::{Value, json};
-use tokio::time::{Instant, interval, sleep};
+use tokio::time::{Instant, interval, sleep, sleep_until, timeout, timeout_at};
 use wamn_kubernetes::job::{ENV_OPERATION, OPERATION_ANNOTATION, WORKER_JOB_DEADLINE};
 
 common::journey! {
@@ -39,18 +39,18 @@ common::journey! {
         let mut steps = vec![json!({"baseline":baseline})];
         fs::write(&path, serde_json::to_vec_pretty(&steps)?)?;
         let mut file: Value = serde_json::from_slice(&fs::read(&env.file)?)?;
-        let mut database = file["projects"][0]["database"].take();
+        let database = &file["projects"][0]["database"];
         let memory: u64 = database["memory"].as_str().and_then(|s| s.strip_suffix("Mi"))
             .context("fixture memory in MiB")?.parse()?;
         // pg_settings uses 8 KiB blocks for buffers and cache, and KiB for work memory.
         ensure!(baseline[0]["started_ms"].is_number(), "cannot read the original database");
         let mut expected = baseline[0]["settings"].clone();
         expected["shared_buffers"]["setting"] = json!(((memory / 4).max(128) * 128).to_string());
-        expected["effective_cache_size"]["setting"] = json!(((memory * 3 / 4).max(4096) * 128).to_string());
+        expected["effective_cache_size"]["setting"] = json!((memory * 3 / 4 * 128).to_string());
         expected["maintenance_work_mem"]["setting"] = json!(((memory / 16).max(64) * 1024).to_string());
         expected["io_method"]["setting"] = json!("worker");
         let mut failures = Vec::new();
-        if let Err(error) = compare(&baseline, &expected) {
+        if let Err(error) = compare(&baseline, &expected, database) {
             steps[0]["failure"] = json!(error.to_string());
             failures.push("baseline".to_owned());
             fs::write(&path, serde_json::to_vec_pretty(&steps)?)?;
@@ -62,15 +62,21 @@ common::journey! {
             ("cpu", "cpu", 200),
             ("reload", "work_mem", 8),
             ("restart", "shared_buffers", 64),
-            ("cache", "effective_cache_size", 192),
+            ("cache", "effective_cache_size", 160),
+            ("remove_override", "work_mem", 0),
             ("replica", "instances", 2),
             ("restart_pair", "shared_buffers", 80),
             ("interrupt", "shared_buffers", 96),
             ("defaults", "parameters", 0),
         ] {
+            let database = &mut file["projects"][0]["database"];
             match key {
                 "cpu" => database[key] = json!(format!("{value}m")),
                 "instances" => database[key] = json!(value),
+                "work_mem" if value == 0 => {
+                    database["parameters"].as_object_mut().context("parameters")?.remove(key);
+                    expected[key].clone_from(&defaults[key]);
+                }
                 "parameters" => {
                     database.as_object_mut().context("database")?.remove(key);
                     expected.clone_from(&defaults);
@@ -81,40 +87,40 @@ common::journey! {
                     expected[key]["setting"] = json!((value * units).to_string());
                 }
             }
-            let mut deadline = None;
-            for attempt in 0.. {
-                let interrupt = step == "interrupt" && attempt == 0;
-                if attempt == 1 {
-                    deadline = Some(Instant::now() + WORKER_JOB_DEADLINE);
-                }
+            fs::write(&env.file, serde_json::to_vec(&file)?)?;
+            let database = &file["projects"][0]["database"];
+            let mut deadline = Instant::now() + common::cluster::COMMAND_DEADLINE;
+            for attempt in 1.. {
+                let interrupt = step == "interrupt" && attempt == 1;
                 let mut record = json!({
-                    "step":step, "attempt":attempt+1, "database":database, "changes":[], "poll_errors":[]
+                    "step":step, "attempt":attempt, "database":database, "changes":[],
+                    "settings_ms":null, "exit_code":null
                 });
-                let result = db.apply(env, &database, interrupt, deadline, &mut record).await;
+                let result = db.apply(env, database, &expected, deadline, interrupt, &mut record).await;
                 let succeeded = record["success"] == true;
-                let outcome = result.and_then(|()| {
-                    if interrupt {
-                        ensure!(!succeeded && record["deleted_job"].is_string(), "apply did not stop with the worker");
-                    } else if succeeded {
-                        validate(&record, &expected, &database)?;
-                    } else {
-                        anyhow::bail!("apply failed");
-                    }
-                    Ok(())
-                });
-                let retry = deadline.filter(|end| !succeeded && Instant::now() < *end);
-                if let Err(error) = &outcome {
+                let end = result.unwrap_or_else(|error| {
                     record["failure"] = json!(diagnostic(&error.to_string()));
-                    if retry.is_none() {
-                        failures.push(format!("{step} attempt {}", attempt+1));
+                    Instant::now()
+                });
+                let retry = step == "interrupt" && !succeeded;
+                if record["failure"].is_null() {
+                    if interrupt && (succeeded || !record["deleted_job"].is_string()) {
+                        record["failure"] = json!("apply did not stop with the worker during restart");
+                    } else if !retry && !succeeded {
+                        record["failure"] = json!("apply failed");
                     }
+                }
+                if record["failure"].is_string() {
+                    failures.push(format!("{step} attempt {attempt}"));
                 }
                 steps.push(record);
                 fs::write(&path, serde_json::to_vec_pretty(&steps)?)?;
-                if succeeded { break; }
-                if interrupt { continue; }
-                let Some(end) = retry else { break };
-                if tokio::time::timeout_at(end, sleep(Duration::from_secs(5))).await.is_err() {
+                if !retry { break; }
+                if interrupt {
+                    deadline = end + WORKER_JOB_DEADLINE;
+                }
+                sleep_until(deadline.min(end + Duration::from_secs(5))).await;
+                if Instant::now() >= deadline {
                     failures.push(format!("{step} retry deadline"));
                     break;
                 }
@@ -154,6 +160,8 @@ fn now() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
 struct Database {
     name: String,
     clusters: Api<DynamicObject>,
@@ -182,11 +190,11 @@ impl Database {
     }
 
     async fn read(&self) -> Result<Value> {
-        let pods = self.pods.list(&self.selector).await?;
+        let pods = timeout(READ_LIMIT, self.pods.list(&self.selector)).await??;
         let params = AttachParams::default().container("postgres");
         let reads = pods.iter().map(|pod| async {
             let name = pod.name_any();
-            let output = common::exec(
+            let output = timeout(READ_LIMIT, common::exec(
                 &self.pods,
                 &name,
                 &params,
@@ -204,127 +212,192 @@ impl Database {
                     'maintenance_work_mem','io_method','work_mem','max_connections','max_wal_size',
                     'wal_keep_size','max_slot_wal_keep_size','wal_level')",
                 ],
-            )
+            ))
             .await;
             let mut reading = output
-                .ok()
+                .ok().and_then(Result::ok)
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or_else(|| json!({"error":"cannot read pg_settings"}));
             reading["pod"] = json!(name);
+            reading["uid"] = json!(pod.metadata.uid);
+            reading["ready"] = json!(pod.status.as_ref()
+                .and_then(|status| status.conditions.as_ref())
+                .and_then(|conditions| conditions.iter().find(|c| c.type_ == "Ready"))
+                .map(|c| &c.status));
             reading
         });
         Ok(Value::Array(join_all(reads).await))
     }
 
-    async fn sample(&self, record: &mut Value) -> Result<bool> {
-        let (cluster, pods) = tokio::try_join!(
-            self.clusters.get(&self.name),
-            self.pods.list(&self.selector)
-        )?;
+    async fn cluster(&self) -> Value {
+        let Ok(Ok(cluster)) = timeout(READ_LIMIT, self.clusters.get(&self.name)).await else {
+            return json!({"error":"cannot read Cluster"});
+        };
         let status = &cluster.data["status"];
         let ready = status["conditions"]
             .as_array()
             .and_then(|conditions| conditions.iter().find(|c| c["type"] == "Ready"));
-        let mut instances = json!({});
-        for pod in pods {
-            let status = pod.status.as_ref();
-            instances[pod.name_any()] = json!({
-                "node":pod.spec.as_ref().and_then(|s| s.node_name.as_ref()),
-                "start":status.and_then(|s| s.start_time.as_ref()),
-                "deleting":pod.metadata.deletion_timestamp,
-                "containers":status.and_then(|s| s.container_statuses.as_ref()).and_then(|cs|
-                    cs.iter().find(|c| c.name=="postgres")).map(|c| (c.ready,c.restart_count))
-            });
+        json!({
+            "phase":status["phase"], "generation":cluster.metadata.generation,
+            "ready":ready.map(|c| &c["status"]),
+            "observedGeneration":ready.map(|c| &c["observedGeneration"]),
+            "shared_buffers":cluster.data["spec"]["postgresql"]["parameters"]["shared_buffers"]
+        })
+    }
+
+    async fn snapshot(&self) -> Value {
+        let at = now();
+        let (cluster, instances) = tokio::join!(self.cluster(), self.read());
+        let instances = instances.unwrap_or_else(|_| json!({"error":"cannot list instance pods"}));
+        json!({"at_ms":at, "cluster":cluster, "instances":instances})
+    }
+
+    async fn interrupt(&self, env: &Env, input: &Value, phase: &Value) -> Result<(String, Value)> {
+        let mut restarting = false;
+        loop {
+            let state = self.cluster().await;
+            if state["shared_buffers"] == input["parameters"]["shared_buffers"] {
+                if state["ready"] == "False"
+                    || (phase.is_string() && state["phase"].is_string() && state["phase"] != *phase)
+                {
+                    restarting = true;
+                    if let Ok(worker) = stop_worker(env).await {
+                        return Ok((worker, state));
+                    }
+                } else if restarting && state["ready"] == "True" {
+                    anyhow::bail!("Cluster recovered before the worker stopped");
+                }
+            }
+            sleep(Duration::from_millis(250)).await;
         }
-        let state = json!({"phase":status["phase"],"generation":cluster.metadata.generation,
-            "ready":ready.map(|c| &c["status"]), "observedGeneration":ready.map(|c| &c["observedGeneration"]),
-            "pods":instances,"shared_buffers":cluster.data["spec"]["postgresql"]["parameters"]["shared_buffers"]});
-        let changes = record["changes"].as_array_mut().context("changes")?;
-        if changes.last().is_some_and(|last| last["state"] == state) {
-            return Ok(false);
-        }
-        changes.push(json!({"at_ms":now(),"state":state}));
-        Ok(true)
     }
 
     async fn apply(
         &self,
         env: &Env,
         input: &Value,
+        expected: &Value,
+        deadline: Instant,
         interrupt: bool,
-        deadline: Option<Instant>,
         record: &mut Value,
-    ) -> Result<()> {
-        self.sample(record).await?;
-        let mut poll = interval(Duration::from_millis(250));
+    ) -> Result<Instant> {
+        let initial = if interrupt {
+            self.cluster().await
+        } else {
+            Value::Null
+        };
+        let stop = self.interrupt(env, input, &initial["phase"]);
+        let mut command = tokio::process::Command::from(env.org.command().await?);
+        command
+            .args(["env", "apply", "--env"])
+            .arg(&env.file)
+            .kill_on_drop(true);
+        let apply = timeout_at(deadline, command.output());
+        tokio::pin!(apply, stop);
+        let mut poll = interval(Duration::from_secs(1));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut stable = None;
+        let mut returned = None;
         let start = Instant::now();
         record["start_ms"] = json!(now());
-        let command = async {
-            let apply = reapply(env, |file| file["projects"][0]["database"] = input.clone());
-            if let Some(end) = deadline {
-                tokio::time::timeout_at(end, apply).await?
-            } else {
-                apply.await
-            }
-        };
-        tokio::pin!(command);
-        let result = loop {
-            tokio::select! {
-                result = &mut command => break result,
-                _ = poll.tick() => {
-                    if let Err(error) = self.poll(env, input, interrupt, record).await {
-                        record["poll_errors"].as_array_mut().context("poll errors")?
-                            .push(json!({"at_ms":now(),"error":diagnostic(&error.to_string())}));
+        loop {
+            let mut snapshot = tokio::select! {
+                biased;
+                result = &mut apply, if returned.is_none() => {
+                    let end = Instant::now();
+                    record["end_ms"] = json!(now());
+                    record["apply_ms"] = json!((end - start).as_millis());
+                    let mut snapshot = self.snapshot().await;
+                    if let Some(pods) = snapshot["instances"].as_array()
+                        && input["instances"] != pods.len()
+                    {
+                        snapshot["error"] = json!("unexpected number of database instances");
                     }
+                    record["at_return"] = snapshot.clone();
+                    match result {
+                        Ok(Ok(output)) => {
+                            record["exit_code"] = json!(output.status.code());
+                            record["success"] = json!(output.status.success());
+                            if !output.status.success() {
+                                let error = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                                record["error"] = json!(diagnostic(&error));
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            record["success"] = json!(false);
+                            record["error"] = json!(diagnostic(&error.to_string()));
+                        }
+                        Err(_) => {
+                            record["success"] = json!(false);
+                            record["error"] = json!("apply timed out");
+                        }
+                    }
+                    returned = Some(end);
+                    snapshot
                 }
-            }
-        };
-        let end = Instant::now();
-        record["end_ms"] = json!(now());
-        record["duration_ms"] = json!(end.duration_since(start).as_millis());
-        record["success"] = json!(result.is_ok());
-        if let Err(error) = result {
-            record["error"] = json!(diagnostic(&error.to_string()));
-            return Ok(());
-        }
-        record["instances"] = self.read().await?;
-        let mut stable = end;
-        while stable.elapsed() < Duration::from_secs(30) {
-            ensure!(
-                end.elapsed() < WORKER_JOB_DEADLINE,
-                "database never settled"
-            );
-            poll.tick().await;
-            if self.sample(record).await? {
-                stable = Instant::now();
-            }
-        }
-        record["settled_ms"] = json!(end.elapsed().as_millis());
-        record["after"] = self.read().await?;
-        Ok(())
-    }
-
-    async fn poll(
-        &self,
-        env: &Env,
-        input: &Value,
-        interrupt: bool,
-        record: &mut Value,
-    ) -> Result<()> {
-        self.sample(record).await?;
-        if interrupt && record["deleted_job"].is_null() {
-            let changes = record["changes"].as_array().context("changes")?;
-            let state = &changes.last().context("Cluster state")?["state"];
-            if state["shared_buffers"] == input["parameters"]["shared_buffers"]
-                && (state["phase"] != changes[0]["state"]["phase"]
-                    || state["ready"] == "False"
-                    || state["pods"] != changes[0]["state"]["pods"])
+                () = sleep_until(returned.unwrap_or(start) + Duration::from_mins(10)), if returned.is_some() => {
+                    anyhow::bail!("database settings did not settle");
+                }
+                result = &mut stop, if interrupt && returned.is_none() && record["deleted_job"].is_null() && record["failure"].is_null() => {
+                    match result {
+                        Ok((worker, state)) => {
+                            record["deleted_job"] = json!(worker);
+                            record["deleted_ms"] = json!(now());
+                            record["changes"].as_array_mut().context("changes")?
+                                .push(json!({"at_ms":now(), "cluster":state}));
+                        }
+                        Err(error) => record["failure"] = json!(error.to_string()),
+                    }
+                    continue;
+                }
+                state = async { poll.tick().await; self.snapshot().await } => state,
+            };
+            let observed = Instant::now();
+            let instances = &snapshot["instances"];
+            let changes = record["changes"].as_array_mut().context("changes")?;
+            // A fast restart can happen entirely between two successful reads.
+            if let Some(previous) = changes.last().and_then(|last| last["instances"].as_array())
+                && previous
+                    .iter()
+                    .enumerate()
+                    .any(|(i, pod)| pod["started_ms"] != instances[i]["started_ms"])
             {
-                record["deleted_job"] = json!(stop_worker(env).await?);
-                record["deleted_ms"] = json!(now());
+                stable = None;
             }
+            if changes.last().is_none_or(|last| {
+                last["instances"] != *instances || last["cluster"] != snapshot["cluster"]
+            }) {
+                changes.push(snapshot.clone());
+            }
+            if let Some(end) = returned
+                && record["step"] == "interrupt"
+                && record["success"] == false
+            {
+                return Ok(end);
+            }
+            if compare(instances, expected, input).is_err() {
+                stable = None;
+                continue;
+            }
+            let since = *stable.get_or_insert(observed);
+            let Some(end) = returned else { continue };
+            if observed - since.max(end) < Duration::from_secs(30) {
+                continue;
+            }
+            let end_ms = record["end_ms"].as_i64().context("apply end")?;
+            let mut instances = snapshot["instances"].take();
+            for instance in instances.as_array_mut().context("instances")? {
+                instance["restart_after_return"] = json!(
+                    instance["started_ms"]
+                        .as_i64()
+                        .context("postmaster start")?
+                        > end_ms
+                );
+            }
+            record["settings_ms"] = json!((since - start).as_millis());
+            record["instances"] = instances;
+            return Ok(end);
         }
-        Ok(())
     }
 }
 
@@ -376,8 +449,14 @@ fn diagnostic(error: &str) -> String {
         .join("\n")
 }
 
-fn compare(instances: &Value, expected: &Value) -> Result<()> {
-    for instance in instances.as_array().context("instance readings")? {
+fn compare(instances: &Value, expected: &Value, input: &Value) -> Result<()> {
+    let readings = instances.as_array().context("instance readings")?;
+    ensure!(
+        input["instances"] == readings.len(),
+        "missing database instance"
+    );
+    for instance in readings {
+        ensure!(instance["started_ms"].is_number(), "unavailable instance");
         for (name, wanted) in expected.as_object().context("baseline settings")? {
             let actual = &instance["settings"][name];
             ensure!(
@@ -389,29 +468,5 @@ fn compare(instances: &Value, expected: &Value) -> Result<()> {
             );
         }
     }
-    Ok(())
-}
-
-fn validate(record: &Value, expected: &Value, input: &Value) -> Result<()> {
-    let instances = record["instances"].as_array().context("instances")?;
-    ensure!(
-        input["instances"] == instances.len(),
-        "missing database instance"
-    );
-    compare(&record["instances"], expected)?;
-    let end = record["end_ms"].as_i64().context("apply end")?;
-    let after = record["after"].as_array().context("settled instances")?;
-    ensure!(
-        after.len() == instances.len()
-            && instances.iter().all(|first| {
-                first["started_ms"]
-                    .as_i64()
-                    .is_some_and(|start| start <= end)
-                    && after.iter().any(|last| {
-                        last["pod"] == first["pod"] && last["started_ms"] == first["started_ms"]
-                    })
-            }),
-        "PostgreSQL restarted or became unavailable after apply"
-    );
     Ok(())
 }

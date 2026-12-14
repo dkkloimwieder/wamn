@@ -832,7 +832,7 @@ These defaults give you a starting policy. Measure your workload to find the bes
 | Parameter | Default |
 | --- | --- |
 | `shared_buffers` | One quarter of memory, at least 128 MB |
-| `effective_cache_size` | Three quarters of memory, at least 4096 MB |
+| `effective_cache_size` | Three quarters of memory |
 | `maintenance_work_mem` | One sixteenth of memory, at least 64 MB |
 | `max_wal_size` | One eighth of storage, at most 1024 MB |
 | `wal_keep_size` | 512 MB |
@@ -854,14 +854,23 @@ WAMN refuses overrides for these parameters before Helm runs.
 
 Changes to `shared_buffers`, `io_method`, `pg_stat_statements.max`, `max_connections`, `max_worker_processes`, `max_wal_senders`, `autovacuum_worker_slots`, or `wal_level` require a restart.
 A database CPU or memory change also restarts the database.
-On the test cluster, an apply that restarted the primary took 199 to 211 seconds and a reload took 6 to 7 seconds.
+In an earlier test, apply also waited for the running settings.
+Apply took 199 to 211 seconds with a primary restart and 6 to 7 seconds with a reload.
 During shutdown, PostgreSQL refuses new connections while it waits up to 180 seconds for hosts to close their connections.
 
 For other parameters, query `pg_settings`. A row with `context = 'postmaster'` requires a restart.
 If the database uses the PostgreSQL default of 128 MB, the first apply restarts it when the new `shared_buffers` exceeds 128 MB.
 With whole MB rounding, this starts at `516Mi` of memory.
-Apply waits for the current Cluster generation and then compares the running settings with the chart.
-It reports each setting that the migration session overrides and skips that comparison.
+
+After Helm, WAMN waits for CloudNativePG to report the Ready condition for the current Cluster generation.
+It also waits for the Database resource and certificates.
+If connection limits increase or a capacity change is pending, apply waits for the new limits.
+These waits share a 600-second limit.
+The Ready condition does not mean that every configuration change is complete.
+A later reload or restart can interrupt the remaining database work in the same apply.
+The reload or restart can also occur after apply returns.
+If apply fails during a reload or restart, wait for the database to recover.
+Then run `wamn env apply --env env.yaml` again.
 
 ### Application addresses and environment settings
 

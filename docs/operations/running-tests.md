@@ -369,7 +369,14 @@ cargo xtask journey-cluster --chart <bundle>
 cargo test -p wamn-journey-tests --test database_tuning -- --ignored
 ```
 
-Find the apply times, Cluster changes and per-instance settings in `$WAMN_RESULTS/database-tuning/steps.json`.
+The test records each command result, the Cluster and instance changes, and a fresh `at_return` snapshot in `$WAMN_RESULTS/database-tuning/steps.json`.
+An ordinary apply failure fails the test even if the settings arrive later.
+Only the interrupted step retries every five seconds.
+Both times start with the command. `apply_ms` marks its return.
+`settings_ms` marks the start of uninterrupted matching readings on all instances.
+The test allows ten minutes for 30 seconds of matching readings after return.
+If the settings do not settle, `settings_ms` stays null.
+Each instance records `restart_after_return`. A later restart alone does not fail the test.
 
 ### Host handover
 
