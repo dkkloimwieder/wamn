@@ -296,6 +296,7 @@ cargo test -p wamn-journey-tests --test rollout -- --ignored
 ```
 
 After `rollout` passes, run each remaining journey target separately.
+For `host_handover`, use the [two-worker procedure](#host-handover) below.
 Use the file name without `.rs` from `tests/journey-tests/tests` as `<name>`.
 Run `throttle` alone on a fresh journey cluster. It changes WAL retention in its project, stops and restarts the reader, and interrupts host sampling.
 It prints aggregate results and saves them to `$WAMN_RESULTS/throttle.json` when you set `WAMN_RESULTS`.
@@ -357,6 +358,28 @@ The org and env pods keep their resource requests after deactivation, so each jo
 kind delete cluster --name wamn-local
 cargo xtask journey-cluster --chart <bundle>
 ```
+
+### Host handover
+
+Prepare two platform bundles that differ only in the host image.
+Set `BUNDLE_A` and `WAMN_HANDOVER_BUNDLE` to their absolute directory paths.
+Export `WAMN_HANDOVER_BUNDLE` and [set `WAMN_RESULTS`](#capture-a-run).
+Run each case alone on a fresh cluster after the usual journey prerequisites.
+Start with no cluster named `wamn-local`.
+
+```bash
+kind create cluster --name wamn-local --config deploy/kind/kind-config-host-handover.yaml
+cargo xtask journey-cluster --chart "$BUNDLE_A"
+cargo test -p wamn-journey-tests --test host_handover -- --ignored --exact one_host_pod_handover
+```
+
+Delete the test cluster with `kind delete cluster --name wamn-local`.
+Repeat the commands with `two_host_pods_handover` in the last command.
+Each case pins the second bundle and runs `wamn platform rollout` during public reads.
+Find the results in `$WAMN_RESULTS/host-handover/<test-name>/`.
+Times use UTC milliseconds since the Unix epoch.
+The request file lists completed reads in completion order.
+Use the start time and request number for failure sequences.
 
 ### Tracker prerequisites
 
