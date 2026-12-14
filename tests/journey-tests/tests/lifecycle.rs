@@ -642,15 +642,11 @@ common::journey! {
         activate.args(["org", "activate", org.name.as_str()]);
         run(activate).await?;
         original.require_restored(&app, &widget).await?;
-        within(OBSERVE_DEADLINE, "capture after org activation", async {
-            let (_forward, messages) = capture_messages(env).await?;
-            let updated = app.routes.post("/widget/update", serde_json::json!({
-                "request_id": "reactivate", "id": widget, "expected_edit_version": "1",
-                "code": "standard", "maker_id": null, "note": "reactivated"
-            })).await?;
-            ensure!(updated.get("value").is_some(), "retained widget update failed");
-            require_widget_event(messages, &widget, Op::Update).await
-        }).await
+        within(
+            OBSERVE_DEADLINE,
+            "capture after org activation",
+            require_update_event(env, &app.routes, &widget, "reactivate", "reactivated"),
+        ).await
     }
 }
 
@@ -947,15 +943,7 @@ common::journey! {
         within(
             OBSERVE_DEADLINE,
             "observe a CDC publication before restarting pods",
-            async {
-                let (_forward, messages) = capture_messages(env).await?;
-                let updated = resumed.post("/widget/update", serde_json::json!({
-                    "request_id": "resume", "id": widget, "expected_edit_version": "1",
-                    "code": "standard", "maker_id": null, "note": "resumed"
-                })).await?;
-                ensure!(updated.get("value").is_some(), "retained widget update failed");
-                require_widget_event(messages, &widget, Op::Update).await
-            },
+            require_update_event(env, &resumed, &widget, "resume", "resumed"),
         ).await?;
         run(platform.env_create_command(&env.file))
             .await
@@ -1053,6 +1041,33 @@ async fn require_cdc_publication(env: &Env, routes: &Routes) -> anyhow::Result<(
     let (_forward, messages) = capture_messages(env).await?;
     let widget = create_widget_with_code(routes, "priority").await?;
     require_widget_event(messages, &widget, Op::Insert).await
+}
+
+async fn require_update_event(
+    env: &Env,
+    routes: &Routes,
+    widget: &str,
+    request_id: &str,
+    note: &str,
+) -> anyhow::Result<()> {
+    let (_forward, messages) = capture_messages(env).await?;
+    // This is the first edit of the original widget after creation.
+    let updated = routes
+        .post(
+            "/widget/update",
+            serde_json::json!({
+                "request_id": request_id,
+                "id": widget,
+                "expected_edit_version": 1,
+                "change": {"code": "standard", "maker_id": null, "note": note}
+            }),
+        )
+        .await?;
+    ensure!(
+        updated.get("value").is_some(),
+        "retained widget update failed: {updated}"
+    );
+    require_widget_event(messages, widget, Op::Update).await
 }
 
 async fn require_widget_event(
