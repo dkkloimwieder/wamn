@@ -25,7 +25,8 @@ One read must succeed before the load starts.
 The test records the HTTP status, the success, the timeout and the latency of each request, but no row content.
 
 Each case ran one more time, on a fresh kind cluster, with the same load and the same strategy as the first runs.
-The platform came from `2bc324ea332f` and the test from `83b8426cd92f`.
+The platform and the test came from `83b8426cd92f4f1282882fcfe7ed566d6e02459f`.
+Its product code is the code of `main` at `2bc324ea3456c9a8a31b77c25a9f2a0b15259278`.
 
 | | One host pod | Two host pods |
 |---|---:|---:|
@@ -74,10 +75,10 @@ In the second case, each pair ran on its own node.
 | Application is not ready on the old host | 13.4 | 35.5 | 16.9 |
 | Old address leaves the endpoints | 13.5 | 35.6 | 17.0 |
 | Old container ends | 17.6 | 40.3 | 21.3 |
+| Old pod is not ready | 18.6 | 33.8 | 22.0 |
 | Old pod is gone | 19.5 | 41.4 | 22.7 |
 | New state is settled | 31.0 | 144.2 | - |
 
-The order of the events is the same as in the first runs.
 The new address was ready before the deletion of the old pod started.
 Each old address left the endpoints between 4 and 5 seconds before its container ended.
 In both cases, the command ended before the old pods were gone.
