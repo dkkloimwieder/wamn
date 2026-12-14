@@ -836,7 +836,13 @@ Candidate `connection.test` returns `needs an authorized token` for this authent
 The public control origin serves `GET /oauth/callback` without a session.
 Control appends `/oauth/callback` to the management origin from `public_origin`.
 Register `https://mgmt.<org>.<domain>/oauth/callback` with each provider. Update existing registrations.
-`connection.authorize` stores 32 random bytes as base64url state and an encrypted PKCE verifier for ten minutes.
+`connection.authorize` builds a payload from the project, environment, and 32 random bytes in base64url.
+It stores the payload and an encrypted PKCE verifier for ten minutes.
+The provider receives the payload plus an HMAC-SHA256 signature over the entire payload with the org key.
+The callback checks the signature once before any database, Kubernetes, or network work.
+Missing, duplicate, malformed, and incorrectly signed states all receive the same fixed response.
+Control uses the verified payload for routing, lookup, verifier decryption, and deletion.
+The pending row still determines whether the exchange can proceed.
 PKCE binds the authorization code to the verifier through a SHA-256 challenge.
 The authorization URL preserves existing query parameters and adds the state, callback address, scopes, and S256 challenge.
 

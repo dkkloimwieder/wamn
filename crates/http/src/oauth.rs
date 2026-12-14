@@ -255,12 +255,12 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Build state, PKCE and the provider URL together.
+/// Build PKCE and the provider URL with the signed state.
 pub fn authorize(
     parameters: &serde_json::Value,
     redirect: &str,
-    scope: &str,
-) -> Result<(String, String, String), ConnectionError> {
+    state: String,
+) -> Result<(String, String), ConnectionError> {
     let auth = OAuthParameters::deserialize(parameters).map_err(|_| unavailable())?;
     let url =
         AuthUrl::new(auth.authorize_url.ok_or_else(unavailable)?).map_err(|_| unavailable())?;
@@ -275,21 +275,12 @@ pub fn authorize(
         .set_auth_uri(url)
         .set_redirect_uri(RedirectUrl::new(redirect.to_owned()).map_err(|_| unavailable())?);
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let (url, state) = client
-        .authorize_url(|| {
-            CsrfToken::new(format!(
-                "{scope}/{}",
-                CsrfToken::new_random_len(32).secret()
-            ))
-        })
+    let (url, _) = client
+        .authorize_url(|| CsrfToken::new(state))
         .add_scopes(auth.scopes.into_iter().map(Scope::new))
         .set_pkce_challenge(challenge)
         .url();
-    Ok((
-        url.into(),
-        state.secret().to_owned(),
-        verifier.secret().to_owned(),
-    ))
+    Ok((url.into(), verifier.secret().to_owned()))
 }
 
 /// A failed exchange with a reason safe to show on the callback page.

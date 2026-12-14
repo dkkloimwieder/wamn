@@ -845,17 +845,27 @@ async fn oauth_callback_returns_fixed_text_for_unmatched_state() -> anyhow::Resu
     use crate::control_route::oauth_authorization::Authorization;
 
     let fixture = wamn_test_infrastructure::database::project().await?;
-    let authorization = Authorization::new("https://control.example.invalid", None)?;
+    let authorization = Authorization::new(
+        "https://control.example.invalid",
+        None,
+        zeroize::Zeroizing::new([4; 32]),
+    )?;
     let envelope = control_session_envelope()?;
     let login = fixture.login_url(wamn_role::PLATFORM_LOGIN)?;
     let login = wamn_postgres::connect_options(login.as_str()).await?;
     let platform = sqlx::PgConnection::connect_with(&login).await?;
+    let (_, signed) = authorization
+        .state_key
+        .issue(&"billing".parse()?, &"dev".parse()?);
     let error = authorization
         .callback(
             &login,
             platform,
             &envelope,
-            "state=billing/dev/unknown&error=access_denied",
+            authorization
+                .state_key
+                .verify(&format!("state={signed}&error=access_denied"))
+                .unwrap(),
         )
         .await
         .unwrap_err();
@@ -872,6 +882,14 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     use crate::control_route::oauth_authorization::Authorization;
 
     let fixture = wamn_test_infrastructure::database::project().await?;
+    let authorization = Authorization::new(
+        "https://control.example.invalid",
+        None,
+        zeroize::Zeroizing::new([4; 32]),
+    )?;
+    let (state, signed) = authorization
+        .state_key
+        .issue(&"billing".parse()?, &"dev".parse()?);
     let mut admin = fixture.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
@@ -888,7 +906,6 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     .bind(connection)
     .execute(&mut *tx)
     .await?;
-    let state = "billing/dev/fixture-state";
     let principal: uuid::Uuid = sqlx::query_scalar(
         r#"INSERT INTO platform."user" (id, issuer, sub, type, email)
            VALUES (uuidv7(), 'https://fixture.invalid', 'oauth-owner', 'user', 'oauth-owner@fixture.invalid')
@@ -901,14 +918,13 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
              (state,connection_id,generation,code_verifier,wrapped_key,nonce,key_id,created_by,expires_at)
          VALUES ($1,$2,1,'fixture','fixture','fixture','fixture',$3,clock_timestamp()+interval '10 minutes')",
     )
-    .bind(state)
+    .bind(&state)
     .bind(connection)
     .bind(principal)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
-    let authorization = Authorization::new("https://control.example.invalid", None)?;
     let envelope = control_session_envelope()?;
     let login = fixture.login_url(wamn_role::PLATFORM_LOGIN)?;
     let login = wamn_postgres::connect_options(login.as_str()).await?;
@@ -918,7 +934,12 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
             &login,
             platform,
             &envelope,
-            &format!("state={state}&error=access_denied&error_description=provider+details"),
+            authorization
+                .state_key
+                .verify(&format!(
+                    "state={signed}&error=access_denied&error_description=provider+details"
+                ))
+                .unwrap(),
         )
         .await;
     assert!(reply.is_err());
@@ -935,7 +956,7 @@ async fn oauth_callback_records_a_provider_refusal_without_consuming_state() -> 
     let pending: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM platform.oauth_authorization WHERE state=$1)",
     )
-    .bind(state)
+    .bind(&state)
     .fetch_one(&mut platform)
     .await?;
     assert!(pending);

@@ -46,6 +46,7 @@ const MAX_CONNECTIONS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const OAUTH_STATE_KEY: &str = "/etc/wamn/oauth-state/key";
 const REGISTRY_AUTH_FILE: &str = "/credentials/registry/config.json";
 /// Path to the mounted control configuration.
 pub const SETTINGS_FILE: &str = "/etc/wamn/control/settings.json";
@@ -210,6 +211,8 @@ async fn wait_for_system_schema(
 
 /// Serve org routes on native HTTP and drain active requests on shutdown.
 pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow::Result<()> {
+    let state_key = wamn_key::read_key(Path::new(OAUTH_STATE_KEY))
+        .with_context(|| format!("read OAuth state key at {OAUTH_STATE_KEY}"))?;
     let identity_ca = Path::new(IDENTITY_CA);
     let database = config
         .database
@@ -259,8 +262,12 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
                     Some(Arc::new(wamn_key::from_kms(project, region)?))
                 }
             };
-            control_route::oauth_authorization::Authorization::new(&config.public_origin, envelope)
-                .map(Arc::new)
+            control_route::oauth_authorization::Authorization::new(
+                &config.public_origin,
+                envelope,
+                state_key,
+            )
+            .map(Arc::new)
         })
         .transpose()?;
     let transport = Arc::new(wamn_http::transport::HttpTransport::new()?);

@@ -88,7 +88,8 @@ impl HttpTransport {
         self.host_policy
     }
 
-    pub(crate) fn from_tls(mut tls: rustls::ClientConfig, addresses: ConnectionTarget) -> Self {
+    /// Use the supplied trust roots and target address policy.
+    pub fn from_tls(mut tls: rustls::ClientConfig, addresses: ConnectionTarget) -> Self {
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Self {
             inner: Arc::new(Inner { tls: Arc::new(tls) }),

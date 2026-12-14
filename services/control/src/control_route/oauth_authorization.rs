@@ -9,6 +9,7 @@ use wamn_app::MAX_HOST_CALL_DURATION;
 use zeroize::Zeroizing;
 
 use super::oauth_authorization_store as store;
+use super::oauth_state::{StateKey, VerifiedCallback};
 use crate::connections::project::{ConnectionRow, record_refusal};
 use wamn_connection::connection_credentials::{decrypt_credential, read_encrypted_credential};
 use wamn_connection::oauth_token::DEFAULT_TOKEN_LIFETIME;
@@ -111,11 +112,16 @@ pub struct Authorization {
     redirect_uri: String,
     envelope: Option<Arc<Envelope>>,
     transport: HttpTransport,
+    pub(crate) state_key: StateKey,
 }
 
 impl Authorization {
     /// Configure one public HTTP origin, without accepting request headers as authority.
-    pub fn new(origin: &str, envelope: Option<Arc<Envelope>>) -> anyhow::Result<Self> {
+    pub fn new(
+        origin: &str,
+        envelope: Option<Arc<Envelope>>,
+        state_key: Zeroizing<[u8; 32]>,
+    ) -> anyhow::Result<Self> {
         let url = Url::parse(origin)?;
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https")
@@ -131,6 +137,7 @@ impl Authorization {
             redirect_uri: format!("{}/oauth/callback", url.origin().ascii_serialization()),
             envelope,
             transport: HttpTransport::new()?,
+            state_key: StateKey::new(state_key),
         })
     }
 
@@ -151,12 +158,10 @@ impl Authorization {
         project: &ProjectId,
         env: &EnvName,
     ) -> Result<PreparedAuthorization, Error> {
-        let (url, state, verifier) = oauth::authorize(
-            &context.parameters["auth"],
-            &self.redirect_uri,
-            &format!("{project}/{env}"),
-        )
-        .map_err(|error| failed("invalid authorization parameters", error))?;
+        let (state, signed) = self.state_key.issue(project, env);
+        let (url, verifier) =
+            oauth::authorize(&context.parameters["auth"], &self.redirect_uri, signed)
+                .map_err(|error| failed("invalid authorization parameters", error))?;
         let verifier = Zeroizing::new(verifier);
         let encrypted = envelope
             .encrypt(verifier.as_bytes(), &store::verifier_context(&state))
@@ -177,14 +182,9 @@ impl Authorization {
         login: &PgConnectOptions,
         mut database: PgConnection,
         envelope: &Envelope,
-        query: &str,
+        query: VerifiedCallback,
     ) -> Result<(), Error> {
-        let query = callback_parameters(query)?;
-        let state = query
-            .state
-            .as_deref()
-            .filter(|state| !state.is_empty())
-            .ok_or_else(|| refused("missing state"))?;
+        let state = &query.payload;
         let code = match query.error.as_deref() {
             Some(error) => Err(refused(format!("provider refused authorization: {error}"))),
             None => query
@@ -471,63 +471,5 @@ async fn record_callback_failure(
     }
 }
 
-/// Select only the project and environment named by an opaque authorization state.
-/// The matching state row in that database remains the authority for the exchange.
-///
-/// # Errors
-/// Returns a refusal for missing, duplicate or malformed state coordinates.
-pub fn callback_target(
-    query: &str,
-) -> Result<(wamn_registry::ProjectId, wamn_registry::EnvName), Error> {
-    let state = callback_parameters(query)?
-        .state
-        .ok_or_else(|| refused("missing state"))?;
-    let mut parts = state.split('/');
-    let project = parts
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| refused("invalid state project"))?;
-    let env = parts
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| refused("invalid state environment"))?;
-    if parts.next().is_none_or(str::is_empty) || parts.next().is_some() {
-        return Err(refused("invalid state"));
-    }
-    Ok((project, env))
-}
-
-struct Callback {
-    state: Option<String>,
-    code: Option<String>,
-    error: Option<String>,
-}
-fn callback_parameters(query: &str) -> Result<Callback, Error> {
-    let mut callback = Callback {
-        state: None,
-        code: None,
-        error: None,
-    };
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        let field = match key.as_ref() {
-            "state" => &mut callback.state,
-            "code" => &mut callback.code,
-            "error" => &mut callback.error,
-            _ => continue,
-        };
-        if field.replace(value.into_owned()).is_some() {
-            return Err(refused("duplicate callback parameter"));
-        }
-    }
-    Ok(callback)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn callback_parameters_refuse_duplicates() {
-        assert!(callback_parameters("state=a&state=b").is_err());
-        assert!(callback_parameters("state=a%2Bb&code=c%26d").is_ok());
-    }
-}
+mod tests;

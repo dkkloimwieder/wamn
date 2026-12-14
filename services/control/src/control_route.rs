@@ -48,6 +48,7 @@ pub(crate) mod integration;
 pub(crate) mod oauth_authorization;
 mod oauth_authorization_store;
 pub(crate) mod oauth_callback;
+mod oauth_state;
 pub(crate) mod operations;
 pub(crate) mod users;
 
