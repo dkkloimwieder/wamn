@@ -17,6 +17,74 @@ The times of the pods, the hosts, the application workloads and the addresses do
 
 The plan is [decision 1 of the audit](../plan/audit.md).
 
+## Corrected runs
+
+The test now creates one widget before the load, and each request sends the selector `{}`.
+A request succeeds only if its answer contains that widget.
+One read must succeed before the load starts.
+The test records the HTTP status, the success, the timeout and the latency of each request, but no row content.
+
+Each case ran one more time, on a fresh kind cluster, with the same load and the same strategy as the first runs.
+The platform came from `2bc324ea332f` and the test from `83b8426cd92f`.
+
+| | One host pod | Two host pods |
+|---|---:|---:|
+| Requests sent | 3,774 | 4,895 |
+| Requests that returned the widget | 3,774 | 4,895 |
+| Failed requests | 0 | 0 |
+| HTTP status 200 | 3,774 | 4,895 |
+| Timeouts | 0 | 0 |
+| Time with no host that ran the application | 0 s | 0 s |
+| Time with no ready address in the endpoints | 0 s | 0 s |
+| Database restart during the load | no | no |
+| Result of the test process | failed in the trace capture | passed |
+
+Each request read the widget, also while the rollout replaced the host pods.
+This result is valid for short reads at 10 requests each second, in one run of each case.
+
+The process of the first case ended with exit code 101 after the measurement.
+The error was `capture traces: the collector trace file returned a short read`, as in the first runs (`wamn-dfuk7`).
+All measurement files of the case were complete at that time.
+The case did not run again.
+
+Latency in milliseconds. All requests succeeded, so the latency of successful requests is the same:
+
+| | Requests | p50 | p95 | p99 | Maximum |
+|---|---:|---:|---:|---:|---:|
+| One host pod, before | 1,663 | 3 | 5 | 10 | 44 |
+| One host pod, during | 310 | 3 | 11 | 15 | 33 |
+| One host pod, after | 1,801 | 4 | 13 | 17 | 30 |
+| Two host pods, before | 1,653 | 3 | 4 | 8 | 44 |
+| Two host pods, during | 1,441 | 3 | 10 | 14 | 36 |
+| Two host pods, after | 1,801 | 3 | 4 | 6 | 11 |
+
+The times are seconds after the change of the pod template.
+In the first case, the old pod and the new pod ran on the same node, `wamn-local-worker2`.
+In the second case, each pair ran on its own node.
+
+| Event | One host pod | Two host pods, first pair | Two host pods, second pair |
+|---|---:|---:|---:|
+| `wamn platform rollout` starts | -46.3 | -45.2 | - |
+| New host is registered | 1.8 | 1.8 | 8.5 |
+| Application is ready on the new host | 3.9 | 3.8 | 10.5 |
+| New address is in the endpoints | 4.0 | 3.9 | 10.6 |
+| New pod is ready | 6.5 | 6.4 | 12.6 |
+| Deletion of the old pod starts | 6.6 | 6.4 | 12.7 |
+| `wamn platform rollout` ends with exit code 0 | 10.4 | 15.9 | - |
+| Application is not ready on the old host | 13.4 | 35.5 | 16.9 |
+| Old address leaves the endpoints | 13.5 | 35.6 | 17.0 |
+| Old container ends | 17.6 | 40.3 | 21.3 |
+| Old pod is gone | 19.5 | 41.4 | 22.7 |
+| New state is settled | 31.0 | 144.2 | - |
+
+The order of the events is the same as in the first runs.
+The new address was ready before the deletion of the old pod started.
+Each old address left the endpoints between 4 and 5 seconds before its container ended.
+In both cases, the command ended before the old pods were gone.
+
+The files of these runs are in [one host pod](host-handover-2026-12-14-corrected/one_host_pod_handover/) and [two host pods](host-handover-2026-12-14-corrected/two_host_pods_handover/).
+The sections below describe the first runs.
+
 ## What ran
 
 | | |
