@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, ensure};
 use serde_json::Value;
-use std::{cell::Cell, collections::BTreeSet, path::Path, time::Duration};
+use std::{cell::Cell, path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use wamn_kubernetes::{
     Target,
@@ -20,8 +20,6 @@ use crate::{
     platform_env::{HostCapacity, max_connections},
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
-
-mod settings;
 
 // Hosts can hold connections through a 180 s smart shutdown on each instance.
 const DATABASE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -203,23 +201,12 @@ impl<'a> ProjectRelease<'a> {
         cluster.wait_reader_stopped(self.triple).await
     }
 
-    pub(super) async fn wait_for_settings(
+    pub(super) async fn wait_for_limits(
         &self,
         owner: &str,
-        parameters: &Value,
-        check_limits: bool,
         deadline: Instant,
     ) -> anyhow::Result<()> {
-        self.limits
-            .wait(
-                owner,
-                parameters
-                    .as_object()
-                    .context("missing project database parameters")?,
-                check_limits,
-                deadline,
-            )
-            .await
+        self.limits.wait(owner, deadline).await
     }
 
     async fn require_runs_finished(
@@ -325,17 +312,8 @@ impl ConnectionLimits {
         Ok(actual.map(|(app, server)| Self { app, server }))
     }
 
-    async fn wait(
-        &self,
-        input: &str,
-        parameters: &serde_json::Map<String, Value>,
-        check_limits: bool,
-        deadline: Instant,
-    ) -> anyhow::Result<()> {
+    async fn wait(&self, input: &str, deadline: Instant) -> anyhow::Result<()> {
         let mut last_connection_error = None;
-        let mut differences = Vec::new();
-        let mut skipped = BTreeSet::new();
-        let names: Vec<_> = parameters.keys().map(String::as_str).collect();
         let result = timeout_at(deadline, async {
             loop {
                 let mut connection = connect_with_retry(input, |error| {
@@ -343,40 +321,17 @@ impl ConnectionLimits {
                     Ok(())
                 })
                 .await?;
-                let probe = async {
-                    let running = settings::running(&mut connection, &names).await?;
-                    let mut mismatches = settings::differences(parameters, &running, &mut skipped);
-                    if check_limits && Self::running(&mut connection).await?.as_ref() != Some(self)
+                match Self::running(&mut connection).await {
+                    Ok(Some(actual)) if actual == *self => return Ok(()),
+                    Ok(_) => {}
+                    Err(error @ sqlx::Error::Io(_)) => last_connection_error = Some(error.into()),
+                    Err(sqlx::Error::Database(error))
+                        if matches!(error.code().as_deref(), Some("57P01" | "57P02" | "57P03")) =>
                     {
-                        mismatches.push(format!(
-                            "waiting for app connection limit {} and max_connections {}",
-                            self.app, self.server
-                        ));
-                    }
-                    Ok::<_, sqlx::Error>(mismatches)
-                }
-                .await;
-                match probe {
-                    Ok(actual) if actual.is_empty() => return Ok(()),
-                    Ok(actual) => {
-                        differences = actual;
-                        last_connection_error = None;
-                    }
-                    Err(error)
-                        if wamn_postgres::connection_lost(&error)
-                            || matches!(
-                                error
-                                    .as_database_error()
-                                    .and_then(sqlx::error::DatabaseError::code)
-                                    .as_deref(),
-                                Some("57P01" | "57P02" | "57P03")
-                            ) =>
-                    {
-                        last_connection_error = Some(error.into());
+                        last_connection_error = Some(sqlx::Error::Database(error).into());
                     }
                     Err(error) => return Err(error.into()),
                 }
-                drop(connection);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         })
@@ -386,8 +341,8 @@ impl ConnectionLimits {
             Err(elapsed) => Err(last_connection_error.unwrap_or_else(|| elapsed.into()))
                 .with_context(|| {
                     format!(
-                        "Timed out waiting for PostgreSQL settings: {}",
-                        differences.join(", ")
+                        "Timed out waiting for app connection limit {} and max_connections {}",
+                        self.app, self.server
                     )
                 }),
         }
