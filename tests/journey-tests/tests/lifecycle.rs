@@ -185,6 +185,54 @@ common::journey! {
     }
 }
 
+common::journey! {
+    "requires: cluster, bin:helm, env:WAMN_INSTALLED_DIGEST_A_SOURCE, env:WAMN_INSTALLED_DIGEST_B_SOURCE",
+    async fn failed_deploy_reports_key_loss_and_keeps_capture() -> anyhow::Result<()> {
+        let original = rollback_source("WAMN_INSTALLED_DIGEST_A_SOURCE")?;
+        let changed = rollback_source("WAMN_INSTALLED_DIGEST_B_SOURCE")?;
+        let app = App::prepare(&original, FIXTURE).await?;
+        let env = &app.env;
+        let triple = &env.triple;
+        let mut system = env.org.cluster.observe_system().await?;
+        let instance = wamn_env::registry::deployment::instance_suffix(&mut system.connection, triple)
+            .await?.context("active project instance")?;
+        drop(system);
+        let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+        let require_tables = async |counter_has_key: bool| -> anyhow::Result<()> {
+            let mut project = env.observe().await?;
+            for (table, expected) in [("small_counter", counter_has_key), ("widget", true)] {
+                let has_key: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_index WHERE indrelid = r.prrelid AND indisprimary)
+                     FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid
+                     WHERE p.pubname = $1 AND r.prrelid = $2::text::regclass",
+                ).bind(&publication).bind(format!("inventory.{table}"))
+                    .fetch_one(&mut project.connection).await
+                    .with_context(|| format!("read publication membership for inventory.{table}"))?;
+                assert_eq!(has_key, expected, "primary key on inventory.{table}");
+            }
+            Ok(())
+        };
+        require_tables(true).await?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let counter = app.routes.post("/small_counter/create", serde_json::json!({
+            "request_id": id, "idempotency_key": id, "label": "existing counter"
+        })).await?;
+        assert_eq!(counter["value"]["label"], "existing counter");
+
+        let refusal = env.deploy(&changed, FIXTURE).await.unwrap_err();
+        ensure!(
+            refusal.to_string().contains("inventory.small_counter"),
+            "deploy did not name the table without a key"
+        );
+        require_tables(false).await?;
+        within(OBSERVE_DEADLINE, "widget event after the failed deploy", async {
+            let (_forward, messages) = capture_messages(env).await?;
+            let widget = create_widget(&app.routes).await?;
+            require_widget_event(messages, &widget, Op::Insert).await
+        }).await
+    }
+}
+
 async fn apply_capture_fixture(env: &Env, source: &std::path::Path) -> anyhow::Result<()> {
     let output = wamn_build_output::output_root(source);
     wamn_build_output::fingerprint::read(&output).context("read the prepared capture fixture")?;
