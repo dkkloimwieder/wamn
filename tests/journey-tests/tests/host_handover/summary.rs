@@ -39,7 +39,7 @@ fn requests(rows: &[Read], m: &Markers) -> Value {
     let mut failed = 0;
     for row in rows {
         *statuses.entry(row.status.as_str()).or_insert(0usize) += 1;
-        if row.status == "200" {
+        if row.success {
             run = 0;
         } else {
             run += 1;
@@ -59,9 +59,9 @@ fn requests(rows: &[Read], m: &Markers) -> Value {
     ] {
         let reads = rows.iter().filter(|r| (start..end).contains(&r.start_ms));
         phases[phase] = json!({"all":latency(reads.clone().map(|r|r.latency_ms).collect()),
-            "200":latency(reads.filter(|r|r.status=="200").map(|r|r.latency_ms).collect())});
+            "successful":latency(reads.filter(|r|r.success).map(|r|r.latency_ms).collect())});
     }
-    json!({"total":rows.len(),"failed":failed,"statuses":statuses,"timeouts":statuses.get("timeout").copied().unwrap_or(0),
+    json!({"total":rows.len(),"succeeded":rows.len()-failed,"failed":failed,"statuses":statuses,"timeouts":rows.iter().filter(|r|r.timeout).count(),
         "longest_failure_run":longest,"first_failure":first,"last_failure":last,
         "first_to_last_ms":first.zip(last).map(|(a,b)|b.start_ms-a.start_ms),"latency_ms":phases})
 }
