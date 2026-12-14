@@ -8,9 +8,10 @@ One case has one host pod, and one case has two.
 The first version of this report said that no public read failed.
 That conclusion is withdrawn (`wamn-ea7dx`).
 The load sent `GET /widget/list` without the required `selector`.
-The host refused each request with HTTP status 200 and the error `invalid_input`, and the test counted the status only.
-The saved traces show the same answer size of 63 bytes for each traced request.
-No request read application data, so these runs do not show if application reads fail during a handover.
+The route refuses such a request with HTTP status 200 and the error `invalid_input` in a body of 63 bytes.
+The test counted the status only and did not save the bodies.
+The saved traces hold 8,983 of the 9,019 requests, and each of them has an answer of 63 bytes.
+No request asked for application data in a valid form, so these runs do not show if application reads fail during a handover.
 The requests did pass through the web proxy to a host, and each got an HTTP answer.
 The times of the pods, the hosts, the application workloads and the addresses do not depend on the content of the answers, so they stay valid.
 
@@ -48,7 +49,7 @@ It continued for 120 seconds after the wait for the settled state.
 | | One host pod | Two host pods |
 |---|---:|---:|
 | Requests sent | 4,214 | 4,805 |
-| HTTP status 200, all of them refusals | 4,214 | 4,805 |
+| HTTP status 200, without application data | 4,214 | 4,805 |
 | Other status | 0 | 0 |
 | Requests that read application data | 0 | 0 |
 | Timeouts | 0 | 0 |
@@ -58,7 +59,7 @@ It continued for 120 seconds after the wait for the settled state.
 | Highest number of hosts with a ready application | 2 | 4 |
 | Database restart during the load | no | no |
 
-Latency of the refusals in milliseconds. It does not include a query of application data:
+Latency of these requests in milliseconds. It does not include a query of application data:
 
 | | Requests | p50 | p95 | p99 | Maximum |
 |---|---:|---:|---:|---:|---:|
