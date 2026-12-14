@@ -698,6 +698,125 @@ common::journey! {
     }
 }
 
+common::journey! {
+    async fn org_deactivation_reports_one_failed_environment_and_succeeds_on_retry() -> anyhow::Result<()> {
+        use k8s_openapi::api::core::v1::ResourceQuota;
+
+        let source = fixture();
+        let dev = Org::create().await?.apply(FIXTURE).await?;
+        dev.deploy(&source, FIXTURE).await?;
+        let org = &dev.org;
+        let preview = common::request::OtherEnv::apply(org, "preview", FIXTURE).await?;
+        let mut deploy = org.command().await?;
+        deploy.arg("deploy").arg(&source).args(["--app", FIXTURE, "--env"]).arg(&preview.file);
+        run(deploy).await?;
+        let first = ComputePods::new(org, &dev.triple).await?;
+        let second = ComputePods::new(org, &preview.triple).await?;
+        first.require_ready().await?;
+        second.require_ready().await?;
+
+        let activity = |action: &str| {
+            let mut command = org.cluster.command();
+            command.args(["org", action, org.name.as_str()]);
+            run(command)
+        };
+        // The org visits dev before preview. Only dev must refuse the worker Job.
+        let quotas = Api::<ResourceQuota>::namespaced(org.cluster.client.clone(), &dev.namespace());
+        let quota = "refuse-worker-jobs";
+        let limit = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": quota},
+            "spec": {"hard": {"count/jobs.batch": "0"}}
+        }))?;
+        quotas.create(&kube::api::PostParams::default(), &limit).await?;
+        let partial = async {
+            let Err(error) = activity("deactivate").await else {
+                anyhow::bail!("org deactivation succeeded with worker Jobs refused");
+            };
+            let failed = format!("{}/{}", org.name, dev.triple.env);
+            ensure!(
+                error.to_string().lines().any(|line| line.contains(&failed) && line.contains(quota)),
+                "deactivation did not report quota {quota} for {failed}"
+            );
+            let mut observer = org.cluster.observe_system().await?;
+            let active: bool = sqlx::query_scalar("SELECT active FROM registry.org WHERE id=$1")
+                .bind(org.name.as_str())
+                .fetch_one(&mut observer.connection)
+                .await?;
+            ensure!(!active, "org remained active after partial shutdown");
+            second.require_stopped().await
+        }.await;
+        // Remove the quota and reopen the org even when an observation failed.
+        quotas.delete(quota, &DeleteParams::default()).await?;
+        activity("activate").await?;
+        partial?;
+        first.require_ready().await?;
+        second.require_ready().await?;
+
+        let retry = async {
+            activity("deactivate").await?;
+            first.require_stopped().await?;
+            second.require_stopped().await
+        }.await;
+        activity("activate").await?;
+        retry
+    }
+}
+
+struct ComputePods {
+    pods: Api<Pod>,
+    hosts: ListParams,
+    readers: ListParams,
+}
+
+impl ComputePods {
+    async fn new(org: &Org, triple: &wamn_registry::Triple) -> anyhow::Result<Self> {
+        let client = &org.cluster.client;
+        let namespace = name::env_key(&org.name, &triple.env);
+        let reader = name::cdc_reader_name(&org.name, &triple.project, &triple.env);
+        let spec = Api::<Deployment>::namespaced(client.clone(), &namespace)
+            .get(&reader)
+            .await?
+            .spec
+            .context("reader Deployment spec")?;
+        let hosts = name::host_selector(&name::env_host_name(&org.name, &triple.env));
+        Ok(Self {
+            pods: Api::namespaced(client.clone(), &namespace),
+            hosts: ListParams::default().labels(&hosts),
+            readers: ListParams::default().labels_from(&Selector::try_from(spec.selector)?),
+        })
+    }
+
+    async fn ready(&self, hosts: &[Pod]) -> anyhow::Result<bool> {
+        let readers = self.pods.list(&self.readers).await?;
+        Ok(!hosts.is_empty()
+            && hosts.iter().all(ready)
+            && matches!(readers.items.as_slice(), [reader] if ready(reader)))
+    }
+
+    async fn require_ready(&self) -> anyhow::Result<()> {
+        until(OBSERVE_DEADLINE, "host and reader ready", || async {
+            let hosts = self.pods.list(&self.hosts).await?;
+            Ok(self.ready(&hosts.items).await?.then_some(()))
+        })
+        .await
+    }
+
+    async fn stopped(&self) -> anyhow::Result<bool> {
+        let hosts = self.pods.list_metadata(&self.hosts).await?;
+        let readers = self.pods.list_metadata(&self.readers).await?;
+        Ok(hosts.items.is_empty() && readers.items.is_empty())
+    }
+
+    async fn require_stopped(&self) -> anyhow::Result<()> {
+        until(
+            OBSERVE_DEADLINE,
+            "no host or reader pod remains",
+            || async { Ok(self.stopped().await?.then_some(())) },
+        )
+        .await
+    }
+}
+
 async fn worker_jobs(env: &Env) -> anyhow::Result<BTreeSet<String>> {
     let jobs = Api::<Job>::namespaced(env.org.cluster.client.clone(), &env.namespace());
     jobs.list_metadata(&ListParams::default())
@@ -741,7 +860,7 @@ struct Compute {
     capture: common::capture::Capture,
     hosts: usize,
     workloads: usize,
-    reader: ListParams,
+    pods: ComputePods,
     release: String,
     retained: BTreeMap<String, String>,
 }
@@ -775,21 +894,12 @@ impl Compute {
             .get(PACKAGE_DIGEST_ANNOTATION)
             .context("fixture release digest")?
             .to_owned();
-        let reader = Api::<Deployment>::namespaced(client.clone(), &namespace)
-            .get(&name::cdc_reader_name(
-                &triple.org,
-                &triple.project,
-                &triple.env,
-            ))
-            .await?
-            .spec
-            .context("reader Deployment spec")?;
         Ok(Self {
             capture,
             hosts,
             workloads,
             release,
-            reader: ListParams::default().labels_from(&Selector::try_from(reader.selector)?),
+            pods: ComputePods::new(&env.org, triple).await?,
             retained: retained_resources(env).await?,
         })
     }
@@ -797,20 +907,13 @@ impl Compute {
     async fn require_stopped(&self, env: &Env) -> anyhow::Result<()> {
         let client = &env.org.cluster.client;
         let namespace = env.namespace();
-        let pods = Api::<Pod>::namespaced(client.clone(), &namespace);
-        let hosts = name::host_selector(&name::env_host_name(&env.triple.org, &env.triple.env));
         let workloads = runtime(client, &namespace, "Workload", "workloads");
         until(
             COMMAND_DEADLINE,
             "no host, workload or reader remains",
             || async {
-                let hosts = pods
-                    .list(&ListParams::default().labels(&hosts))
-                    .await?
-                    .items;
                 let instances = workloads.list(&ListParams::default()).await?.items;
-                let readers = pods.list(&self.reader).await?.items;
-                Ok((hosts.is_empty() && instances.is_empty() && readers.is_empty()).then_some(()))
+                Ok((instances.is_empty() && self.pods.stopped().await?).then_some(()))
             },
         )
         .await?;
@@ -829,9 +932,6 @@ impl Compute {
 
     async fn require_restored(&self, app: &App, widget: &str) -> anyhow::Result<()> {
         let env = &app.env;
-        let client = &env.org.cluster.client;
-        let namespace = env.namespace();
-        let pods = Api::<Pod>::namespaced(client.clone(), &namespace);
         until(
             COMMAND_DEADLINE,
             "original compute counts are ready",
@@ -839,12 +939,10 @@ impl Compute {
                 let hosts = common::host::host_pods(env).await?;
                 let instances =
                     common::host::app_objects(env, "Workload", "workloads", FIXTURE).await?;
-                let readers = pods.list(&self.reader).await?.items;
                 Ok((hosts.len() == self.hosts
-                    && hosts.iter().all(ready)
+                    && self.pods.ready(&hosts).await?
                     && instances.len() == self.workloads
-                    && instances.iter().all(workload_ready)
-                    && matches!(readers.as_slice(), [reader] if ready(reader)))
+                    && instances.iter().all(workload_ready))
                 .then_some(()))
             },
         )
