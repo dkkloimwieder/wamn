@@ -189,15 +189,18 @@ async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> a
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn failed_migration_keeps_only_publishable_tables() -> anyhow::Result<()> {
+async fn failed_migration_skips_only_invalid_additions() -> anyhow::Result<()> {
     let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
     let url = postgres.admin_url();
     let mut db = wamn_postgres::connect(url).await?;
     sqlx::raw_sql(
         "CREATE TABLE added (id integer PRIMARY KEY);
+         CREATE TABLE missing_key (id integer);
          CREATE TABLE removed (id integer PRIMARY KEY);
          CREATE TABLE retained (id integer PRIMARY KEY);
-         CREATE PUBLICATION changes FOR TABLE removed, retained;
+         CREATE TABLE other (id integer PRIMARY KEY);
+         CREATE PUBLICATION changes FOR TABLE removed, retained, other;
+         ALTER TABLE other DROP CONSTRAINT other_pkey;
          DROP TABLE removed;
          ALTER TABLE retained REPLICA IDENTITY NOTHING",
     )
@@ -207,12 +210,19 @@ async fn failed_migration_keeps_only_publishable_tables() -> anyhow::Result<()> 
         schema: "public".parse().unwrap(),
         name: name.parse().unwrap(),
     };
-    let mut tables = vec![table("added"), table("removed")];
-    retain_published_tables(url, "changes", &mut tables).await?;
-    retain_publishable_tables(url, &mut tables).await?;
-    assert_eq!(tables, [table("added")]);
-    sqlx::query("DROP TABLE retained").execute(&mut db).await?;
-    require_replica_identity(&mut db, &tables).await?;
+    let mut tables = vec![
+        table("added"),
+        table("removed"),
+        table("missing_key"),
+        table("retained"),
+    ];
+    let invalid = retain_publishable_tables(url, "changes", &mut tables).await?;
+    assert_eq!(tables, [table("added"), table("other"), table("retained")]);
+    assert_eq!(invalid, ["public.other", "public.retained"]);
+    sqlx::query("DROP TABLE retained, other")
+        .execute(&mut db)
+        .await?;
+    require_replica_identity(&mut db, &[table("added")]).await?;
     assert!(
         require_replica_identity(&mut db, &[table("removed")])
             .await

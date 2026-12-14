@@ -1223,7 +1223,9 @@ wamn deploy --env env.yaml --app platform-fixture --release "$RELEASE_DIGEST"
 The operation worker holds the environment lock through SQL and the application rollout.
 A CI completion order does not set deployment precedence.
 
-The deployment worker refuses a published table without a usable replica identity.
+The deployment worker rejects a package if a published table lacks a usable replica identity.
+After a failure, the worker keeps all published tables and skips invalid additions.
+The deployment error names each published table that lacks a usable replica identity.
 A table can use its primary key, a replica identity index or REPLICA IDENTITY FULL.
 Only FULL includes the entire old row.
 
