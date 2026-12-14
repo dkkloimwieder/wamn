@@ -14,15 +14,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, ensure};
 use futures_util::io::AsyncBufReadExt as _;
 use futures_util::{FutureExt as _, StreamExt as _, stream};
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, Namespace, Pod};
 use kube::api::{DynamicObject, ListParams, LogParams};
 use kube::{Api, ResourceExt as _};
 use serde_json::{Value, json};
 use wamn_identity_protocol::PAT_TOKEN_PREFIX;
 use wamn_kubernetes::helm::org_release_namespace;
+use wamn_kubernetes::job::{OPERATION_ANNOTATION, WORKER_JOB_DEADLINE};
 use wamn_registry::{OrgId, Triple, name};
 
-use super::{Capacity, Cluster, Org, OwnerSession, PLATFORM, host, load_cluster, postgres_clusters};
+use super::{
+    Capacity, Cluster, Org, OwnerSession, PLATFORM, host, load_cluster, postgres_clusters,
+};
 
 pub(crate) mod nats;
 mod traces;
@@ -102,6 +106,8 @@ where
     let results = capture.results.take();
     let journey_failed = !matches!(outcome, Ok(Ok(())));
     let deletes = std::mem::take(&mut capture.deletes);
+    // wamn-r9y4q: control_logins env status commands answer before their compute Jobs end.
+    let wait_for_workers = env!("CARGO_CRATE_NAME") == "control_logins" && !deletes.is_empty();
     let cleanup = async move {
         let mut result = Ok(());
         for (command, coordinate, session) in deletes {
@@ -120,14 +126,14 @@ where
         }
         result
     };
-    if let Some(root) = &results {
-        if cluster.is_none() {
-            cluster = record(
-                collect("load the capture inputs", load_cluster_inputs()).await,
-                &mut errors,
-            );
-        }
-        if let Some(cluster) = &cluster {
+    if cluster.is_none() && (results.is_some() || wait_for_workers) {
+        cluster = record(
+            collect("load the capture inputs", load_cluster_inputs()).await,
+            &mut errors,
+        );
+    }
+    if let Some(cluster) = &cluster {
+        if let Some(root) = &results {
             let (traces, nats) = tokio::join!(
                 async {
                     if let Some(start) = &capture.trace_start {
@@ -149,6 +155,11 @@ where
                 ),
             );
             errors.extend([traces, nats].into_iter().filter_map(Result::err));
+        }
+        if wait_for_workers {
+            for namespace in &capture.envs {
+                record(wait_for_compute(cluster, namespace).await, &mut errors);
+            }
         }
     }
     let save_failure = async {
@@ -302,6 +313,31 @@ pub(super) fn delete_env(org: &Org, triple: &Triple) {
             eprintln!("{error:#}");
         }
     }
+}
+
+fn unfinished_worker(job: &Job) -> bool {
+    let conditions = job
+        .status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref());
+    job.annotations().contains_key(OPERATION_ANNOTATION)
+        && !conditions.is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition.status == "True"
+                    && matches!(condition.type_.as_str(), "Complete" | "Failed")
+            })
+        })
+}
+
+// Workers unlock before exit. After a crash, PostgreSQL expires the session in 5s and deletion waits 6s.
+async fn wait_for_compute(cluster: &Cluster, namespace: &str) -> anyhow::Result<()> {
+    let jobs = Api::<Job>::namespaced(cluster.client.clone(), namespace);
+    let waiting = format!("worker Jobs in {namespace} finish");
+    super::request::until(WORKER_JOB_DEADLINE, &waiting, || async {
+        let listed = jobs.list(&ListParams::default()).await?;
+        Ok((!listed.items.iter().any(unfinished_worker)).then_some(()))
+    })
+    .await
 }
 
 fn delete(
