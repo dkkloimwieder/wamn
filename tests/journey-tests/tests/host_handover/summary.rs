@@ -55,7 +55,7 @@ fn requests(rows: &[Read], m: &Markers) -> Value {
     for (phase, start, end) in [
         ("before", m.load_start, changed),
         ("during", changed, settled),
-        ("after", settled, m.load_end),
+        ("after", settled, m.load_end + 1),
     ] {
         let reads = rows.iter().filter(|r| (start..end).contains(&r.start_ms));
         phases[phase] = json!({"all":latency(reads.clone().map(|r|r.latency_ms).collect()),

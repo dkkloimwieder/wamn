@@ -71,17 +71,6 @@ async fn measure(case: &str, count: usize) -> Result<()> {
         .await
         .context("after applying host count")?;
 
-    let id = uuid::Uuid::now_v7().to_string();
-    let created = app
-        .routes
-        .create(&id, &id, &id, "standard")
-        .await
-        .map_err(|_| anyhow::anyhow!("widget creation failed"))?;
-    ensure!(
-        created["value"]["id"] == id,
-        "widget creation returned the wrong id"
-    );
-
     let pin_log = File::create(dir.join("pin.log"))?;
     let mut pin = Command::new(&app.env.org.cluster.outputs.xtask);
     pin.current_dir(&root)
@@ -115,10 +104,23 @@ async fn measure(case: &str, count: usize) -> Result<()> {
         "cannot create API service: {}",
         response.status()
     );
-    let [service] = serde_json::from_slice::<[Value; 1]>(&common::response_body(response).await?)?;
-    let token = service["value"]["token"]
-        .as_str()
-        .context("API service token")?;
+    let [mut service] =
+        serde_json::from_slice::<[Value; 1]>(&common::response_body(response).await?)?;
+    let Some(Value::String(token)) = service.pointer_mut("/value/token").map(Value::take) else {
+        anyhow::bail!("missing API service token");
+    };
+    app.routes.bearer = token;
+    let id = uuid::Uuid::now_v7().to_string();
+    let created = app
+        .routes
+        .create(&id, &id, &id, "standard")
+        .await
+        .map_err(|_| anyhow::anyhow!("widget creation failed"))?;
+    ensure!(
+        created["value"]["id"] == id,
+        "widget creation returned the wrong id"
+    );
+
     let log = File::create(dir.join("rollout.log"))?;
     let mut command = Command::from(env.org.cluster.command());
     command
@@ -128,7 +130,7 @@ async fn measure(case: &str, count: usize) -> Result<()> {
         .stderr(log);
     let mut csv = File::create(dir.join("requests.csv"))?;
     writeln!(csv, "number,start_ms,status,success,timeout,latency_ms")?;
-    let (mut markers, rows) = load(&app, token, &id, &mut csv, &mut recorder, &mut command).await?;
+    let (mut markers, rows) = load(&app, &id, &mut csv, &mut recorder, &mut command).await?;
     recorder.events.sort_by_key(|event| event.time);
     summary::templates(&recorder.events, &mut markers);
     let report = summary::report(&recorder.events, &rows, &markers);
@@ -207,7 +209,6 @@ struct Read {
 
 async fn load(
     app: &App,
-    token: &str,
     id: &str,
     csv: &mut File,
     recorder: &mut observe::Recorder,
@@ -222,7 +223,7 @@ async fn load(
             .request(hyper::Method::GET, url.as_str())
             .header("Host", &app.routes.host)
             .header("Connection", "close")
-            .bearer_auth(token);
+            .bearer_auth(&app.routes.bearer);
         read(number, request, id)
     };
     let initial = request(0).await;
