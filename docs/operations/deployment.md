@@ -817,12 +817,50 @@ For limits above 100, the budget allows one connection per 2 MiB of configured d
 PostgreSQL counts workers and WAL senders against its backend limit. The chart reserves room for those processes before it sets `max_connections`.
 If a change would exceed a project's budget, `wamn env apply --env env.yaml` refuses before it changes the environment.
 When you change `host_pods` or the guest pool size, include each hosted project that lacks saved sizing.
-A change to `max_connections` restarts the project database.
 Give each project its own `projects[].database` entry in the environment file.
 Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
 Set `storage_class` in the same entry to select a Kubernetes StorageClass for the database disk.
 If you omit `storage_class`, Kubernetes uses the default storage class for the disk.
 To enable backups for a project, set `backup.cadence` and `backup.retention` in its `database` entry.
+
+### Project database parameters
+
+Use `projects[].database.parameters` to override PostgreSQL defaults.
+Use lowercase parameter names and string values, for example `parameters: {shared_buffers: "1GB", max_wal_size: "2GB"}`.
+These defaults give you a starting policy. Measure your workload to find the best values.
+
+| Parameter | Default |
+| --- | --- |
+| `shared_buffers` | One quarter of memory, at least 128 MB |
+| `effective_cache_size` | Three quarters of memory, at least 4096 MB |
+| `maintenance_work_mem` | One sixteenth of memory, at least 64 MB |
+| `max_wal_size` | One eighth of storage, at most 1024 MB |
+| `wal_keep_size` | 512 MB |
+| `io_method` | `worker` |
+| `pg_stat_statements.max` | `10000` |
+| `pg_stat_statements.track` | `all` |
+| `pg_stat_statements.track_planning`, `track_io_timing` | `on` |
+| `logical_decoding_work_mem` | 16 MB for two or more instances |
+
+WAMN rounds sizes down to whole PostgreSQL MB (1 MiB).
+Larger `shared_buffers` often needs a larger `max_wal_size`.
+WAMN uses worker processes because the RuntimeDefault seccomp profile blocks `io_uring`.
+
+WAMN refuses overrides for these parameters before Helm runs.
+
+- The connection budget reserves `max_connections`, `max_worker_processes`, `max_wal_senders`, `autovacuum_worker_slots`, `reserved_connections`, and `superuser_reserved_connections`.
+- Capture requires `wal_level`, `max_slot_wal_keep_size`, `max_replication_slots`, `wal_sender_timeout`, and `idle_replication_slot_timeout`.
+- Failover requires `sync_replication_slots` and `hot_standby_feedback` on replicated databases. WAMN reserves both names for all instance counts.
+
+Changes to `shared_buffers`, `io_method`, `pg_stat_statements.max`, `max_connections`, `max_worker_processes`, `max_wal_senders`, `autovacuum_worker_slots`, or `wal_level` require a restart.
+For other parameters, query `pg_settings`. A row with `context = 'postmaster'` requires a restart.
+If the database uses the PostgreSQL default of 128 MB, the first apply restarts it when the new `shared_buffers` exceeds 128 MB.
+With whole MB rounding, this starts at `516Mi` of memory.
+Apply waits for the current Cluster generation and then compares the running settings with the chart.
+It reports each setting that the migration session overrides and skips that comparison.
+
+### Application addresses and environment settings
+
 Each app uses the path `/<project>/<app>/`.
 If the environment file sets `prod: true`, web serves that app on `<org>.<domain>`.
 Otherwise, web uses `<env>.<org>.<domain>`.
