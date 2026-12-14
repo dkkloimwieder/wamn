@@ -97,7 +97,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 | Decision or finding | The open point |
 | --- | --- |
 | 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
-| 14, forged OAuth callback | A build. Its two points (CLI handoff, lifetime of two flows at once) are settled when the build is scoped. It follows decision 21. |
+| 14, forged OAuth callback | The signed state is built (`9cbee453e`). The browser binding is open. It is built with the platform UI connection screens (group F). Its two points (CLI handoff, lifetime of two flows at once) are settled when that build is scoped. |
 | 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
 | 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
 | 24, `apps/` folder, integration catalog, durable integration state | Nothing open. A build. |
@@ -143,6 +143,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
 | The activation and deactivation routes return their compute Job, and the CLI and platform UI wait for it, as a deploy does | Owner ruling 2026-12-14; `wamn-5ekrd` | Not built, P2. Planned with the platform UI work. |
+| Connection screens in the platform UI, with the OAuth browser binding of decision 14 | Owner decision 2026-12-14; decision 14 | Not built. |
 
 Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of its web client, the issue tracker MVP (`wamn-xfq4y`) and the object store on kind (`wamn-mvndj`).
 
@@ -621,6 +622,10 @@ This delivers a common diagnostic capability without adding a runtime correctnes
 ### 14. A forged OAuth callback (slice 4 CP-02)
 
 **Ruled.** Control signs the OAuth `state` when it creates it and checks the signature on `/oauth/callback` before any database or Kubernetes work.
+
+**Built:** the signed state, in `9cbee453e`. The browser binding is open.
+
+The shipped CLI starts the flow without a browser binding. `connection.authorize` is an authenticated route for a project admin. Until the binding exists, someone who holds the authorization URL can authorize their own provider account into the connection that the admin selected. Owner decision 2026-12-14: build the cookie binding with the platform UI connection screens.
 
 - The row in the project database stays the authority for the exchange.
 - One signing key per org, in a Kubernetes Secret, read when control starts. All pods share it.
