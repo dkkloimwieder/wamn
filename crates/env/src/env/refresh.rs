@@ -495,15 +495,16 @@ async fn apply_project<'a>(
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
-    super::release::wait_database(&platform.cluster, connection, &capture).await?;
-    platform.prepare_database(connection).await?;
-    // A restart can close the probe connection while waiting for the new limits.
-    if wait_for_limits {
-        release
-            .wait_for_limits(&owner)
-            .await
-            .with_context(|| format!("wait for PostgreSQL connection limits in {triple}"))?;
-    }
+    let deadline = super::release::wait_database(platform, connection, &capture).await?;
+    release
+        .wait_for_settings(
+            &owner,
+            &values["cluster"]["parameters"],
+            wait_for_limits,
+            deadline,
+        )
+        .await
+        .with_context(|| format!("wait for PostgreSQL settings in {triple}"))?;
 
     LifecycleLock::hold(
         database::DatabaseConnection::Wait {
