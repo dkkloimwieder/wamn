@@ -854,8 +854,7 @@ WAMN refuses overrides for these parameters before Helm runs.
 
 Changes to `shared_buffers`, `io_method`, `pg_stat_statements.max`, `max_connections`, `max_worker_processes`, `max_wal_senders`, `autovacuum_worker_slots`, or `wal_level` require a restart.
 A database CPU or memory change also restarts the database.
-In an earlier test, apply also waited for the running settings.
-Apply took 199 to 211 seconds with a primary restart and 6 to 7 seconds with a reload.
+On the test cluster, an apply took 197 to 215 seconds with a primary restart and 6 to 8 seconds with a reload.
 During shutdown, PostgreSQL refuses new connections while it waits up to 180 seconds for hosts to close their connections.
 
 For other parameters, query `pg_settings`. A row with `context = 'postmaster'` requires a restart.
