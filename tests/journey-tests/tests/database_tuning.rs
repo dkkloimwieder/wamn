@@ -89,14 +89,15 @@ common::journey! {
             }
             fs::write(&env.file, serde_json::to_vec(&file)?)?;
             let database = &file["projects"][0]["database"];
-            let mut deadline = Instant::now() + common::cluster::COMMAND_DEADLINE;
+            let mut observations = Observations::default();
+            let mut retry_deadline = None;
             for attempt in 1.. {
                 let interrupt = step == "interrupt" && attempt == 1;
                 let mut record = json!({
                     "step":step, "attempt":attempt, "database":database, "changes":[],
                     "settings_ms":null, "exit_code":null
                 });
-                let result = db.apply(env, database, &expected, deadline, interrupt, &mut record).await;
+                let result = db.apply(env, database, &expected, &mut observations, interrupt, &mut record).await;
                 let succeeded = record["success"] == true;
                 let end = result.unwrap_or_else(|error| {
                     record["failure"] = json!(diagnostic(&error.to_string()));
@@ -116,11 +117,7 @@ common::journey! {
                 steps.push(record);
                 fs::write(&path, serde_json::to_vec_pretty(&steps)?)?;
                 if !retry { break; }
-                if interrupt {
-                    deadline = end + WORKER_JOB_DEADLINE;
-                }
-                sleep_until(deadline.min(end + Duration::from_secs(5))).await;
-                if Instant::now() >= deadline {
+                if Instant::now() >= *retry_deadline.get_or_insert(end + WORKER_JOB_DEADLINE) {
                     failures.push(format!("{step} retry deadline"));
                     break;
                 }
@@ -161,6 +158,13 @@ fn now() -> i64 {
 }
 
 const READ_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Observations {
+    first: Option<Instant>,
+    stable: Option<Instant>,
+    starts: Vec<Option<i64>>,
+}
 
 struct Database {
     name: String,
@@ -277,7 +281,7 @@ impl Database {
         env: &Env,
         input: &Value,
         expected: &Value,
-        deadline: Instant,
+        observations: &mut Observations,
         interrupt: bool,
         record: &mut Value,
     ) -> Result<Instant> {
@@ -292,15 +296,21 @@ impl Database {
             .args(["env", "apply", "--env"])
             .arg(&env.file)
             .kill_on_drop(true);
-        let apply = timeout_at(deadline, command.output());
-        tokio::pin!(apply, stop);
         let mut poll = interval(Duration::from_secs(1));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut stable = None;
         let mut returned = None;
         let start = Instant::now();
         record["start_ms"] = json!(now());
+        let first = *observations.first.get_or_insert(start);
+        let apply = timeout_at(start + common::cluster::COMMAND_DEADLINE, command.output());
+        tokio::pin!(apply, stop);
         loop {
+            let retry = record["step"] == "interrupt" && record["success"] == false;
+            let wait = if retry {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_mins(10)
+            };
             let mut snapshot = tokio::select! {
                 biased;
                 result = &mut apply, if returned.is_none() => {
@@ -335,7 +345,10 @@ impl Database {
                     returned = Some(end);
                     snapshot
                 }
-                () = sleep_until(returned.unwrap_or(start) + Duration::from_mins(10)), if returned.is_some() => {
+                () = sleep_until(returned.unwrap_or(start) + wait), if returned.is_some() => {
+                    if retry {
+                        return returned.context("apply return");
+                    }
                     anyhow::bail!("database settings did not settle");
                 }
                 result = &mut stop, if interrupt && returned.is_none() && record["deleted_job"].is_null() && record["failure"].is_null() => {
@@ -356,30 +369,26 @@ impl Database {
             let instances = &snapshot["instances"];
             let changes = record["changes"].as_array_mut().context("changes")?;
             // A fast restart can happen entirely between two successful reads.
-            if let Some(previous) = changes.last().and_then(|last| last["instances"].as_array())
-                && previous
-                    .iter()
-                    .enumerate()
-                    .any(|(i, pod)| pod["started_ms"] != instances[i]["started_ms"])
-            {
-                stable = None;
+            let starts = instances
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|pod| pod["started_ms"].as_i64());
+            if !starts.clone().eq(observations.starts.iter().copied()) {
+                observations.stable = None;
+                observations.starts.clear();
+                observations.starts.extend(starts);
             }
             if changes.last().is_none_or(|last| {
                 last["instances"] != *instances || last["cluster"] != snapshot["cluster"]
             }) {
                 changes.push(snapshot.clone());
             }
-            if let Some(end) = returned
-                && record["step"] == "interrupt"
-                && record["success"] == false
-            {
-                return Ok(end);
-            }
             if compare(instances, expected, input).is_err() {
-                stable = None;
+                observations.stable = None;
                 continue;
             }
-            let since = *stable.get_or_insert(observed);
+            let since = *observations.stable.get_or_insert(observed);
             let Some(end) = returned else { continue };
             if observed - since.max(end) < Duration::from_secs(30) {
                 continue;
@@ -394,7 +403,10 @@ impl Database {
                         > end_ms
                 );
             }
-            record["settings_ms"] = json!((since - start).as_millis());
+            record["settings_ms"] = json!(since.saturating_duration_since(start).as_millis());
+            if record["step"] == "interrupt" {
+                record["settings_from_first_ms"] = json!((since - first).as_millis());
+            }
             record["instances"] = instances;
             return Ok(end);
         }
