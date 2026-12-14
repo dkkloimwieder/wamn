@@ -853,6 +853,10 @@ WAMN refuses overrides for these parameters before Helm runs.
 - Failover requires `sync_replication_slots` and `hot_standby_feedback` on replicated databases. WAMN reserves both names for all instance counts.
 
 Changes to `shared_buffers`, `io_method`, `pg_stat_statements.max`, `max_connections`, `max_worker_processes`, `max_wal_senders`, `autovacuum_worker_slots`, or `wal_level` require a restart.
+A database CPU or memory change also restarts the database.
+On the test cluster, an apply that restarted the primary took 199 to 211 seconds and a reload took 6 to 7 seconds.
+During shutdown, PostgreSQL refuses new connections while it waits up to 180 seconds for hosts to close their connections.
+
 For other parameters, query `pg_settings`. A row with `context = 'postmaster'` requires a restart.
 If the database uses the PostgreSQL default of 128 MB, the first apply restarts it when the new `shared_buffers` exceeds 128 MB.
 With whole MB rounding, this starts at `516Mi` of memory.

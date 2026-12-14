@@ -137,13 +137,15 @@ async fn read_widget(app: &mut App, id: &str) -> Result<()> {
     app.routes.bearer = request::caller(&env.org, &env.triple, &env.file, "reader", "Reader")
         .await?
         .1;
-    let (status, answer) = request::read(&app.routes, "/widget/list", &json!({})).await?;
+    let (status, answer) =
+        request::read(&app.routes, "/widget/list", &json!({"selector": {}})).await?;
     ensure!(
         status == 200
             && answer[0]["value"]["rows"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| row["id"] == id)),
-        "widget missing after apply"
+        "widget missing after apply (HTTP {status}, error code {})",
+        answer[0]["error"]["code"].as_str().unwrap_or("none")
     );
     Ok(())
 }
