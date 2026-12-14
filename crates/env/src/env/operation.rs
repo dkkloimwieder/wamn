@@ -440,12 +440,19 @@ async fn apply_sql(
         current.insert(id, &packages.manifests[id]);
     }
     // Publish the committed packages even if a later migration failed.
+    let mut invalid = Vec::new();
     let capture = async {
         let mut selection = PublicationSelection::from_manifests(current.values().copied());
-        env_sql_effects::retain_published_tables(owner, &publication, &mut selection.tables)
-            .await?;
         if result.is_err() {
-            env_sql_effects::retain_publishable_tables(owner, &mut selection.tables).await?;
+            invalid = env_sql_effects::retain_publishable_tables(
+                owner,
+                &publication,
+                &mut selection.tables,
+            )
+            .await?;
+        } else {
+            env_sql_effects::retain_published_tables(owner, &publication, &mut selection.tables)
+                .await?;
         }
         super::release::update_capture(
             platform,
@@ -459,7 +466,29 @@ async fn apply_sql(
         .await
     }
     .await;
-    result.and(capture)
+    deployment_result(result, &invalid, capture)
+}
+
+fn deployment_result(
+    migration: anyhow::Result<()>,
+    invalid: &[String],
+    capture: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let Err(error) = migration else {
+        return capture;
+    };
+    if invalid.is_empty() && capture.is_ok() {
+        return Err(error);
+    }
+    let mut message = format!("{error:#}");
+    if !invalid.is_empty() {
+        message.push_str(". Published tables without a usable replica identity: ");
+        message.push_str(&invalid.join(", "));
+    }
+    if let Err(update) = capture {
+        anyhow::bail!("{message}. Capture update failed: {update:#}");
+    }
+    anyhow::bail!(message)
 }
 
 fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> anyhow::Result<()> {
@@ -569,9 +598,46 @@ pub(super) async fn reset(
 
 #[cfg(test)]
 mod capture_tests {
-    use super::require_same_capture;
+    use super::{deployment_result, env_sql_effects, require_same_capture};
     use wamn_package::manifest::CdcDisposition;
     use wamn_test_infrastructure::publish::source_manifest;
+
+    #[tokio::test]
+    #[ignore = "requires: docker"]
+    async fn failed_migration_reports_key_loss_and_keeps_both_tables() -> anyhow::Result<()> {
+        let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
+        let url = postgres.admin_url();
+        let mut db = wamn_postgres::connect(url).await?;
+        sqlx::raw_sql(
+            "CREATE TABLE item (id integer PRIMARY KEY);
+             CREATE TABLE category (id integer PRIMARY KEY);
+             CREATE PUBLICATION changes FOR TABLE item, category WITH (publish='insert,update,delete')",
+        )
+        .execute(&mut db)
+        .await?;
+        let mut published = Vec::new();
+        env_sql_effects::retain_published_tables(url, "changes", &mut published).await?;
+        sqlx::query("ALTER TABLE item DROP CONSTRAINT item_pkey")
+            .execute(&mut db)
+            .await?;
+        let migration = sqlx::query("SELECT 1 / 0")
+            .execute(&mut db)
+            .await
+            .unwrap_err();
+        let cause = migration.to_string();
+        let mut tables = Vec::new();
+        let invalid =
+            env_sql_effects::retain_publishable_tables(url, "changes", &mut tables).await?;
+        assert_eq!(tables, published);
+        assert!(env_sql_effects::cdc_in_place(&mut db, "changes", &tables).await?);
+        let error = deployment_result(Err(migration.into()), &invalid, Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&cause));
+        assert!(error.contains("public.item"));
+        assert!(!error.contains("public.category"));
+        Ok(())
+    }
 
     #[test]
     fn only_an_existing_owned_model_has_a_fixed_capture_setting() {

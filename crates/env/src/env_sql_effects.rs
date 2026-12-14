@@ -283,19 +283,26 @@ pub(crate) async fn require_replica_identity(
     Ok(())
 }
 
-/// A failed migration can leave installed declarations out of date.
+/// Filter stale declarations before restoring current members. Return the
+/// published tables that need repair after a failed migration.
 pub(crate) async fn retain_publishable_tables(
     owner: &str,
+    publication: &str,
     tables: &mut Vec<PublicationTable>,
-) -> anyhow::Result<()> {
-    let mut project = connect(owner).await?;
-    let invalid = unpublishable_tables(&mut project, tables).await?;
-    tables.retain(|table| {
-        !invalid
+) -> anyhow::Result<Vec<String>> {
+    let invalid = unpublishable_tables(&mut connect(owner).await?, tables).await?;
+    let is_invalid = |table: &PublicationTable| {
+        invalid
             .iter()
             .any(|(schema, name)| table.schema.as_str() == schema && table.name.as_str() == name)
-    });
-    Ok(())
+    };
+    tables.retain(|table| !is_invalid(table));
+    retain_published_tables(owner, publication, tables).await?;
+    Ok(tables
+        .iter()
+        .filter(|table| is_invalid(table))
+        .map(|table| format!("{}.{}", table.schema, table.name))
+        .collect())
 }
 
 async fn unpublishable_tables(
