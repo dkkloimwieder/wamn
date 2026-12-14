@@ -710,21 +710,35 @@ async fn serve_kubernetes(
     let mut tasks = JoinSet::new();
     let (sender, created) = tokio::sync::mpsc::unbounded_channel();
     tasks.spawn(async move {
+        let objects = tokio::sync::Mutex::new(std::collections::HashMap::new());
         loop {
             let (stream, _) = listener.accept().await?;
             let service = service_fn(|request: Request<Incoming>| async {
-                if request.method() == Method::POST {
-                    use http_body_util::BodyExt as _;
-                    let bytes = request.into_body().collect().await?.to_bytes();
+                use http_body_util::BodyExt as _;
+                let (request, body) = request.into_parts();
+                if request.method == Method::POST {
+                    let bytes = body.collect().await?.to_bytes();
                     let mut object: Value = serde_json::from_slice(&bytes)?;
                     object["metadata"]["uid"] = uuid::Uuid::new_v4().to_string().into();
+                    let name = object["metadata"]["name"].as_str().context("object name")?;
+                    let path = format!("{}/{name}", request.uri.path());
+                    objects.lock().await.insert(path, object.clone());
                     let response = wamn_http::native_routes::json_response(201, &object);
                     sender.send(object)?;
                     return Ok::<_, anyhow::Error>(response);
                 }
-                let resource = resources.iter().find(|(path, _)| {
-                    request.method() == Method::GET && request.uri().path() == path
-                });
+                if request.method == Method::PATCH {
+                    let patch: Value = serde_json::from_slice(&body.collect().await?.to_bytes())?;
+                    if let Some(object) = objects.lock().await.get_mut(request.uri.path()) {
+                        if let Some(suspend) = patch["spec"]["suspend"].as_bool() {
+                            object["spec"]["suspend"] = suspend.into();
+                        }
+                        return Ok(wamn_http::native_routes::json_response(200, object));
+                    }
+                }
+                let resource = resources
+                    .iter()
+                    .find(|(path, _)| request.method == Method::GET && request.uri.path() == path);
                 let response: hyper::Response<crate::body::HttpBody> = match resource {
                     Some((_, body)) => wamn_http::native_routes::json_response(200, body),
                     None => wamn_http::native_routes::json_response(
