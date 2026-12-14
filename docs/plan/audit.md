@@ -98,7 +98,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 | --- | --- |
 | 1, host shutdown and two hosts | The cluster test, and the three points ruled on its result. Beads `wamn-5irew`, `wamn-in5yf`, `wamn-0vdmr` and `wamn-ma497` describe the same handover. The acceptance branch already changes it (`838c9f3ca`, `ed2385a2f`). Check each bead against A1's result before any new work (I). |
 | 14, forged OAuth callback | A build. Its two points (CLI handoff, lifetime of two flows at once) are settled when the build is scoped. It follows decision 21. |
-| 21, what `mgmt` carries | Nothing open. In build. |
+| 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
 | 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
 | 24, `apps/` folder, integration catalog, durable integration state | Nothing open. A build. |
 | 26, configuration without a build | Nothing open. A build. |
@@ -121,6 +121,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | An Artifact Registry repository per org, its publish identity and the 15-minute push token | T8; `wamn-der5n.15` | Open. |
 | Immutable tags on the registry, and a read of each repository's retention policy | Decision 9; Action list | Ruled. Needs the owner's authorization for the GCP change. |
 | A certificate and DNS records per org | T16; `wamn-der5n.17` | Open. |
+| A certificate, a map entry and DNS for `mgmt.<org>.<domain>` per org, and the new OAuth callback address at each provider | Decision 21; `wamn-wv5ja` | Open. |
 | Edge NetworkPolicy and egress policy on GCP | T16; `wamn-der5n.12` | Open. Both templates render on kind only (F, `deploy/charts/platform/templates/edge-network-policy.yaml`, `edge-egress-policy.yaml`). |
 | Host egress to a file store on GCP | `wamn-1f445` | Open. |
 | The invitation link per org | `wamn-der5n.22` | Open. One `identity.inviteUrl` value serves every org (F, `deploy/charts/platform/templates/identity-settings.yaml`). No cluster. |
@@ -141,6 +142,7 @@ This is the repository plan's Epic 7. It was the open epic when the benchmarks b
 | Inventory client follow-ups | `wamn-reuv3`, `wamn-ypi2j`, `wamn-mliel`, `wamn-ryze9`, `wamn-grcxv` (an owner question), `wamn-vux3x` | Open. |
 | The example application uses a connection | Owner direction 2026-10-31 | Not started. `apps/wamn_inventory/wamn.k` declares none (F). |
 | Inventory application leftovers | `wamn-q4i6i.22` to `.27` | Open, P3. |
+| The activation and deactivation routes return their compute Job, and the CLI and platform UI wait for it, as a deploy does | Owner ruling 2026-12-14; `wamn-5ekrd` | Not built, P2. Planned with the platform UI work. |
 
 Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of its web client, the issue tracker MVP (`wamn-xfq4y`) and the object store on kind (`wamn-mvndj`).
 
@@ -632,7 +634,7 @@ This delivers a common diagnostic capability without adding a runtime correctnes
 
 The preferred browser binding is a short-lived management-host nonce cookie established during authenticated initiation, whose hash is included in integrity-protected, server-expiring state. A valid `__Host-wamn-oauth-tx` uses `Secure; HttpOnly; SameSite=Lax; Path=/`, **no Domain**, and a short lifetime such as `Max-Age=600`. `Path=/oauth/callback` would invalidate the `__Host-` prefix. Lax supports the current top-level GET return; it does not generally support cross-site POST callbacks. Check state integrity and server-side expiry before external I/O. On cookie-bound returns, check the nonce there too, then enforce pending-row authority. Cookie Max-Age alone is not server-side expiry. This cookie recipe is a WAMN implementation choice, not a recipe mandated by RFC 9700. [R4] [R12]
 
-Assign narrowly scoped transaction-cookie handling to the trusted management OAuth routes and web proxy. `browser_session::respond` currently strips all upstream `Set-Cookie`; a control-only header change would not reach the browser. Preserve arbitrary upstream-cookie stripping. Prefer the same authenticated management start/continuation for CLI flows. If using first-party confirmation instead, it must match the pending initiating principal and current authority with a protected submission before code exchange and credential commit; a redirect bounce or any unrelated authenticated session is insufficient. Define concurrent-flow lifetime explicitly: replacing one cookie for every start, or clearing it after the first callback, can invalidate another tab's pending flow. Missing/expired/mismatched binding fails with a restart path. Proxy handling, CLI handoff and concurrent-flow behavior remain implementation prerequisites, not verified behavior or a claim of a reproduced login takeover. [R4] [R5] [R6]
+Assign narrowly scoped transaction-cookie handling to the trusted management OAuth routes. The web proxy removes upstream `Set-Cookie` only on password responses (`services/web/src/lib.rs::proxy_upstream`, `services/web/src/browser_session.rs::respond`). Every other response passes its cookies through, so a transaction cookie that control sets on these routes reaches the browser. Keep the removal on password responses. Prefer the same authenticated management start/continuation for CLI flows. If using first-party confirmation instead, it must match the pending initiating principal and current authority with a protected submission before code exchange and credential commit; a redirect bounce or any unrelated authenticated session is insufficient. Define concurrent-flow lifetime explicitly: replacing one cookie for every start, or clearing it after the first callback, can invalidate another tab's pending flow. Missing/expired/mismatched binding fails with a restart path. CLI handoff and concurrent-flow behavior remain implementation prerequisites, not verified behavior or a claim of a reproduced login takeover. [R4] [R5] [R6]
 
 ### 15. How identity stops (slice 4 CI-08, V-1; slice 6 NEW-1)
 

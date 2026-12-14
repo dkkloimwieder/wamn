@@ -248,6 +248,7 @@ Request settings cannot select a different org.
 
 Org and project records have their own active flags.
 Org deactivation stops compute in every environment with applied projects before the org refuses new commands and logins.
+In that short time, requests can get 503, and a deploy can start hosts again. The command then reports the environment that still has compute.
 The org control pod stays up. Activation restores compute only in environments that remain active.
 An inactive project refuses admission while other projects in the same env can still serve.
 Membership and grant records stay available for activation.
