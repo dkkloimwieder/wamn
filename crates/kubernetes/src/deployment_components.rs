@@ -260,8 +260,26 @@ fn app_workloads(target: &Target, mut manifest: &[u8]) -> anyhow::Result<Vec<Val
     Ok(expected)
 }
 
+fn cluster_ready(object: &DynamicObject) -> bool {
+    object.metadata.generation.is_some_and(|generation| {
+        object.data["status"]["conditions"]
+            .as_array()
+            .is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition["type"] == "Ready"
+                        && condition["status"] == "True"
+                        && condition["observedGeneration"].as_i64() == Some(generation)
+                })
+            })
+    })
+}
+
 impl Target {
-    pub async fn wait_database_cluster(&self, cluster: &str) -> anyhow::Result<()> {
+    pub async fn wait_database_cluster(
+        &self,
+        cluster: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         let clusters = resource(
             self.client.client(),
             &self.namespace,
@@ -270,8 +288,8 @@ impl Target {
             "Cluster",
             "clusters",
         );
-        wait_named(&clusters, cluster, Duration::from_secs(120), |object| {
-            Ok(object.filter(ready).map(drop))
+        wait_named(&clusters, cluster, timeout, |object| {
+            Ok(object.filter(cluster_ready).map(drop))
         })
         .await
     }
@@ -738,6 +756,22 @@ impl Target {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cluster_needs_ready_for_its_current_generation() -> anyhow::Result<()> {
+        let mut cluster: DynamicObject = serde_json::from_value(json!({
+            "metadata":{"name":"db","generation":2},
+            "status":{"conditions":[{"type":"Ready","status":"True"},{"type":"Other","status":"True","observedGeneration":2}]}
+        }))?;
+        assert!(!cluster_ready(&cluster));
+        cluster.data["status"]["conditions"][0]["observedGeneration"] = json!(1);
+        assert!(!cluster_ready(&cluster));
+        cluster.data["status"]["conditions"][0]["observedGeneration"] = json!(2);
+        assert!(cluster_ready(&cluster));
+        cluster.data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(!cluster_ready(&cluster));
+        Ok(())
+    }
 
     const DAEMON_SET_UID: &str = "0b6f3c1e-daemon-set";
 

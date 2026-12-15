@@ -36,12 +36,99 @@ const MIN_CONNECTIONS: u64 = 100;
 const POSTGRES_MAX_BACKENDS: u64 = 262_143;
 // PostgreSQL counts the autovacuum launcher and the replication synchronization worker.
 const POSTGRES_SPECIAL_WORKERS: u64 = 2;
-// Keep the effective CloudNativePG and PostgreSQL defaults explicit in the project chart.
-const BACKEND_PARAMETERS: [(&str, u64); 3] = [
-    ("max_worker_processes", 32),
-    ("max_wal_senders", 10),
-    ("autovacuum_worker_slots", 16),
+enum Required {
+    Backend(u64),
+    Connections,
+    ReplicationWal,
+    Logical,
+    Standby,
+    Operator,
+}
+
+const REQUIRED: &[(&str, &str, Required)] = &[
+    (
+        "max_connections",
+        "the project role limits determine the connection budget",
+        Required::Connections,
+    ),
+    (
+        "max_worker_processes",
+        "workers count toward the PostgreSQL backend limit",
+        Required::Backend(32),
+    ),
+    (
+        "max_wal_senders",
+        "WAL senders count toward the PostgreSQL backend limit",
+        Required::Backend(10),
+    ),
+    (
+        "autovacuum_worker_slots",
+        "autovacuum workers count toward the PostgreSQL backend limit",
+        Required::Backend(16),
+    ),
+    (
+        "superuser_reserved_connections",
+        "the connection budget reserves room for administration",
+        Required::Operator,
+    ),
+    (
+        "reserved_connections",
+        "the connection budget reserves room for administration",
+        Required::Operator,
+    ),
+    (
+        "max_slot_wal_keep_size",
+        "capture monitors the storage allowance for replication WAL",
+        Required::ReplicationWal,
+    ),
+    (
+        "wal_level",
+        "capture requires logical decoding",
+        Required::Logical,
+    ),
+    (
+        "sync_replication_slots",
+        "capture needs synchronized failover slots",
+        Required::Standby,
+    ),
+    (
+        "hot_standby_feedback",
+        "standbys need feedback to synchronize failover slots",
+        Required::Standby,
+    ),
+    (
+        "max_replication_slots",
+        "capture and standbys need replication slots",
+        Required::Operator,
+    ),
+    (
+        "wal_sender_timeout",
+        "a short timeout can disconnect capture between feedback messages",
+        Required::Operator,
+    ),
+    (
+        "idle_replication_slot_timeout",
+        "a paused reader must retain its replication slot",
+        Required::Operator,
+    ),
 ];
+
+pub(crate) fn require_parameter(name: &str, project: &ProjectId) -> anyhow::Result<()> {
+    ensure!(
+        name.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            matches!(bytes.next(), Some(b'a'..=b'z' | b'_'))
+                && bytes
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'$')
+        }),
+        "project {project}: use a lowercase PostgreSQL parameter name instead of {name:?}"
+    );
+    if let Some((_, reason, _)) = REQUIRED.iter().find(|(key, ..)| *key == name) {
+        anyhow::bail!("project {project}: cannot set {name} because {reason}");
+    }
+    Ok(())
+}
+
 // Budget 2 MiB per configured connection when sizing above the existing minimum.
 const BYTES_PER_CONNECTION: f64 = 2.0 * 1024.0 * 1024.0;
 
@@ -96,9 +183,12 @@ pub(crate) fn require_guest_capacity(
     let memory_limit = (memory_bytes / BYTES_PER_CONNECTION) as u64;
     let backend_limit = POSTGRES_MAX_BACKENDS
         - POSTGRES_SPECIAL_WORKERS
-        - BACKEND_PARAMETERS
+        - REQUIRED
             .iter()
-            .map(|(_, count)| count)
+            .filter_map(|(_, _, value)| match value {
+                Required::Backend(count) => Some(count),
+                _ => None,
+            })
             .sum::<u64>();
     let limit = memory_limit.clamp(MIN_CONNECTIONS, backend_limit);
     if required > limit {
@@ -150,7 +240,7 @@ fn quantity_bytes(quantity: &str) -> Option<f64> {
     (bytes.is_finite() && bytes > 0.0).then_some(bytes)
 }
 
-fn wal_parameters(storage: &str) -> anyhow::Result<Value> {
+fn wal_sizes(storage: &str) -> anyhow::Result<(i32, u64)> {
     let bytes = quantity_bytes(storage)
         .context("database storage must be a positive Kubernetes quantity")?;
     #[expect(
@@ -163,11 +253,45 @@ fn wal_parameters(storage: &str) -> anyhow::Result<Value> {
     // Preserve the previous 1 GiB allowance when the volume share is smaller.
     let allowance = i32::try_from((mib / 16).max(1024))
         .context("database storage exceeds the PostgreSQL replication WAL range")?;
-    Ok(json!({
-        "max_slot_wal_keep_size": allowance,
-        "max_wal_size": (mib / 8).min(1024),
-        "wal_keep_size": 512,
-    }))
+    Ok((allowance, (mib / 8).min(1024)))
+}
+
+fn parameters(database: &Database, capacity: HostCapacity) -> anyhow::Result<Value> {
+    let (allowance, checkpoint) = wal_sizes(&database.storage)?;
+    let memory = quantity_bytes(&database.memory)
+        .context("database memory must be a positive Kubernetes quantity")?
+        / 1_048_576.0;
+    let mb = |size: f64| format!("{}MB", size.floor());
+    let mut map = json!({
+        "shared_buffers": mb((memory / 4.0).max(128.0)),
+        "effective_cache_size": mb(memory * 0.75),
+        "maintenance_work_mem": mb((memory / 16.0).max(64.0)),
+        "io_method": "worker",
+        "max_wal_size": format!("{checkpoint}MB"),
+        "wal_keep_size": "512MB",
+        "pg_stat_statements.max": "10000",
+        "pg_stat_statements.track": "all",
+        "pg_stat_statements.track_planning": "on",
+        "track_io_timing": "on",
+    });
+    if database.instances >= 2 {
+        map["logical_decoding_work_mem"] = "16MB".into();
+    }
+    for (key, value) in &database.parameters {
+        map[key] = value.as_str().into();
+    }
+    for &(name, _, ref value) in REQUIRED {
+        map[name] = match value {
+            Required::Backend(count) => count.to_string(),
+            Required::Connections => max_connections(capacity).to_string(),
+            Required::ReplicationWal => format!("{allowance}MB"),
+            Required::Logical => "logical".into(),
+            Required::Standby if database.instances >= 2 => "on".into(),
+            Required::Standby | Required::Operator => continue,
+        }
+        .into();
+    }
+    Ok(map)
 }
 
 /// Project sizing and role values for the chart.
@@ -181,7 +305,6 @@ pub fn database_values(
     use wamn_registry::name;
     let database = &connection.database;
     let cluster = name::project_cluster(database);
-    let max_connections = max_connections(capacity);
     let roles: Vec<_> = crate::roles::limits(capacity)
         .map(|role| role.chart_role(database))
         .collect();
@@ -194,14 +317,7 @@ pub fn database_values(
     sizing["name"] = json!(cluster);
     sizing["image"] = settings.image.as_str().into();
     sizing["roles"] = serde_json::to_value(roles)?;
-    sizing["walParameters"] = wal_parameters(&database_sizing.storage)?;
-    sizing["maxConnections"] = max_connections.into();
-    sizing["backendParameters"] = Value::Object(
-        BACKEND_PARAMETERS
-            .into_iter()
-            .map(|(name, count)| (name.into(), count.into()))
-            .collect(),
-    );
+    sizing["parameters"] = parameters(database_sizing, capacity)?;
     sizing["initializeRoles"] = crate::project_setup::ensure_project_roles_sql().into();
     if node_roles {
         crate::node_role::place(&mut sizing, crate::node_role::NodeRole::Database);
@@ -256,10 +372,58 @@ projects:
 ";
 
     #[test]
+    fn memory_defaults_and_project_overrides() -> anyhow::Result<()> {
+        let mut file: EnvFile = serde_saphyr::from_str(ENVIRONMENT)?;
+        let capacity = file.host_capacity();
+        let database = &mut file.projects[0].database;
+        for (memory, shared, cache, maintenance) in [
+            ("512Mi", "128MB", "384MB", "64MB"),
+            ("8Gi", "2048MB", "6144MB", "512MB"),
+            ("64Gi", "16384MB", "49152MB", "4096MB"),
+        ] {
+            database.memory = memory.into();
+            let map = parameters(database, capacity)?;
+            assert_eq!(map["shared_buffers"], shared);
+            assert_eq!(map["effective_cache_size"], cache);
+            assert_eq!(map["maintenance_work_mem"], maintenance);
+            assert_eq!(map["io_method"], "worker");
+            assert_eq!(map["wal_level"], "logical");
+            assert!(map.get("sync_replication_slots").is_none());
+        }
+        database.instances = 2;
+        database.parameters = serde_json::from_value(json!({
+            "shared_buffers":"3GB", "max_wal_size":"4GB", "logical_decoding_work_mem":"32MB",
+            "pg_stat_statements.track":"top"
+        }))?;
+        let map = parameters(database, capacity)?;
+        for (name, value) in &database.parameters {
+            assert_eq!(map[name], *value);
+        }
+        assert_eq!(map["sync_replication_slots"], "on");
+        assert_eq!(map["hot_standby_feedback"], "on");
+        file.require_valid()
+    }
+
+    #[test]
+    fn environment_refuses_reserved_or_invalid_parameter_names() -> anyhow::Result<()> {
+        let mut file: EnvFile = serde_saphyr::from_str(ENVIRONMENT)?;
+        for name in
+            REQUIRED
+                .iter()
+                .map(|entry| entry.0)
+                .chain(["Max_Connections", "bad-name", "a..b", ""])
+        {
+            file.projects[0].database.parameters = [(name.to_owned(), "1".into())].into();
+            assert!(file.require_valid().is_err(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replication_allowance_uses_at_least_one_gib() -> anyhow::Result<()> {
         for (storage, expected_mib) in [("10Gi", 1024), ("100Gi", 6400)] {
-            let wal = wal_parameters(storage)?;
-            assert_eq!(wal["max_slot_wal_keep_size"], expected_mib);
+            let wal = wal_sizes(storage)?;
+            assert_eq!(wal.0, expected_mib);
         }
         Ok(())
     }
@@ -267,7 +431,7 @@ projects:
     #[test]
     fn project_storage_must_cover_the_minimum_wal_budget() {
         for storage in ["1023Mi", "1G", "invalid"] {
-            assert!(wal_parameters(storage).is_err());
+            assert!(wal_sizes(storage).is_err());
         }
     }
 
@@ -307,7 +471,10 @@ projects:
                 .find(|role| role["name"] == wamn_role::APP_LOGIN)
                 .context("app role")?;
             assert_eq!(app["connectionLimit"], expected_role);
-            assert_eq!(cluster["maxConnections"], expected_database);
+            assert_eq!(
+                cluster["parameters"]["max_connections"],
+                expected_database.to_string()
+            );
         }
         Ok(())
     }

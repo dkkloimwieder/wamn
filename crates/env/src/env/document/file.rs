@@ -68,6 +68,8 @@ pub struct Database {
     pub cpu: String,
     #[schemars(regex(pattern = r"\S"))]
     pub memory: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<Backup>,
 }
@@ -253,6 +255,9 @@ impl Database {
                 .is_none_or(|name| !name.trim().is_empty()),
             "project {project}: database storage_class must name a storage class"
         );
+        for name in self.parameters.keys() {
+            crate::platform_env::require_parameter(name, project)?;
+        }
         if let Some(backup) = &self.backup {
             let valid_retention =
                 backup

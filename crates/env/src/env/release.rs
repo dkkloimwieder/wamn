@@ -21,6 +21,9 @@ use crate::{
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
 
+// Hosts can hold connections through a 180 s smart shutdown on each instance.
+const DATABASE_TIMEOUT: Duration = Duration::from_secs(600);
+
 fn host_recovery_wait(values: &Value) -> Wait {
     // A rollback can restore hosts with revoked NATS credentials. An empty release
     // has no placement and removes the host Deployment altogether.
@@ -198,8 +201,12 @@ impl<'a> ProjectRelease<'a> {
         cluster.wait_reader_stopped(self.triple).await
     }
 
-    pub(super) async fn wait_for_limits(&self, owner: &str) -> anyhow::Result<()> {
-        self.limits.wait(owner).await
+    pub(super) async fn wait_for_limits(
+        &self,
+        owner: &str,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        self.limits.wait(owner, deadline).await
     }
 
     async fn require_runs_finished(
@@ -305,9 +312,9 @@ impl ConnectionLimits {
         Ok(actual.map(|(app, server)| Self { app, server }))
     }
 
-    async fn wait(&self, input: &str) -> anyhow::Result<()> {
+    async fn wait(&self, input: &str, deadline: Instant) -> anyhow::Result<()> {
         let mut last_connection_error = None;
-        let result = tokio::time::timeout(Duration::from_secs(120), async {
+        let result = timeout_at(deadline, async {
             loop {
                 let mut connection = connect_with_retry(input, |error| {
                     last_connection_error = Some(error);
@@ -446,22 +453,31 @@ pub(super) async fn reconcile_publication(
 }
 
 pub(super) async fn wait_database(
-    target: &Target,
+    platform: &Platform,
     owner: &ConnectionConfig,
     capture: &ConnectionConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Instant> {
+    let deadline = Instant::now() + DATABASE_TIMEOUT;
+    let target = &platform.cluster;
     let cluster = name::project_cluster(&owner.database);
-    target.wait_database_cluster(&cluster).await?;
+    target
+        .wait_database_cluster(&cluster, deadline.saturating_duration_since(Instant::now()))
+        .await?;
     wamn_kubernetes::platform_env::wait_database_applied(
         target,
         &owner.database,
-        Duration::from_secs(120),
+        deadline.saturating_duration_since(Instant::now()),
     )
     .await?;
-
-    target
-        .wait_database_certificates(&owner.credentials.name, &capture.credentials.name)
-        .await
+    timeout_at(deadline, async {
+        target
+            .wait_database_certificates(&owner.credentials.name, &capture.credentials.name)
+            .await?;
+        platform.prepare_database(owner).await
+    })
+    .await
+    .context("timed out preparing project database credentials")??;
+    Ok(deadline)
 }
 
 pub(super) async fn retain_capture(

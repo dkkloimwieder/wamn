@@ -60,15 +60,10 @@ fn deletion_renders_only_kept_objects_without_keep() -> anyhow::Result<()> {
         .iter()
         .find(|object| object["kind"] == "Cluster")
         .expect("the project chart renders a Cluster");
-    for (name, count) in render["values"]["cluster"]["backendParameters"]
-        .as_object()
-        .unwrap()
-    {
-        assert_eq!(
-            provisioned_cluster["spec"]["postgresql"]["parameters"][name],
-            count.to_string()
-        );
-    }
+    assert_eq!(
+        provisioned_cluster["spec"]["postgresql"]["parameters"],
+        render["values"]["cluster"]["parameters"]
+    );
     assert!(
         provisioned
             .iter()
@@ -251,15 +246,14 @@ fn small_volume_upgrade_keeps_one_gib_for_replication() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires: bin:helm"]
-fn recovery_accepts_saved_cluster_values_without_wal_parameters() -> anyhow::Result<()> {
+fn recovery_requires_the_saved_parameter_map() -> anyhow::Result<()> {
     let triple = Triple::new("sample".parse()?, "dev".parse()?, "reports".parse()?);
     let namespace = name::env_key(&triple.org, &triple.env);
     let owner = connection_for(&triple, &"abcdefgh".parse()?, &namespace);
     let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/charts/project");
     let metadata: Value = serde_saphyr::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
-    let mut cluster = database_values(&owner, "10Gi")?["cluster"].take();
-    cluster.as_object_mut().unwrap().remove("walParameters");
-    let render = json!({
+    let cluster = database_values(&owner, "10Gi")?["cluster"].take();
+    let mut render = json!({
         "chart": chart, "version": metadata["version"], "name": "restore",
         "namespace": wamn_kubernetes::helm::org_release_namespace(&namespace),
         "values": {"namespace":namespace, "cluster":cluster, "recovery":{"targetTime":"2026-11-18T12:00:00Z"}}
@@ -270,8 +264,13 @@ fn recovery_accepts_saved_cluster_values_without_wal_parameters() -> anyhow::Res
         .find(|object| object["kind"] == "Cluster")
         .unwrap();
     assert_eq!(
-        restored["spec"]["postgresql"]["parameters"]["max_slot_wal_keep_size"],
-        "1GB"
+        restored["spec"]["postgresql"]["parameters"],
+        render["values"]["cluster"]["parameters"]
     );
+    render["values"]["cluster"]
+        .as_object_mut()
+        .unwrap()
+        .remove("parameters");
+    assert!(wamn_test_infrastructure::helm::template(&render, &[]).is_err());
     Ok(())
 }

@@ -673,15 +673,23 @@ fn project_storage_sets_the_volume_and_wal_limits() -> anyhow::Result<()> {
         image: "registry.example/postgres:current".into(),
         backup: None,
     };
-    for (size, class, checkpoint, allowance) in [
-        ("1Gi", None, "128MB", "1024MB"),
-        ("10Gi", None, "1024MB", "1024MB"),
-        ("100Gi", Some("premium-rwo"), "1024MB", "6400MB"),
-        ("500Gi", None, "1024MB", "32000MB"),
+    for (size, class, checkpoint, allowance, memory, overrides) in [
+        ("1Gi", None, "128MB", "1024MB", "512Mi", ""),
+        ("10Gi", None, "1024MB", "1024MB", "8Gi", ""),
+        ("100Gi", Some("premium-rwo"), "1024MB", "6400MB", "64Gi", ""),
+        ("500Gi", None, "1024MB", "32000MB", "256Mi", ""),
+        (
+            "10Gi",
+            None,
+            "2GB",
+            "1024MB",
+            "8Gi",
+            ", parameters: {max_wal_size: '2GB', shared_buffers: '1GB'}",
+        ),
     ] {
         let storage_class = class.unwrap_or("null");
         let file: EnvFile = serde_saphyr::from_str(&format!(
-            "org: acme\nenv: preview\ntarget: cloud\nrevocation_seconds: 30\nprojects:\n  - name: billing\n    database: {{instances: 1, storage: {size}, storage_class: {storage_class}, cpu: 100m, memory: 256Mi}}\n    apps: {{}}\n"
+            "org: acme\nenv: preview\ntarget: cloud\nrevocation_seconds: 30\nprojects:\n  - name: billing\n    database: {{instances: 1, storage: {size}, storage_class: {storage_class}, cpu: 100m, memory: {memory}{overrides}}}\n    apps: {{}}\n"
         ))?;
         file.require_valid()?;
         let project = &file.projects[0];
@@ -705,6 +713,10 @@ fn project_storage_sets_the_volume_and_wal_limits() -> anyhow::Result<()> {
         assert_eq!(storage["size"], project.database.storage);
         assert_eq!(storage.get("storageClass"), class.map(Value::from).as_ref());
         let parameters = &cluster["spec"]["postgresql"]["parameters"];
+        assert_eq!(parameters, &values["cluster"]["parameters"]);
+        for (name, value) in &project.database.parameters {
+            assert_eq!(parameters[name], *value);
+        }
         assert_eq!(parameters["max_slot_wal_keep_size"], allowance);
         assert_eq!(parameters["max_wal_size"], checkpoint);
         assert_eq!(parameters["wal_keep_size"], "512MB");
