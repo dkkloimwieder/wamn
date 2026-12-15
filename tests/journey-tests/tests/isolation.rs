@@ -251,11 +251,11 @@ async fn live_targets(b: &App) -> anyhow::Result<[(&'static str, SocketAddr); 5]
     );
 
     // The Service endpoint above identifies the host that must serve this request.
-    let (status, answer) = request::read(&b.routes, "/widget/list", &json!({}))
+    let (status, answer) = request::read(&b.routes, "/widget/list", &json!({"selector": {}}))
         .await
         .context("read B's fixture through the web edge")?;
     ensure!(
-        status == 200,
+        status == 200 && answer[0]["value"]["rows"].is_array(),
         "{triple} fixture answered {status}: {answer}"
     );
 

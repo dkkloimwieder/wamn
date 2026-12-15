@@ -174,7 +174,7 @@ common::journey! {
             ensure!(answer.status == expected, "{host}{admin} answered {}", answer.status);
             if expected == hyper::StatusCode::OK {
                 let [result]: [Value; 1] = serde_json::from_slice(&answer.body().await?)?;
-                ensure!(result["value"].is_object(), "project list refused");
+                ensure!(result["value"]["projects"].is_array(), "project list returned no projects array");
             }
         }
         let control_path = host::control_route(HostOperation::ControlMine.name())?
@@ -204,8 +204,10 @@ common::journey! {
                 status == hyper::StatusCode::OK,
                 "{host} at {url} with an authorized token answered {status}: {text}"
             );
-            serde_json::from_str::<Value>(&text)
-                .with_context(|| format!("{host} at {url} answered no JSON: {text}"))?;
+            let [result]: [Value; 1] = serde_json::from_slice(&body)
+                .with_context(|| format!("{host} at {url} returned an invalid result"))?;
+            let field = if path == control_path { "projects" } else { "rows" };
+            ensure!(result["value"][field].is_array(), "{host} at {url} returned no {field} array");
         }
         for (host, path, token) in [
             (&prod_host, &preview_path, &prod_token),

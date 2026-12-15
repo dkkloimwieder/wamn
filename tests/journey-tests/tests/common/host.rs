@@ -236,13 +236,9 @@ pub async fn control_response(
         .await?)
 }
 
-/// Read the application route `operation` of `app` with `token`, and return the status.
-pub async fn app_get(
-    env: &Env,
-    app: &str,
-    operation: &str,
-    token: &str,
-) -> anyhow::Result<hyper::StatusCode> {
+/// Return the status of role.list and require a role list on success.
+pub async fn role_list_status(env: &Env, token: &str) -> anyhow::Result<hyper::StatusCode> {
+    let operation = "role.list";
     let (_, attachment) = wamn_routes::HostRouteSet::App
         .attachments()
         .find(|(_, attachment)| attachment.route.operation.name() == operation)
@@ -251,8 +247,8 @@ pub async fn app_get(
     let org = &env.org;
     let outputs = &org.cluster.outputs;
     let host = env.public_host()?;
-    let mount = wamn_registry::name::app_mount(&env.triple.project, &app.parse()?);
-    Ok(web()?
+    let mount = wamn_registry::name::app_mount(&env.triple.project, &FIXTURE.parse()?);
+    let response = web()?
         .request(
             hyper::Method::from_bytes(attachment.method().as_bytes())?,
             format!("http://{}{mount}api{path}", outputs.web_address),
@@ -260,8 +256,16 @@ pub async fn app_get(
         .header("Host", host)
         .bearer_auth(token)
         .send()
-        .await?
-        .status())
+        .await?;
+    let status = response.status();
+    if status == hyper::StatusCode::OK {
+        let [result]: [Value; 1] = serde_json::from_slice(&super::response_body(response).await?)?;
+        ensure!(
+            result["value"]["roles"].is_array(),
+            "role.list returned no roles array"
+        );
+    }
+    Ok(status)
 }
 
 fn web() -> anyhow::Result<HttpClient> {
