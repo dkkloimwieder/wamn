@@ -3,7 +3,6 @@ wit_bindgen::generate!({
     path: [
         "../../../wit/wamn-ingress",
         "../../../wit/wamn-postgres",
-        "../../../wit/wamn-log",
         "../../../wit/wamn-node",
         "../../../wit/wamn-operation",
         "../../../wit/wasi-clocks",

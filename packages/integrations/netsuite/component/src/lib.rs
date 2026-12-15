@@ -12,13 +12,11 @@ wit_bindgen::generate!({
     path: [
         "../../../../wit/wamn-connection",
         "../../../../wit/wamn-node",
-        "../../../../wit/wamn-log",
         "../../../target/wamn/wamn_integration/wit/deps/wamn-integration-setting",
         "../../../target/wamn/netsuite/wit",
         "wit/authored.wit",
     ],
     generate_all,
-    generate_unused_types: true,
     async: true,
 });
 

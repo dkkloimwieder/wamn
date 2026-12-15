@@ -24,7 +24,6 @@ mod bindings {
         world: "wamn:http-request/http-request@0.1.0",
         path: [
             "../../../wit/wamn-connection",
-            "../../../wit/wamn-log",
             "../../../wit/wamn-node",
             "wit",
         ],

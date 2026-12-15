@@ -111,6 +111,7 @@ mod record_batch {
         transaction: &mut Transaction,
         request: contract::RecordBatchRequest,
     ) -> Result<contract::RecordBatchResult, contract::RecordBatchError> {
+        println!("widget batch printed");
         wamn_guest::log(
             wamn_guest::Level::Info,
             "Recording widget batch",

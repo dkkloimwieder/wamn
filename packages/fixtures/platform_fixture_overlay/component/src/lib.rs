@@ -34,13 +34,11 @@ wit_bindgen::generate!({
     world: "platform-fixture-overlay:component/fixture-overlay@0.1.0",
     path: [
         "../../../../wit/wamn-node",
-        "../../../../wit/wamn-log",
         "../../../../wit/wamn-postgres",
         "../../../target/wamn/platform_fixture_overlay/wit",
         "wit/authored.wit",
     ],
     generate_all,
-    generate_unused_types: true,
     async: true,
 });
 

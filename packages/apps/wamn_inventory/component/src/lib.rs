@@ -33,13 +33,11 @@ wit_bindgen::generate!({
     world: "wamn-inventory:component/wamn-inventory@0.1.0",
     path: [
         "../../../../wit/wamn-node",
-        "../../../../wit/wamn-log",
         "../../../../wit/wamn-postgres",
         "../../../target/wamn/wamn_inventory/wit",
         "wit/authored.wit",
     ],
     generate_all,
-    generate_unused_types: true,
     async: true,
 });
 

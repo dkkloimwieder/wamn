@@ -319,18 +319,6 @@ async fn previous_inventory_source(root: &Path, timestamp: u128) -> Result<PathB
     let target = tempfile::Builder::new().prefix("cargo-target-").tempdir_in(directory)
         .with_context(|| format!("create a Cargo build directory in {}", directory.display()))?;
     let staged_package = directory.join("apps/wamn_inventory");
-    // The archived guest uses today's generated world, which imports logging.
-    let log = directory.join("wit/wamn-log");
-    fs::create_dir(&log)?;
-    fs::copy(root.join("wit/wamn-log/package.wit"), log.join("package.wit"))?;
-    let bindings = staged_package.join("component/src/lib.rs");
-    let source = fs::read_to_string(&bindings)?
-        .replace(
-            r#""../../../wit/wamn-node","#,
-            r#""../../../wit/wamn-node", "../../../wit/wamn-log","#,
-        )
-        .replace("generate_all,", "generate_all, generate_unused_types: true,");
-    fs::write(bindings, source)?;
     let executable = std::env::current_exe().context("locate xtask for the isolated inventory build")?;
     let status = Command::new(executable)
         .arg("build-previous-inventory")

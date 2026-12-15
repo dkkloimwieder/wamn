@@ -1,7 +1,6 @@
 package wamn:blob-put@0.1.0;
 
 world blob-put {
-  import wamn:log/logging@0.1.0;
   import wasmcloud:blobstore/types@0.1.0;
   import wasmcloud:blobstore/container@0.1.0;
   import wasmcloud:blobstore/blobstore@0.1.0;

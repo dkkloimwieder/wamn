@@ -15,12 +15,10 @@ wit_bindgen::generate!({
     world: "edge-device:component/device@0.1.0",
     path: [
         "../../../../wit/wamn-node",
-        "../../../../wit/wamn-log",
         "../../../target/wamn/edge_device/wit",
         "wit/authored.wit",
     ],
     generate_all,
-    generate_unused_types: true,
     async: true,
 });
 

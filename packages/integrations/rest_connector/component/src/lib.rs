@@ -11,14 +11,12 @@ wit_bindgen::generate!({
     world: "rest-connector:component/rest-connector@0.1.0",
     path: [
         "../../../../wit/wamn-node",
-        "../../../../wit/wamn-log",
         "../../../target/wamn/wamn_integration/wit/deps/wamn-integration-setting",
         "../../../target/wamn/wamn_integration/wit/deps/wamn-integration-log",
         "../../../target/wamn/rest_connector/wit",
         "wit/authored.wit",
     ],
     generate_all,
-    generate_unused_types: true,
     async: true,
 });
 

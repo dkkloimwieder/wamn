@@ -378,32 +378,38 @@ async fn check_batch_log(app: &App) -> anyhow::Result<()> {
     let env = &app.env;
     let pods = Api::<Pod>::namespaced(env.org.cluster.client.clone(), &env.namespace());
     common::request::until(Duration::from_secs(30), "widget batch log", || async {
+        let mut printed = false;
+        let mut logged = false;
         for pod in common::host::host_pods(env).await? {
             let lines = pods.logs(&pod.name_any(), &LogParams::default()).await?;
             for line in lines.lines() {
                 let Ok(event) = serde_json::from_str::<Value>(line) else {
                     continue;
                 };
-                if event["message"] == "Recording widget batch"
-                    && event["origin"] == "guest"
-                    && event["audience"] == "application"
-                    && event["org"] == env.triple.org.as_str()
-                    && event["env"] == env.triple.env.as_str()
-                    && event["project"] == env.triple.project.as_str()
-                    && event["app"] == FIXTURE
+                if event["audience"] != "application"
+                    || event["org"] != env.triple.org.as_str()
+                    || event["env"] != env.triple.env.as_str()
+                    || event["project"] != env.triple.project.as_str()
+                    || event["app"] != FIXTURE
                 {
+                    continue;
+                }
+                if event["origin"] == "stdout" && event["message"] == "widget batch printed" {
+                    printed = true;
+                }
+                if event["origin"] == "guest" && event["message"] == "Recording widget batch" {
                     let fields: Value = serde_json::from_str(
                         event["fields_json"]
                             .as_str()
                             .context("missing developer fields")?,
                     )?;
                     if fields["widget_count"] == 2 && fields["action"] == "record_batch" {
-                        return Ok(Some(()));
+                        logged = true;
                     }
                 }
             }
         }
-        Ok(None)
+        Ok((printed && logged).then_some(()))
     })
     .await
 }
