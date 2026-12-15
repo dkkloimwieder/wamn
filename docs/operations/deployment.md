@@ -856,6 +856,9 @@ Changes to `shared_buffers`, `io_method`, `pg_stat_statements.max`, `max_connect
 A database CPU or memory change also restarts the database.
 On the test cluster, an apply took 197 to 215 seconds with a primary restart and 6 to 8 seconds with a reload.
 During shutdown, PostgreSQL refuses new connections while it waits up to 180 seconds for hosts to close their connections.
+A database restart is downtime for the applications of the project.
+Four ways to shorten it are untested, and they will be tested later: (a) stop the hosts first, (b) a low `smartShutdownTimeout`, (c) a switchover with two or more instances, and (d) a Pooler that pauses around the restart.
+[Database restarts](../plan/audit.md#database-restarts) in the audit describes them.
 
 For other parameters, query `pg_settings`. A row with `context = 'postmaster'` requires a restart.
 If the database uses the PostgreSQL default of 128 MB, the first apply restarts it when the new `shared_buffers` exceeds 128 MB.

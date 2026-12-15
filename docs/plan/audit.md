@@ -1076,6 +1076,17 @@ The completion contract: after Helm, WAMN waits for the CloudNativePG Ready cond
 
 Open findings: `wamn-q0bwz` (P1, the residual of this contract), `wamn-gmddn` (a placement change, not tested), `wamn-fim46` (a database that refuses connections blocks an apply before Helm) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The effective configuration hash of 26.3 and the ordering of 26.4 are not built.
 
+#### Database restarts
+
+A database restart is downtime. CloudNativePG 1.30.3 states that the update process "inevitably generates a downtime" for the applications (upstream `docs/src/rolling_update.md`), and WAMN does not promise more. On kind, each primary restart took about 200 s. Most of that time is the smart shutdown wait of 180 s, the default of `smartShutdownTimeout`. Nothing in this list is decided or built. Each item needs a test under real load when cluster testing resumes, and no option is chosen until those tests are done:
+
+- a. Stop the hosts before a restart, then restart the database.
+- b. Set a low `smartShutdownTimeout`.
+- c. Use `primaryUpdateMethod: switchover` for two or more instances.
+- d. Add a Pooler for the project database, and pause and resume it around the restart or switchover. Project databases have no Pooler today. Only the system database has one.
+
+The finding is `wamn-w7hla`.
+
 ### 27. CDC and deployment: current rulings, findings and acceptance
 
 **Current source:** main `4a791065669149ced1affb74073c914de40e82da`; acceptance branch `feacb641d2030c9ce7ad9809f017cf591f19dd88`. The latter now contains main and the PG19 source change. The earlier divergent-branch warning is obsolete. Neither a merge nor a source inspection proves kind acceptance. [E1]
