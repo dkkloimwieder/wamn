@@ -7188,13 +7188,16 @@ name = "wamn-observability"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "opentelemetry",
  "opentelemetry_sdk",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-core",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "wamn-engine",
  "wash-runtime",
 ]

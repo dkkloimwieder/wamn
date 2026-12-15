@@ -72,7 +72,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let level = tracing::Level::from_str(&cli.log_level)
         .map_err(|_| anyhow::anyhow!("invalid log level: {}", cli.log_level))?;
     // OTel exporters activate when OTEL_* env vars are present.
-    wamn_observability::initialize(level, true)?;
+    wamn_observability::initialize("wamn-host", level, true)?;
 
     let result = match cli.command {
         Command::Host(args) => Box::pin(host::run(*args)).await,

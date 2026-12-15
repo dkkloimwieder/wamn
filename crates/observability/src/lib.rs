@@ -5,7 +5,10 @@
 //! [`SampledSpans`]: a trace that the OpenTelemetry sampler did not sample
 //! creates no further span (docs/architecture/execution.md).
 
+pub mod log_event;
+
 use std::any::TypeId;
+use std::io::Write as _;
 
 use anyhow::Context as _;
 use tracing::span::{Attributes, Id, Record};
@@ -28,7 +31,7 @@ pub async fn flush() {
 /// Install the process subscriber and configure OTLP export.
 ///
 /// The OTEL environment variables configure the exporters and sampler.
-pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
+pub fn initialize(service: &'static str, level: Level, host_console: bool) -> anyhow::Result<()> {
     let mut fmt_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
     if host_console {
@@ -37,13 +40,11 @@ pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
             .add_directive("wasm_pkg_client=error".parse()?)
             .add_directive("wasm_pkg_core=error".parse()?);
     }
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false);
-    let fmt_layer = if host_console {
-        fmt_layer.with_target(false).with_ansi(false)
-    } else {
-        fmt_layer
+    let fmt_layer = log_event::JsonLayer {
+        service,
+        writer: |line: &[u8]| {
+            let _ = std::io::stderr().write_all(line);
+        },
     }
     .with_filter(fmt_filter);
 
