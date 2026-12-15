@@ -1,6 +1,6 @@
 # Crate structure
 
-These rules cover the root workspace and the `apps/` workspace. Crate boundaries and `pub(crate)` limit what other crates can use. Code review enforces the rules.
+These rules cover the root workspace and the `packages/` workspace. Crate boundaries and `pub(crate)` limit what other crates can use. Code review enforces the rules.
 
 Prefer stock wasmCloud and existing tools. Keep upstream code and charts unmodified. Use one wasmCloud version for the runtime crates and runtime-operator charts.
 Pin the runtime-operator image by digest.
@@ -19,7 +19,7 @@ Control uses the stock wash-runtime authority parser. Keep that dependency inste
 | App guests | `blob-put`, `device`, `fixture`, `fixture-overlay`, `http-page`, `http-request`, `ingress`, `jsonata-expression`, `label-render`, `modbus`, `netsuite`, `rest-connector`, `rest-consumer-fixture`, `transform`, `wamn-integration`, `workflow-service` | Guest components link only portable libraries and use WIT imports for effects. |
 | Tests | `wamn-fixture-package`, `wamn-grant-tests`, `wamn-journey-tests`, `wamn-test-infrastructure` | These packages support tests. The production dependency rule excludes test packages and development dependencies. |
 
-The apps workspace links only portable crates. Runtime binaries and runtime domain crates must have no dependency path to a deployment domain crate. Deployment binaries can link runtime domain crates.
+The packages workspace links only portable crates. Runtime binaries and runtime domain crates must have no dependency path to a deployment domain crate. Deployment binaries can link runtime domain crates.
 A runtime domain crate holds no module that only deployment binaries use. Keep `wamn_http::wasm_authority`, which reads authorities with the host rules of `wash-runtime`, and `wamn_connection::administration`, which holds its error type.
 
 Among library crates, only infrastructure crates link Kubernetes, OCI, and NATS client libraries directly. Binaries can link these libraries for their own wiring.
@@ -252,5 +252,5 @@ Native Rust request, result, and error types own their serialized shapes. Keep t
 Shape operation envelopes and changes responses at their boundaries. Keep recursive value conversion independent of those rules.
 Show a field label from the OpenAPI `title`. Define native field labels and descriptions on their owning Rust types. Keep screen layout, control selection, visibility, and translations in the UI design.
 Pin `@hey-api/openapi-ts` and use only its TypeScript plugin. Use `@wamn/web-runtime` for requests. Follow OpenAPI field names and JSON-encode query values the same way as `readQuery.ts`. Use `readQuery` and `readCache` for reads. Keep synchronization to the server-side changes read.
-Keep the platform UI generator in its pnpm build. Write the OpenAPI documents to `apps/target/wamn/platform_ui/`. Write the control types to `src/generated/control`. The local script calls the xtask OpenAPI command. `cargo xtask build-platform` calls the same generator directly before pnpm. The codegen build script writes no output for other tools. Leave the examples in `web/wfe` unchanged.
+Keep the platform UI generator in its pnpm build. Write the OpenAPI documents to `packages/target/wamn/platform_ui/`. Write the control types to `src/generated/control`. The local script calls the xtask OpenAPI command. `cargo xtask build-platform` calls the same generator directly before pnpm. The codegen build script writes no output for other tools. Leave the examples in `web/wfe` unchanged.
 JSONata transforms declare input and output schemas without examples. The workflow must validate the output against its schema.

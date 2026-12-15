@@ -47,7 +47,7 @@ pub struct Args {
 pub(crate) fn write_ui_openapi(root: &Path) -> anyhow::Result<()> {
     use wamn_routes::HostRouteSet;
 
-    let output = root.join("apps/target/wamn/platform_ui");
+    let output = root.join("packages/target/wamn/platform_ui");
     std::fs::create_dir_all(&output)?;
     for (file, set) in [
         ("app.openapi.json", HostRouteSet::App),
@@ -110,7 +110,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         // Platform guests use the same component build and validation path as packages.
         for (package, image, target) in GUESTS {
             let path =
-                wamn_build::build_guest(&root, &root.join("apps/Cargo.toml"), package, target)
+                wamn_build::build_guest(&root, &root.join("packages/Cargo.toml"), package, target)
                     .await?;
             std::fs::copy(path, components.path().join(format!("{image}.wasm")))?;
         }
@@ -263,7 +263,7 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
         if args.stamp_only {
             Some(inspect(&root, &format!("{artifact_base}:{version}")).await?)
         } else {
-            let packed = platform_ui::pack(&root.join("apps/platform_ui/dist"), &version.parse()?)?;
+            let packed = platform_ui::pack(&root.join("web/platform_ui/dist"), &version.parse()?)?;
             let credentials = docker_credentials(credential_host)?;
             let repository = Repository::with_credentials(
                 &PackageRegistry {

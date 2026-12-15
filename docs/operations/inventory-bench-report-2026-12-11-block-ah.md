@@ -12,7 +12,7 @@ Root deleted cluster `wamn` after run 14 and created it again from the saved set
 
 The install was fresh: platform 0.1.159, org `dkk`, environment `dkk/prod` from the run 14 environment file, and the run 14 inventory release `sha256:39c809eb…`. The database had an 8 GiB request and limit, 100 GiB on `premium-rwo`, and four host pods. Root applied the owner-approved run 14 database parameters by hand. Root then read them back. That change restarted PostgreSQL in place at about 23:31Z, before the run. The database went away during that restart, and the reader exited once with an error at 23:31:15Z. That is the reader restart count of 1 in every sample. Root loaded 500 inventory rows with `inventory-example-data --rows 500`, the same data set as run 14.
 
-The bench config is `apps/wamn_inventory/bench/held-256.yaml`. It uses the `mixed.yaml` mix and break rules, with one 1,200 s burst, 30 s steps and 256 workers from the start. The guard polled every 60 s. A sampler read the slot, the stream and the restart counts every 30 s. (`/var/tmp/wamn-bench/run15/`)
+The bench config is `packages/apps/wamn_inventory/bench/held-256.yaml`. It uses the `mixed.yaml` mix and break rules, with one 1,200 s burst, 30 s steps and 256 workers from the start. The guard polled every 60 s. A sampler read the slot, the stream and the restart counts every 30 s. (`/var/tmp/wamn-bench/run15/`)
 
 ## Results
 

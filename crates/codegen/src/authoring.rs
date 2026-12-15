@@ -8,7 +8,7 @@
 //! [output directory](wamn_build_output::output_root).
 //! The author states none of these generated members. Consumers read that file, while authored
 //! publication facts come from the compiled operation description.
-//! Every package under `apps/` authors `wamn.k`.
+//! Every package under `packages/` authors `wamn.k`.
 //! `compile_authored_manifest` refuses an authored `wamn.json` beside `wamn.k`.
 //! Unpacked artifacts retain their compiled `generated/wamn.json`.
 

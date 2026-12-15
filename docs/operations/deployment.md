@@ -493,7 +493,7 @@ Call an application route through web at `/<project>/<app>/api/<route path>` on 
 Web removes the app mount and the `/api` prefix before it forwards a route declared by the app.
 Find the route paths in `wamn.http.routes` in the application's HTTP WorkloadDaemonSet.
 This key is under `localResources.config` for the `ingress` component.
-The platform fixture declares `/widget/list` in `routes.operations`. [Platform fixture manifest](../../apps/platform_fixture/wamn.k)
+The platform fixture declares `/widget/list` in `routes.operations`. [Platform fixture manifest](../../packages/fixtures/platform_fixture/wamn.k)
 
 After you deploy the platform fixture, call its widget list route without a token. This request returns HTTP 401.
 
@@ -1011,7 +1011,7 @@ Run `wamn env apply --env env.yaml` before deploying the application.
 Use the source directory or set `RELEASE_DIGEST` to the full digest of a published release.
 
 ```bash
-wamn deploy apps/platform_fixture --app platform-fixture --env env.yaml
+wamn deploy packages/fixtures/platform_fixture --app platform-fixture --env env.yaml
 wamn deploy --release "$RELEASE_DIGEST" --app platform-fixture --env env.yaml
 wamn rollback platform-fixture --env env.yaml
 wamn rollback platform-fixture --revision 3 --env env.yaml
@@ -1077,8 +1077,8 @@ Publish the package and save its digest for `wamn schema apply`.
 To use the reset example, set `disposable: true` in the environment file and apply it.
 
 ```bash
-wamn build apps/platform_fixture
-PACKAGE_DIGEST=$(wamn publish apps/target/wamn/platform_fixture)
+wamn build packages/fixtures/platform_fixture
+PACKAGE_DIGEST=$(wamn publish packages/target/wamn/platform_fixture)
 wamn schema diff platform-fixture --env env.yaml
 wamn schema apply platform-fixture --env env.yaml --release "$PACKAGE_DIGEST"
 wamn schema reset --project fixture --env env.yaml
@@ -1344,7 +1344,7 @@ Read each command's current required arguments with `--help`.
 Run this command after building the package and its bases.
 
 ```bash
-wamn publish apps/target/wamn/platform_fixture
+wamn publish packages/target/wamn/platform_fixture
 ```
 
 Set `WAMN_REGISTRY` to the org registry origin. Publication adds `/wamn/packages` and `/wamn/components` to this origin.

@@ -32,10 +32,10 @@ The source package and its declared bases supply the packages to build.
 The loop builds each base before the overlay.
 
 ```bash
-"$CARGO_TARGET_DIR/debug/wamn" build apps/platform_fixture
-"$CARGO_TARGET_DIR/debug/wamn" publish apps/target/wamn/platform_fixture
+"$CARGO_TARGET_DIR/debug/wamn" build packages/fixtures/platform_fixture
+"$CARGO_TARGET_DIR/debug/wamn" publish packages/target/wamn/platform_fixture
 "$CARGO_TARGET_DIR/debug/wamn" schema apply platform-fixture --release <published-digest> --env env.yaml
-"$CARGO_TARGET_DIR/debug/wamn" dev --env env.yaml --overlay-root apps/platform_fixture --watch
+"$CARGO_TARGET_DIR/debug/wamn" dev --env env.yaml --overlay-root packages/fixtures/platform_fixture --watch
 ```
 
 Without `--watch`, the command builds, publishes, and deploys once.
@@ -69,8 +69,8 @@ The selected package coordinate must be unpublished.
 Run the three phases separately:
 
 ```bash
-/usr/bin/time -f 'build %e seconds' "$CARGO_TARGET_DIR/debug/wamn" build apps/platform_fixture
-/usr/bin/time -f 'publication %e seconds' "$CARGO_TARGET_DIR/debug/wamn" publish apps/target/wamn/platform_fixture
+/usr/bin/time -f 'build %e seconds' "$CARGO_TARGET_DIR/debug/wamn" build packages/fixtures/platform_fixture
+/usr/bin/time -f 'publication %e seconds' "$CARGO_TARGET_DIR/debug/wamn" publish packages/target/wamn/platform_fixture
 /usr/bin/time -f 'deployment %e seconds' "$CARGO_TARGET_DIR/debug/wamn" deploy --app platform-fixture --release <published-digest> --env env.yaml
 ```
 

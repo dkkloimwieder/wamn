@@ -27,15 +27,15 @@ const PACKAGE: &str = "wamn_issue_tracker";
 const APP: &str = "wamn-issue-tracker";
 const STORE: &str = "tracker-files";
 const STORE_SECRET: &str = "wamn-object-store";
-const EXAMPLE: &str = include_str!("../../../apps/wamn_issue_tracker/example-data.json");
+const EXAMPLE: &str = include_str!("../../../packages/apps/wamn_issue_tracker/example-data.json");
 const GRAPH_LOCK: &str =
-    include_str!("../../../apps/wamn_issue_tracker/command/issue/open/lock_graph.sql");
+    include_str!("../../../packages/apps/wamn_issue_tracker/command/issue/open/lock_graph.sql");
 /// How long web can take to see the deployed app.
 const INDEX_DEADLINE: Duration = Duration::from_secs(60);
 
 common::journey! {
     async fn tracker_inventory_mvp_reaches_done() -> anyhow::Result<()> {
-        let source = request::fixture(PACKAGE);
+        let source = request::application(PACKAGE);
         let env = deploy_tracker(&source, true).await?;
         let routes = Routes::for_app(&env, APP, env.org.token().await?)?;
         let mount = name::app_mount(&env.triple.project, &APP.parse()?);
@@ -327,7 +327,7 @@ common::journey! {
 
 common::journey! {
     async fn tracker_open_replays_and_reorders_serialize() -> anyhow::Result<()> {
-        let source = request::fixture(PACKAGE);
+        let source = request::application(PACKAGE);
         let env = deploy_tracker(&source, false).await?;
         let routes = Routes::for_app(&env, APP, env.org.token().await?)?;
         let mut database = env.observe().await?;

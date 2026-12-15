@@ -256,7 +256,8 @@ mod tests {
         use std::path::Path;
         use wamn_test_infrastructure::{containers::start_postgres, identity};
 
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_issue_tracker");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/apps/wamn_issue_tracker");
         let path = wamn_build_output::package_manifest_path(&source);
         let manifest = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let package = PackageManifest::from_slice(&manifest)?;

@@ -78,12 +78,7 @@ impl BuiltIntegration {
 /// Returns an error if the build fails or the component fails admission.
 pub async fn build(repository: &Path, code: IntegrationCode) -> anyhow::Result<BuiltIntegration> {
     let repository = repository.canonicalize()?;
-    let guest = repository.join("apps/guests").join(code.as_str());
-    let source = if guest.join("Cargo.toml").is_file() {
-        guest
-    } else {
-        repository.join("integrations").join(code.as_str())
-    };
+    let source = repository.join("packages/integrations").join(code.as_str());
     let root = source
         .canonicalize()
         .with_context(|| format!("find integration {code}"))?;
@@ -137,7 +132,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const FIXTURE_PATH: &str = "integrations/fixture";
+    const FIXTURE_PATH: &str = "packages/integrations/fixture";
 
     fn fixture() -> tempfile::TempDir {
         let checkout = tempfile::tempdir().unwrap();

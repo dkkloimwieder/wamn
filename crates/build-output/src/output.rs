@@ -3,9 +3,11 @@
 use anyhow::{Context as _, Result, ensure};
 use std::path::{Path, PathBuf};
 
-/// The directory below a package's parent that holds one build output
-/// directory per package: `apps/target/wamn` for an application.
+/// Each package has a directory under `packages/target/wamn` in the workspace.
 const BUILD_OUTPUT: &str = "target/wamn";
+
+/// Directories that contain authored packages in the workspace.
+pub const PACKAGE_DIRECTORIES: [&str; 3] = ["apps", "fixtures", "integrations"];
 
 /// The directory that holds the build output of the package at `package_root`.
 ///
@@ -42,7 +44,8 @@ pub fn output_root(package_root: &Path) -> PathBuf {
     }
 }
 
-/// The workspace that contains an application package.
+/// Find the nearest Cargo workspace above the package.
+/// If no ancestor declares a workspace, use the package's parent.
 pub fn package_workspace(package_root: &Path) -> PathBuf {
     if package_root.file_name().is_none() {
         if let Ok(canonical) = package_root.canonicalize()
@@ -52,7 +55,19 @@ pub fn package_workspace(package_root: &Path) -> PathBuf {
         }
         return package_root.join("..");
     }
-    package_root.parent().unwrap_or(Path::new("")).to_owned()
+    let parent = package_root.parent().unwrap_or(Path::new(""));
+    parent
+        .ancestors()
+        .find(|directory| {
+            std::fs::read_to_string(directory.join("Cargo.toml"))
+                .ok()
+                .and_then(|manifest| manifest.parse::<toml::Table>().ok())
+                .is_some_and(|manifest| {
+                    manifest.get("workspace").is_some_and(toml::Value::is_table)
+                })
+        })
+        .unwrap_or(parent)
+        .to_owned()
 }
 
 /// Whether `directory` lies directly below a `target/wamn` directory.
@@ -104,6 +119,12 @@ pub fn source_root(output: &Path) -> Result<PathBuf> {
         .and_then(|name| name.to_str())
         .with_context(|| format!("{} has no UTF-8 package name", output.display()))?
         .parse::<wamn_package::PackageName>()?;
+    for group in PACKAGE_DIRECTORIES {
+        let source = workspace.join(group).join(package.as_str());
+        if crate::is_authored(&source) {
+            return Ok(source);
+        }
+    }
     Ok(workspace.join(package.as_str()))
 }
 
@@ -114,15 +135,28 @@ mod tests {
     use super::output_root;
 
     #[test]
-    fn a_package_writes_beside_its_parent_and_an_output_directory_is_its_own() {
+    fn nested_package_uses_the_nearest_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("packages");
+        let package = workspace.join("apps/example");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join(crate::AUTHORED_MANIFEST), "").unwrap();
+        for root in [directory.path(), &workspace] {
+            std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        }
+        let output = workspace.join("target/wamn/example");
+        assert_eq!(output_root(&package), output);
+        assert_eq!(super::source_root(&output).unwrap(), package);
+    }
+
+    #[test]
+    fn standalone_packages_use_the_parent_and_outputs_are_their_own() {
         assert_eq!(
-            output_root(Path::new("/repository/apps/wamn_wms")),
-            Path::new("/repository/apps/target/wamn/wamn_wms")
+            output_root(Path::new("/repository/example")),
+            Path::new("/repository/target/wamn/example")
         );
-        assert_eq!(
-            output_root(Path::new("/repository/apps/target/wamn/wamn_wms")),
-            Path::new("/repository/apps/target/wamn/wamn_wms")
-        );
+        let output = Path::new("/repository/packages/target/wamn/example");
+        assert_eq!(output_root(output), output);
     }
 
     #[test]

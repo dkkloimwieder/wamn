@@ -15,38 +15,45 @@ use wamn_test_infrastructure::database::observer;
 use crate::manifest_authoring_tests::tracker_output;
 
 const LOCK: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/command/issue/open/lock_graph.sql");
-const OPEN: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/command/issue/open/insert_issue.sql");
-const ANCESTORS: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/query/issue/ancestors/ancestors.sql");
+    include_str!("../../../../packages/apps/wamn_issue_tracker/command/issue/open/lock_graph.sql");
+const OPEN: &str = include_str!(
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/open/insert_issue.sql"
+);
+const ANCESTORS: &str = include_str!(
+    "../../../../packages/apps/wamn_issue_tracker/query/issue/ancestors/ancestors.sql"
+);
 const EDIT: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/command/issue/edit/edit_issue.sql");
+    include_str!("../../../../packages/apps/wamn_issue_tracker/command/issue/edit/edit_issue.sql");
 const CHANGE_STATUS: &str = include_str!(
-    "../../../../apps/wamn_issue_tracker/command/issue/status_change/change_status.sql"
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/status_change/change_status.sql"
 );
 const ADD_DEPENDENCY: &str = include_str!(
-    "../../../../apps/wamn_issue_tracker/command/issue/add_dependency/insert_dependency.sql"
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/add_dependency/insert_dependency.sql"
 );
-const LINK_DOCUMENT: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/command/issue/link_document/insert_link.sql");
+const LINK_DOCUMENT: &str = include_str!(
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/link_document/insert_link.sql"
+);
 const UNLINK_DOCUMENT: &str = include_str!(
-    "../../../../apps/wamn_issue_tracker/command/issue/unlink_document/delete_link.sql"
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/unlink_document/delete_link.sql"
 );
-const ISSUE_DOCUMENTS: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/query/issue/documents/documents.sql");
+const ISSUE_DOCUMENTS: &str = include_str!(
+    "../../../../packages/apps/wamn_issue_tracker/query/issue/documents/documents.sql"
+);
 const DOCUMENT_ISSUES: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/query/document/issues/issues.sql");
-const REORDER: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/command/issue/reorder/move_issue.sql");
-const LIST: &str = include_str!("../../../../apps/wamn_issue_tracker/query/issue/list/list.sql");
-const VALIDATE_CURSOR: &str =
-    include_str!("../../../../apps/wamn_issue_tracker/query/issue/list/validate_cursor.sql");
+    include_str!("../../../../packages/apps/wamn_issue_tracker/query/document/issues/issues.sql");
+const REORDER: &str = include_str!(
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/reorder/move_issue.sql"
+);
+const LIST: &str =
+    include_str!("../../../../packages/apps/wamn_issue_tracker/query/issue/list/list.sql");
+const VALIDATE_CURSOR: &str = include_str!(
+    "../../../../packages/apps/wamn_issue_tracker/query/issue/list/validate_cursor.sql"
+);
 const BLOCKER_SUMMARY: &str = include_str!(
-    "../../../../apps/wamn_issue_tracker/query/issue/blocker_summary/blocker_summary.sql"
+    "../../../../packages/apps/wamn_issue_tracker/query/issue/blocker_summary/blocker_summary.sql"
 );
 const REMOVE_DEPENDENCY: &str = include_str!(
-    "../../../../apps/wamn_issue_tracker/command/issue/remove_dependency/delete_dependency.sql"
+    "../../../../packages/apps/wamn_issue_tracker/command/issue/remove_dependency/delete_dependency.sql"
 );
 
 fn read_output(path: &Path, file: &str) -> anyhow::Result<String> {

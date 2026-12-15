@@ -15,12 +15,17 @@ const PLATFORM_FIXTURE: &str = "platform_fixture";
 const INVENTORY_PREVIOUS_REVISION: &str = "7fbd4dcd5";
 const INVENTORY_EXPORT_DIGEST: &str = ".source-digest";
 
-/// The application roots: each directory under `apps/` with a `wamn.k`.
+/// Find packages with a `wamn.k` in the guest workspace.
 pub(super) fn apps(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut apps = std::fs::read_dir(root.join("apps"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    apps.retain(|path| path.join("wamn.k").is_file());
+    let mut apps = Vec::new();
+    for group in wamn_build_output::PACKAGE_DIRECTORIES {
+        for entry in fs::read_dir(root.join("packages").join(group))? {
+            let path = entry?.path();
+            if wamn_build_output::is_authored(&path) {
+                apps.push(path);
+            }
+        }
+    }
     apps.sort_unstable();
     Ok(apps)
 }
@@ -75,7 +80,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         built.insert(id);
     }
 
-    let fixture = root.join("apps").join(PLATFORM_FIXTURE);
+    let fixture = root.join("packages/fixtures").join(PLATFORM_FIXTURE);
     let patch = fixture_version
         .patch
         .checked_add(1)
@@ -190,7 +195,11 @@ pub(super) async fn run(root: &Path) -> Result<()> {
                         add_fixture_model(staged, &fixtures)?;
                     } else {
                         // Keep the history that the previous build generated for entry.
-                        let history = root.join(single).join(PLATFORM_FIXTURE).join("history");
+                        let history = root
+                            .join(single)
+                            .join("fixtures")
+                            .join(PLATFORM_FIXTURE)
+                            .join("history");
                         for file in fs::read_dir(history)? {
                             let file = file?;
                             fs::copy(file.path(), staged.join("history").join(file.file_name()))?;
@@ -210,7 +219,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     }
     let workflow = wamn_build::build_guest(
         root,
-        &root.join("apps/Cargo.toml"),
+        &root.join("packages/Cargo.toml"),
         "workflow-service",
         GuestTarget::WasiP3,
     )
@@ -428,8 +437,8 @@ async fn fixture_variant(
 
     edit(&staged)?;
 
-    let apps = root.join("apps");
-    let mut manifest: toml::Table = fs::read_to_string(apps.join("Cargo.toml"))?.parse()?;
+    let packages = root.join("packages");
+    let mut manifest: toml::Table = fs::read_to_string(packages.join("Cargo.toml"))?.parse()?;
     let component: toml::Table =
         fs::read_to_string(staged.join("component/Cargo.toml"))?.parse()?;
     let settings = manifest
@@ -439,7 +448,7 @@ async fn fixture_variant(
     settings.insert(
         "members".to_owned(),
         toml::Value::Array(vec![toml::Value::String(format!(
-            "{PLATFORM_FIXTURE}/component"
+            "fixtures/{PLATFORM_FIXTURE}/component"
         ))]),
     );
     for section in ["dependencies", "package"] {
@@ -460,16 +469,17 @@ async fn fixture_variant(
         .get_mut("dependencies")
         .and_then(|dependencies| dependencies.get_mut("wamn-guest"))
         .context("read platform fixture guest dependency")?["path"] =
-        toml::Value::String("../apps/crates/guest".to_owned());
+        toml::Value::String("../packages/crates/guest".to_owned());
     fs::write(workspace.join("Cargo.toml"), toml::to_string(&manifest)?)?;
-    fs::copy(apps.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
+    fs::copy(packages.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
 
-    let variant = workspace.join(PLATFORM_FIXTURE);
+    fs::create_dir_all(workspace.join("fixtures"))?;
+    let variant = workspace.join("fixtures").join(PLATFORM_FIXTURE);
     if variant.is_dir() {
         fs::remove_dir_all(&variant)?;
     }
     fs::rename(&staged, &variant)?;
-    // Prune the apps lock file to the single fixture before the locked build.
+    // Prune the packages lock file to the single fixture before the locked build.
     let status = Command::new("cargo")
         .current_dir(workspace)
         .args(["metadata", "--offline", "--format-version", "1"])

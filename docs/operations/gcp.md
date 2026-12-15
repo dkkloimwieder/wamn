@@ -1848,7 +1848,7 @@ Sign in with your own user just before the run, so that the session is new.
 export WAMN_CONTROL_URL=https://mgmt.dkk.wamn.dev
 wamn login --url "$WAMN_CONTROL_URL"
 cargo xtask inventory-bench --app-url https://dkk.wamn.dev/inventory/wamn-inventory/api \
-  --config apps/wamn_inventory/bench/default.yaml --out /var/tmp/inventory-bench \
+  --config packages/apps/wamn_inventory/bench/default.yaml --out /var/tmp/inventory-bench \
   --protocol h2 --stream-limit 100
 ```
 
@@ -2033,7 +2033,7 @@ After the resize, the pod requested 500m and 1Gi with a memory limit of 1Gi. The
 
 #### Run 2 of 2026-12-08, database at 500m and 1Gi
 
-The run used `apps/wamn_inventory/bench/long.yaml` and commit 9f93cc7c2. It ran from 2026-12-08T17:41:39Z to 18:02:42Z.
+The run used `packages/apps/wamn_inventory/bench/long.yaml` and commit 9f93cc7c2. It ran from 2026-12-08T17:41:39Z to 18:02:42Z.
 The edge accepted HTTP/2, and it sent `MAX_CONCURRENT_STREAMS: 100`.
 
 | Burst | Window (UTC) | Break | Rule | Workers held |

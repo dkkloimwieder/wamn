@@ -2,11 +2,6 @@
 # .gitignore lists.
 /*
 !/web/
-!/apps/
-/apps/*
-/apps/*/*
-!/apps/platform_ui/
-!/apps/platform_ui/**
 /web/wfe/
 **/*.md
 **/dist/

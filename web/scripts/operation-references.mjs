@@ -5,14 +5,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const application = process.argv[2];
 if (!application || /[\\/]/.test(application) || application === "." || application === "..") {
-  throw new Error("Pass one application folder name under apps, without path separators or dot segments.");
+  throw new Error("Pass one application folder name under packages/apps, without path separators or dot segments.");
 }
 const word = application.split(/[^a-z0-9]+/i).filter(Boolean).at(-1) ?? "";
 const derivedNamespace = /^[a-z]/i.test(word) ? word[0].toUpperCase() + word.slice(1) : `App${word}`;
 const namespace = derivedNamespace.toLowerCase() === "host" ? "AppHost" : derivedNamespace;
 
-const apps = fileURLToPath(new URL("../../apps/", import.meta.url));
-const client = join(apps, application, "web");
+const packages = fileURLToPath(new URL("../../packages/", import.meta.url));
+const client = join(packages, "apps", application, "web");
 // The generator uses the working directory to find configuration and dependencies.
 try {
   process.chdir(client);
@@ -23,7 +23,7 @@ try {
   throw error;
 }
 
-const build = join(apps, "target", "wamn");
+const build = join(packages, "target", "wamn");
 const read = (name) => {
   const path = join(build, name);
   try {

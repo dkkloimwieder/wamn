@@ -1,0 +1,19 @@
+[package]
+workspace = "../../.."
+name = "wamn-integration"
+version.workspace = true
+edition.workspace = true
+description = "Shared integration state operations"
+license = "Apache-2.0"
+
+[dependencies]
+wamn-guest.workspace = true
+wit-bindgen = { workspace = true }
+
+[lib]
+crate-type = ["cdylib"]
+test = true
+bench = false
+
+[lints]
+workspace = true

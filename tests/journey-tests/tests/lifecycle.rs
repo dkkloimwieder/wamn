@@ -48,7 +48,7 @@ common::journey! {
     "requires: cluster, bin:helm, env:WAMN_CAPTURE_DISABLED_SOURCE",
     async fn deploying_the_first_and_removing_the_last_table_preserves_capture() -> anyhow::Result<()> {
         let empty = rollback_source("WAMN_CAPTURE_DISABLED_SOURCE")?;
-        let single = empty.parent().context("capture fixture workspace")?.with_file_name(".capture-single").join(FIXTURE_PACKAGE);
+        let single = wamn_build_output::package_workspace(&empty).with_file_name(".capture-single").join("fixtures").join(FIXTURE_PACKAGE);
         let env = Org::create().await?.apply(FIXTURE).await?;
         let original = common::capture::mark(&env).await?;
         let published_tables = async || -> anyhow::Result<Vec<(String, String)>> {

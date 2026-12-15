@@ -13,7 +13,7 @@ use wamn_schema::ir::{
 
 /// The fixture's authored SQL, as the fixture application holds it.
 ///
-/// The generator crate states no SQL of its own: `apps/platform_fixture` is
+/// The generator crate states no SQL of its own: `packages/fixtures/platform_fixture` is
 /// the one place the fixture's query and command files live, and
 /// `wamn-fixture-package` reads them.
 pub(crate) fn authored_sql() -> Vec<(String, Vec<u8>)> {
@@ -463,8 +463,8 @@ pub(crate) fn catalog_with_unread_table() -> CatalogIr {
 
 /// The fixture manifest, as the fixture application authors it.
 ///
-/// `apps/platform_fixture/wamn.k` is the one authority, compiled to
-/// `apps/target/wamn/platform_fixture/wamn.json`. A test that needs
+/// `packages/fixtures/platform_fixture/wamn.k` is the one authority, compiled to
+/// `packages/target/wamn/platform_fixture/wamn.json`. A test that needs
 /// a different shape changes this value on its own copy.
 ///
 /// # Panics

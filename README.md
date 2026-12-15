@@ -10,17 +10,17 @@ Start with the [documentation index](docs/README.md) or the [architecture overvi
 
 | Path | Owner |
 | --- | --- |
-| [apps/edge_device](apps/edge_device/README.md) | The application that processes each device frame on the edge without SQL |
-| [apps/netsuite](apps/netsuite/README.md) | NetSuite component with record, SuiteQL, RESTlet, and sync operations |
-| [apps/platform_ui](apps/platform_ui/README.md) | The Solid 2 org console |
-| [apps/platform_fixture](apps/platform_fixture/) | The application that platform tests use in place of a real one |
-| [apps/platform_fixture_overlay](apps/platform_fixture_overlay/) | The minimal overlay above the platform fixture |
-| [apps/rest_connector](apps/rest_connector/README.md) | Scheduled REST integration and consumer event workflow |
-| [apps/rest_consumer_fixture](apps/rest_consumer_fixture/README.md) | Domain items consumed from the REST integration |
-| [apps/wamn_integration](apps/wamn_integration/README.md) | Shared integration state application |
-| [apps/wamn_inventory](apps/wamn_inventory/) | Inventory application schema and component |
-| [apps/wamn_issue_tracker](apps/wamn_issue_tracker/) | Issue tracker schema and component |
-| [guests](apps/guests/) | Platform components in the guest workspace |
+| [packages/fixtures/edge_device](packages/fixtures/edge_device/README.md) | The application that processes each device frame on the edge without SQL |
+| [packages/integrations/netsuite](packages/integrations/netsuite/README.md) | NetSuite component with record, SuiteQL, RESTlet, and sync operations |
+| [web/platform_ui](web/platform_ui/README.md) | The Solid 2 org console |
+| [packages/fixtures/platform_fixture](packages/fixtures/platform_fixture/) | The application that platform tests use in place of a real one |
+| [packages/fixtures/platform_fixture_overlay](packages/fixtures/platform_fixture_overlay/) | The minimal overlay above the platform fixture |
+| [packages/integrations/rest_connector](packages/integrations/rest_connector/README.md) | Scheduled REST integration and consumer event workflow |
+| [packages/fixtures/rest_consumer_fixture](packages/fixtures/rest_consumer_fixture/README.md) | Domain items consumed from the REST integration |
+| [packages/integrations/wamn_integration](packages/integrations/wamn_integration/README.md) | Shared integration state application |
+| [packages/apps/wamn_inventory](packages/apps/wamn_inventory/) | Inventory application schema and component |
+| [packages/apps/wamn_issue_tracker](packages/apps/wamn_issue_tracker/) | Issue tracker schema and component |
+| [guests](packages/guests/) | Platform components in the guest workspace |
 | [services](services/) | Deployable native processes, including the combined HTTP and queue host, and their service tests |
 | [crates](crates/) | Libraries with one directory per concern |
 | [crates/schema](crates/schema/) | Normalized catalog records |

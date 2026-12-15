@@ -34,7 +34,7 @@ const FUTURE: &str = "2999-01-02T03:04:05Z";
 
 common::journey! {
     async fn inventory_open_posts_atomically_and_reads_text_ids() -> anyhow::Result<()> {
-        let source = request::fixture(PACKAGE);
+        let source = request::application(PACKAGE);
         let mut fresh = App::prepare_without_grant_cache(&source, APP).await.context("install current inventory in an empty environment")?;
         let actor = fresh.caller().to_string();
         exercise_inventory(&mut fresh, &source, &actor, &InventoryRecords::default()).await?;

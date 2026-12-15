@@ -45,10 +45,17 @@ pub async fn until_with_interval<T>(
     }
 }
 
+/// The source path of an example application.
+pub fn application(package: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/apps")
+        .join(package)
+}
+
 /// The path of a fixture application's source package.
 pub fn fixture(package: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../apps")
+        .join("../../packages/fixtures")
         .join(package)
 }
 

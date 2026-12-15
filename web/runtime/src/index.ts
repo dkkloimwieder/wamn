@@ -1,4 +1,4 @@
-/** The browser runtime for the platform UI. `apps/platform_ui/src/host-client.ts` calls host operations through it. */
+/** The browser runtime for the platform UI. `web/platform_ui/src/host-client.ts` calls host operations through it. */
 
 export {
   callOperation,

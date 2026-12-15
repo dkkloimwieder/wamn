@@ -1,7 +1,7 @@
 # Naming
 
 A package is the unit of ownership, versioning, and compatibility.
-Its source identifier determines its application home, `apps/<exact-package-id>/`.
+Its source identifier determines its application home, `packages/apps/<exact-package-id>/`.
 Package and model names have no singular naming rule.
 Module and domain names organize implementation inside that package.
 They do not create separate package versions or authority.
@@ -16,7 +16,7 @@ Package names use `[a-z][a-z0-9]*(_[a-z0-9]+)*` and exclude the [reserved packag
 WIT operation exports replace them with hyphens.
 
 Application names use the [registry coordinate syntax](#environment-names).
-The package directory uses the package name. For example, deploy `apps/platform_fixture` as `platform-fixture`.
+The package directory uses the package name. For example, deploy `packages/fixtures/platform_fixture` as `platform-fixture`.
 
 Captured database events name their package in the `package_id` JSON field.
 Run records and trace fields also keep their published wire spelling.

@@ -86,7 +86,7 @@ Both sequences have increment 1 and cache 1 (F, `pg_sequences`). The first `next
 
 | Time | Step | Result |
 |---|---|---|
-| 01:08 | Version 0.3.0 in `apps/wamn_inventory/wamn.k`, describe evidence refreshed | Commit `ef82bac12` on main, pushed (F) |
+| 01:08 | Version 0.3.0 in `packages/apps/wamn_inventory/wamn.k`, describe evidence refreshed | Commit `ef82bac12` on main, pushed (F) |
 | 01:08 | `wamn build` and `wamn publish` from main `ef82bac12` | Package `wamn_inventory 0.3.0`, release `sha256:68f59b96bad8dd731d4bd3db0a98e7d3b559f96dd973605060098cf3e0b39724` (F, `gke/inv-digest.txt`) |
 | 01:09:05 to 01:09:25 | `wamn deploy` to dkk/prod with the env file from `env.document` | Exit 0 after 19.7 s, Job `op-e3b82b07-…` succeeded (F, `gke/inv-deploy.txt`) |
 | 01:09:25 | Checks | Health 204, `inventory.current` 200 with 100 rows, client index 200 (`<title>Inventory</title>`), `config.json` 200 (F) |
@@ -249,7 +249,7 @@ The held step ranges include the drain step after the break (F).
 
 ### The number statement at every worker count
 
-The third guest statement of every write is `SELECT platform.bump_counter($1::text::uuid, $2, $3)` (F, `apps/crates/guest/src/postgres_statements/numbering.rs::counter_value`). Host span `wamn.postgres` in ms (F, `otel/r3/number.out`, run 2 from `otel/spans2.db`, the 8-client run from `otel/r3c8/stage8.out`):
+The third guest statement of every write is `SELECT platform.bump_counter($1::text::uuid, $2, $3)` (F, `packages/crates/guest/src/postgres_statements/numbering.rs::counter_value`). Host span `wamn.postgres` in ms (F, `otel/r3/number.out`, run 2 from `otel/spans2.db`, the 8-client run from `otel/r3c8/stage8.out`):
 
 | Workers | Run 2 count | Run 2 p50 | Run 2 mean | Run 2 p95 | Run 3 count | Run 3 p50 | Run 3 mean | Run 3 p95 | 8 clients count | 8 clients p50 | 8 clients mean | 8 clients p95 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -266,7 +266,7 @@ The third guest statement of every write is `SELECT platform.bump_counter($1::te
 
 On the server, `platform.bump_counter` ran 72854 times (F, `run3/statements.tsv`). Each call took 0.081 ms planning and 0.908 ms execution, as a run mean (F). Its nested sequence lookup took 0.54 ms (F). The number statement is no longer a queue: at 16 workers its p50 fell from 91.8 ms to 4.2 ms (F).
 
-`inv_trx.number` has the constraint `inv_trx_number_key UNIQUE` (F, `apps/wamn_inventory/migrations/0001_initial.sql:245`). The run committed 72854 writes that each took a new number, with no refusal and no error (F, `run3/report.json`, `run3/statements.tsv`). So no new number repeated an old one or another new one (I, from the constraint). The bench's first posting at 01:14:32Z was the first new number after the move, so no posting by hand was made (F).
+`inv_trx.number` has the constraint `inv_trx_number_key UNIQUE` (F, `packages/apps/wamn_inventory/migrations/0001_initial.sql:245`). The run committed 72854 writes that each took a new number, with no refusal and no error (F, `run3/report.json`, `run3/statements.tsv`). So no new number repeated an old one or another new one (I, from the constraint). The bench's first posting at 01:14:32Z was the first new number after the move, so no posting by hand was made (F).
 
 ## Run 3 with 8 clients
 
@@ -387,7 +387,7 @@ If the grants cache misses, the grants read adds trips (lane "grants cache"). At
 | 8 | `wamn.postgres.clear_statement_cache` | SQLx `clear_cached_statements`, protocol Close messages that `pg_stat_statements` does not count | 1 | 1 |
 | | Total | | 7 | 16 |
 
-The four guest statements of a write are, in order: `plan.sql` of the operation, the number sequence lookup, `platform.bump_counter`, and `post.sql` (F, `apps/crates/guest/src/postgres_statements/numbering.rs`, `apps/wamn_inventory/command/inventory/*/`).
+The four guest statements of a write are, in order: `plan.sql` of the operation, the number sequence lookup, `platform.bump_counter`, and `post.sql` (F, `packages/crates/guest/src/postgres_statements/numbering.rs`, `packages/apps/wamn_inventory/command/inventory/*/`).
 The read has one guest statement, `current.sql` (F).
 
 - At 1 worker, a trip with little server work took 0.5 to 0.8 ms on the host (F, host means, run 3). Examples: `clear_statement_cache` 0.55 ms, `check_transaction_identity` 0.65 to 0.80 ms. This is the network and driver cost of one trip inside the cluster (I).
@@ -840,7 +840,7 @@ Run 3 with 8 clients (F, `otel/r3/waits8.out`):
 ## Section 2: plans and times without the host
 
 Source: `s2-run.sh` in the inventory database pod of dkk/prod on 2026-12-08 at 14:40Z, before run 3 (F, `s2/times.tsv`, `s2/plans-*.txt`, `s2/base-trip.tsv`).
-The statements are `apps/wamn_inventory/query/inventory/current/current.sql` and `apps/wamn_inventory/command/inventory/move/plan.sql`. Each ran 10 times with `force_custom_plan`. Then each ran 10 times as a plain prepared statement under the default `plan_cache_mode` of `auto`. Every move ran in a transaction that was rolled back.
+The statements are `packages/apps/wamn_inventory/query/inventory/current/current.sql` and `packages/apps/wamn_inventory/command/inventory/move/plan.sql`. Each ran 10 times with `force_custom_plan`. Then each ran 10 times as a plain prepared statement under the default `plan_cache_mode` of `auto`. Every move ran in a transaction that was rolled back.
 The read by id used the first inventory id. The move used one line from the first open row to another active place in the same facility. The values went into psql variables, and the plans show them as `<value>`.
 
 Settings: PostgreSQL 18.7, `shared_buffers` 128MB, `work_mem` 4MB, `jit` on, `plan_cache_mode` auto, both collapse limits 8, `synchronous_commit` on, `random_page_cost` 4 (F).
@@ -1483,7 +1483,7 @@ Lane C, file::symbol (F, commit `284987a6f`):
 
 - `xtask/src/inventory_bench/config.rs::parse`: two distinct positive decimals in `adjust.targets`.
 - `xtask/src/inventory_bench/stock.rs::next_action`, `apply_value`: the bench adjusts between the two targets.
-- `xtask/src/inventory_bench/mod.rs::run`, `apps/wamn_inventory/bench/default.yaml`, `long.yaml`, `apps/wamn_inventory/README.md`.
+- `xtask/src/inventory_bench/mod.rs::run`, `packages/apps/wamn_inventory/bench/default.yaml`, `long.yaml`, `packages/apps/wamn_inventory/README.md`.
 
 Grant cache, file::symbol (F, commit `62e843112`):
 

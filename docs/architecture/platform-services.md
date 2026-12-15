@@ -157,7 +157,7 @@ The node checks the invocation deadline around each request and returns `cancell
 Absolute next links return a terminal error because the guest does not see the binding's origin.
 A 429 returns `rate-limited` with numeric `Retry-After` seconds converted to milliseconds.
 HTTP 408 and 5xx responses return `retryable`. Other 4xx responses return `terminal`.
-The [REST connector](../../apps/rest_connector/README.md) carries the schedule due time and maps items with JSONata.
+The [REST connector](../../packages/integrations/rest_connector/README.md) carries the schedule due time and maps items with JSONata.
 It calls the registered command of the separate consumer application, then advances its checkpoint after success.
 
 The integration selects its authentication scheme with `auth_type`.

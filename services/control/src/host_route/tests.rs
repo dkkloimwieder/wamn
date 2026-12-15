@@ -427,7 +427,7 @@ async fn generated_org_client_live() -> anyhow::Result<()> {
         control_sessions(&mut admin, &mut issuer, identity_issuer, &org, &[boss, cat]).await?;
     let (address, _server) =
         serve_control_http(database.into(), org, identity_issuer, authenticator).await?;
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_ui");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/platform_ui");
     let status = tokio::task::spawn_blocking(move || {
         Command::new("pnpm")
             .current_dir(directory)
