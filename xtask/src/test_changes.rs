@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MANIFESTS: [&str; 2] = ["Cargo.toml", "apps/Cargo.toml"];
+const MANIFESTS: [&str; 2] = ["Cargo.toml", "packages/Cargo.toml"];
 
 pub(super) fn run(root: &Path, base: &str) -> Result<()> {
     let paths = changed_paths(root, base)?;
@@ -78,7 +78,7 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
     }
     add_dependents(root, &workspaces, &mut selected)?;
     // The edge digest test reads the prepared guest outside Cargo's dependency graph.
-    let device = root.join("apps/edge_device/component/Cargo.toml");
+    let device = root.join("packages/fixtures/edge_device/component/Cargo.toml");
     if selected.contains_key(device.as_path()) {
         let edge = members
             .iter()

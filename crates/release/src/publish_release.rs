@@ -407,7 +407,8 @@ mod tests {
 
     #[test]
     fn built_tracker_routes_pass_attachment_planning() -> anyhow::Result<()> {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_issue_tracker");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/apps/wamn_issue_tracker");
         let path = wamn_build_output::package_manifest_path(&source);
         let bytes = std::fs::read(&path)
             .with_context(|| format!("read the built tracker manifest {}", path.display()))?;

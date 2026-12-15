@@ -87,9 +87,9 @@ The native runtime refuses absent membership at the existing guest error boundar
 `wamn.k` declares application choices that another source cannot determine exactly.
 The generator supplies fixed protocol rules and rejects authored fields for them.
 
-Every package under `apps/` declares its manifest in `wamn.k`, a KCL file.
+Every package under `packages/` declares its manifest in `wamn.k`, a KCL file.
 `wamn build` refuses an authored `wamn.json` beside `wamn.k`.
-Test fixtures outside `apps/` keep a hand-written `wamn.json`.
+Test fixtures outside `packages/` keep a hand-written `wamn.json`.
 `wamn build` compiles `wamn.k` to `wamn.json` in the package build output. All readers use this file.
 The author states a fact once, in the place that owns it.
 The schema module and generator fill authoring defaults. The generator adds each member that the table below marks as derived.
@@ -191,7 +191,7 @@ A text-key model declares `min_lengths` with `id` of at least 1, and its migrati
 
 Offline creates with integer keys replay by the write log’s `request_id`, not by `id`, and the client learns the id from the reply.
 
-Generation writes these files for each package. A path below is a logical path: the file lies at the same path, without `generated/`, in the package's build output `apps/target/wamn/<package>`, which Git does not hold.
+Generation writes these files for each package. A path below is a logical path: the file lies at the same path, without `generated/`, in the package's build output `packages/target/wamn/<package>`, which Git does not hold.
 
 1. `generated/data/<model>.rs` holds one data function for each operation of the model. The function parses the scalars, calls the generated accessor, and returns the one generated refusal type.
 2. `wamn-guest::data_access::error` owns the shared refusal type and statement error translation. Each export translates it into its WIT error.
@@ -683,7 +683,7 @@ Two packages of one application can declare one sequence name only with one defa
 If the patterns differ, env apply refuses before it writes anything, and the refusal names the application, the sequence, and the two packages.
 The `apps` map of `env.yaml` decides which packages form one application.
 The test reads only the package declarations, so a row with an edited pattern does not refuse.
-`wamn dev --env env.yaml --overlay-root apps/platform_fixture` deploys through the same control routes.
+`wamn dev --env env.yaml --overlay-root packages/fixtures/platform_fixture` deploys through the same control routes.
 Environment apply creates the number sequence rows.
 
 ### Setting a counter
@@ -999,10 +999,10 @@ They also delete expired claims with an unknown outcome.
 
 ### Integration state
 
-The [integration base](../../apps/wamn_integration/README.md) owns `setting` and `log` in the `wamn_integration` schema.
+The [integration base](../../packages/integrations/wamn_integration/README.md) owns `setting` and `log` in the `wamn_integration` schema.
 Its private operations own their SQL and generated application grants.
 An integration composes those operations and keeps domain records in the consumer application.
-The [REST connector](../../apps/rest_connector/README.md) calls the consumer's registered `item.record` command through a pinned workflow dependency.
+The [REST connector](../../packages/integrations/rest_connector/README.md) calls the consumer's registered `item.record` command through a pinned workflow dependency.
 
 Its schedule uses the application principal and requires the consumer command permission.
 Its event workflow reads consumer item inserts and records each delivered item in the base log.

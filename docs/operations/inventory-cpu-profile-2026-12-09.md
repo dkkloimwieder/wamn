@@ -332,5 +332,5 @@ TLS is on locally, as on GKE. The addition asks for a TLS-off table only for a l
 ## Cleanup
 
 At 04:55:46Z I deleted the kind cluster `wamn-local` and the target folder `/home/kaalin/.cache/wamn-target/cpu-profile` (F, `cleanup.txt`).
-I also removed the scratch test target, the build output under `target/` and `apps/target/` of the cpu-profile worktree, and the private folders (F).
+I also removed the scratch test target, the build output under `target/` and `packages/target/` of the cpu-profile worktree, and the private folders (F).
 The private folders held the token, the kubeconfig files and the observer password (F). The run folder stays (F).

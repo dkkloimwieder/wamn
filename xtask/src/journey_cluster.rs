@@ -59,7 +59,9 @@ pub struct Args {
 async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
     const PACKAGE: &str = "wamn_issue_tracker";
     let package: Value = serde_json::from_slice(&std::fs::read(
-        root.join("apps").join(PACKAGE).join("web/package.json"),
+        root.join("packages/apps")
+            .join(PACKAGE)
+            .join("web/package.json"),
     )?)?;
     let version = package["version"]
         .as_str()

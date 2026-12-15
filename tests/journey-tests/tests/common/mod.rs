@@ -47,7 +47,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{Instant, timeout, timeout_at};
-use wamn_build_output::COMPILED_MANIFEST_NAME;
+use wamn_build_output::package_manifest_path;
 use wamn_http_client::{HttpResponse, Protocols, Schemes};
 use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::wire::{
@@ -473,19 +473,7 @@ impl App {
 }
 
 pub(super) fn compiled_manifest(source: &Path) -> anyhow::Result<Vec<u8>> {
-    let package = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("fixture directory name")?;
-    // `wamn deploy` builds the package into `<workspace>/target/wamn/<package>`.
-    Ok(std::fs::read(
-        source
-            .parent()
-            .context("fixture workspace")?
-            .join("target/wamn")
-            .join(package)
-            .join(COMPILED_MANIFEST_NAME),
-    )?)
+    Ok(std::fs::read(package_manifest_path(source))?)
 }
 
 /// Read the fixture package identity once and use it to resolve local operation tokens.

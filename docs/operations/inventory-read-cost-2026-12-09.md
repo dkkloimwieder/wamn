@@ -89,7 +89,7 @@ Time of every trigger of `post.sql` by name, ms per statement (F):
 | Foreign key checks | `inv.inv_trx` | 3 | 0.124 | 0.135 | 0.189 |
 | Foreign key checks | `inv.inventory` | 1 | 0.185 | 0 | 0.107 |
 
-- `wamn_record_history_log` writes one row to `inv.inventory_history` (F, `apps/wamn_inventory/history/0004_record_history.sql:275`). Its insert takes 0.16 ms in the statement statistics (F).
+- `wamn_record_history_log` writes one row to `inv.inventory_history` (F, `packages/apps/wamn_inventory/history/0004_record_history.sql:275`). Its insert takes 0.16 ms in the statement statistics (F).
 - A line insert checks 15 foreign keys (F). PostgreSQL names these triggers `RI_ConstraintTrigger_…` (F).
 - `platform.next_number` uses a PostgreSQL sequence for `inv_trx` and fires no trigger (F, source).
 - The `plan.sql` statements have no trigger (F).
@@ -167,8 +167,8 @@ Time that no span covers, over 0.5 ms (F for the time, F for the code from sourc
 
 | Where | ms | Code that runs there |
 |---|---|---|
-| Inside `GET`, outside `wamn.operation.http` | 1.39 | `handle_http_request` and `invoke_component_handler` (pinned `wash-runtime/src/host/http.rs:4386` and `:4811`), `ExpectedHostRouter::route_incoming_request` (`crates/engine/src/expected_router.rs:88`), the ingress guest `Component::handle`, `request_head`, `try_handle`, `lookup`, `read_bounded` (`apps/guests/ingress/src/guest.rs:23`, `:43`, `:125`, `lib.rs:234`, `:364`), the route scan `WorkloadRoutes::lookup` (`crates/engine/src/app.rs:103`), and `send_response` (`apps/guests/ingress/src/guest.rs:165`) |
-| Inside `wamn.operation.http`, outside its child spans | 1.09 | `authenticate_session` with token verification and cache reads (`crates/authentication/src/route_authentication.rs:109`, `access_token.rs:181`), `read_query_request_element` and `decode_read_query` (`apps/guests/ingress/src/lib.rs:341`, `crates/routes/src/read_query.rs:37`), `entry::execute` and `read_call` (`apps/guests/ingress/src/entry.rs:46`, `:175`), the JSON conversion before and after the call (`crates/engine/src/operation/json.rs:9` `input`, `:453` `emission`), `sign_result` and `finish_read` (`crates/plugin/src/operation.rs:320`, `:363`) |
+| Inside `GET`, outside `wamn.operation.http` | 1.39 | `handle_http_request` and `invoke_component_handler` (pinned `wash-runtime/src/host/http.rs:4386` and `:4811`), `ExpectedHostRouter::route_incoming_request` (`crates/engine/src/expected_router.rs:88`), the ingress guest `Component::handle`, `request_head`, `try_handle`, `lookup`, `read_bounded` (`packages/guests/ingress/src/guest.rs:23`, `:43`, `:125`, `lib.rs:234`, `:364`), the route scan `WorkloadRoutes::lookup` (`crates/engine/src/app.rs:103`), and `send_response` (`packages/guests/ingress/src/guest.rs:165`) |
+| Inside `wamn.operation.http`, outside its child spans | 1.09 | `authenticate_session` with token verification and cache reads (`crates/authentication/src/route_authentication.rs:109`, `access_token.rs:181`), `read_query_request_element` and `decode_read_query` (`packages/guests/ingress/src/lib.rs:341`, `crates/routes/src/read_query.rs:37`), `entry::execute` and `read_call` (`packages/guests/ingress/src/entry.rs:46`, `:175`), the JSON conversion before and after the call (`crates/engine/src/operation/json.rs:9` `input`, `:453` `emission`), `sign_result` and `finish_read` (`crates/plugin/src/operation.rs:320`, `:363`) |
 | Inside `edge.first_byte`, outside the host `GET` | 1.19 | The network hop edge to host and back, and the host accept, connection limit and HTTP parse before the `GET` span (`run_http_server`, pinned `wash-runtime/src/host/http.rs:4082`) |
 
 None of these steps does network I/O except the socket reads and writes and a signing key fetch on a cache miss (F, source).
@@ -200,7 +200,7 @@ NATS on the request path (F, source research at `69015d99a`, and no NATS span in
 
 | Request | NATS messages while the request runs | After the commit |
 |---|---|---|
-| Read by id | None. `read` calls `by_id` once and `finish_read` commits in PostgreSQL (`apps/wamn_inventory/component/src/current.rs:35`, `crates/plugin/src/operation.rs:363`) | None |
+| Read by id | None. `read` calls `by_id` once and `finish_read` commits in PostgreSQL (`packages/apps/wamn_inventory/component/src/current.rs:35`, `crates/plugin/src/operation.rs:363`) | None |
 | Move | None. The host writes a `wamn.causation` message to the WAL (`crates/plugin/src/operation_sql/identity.rs:11` `causation_sql`) | The CDC reader publishes 3 events on `evt.<org>.<env>.<project>.<entity>.<operation>`: the header insert, the inventory update and the line insert (`crates/event/src/reader.rs:719` `publish_rows`). JetStream acknowledges each on an inbox subject (`crates/broker/src/publisher.rs:56` `send`) |
 | Authentication | None. Caches and PostgreSQL (`crates/authentication/src/route_authentication.rs:109`) | None |
 

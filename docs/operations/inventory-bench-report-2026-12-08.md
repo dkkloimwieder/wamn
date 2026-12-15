@@ -7,7 +7,7 @@ The tables of record are in [Inventory bench on GKE](gcp.md#inventory-bench-on-g
 ## Result in brief
 
 - With the database at 500m and 1Gi, the bench held 16 workers at 64 to 79 replies per second with no error. Run 1 held 8 workers at 45 to 49 replies per second (F, `run1/report.json`, `run2/report.json`).
-- The first limit in the traces is one shared row lock. Every write takes the next transaction number with `platform.bump_counter`, which updates one row of `platform.number_counter` and keeps its lock until the commit (F, `deploy/sql/project/0001_initial.sql:913`, `apps/crates/guest/src/postgres_statements/numbering.rs`). At 32 workers, this one statement had a p50 of 232 to 402 ms (F, `otel/q4.out`).
+- The first limit in the traces is one shared row lock. Every write takes the next transaction number with `platform.bump_counter`, which updates one row of `platform.number_counter` and keeps its lock until the commit (F, `deploy/sql/project/0001_initial.sql:913`, `packages/crates/guest/src/postgres_statements/numbering.rs`). At 32 workers, this one statement had a p50 of 232 to 402 ms (F, `otel/q4.out`).
 - The second limit is the host's guest-sql pool of 16 connections for each project (F, `crates/postgres/src/pool.rs:13`). At 32 workers, the wait for a guest-sql connection had a p50 of 246 ms (F, `otel/q3.out`). The requests that hold a connection wait for the counter row, so the other requests wait for a connection (I).
 - The larger database made each locked section shorter. At 8 workers, `platform.bump_counter` took 6.3 ms in run 2 against 34.1 ms in run 1 (F, `otel/r2.out`, `otel/q4.out`). The 8-worker requests took 47 ms against 96 ms (F). From 16 workers on, the counter wait is again most of the request time (F).
 - Above 16 workers in run 2, the SQL time stays near 200 ms, and only the guest-sql connection wait grows (F, `otel/r2.out`). That wait is 133 ms at 32 workers and 540 ms at 64 workers (F). So more than 16 workers in one host only add queue time (I).
@@ -99,7 +99,7 @@ Share of the request time (F, `otel/q3.out`):
 | `wamn.postgres.bind_identity` | 0.041 | 0.005 |
 | `wamn.auth.perm.query` | 0.025 | 0.003 |
 
-The SQL statements of a write, in order, p50 in ms (F, `otel/q4.out`). The order comes from `apps/wamn_inventory/component/src/posting.rs:84-100` and `numbering.rs` (F).
+The SQL statements of a write, in order, p50 in ms (F, `otel/q4.out`). The order comes from `packages/apps/wamn_inventory/component/src/posting.rs:84-100` and `numbering.rs` (F).
 
 | Position | Statement | Operation | 1 worker | 8 workers | 32 workers | 32 workers p95 |
 |---|---|---|---|---|---|---|
@@ -118,7 +118,7 @@ The SQL statements of a write, in order, p50 in ms (F, `otel/q4.out`). The order
 | 1 | current query | current read | 10.3 | 38.4 | 35.4 | 93.8 |
 
 - Only statement 3 grows with the worker count. The other statements stay under 20 ms at p50 (F).
-- Every move, adjustment and status change updates the same counter row, because the pattern `IT{seq:n,width=6}` has no key (F, `apps/wamn_inventory/wamn.k:13`). The row lock lasts until the commit, so the writes run one after another from statement 3 to the commit (I, from PostgreSQL row locks).
+- Every move, adjustment and status change updates the same counter row, because the pattern `IT{seq:n,width=6}` has no key (F, `packages/apps/wamn_inventory/wamn.k:13`). The row lock lasts until the commit, so the writes run one after another from statement 3 to the commit (I, from PostgreSQL row locks).
 - The time that a write holds the lock is `post.sql` plus the commit, which has no span. That is about 13 to 19 ms at p50 plus the commit, which allows roughly 50 to 70 writes per second (I).
 - The gap between two statements, which is component code, has a p50 of 0.15 to 0.18 ms (F).
 - The counter contention is filed as `wamn-te3qs`.

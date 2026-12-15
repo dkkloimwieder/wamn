@@ -22,12 +22,12 @@ The ignored run leaves out `wamn-journey-tests`, because all of its test targets
 [Development on kind](#development-on-kind) gives the cluster run.
 
 `cargo xtask prepare-tests` builds the test inputs once, before the run.
-It builds every application under `apps/` that has a `wamn.k` file.
+It builds every application under `packages/` that has a `wamn.k` file.
 It builds each base before its overlays, with the committed SQL describe evidence and no database.
 For the rollback and installed-digest variants, set `DATABASE_URL` to a superuser URL for the [pinned PostgreSQL version](../../deploy/charts/infrastructure/postgres-image).
 The package build creates a temporary database and generates SQL describe evidence and history migrations for these variants.
-The regular application builds write to `apps/target/wamn/<package>`.
-It also builds the workflow service from `apps/guests/workflow-service`.
+The regular application builds write to `packages/target/wamn/<package>`.
+It also builds the workflow service from `packages/guests/workflow-service`.
 
 The command then prints one `export` line for each prepared input.
 `eval` sets these variables in the current shell:
@@ -44,16 +44,16 @@ The command then prints one `export` line for each prepared input.
 A test whose prepared input is missing fails. It does not skip.
 After a source change to an application or to the workflow service, run `prepare-tests` again.
 
-The apps workspace is a separate Cargo workspace.
+The packages workspace is a separate Cargo workspace.
 Run its tests per package, with the commands that [test-changes](#select-the-tests-for-a-change) prints.
 
 ### Apps workspace Clippy
 
-Run `prepare-tests` first, because the apps workspace compiles the generated application code.
-Then run Clippy on the apps workspace:
+Run `prepare-tests` first, because the packages workspace compiles the generated application code.
+Then run Clippy on the packages workspace:
 
 ```bash
-cargo clippy --manifest-path apps/Cargo.toml --locked --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path packages/Cargo.toml --locked --workspace --all-targets -- -D warnings
 ```
 
 `cargo xtask repo-lint run` runs this command and the other Clippy variants of both workspaces.
@@ -75,7 +75,7 @@ The change set holds four groups of files:
 - the unstaged files
 - the untracked files that Git does not ignore
 
-The command reads the Cargo metadata of both workspaces, `Cargo.toml` and `apps/Cargo.toml`.
+The command reads the Cargo metadata of both workspaces, `Cargo.toml` and `packages/Cargo.toml`.
 The owner of a file is the package with the deepest directory that holds the file.
 A changed file selects its owner.
 A selected package also selects its normal and build dependents, transitively.
@@ -86,7 +86,7 @@ If selection includes the device guest, it also includes `wamn-edge` for the bun
 A change to a `Cargo.toml` or a `Cargo.lock` selects every package of its workspace.
 A file that no package owns also selects every package of a workspace.
 The workspace is the one with the deepest directory that holds the file.
-So an unowned file under `apps/` selects the apps workspace, and other unowned files select the root workspace.
+So an unowned file under `packages/` selects the packages workspace, and other unowned files select the root workspace.
 A change set with no files prints nothing.
 
 The command prints five tab-separated fields. It prints one line for most selected packages.
@@ -261,7 +261,7 @@ Do not use these exceptions for diagnostic wording.
 - Frozen serialized variants, refusal codes, media types, SQLSTATEs, token prefixes and protocol identifiers remain literal comparisons. Their owners include [SQL values](../../crates/scalar/src/lib.rs) and [identity protocols](../../crates/identity-protocol/src).
 - [HTML escaping](../../services/control/src/control_route/oauth_callback.rs): `&lt;script&gt;&quot;&amp;&#39;` encodes the supplied attack text. The unescaped text stays absent.
 - [Manifest loading](../../services/edge/src/release_manifest.rs), `an_unsupported_format_refuses_with_the_frozen_literal`: the loader keeps the serialized refusal literal.
-- [The log viewer](../../apps/platform_ui/test/env.test.tsx) displays the supplied log bytes unchanged. The assertions read them from the recorded response.
+- [The log viewer](../../web/platform_ui/test/env.test.tsx) displays the supplied log bytes unchanged. The assertions read them from the recorded response.
 
 Accessible control names select the action under test. They do not assert diagnostic wording, classes or geometry.
 Secret-redaction checks search for the actual supplied secret. Payload round trips compare the original value of the caller.
@@ -318,7 +318,7 @@ With `--print-cluster-requests`, it prints the cluster requests and does not rea
 
 `cargo xtask journey-cluster` creates the platform that the tests use.
 It creates or reuses the `wamn-local` cluster and its registry on port 5001.
-The registry survives cluster deletion. During setup, `journey-cluster` removes the old tracker web manifest for the version in `apps/wamn_issue_tracker/web/package.json`.
+The registry survives cluster deletion. During setup, `journey-cluster` removes the old tracker web manifest for the version in `packages/apps/wamn_issue_tracker/web/package.json`.
 This lets `tracker` push a new build under the same immutable tag.
 If the cluster CNI does not enforce NetworkPolicy, it fails.
 It uses the bundle that `--chart <bundle>` names, or builds one under `target/journey/bundle`.
@@ -412,7 +412,7 @@ If `prepare-tests` did not build the tracker package for this run, build it befo
 Set `WAMN_KCL` to the KCL executable or put `kcl` on `PATH`. [KCL installation](building.md#package-manifests)
 
 ```bash
-cargo run --locked -p wamn-cli --bin wamn -- build apps/wamn_issue_tracker
+cargo run --locked -p wamn-cli --bin wamn -- build packages/apps/wamn_issue_tracker
 ```
 
 Before `tracker_inventory_mvp_reaches_done`, build the tracker web artifact from the repository root.
@@ -421,7 +421,7 @@ Run `pnpm install` once per checkout from the repository root.
 
 ```bash
 cargo xtask platform-ui-openapi
-cargo run --locked -p wamn-cli --bin wamn -- web build --package apps/wamn_issue_tracker
+cargo run --locked -p wamn-cli --bin wamn -- web build --package packages/apps/wamn_issue_tracker
 ```
 
 ### Kind smoke run
@@ -562,11 +562,11 @@ To build selected packages, use `wamn build` ([building](building.md#wamn-build)
 
 ```bash
 cargo run --locked --offline -p wamn-cli --bin wamn -- build \
-  apps/platform_fixture apps/platform_fixture_overlay
+  packages/fixtures/platform_fixture packages/fixtures/platform_fixture_overlay
 ```
 
 Give each base before its overlays.
-The output goes to `apps/target/wamn/<package>`, and Git holds none of it.
+The output goes to `packages/target/wamn/<package>`, and Git holds none of it.
 The crate `wamn-fixture-package` states the platform fixture paths, so a test reads them without a literal of its own.
 Do not edit generated Rust directly.
 
@@ -629,7 +629,7 @@ If you change the table, run these tests.
 
 ### Platform UI
 
-`apps/platform_ui` owns the Solid 2 shell and screens for the org console.
+`web/platform_ui` owns the Solid 2 shell and screens for the org console.
 After the workspace install, run these commands from the repository root:
 
 ```bash

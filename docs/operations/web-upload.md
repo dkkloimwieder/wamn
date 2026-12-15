@@ -23,7 +23,7 @@ wamn web build --package "$PACKAGE_DIR"
 wamn web push --package "$PACKAGE_DIR"
 ```
 
-The build writes `apps/target/wamn/<package>/web-artifact/dist/` and `web.json` beside it.
+The build writes `packages/target/wamn/<package>/web-artifact/dist/` and `web.json` beside it.
 The compiled `wamn.json` must match the digest in the finished build’s fingerprint.
 The build refuses a different digest or a package without `client_package`, and names the package.
 The build refuses a missing or empty `version` in the package's `web/package.json`, and names that file.

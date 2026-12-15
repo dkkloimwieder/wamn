@@ -366,7 +366,7 @@ The body carries the RFC 6901 pointer of the offending value in `data.pointer`:
 
 For an unexpected property, the pointer names that property.
 An unparseable payload carries the root pointer `""`.
-The [route validator](../../crates/engine/src/ingress.rs) and the [HTTP route adapter](../../apps/guests/ingress/src/lib.rs) own this response.
+The [route validator](../../crates/engine/src/ingress.rs) and the [HTTP route adapter](../../packages/guests/ingress/src/lib.rs) own this response.
 
 An unknown hostname returns the native 404 response.
 An explicit hostname in the release returns 503 while its route binding is absent.
@@ -615,7 +615,7 @@ Apply assigns a role with those permissions. Repeated applies write no principal
 The executor's database role reads only `id`, `type`, `active`, and `email` from `platform."user"`.
 It can insert the principal into a run but cannot change that identity afterward.
 
-The [JSONata node](../../apps/guests/jsonata-expression/src/lib.rs) is a palette node compiled to wasm.
+The [JSONata node](../../packages/guests/jsonata-expression/src/lib.rs) is a palette node compiled to wasm.
 Its parameter `expression` is JSONata text, and the node evaluates it on its input inside the guest.
 The result leaves on port `main`, or on the selected port `items`.
 The graph can include `input-schema` and `output-schema` in the node's parameters.
@@ -1215,41 +1215,41 @@ The runtime tests read the cases in `web/runtime/test/classification-cases.json`
 A request type declares writable members, because a caller builds a request and a form library writes into it. A result type keeps its own read only.
 Descriptions state no route or navigation. The application decides what to open.
 
-The [platform UI](../../apps/platform_ui/README.md) owns the Solid 2 shell for the org console.
-Its [package](../../apps/platform_ui/package.json) uses wfe components, forms, and generator descriptions.
+The [platform UI](../../web/platform_ui/README.md) owns the Solid 2 shell for the org console.
+Its [package](../../web/platform_ui/package.json) uses wfe components, forms, and generator descriptions.
 
-The [shell](../../apps/platform_ui/src/shell.tsx) reuses `web/runtime` for the cookie session and transport.
+The [shell](../../web/platform_ui/src/shell.tsx) reuses `web/runtime` for the cookie session and transport.
 The console supplies its route table, grouped into sections.
 Each screen, route, and action names its operation through a generated route constant.
 The shell reads `control.mine` and filters screens and actions by the user's org and project access.
 This filtering controls presentation. The server remains the authority for each request.
 
-The [address owner](../../apps/platform_ui/src/address.ts) keeps the audience in the first path segment and the record keys in later segments.
+The [address owner](../../web/platform_ui/src/address.ts) keeps the audience in the first path segment and the record keys in later segments.
 A screen receives the transport, address parameters, query values, permitted actions, `open(path)`, and `close()`.
 The shell fills action paths from the address parameters.
 Reloading a screen renews its cookie session without browser storage. A screen without a session asks for the password at that address.
 The application hostname at `/` uses the org from `/config.json` to sign in. It opens the landing page after sign-in.
 A member opens an app from that page. An org administrator can open the org console from the chooser or empty page.
 
-The [page components](../../apps/platform_ui/src/page.tsx) wrap dashboards in wfe `Theme` and `DashboardShell` at viewport height.
+The [page components](../../web/platform_ui/src/page.tsx) wrap dashboards in wfe `Theme` and `DashboardShell` at viewport height.
 Sign-in, landing, invitation, recovery, reset, and no-access pages use standalone `EntryPanel` pages.
 Unknown or forbidden addresses and missing records use the same standalone layout, with a heading, explanation, and return link.
 These pages have no sidebar or breadcrumbs.
 An audience with no available screens keeps its dashboard header and links to the landing page.
 
-The [left pane](../../apps/platform_ui/src/control-navigation.tsx) follows the hierarchy organization > project > environment.
+The [left pane](../../web/platform_ui/src/control-navigation.tsx) follows the hierarchy organization > project > environment.
 Its context switcher searches sibling choices and returns to the parent. Expandable groups expose the projects and environments that the caller administers.
 The address controls the context across direct links, reloads, and browser history.
 
 The dashboard header carries breadcrumbs, the links that show the current location, and the User menu with Sign out.
-[Layout](../../apps/platform_ui/src/layout.tsx) renders every breadcrumb as literal ALL CAPS text, including record names.
+[Layout](../../web/platform_ui/src/layout.tsx) renders every breadcrumb as literal ALL CAPS text, including record names.
 Identity pages omit breadcrumbs.
-Links navigate, and buttons act. [RecordLink and NavigationLink](../../apps/platform_ui/src/page.tsx) use native anchors with real addresses and preserve modified clicks.
+Links navigate, and buttons act. [RecordLink and NavigationLink](../../web/platform_ui/src/page.tsx) use native anchors with real addresses and preserve modified clicks.
 
 A table that can grow fills its panel, places its actions in `toolbarActions`, and pages its rows.
-The [table screen style](../../apps/platform_ui/src/page.css) fills the available space without outer padding.
-[Table routes](../../apps/platform_ui/src/projects.tsx) use `scroll="content"`.
-[Records](../../apps/platform_ui/src/records.tsx) supplies wfe `TableView` with toolbar actions and pagination, the controls that select a page of rows.
+The [table screen style](../../web/platform_ui/src/page.css) fills the available space without outer padding.
+[Table routes](../../web/platform_ui/src/projects.tsx) use `scroll="content"`.
+[Records](../../web/platform_ui/src/records.tsx) supplies wfe `TableView` with toolbar actions and pagination, the controls that select a page of rows.
 The project, user, environment, member, and control-project lists request `limit: 25` from their servers.
 The application keeps prior cursors for Previous and replaces rows only after a successful request.
 A filter change or reload starts a new traversal. Pending requests disable the page controls.
@@ -1260,19 +1260,19 @@ Audience selection opens a single audience automatically only when the first res
 [TableView](../../web/wfe/packages/generator/src/TableView.tsx) passes these bindings to the wfe table.
 
 Each column shows one fact. Growing lists appear as counts in parent rows.
-[Environment tables](../../apps/platform_ui/src/env.tsx) expand read-only reference tables through `rowDetails`, without new routes.
+[Environment tables](../../web/platform_ui/src/env.tsx) expand read-only reference tables through `rowDetails`, without new routes.
 Tables with actions retain their own screens.
-Data entry uses a separate form screen. [Create project](../../apps/platform_ui/src/projects.tsx) and [Grant membership](../../apps/platform_ui/src/membership.tsx) use `FormView`.
+Data entry uses a separate form screen. [Create project](../../web/platform_ui/src/projects.tsx) and [Grant membership](../../web/platform_ui/src/membership.tsx) use `FormView`.
 Successful submission and Cancel return to the owning table. A refusal leaves the form open with its error.
-Modals serve confirmations only, for example when a user [applies a schema](../../apps/platform_ui/src/env.tsx).
+Modals serve confirmations only, for example when a user [applies a schema](../../web/platform_ui/src/env.tsx).
 
 Inline row actions use icon buttons. Delete and Revoke use the wfe `cross` icon.
 The revoke buttons keep the full action label in `aria-label` and `title`.
 The [wfe icon](../../web/wfe/packages/components/src/components/Icon.tsx) is decorative, so the button supplies its accessible name.
-State toggles keep text, including Activate and Grant org admin in [Users](../../apps/platform_ui/src/users.tsx).
+State toggles keep text, including Activate and Grant org admin in [Users](../../web/platform_ui/src/users.tsx).
 Toolbar actions and form buttons also keep text.
 
-[Layout](../../apps/platform_ui/src/layout.tsx) binds the accepted audience and page through `defineShell` and `ShellView`.
+[Layout](../../web/platform_ui/src/layout.tsx) binds the accepted audience and page through `defineShell` and `ShellView`.
 Its header override keeps the literal ALL CAPS breadcrumbs and User menu without another heading or audience selector.
 Its navigation override keeps the organization, project, and environment hierarchy.
 An empty audience sets `navigation={false}` to omit the pane and its toggle.
@@ -1407,7 +1407,7 @@ A model without history cannot set `changes = True`.
 To read changes, send `changes: { cursor, limit }` to the same GET route with the same grant.
 The response value is `{ rows, next_cursor, complete }`. Each row carries `id`, `row_version` and `deleted`, and a row that is not deleted carries `data`.
 The page of such a `query` also carries `cursor`, which starts the next changes read at the page snapshot.
-The [guest library](../../apps/crates/guest/src/data_access/changes/id.rs) encodes the model name and a snapshot xmin in a URL-safe base64 cursor.
+The [guest library](../../packages/crates/guest/src/data_access/changes/id.rs) encodes the model name and a snapshot xmin in a URL-safe base64 cursor.
 The statement reads entries from the cursor transaction and uses one snapshot for xmin, xmax, and transaction visibility.
 It reads rows below xmin first, then fills remaining page space with visible rows below xmax.
 Rows follow transaction and id order, with one change per id.

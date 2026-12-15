@@ -1,5 +1,5 @@
 /**
- * Request and result types for `apps/platform_ui/src/host-client.ts` and the browser transport.
+ * Request and result types for `web/platform_ui/src/host-client.ts` and the browser transport.
  *
  * The platform UI reads the route contracts from OpenAPI documents.
  */

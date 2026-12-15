@@ -19,7 +19,7 @@ enum IntegrationCommand {
     /// Build and push an integration to the platform registry.
     Build {
         code: wamn_registry::integration_code::IntegrationCode,
-        /// Repository that contains apps/guests/<code> or integrations/<code>.
+        /// Repository that contains packages/integrations/<code>.
         #[arg(long, default_value = ".")]
         repository: PathBuf,
     },

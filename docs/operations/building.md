@@ -5,8 +5,8 @@ The pinned Rust 1.100.1 toolchain includes Clippy, rustfmt, and the `wasm32-wasi
 Native builds require system compiler tools and `protoc`.
 The web workspace uses Node 26.14.0 LTS and pnpm 12.25.1. Mise reads the Node version from `.node-version`.
 TypeScript 7 compiles the web packages. The TypeScript 6 compatibility package supplies the API that ESLint requires.
-The guest workspace is `apps/Cargo.toml`.
-It includes application components, platform components under `apps/guests/`, and guest libraries under `apps/crates/`.
+The guest workspace is `packages/Cargo.toml`.
+It includes application components, platform components under `packages/guests/`, and guest libraries under `packages/crates/`.
 [Components](../architecture/components.md) defines artifact and interface boundaries.
 
 Prepare each checkout once from its repository root before you build or test.
@@ -22,8 +22,8 @@ The command initializes submodules and prints two exports.
 Build the artifacts required by the selected command.
 For tests, see [running tests](running-tests.md#run-the-tests) for the required inputs.
 `CARGO_TARGET_DIR` is `$HOME/.cache/wamn-target/<key>`, and `WAMN_CHECKOUT_KEY` is the key.
-Cargo writes its output to `CARGO_TARGET_DIR`, so commands in this repository use `$CARGO_TARGET_DIR` and not `target/` or `apps/target`.
-`wamn build` still writes package output to `apps/target/wamn`.
+Cargo writes its output to `CARGO_TARGET_DIR`, so commands in this repository use `$CARGO_TARGET_DIR` and not `target/` or `packages/target`.
+`wamn build` still writes package output to `packages/target/wamn`.
 
 Platform installs and upgrades run the numbered system migrations under `deploy/sql/system/`.
 Every environment apply runs the numbered project migrations under `deploy/sql/project/`.
@@ -76,7 +76,7 @@ Development uses the identity service installed on `kind`. The CLI needs no iden
 Build the workflow service for `wasm32-wasip3` from the repository root:
 
 ```bash
-cargo build --manifest-path apps/Cargo.toml -p workflow-service --target wasm32-wasip3
+cargo build --manifest-path packages/Cargo.toml -p workflow-service --target wasm32-wasip3
 ```
 
 [`wamn build`](#wamn-build) compiles the components of each package it builds.
@@ -88,21 +88,21 @@ A package build compiles these guests:
 - each component that the package owns.
 
 A package outside a Cargo workspace, with no `../Cargo.toml`, has no component to compile.
-Cargo writes the guests to `CARGO_TARGET_DIR`. If that variable is unset, it writes them to `apps/target`.
+Cargo writes the guests to `CARGO_TARGET_DIR`. If that variable is unset, it writes them to `packages/target`.
 
 The shared guest builder maps the repository to `/wamn` and the Cargo home to `/cargo`.
 It also maps the toolchain's `rust-src` tree to `/rustc/<commit-hash>`, so a toolchain with and without `rust-src` gives one digest.
 `wamn build` and the platform producer use the same component builder.
 That builder creates a source view under `CARGO_TARGET_DIR/wamn-guest`.
 Every compiled local package sits below the build workspace in that view.
-Cargo then hashes relative package paths, including packages outside `apps/`.
+Cargo then hashes relative package paths, including packages outside `packages/`.
 The builder preserves dependency declarations and remaps the source view to `/wamn`.
 It refreshes the copied lock file offline for that workspace before the locked build.
 The same sources, lockfile and toolchain produce the same bytes in different checkouts.
 The build refuses a built guest that contains the Cargo home path or the repository path.
 A guest crate can hold a pin file beside its `Cargo.toml`, named for the artifact, for example `ingress.wasm.sha256`.
 The build refuses a guest that does not match its pin.
-If you change the router on purpose, write its new digest to `apps/guests/ingress/ingress.wasm.sha256`.
+If you change the router on purpose, write its new digest to `packages/guests/ingress/ingress.wasm.sha256`.
 A plain `cargo build` bypasses the source view, so its bytes can depend on the checkout path.
 Use the component builder when you update a pin.
 The platform build copies it to `ingress.wasm` in the output directory.
@@ -129,7 +129,7 @@ Publication repeats this comparison.
 
 The build writes each package component to `components/<name>.wasm` under its build output.
 Publication checks the fingerprint beside that output and hashes the files it reads.
-The dev loop watches package roots, `apps/guests/`, shared WIT, and direct and indirect local Cargo dependencies.
+The dev loop watches package roots, `packages/guests/`, shared WIT, and direct and indirect local Cargo dependencies.
 An edit to these inputs rebuilds the affected components.
 
 WIT bindings read canonical package directories through ordered `path` lists. Put dependencies before the consumer world.
@@ -137,7 +137,7 @@ Shared WIT packages define the node, PostgreSQL, connection, JetStream, HTTP aut
 The HTTP guest calls typed application operations through `wamn:operation`. Native ingress handlers serve platform routes.
 Workflow owns native event matching.
 Shared WASI definitions live under `wit/wasi-cli` and `wit/wasi-clocks`.
-Application contracts lie under `wit/` in each package's build output, `apps/target/wamn/<package>/wit`, which `wamn build` writes. Do not copy platform WIT into application directories.
+Application contracts lie under `wit/` in each package's build output, `packages/target/wamn/<package>/wit`, which `wamn build` writes. Do not copy platform WIT into application directories.
 
 ## Platform artifacts
 
@@ -199,8 +199,8 @@ With `--stamp-only`, the command reads the published UI without a local bundle.
 
 `cargo xtask --help` lists repository tasks. The `justfile` calls those commands.
 Use `wamn build` for application packages.
-Run the ingress contract tests with `cargo test --manifest-path apps/Cargo.toml --locked --offline -p ingress --lib`.
-`cargo xtask netsuite-live` calls two [NetSuite component operations](../../apps/netsuite/README.md#owner-run-live-calls).
+Run the ingress contract tests with `cargo test --manifest-path packages/Cargo.toml --locked --offline -p ingress --lib`.
+`cargo xtask netsuite-live` calls two [NetSuite component operations](../../packages/integrations/netsuite/README.md#owner-run-live-calls).
 [mise.toml](../../mise.toml) pins kind and other repository tools with download checksums.
 Run `mise install` to install them, then activate mise or use `mise exec -- <command>`.
 The pins use Linux x86_64 artifacts.
@@ -256,8 +256,8 @@ The build creates and drops a verification database on the server.
 The server keeps the platform roles that the build creates.
 
 ```bash
-wamn build --refresh-describe apps/platform_fixture apps/platform_fixture_overlay
-wamn build --check-describe apps/platform_fixture apps/platform_fixture_overlay
+wamn build --refresh-describe packages/fixtures/platform_fixture packages/fixtures/platform_fixture_overlay
+wamn build --check-describe packages/fixtures/platform_fixture packages/fixtures/platform_fixture_overlay
 ```
 
 Commit the refreshed `.wamn/describe/` files and any new `history/` migrations.
@@ -299,11 +299,11 @@ A consuming workspace package lists application clients in its `package.json` fi
 If the build cannot produce a requested client, it fails and names the consuming package and application.
 
 The build writes each package to `<output root>/<package id>/`.
-Package builds write to the workspace output root, `apps/target/wamn` for applications.
+Package builds write to the workspace output root, `packages/target/wamn` for applications.
 There is no custom-output option: guest includes and artifact readers use this same path.
 The output keeps the logical `generated/` paths without that prefix.
 The output also includes copies of the authored KCL, SQL, and migrations used by this build.
-Build the packages before compiling the apps workspace. Its sources include files from this output.
+Build the packages before compiling the packages workspace. Its sources include files from this output.
 
 A `<package>.fingerprint` file sits beside each package output directory.
 The build writes it after generation and guest compilation finish.
@@ -319,7 +319,7 @@ See [web clients](web-upload.md#build-and-push) for its output, metadata, and re
 
 ### Ejecting defaults
 
-`wamn eject action apps/platform_fixture widget.create` replaces the empty action implementation with an authored module.
+`wamn eject action packages/fixtures/platform_fixture widget.create` replaces the empty action implementation with an authored module.
 The module contains the current default body.
 Its WIT, SQL and input validation stay generated.
 The command refuses an existing implementation or output file.

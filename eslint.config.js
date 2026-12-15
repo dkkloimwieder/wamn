@@ -14,14 +14,14 @@ export default tseslint.config(
       "**/dist/**",
       "web/wfe/**",
       "target/**",
-      "apps/target/**",
+      "packages/target/**",
       // `pnpm generate:clients` writes these clients from OpenAPI.
-      "apps/platform_ui/src/generated/**",
-      "apps/wamn_issue_tracker/web/src/generated/**",
+      "web/platform_ui/src/generated/**",
+      "packages/apps/wamn_issue_tracker/web/src/generated/**",
     ],
   },
   {
-    files: ["web/**/*.{ts,tsx}", "apps/platform_ui/**/*.{ts,tsx}", "apps/wamn_issue_tracker/web/**/*.{ts,tsx}"],
+    files: ["web/**/*.{ts,tsx}", "packages/apps/wamn_issue_tracker/web/**/*.{ts,tsx}"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended, solid],
     languageOptions: {
       globals: { ...globals.browser, ...globals.node },

@@ -495,13 +495,13 @@ pub(crate) mod tests {
         resolve
             .push_str(
                 "io.wit",
-                include_str!("../../../apps/guests/modbus/wit/deps/io.wit"),
+                include_str!("../../../packages/integrations/modbus/wit/deps/io.wit"),
             )
             .expect("the Modbus guest I/O WIT parses");
         resolve
             .push_str(
                 "sockets.wit",
-                include_str!("../../../apps/guests/modbus/wit/deps/sockets.wit"),
+                include_str!("../../../packages/integrations/modbus/wit/deps/sockets.wit"),
             )
             .expect("the Modbus guest socket WIT parses");
         let package = resolve

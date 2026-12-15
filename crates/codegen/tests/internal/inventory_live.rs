@@ -27,7 +27,7 @@ use crate::build::{
 const ITEM_STOCK_UNIT_TYPE_FK: &str = "item_uom_type_id_stock_uom_id_fkey";
 
 fn inventory_package() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_inventory")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/apps/wamn_inventory")
 }
 
 fn inventory_generated_sql(path: &str) -> anyhow::Result<String> {

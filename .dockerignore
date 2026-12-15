@@ -1,6 +1,6 @@
 /target
 /evidence
-/apps/target
+/packages/target
 .git
 .dolt
 .beads

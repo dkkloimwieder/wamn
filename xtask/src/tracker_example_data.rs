@@ -11,7 +11,7 @@ use wamn_routes::{read_query::encode_read_query, route_path};
 use crate::example_data::{App, app_url, example_request_id};
 
 const REQUEST_NAMESPACE: &str = "wamn-tracker-example-data";
-const EXAMPLE: &str = include_str!("../../apps/wamn_issue_tracker/example-data.json");
+const EXAMPLE: &str = include_str!("../../packages/apps/wamn_issue_tracker/example-data.json");
 
 #[derive(Debug, ClapArgs)]
 pub(crate) struct Args {

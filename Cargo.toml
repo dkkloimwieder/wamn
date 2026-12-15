@@ -19,8 +19,8 @@ default-members = [
   "services/identity-service",
   "crates/event",
 ]
-# Guest components are built separately for wasm32-wasip2 (see apps/*).
-exclude = ["apps"]
+# Guest components are built separately for wasm32-wasip2 (see packages/*).
+exclude = ["packages"]
 
 [workspace.package]
 version = "0.1.0"
@@ -196,7 +196,7 @@ wamn-identity = { path = "crates/identity", version = "0.1.0" }
 wamn-identity-client = { path = "crates/identity-client", version = "0.1.0" }
 wamn-identity-protocol = { path = "crates/identity-protocol", version = "0.1.0" }
 wamn-principal = { path = "crates/principal", version = "0.1.0" }
-wamn-guest = { path = "apps/crates/guest" }
+wamn-guest = { path = "packages/crates/guest" }
 wamn-authority = { path = "crates/authority", version = "0.1.0" }
 wamn-connection = { path = "crates/connection", version = "0.1.0" }
 wamn-envelope = { path = "crates/envelope", version = "0.1.0" }

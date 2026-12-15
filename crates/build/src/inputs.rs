@@ -16,7 +16,7 @@ pub fn paths(source: &PreparedSource) -> Result<BTreeSet<PathBuf>> {
     let repository = workspace.parent().context("package workspace parent")?;
     let mut inputs = [
         root.to_owned(),
-        repository.join("apps/guests"),
+        repository.join("packages/guests"),
         repository.join("wit"),
         workspace.join("Cargo.toml"),
         workspace.join("Cargo.lock"),

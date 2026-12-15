@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub mod fingerprint;
 mod output;
 
-pub use output::{is_input_path, output_root, package_workspace, source_root};
+pub use output::{PACKAGE_DIRECTORIES, is_input_path, output_root, package_workspace, source_root};
 
 /// The manifest file an author writes.
 pub const AUTHORED_MANIFEST: &str = "wamn.k";

@@ -10,7 +10,7 @@ This directory holds the browser runtime and the wfe UI library.
 ## Runtime
 
 The platform UI bundles `@wamn/web-runtime` from its TypeScript source.
-`apps/platform_ui/src/host-client.ts` uses it to call host operations.
+`web/platform_ui/src/host-client.ts` uses it to call host operations.
 
 To type test it, run:
 

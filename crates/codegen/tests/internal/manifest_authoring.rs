@@ -196,7 +196,8 @@ fn a_hand_written_wamn_json_beside_wamn_k_is_refused() {
 }
 
 pub(crate) fn tracker_output() -> PathBuf {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/wamn_issue_tracker");
+    let package =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/apps/wamn_issue_tracker");
     wamn_build_output::output_root(&package)
 }
 

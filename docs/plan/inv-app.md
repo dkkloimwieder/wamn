@@ -264,7 +264,7 @@ Use ordinary read-only PostgreSQL views in the application migration; do not cre
 | Authored read | Purpose |
 |---|---|
 | `inventory.current` | Current joined inventory list or exact inventory-number lookup; filter by item/facility/location/status, page deterministically |
-| `inventory.history` | One inventory record's effects. [History input and paging](../../apps/wamn_inventory/README.md#read-inventory-history) |
+| `inventory.history` | One inventory record's effects. [History input and paging](../../packages/apps/wamn_inventory/README.md#read-inventory-history) |
 | `inventory.transaction` | All effects for one transaction ID, ordered by `line_number`, with header metadata |
 | `inventory.trace` | Bounded forward, backward or between-identity traversal over the ledger |
 
@@ -286,7 +286,7 @@ A bounded authored handler may use SQL or bounded single-step queries over `inve
 
 ## 5. Web client
 
-The app README describes the [web client](../../apps/wamn_inventory/README.md#web-client) and gives the [build and test commands](../../apps/wamn_inventory/README.md#build-and-test-the-web-client).
+The app README describes the [web client](../../packages/apps/wamn_inventory/README.md#web-client) and gives the [build and test commands](../../packages/apps/wamn_inventory/README.md#build-and-test-the-web-client).
 
 ## 6. Permissions and seed data
 
@@ -317,7 +317,7 @@ The tests and the example data command create facility, location, item, and item
 | `item` | ITEM001 — inventory item (`item_type.inventory`); ITEM002 — assembly item (`item_type.assembly`); both tracked, active, stock UOM EA |
 | `item_revision` | Revision A for ITEM001 |
 
-The example data command calls the create routes over HTTP with an access token. It posts opening stock with `inventory.open` and reason `opening_balance`. The command and tests resolve lookup IDs and inventory numbers from route results. [Load example data](../../apps/wamn_inventory/README.md#load-example-data)
+The example data command calls the create routes over HTTP with an access token. It posts opening stock with `inventory.open` and reason `opening_balance`. The command and tests resolve lookup IDs and inventory numbers from route results. [Load example data](../../packages/apps/wamn_inventory/README.md#load-example-data)
 
 ## 7. Acceptance tests
 
@@ -358,7 +358,7 @@ Each slice from A3 through A6 adds its part to the journey. Run that one target 
 | 4 | Split and merge conserve exact fractional balances and record grouping, direction and `ref`. Other effects have a NULL `ref`. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `assert_ledger`, `assert_split`, `assert_effects` | journey |
 | 4 | Split refuses invalid, negative, `NaN` and `Infinity` quantities. Merge refuses incompatible location and status. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_split_merge`, `exercise_merge_mismatches` | journey |
 | 4 | Merge refuses a different item, revision, unit, or inventory type. It also refuses when only one participant has a revision. | `crates/codegen/tests/internal/inventory_live.rs::inventory_merge_refuses_different_item_revision_unit_or_type` | service |
-| 4 | Merge requires its destination once in the participant list | `apps/wamn_inventory/component/src/posting.rs::posting::tests::merge_destination_must_be_a_participant`, `apps/wamn_inventory/component/src/posting.rs::posting::tests::merge_participants_must_be_distinct` | unit |
+| 4 | Merge requires its destination once in the participant list | `packages/apps/wamn_inventory/component/src/posting.rs::posting::tests::merge_destination_must_be_a_participant`, `packages/apps/wamn_inventory/component/src/posting.rs::posting::tests::merge_participants_must_be_distinct` | unit |
 | 4 | Merge preserves the destination as open and closes every source | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_split_merge`, `assert_posting` | journey |
 | 5 | Overlapping writes retain only the winning changes. A stale line refuses the posting and identifies the stale stock. | `tests/journey-tests/tests/inventory.rs::inventory_open_posts_atomically_and_reads_text_ids` → `exercise_postings`, `exercise_split_merge`, `assert_stale`, `assert_headers`, `assert_reconciled` | journey |
 | 5 | Concurrent split and merge plans re-read revisions after the stock lock | `crates/codegen/tests/internal/inventory_live.rs::inventory_split_reads_source_revision_after_waiting_for_update`, `crates/codegen/tests/internal/inventory_live.rs::inventory_merge_reads_participant_revision_after_waiting_for_update` | service |
@@ -410,7 +410,7 @@ Each slice from A3 through A6 adds its part to the journey. Run that one target 
 
 Do P0 first. P1 through P5 and A1 through A7 depend on P0. The same agent finishes the text key work before building the application.
 
-`crates/codegen/src/key.rs::key_type` admits UUID, `int4` and `int8` keys only. Generated `inventory.get` and `inventory.query` need text key support. The guest cursor and changes code use the `Id` trait (`apps/crates/guest/src/data_access/cursor/id.rs` and `apps/crates/guest/src/data_access/changes.rs`). The trait has no `String` implementation today.
+`crates/codegen/src/key.rs::key_type` admits UUID, `int4` and `int8` keys only. Generated `inventory.get` and `inventory.query` need text key support. The guest cursor and changes code use the `Id` trait (`packages/crates/guest/src/data_access/cursor/id.rs` and `packages/crates/guest/src/data_access/changes.rs`). The trait has no `String` implementation today.
 
 | Work | Requirement |
 |---|---|
@@ -428,7 +428,7 @@ The catalog requires `created_by` and `updated_by` to reference `platform."user"
 
 ### 9.1b `uuidv7()` defaults (Done on main)
 
-The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. See the defaults in `deploy/sql/project/0001_initial.sql`, `deploy/sql/system/0001_initial.sql`, `apps/platform_fixture/migrations/0001_initial.sql` and `apps/rest_consumer_fixture/migrations/0001_initial.sql`. The `wamn` CLI binary rebuilds because it links `wamn-schema` through `wamn-codegen`.
+The build stores default expressions as text from `pg_get_expr`. The owner ruled on 2026-11-27 that `uuidv7()` is admitted and that the platform's own tables and the existing applications switch from `gen_random_uuid()` to `uuidv7()`. See the defaults in `deploy/sql/project/0001_initial.sql`, `deploy/sql/system/0001_initial.sql`, `packages/fixtures/platform_fixture/migrations/0001_initial.sql` and `packages/fixtures/rest_consumer_fixture/migrations/0001_initial.sql`. The `wamn` CLI binary rebuilds because it links `wamn-schema` through `wamn-codegen`.
 
 ### 9.2 Catalog amendments and subset
 
@@ -445,7 +445,7 @@ Finish the prerequisites in §9.1 before A1.
 
 | Slice | Deliverable |
 |---|---|
-| A1. Schema and build | Use `apps/wamn_inventory`, package `wamn_inventory` and schema `inv`. The fixture uses schema `inventory`. Add `wamn.k`, the migration, authored WIT, operation code and SQL. Use [the database setup for `wamn build`](../operations/building.md#wamn-build). Run `wamn build --refresh-describe apps/wamn_inventory` against fresh PostgreSQL to apply the migration, read the catalog and generate the package. Add the service test in §7. |
+| A1. Schema and build | Use `packages/apps/wamn_inventory`, package `wamn_inventory` and schema `inv`. The fixture uses schema `inventory`. Add `wamn.k`, the migration, authored WIT, operation code and SQL. Use [the database setup for `wamn build`](../operations/building.md#wamn-build). Run `wamn build --refresh-describe packages/apps/wamn_inventory` against fresh PostgreSQL to apply the migration, read the catalog and generate the package. Add the service test in §7. |
 | A2 — Seed and reads | Migration seed rows, two sequence declarations, lookup and unit reads, master-data get/query/create/update, generated inventory get/query and `inventory.current`. |
 | A3. Open | Run the first end-to-end posting through the §7 journey. Cover numbered text inventory keys, an explicit transaction, reasons, stamps and claim replay. Reconcile balances against the recorded effects. |
 | A4 — Adjust, move, status change | Revision guards on multiline inputs, atomic refusal, permanent closed status, eligibility-before-no-op, changed-only results and overlapping writes. |
@@ -459,16 +459,16 @@ Keep each slice working end to end before the next. Do not add infrastructure fo
 
 | Concern | Fact |
 |---|---|
-| Authoring | Custom input, result and errors are written in WIT; `wamn.k` holds metadata (`crates/codegen/kcl/manifest/manifest.k`, `apps/platform_fixture/wamn.k`). |
-| Operation names | A generated operation is `<model>.<action>` for `get`, `query`, `create`, `update`, `delete`. A custom operation may share a model's namespace (`widget.archive` in `apps/platform_fixture`). A repeated name refuses (`crates/package/src/manifest.rs::validate_operation_vocabulary`). |
+| Authoring | Custom input, result and errors are written in WIT; `wamn.k` holds metadata (`crates/codegen/kcl/manifest/manifest.k`, `packages/fixtures/platform_fixture/wamn.k`). |
+| Operation names | A generated operation is `<model>.<action>` for `get`, `query`, `create`, `update`, `delete`. A custom operation may share a model's namespace (`widget.archive` in `packages/fixtures/platform_fixture`). A repeated name refuses (`crates/package/src/manifest.rs::validate_operation_vocabulary`). |
 | Numbering | A numbered field is filled only by a generated insert; a command calls the sequence itself (`crates/codegen/src/generate/numbering.rs`). |
-| Record history | The application declares the stamp columns; the platform generates the stamp and log triggers into `apps/<app>/history/`, numbered after the application's migrations (`crates/codegen/src/history.rs::migrations`). |
+| Record history | The application declares the stamp columns; the platform generates the stamp and log triggers into `packages/apps/<app>/history/`, numbered after the application's migrations (`crates/codegen/src/history.rs::migrations`). |
 | Grants | Omitting an operation leaves the database grants in place. See §2.4 for the application and history table grants. |
 | Column defaults | The catalog stores the default expression text that PostgreSQL returns from `pg_get_expr`. `uuidv7()` is admitted. |
 | Seed | No package seed mechanism. Migrations are plain SQL with no statement policy. |
 | Tests | `crates/codegen/tests/statement_admission_live.rs` runs the fixture's generated get, update and delete SQL against PostgreSQL. Journeys on kind exercise deployed routes, claims and permissions (`tests/journey-tests`). |
 | Deployment | `wamn deploy --app` selects the application (`services/cli/src/app_verbs.rs::DeployArgs`). It takes a source package or `--release`. `wamn dev` takes the source package (`services/cli/src/dev/command.rs`). |
-| Build cost | The Dockerfile copies `apps/` into the native build stage, so any change under `apps/` re-runs that stage. |
+| Build cost | The Dockerfile copies `packages/` into the native build stage, so any change under `packages/` re-runs that stage. |
 
 ## 10. Follow-ups after Cut 1
 

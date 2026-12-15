@@ -199,7 +199,8 @@ async fn author_sql_reads_app_history_and_cannot_write_it_directly() -> anyhow::
         None,
     );
     let mut connection = wamn_postgres::connect(url.as_str()).await?;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/platform_fixture");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/fixtures/platform_fixture");
     let migration_login: wamn_role::LoginName =
         WorkloadRoleFamily::Migration.login_name().parse()?;
     database::execute(

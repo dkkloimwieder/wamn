@@ -31,7 +31,7 @@ pub struct PaletteComponent {
 fn sources(repository: &Path) -> Result<Vec<(PathBuf, String, PaletteDeclaration)>> {
     let mut sources = Vec::new();
     let metadata = cargo_metadata::MetadataCommand::new()
-        .manifest_path(repository.join("apps/Cargo.toml"))
+        .manifest_path(repository.join("packages/Cargo.toml"))
         .no_deps()
         .exec()?;
     for package in metadata.packages {

@@ -225,26 +225,26 @@ importers:
         specifier: ^8.74.0
         version: 8.74.0(eslint@10.16.0(jiti@2.7.0))(typescript@7.0.2)
 
-  apps/platform_ui:
+  web/platform_ui:
     dependencies:
       '@solidjs/web':
         specifier: 2.0.4
         version: 2.0.4(solid-js@2.0.4)
       '@wamn/web-runtime':
         specifier: workspace:*
-        version: link:../../web/runtime
+        version: link:../runtime
       '@wfe/components':
         specifier: workspace:*
-        version: link:../../web/wfe/packages/components
+        version: link:../wfe/packages/components
       '@wfe/form':
         specifier: workspace:*
-        version: link:../../web/wfe/packages/form
+        version: link:../wfe/packages/form
       '@wfe/generator':
         specifier: workspace:*
-        version: link:../../web/wfe/packages/generator
+        version: link:../wfe/packages/generator
       '@wfe/shell':
         specifier: workspace:*
-        version: link:../../web/wfe/packages/shell
+        version: link:../wfe/packages/shell
       solid-js:
         specifier: 2.0.4
         version: 2.0.4
@@ -277,26 +277,26 @@ importers:
         specifier: ^5.0.3
         version: 5.1.2(@types/node@26.6.11)(jsdom@31.0.1)(vite@8.3.3(@types/node@26.6.11)(jiti@2.7.0))
 
-  apps/wamn_inventory/web:
+  packages/apps/wamn_inventory/web:
     dependencies:
       '@solidjs/web':
         specifier: 2.0.4
         version: 2.0.4(solid-js@2.0.4)
       '@wamn/web-runtime':
         specifier: workspace:*
-        version: link:../../../web/runtime
+        version: link:../../../../web/runtime
       '@wfe/components':
         specifier: workspace:*
-        version: link:../../../web/wfe/packages/components
+        version: link:../../../../web/wfe/packages/components
       '@wfe/form':
         specifier: workspace:*
-        version: link:../../../web/wfe/packages/form
+        version: link:../../../../web/wfe/packages/form
       '@wfe/generator':
         specifier: workspace:*
-        version: link:../../../web/wfe/packages/generator
+        version: link:../../../../web/wfe/packages/generator
       '@wfe/shell':
         specifier: workspace:*
-        version: link:../../../web/wfe/packages/shell
+        version: link:../../../../web/wfe/packages/shell
       solid-js:
         specifier: 2.0.4
         version: 2.0.4
@@ -329,20 +329,20 @@ importers:
         specifier: ^5.0.3
         version: 5.1.2(@types/node@26.6.11)(jsdom@31.0.1)(vite@8.3.8(@types/node@26.6.11)(jiti@2.7.0))
 
-  apps/wamn_issue_tracker/web:
+  packages/apps/wamn_issue_tracker/web:
     dependencies:
       '@solidjs/web':
         specifier: 2.0.4
         version: 2.0.4(solid-js@2.0.4)
       '@wamn/web-runtime':
         specifier: workspace:*
-        version: link:../../../web/runtime
+        version: link:../../../../web/runtime
       '@wfe/components':
         specifier: workspace:*
-        version: link:../../../web/wfe/packages/components
+        version: link:../../../../web/wfe/packages/components
       '@wfe/shell':
         specifier: workspace:*
-        version: link:../../../web/wfe/packages/shell
+        version: link:../../../../web/wfe/packages/shell
       solid-js:
         specifier: 2.0.4
         version: 2.0.4

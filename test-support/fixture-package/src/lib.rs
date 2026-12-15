@@ -2,9 +2,9 @@
 //!
 //! The platform owns no application, so a platform test states no Receiving,
 //! WMS or Acme fact. It takes this fixture instead. The fixture is an
-//! application under `apps/`: it holds a manifest, authored SQL and
+//! application under `packages/`: it holds a manifest, authored SQL and
 //! migrations, and it builds the way every application builds. `wamn build`
-//! writes its output to `apps/target/wamn/<package>`, outside Git.
+//! writes its output to `packages/target/wamn/<package>`, outside Git.
 //!
 //! This crate provides fixture paths and file contents for platform tests.
 
@@ -33,13 +33,15 @@ fn repository_root() -> PathBuf {
 /// The fixture application's directory, which the package compiler reads.
 #[must_use]
 pub fn package_root() -> PathBuf {
-    repository_root().join("apps").join(PACKAGE_ID)
+    repository_root().join("packages/fixtures").join(PACKAGE_ID)
 }
 
 /// The overlay application's directory.
 #[must_use]
 pub fn overlay_root() -> PathBuf {
-    repository_root().join("apps").join(OVERLAY_PACKAGE_ID)
+    repository_root()
+        .join("packages/fixtures")
+        .join(OVERLAY_PACKAGE_ID)
 }
 
 /// The compiled manifest of the fixture application. The fixture authors its
@@ -47,7 +49,7 @@ pub fn overlay_root() -> PathBuf {
 #[must_use]
 pub fn manifest_path() -> PathBuf {
     repository_root()
-        .join("apps/target/wamn")
+        .join("packages/target/wamn")
         .join(PACKAGE_ID)
         .join(COMPILED_MANIFEST_NAME)
 }

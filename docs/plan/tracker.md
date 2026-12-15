@@ -106,7 +106,7 @@ Six seeded statuses. A new issue starts in `backlog` with priority `normal`.
 - Priority is importance. Position is intended sequence. Both are kept.
 - `issue_position` holds the order: one row per issue, `id` = the issue's id, `position int8 NOT NULL`. It has no stamps, no log and no revision, so a reorder never touches the `issue` row, its `updated_*`, its history or its `row_version`.
 - Positions are dense ranks 1..N, server-owned. Clients send move-before or move-after intent, never a number.
-  - A new issue gets N + 1 (the end). `issue.open` inserts the issue and its position in one statement (a data-modifying CTE), as `apps/wamn_inventory/command/inventory/open/add_line.sql` writes two tables.
+  - A new issue gets N + 1 (the end). `issue.open` inserts the issue and its position in one statement (a data-modifying CTE), as `packages/apps/wamn_inventory/command/inventory/open/add_line.sql` writes two tables.
   - A move places the issue directly before `before_id` or directly after `after_id`. Its new rank, in the order without the moved issue, is the target's rank for `before_id` and the target's rank + 1 for `after_id`; the ranks between the old and new place shift by one, in one `UPDATE`.
   - A move to the place the issue already holds changes no row and refuses nothing.
   - `before_id` or `after_id` equal to `id` refuses `invalid_input`; a missing target refuses `not_found`.
@@ -117,7 +117,7 @@ Six seeded statuses. A new issue starts in `backlog` with priority `normal`.
 
 ## 4. Schema
 
-Schema `tracker`, package `wamn_issue_tracker`, directory `apps/wamn_issue_tracker`. Ten tables.
+Schema `tracker`, package `wamn_issue_tracker`, directory `packages/apps/wamn_issue_tracker`. Ten tables.
 
 - Names follow `<table>_<columns in table order>_<pkey|key|fkey|check|idx>` (`crates/codegen/src/catalog.rs::validate_authored_name`). A column set takes one check, so a nonblank column carries only its `min_lengths` check.
 - uuid keys default to `uuidv7()`. Lookup keys are `int4` identity.
@@ -356,7 +356,7 @@ All authored commands: `idempotent_by = "claim"`, `transaction = "explicit_per_i
 
 ### 5.3 Roles
 
-Role names are lowercase slugs: letters, digits, `-` (`crates/role/src/role.rs::require_role`). An admin creates a role with `role.create`, grants each permission with `permission.grant` and assigns the role with `user_role.grant`. The package README lists the references to grant, as `apps/wamn_inventory/README.md` does. It documents two roles:
+Role names are lowercase slugs: letters, digits, `-` (`crates/role/src/role.rs::require_role`). An admin creates a role with `role.create`, grants each permission with `permission.grant` and assigns the role with `user_role.grant`. The package README lists the references to grant, as `packages/apps/wamn_inventory/README.md` does. It documents two roles:
 
 | Role | Holds |
 |---|---|
@@ -405,11 +405,11 @@ The generated query accepts an exact filter on every column type the build admit
 
 ## 7. UI
 
-The tracker has its own web client: `apps/wamn_issue_tracker/web/`, built and uploaded as the package's web artifact. It uses `@wamn/web-runtime` for calls and the session, `@wfe/shell` for layout and wfe components. The platform UI (`apps/platform_ui`) is the org control client; its shell is not shared with applications.
+The tracker has its own web client: `packages/apps/wamn_issue_tracker/web/`, built and uploaded as the package's web artifact. It uses `@wamn/web-runtime` for calls and the session, `@wfe/shell` for layout and wfe components. The platform UI (`web/platform_ui`) is the org control client; its shell is not shared with applications.
 
 ### 7.1 Web package
 
-The web package follows `apps/platform_ui`: its scripts, Vite settings and types-only OpenAPI generation. It is the first application web package on main. It differs in these points:
+The web package follows `web/platform_ui`: its scripts, Vite settings and types-only OpenAPI generation. It is the first application web package on main. It differs in these points:
 
 - `web/package.json` carries a `version`. `wamn web build` reads it and runs `pnpm run build` in `web/` (`crates/release/src/web_artifact.rs`).
 - `index.html` carries `<!--wamn-app-base-->` in `<head>`. Web replaces it with `<base href="/<project>/<app>/">` (`services/web/src/lib.rs::APP_BASE_MARKER`). Vite uses `base: "./"`, so built asset paths resolve under that base.
@@ -417,7 +417,7 @@ The web package follows `apps/platform_ui`: its scripts, Vite settings and types
 - The build also writes a map from operation name to its permission reference, taken from `operationId` in the two documents (§7.2). Permission display reads it at runtime.
 - The entry uses `createTransport`, `keepSession` (its `SessionState` carries `userId` from the token `sub`) and `@wfe/shell` `defineShell`/`ShellView` with the §7.2 routes.
 - `wamn.k` declares `client_package = {name = "wamn-issue-tracker"}`, the same name as the app (`crates/codegen/kcl/manifest/manifest.k::ClientPackage`).
-- `apps/wamn_issue_tracker/web` joins `pnpm-workspace.yaml`. Generated files are not committed and never edited by hand.
+- `packages/apps/wamn_issue_tracker/web` joins `pnpm-workspace.yaml`. Generated files are not committed and never edited by hand.
 
 ### 7.2 Routes
 
@@ -453,12 +453,12 @@ The web package follows `apps/platform_ui`: its scripts, Vite settings and types
 
 ## 8. Build and deploy
 
-The tracker is built locally and deployed to GCP like every WAMN application. Commands and flags are owned by `docs/operations/`: `development-loop.md`, `building.md`, `deployment.md`, `web-upload.md` and `gcp.md`. The package README gives the tracker's steps, as `apps/wamn_inventory/README.md` does.
+The tracker is built locally and deployed to GCP like every WAMN application. Commands and flags are owned by `docs/operations/`: `development-loop.md`, `building.md`, `deployment.md`, `web-upload.md` and `gcp.md`. The package README gives the tracker's steps, as `packages/apps/wamn_inventory/README.md` does.
 
 | Value | Tracker |
 |---|---|
-| Package directory | `apps/wamn_issue_tracker` |
-| Package id, build output | `wamn_issue_tracker`, `apps/target/wamn/wamn_issue_tracker` |
+| Package directory | `packages/apps/wamn_issue_tracker` |
+| Package id, build output | `wamn_issue_tracker`, `packages/target/wamn/wamn_issue_tracker` |
 | App name | `wamn-issue-tracker` |
 | Store connection | `files`, bound to a `gcs` connection in the environment document |
 | Client pin | `client = {package = "wamn_issue_tracker", web = "<web digest>"}` on the app in the environment document |
@@ -506,7 +506,7 @@ The tracker is the first application with a web client, so two steps are new for
 | T11 | Content and request bounds and permissions hold on generated and authored paths. |
 | T12 | A `tracker-reader` sees no command actions; a direct command call by that user is refused; granting the command and reloading `permission.mine` shows it. |
 
-Tests follow `apps/wamn_inventory`: a service test (`crates/codegen/tests/internal/inventory_live.rs`) and a journey (`tests/journey-tests/tests/inventory.rs`), at the levels in `docs/testing/strategy.md`. The web package has vitest tests, as `apps/platform_ui/test`. Main has no browser test tooling.
+Tests follow `packages/apps/wamn_inventory`: a service test (`crates/codegen/tests/internal/inventory_live.rs`) and a journey (`tests/journey-tests/tests/inventory.rs`), at the levels in `docs/testing/strategy.md`. The web package has vitest tests, as `web/platform_ui/test`. Main has no browser test tooling.
 
 ## 11. Inventory example
 
@@ -556,7 +556,7 @@ flowchart TD
 | A5 — UI | Web package (§7), `client_package`; wfe `MarkdownView`; permission display; depends on §6.4 and §6.5 | I14 | UI tests, T7 (time zone display), T12 |
 | A6 — Acceptance | `cargo xtask tracker-example-data`; package README (permissions, roles, example data); journeys | all | T9, T10 |
 
-The package layout follows `apps/wamn_inventory`. Each slice works end to end before the next. A4 may run beside A1–A3.
+The package layout follows `packages/apps/wamn_inventory`. Each slice works end to end before the next. A4 may run beside A1–A3.
 
 ## 13. Facts on main this spec relies on
 

@@ -161,7 +161,7 @@ pub fn prepare_source(root: &Path) -> Result<PreparedSource> {
 }
 
 /// The default output root of the package at `package_root`:
-/// `apps/target/wamn` for both applications and nested platform packages.
+/// `packages/target/wamn` for both applications and nested platform packages.
 #[must_use]
 pub fn default_output_root(package_root: &Path) -> PathBuf {
     package_workspace(package_root).join("target/wamn")

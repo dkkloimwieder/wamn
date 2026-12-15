@@ -8,15 +8,15 @@ The [architecture index](README.md) links the contracts for each part.
 ## Application ownership
 
 The root `Cargo.toml` owns native libraries, services, repository tasks, and native tests.
-`apps/Cargo.toml` owns application guests, platform guests, and guest libraries.
+`packages/Cargo.toml` owns application guests, platform guests, and guest libraries.
 Each workspace keeps its members below its own directory. Cargo owns membership, dependencies, features, and targets.
 
-Applications live directly under `apps/<exact-package-id>/`.
+Applications live directly under `packages/apps/<exact-package-id>/`.
 Each application keeps its manifest, migrations, authored SQL, component, and browser code together.
 `wamn_integration` is an application base package beside its consumers.
 Overlays declare exact base versions and digests.
 
-`wamn build` writes generated application output to `apps/target/wamn/<exact-package-id>/`.
+`wamn build` writes generated application output to `packages/target/wamn/<exact-package-id>/`.
 Moving source directories does not move this output.
 Cargo writes compiled artifacts to `CARGO_TARGET_DIR`.
 The platform build publishes shared palette components separately from applications.
@@ -69,17 +69,17 @@ Each library has one concern.
 | `crates/identity-client` | `wamn-identity-client`: HTTPS client for identity administration |
 | `crates/identity-protocol` | `wamn-identity-protocol`: identity wire types, credential formats, public key documents, and workload role mappings |
 | `crates/principal` | `wamn-principal`: principal identifiers and reserved platform principals |
-| `apps/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
-| `apps/guests/ingress` | HTTP adaptation and JSON invocation of typed application operations |
-| `apps/guests/blob-put` | Palette node that writes one object |
+| `packages/crates/guest` | `wamn-guest`: guest cursors, pages, scalar conversion, operation SQL, and document numbering |
+| `packages/guests/ingress` | HTTP adaptation and JSON invocation of typed application operations |
+| `packages/guests/blob-put` | Palette node that writes one object |
 | `crates/jsonata` | `wamn-jsonata`: expression evaluation for the JSONata guest |
-| `apps/guests/jsonata-expression` | Palette node that evaluates a JSONata expression |
-| `apps/guests/http-page` | Palette node that reads HTTP pages |
-| `apps/guests/http-request` | Palette node that makes an HTTP request |
-| `apps/guests/label-render` | Palette node that renders label text |
-| `apps/guests/modbus` | Bound Modbus register operations |
-| `apps/guests/transform` | Palette node that transforms its input |
-| `apps/guests/workflow-service` | Application service that walks workflows and admits runs |
+| `packages/guests/jsonata-expression` | Palette node that evaluates a JSONata expression |
+| `packages/guests/http-page` | Palette node that reads HTTP pages |
+| `packages/guests/http-request` | Palette node that makes an HTTP request |
+| `packages/guests/label-render` | Palette node that renders label text |
+| `packages/integrations/modbus` | Bound Modbus register operations |
+| `packages/guests/transform` | Palette node that transforms its input |
+| `packages/guests/workflow-service` | Application service that walks workflows and admits runs |
 | `services/host` | `wamn-host`: shared environment host for HTTP, workflow lifecycle and workflow dispatch |
 | `services/control` | `wamn-control`: org control service and its operation Job worker |
 | `services/identity-service` | `wamn-identity-service` (binary `wamn-identity`): session issuer, passwords, user management, and public verification keys |

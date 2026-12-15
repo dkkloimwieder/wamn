@@ -32,7 +32,7 @@ pub(super) async fn run(root: &Path) -> Result<()> {
     );
 
     let mut failures = Vec::new();
-    for manifest in ["Cargo.toml", "apps/Cargo.toml"] {
+    for manifest in ["Cargo.toml", "packages/Cargo.toml"] {
         let workspace = MetadataCommand::new()
             .current_dir(root)
             .manifest_path(manifest)

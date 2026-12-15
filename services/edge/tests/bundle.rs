@@ -21,7 +21,7 @@ fn read_prepared(path: &Path) -> Vec<u8> {
 fn the_committed_device_guest_matches_the_prepared_build() {
     let edge = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixture = edge.join("tests/fixtures/edge-device");
-    let prepared = edge.join("../../apps/target/wamn/edge_device");
+    let prepared = edge.join("../../packages/target/wamn/edge_device");
     let manifest =
         std::fs::read(fixture.join(RELEASE_MANIFEST_FILE_NAME)).expect("read the fixture manifest");
     let admitted =
