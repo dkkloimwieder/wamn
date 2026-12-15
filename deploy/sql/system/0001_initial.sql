@@ -38,9 +38,7 @@ CREATE SCHEMA identity AUTHORIZATION wamn_system;
 CREATE TABLE registry.integration_type (
     code      text PRIMARY KEY CHECK (code ~ '^[a-z][a-z0-9_-]*$'),
     runtime_type text NOT NULL CHECK (runtime_type IN ('host', 'wasm', 'native')),
-    exclusive boolean NOT NULL,
-    resource_key_template text CHECK (resource_key_template <> ''),
-    CHECK (exclusive = (resource_key_template IS NOT NULL))
+    local_only boolean NOT NULL
 );
 CREATE TABLE registry.integration_type_version (
     integration_type text NOT NULL REFERENCES registry.integration_type (code),
@@ -1182,9 +1180,9 @@ BEGIN
 END
 $record_history$;
 
-INSERT INTO registry.integration_type (code, runtime_type, exclusive, resource_key_template) VALUES
-    ('http', 'host', false, NULL), ('gcs', 'host', false, NULL), ('s3', 'host', false, NULL),
-    ('modbus', 'wasm', true, 'tcp:{authority}');
+INSERT INTO registry.integration_type (code, runtime_type, local_only) VALUES
+    ('http', 'host', false), ('gcs', 'host', false), ('s3', 'host', false),
+    ('modbus', 'wasm', true);
 
 INSERT INTO registry.integration_type_version
     (integration_type, version, digest, parameter_schema, operations, exports, write_interfaces, published_at) VALUES

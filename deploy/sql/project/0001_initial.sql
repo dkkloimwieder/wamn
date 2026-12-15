@@ -93,15 +93,11 @@ CREATE TABLE platform.connection (
     auth_type text NOT NULL,
     external_system_id uuid REFERENCES platform.external_system (id),
     target_id uuid NOT NULL,
-    resource_key text,
     authority text CHECK (authority IS NULL OR authority <> ''),
     active_generation bigint NOT NULL,
     service_principal_id uuid NOT NULL UNIQUE,
     active boolean NOT NULL DEFAULT true
 );
-CREATE UNIQUE INDEX connection_resource_per_target
-    ON platform.connection (target_id, resource_key)
-    WHERE resource_key IS NOT NULL;
 
 CREATE TABLE platform.connection_event_type (
     code text PRIMARY KEY,

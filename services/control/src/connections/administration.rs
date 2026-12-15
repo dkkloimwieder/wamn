@@ -1,6 +1,6 @@
 //! Connection administration in one project database, with system-owned type metadata.
 
-use std::{borrow::Cow, fmt};
+use std::fmt;
 
 use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection, Postgres};
@@ -247,7 +247,7 @@ pub(crate) fn read_system_facts<'a, 'connection>(
                     operation.name(),
                     org,
                     Some(env.as_str()),
-                    metadata.exclusive,
+                    metadata.local_only,
                 )
                 .await,
             );
@@ -455,25 +455,14 @@ pub(crate) async fn prepare_write(
         parameters,
         metadata.credential_schema.as_ref(),
     )?;
-    let insert = if let Some(target) = target {
-        let resource = resource_key(
-            metadata.resource_key_template.as_deref(),
-            authority,
-            &schemas,
-            parameters,
-        )?;
-        Some(ConnectionInsert {
-            id,
-            integration: integration.to_owned(),
-            auth: auth.to_owned(),
-            external,
-            target,
-            resource,
-            authority: authority.map(str::to_owned),
-        })
-    } else {
-        None
-    };
+    let insert = target.map(|target| ConnectionInsert {
+        id,
+        integration: integration.to_owned(),
+        auth: auth.to_owned(),
+        external,
+        target,
+        authority: authority.map(str::to_owned),
+    });
     let token_change = token_change(
         activating,
         auth,
@@ -580,43 +569,6 @@ pub(crate) fn validate_credential(
         }
     }
     Ok(())
-}
-
-fn resource_key(
-    template: Option<&str>,
-    authority: Option<&str>,
-    schemas: &[&Value],
-    parameters: &Value,
-) -> Result<Option<String>, ConnectionError> {
-    let Some(template) = template else {
-        return Ok(None);
-    };
-    let mut resource = template.to_owned();
-    for part in template.split('{').skip(1) {
-        let field = part
-            .split_once('}')
-            .ok_or_else(|| refuse("invalid_input", "resource_key"))?
-            .0;
-        if field == "authority"
-            && let Some(authority) = authority
-        {
-            resource = resource.replace("{authority}", authority);
-            continue;
-        }
-        if !schemas
-            .iter()
-            .any(|schema| schema["properties"][field]["immutable"] == true)
-        {
-            return Err(refuse("invalid_input", "resource_key"));
-        }
-        let value = match parameters.get(field) {
-            Some(Value::String(value)) => Cow::Borrowed(value.as_str()),
-            None | Some(Value::Null) => return Err(refuse("invalid_input", "resource_key")),
-            Some(value) => Cow::Owned(value.to_string()),
-        };
-        resource = resource.replace(&format!("{{{field}}}"), &value);
-    }
-    Ok(Some(resource))
 }
 
 fn token_change(

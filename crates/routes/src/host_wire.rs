@@ -237,8 +237,6 @@ pub struct ConnectionSummary {
     pub external_system_id: Option<String>,
     pub target_id: String,
     #[schemars(schema_with = "nullable::<String>")]
-    pub resource_key: Option<String>,
-    #[schemars(schema_with = "nullable::<String>")]
     pub authority: Option<String>,
     pub active_generation: i64,
     pub service_principal_id: String,

@@ -832,6 +832,8 @@ Status, 2026-12-15: built on the branch `packages-layout` (`wamn-g7s1i`). The gu
 - `docs/architecture/execution.md` still describes that lock. The text is removed.
 - `http` is not renamed. One row serves cloud and local targets (F, `crates/http/src/network_policy.rs::allows`).
 
+Status, 2026-12-15: built on the branch `catalog-local-only` (`wamn-brlnk`). `local_only` replaces `exclusive` in system migration 1. The resource key, its index, the refusal `resource_in_use` and the lease text are removed. The refusal code is now `local_only_connection_requires_local_target`.
+
 **24.3 Integration state (ruled)**
 
 The package `wamn_integration` is replaced by one platform table and two host functions.

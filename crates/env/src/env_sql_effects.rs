@@ -1458,7 +1458,7 @@ pub(crate) async fn integration_binding(
     connection: &ConnectionBinding,
 ) -> anyhow::Result<Option<IntegrationBinding>> {
     let row = sqlx::query(
-        "SELECT t.code,t.runtime_type,v.parameter_schema,v.digest,t.exclusive,
+        "SELECT t.code,t.runtime_type,v.parameter_schema,v.digest,t.local_only,
                 v.exports,v.write_interfaces,destination.type
          FROM registry.integration_type t
          JOIN registry.target destination
@@ -1482,7 +1482,7 @@ pub(crate) async fn integration_binding(
             runtime: row.try_get(1)?,
             schema: row.try_get(2)?,
             digest: row.try_get(3)?,
-            exclusive: row.try_get(4)?,
+            local_only: row.try_get(4)?,
             exports: row.try_get(5)?,
             write_interfaces: row.try_get(6)?,
             placement: row.try_get(7)?,

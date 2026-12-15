@@ -113,10 +113,10 @@ pub(super) async fn analyse(
         )
         .await?
         .ok_or_else(|| refuse("connection_unavailable", name))?;
-        if row.exclusive && row.placement == "cloud" {
+        if row.local_only && row.placement == "cloud" {
             return Err(refuse(
-                "exclusive_connection_requires_local_target",
-                format!("connection {name}: exclusive connections belong to local targets"),
+                "local_only_connection_requires_local_target",
+                format!("connection {name}: local_only connections belong to local targets"),
             ));
         }
         let runtime = row.runtime.as_str();

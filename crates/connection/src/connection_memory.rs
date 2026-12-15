@@ -40,7 +40,6 @@ pub struct ConnectionFact {
     pub credential_id: Option<uuid::Uuid>,
     pub service_principal_id: wamn_identity_protocol::PrincipalId,
     pub target_id: uuid::Uuid,
-    pub resource_key: Option<String>,
     pub authority: Option<String>,
 }
 

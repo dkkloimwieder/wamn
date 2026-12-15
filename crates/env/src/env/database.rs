@@ -59,7 +59,7 @@ pub struct IntegrationBinding {
     pub runtime: String,
     pub schema: Option<serde_json::Value>,
     pub digest: Option<String>,
-    pub exclusive: bool,
+    pub local_only: bool,
     pub exports: Vec<String>,
     pub write_interfaces: Vec<String>,
     pub placement: String,

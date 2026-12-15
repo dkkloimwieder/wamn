@@ -39,10 +39,9 @@ pub(super) fn connection_refusal(error: ConnectionError) -> Refusal {
         },
         "not_found" => DeclaredRefusal::NotFound { field },
         "referenced" => DeclaredRefusal::Referenced { field },
-        "resource_in_use" => DeclaredRefusal::ResourceInUse { field },
         "unsupported_auth_type" => DeclaredRefusal::UnsupportedAuthType { field },
-        "exclusive_connection_requires_local_target" => {
-            DeclaredRefusal::ExclusiveConnectionRequiresLocalTarget {
+        "local_only_connection_requires_local_target" => {
+            DeclaredRefusal::LocalOnlyConnectionRequiresLocalTarget {
                 field,
                 reason: json!(error.reason()),
             }
@@ -494,7 +493,6 @@ fn summary(
         auth_type,
         external_system_id,
         target_id,
-        resource_key,
         authority,
         active_generation,
         service_principal_id,
@@ -515,7 +513,6 @@ fn summary(
         auth_type,
         external_system_id: external_system_id.map(|id| id.to_string()),
         target_id: target_id.to_string(),
-        resource_key,
         authority,
         active_generation,
         service_principal_id: service_principal_id.to_string(),

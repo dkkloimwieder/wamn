@@ -1251,7 +1251,8 @@ The vendored CloudNativePG chart 0.29.2 exposes the Pooler mode and PgBouncer pa
 The system database owns the integration catalog, `registry.integration_type` and `registry.integration_type_version`.
 It also owns `registry.target`, the deployment target identities.
 The first system migration creates these tables.
-The catalog seeds `http`, `gcs`, and `s3`, each with `runtime_type = host` and `exclusive = false`.
+The catalog seeds `http`, `gcs`, and `s3`, each with `runtime_type = host` and `local_only = false`.
+It seeds `modbus` with `runtime_type = wasm` and `local_only = true`.
 The target table stores `id`, unique `name`, `type` (`local` or `cloud`), and `active`.
 It seeds one active target named `cloud`. Repeated schema upgrades create no additional seeds.
 These catalog and target tables exist only in the system database and grant no application access.
