@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use common::host::{FIXTURE, FIXTURE_PACKAGE, app_get, control, fixture, ready, runtime};
+use common::host::{FIXTURE, FIXTURE_PACKAGE, control, fixture, ready, role_list_status, runtime};
 use common::nats::capture_messages;
 use common::request::{delete_host, until, wait_host_restarted, wamn};
 use common::{
@@ -1104,7 +1104,7 @@ common::journey! {
         let status = within(
             CALL_DEADLINE,
             "list fixture roles through web",
-            app_get(env, FIXTURE, "role.list", &org.token().await?),
+            role_list_status(env, &org.token().await?),
         )
         .await?;
         ensure!(status == StatusCode::OK, "listing fixture roles answered {status}");

@@ -30,9 +30,9 @@ common::journey! {
 
         let old = request::delete_host(client, env, Some(0)).await?;
         request::wait_host_restarted(client, env, &old).await?;
-        let (status, answer) = request::read(&app.routes, "/widget/list", &json!({})).await?;
+        let (status, answer) = request::read(&app.routes, "/widget/list", &json!({"selector": {}})).await?;
         ensure!(
-            status == 200,
+            status == 200 && answer[0]["value"]["rows"].is_array(),
             "the first read after a restart answers {status}: {answer}"
         );
 

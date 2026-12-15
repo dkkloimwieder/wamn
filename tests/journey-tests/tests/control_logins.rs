@@ -84,7 +84,9 @@ common::journey! {
         command_status(org, "env.deactivate", env_input(), "inactive").await?;
         command_status(org, "project.activate", target_input(), "active").await?;
         assert_mirrors(&mut mirrors, [false, false]).await?;
-        assert_eq!(control_response(org, "env.list", target_input()).await?.status(), StatusCode::OK);
+        let result = control(org, "env.list", target_input()).await?;
+        let envs = result["envs"].as_array().context("reactivated project envs")?;
+        assert!(envs.iter().any(|env| env["name"] == target.env.as_str()));
         command_status(org, "env.activate", env_input(), "active").await?;
         assert_mirrors(&mut mirrors, [true, true]).await?;
         Ok(())
