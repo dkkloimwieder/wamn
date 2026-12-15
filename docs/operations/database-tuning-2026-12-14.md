@@ -89,7 +89,7 @@ The first attempt of the interrupted step failed with `env.operation_status refu
 
 The test creates a widget before the steps. The last check read that widget through the application, with a valid selector.
 
-All values are in `/var/tmp/wamn-rt/dt2/kind/results/database-tuning/steps.json`. A search of the results found no token, password or private key.
+All values are in [steps.json](database-tuning-2026-12-14/steps.json). A search of the results found no token, password or private key.
 
 The run before it used `9f81a663d`, which still compared the settings. Its times were similar: 198 to 211 s with a restart and 6 to 7 s with a reload. It ended red on the last check, because the list request had no selector.
 
@@ -121,7 +121,7 @@ Added: memory_defaults_and_project_overrides, environment_refuses_reserved_or_in
 Rewritten: recovery_accepts_saved_cluster_values_without_wal_parameters is now recovery_requires_the_saved_parameter_map. project_storage_sets_the_volume_and_wal_limits, deletion_renders_only_kept_objects_without_keep, the two WAL size tests and the capacity test read the new map.
 Test rules touched: 1, 2, 3 and 4.
 
-The complete live selection ran once on `f8563bbbe`, without the cluster tests. All 152 entries passed: 1,129 tests passed and none failed. The build of all tests in both workspaces passed. The summary is `/var/tmp/wamn-rt/dt2/sel/summary.tsv`. Only documentation and issues changed after that commit.
+The complete live selection ran once on `f8563bbbe`, without the cluster tests. All 152 entries passed: 1,129 tests passed and none failed. The build of all tests in both workspaces passed. The summary is [selection-summary.tsv](database-tuning-2026-12-14/selection-summary.tsv). Only documentation and issues changed after that commit.
 
 ## Not done
 
