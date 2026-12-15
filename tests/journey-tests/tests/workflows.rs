@@ -227,9 +227,9 @@ common::journey! {
             .await?;
         let mut database = app.env.observe().await?;
 
-        let (status, body) = workflows.request("/inline", &json!([{"selector": {}}])).await?;
+        let (status, body) = workflows.request("/inline", &json!([{}])).await?;
         ensure!(
-            status == 200 && body[0]["value"]["rows"].is_array(),
+            status == 200 && body.is_array(),
             "the inline request returns its read result: {status} {body}"
         );
         let rows = runs(&mut database, "inline").await?;
