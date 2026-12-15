@@ -388,6 +388,15 @@ Each decision gives the problem, the ruling or proposed direction, and the state
 - Default Deployment `maxUnavailable` is 25%, rounded down; at two replicas that already allows zero unavailable Pods. `minReadySeconds` delays availability after Pod readiness, but does not itself prove each application copy is ready. Neither an explicit `maxUnavailable: 0` nor spread/minReady settings substitute for the baseline availability check. [R13]
 - A host that comes back gets workloads from the current template (F, upstream `syncHost`). How long that takes is NV.
 
+**Status, 2026-12-15**
+
+- The cluster test ran on kind. The [corrected runs](../operations/host-handover-2026-12-14.md#corrected-runs) replace the "0 failed reads" conclusion of the first runs, which is withdrawn (`wamn-ea7dx`).
+- In the corrected runs, each request read a seeded widget through the edge. All 3,774 requests with one host pod and all 4,895 requests with two returned the widget, with no timeout. No time had no host that ran the application, and no time had no ready address.
+- Bounds: short reads at 10 requests each second, one run for each case. The rollout replaced the host image with the same binary in a new image.
+- The test does not cover writes, long requests, the loss of a node or a higher load.
+- The run with one host pod ended red after the measurement, in the trace capture (`wamn-dfuk7`). Its measurement files are complete.
+- Still open: the spread rule, the PodDisruptionBudget and a run on GKE.
+
 ### 4. Tabs revoke each other's login (slice 6 WP-02)
 
 **Ruled.** A reuse window in identity, fixed at 30 s. Not a setting. No Web Lock in the browser.
@@ -1058,6 +1067,14 @@ Keep CloudNativePG responsible for PostgreSQL reload/restart and primary/replica
 | Build/UI separation | Track the `build-platform --cluster` bucket coupling as its own fix; reuse built UI artifacts with deployment configuration supplied at runtime. |
 
 Use existing resolver/chart and deployment-journey tiers. No generic fault framework, universal hot reload, configuration revision service or live-database major-version upgrade path is part of this initial scope. The database fix comes first; broader settings can follow named operational needs. None of these checks was executed in this document review.
+
+**Status, 2026-12-15**
+
+Part 1 is built and on main (`wamn-mbhmt`). It adds the project `parameters` map, one resolved PostgreSQL map with defaults derived from memory, and refused names for the values that capture and the connection budget own. [Deployment](../operations/deployment.md) describes the input, and the [report](../operations/database-tuning-2026-12-14.md) has the kind run and the measured times.
+
+The completion contract: after Helm, WAMN waits for the CloudNativePG Ready condition for the current Cluster generation, the Database resource and the certificates. If the role limits rise or capacity is pending, it also waits for the role limits and `max_connections`. One limit of 600 s covers these waits. WAMN does not compare running PostgreSQL settings. The Ready condition does not prove that every configuration change is complete. A later reload or restart can interrupt the remaining database work in the same apply, or occur after apply completes.
+
+Open findings: `wamn-q0bwz` (P1, the residual of this contract), `wamn-gmddn` (a placement change, not tested), `wamn-fim46` (a database that refuses connections blocks an apply before Helm) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The effective configuration hash of 26.3 and the ordering of 26.4 are not built.
 
 ### 27. CDC and deployment: current rulings, findings and acceptance
 
