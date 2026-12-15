@@ -39,7 +39,6 @@ pub struct ConnectionFact {
     /// The credential of the active generation, when it has one.
     pub credential_id: Option<uuid::Uuid>,
     pub service_principal_id: wamn_identity_protocol::PrincipalId,
-    pub target_id: uuid::Uuid,
     pub authority: Option<String>,
 }
 

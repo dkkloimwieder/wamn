@@ -318,7 +318,7 @@ impl ConnectionCredentials {
 /// The connection memory reads (docs/architecture/execution.md#connection-memory).
 /// Connection generations are immutable. Credential values can be deleted.
 impl ConnectionCredentials {
-    /// The active generation, status, credential, principal, target and authority of one connection.
+    /// The active generation, status, credential, principal and authority of one connection.
     pub async fn connection_fact(
         &self,
         project: &wamn_registry::ProjectId,

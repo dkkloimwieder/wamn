@@ -78,7 +78,6 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
             status: ConnectionStatus::Active,
             credential_id: Some(uuid::Uuid::new_v4()),
             service_principal_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),
-            target_id: uuid::Uuid::new_v4(),
             authority: None,
         },
         ConnectionGeneration {

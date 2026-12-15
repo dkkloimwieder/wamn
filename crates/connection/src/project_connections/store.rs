@@ -35,7 +35,7 @@ impl<'a> ConnectionStore<'a> {
     }
 
     pub(crate) async fn fact(&mut self, id: &Uuid) -> Result<Option<ConnectionFact>, sqlx::Error> {
-        let Some(row) = sqlx::query("SELECT c.active_generation,c.active,g.credential_id,c.target_id,c.service_principal_id,c.authority FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.id=$1")
+        let Some(row) = sqlx::query("SELECT c.active_generation,c.active,g.credential_id,c.service_principal_id,c.authority FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.id=$1")
         .bind(id).fetch_optional(&mut *self.connection).await? else { return Ok(None); };
         Ok(Some(ConnectionFact {
             active_generation: row.try_get("active_generation")?,
@@ -45,7 +45,6 @@ impl<'a> ConnectionStore<'a> {
                 ConnectionStatus::Disabled
             },
             credential_id: row.try_get("credential_id")?,
-            target_id: row.try_get("target_id")?,
             authority: row.try_get("authority")?,
             service_principal_id: row.try_get::<Uuid, _>("service_principal_id")?.into(),
         }))
