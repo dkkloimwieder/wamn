@@ -28,7 +28,6 @@ pub(crate) struct ConnectionInsert {
     pub(crate) auth: String,
     pub(crate) external: Option<Uuid>,
     pub(crate) target: Uuid,
-    pub(crate) resource: Option<String>,
     pub(crate) authority: Option<String>,
 }
 
@@ -58,7 +57,6 @@ pub(crate) struct ConnectionRow {
     pub(crate) auth_type: String,
     pub(crate) external_system_id: Option<Uuid>,
     pub(crate) target_id: Uuid,
-    pub(crate) resource_key: Option<String>,
     pub(crate) authority: Option<String>,
     pub(crate) active_generation: i64,
     pub(crate) service_principal_id: Uuid,
@@ -90,8 +88,7 @@ pub(crate) struct WriteContext {
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct IntegrationMetadata {
     pub(crate) runtime_type: String,
-    pub(crate) exclusive: bool,
-    pub(crate) resource_key_template: Option<String>,
+    pub(crate) local_only: bool,
     pub(crate) auth_schema: Value,
     pub(crate) credential_schema: Option<Value>,
 }
@@ -283,8 +280,8 @@ impl<'a, 'session> Administration<'a, 'session> {
         name: &str,
         principal: PrincipalId,
     ) -> Result<(), ConnectionError> {
-        sqlx::query("INSERT INTO platform.connection(id,name,integration_type,auth_type,external_system_id,target_id,resource_key,active_generation,service_principal_id,authority) VALUES($1,$2,$3,$4,$5,$6,$7,1,$8,$9)")
-                .bind(row.id).bind(name).bind(&row.integration).bind(&row.auth).bind(row.external).bind(row.target).bind(row.resource.as_deref()).bind(Uuid::from(principal)).bind(row.authority.as_deref()).execute(&mut **self.project).await.map_err(connection_write_error)?;
+        sqlx::query("INSERT INTO platform.connection(id,name,integration_type,auth_type,external_system_id,target_id,active_generation,service_principal_id,authority) VALUES($1,$2,$3,$4,$5,$6,1,$7,$8)")
+                .bind(row.id).bind(name).bind(&row.integration).bind(&row.auth).bind(row.external).bind(row.target).bind(Uuid::from(principal)).bind(row.authority.as_deref()).execute(&mut **self.project).await.map_err(database_error)?;
 
         Ok(())
     }
@@ -428,7 +425,7 @@ impl<'a, 'session> Administration<'a, 'session> {
             .bind(id)
             .execute(&mut **self.project)
             .await
-            .map_err(connection_write_error)?;
+            .map_err(database_error)?;
         Ok(())
     }
 
@@ -443,7 +440,7 @@ impl<'a, 'session> Administration<'a, 'session> {
         .bind(id)
         .fetch_one(&mut **self.project)
         .await
-        .map_err(connection_write_error)?;
+        .map_err(database_error)?;
         sqlx::query(
             "DELETE FROM platform.credential_value value USING platform.credential credential
              WHERE value.credential_id=credential.id AND credential.connection_id=$1",
@@ -512,7 +509,7 @@ impl<'a, 'session> Administration<'a, 'session> {
     ) -> Result<ConnectionRow, ConnectionError> {
         sqlx::query(
             "SELECT c.id,c.name,c.integration_type,c.auth_type,c.external_system_id,
-                    c.target_id,c.resource_key,c.authority,c.active_generation,c.service_principal_id,
+                    c.target_id,c.authority,c.active_generation,c.service_principal_id,
                     c.active,g.parameters,to_jsonb(k.created_at) #>> '{}' AS credential_created_at,
                     k.created_by AS credential_created_by,
                     (SELECT CASE WHEN r.success THEN 'ok' ELSE 'failing' END
@@ -535,7 +532,6 @@ impl<'a, 'session> Administration<'a, 'session> {
             auth_type: row.try_get("auth_type")?,
             external_system_id: row.try_get("external_system_id")?,
             target_id: row.try_get("target_id")?,
-            resource_key: row.try_get("resource_key")?,
             authority: row.try_get("authority")?,
             active_generation: row.try_get("active_generation")?,
             service_principal_id: row.try_get("service_principal_id")?,
@@ -559,7 +555,7 @@ pub(crate) async fn integration_metadata(
     operation: &str,
 ) -> Result<Option<IntegrationMetadata>, ConnectionError> {
     sqlx::query_as(
-        "SELECT t.runtime_type, t.exclusive, t.resource_key_template,
+        "SELECT t.runtime_type, t.local_only,
                 a.parameter_schema AS auth_schema, a.credential_schema
          FROM registry.integration_type t CROSS JOIN registry.auth_type a
          WHERE t.code=$1 AND a.code=$2 AND ($3 OR EXISTS (
@@ -580,7 +576,7 @@ pub(crate) async fn target(
     operation: &str,
     org: &OrgId,
     env: Option<&str>,
-    exclusive: bool,
+    local_only: bool,
 ) -> Result<Uuid, ConnectionError> {
     let mut tx = system.begin().await.map_err(database_error)?;
     bind_actor(&mut tx, caller, operation).await?;
@@ -595,9 +591,9 @@ pub(crate) async fn target(
     .await
     .map_err(database_error)?
     .ok_or_else(|| refuse("invalid_input", "target_id"))?;
-    if exclusive && target_type == "cloud" {
+    if local_only && target_type == "cloud" {
         return Err(refuse(
-            "exclusive_connection_requires_local_target",
+            "local_only_connection_requires_local_target",
             "integration_type",
         ));
     }
@@ -659,17 +655,6 @@ pub(crate) async fn copy_source(
 
 pub(super) fn database_error(source: sqlx::Error) -> ConnectionError {
     ConnectionError::with_source("database_error", "connection", source.into())
-}
-
-fn connection_write_error(error: sqlx::Error) -> ConnectionError {
-    if error
-        .as_database_error()
-        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
-    {
-        refuse("resource_in_use", "resource_key")
-    } else {
-        database_error(error)
-    }
 }
 
 async fn bind_actor(

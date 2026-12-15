@@ -46,7 +46,7 @@ pub enum DeclaredRefusal {
     EnvNotFound {
         field: Value,
     },
-    ExclusiveConnectionRequiresLocalTarget {
+    LocalOnlyConnectionRequiresLocalTarget {
         field: Value,
         reason: Value,
     },
@@ -105,9 +105,6 @@ pub enum DeclaredRefusal {
         field: Value,
     },
     Referenced {
-        field: Value,
-    },
-    ResourceInUse {
         field: Value,
     },
     RoleNotFound {

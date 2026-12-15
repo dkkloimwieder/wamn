@@ -29,8 +29,8 @@ impl ConnectionError {
             "ipv6_authority_not_supported" => Some(
                 "the operator CRD's allowedHosts pattern has no bracketed IPv6 form; give a hostname that resolves to the device",
             ),
-            "exclusive_connection_requires_local_target" => {
-                Some("exclusive connections belong to local targets")
+            "local_only_connection_requires_local_target" => {
+                Some("local_only connections belong to local targets")
             }
             _ => None,
         }

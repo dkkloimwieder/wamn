@@ -302,7 +302,6 @@ const INTEGRATION_REFUSALS: &[RefusalSource] = &[
     TransactionInvariant("not_found", None),
     PermissionDenied,
     TransactionInvariant("referenced", None),
-    TransactionInvariant("resource_in_use", None),
     TransactionInvariant("unsupported_auth_type", None),
 ];
 
@@ -434,8 +433,8 @@ host_routes! {
             CREDENTIAL_KEY_UNAVAILABLE,
             TransactionInvariant("deployment_in_progress", None),
             TransactionInvariant(
-                "exclusive_connection_requires_local_target",
-                Some("Exclusive connections belong to local targets."),
+                "local_only_connection_requires_local_target",
+                Some("local_only connections belong to local targets."),
             ),
             TransactionInvariant("immutable_field", None),
             TransactionInvariant("invalid_input", None),
@@ -443,7 +442,6 @@ host_routes! {
             TransactionInvariant("not_found", None),
             PermissionDenied,
             TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
         ];
     ConnectionAuthorize(CONNECTION_AUTHORIZE, ConnectionAuthorizeRequest, ConnectionAuthorizeResult):
         Control, "connection.authorize", Command, "POST", ProjectAdmin,
@@ -457,7 +455,6 @@ host_routes! {
             TransactionInvariant("not_found", None),
             PermissionDenied,
             TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
             TransactionInvariant("unsupported_auth_type", None),
         ];
     ConnectionTest(CONNECTION_TEST, ConnectionTestRequest, ConnectionTest):
@@ -482,7 +479,6 @@ host_routes! {
             TransactionInvariant("not_found", None),
             PermissionDenied,
             TransactionInvariant("referenced", None),
-            TransactionInvariant("resource_in_use", None),
             TransactionInvariant("unsupported_auth_type", None),
         ];
     ConnectionDeactivate(CONNECTION_DEACTIVATE, ConnectionAuthorizeRequest, ConnectionStatusResult):
@@ -505,7 +501,6 @@ host_routes! {
             TransactionInvariant("ipv6_authority_not_supported", None),
             TransactionInvariant("not_found", None),
             PermissionDenied,
-            TransactionInvariant("resource_in_use", None),
         ];
     ConnectionList(CONNECTION_LIST, CaptureGapCloseRequest, ConnectionListResult):
         Control, "connection.list", Get, "GET", ProjectAdmin,

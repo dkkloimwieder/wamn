@@ -790,20 +790,8 @@ The admitted invocation supplies the workflow position and node configuration.
 Connection memory supplies current binding and credential state.
 The host does not rebuild release or workflow authority from SQL on an effect call.
 
-An exclusive connection acquires a resource lease, a lock held by its host, before its first call.
-Each project has a dedicated system database session for its cloud leases.
-The host resolves connection configuration for that project through connection memory.
-The session opens on the first exclusive cloud call.
-Its key is `hashtextextended('resource:' || target_id || ':' || resource_key, 0)`.
-Local targets use an in-process map with the same resource string.
-
-The host serializes calls from every component bound to the connection.
-A call waits up to 30 seconds for a lease, then returns its interface's `unavailable` error.
-If the session drops, the host refuses calls until it reacquires the leases that its connections still need.
-Readiness never waits for a resource lease.
-
 Deactivation refuses new calls. It lets calls already admitted finish.
-During shutdown, the host stops the queue, drains exclusive calls, and closes the lease session before native cleanup.
+During shutdown, the host stops the queue before native cleanup.
 
 Published versions record which exported interfaces permit writes in `write_interfaces`.
 Environment apply refuses a read declaration that imports one of those interfaces.

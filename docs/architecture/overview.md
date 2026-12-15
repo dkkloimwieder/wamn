@@ -60,7 +60,7 @@ Each library has one concern.
 | `crates/envelope` | `wamn-envelope` owns envelope encryption and the wrapping key interface |
 | `crates/gcp-metadata` | `wamn-gcp-metadata` reads access tokens and account email from the Google Cloud metadata server |
 | `crates/key` | `wamn-key` wraps data keys with a local key or through Cloud KMS |
-| `crates/connection` | `wamn-connection`: connection facts, credential reads, OAuth token refresh, resource leases, invocation context, and bound Wasm import dispatch |
+| `crates/connection` | `wamn-connection`: connection facts, credential reads, OAuth token refresh, invocation context, and bound Wasm import dispatch |
 | `crates/connection-type` | `wamn-connection-type`: portable connection definitions and runtime type identifiers |
 | `crates/blobstore` | `wamn-blobstore`: connection-authorized file and object storage |
 | `crates/storage` | `wamn-storage`: S3 and Google Cloud Storage transport |

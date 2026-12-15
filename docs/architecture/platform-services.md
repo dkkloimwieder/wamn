@@ -233,7 +233,7 @@ It bounds headers to 100 entries and 32 KiB.
 Each HTTP request ends at the earlier of its 30-second limit and the invocation deadline.
 OAuth token requests use the same deadline.
 Generic integration exports also share that deadline, including time spent waiting for an integration instance.
-Canceling an integration call retires its store and aborts its socket work before the connection lease ends.
+Canceling an integration call retires its store and aborts its socket work.
 After a successful export, the host retains the store only if its resource table is empty.
 Otherwise, it drops the store and aborts its socket work before returning.
 A queued caller starts a fresh store after it acquires the instance mutex.

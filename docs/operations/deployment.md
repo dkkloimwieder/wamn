@@ -1640,7 +1640,7 @@ On a fresh install, cert-manager issues the identity, NATS, and system database 
 Before you replace a signing root, plan a coordinated rollout.
 Include trust bundle updates, leaf certificate reissuance, and restarts for clients that load trust at startup.
 
-Runtime pools, OAuth transactions, and resource leases use SQLx with verified TLS.
+Runtime pools and OAuth transactions use SQLx with verified TLS.
 Component configuration names the database host, port, database, login Secret, and server CA source.
 Control reads its system database username from the mounted Secret. Other clients get the username from their configuration.
 The login and CA Secrets live in the consumer’s namespace. Shared identity, the platform SQL Job, and the org provisioning Jobs mount them in `platform`. Hosts and CDC readers mount their database credentials in the environment namespace. Control mounts its system login in the org namespace and reads project logins through Kubernetes.
