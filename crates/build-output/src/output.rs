@@ -47,6 +47,11 @@ pub fn output_root(package_root: &Path) -> PathBuf {
 /// Find the nearest Cargo workspace above the package.
 /// If no ancestor declares a workspace, use the package's parent.
 pub fn package_workspace(package_root: &Path) -> PathBuf {
+    if package_root.is_relative()
+        && let Ok(absolute) = std::path::absolute(package_root)
+    {
+        return package_workspace(&absolute);
+    }
     if package_root.file_name().is_none() {
         if let Ok(canonical) = package_root.canonicalize()
             && canonical.file_name().is_some()
@@ -133,6 +138,13 @@ mod tests {
     use std::path::Path;
 
     use super::output_root;
+
+    #[test]
+    fn relative_package_finds_the_workspace_above_the_current_directory() {
+        let package = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let relative = Path::new(package.path().file_name().unwrap());
+        assert_eq!(output_root(relative), output_root(package.path()));
+    }
 
     #[test]
     fn nested_package_uses_the_nearest_workspace() {
