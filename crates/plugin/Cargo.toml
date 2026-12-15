@@ -26,6 +26,7 @@ hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 url.workspace = true
+wasmtime-wasi = { workspace = true, features = ["p3"] }
 wasmtime-wasi-http.workspace = true
 wamn-blobstore.workspace = true
 http.workspace = true
@@ -48,6 +49,7 @@ wamn-role.workspace = true
 wash-runtime = { workspace = true, features = ["wasm_component_model_implements"] }
 
 [dev-dependencies]
+wat = "=1.254.2"
 tracing-subscriber.workspace = true
 wamn-test-infrastructure.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

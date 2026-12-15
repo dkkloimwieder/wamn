@@ -9,6 +9,8 @@ use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wit::{WitInterface, WitWorld};
 
+mod output;
+
 mod bindings {
     wash_runtime::wasmtime::component::bindgen!({
         inline: "package wamn:diagnostics; world logger {
@@ -84,6 +86,22 @@ impl Logger {
             )
         });
         let app = bound.as_ref().and_then(|(_, app)| app.as_deref());
+        let mut context = LogContext {
+            origin,
+            workload: Some(workload),
+            component: bound.as_ref().map(|(name, _)| name.as_ref()),
+            ..Default::default()
+        };
+        if let Some(app) = app {
+            context.org = Some(app.org.as_str());
+            context.env = Some(app.env.as_str());
+            context.project = Some(app.project.as_str());
+            context.app = Some(app.app.as_str());
+            context.audience = Audience::Application;
+        }
+        if context.origin.is_printed() {
+            return emit(severity, &context, message, fields);
+        }
         // Releases without connections have no ReleaseContext. Every admitted
         // application call still carries the host's session identity.
         let (target, name) = self
@@ -102,25 +120,16 @@ impl Logger {
         let edge = self
             .scopes
             .read::<Arc<EdgeInvocation>, _>(scope, Arc::clone);
-        let mut context = LogContext {
-            origin,
-            workload: Some(workload),
-            component: bound.as_ref().map(|(name, _)| name.as_ref()),
-            ..Default::default()
-        };
-        if let Some(app) = app {
-            context.org = Some(app.org.as_str());
-            context.env = Some(app.env.as_str());
-            context.project = Some(app.project.as_str());
-            context.app = Some(app.app.as_str());
-        } else if let Some(target) = target.as_ref().or(self.target.as_ref()) {
+        if app.is_none()
+            && let Some(target) = target.as_ref().or(self.target.as_ref())
+        {
             context.org = Some(target.org.as_str());
             context.env = Some(target.env.as_str());
             context.project = Some(target.project.as_str());
             context.app = name.as_ref().map(wamn_registry::AppName::as_str);
-        }
-        if context.app.is_some() {
-            context.audience = Audience::Application;
+            if context.app.is_some() {
+                context.audience = Audience::Application;
+            }
         }
         let digest;
         if let Some(call) = &call {
@@ -227,11 +236,16 @@ impl HostPlugin for Logger {
         }
     }
 
+    fn wasi_overrides(&self) -> WitWorld {
+        output::interfaces()
+    }
+
     async fn on_workload_item_bind<'a>(
         &self,
         item: &mut WorkloadItem<'a>,
         interfaces: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
+        output::bind(item)?;
         if interfaces.contains("wamn", "log", &[]) {
             guest::add_to_linker::<_, SharedCtx>(item.linker()?, extract_active_ctx)?;
         }

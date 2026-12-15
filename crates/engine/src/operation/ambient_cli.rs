@@ -28,6 +28,8 @@ impl HostPlugin for EmptyCli {
         WitWorld {
             imports: wamn_component_policy::AMBIENT_CLI_INTERFACES
                 .iter()
+                // The logger owns both output streams.
+                .filter(|interface| !matches!(**interface, "wasi:cli/stdout" | "wasi:cli/stderr"))
                 .map(|interface| WitInterface::from(format!("{interface}@0.2.0").as_str()))
                 .collect(),
             exports: HashSet::default(),
@@ -45,8 +47,6 @@ impl HostPlugin for EmptyCli {
         cli::environment::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
         cli::exit::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
         cli::stdin::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
-        cli::stdout::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
-        cli::stderr::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
         cli::terminal_input::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
         cli::terminal_output::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;
         cli::terminal_stdin::add_to_linker::<SharedCtx, WasiCli>(linker, empty_context)?;

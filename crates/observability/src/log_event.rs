@@ -12,7 +12,7 @@ use tracing_subscriber::{Layer, layer::Context};
 use uuid::Uuid;
 
 const TARGET: &str = "wamn::log_event";
-const MESSAGE_LIMIT: usize = 16 * 1024;
+pub const MESSAGE_LIMIT: usize = 16 * 1024;
 const FIELDS_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -32,13 +32,21 @@ pub enum Audience {
     Platform,
 }
 
-/// Native service code, the structured guest function, or stock WASI logging.
+/// Source of a diagnostic event.
 #[derive(Debug, Default)]
 pub enum Origin {
     #[default]
     Native,
     Guest,
     WasiLogging,
+    Stdout,
+    Stderr,
+}
+
+impl Origin {
+    pub fn is_printed(&self) -> bool {
+        matches!(self, Self::Stdout | Self::Stderr)
+    }
 }
 
 /// Supplied by the host from invocation authority or a workload binding.
@@ -84,7 +92,12 @@ pub fn emit(
         Origin::Native => "native",
         Origin::Guest => "guest",
         Origin::WasiLogging => "wasi-logging",
+        Origin::Stdout => "stdout",
+        Origin::Stderr => "stderr",
     };
+    let printed = context.origin.is_printed();
+    // A buffered stream can finish under an unrelated invocation.
+    let _detached = printed.then(|| opentelemetry::Context::new().attach());
     let cut = data.cut;
     let fields_json = data.finish();
     // tracing requires a static level at each call site.
@@ -95,6 +108,7 @@ pub fn emit(
                 app = context.app, component = context.component, workload = context.workload,
                 package = context.package, digest = context.digest, operation = context.operation,
                 run = context.run, fields_json = fields_json.as_deref(), fields_cut = cut,
+                message_cut = printed && message.len() == MESSAGE_LIMIT,
                 critical = matches!(severity, Severity::Critical))
         };
     }
@@ -210,6 +224,7 @@ impl Visit for Record {
     fn record_bool(&mut self, field: &Field, value: bool) {
         match field.name() {
             "critical" if self.trusted && value => self.envelope["severity"] = json!("critical"),
+            "message_cut" if self.trusted && value => self.truncated.push("message"),
             "fields_cut" if self.trusted => self.fields.cut = value,
             name if !self.trusted => self.fields.add(name, &json!(value)),
             _ => {}

@@ -7318,7 +7318,9 @@ dependencies = [
  "wamn-test-infrastructure",
  "wamn-workflow-graph",
  "wash-runtime",
+ "wasmtime-wasi",
  "wasmtime-wasi-http",
+ "wat",
 ]
 
 [[package]]
