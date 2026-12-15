@@ -1,9 +1,90 @@
 # Host handover measurement, 2026-12-14
 
-This report measures public reads while a platform rollout replaces the host pods.
+This report records what Kubernetes does while a platform rollout replaces the host pods.
 One case has one host pod, and one case has two.
-No read failed in either case.
+
+## Withdrawn conclusion
+
+The first version of this report said that no public read failed.
+That conclusion is withdrawn (`wamn-ea7dx`).
+The load sent `GET /widget/list` without the required `selector`.
+The route refuses such a request with HTTP status 200 and the error `invalid_input` in a body of 63 bytes.
+The test counted the status only and did not save the bodies.
+The saved traces hold 8,983 of the 9,019 requests, and each of them has an answer of 63 bytes.
+No request asked for application data in a valid form, so these runs do not show if application reads fail during a handover.
+The requests did pass through the web proxy to a host, and each got an HTTP answer.
+The times of the pods, the hosts, the application workloads and the addresses do not depend on the content of the answers, so they stay valid.
+
 The plan is [decision 1 of the audit](../plan/audit.md).
+
+## Corrected runs
+
+The test now creates one widget before the load, and each request sends the selector `{}`.
+A request succeeds only if its answer contains that widget.
+One read must succeed before the load starts.
+The test records the HTTP status, the success, the timeout and the latency of each request, but no row content.
+
+Each case ran one more time, on a fresh kind cluster, with the same load and the same strategy as the first runs.
+The platform and the test came from `83b8426cd92f4f1282882fcfe7ed566d6e02459f`.
+Its product code is the code of `main` at `2bc324ea3456c9a8a31b77c25a9f2a0b15259278`.
+
+| | One host pod | Two host pods |
+|---|---:|---:|
+| Requests sent | 3,774 | 4,895 |
+| Requests that returned the widget | 3,774 | 4,895 |
+| Failed requests | 0 | 0 |
+| HTTP status 200 | 3,774 | 4,895 |
+| Timeouts | 0 | 0 |
+| Time with no host that ran the application | 0 s | 0 s |
+| Time with no ready address in the endpoints | 0 s | 0 s |
+| Database restart during the load | no | no |
+| Result of the test process | failed in the trace capture | passed |
+
+Each request read the widget, also while the rollout replaced the host pods.
+This result is valid for short reads at 10 requests each second, in one run of each case.
+
+The process of the first case ended with exit code 101 after the measurement.
+The error was `capture traces: the collector trace file returned a short read`, as in the first runs (`wamn-dfuk7`).
+All measurement files of the case were complete at that time.
+The case did not run again.
+
+Latency in milliseconds. All requests succeeded, so the latency of successful requests is the same:
+
+| | Requests | p50 | p95 | p99 | Maximum |
+|---|---:|---:|---:|---:|---:|
+| One host pod, before | 1,663 | 3 | 5 | 10 | 44 |
+| One host pod, during | 310 | 3 | 11 | 15 | 33 |
+| One host pod, after | 1,801 | 4 | 13 | 17 | 30 |
+| Two host pods, before | 1,653 | 3 | 4 | 8 | 44 |
+| Two host pods, during | 1,441 | 3 | 10 | 14 | 36 |
+| Two host pods, after | 1,801 | 3 | 4 | 6 | 11 |
+
+The times are seconds after the change of the pod template.
+In the first case, the old pod and the new pod ran on the same node, `wamn-local-worker2`.
+In the second case, each pair ran on its own node.
+
+| Event | One host pod | Two host pods, first pair | Two host pods, second pair |
+|---|---:|---:|---:|
+| `wamn platform rollout` starts | -46.3 | -45.2 | - |
+| New host is registered | 1.8 | 1.8 | 8.5 |
+| Application is ready on the new host | 3.9 | 3.8 | 10.5 |
+| New address is in the endpoints | 4.0 | 3.9 | 10.6 |
+| New pod is ready | 6.5 | 6.4 | 12.6 |
+| Deletion of the old pod starts | 6.6 | 6.4 | 12.7 |
+| `wamn platform rollout` ends with exit code 0 | 10.4 | 15.9 | - |
+| Application is not ready on the old host | 13.4 | 35.5 | 16.9 |
+| Old address leaves the endpoints | 13.5 | 35.6 | 17.0 |
+| Old container ends | 17.6 | 40.3 | 21.3 |
+| Old pod is not ready | 18.6 | 33.8 | 22.0 |
+| Old pod is gone | 19.5 | 41.4 | 22.7 |
+| New state is settled | 31.0 | 144.2 | - |
+
+The new address was ready before the deletion of the old pod started.
+Each old address left the endpoints between 4 and 5 seconds before its container ended.
+In both cases, the command ended before the old pods were gone.
+
+The files of these runs are in [one host pod](host-handover-2026-12-14-corrected/one_host_pod_handover/) and [two host pods](host-handover-2026-12-14-corrected/two_host_pods_handover/).
+The sections below describe the first runs.
 
 ## What ran
 
@@ -26,8 +107,8 @@ The pin did not change the host pods.
 Each case ran once.
 The test set `host_pods` through the environment apply, and then waited for 60 seconds without a change.
 The wait included the database: its pod was ready and no setting waited for a restart.
-The load then sent 10 reads each second to `GET /widget/list` through the edge.
-Each read used a new client connection and had its own timeout of 70 seconds.
+The load then sent 10 requests each second to `GET /widget/list` through the edge.
+Each request used a new client connection and had its own timeout of 70 seconds.
 The web proxy ends a request after 60 seconds.
 The load ran for 120 seconds before the command started.
 It continued for 120 seconds after the wait for the settled state.
@@ -36,22 +117,20 @@ It continued for 120 seconds after the wait for the settled state.
 
 | | One host pod | Two host pods |
 |---|---:|---:|
-| Reads sent | 4,214 | 4,805 |
-| Status 200 | 4,214 | 4,805 |
+| Requests sent | 4,214 | 4,805 |
+| HTTP status 200, without application data | 4,214 | 4,805 |
 | Other status | 0 | 0 |
-| Failed reads | 0 | 0 |
+| Requests that read application data | 0 | 0 |
 | Timeouts | 0 | 0 |
-| Longest run of failures | 0 | 0 |
-| Time from first to last failure | none | none |
 | Time with no host that ran the application | 0 s | 0 s |
 | Time with no ready address in the endpoints | 0 s | 0 s |
 | Lowest number of hosts with a ready application | 1 | 2 |
 | Highest number of hosts with a ready application | 2 | 4 |
 | Database restart during the load | no | no |
 
-Latency in milliseconds, for all reads:
+Latency of these requests in milliseconds. It does not include a query of application data:
 
-| | Reads | p50 | p95 | p99 | Maximum |
+| | Requests | p50 | p95 | p99 | Maximum |
 |---|---:|---:|---:|---:|---:|
 | One host pod, before | 1,630 | 3 | 4 | 7 | 47 |
 | One host pod, during | 783 | 3 | 9 | 14 | 27 |
@@ -107,8 +186,6 @@ A dash means that the event does not apply.
 | New state is settled | 78.3 | 136.7 | - |
 | Old `Host` object is removed | 139.3 | 136.7 | 110.7 |
 | Load ends | 258.4 | 316.8 | - |
-| First failed read | none | none | - |
-| Last failed read | none | none | - |
 
 The first pair is old 1 and new 1. The second pair is old 2 and new 2.
 The command ended before the old pods were gone in both cases.
@@ -126,9 +203,9 @@ Until it left, the endpoints listed each old address as ready.
 
 ## Limits
 
-- The request log does not name the host that answered a read.
-- The web proxy ran as one pod. It tries a failed connection again after one second. No read during the rollout took longer than 27 ms.
-- The reads are short and do not write. The run does not measure long requests, writes or a higher rate.
+- The request log does not name the host that answered a request.
+- The web proxy ran as one pod. It tries a failed connection again after one second. No request during the rollout took longer than 27 ms.
+- The run does not measure application reads, long requests, writes or a higher rate.
 - The nodes are containers on one machine.
 - The start and end of a container have a resolution of one second. The other times are the moments at which the test saw each change.
 - The watches had no gap.
@@ -139,7 +216,7 @@ Until it left, the endpoints listed each old address as ready.
 
 Each case has a directory: [one host pod](host-handover-2026-12-14/one_host_pod_handover/) and [two host pods](host-handover-2026-12-14/two_host_pods_handover/).
 
-- `requests.csv`: one line for each read, with its start time, status and latency.
+- `requests.csv`: one line for each request, with its start time, HTTP status and latency.
 - `timeline.jsonl`: one line for each observed change of an object. A null change means that the object is gone.
 - `markers.json`: the start and end of the load and of the rollout.
 - `summary.json`: the figures of this report.

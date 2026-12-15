@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::time::{Instant, interval, sleep, timeout};
-use wamn_http_client::{HttpClient, HttpError, HttpRequest};
+use wamn_http_client::{HttpClient, HttpRequest};
 use wamn_kubernetes::job::WORKER_JOB_DEADLINE;
 
 common::journey! {
@@ -104,10 +104,23 @@ async fn measure(case: &str, count: usize) -> Result<()> {
         "cannot create API service: {}",
         response.status()
     );
-    let [service] = serde_json::from_slice::<[Value; 1]>(&common::response_body(response).await?)?;
-    let token = service["value"]["token"]
-        .as_str()
-        .context("API service token")?;
+    let [mut service] =
+        serde_json::from_slice::<[Value; 1]>(&common::response_body(response).await?)?;
+    let Some(Value::String(token)) = service.pointer_mut("/value/token").map(Value::take) else {
+        anyhow::bail!("missing API service token");
+    };
+    app.routes.bearer = token;
+    let id = uuid::Uuid::now_v7().to_string();
+    let created = app
+        .routes
+        .create(&id, &id, &id, "standard")
+        .await
+        .map_err(|_| anyhow::anyhow!("widget creation failed"))?;
+    ensure!(
+        created["value"]["id"] == id,
+        "widget creation returned the wrong id"
+    );
+
     let log = File::create(dir.join("rollout.log"))?;
     let mut command = Command::from(env.org.cluster.command());
     command
@@ -116,8 +129,8 @@ async fn measure(case: &str, count: usize) -> Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     let mut csv = File::create(dir.join("requests.csv"))?;
-    writeln!(csv, "number,start_ms,status,latency_ms")?;
-    let (mut markers, rows) = load(&app, token, &mut csv, &mut recorder, &mut command).await?;
+    writeln!(csv, "number,start_ms,status,success,timeout,latency_ms")?;
+    let (mut markers, rows) = load(&app, &id, &mut csv, &mut recorder, &mut command).await?;
     recorder.events.sort_by_key(|event| event.time);
     summary::templates(&recorder.events, &mut markers);
     let report = summary::report(&recorder.events, &rows, &markers);
@@ -189,19 +202,37 @@ struct Read {
     number: usize,
     start_ms: i64,
     status: String,
+    success: bool,
+    timeout: bool,
     latency_ms: u128,
 }
 
 async fn load(
     app: &App,
-    token: &str,
+    id: &str,
     csv: &mut File,
     recorder: &mut observe::Recorder,
     command: &mut Command,
 ) -> Result<(Markers, Vec<Read>)> {
     // HttpClient disables Hyper's retries and limits only idle connections.
     let client = HttpClient::builder(Duration::from_secs(70)).build()?;
-    let url = format!("{}/widget/list", app.routes.endpoint);
+    let mut url = url::Url::parse(&format!("{}/widget/list", app.routes.endpoint))?;
+    url.query_pairs_mut().append_pair("selector", "{}");
+    let request = |number| {
+        let request = client
+            .request(hyper::Method::GET, url.as_str())
+            .header("Host", &app.routes.host)
+            .header("Connection", "close")
+            .bearer_auth(&app.routes.bearer);
+        read(number, request, id)
+    };
+    let initial = request(0).await;
+    ensure!(
+        initial.success,
+        "initial widget read failed (status {})",
+        initial.status
+    );
+
     let mut ticks = interval(Duration::from_millis(100));
     let mut pending = FuturesUnordered::new();
     let mut rows = Vec::new();
@@ -213,8 +244,8 @@ async fn load(
     let mut record = |row: Read| {
         let saved = writeln!(
             csv,
-            "{},{},{},{}",
-            row.number, row.start_ms, row.status, row.latency_ms
+            "{},{},{},{},{},{}",
+            row.number, row.start_ms, row.status, row.success, row.timeout, row.latency_ms
         );
         rows.push(row);
         saved.context("write requests.csv")
@@ -226,12 +257,8 @@ async fn load(
             tokio::select! {
                 outcome = &mut run => break outcome,
                 _ = ticks.tick() => {
-                    number+=1;
-                    let request=client.request(hyper::Method::GET,url.as_str())
-                        .header("Host",&app.routes.host)
-                        .header("Connection","close")
-                        .bearer_auth(token);
-                    pending.push(read(number,request));
+                    number += 1;
+                    pending.push(request(number));
                 }
                 Some(row) = pending.next(), if !pending.is_empty() => {
                     if let Err(error)=record(row){break Err(error);}
@@ -248,24 +275,33 @@ async fn load(
     Ok((markers, rows))
 }
 
-async fn read(number: usize, request: HttpRequest) -> Read {
+async fn read(number: usize, request: HttpRequest, id: &str) -> Read {
     let start_ms = now();
     let start = Instant::now();
     let result = async {
-        let mut response = request.send().await?;
-        while response.chunk().await?.is_some() {}
-        Ok::<_, HttpError>(response.status().as_u16())
+        let response = request.send().await?;
+        anyhow::Ok((response.status(), common::response_body(response).await?))
     }
     .await;
     let latency_ms = start.elapsed().as_millis();
-    let status = match result {
-        Ok(code) => code.to_string(),
-        Err(error) => classify(&error).to_owned(),
+    let (status, success) = match result {
+        Ok((status, body)) => {
+            let success = status == hyper::StatusCode::OK
+                && serde_json::from_slice::<[Value; 1]>(&body).is_ok_and(|[answer]| {
+                    answer["value"]["rows"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+                });
+            (status.as_u16().to_string(), success)
+        }
+        Err(error) => (classify(error.as_ref()).to_owned(), false),
     };
     Read {
         number,
         start_ms,
+        timeout: status == "timeout",
         status,
+        success,
         latency_ms,
     }
 }
