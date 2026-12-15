@@ -817,6 +817,10 @@ For limits above 100, the budget allows one connection per 2 MiB of configured d
 PostgreSQL counts workers and WAL senders against its backend limit. The chart reserves room for those processes before it sets `max_connections`.
 If a change would exceed a project's budget, `wamn env apply --env env.yaml` refuses before it changes the environment.
 When you change `host_pods` or the guest pool size, include each hosted project that lacks saved sizing.
+An apply changes every project database first and changes the host pods last.
+When `host_pods` or `guest_pool_size` goes down, the database limits drop while the larger set of host pods still runs.
+Until the host step ends, requests that need a new database connection can fail.
+Scale down when the load is low.
 Give each project its own `projects[].database` entry in the environment file.
 Set `instances`, `storage`, `cpu`, and `memory` in each `database` entry.
 Set `storage_class` in the same entry to select a Kubernetes StorageClass for the database disk.

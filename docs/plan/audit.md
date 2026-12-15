@@ -1076,6 +1076,8 @@ The completion contract: after Helm, WAMN waits for the CloudNativePG Ready cond
 
 Open findings: `wamn-q0bwz` (P1, the residual of this contract), `wamn-gmddn` (a placement change, not tested), `wamn-fim46` (a database that refuses connections blocks an apply before Helm) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The effective configuration hash of 26.3 and the ordering of 26.4 are not built.
 
+Hosts-first on a decrease is not built (`wamn-0wd8n`). The reason: a retry after a failed project step skips each project that the file does not name, unless the project carries the pending marker (`lifecycle.rs::validate_project_sizing`). This is untested. [Deployment](../operations/deployment.md) tells the operator to scale down at low load.
+
 #### Database restarts
 
 A database restart is downtime. CloudNativePG 1.30.3 states that the update process "inevitably generates a downtime" for the applications (upstream `docs/src/rolling_update.md`), and WAMN does not promise more. On kind, each primary restart took about 200 s. Most of that time is the smart shutdown wait of 180 s, the default of `smartShutdownTimeout`. Nothing in this list is decided or built. Each item needs a test under real load when cluster testing resumes, and no option is chosen until those tests are done:
