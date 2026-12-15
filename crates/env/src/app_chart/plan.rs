@@ -360,13 +360,18 @@ fn http_connection_ports(definition: &serde_json::Value) -> anyhow::Result<[Opti
     Ok([Some(primary), token])
 }
 
-/// Unnamed platform imports, including bound when the workload has integration siblings.
+/// Unnamed host interfaces, including logging for components that only print.
 pub fn host_interfaces<'a>(
     components: impl IntoIterator<Item = &'a ComponentDescriptor>,
     has_integrations: bool,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
+    // A host entry opts the workload into the logger's WASI stream overrides.
+    let log = wamn_component_policy::PLATFORM_IMPORT_REGISTRY
+        .iter()
+        .find(|row| row.package == "wamn:log")
+        .context("wamn:log missing from platform imports")?;
     let mut packages =
-        std::collections::BTreeMap::<(&str, &str), (&str, std::collections::BTreeSet<&str>)>::new();
+        BTreeMap::from([(("wamn", "log"), (log.version, BTreeSet::from(["logging"])))]);
     for component in components {
         for import in &component.imports {
             let Some((package, rest)) = import.split_once('/') else {
@@ -801,6 +806,20 @@ mod tests {
             .collect();
         let route = render(&packages, &bindings).unwrap();
         assert_eq!(route.connection_ports, expected);
+    }
+
+    #[test]
+    fn printed_output_has_a_logger_without_a_log_import() {
+        let route = render(&packages(&[component("printer", &[], &[])]), &[]).unwrap();
+        assert!(route.host_interfaces.iter().any(|entry| {
+            entry["namespace"] == "wamn"
+                && entry["package"] == "log"
+                && entry["interfaces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "logging")
+        }));
     }
 
     #[test]

@@ -60,17 +60,71 @@ async fn partial_writes_wait_for_newline_or_close() {
 }
 
 #[test]
-fn full_line_emits_immediately_and_resumes_at_next_line() {
+fn exact_limit_waits_for_newline_without_a_cut_mark() {
     let (_guard, events) = capture();
     let mut lines = output().stream();
-    lines.append(&vec![b'x'; MESSAGE_LIMIT]);
-    let event = events.try_recv().unwrap();
-    assert_eq!(event["message"].as_str().unwrap().len(), MESSAGE_LIMIT);
-    assert_eq!(event["truncated"], serde_json::json!(["message"]));
-    lines.append(b"overflow\nnext\n");
-    drop(lines);
-    assert_eq!(events.try_recv().unwrap()["message"], "next");
+    let line = "x".repeat(MESSAGE_LIMIT);
+    lines.append(line.as_bytes());
     assert!(events.try_recv().is_err());
+    lines.append(b"\n");
+    let event = events.try_recv().unwrap();
+    assert_eq!(event["message"], line);
+    assert!(event.get("truncated").is_none());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn long_line_keeps_every_piece_and_resets_at_newline() {
+    let (_guard, events) = capture();
+    let mut lines = output().stream();
+    let line = format!(
+        "{}{}tail",
+        "x".repeat(MESSAGE_LIMIT),
+        "y".repeat(MESSAGE_LIMIT)
+    );
+    lines.append(line.as_bytes());
+    lines.append(b"\nnext\n");
+    for piece in line.as_bytes().chunks(MESSAGE_LIMIT) {
+        let event = events.try_recv().unwrap();
+        assert_eq!(event["message"].as_str().unwrap().as_bytes(), piece);
+        assert_eq!(event["truncated"], serde_json::json!(["message"]));
+    }
+    let next = events.try_recv().unwrap();
+    assert_eq!(next["message"], "next");
+    assert!(next.get("truncated").is_none());
+}
+
+#[test]
+fn split_character_stays_whole_across_writes_and_close() {
+    let (_guard, events) = capture();
+    let mut lines = output().stream();
+    let prefix = "x".repeat(MESSAGE_LIMIT - 1);
+    lines.append(prefix.as_bytes());
+    lines.append(b"\xe2\x82");
+    let first = events.try_recv().unwrap();
+    assert_eq!(first["message"], prefix);
+    assert_eq!(first["truncated"], serde_json::json!(["message"]));
+    lines.append(b"\xac");
+    drop(lines);
+    let last = events.try_recv().unwrap();
+    assert_eq!(last["message"], "€");
+    assert_eq!(last["truncated"], serde_json::json!(["message"]));
+}
+
+#[test]
+fn replacement_characters_do_not_displace_output() {
+    let (_guard, events) = capture();
+    let mut lines = output().stream();
+    lines.append(&vec![0xff; MESSAGE_LIMIT / 2]);
+    lines.append(b"end\n");
+    let mut text = String::new();
+    for event in events.try_iter() {
+        let piece = event["message"].as_str().unwrap();
+        assert!(piece.len() <= MESSAGE_LIMIT);
+        assert_eq!(event["truncated"], serde_json::json!(["message"]));
+        text.push_str(piece);
+    }
+    assert_eq!(text, "�".repeat(MESSAGE_LIMIT / 2) + "end");
 }
 
 #[test]

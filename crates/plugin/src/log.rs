@@ -73,8 +73,7 @@ impl Logger {
     fn write(
         &self,
         scope: &str,
-        workload: &str,
-        origin: Origin,
+        context: LogContext<'_>,
         severity: Severity,
         message: &str,
         fields: &Map<String, Value>,
@@ -87,10 +86,8 @@ impl Logger {
         });
         let app = bound.as_ref().and_then(|(_, app)| app.as_deref());
         let mut context = LogContext {
-            origin,
-            workload: Some(workload),
             component: bound.as_ref().map(|(name, _)| name.as_ref()),
-            ..Default::default()
+            ..context
         };
         if let Some(app) = app {
             context.org = Some(app.org.as_str());
@@ -192,8 +189,11 @@ impl guest::Host for ActiveCtx<'_> {
         let logger = self.try_get_plugin::<Logger>(ID)?;
         logger.write(
             &self.component_id,
-            &self.workload_id,
-            Origin::Guest,
+            LogContext {
+                workload: Some(&self.workload_id),
+                origin: Origin::Guest,
+                ..Default::default()
+            },
             severity!(guest, level),
             &message,
             &decode(fields),
@@ -213,8 +213,11 @@ impl wasi::Host for ActiveCtx<'_> {
         let fields = Map::from_iter([("context".to_owned(), Value::String(context))]);
         logger.write(
             &self.component_id,
-            &self.workload_id,
-            Origin::WasiLogging,
+            LogContext {
+                workload: Some(&self.workload_id),
+                origin: Origin::WasiLogging,
+                ..Default::default()
+            },
             severity!(wasi, level),
             &message,
             &fields,
@@ -333,8 +336,11 @@ mod tests {
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
             logger.write(
                 "call",
-                "workload",
-                Origin::Guest,
+                LogContext {
+                    workload: Some("workload"),
+                    origin: Origin::Guest,
+                    ..Default::default()
+                },
                 Severity::Info,
                 "message",
                 &fields,

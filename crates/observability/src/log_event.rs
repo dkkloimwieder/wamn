@@ -54,6 +54,7 @@ impl Origin {
 pub struct LogContext<'a> {
     pub audience: Audience,
     pub origin: Origin,
+    pub message_cut: bool,
     pub org: Option<&'a str>,
     pub env: Option<&'a str>,
     pub project: Option<&'a str>,
@@ -108,7 +109,7 @@ pub fn emit(
                 app = context.app, component = context.component, workload = context.workload,
                 package = context.package, digest = context.digest, operation = context.operation,
                 run = context.run, fields_json = fields_json.as_deref(), fields_cut = cut,
-                message_cut = printed && message.len() == MESSAGE_LIMIT,
+                message_cut = context.message_cut,
                 critical = matches!(severity, Severity::Critical))
         };
     }

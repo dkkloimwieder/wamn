@@ -12,7 +12,9 @@ use wasmtime_wasi::cli::{IsTerminal, StdoutStream, WasiCli, WasiCliView};
 use wasmtime_wasi::p2::{DynOutputStream, OutputStream, Pollable, StreamResult};
 use wasmtime_wasi::p3::bindings::cli::{stderr, stdout};
 
-use super::{ID, Logger, Map, Origin, Severity, SharedCtx, WitInterface, WitWorld, WorkloadItem};
+use super::{
+    ID, LogContext, Logger, Map, Origin, Severity, SharedCtx, WitInterface, WitWorld, WorkloadItem,
+};
 
 const OUTPUTS: [(&str, &str, &str, bool); 2] = [
     (
@@ -135,17 +137,18 @@ impl Lines {
     fn append(&mut self, bytes: &[u8]) {
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let text = part.strip_suffix(b"\n");
-            if !self.truncated {
-                let bytes = text.unwrap_or(part);
-                self.pending.extend_from_slice(
-                    &bytes[..bytes.len().min(MESSAGE_LIMIT - self.pending.len())],
-                );
-                self.truncated = self.pending.len() == MESSAGE_LIMIT;
-                if self.truncated || text.is_some() {
-                    self.send();
+            let mut bytes = text.unwrap_or(part);
+            while !bytes.is_empty() {
+                let take = bytes.len().min(MESSAGE_LIMIT - self.pending.len());
+                self.pending.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if !bytes.is_empty() {
+                    self.truncated = true;
+                    self.send(complete_prefix(&self.pending));
                 }
             }
             if text.is_some() {
+                self.send(self.pending.len());
                 self.truncated = false;
             }
         }
@@ -153,11 +156,25 @@ impl Lines {
 
     fn finish(&mut self) {
         if !self.pending.is_empty() {
-            self.send();
+            self.send(self.pending.len());
         }
     }
 
-    fn send(&mut self) {
+    fn send(&mut self, end: usize) {
+        // Replacement characters can expand invalid input beyond the byte limit.
+        let message = String::from_utf8_lossy(&self.pending[..end]);
+        let mut rest = message.as_ref();
+        while rest.len() > MESSAGE_LIMIT {
+            let (piece, tail) = rest.split_at(rest.floor_char_boundary(MESSAGE_LIMIT));
+            self.write_piece(piece, true);
+            self.truncated = true;
+            rest = tail;
+        }
+        self.write_piece(rest, self.truncated);
+        self.pending.drain(..end);
+    }
+
+    fn write_piece(&self, message: &str, message_cut: bool) {
         let (origin, severity) = if self.output.error {
             (Origin::Stderr, Severity::Error)
         } else {
@@ -165,14 +182,30 @@ impl Lines {
         };
         self.output.logger.write(
             &self.output.component,
-            &self.output.workload,
-            origin,
+            LogContext {
+                workload: Some(&self.output.workload),
+                origin,
+                message_cut,
+                ..Default::default()
+            },
             severity,
-            &String::from_utf8_lossy(&self.pending),
+            message,
             &Map::new(),
         );
-        self.pending.clear();
     }
+}
+
+// Keep only an incomplete trailing sequence for the next write.
+fn complete_prefix(bytes: &[u8]) -> usize {
+    let mut rest = bytes;
+    while let Err(error) = str::from_utf8(rest) {
+        rest = &rest[error.valid_up_to()..];
+        let Some(len) = error.error_len() else {
+            return bytes.len() - rest.len();
+        };
+        rest = &rest[len..];
+    }
+    bytes.len()
 }
 
 impl Drop for Lines {
