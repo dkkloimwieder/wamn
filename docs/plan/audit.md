@@ -819,6 +819,8 @@ web/
 - `edge_device` stays in `fixtures/` until the edge design moves it.
 - Contracts stay in `wit/`. No folder split between cloud and local.
 
+Status, 2026-12-15: built on the branch `packages-layout` (`wamn-g7s1i`). The guests that moved to a new path inside the workspace build to new bytes. So the Modbus pin in system migration 1, the ingress pin and the edge device fixture follow them.
+
 **24.2 Integration catalog (ruled)**
 
 `registry.integration_type` keeps its name, its flat shape and its four rows: `http`, `gcs`, `s3`, `modbus`. One thing changes.
