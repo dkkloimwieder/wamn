@@ -1,0 +1,181 @@
+# Decision 24.1 report, branch packages-layout at 7afd85d76 (base main 24b0114eb)
+
+## Commits
+- 7afd85d76 docs(wamn-g7s1i): decision 24.1 status, and export the epic and its children
+- 58b9142f6 fix(wamn-g7s1i.5): the ingress pin follows the guest built from packages/guests
+- f268d9650 fix(wamn-g7s1i.5): the Modbus digest pin follows the guest built from packages/integrations
+- 02761f709 fix(wamn-g7s1i.5): the edge device fixture follows the guest built from packages/
+- 10be5485c refactor(wamn-g7s1i.1, wamn-g7s1i.2, wamn-g7s1i.3, wamn-g7s1i.4): move apps/ to the packages/ workspace
+
+## Folders, before -> after
+- apps/Cargo.toml, apps/Cargo.lock -> packages/Cargo.toml, packages/Cargo.lock
+- apps/crates/guest -> packages/crates/guest
+- apps/wamn_inventory, apps/wamn_issue_tracker -> packages/apps/
+- apps/netsuite, apps/rest_connector, apps/wamn_integration -> packages/integrations/
+- apps/guests/modbus -> packages/integrations/modbus
+- apps/guests (blob-put, http-page, http-request, ingress, jsonata-expression, label-render, transform, workflow-service, http-common.rs, node-errors.rs) -> packages/guests/
+- apps/platform_fixture, apps/platform_fixture_overlay, apps/rest_consumer_fixture, apps/edge_device -> packages/fixtures/
+- apps/platform_ui -> web/platform_ui
+- build output apps/target/wamn/<name> -> packages/target/wamn/<name>
+
+## Files changed for a path only
+- .dockerignore
+- .gitignore
+- .prettierignore
+- CLAUDE.md
+- Cargo.toml
+- Dockerfile
+- README.md
+- crates/build/src/inputs.rs
+- crates/build/src/palette.rs
+- crates/codegen/src/authoring.rs
+- crates/codegen/src/build.rs
+- crates/codegen/tests/internal/inventory_live.rs
+- crates/codegen/tests/internal/manifest_authoring.rs
+- crates/codegen/tests/internal/provenance_live.rs
+- crates/codegen/tests/internal/tracker_live.rs
+- crates/codegen/tests/support/platform_fixture.rs
+- crates/engine/src/engine.rs
+- crates/env/src/env/bindings.rs
+- crates/env/src/tests/project_authority.rs
+- crates/http/src/lib.rs
+- crates/release/src/publish_release.rs
+- crates/release/src/publish_release/package_sources.rs
+- docs/architecture/components.md
+- docs/architecture/data-access.md
+- docs/architecture/execution.md
+- docs/architecture/naming.md
+- docs/architecture/overview.md
+- docs/architecture/platform-services.md
+- docs/operations/building.md
+- docs/operations/deployment.md
+- docs/operations/development-loop.md
+- docs/operations/gcp.md
+- docs/operations/inventory-bench-report-2026-12-08-run3.md
+- docs/operations/inventory-bench-report-2026-12-08.md
+- docs/operations/inventory-bench-report-2026-12-11-block-ah.md
+- docs/operations/inventory-bench-report-2026-12-11-run13.md
+- docs/operations/inventory-cpu-profile-2026-12-09.md
+- docs/operations/inventory-read-cost-2026-12-09.md
+- docs/operations/running-tests.md
+- docs/operations/web-upload.md
+- docs/plan/inv-app-containment.md
+- docs/plan/inv-app.md
+- docs/plan/review-restructure.md
+- docs/plan/tracker.md
+- docs/structure.md
+- eslint.config.js
+- packages/Cargo.toml
+- packages/apps/wamn_inventory/README.md
+- packages/apps/wamn_inventory/component/src/current.rs
+- packages/apps/wamn_inventory/component/src/history.rs
+- packages/apps/wamn_inventory/component/src/lib.rs
+- packages/apps/wamn_inventory/component/src/open.rs
+- packages/apps/wamn_inventory/component/src/posting.rs
+- packages/apps/wamn_inventory/component/src/trace.rs
+- packages/apps/wamn_inventory/component/src/transaction.rs
+- packages/apps/wamn_inventory/web/package.json
+- packages/apps/wamn_issue_tracker/README.md
+- packages/apps/wamn_issue_tracker/component/src/ancestors.rs
+- packages/apps/wamn_issue_tracker/component/src/blocker_summary.rs
+- packages/apps/wamn_issue_tracker/component/src/dependency.rs
+- packages/apps/wamn_issue_tracker/component/src/document_link.rs
+- packages/apps/wamn_issue_tracker/component/src/documents.rs
+- packages/apps/wamn_issue_tracker/component/src/edit.rs
+- packages/apps/wamn_issue_tracker/component/src/file_link.rs
+- packages/apps/wamn_issue_tracker/component/src/files.rs
+- packages/apps/wamn_issue_tracker/component/src/lib.rs
+- packages/apps/wamn_issue_tracker/component/src/list.rs
+- packages/apps/wamn_issue_tracker/component/src/open.rs
+- packages/apps/wamn_issue_tracker/component/src/reorder.rs
+- packages/apps/wamn_issue_tracker/component/src/status_change.rs
+- packages/apps/wamn_issue_tracker/web/package.json
+- packages/fixtures/edge_device/README.md
+- packages/fixtures/edge_device/component/src/lib.rs
+- packages/fixtures/edge_device/component/src/sample.rs
+- packages/fixtures/edge_device/wamn.k
+- packages/fixtures/platform_fixture/component/src/data/mod.rs
+- packages/fixtures/platform_fixture/component/src/data/statements.rs
+- packages/fixtures/platform_fixture/component/src/lib.rs
+- packages/fixtures/platform_fixture/component/src/number.rs
+- packages/fixtures/platform_fixture/component/src/widget.rs
+- packages/fixtures/platform_fixture/component/src/widget_maker.rs
+- packages/fixtures/platform_fixture/wamn.k
+- packages/fixtures/platform_fixture_overlay/component/src/lib.rs
+- packages/fixtures/rest_consumer_fixture/README.md
+- packages/fixtures/rest_consumer_fixture/component/src/lib.rs
+- packages/integrations/netsuite/README.md
+- packages/integrations/netsuite/component/src/lib.rs
+- packages/integrations/netsuite/component/src/operations.rs
+- packages/integrations/rest_connector/component/src/lib.rs
+- packages/integrations/wamn_integration/README.md
+- packages/integrations/wamn_integration/component/Cargo.toml
+- packages/integrations/wamn_integration/component/src/lib.rs
+- packages/integrations/wamn_integration/component/src/log.rs
+- packages/integrations/wamn_integration/component/src/setting.rs
+- pnpm-lock.yaml
+- pnpm-workspace.yaml
+- services/cli/src/integration_verbs.rs
+- services/control/src/host_route/tests.rs
+- services/edge/tests/bundle.rs
+- test-support/fixture-package/src/lib.rs
+- tests/journey-tests/tests/inventory.rs
+- tests/journey-tests/tests/tracker.rs
+- web/README.md
+- web/platform_ui/README.md
+- web/platform_ui/openapi-ts.config.ts
+- web/platform_ui/src/control-client.ts
+- web/platform_ui/test/control-authority.test.ts
+- web/platform_ui/test/env.test.tsx
+- web/runtime/src/index.ts
+- web/runtime/src/wire.ts
+- xtask/src/journey_cluster.rs
+- xtask/src/machete.rs
+- xtask/src/platform.rs
+- xtask/src/preflight.rs
+- xtask/src/tasks.rs
+- xtask/src/test_changes.rs
+- xtask/src/tracker_example_data.rs
+
+## Logic or pinned bytes
+- crates/build-output/src/output.rs, lib.rs, Cargo.toml, Cargo.lock: package_workspace walks up to the nearest [workspace]; PACKAGE_DIRECTORIES names apps, fixtures, integrations.
+- crates/build/src/integration.rs: packages/integrations/<code> only; its test fixture path moves with it.
+- xtask/src/prepare_tests.rs: finds packages in the three folders, stages the fixture variant at the new depth.
+- tests/journey-tests/tests/common/mod.rs, common/request.rs, lifecycle.rs; web/scripts/operation-references.mjs.
+- 9 describe.json input hashes, base digests in 3 wamn.k files, edge device fixture, Modbus pin in deploy/sql/system/0001_initial.sql, packages/guests/ingress/ingress.wasm.sha256: the moved guests build to new bytes.
+
+## Tests that named an old path
+- crates/build-output/src/output.rs tests the nearest workspace, source lookup, standalone fallback and output reuse.
+- crates/build/src/integration.rs builds both temporary checkouts from packages/integrations/fixture.
+- crates/codegen/tests/internal/inventory_live.rs reads packages/apps/wamn_inventory.
+- crates/codegen/tests/internal/manifest_authoring.rs resolves the tracker output from packages/apps/wamn_issue_tracker.
+- crates/codegen/tests/internal/tracker_live.rs includes the tracker SQL from packages/apps.
+- crates/codegen/tests/internal/provenance_live.rs includes the REST consumer migration from packages/fixtures.
+- crates/codegen/tests/support/platform_fixture.rs documents the fixture source and generated manifest.
+- crates/engine/src/engine.rs includes the Modbus WIT dependencies from packages/integrations.
+- crates/env/src/env/bindings.rs and crates/release/src/publish_release.rs read the tracker from packages/apps.
+- crates/env/src/tests/project_authority.rs and crates/release/src/publish_release/package_sources.rs read platform fixtures from packages/fixtures.
+- services/control/src/host_route/tests.rs reads web/platform_ui.
+- services/edge/tests/bundle.rs reads packages/target/wamn/edge_device.
+- test-support/fixture-package/src/lib.rs finds both fixtures under packages/fixtures and their outputs under packages/target/wamn.
+- tests/journey-tests/tests/common/request.rs separates example and fixture paths.
+- tests/journey-tests/tests/common/mod.rs uses package_manifest_path to find the compiled manifest.
+- tests/journey-tests/tests/inventory.rs and tracker.rs use the example path. Tracker includes its SQL and example data from packages/apps.
+- tests/journey-tests/tests/lifecycle.rs finds the related capture fixture through the workspace.
+- web/platform_ui/test/control-authority.test.ts and env.test.tsx read OpenAPI files from packages/target/wamn/platform_ui.
+- xtask/src/prepare_tests.rs discovers all three source groups and stages variants at the correct depth.
+- xtask/src/journey_cluster.rs and tracker_example_data.rs use the tracker under packages/apps.
+- xtask/src/preflight.rs reads packages/fixtures/platform_fixture. xtask/src/test_changes.rs uses the new workspace and edge component.
+
+## Results
+- Both workspace builds and cargo test --no-run: pass.
+- Non-cluster selection (test-changes against origin/main, 95 commands minus journeys): 1123 passed, 1 failed: wamn-edge the_committed_device_guest_matches_the_prepared_build. Fixed in 02761f709; wamn-edge 22 of 22 after.
+- Web: pnpm install --frozen-lockfile, wfe build, runtime test, platform-ui lint, test and build, tracker and inventory web builds: pass. pnpm run lint fails on Prettier in 5 files that fail the same way on main.
+- build-platform: refused twice (Modbus pin, ingress pin), passed after f268d9650 and 58b9142f6.
+- Kind smoke: 5 of 5 passed in 487 s. Cluster, kubeconfig and observer password deleted.
+
+## Review follow-up, 2026-12-15
+
+- 2984180f1: the edge device fixture `ingress.wasm` had bytes 467f054b, which matched neither the ingress pin on main nor the current build. It now holds the bytes that `cargo xtask build-platform` builds, 6d1240f4, which equal `packages/guests/ingress/ingress.wasm.sha256`. `edge-release.json` carries the new digest.
+- The smoke journey ran at 58b9142f6, after both pin commits, so it did not run again.
+- Non-cluster selection at 2984180f1: 1130 passed, 0 failed, in 152 steps.
