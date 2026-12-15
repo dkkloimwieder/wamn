@@ -106,7 +106,8 @@ async fn read_through_marker(
             "the collector trace file shrank during capture"
         );
         if size > offset {
-            let length = size - offset;
+            let before = offset;
+            let length = size - before;
             let command = [
                 "dd",
                 &format!("if={FILE}"),
@@ -166,9 +167,15 @@ async fn read_through_marker(
                 status.message.unwrap_or_default()
             );
             ensure!(
-                offset == size,
-                "the collector trace file returned a short read"
+                offset <= size,
+                "the trace reader returned more bytes than requested"
             );
+            if offset < size {
+                eprintln!(
+                    "short read of the collector trace file: wanted {length} bytes, received {}",
+                    offset - before
+                );
+            }
         }
         sleep(Duration::from_millis(250)).await;
     }
