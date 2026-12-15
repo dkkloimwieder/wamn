@@ -557,6 +557,8 @@ The host treats guest messages and WASI context as text. It never parses them fo
 It stores developer fields or WASI context in `fields_json`, a string containing a JSON object.
 Guest data cannot set envelope fields, even when the names match.
 The host logs each line of guest stdout at `info` and stderr at `error` with only the workload identity.
+The app chart gives every application workload the `wamn:log` host interface, so the host wraps printed output for every component of the workload.
+A line longer than 16 KiB becomes several events, and each event lists `message` in `truncated`.
 
 The encoder limits `message` to 16 KiB of UTF-8 and `fields_json` to 1 MiB including JSON escapes and punctuation.
 It skips keys that do not fit. It shortens oversized values as text, including non-string values.

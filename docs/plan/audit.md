@@ -564,14 +564,12 @@ Recheck exact audience and authorized scope in the query. Normalize supported op
 
 | Work | Existing ownership / concrete result |
 | --- | --- |
-| 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Branch `log-emission` implements items 1 to 5. Item 6 (printed output) remains pending on that branch. Item 8 tests await a kind run. |
+| 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Built on branch `log-emission`: the encoder, `wamn:log`, the host adapter on cluster and edge, the guest helper, the limits and the P2 and P3 printed-output wrappers. |
 | Connection diagnostics | `crates/connection`, `crates/plugin/src/bound_http.rs`, HTTP authentication/response owners and blobstore; settings in live facts, one terminal event per logical call, policy in 24.4. |
 | Collection and storage | New thin logs chart; existing platform/org installers, GCP IAM and kind RustFS provisioning; one real-image qualification and scoped lifecycle rules. |
 | Read path | `crates/routes`, `services/control` and control-image packaging; `logs.read` authorization, storage binding, one bounded DuckDB child and existing CLI/UI integration. |
 | Workflow messages | Existing guest helper at workflow diagnostic call sites; established run/node correlation only. No dependency on finishing the workflow persistence redesign. |
 
-Check that guest text cannot change scope or audience and that unsampled events retain trusted context.
-Verify that P2 and P3 capture printed output and panic text. Flush partial lines on completion. [L5]
 Check connection settings on the next call and enforce the body limits and redaction rules.
 Read a Parquet file from Fluent Bit and verify its schema and body limits.
 Verify that DuckDB queries cannot cross org, application or audience boundaries.
