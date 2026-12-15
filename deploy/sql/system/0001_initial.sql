@@ -1194,7 +1194,7 @@ INSERT INTO registry.integration_type_version
      '{"type":"object","properties":{"provider":{"type":"string","enum":["gcs"],"immutable":true},"container":{"type":"string","minLength":1,"immutable":true},"prefix":{"type":"string","minLength":1,"immutable":true},"cdn_host":{"type":"string","minLength":1}},"required":["container","prefix","provider"]}', 'wasmcloud:blobstore/imports@0.1.0', ARRAY['wasmcloud:blobstore/types@0.1.0','wasmcloud:blobstore/container@0.1.0','wasmcloud:blobstore/blobstore@0.1.0'], '{}', transaction_timestamp()),
     ('s3', 1, NULL,
      '{"type":"object","properties":{"provider":{"type":"string","enum":["s3"],"immutable":true},"container":{"type":"string","minLength":1,"immutable":true},"prefix":{"type":"string","minLength":1,"immutable":true},"cdn_host":{"type":"string","minLength":1},"endpoint":{"type":"string","minLength":1,"immutable":true}},"required":["container","prefix","endpoint"]}', 'wasmcloud:blobstore/imports@0.1.0', ARRAY['wasmcloud:blobstore/types@0.1.0','wasmcloud:blobstore/container@0.1.0','wasmcloud:blobstore/blobstore@0.1.0'], '{}', transaction_timestamp()),
-    ('modbus', 1, 'sha256:a28735a589dd2961bcc695f44900bca324dd260268c356d08cfe7959567933dc',
+    ('modbus', 1, 'sha256:1e2ffd8384fd5ae5553f0e30916e05c24d5535c554d779fdb371101722322f5c',
      '{"type":"object","properties":{},"additionalProperties":false}', 'wamn:modbus/client@1.0.0', ARRAY['wamn:modbus/read@1.0.0','wamn:modbus/write@1.0.0'], ARRAY['wamn:modbus/write@1.0.0'], transaction_timestamp());
 
 INSERT INTO registry.auth_type (code, credential_schema, parameter_schema) VALUES
