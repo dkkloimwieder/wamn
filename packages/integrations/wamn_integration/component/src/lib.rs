@@ -11,6 +11,7 @@ wit_bindgen::generate!({
     world: "wamn-integration:component/wamn-integration@0.1.0",
     path: [
         "../../../../wit/wamn-node",
+        "../../../../wit/wamn-log",
         "../../../../wit/wamn-postgres",
         "../../../target/wamn/wamn_integration/wit",
         "wit/authored.wit",

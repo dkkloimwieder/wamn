@@ -348,6 +348,7 @@ fn emit_package_world(
     if exports.is_empty() && world.items().is_empty() {
         return Ok(());
     }
+    world.named_interface_import("wamn:log/logging@0.1.0");
     if postgres {
         world.named_interface_import("wamn:postgres/types@0.4.0");
         world.named_interface_import("wamn:postgres/statements@0.4.0");

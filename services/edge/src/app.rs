@@ -23,18 +23,25 @@ pub struct EdgeApp {
 
 impl EdgeApp {
     /// Load every component of `release` under a new [`EdgePolicy`].
-    pub async fn load(engine: Arc<Engine>, release: &mut EdgeRelease) -> anyhow::Result<Self> {
+    pub async fn load(
+        engine: Arc<Engine>,
+        release: &mut EdgeRelease,
+        logger: Arc<wamn_plugin::log::Logger>,
+    ) -> anyhow::Result<Self> {
         let policy = Arc::new(EdgePolicy::new(release.components())?);
         let world = policy.world();
         let host_interfaces = world
             .imports
             .into_iter()
             .chain(world.exports)
+            .chain(logger.world().imports)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> =
-            HashMap::from([(EDGE_POLICY_ID, Arc::clone(&policy) as Arc<dyn HostPlugin>)]);
+        let plugins: HashMap<&'static str, Arc<dyn HostPlugin>> = HashMap::from([
+            (EDGE_POLICY_ID, Arc::clone(&policy) as Arc<dyn HostPlugin>),
+            (logger.id(), logger as Arc<dyn HostPlugin>),
+        ]);
         let target = release.release().target();
         let app = load_native_app(
             engine,

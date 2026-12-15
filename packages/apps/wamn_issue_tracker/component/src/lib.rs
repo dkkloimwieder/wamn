@@ -38,11 +38,13 @@ wit_bindgen::generate!({
     world: "wamn-issue-tracker:component/wamn-issue-tracker@0.1.0",
     path: [
         "../../../../wit/wamn-node",
+        "../../../../wit/wamn-log",
         "../../../../wit/wamn-postgres",
         "../../../target/wamn/wamn_issue_tracker/wit",
         "wit/authored.wit",
     ],
     generate_all,
+    generate_unused_types: true,
     async: true,
 });
 

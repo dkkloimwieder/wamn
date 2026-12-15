@@ -233,7 +233,8 @@ impl Visit for Record {
     }
 }
 
-pub(super) struct JsonLayer<W> {
+#[derive(Debug)]
+pub struct JsonLayer<W> {
     pub service: &'static str,
     pub writer: W,
 }

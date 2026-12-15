@@ -566,7 +566,7 @@ pub async fn run(mut args: HostArgs) -> anyhow::Result<()> {
 
     let prepared_host = builder.build().context("failed to build native host")?;
     tracing::info!(
-        "wamn-host starting (base plugins: wasi:config, wasi:logging, wasi:otel, wamn:postgres, wamn:ingress)"
+        "wamn-host starting (base plugins: wasi:config, wamn:log, wasi:logging, wasi:otel, wamn:postgres, wamn:ingress)"
     );
     let mut probe_tasks = tokio::task::JoinSet::new();
     if let Some(listener) = probe_listener {
@@ -729,7 +729,7 @@ async fn plugins(
         Arc::clone(&postgres),
         Arc::clone(&authorization),
     ));
-    let logging = Arc::new(plugin::wasi_logging::TracingLogger::default());
+    let logging = Arc::new(wamn_plugin::log::Logger::new(Arc::clone(&postgres.scopes)));
     let verifier = settings
         .identity_issuer
         .as_deref()

@@ -11,6 +11,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+wamn-plugin.workspace = true
+wamn-observability.workspace = true
 wamn-app.workspace = true
 wamn-authority.workspace = true
 wamn-edge-document.workspace = true

@@ -372,8 +372,8 @@ pub fn host_interfaces<'a>(
             let Some((package, rest)) = import.split_once('/') else {
                 continue;
             };
-            let postgres = package == "wamn:postgres";
-            if !postgres && !ComponentConnectionType::is_import_package(package) {
+            let ambient_or_sql = matches!(package, "wamn:postgres" | "wamn:log" | "wasi:logging");
+            if !ambient_or_sql && !ComponentConnectionType::is_import_package(package) {
                 continue;
             }
             let (namespace, package) = package.split_once(':').context("host import namespace")?;
@@ -385,7 +385,7 @@ pub fn host_interfaces<'a>(
                 entry.0 == version,
                 "two versions of host interface package {namespace}:{package}"
             );
-            if postgres || ComponentConnectionType::from_import(import).is_some() {
+            if ambient_or_sql || ComponentConnectionType::from_import(import).is_some() {
                 entry.1.insert(interface);
             }
         }

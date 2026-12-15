@@ -151,14 +151,18 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let status_socket = status::socket_path(&config.store.db)?;
     let status_listener = status::bind(&status_socket)?;
-    let app = EdgeApp::load(Arc::clone(&engine), &mut release)
+    let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
+    let logger = Arc::new(wamn_plugin::log::Logger::edge(
+        Arc::clone(&scopes),
+        release.release().target().project_env_key.triple(),
+    ));
+    let app = EdgeApp::load(Arc::clone(&engine), &mut release, Arc::clone(&logger))
         .await
         .context("load the release application")?;
 
     let route_workload = ingress_workload(&mut release, &config.http.route_host);
     let release = Arc::new(release);
     let app = Arc::new(app);
-    let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
     let routing =
         IngressRouting::new(Arc::clone(&scopes)).with_authenticator(Arc::new(EdgeAuthenticator));
     let operation = Arc::new(EdgeOperation::new(
@@ -184,6 +188,7 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let host = HostBuilder::default()
         .with_engine((*engine).clone())
         .with_plugin(Arc::clone(&scopes) as Arc<dyn wash_runtime::plugin::HostPlugin>)?
+        .with_plugin(logger)?
         .with_plugin(Arc::new(routing))?
         .with_plugin(Arc::clone(&operation) as _)?
         .with_http_handler(ingress)
@@ -287,11 +292,14 @@ fn ingress_workload(release: &mut EdgeRelease, route_host: &str) -> WorkloadStar
                 reclaim_window_seconds: 0,
                 reclaim_min_instances: 0,
             }],
-            host_interfaces: vec![
+            host_interfaces: [
                 handler,
                 WitInterface::from("wamn:ingress/routing@0.1.0"),
                 WitInterface::from("wamn:operation/operation@0.1.0"),
-            ],
+            ]
+            .into_iter()
+            .chain(wamn_plugin::log::interfaces())
+            .collect(),
             volumes: Vec::new(),
         },
     }

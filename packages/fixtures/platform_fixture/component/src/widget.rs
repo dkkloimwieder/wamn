@@ -111,6 +111,14 @@ mod record_batch {
         transaction: &mut Transaction,
         request: contract::RecordBatchRequest,
     ) -> Result<contract::RecordBatchResult, contract::RecordBatchError> {
+        wamn_guest::log(
+            wamn_guest::Level::Info,
+            "Recording widget batch",
+            &[
+                ("widget_count", &request.line.len().to_string()),
+                ("action", r#""record_batch""#),
+            ],
+        );
         // The contract declares `expected_edit_version`, `grade` and
         // `inspector_id` so that the component emitter meets a nested revision
         // input, an enum input and two selectors that read one list. The batch

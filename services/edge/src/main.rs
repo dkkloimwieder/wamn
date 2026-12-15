@@ -4,12 +4,15 @@
 //! while the edge is stopped. `wamn-edge [--config <path>] status` prints the
 //! status of the running edge. Without `--config`, `WAMN_EDGE_CONFIG` names the file.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use wamn_edge::{
     CONFIG_VARIABLE, EdgeConfig, REFUSALS_USAGE, format_status, read_status, run_refusals, serve,
 };
@@ -17,13 +20,18 @@ use wamn_edge::{
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // The edge logs at info level when RUST_LOG is unset.
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    tracing_subscriber::registry()
+        .with(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::INFO.into())
                 .from_env_lossy(),
         )
-        .log_internal_errors(false)
+        .with(wamn_observability::log_event::JsonLayer {
+            service: "wamn-edge",
+            writer: |line: &[u8]| {
+                let _ = std::io::stderr().write_all(line);
+            },
+        })
         .init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || format!("usage: wamn-edge [--config <path>] [status]\n{REFUSALS_USAGE}");

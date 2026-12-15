@@ -145,12 +145,14 @@ fn compile_exact_filter_consumer(
             mod database_values;
             wit_bindgen::generate!({{
                 world: "fixture:generated/generated",
-                path: [{:?}, {:?}, "generated/wit"],
+                path: [{:?}, {:?}, {:?}, "generated/wit"],
                 generate_all,
+                generate_unused_types: true,
                 async: true,
             }});
             {}"#,
             repo.join("crates/plugin/src/operation_sql/values.rs"),
+            wit.join("wamn-log"),
             wit.join("wamn-node"),
             wit.join("wamn-postgres"),
             include_str!("../common/exact_filter_consumer.rs"),
