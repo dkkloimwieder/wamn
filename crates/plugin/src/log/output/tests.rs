@@ -7,11 +7,26 @@ use opentelemetry::trace::{
 use serde_json::Value;
 use tokio::io::AsyncWriteExt as _;
 use tracing_subscriber::layer::SubscriberExt as _;
-use wamn_observability::log_event::JsonLayer;
+use wamn_app::app_config::APP_CONFIG;
+use wamn_engine::operation::ActiveScope;
+use wamn_log_event::JsonLayer;
 use wash_runtime::engine::{Engine, WasmProposal};
 use wash_runtime::host::HostRef;
 use wash_runtime::plugin::HostPlugin;
-use wash_runtime::types::{Component, Workload};
+use wash_runtime::types::{Component, LocalResources, Workload};
+
+const APP: &str = r#"{"org":"acme","env":"dev","project":"shop","app":"sales","grant-cache-seconds":0,"components":[]}"#;
+
+fn assert_application(event: &Value) {
+    assert_eq!(event["audience"], "application");
+    assert_eq!(event["org"], "acme");
+    assert_eq!(event["env"], "dev");
+    assert_eq!(event["project"], "shop");
+    assert_eq!(event["app"], "sales");
+    assert!(event.get("run").is_none());
+    assert!(event.get("trace_id").is_none());
+    assert!(event.get("span_id").is_none());
+}
 
 use super::*;
 
@@ -134,9 +149,20 @@ fn printed_json_and_current_call_cannot_supply_identity() {
     output
         .logger
         .scopes
+        .update::<super::super::Binding, _>("component", |binding| {
+            binding.app = Some(Arc::new(serde_json::from_str(APP).unwrap()));
+        });
+    output
+        .logger
+        .scopes
         .update::<crate::scope_registry::Authority, _>("component", |record| {
             record.identity.project_env_key = Some("acme--dev--shop".parse().unwrap());
-            record.identity.app = Some("sales".parse().unwrap());
+            record.identity.app = Some("other".parse().unwrap());
+            record.causation = Some(wamn_event::Causation {
+                run: "unrelated".into(),
+                root: "root".into(),
+                depth: 1,
+            });
         });
     let _trace = opentelemetry::Context::new()
         .with_remote_span_context(SpanContext::new(
@@ -151,15 +177,13 @@ fn printed_json_and_current_call_cannot_supply_identity() {
     output.stream().append(spoof.as_bytes());
     let event = events.try_recv().unwrap();
     assert_eq!(event["message"], spoof);
-    assert_eq!(event["audience"], "platform");
+    assert_application(&event);
     assert_eq!(event["origin"], "stderr");
-    assert!(event.get("app").is_none());
-    assert!(event.get("trace_id").is_none());
 }
 
-#[tokio::test]
-async fn p2_component_prints_through_the_workload_binding() -> anyhow::Result<()> {
-    let bytes = wat::parse_str(
+fn p2(stream: &str, message: &str, after_write: &str) -> anyhow::Result<Vec<u8>> {
+    let size = message.len() + 1;
+    Ok(wat::parse_str(format!(
         r#"(component
         (import "wasi:io/error@0.2.0" (instance $errors (export "error" (type (sub resource)))))
         (alias export $errors "error" (type $error))
@@ -171,24 +195,39 @@ async fn p2_component_prints_through_the_workload_binding() -> anyhow::Result<()
             (export "[method]output-stream.blocking-write-and-flush" (func
                 (param "self" (borrow $out)) (param "contents" (list u8)) (result (result (error $failure)))))))
         (alias export $streams "output-stream" (type $out))
-        (import "wasi:cli/stdout@0.2.0" (instance $stdout
+        (import "wasi:cli/{stream}@0.2.0" (instance $stdout
             (export "output-stream" (type $s (eq $out)))
-            (export "get-stdout" (func (result (own $s))))))
-        (core module $mem (memory (export "memory") 1) (data (i32.const 0) "hello\0a"))
+            (export "get-{stream}" (func (result (own $s))))))
+        (core module $mem (memory (export "memory") 1) (data (i32.const 0) "{message}\0a"))
         (core instance $mem (instantiate $mem))
         (alias core export $mem "memory" (core memory $memory))
-        (core func $get (canon lower (func $stdout "get-stdout")))
+        (core func $get (canon lower (func $stdout "get-{stream}")))
         (core func $write (canon lower (func $streams "[method]output-stream.blocking-write-and-flush")
             (memory $memory)))
         (core module $m
             (import "io" "get" (func $get (result i32)))
             (import "io" "write" (func $write (param i32 i32 i32 i32)))
-            (func (export "print") call $get i32.const 0 i32.const 6 i32.const 16 call $write))
+            (func (export "print") call $get i32.const 0 i32.const {size} i32.const 64 call $write {after_write}))
         (core instance $m (instantiate $m (with "io" (instance
             (export "get" (func $get)) (export "write" (func $write))))))
         (func (export "print") (canon lift (core func $m "print"))))"#,
-    )?;
-    let event = print(bytes).await?;
+    ))?)
+}
+
+#[tokio::test]
+async fn panic_on_stderr_keeps_the_workload_binding() -> anyhow::Result<()> {
+    let message = "panicked at guest";
+    let event = print(p2("stderr", message, "unreachable")?, true).await?;
+    assert_eq!(event["message"], message);
+    assert_eq!(event["origin"], "stderr");
+    assert_eq!(event["severity"], "error");
+    Ok(())
+}
+
+#[tokio::test]
+async fn p2_component_prints_through_the_workload_binding() -> anyhow::Result<()> {
+    let event = print(p2("stdout", "hello", "")?, false).await?;
+    assert_eq!(event["message"], "hello");
     assert_eq!(event["origin"], "stdout");
     assert_eq!(event["severity"], "info");
     Ok(())
@@ -225,13 +264,14 @@ async fn p3_component_prints_through_the_workload_binding() -> anyhow::Result<()
             (export "write" (func $write)) (export "close" (func $close))))))
         (func (export "print") (canon lift (core func $m "print"))))"#,
     )?;
-    let event = print(bytes).await?;
+    let event = print(bytes, false).await?;
+    assert_eq!(event["message"], "hello");
     assert_eq!(event["origin"], "stderr");
     assert_eq!(event["severity"], "error");
     Ok(())
 }
 
-async fn print(bytes: Vec<u8>) -> anyhow::Result<Value> {
+async fn print(bytes: Vec<u8>, traps: bool) -> anyhow::Result<Value> {
     let engine = Engine::builder()
         .with_pooling_allocator(false)
         .with_wasm_proposal(WasmProposal::ComponentModelAsync)
@@ -248,6 +288,10 @@ async fn print(bytes: Vec<u8>) -> anyhow::Result<Value> {
         components: vec![Component {
             name: "printer".into(),
             bytes: bytes.into(),
+            local_resources: LocalResources {
+                config: HashMap::from([(APP_CONFIG.into(), APP.into())]),
+                ..Default::default()
+            },
             ..Default::default()
         }],
     };
@@ -272,12 +316,24 @@ async fn print(bytes: Vec<u8>) -> anyhow::Result<Value> {
         .instantiate_async(&mut store)
         .await?;
     let (_guard, events) = capture();
-    instance
-        .get_typed_func::<(), ()>(&mut store, "print")?
-        .call_async(&mut store, ())
-        .await?;
+    let run = instance.get_func(&mut store, "print").unwrap();
+    let result = store
+        .run_concurrent(async move |accessor| {
+            let _active = ActiveScope::enter(accessor, Arc::from("call"));
+            run.call_concurrent(accessor, &[], &mut []).await
+        })
+        .await
+        .and_then(|result| result);
+    if traps {
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::UnreachableCodeReached)
+        );
+    } else {
+        result?;
+    }
     let event = events.try_recv()?;
-    assert_eq!(event["message"], "hello");
+    assert_application(&event);
     assert_eq!(event["component"], "printer");
     assert_eq!(event["workload"], "workload");
     resolved.unbind_all_plugins().await?;

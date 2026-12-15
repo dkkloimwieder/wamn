@@ -4,7 +4,6 @@
 //! while the edge is stopped. `wamn-edge [--config <path>] status` prints the
 //! status of the running edge. Without `--config`, `WAMN_EDGE_CONFIG` names the file.
 
-use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
@@ -26,12 +25,7 @@ async fn main() -> anyhow::Result<()> {
                 .with_default_directive(LevelFilter::INFO.into())
                 .from_env_lossy(),
         )
-        .with(wamn_observability::log_event::JsonLayer {
-            service: "wamn-edge",
-            writer: |line: &[u8]| {
-                let _ = std::io::stderr().write_all(line);
-            },
-        })
+        .with(wamn_log_event::stderr("wamn-edge"))
         .init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || format!("usage: wamn-edge [--config <path>] [status]\n{REFUSALS_USAGE}");

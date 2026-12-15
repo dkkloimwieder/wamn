@@ -5,10 +5,7 @@
 //! [`SampledSpans`]: a trace that the OpenTelemetry sampler did not sample
 //! creates no further span (docs/architecture/execution.md).
 
-pub mod log_event;
-
 use std::any::TypeId;
-use std::io::Write as _;
 
 use anyhow::Context as _;
 use tracing::span::{Attributes, Id, Record};
@@ -40,13 +37,7 @@ pub fn initialize(service: &'static str, level: Level, host_console: bool) -> an
             .add_directive("wasm_pkg_client=error".parse()?)
             .add_directive("wasm_pkg_core=error".parse()?);
     }
-    let fmt_layer = log_event::JsonLayer {
-        service,
-        writer: |line: &[u8]| {
-            let _ = std::io::stderr().write_all(line);
-        },
-    }
-    .with_filter(fmt_filter);
+    let fmt_layer = wamn_log_event::stderr(service).with_filter(fmt_filter);
 
     // Telemetry that cannot be set up is worth a warning, not an exit.
     let providers = match install_providers() {

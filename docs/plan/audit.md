@@ -481,6 +481,9 @@ Diagnostics are best effort and asynchronous. An emitted event may survive a gue
 The host still serves stock `wasi:logging` for plain text. It never parses guest text for structure.
 See [diagnostic logging](../architecture/execution.md#diagnostic-logging) for the event format, trusted identity and limits.
 
+Native Rust services use `tracing` and the shared JSON encoder and import no WIT.
+Keep the encoder independent of the Wasm runtime so the CDC reader can log without linking `wash-runtime`.
+
 Replace workflow diagnostic calls to `eprintln!` with the same function. Add run and node identifiers only when the host knows them.
 Send safe connection outcomes to the application audience only with complete trusted application identity.
 Keep internal errors and unattributed output in the platform audience, even when application coordinates are available.

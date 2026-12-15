@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::AsyncWrite;
-use wamn_observability::log_event::MESSAGE_LIMIT;
+use wamn_log_event::MESSAGE_LIMIT;
 use wash_runtime::wasmtime::{self, AsContextMut as _, component::Access};
 use wasmtime_wasi::WasiCtx;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream, WasiCli, WasiCliView};
@@ -43,17 +43,21 @@ pub(super) fn interfaces() -> WitWorld {
 }
 
 pub(super) fn bind(item: &mut WorkloadItem<'_>) -> anyhow::Result<()> {
+    // ActiveScope replaces the store's component ID during each invocation.
+    let component: Arc<str> = Arc::from(item.id());
     for (p2, get, p3, error) in OUTPUTS {
+        let p2_component = Arc::clone(&component);
+        let p3_component = Arc::clone(&component);
         item.wasi_override_instance(p2)?
             .func_wrap(get, move |mut store, ()| {
                 let ctx = store.data_mut();
-                let stream = Output::new(ctx, error)?.p2_stream();
+                let stream = Output::new(ctx, &p2_component, error)?.p2_stream();
                 Ok((ctx.table.push(stream)?,))
             })?;
         item.wasi_override_instance(p3)?.func_wrap(
             "write-via-stream",
             move |mut store, (data,)| {
-                let output = Output::new(store.data(), error)?;
+                let output = Output::new(store.data(), &p3_component, error)?;
                 let mut builder = WasiCtx::builder();
                 if error {
                     builder.stderr(output);
@@ -86,11 +90,11 @@ struct Output {
 }
 
 impl Output {
-    fn new(ctx: &SharedCtx, error: bool) -> wasmtime::Result<Self> {
+    fn new(ctx: &SharedCtx, component: &Arc<str>, error: bool) -> wasmtime::Result<Self> {
         let ctx = &ctx.active_ctx;
         Ok(Self {
             logger: ctx.try_get_plugin(ID)?,
-            component: Arc::clone(&ctx.component_id),
+            component: Arc::clone(component),
             workload: Arc::clone(&ctx.workload_id),
             error,
         })

@@ -1,7 +1,6 @@
-//! Shared JSON diagnostics. The crate links wash-runtime only for the OTLP
-//! setup in `initialize` and its shutdown. Encoding needs no Wasm runtime.
+//! Shared JSON diagnostics for native services and guest log adapters.
 
-use std::fmt::Debug;
+use std::fmt::{self, Debug, Write as _};
 
 use chrono::{SecondsFormat, Utc};
 use opentelemetry::trace::TraceContextExt as _;
@@ -13,7 +12,7 @@ use uuid::Uuid;
 
 const TARGET: &str = "wamn::log_event";
 pub const MESSAGE_LIMIT: usize = 16 * 1024;
-const FIELDS_LIMIT: usize = 1024 * 1024;
+pub const FIELDS_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Severity {
@@ -55,6 +54,7 @@ pub struct LogContext<'a> {
     pub audience: Audience,
     pub origin: Origin,
     pub message_cut: bool,
+    pub fields_cut: bool,
     pub org: Option<&'a str>,
     pub env: Option<&'a str>,
     pub project: Option<&'a str>,
@@ -99,7 +99,7 @@ pub fn emit(
     let printed = context.origin.is_printed();
     // A buffered stream can finish under an unrelated invocation.
     let _detached = printed.then(|| opentelemetry::Context::new().attach());
-    let cut = data.cut;
+    let cut = context.fields_cut || data.cut;
     let fields_json = data.finish();
     // tracing requires a static level at each call site.
     macro_rules! send {
@@ -122,14 +122,25 @@ pub fn emit(
     }
 }
 
+fn escaped_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+        '\0'..='\x1f' => 6,
+        _ => ch.len_utf8(),
+    }
+}
+
+/// Space left for a JSON value after its separator, quoted key and colon.
+pub fn value_budget(remaining: usize, key: &str) -> Option<usize> {
+    key.chars().try_fold(remaining.checked_sub(4)?, |room, ch| {
+        room.checked_sub(escaped_len(ch))
+    })
+}
+
 // Count JSON escapes before encoding so the cut is always in the source text.
 fn prefix(text: &str, mut budget: usize) -> &str {
     for (index, ch) in text.char_indices() {
-        let bytes = match ch {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
-            '\0'..='\x1f' => 6,
-            _ => ch.len_utf8(),
-        };
+        let bytes = escaped_len(ch);
         if bytes > budget {
             return &text[..index];
         }
@@ -144,16 +155,36 @@ struct Fields {
     cut: bool,
 }
 
+struct LimitedText<'a> {
+    output: &'a mut String,
+    limit: usize,
+}
+
+impl fmt::Write for LimitedText<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = text.floor_char_boundary(self.limit - self.output.len());
+        self.output.push_str(&text[..end]);
+        if end < text.len() {
+            return Err(fmt::Error);
+        }
+        Ok(())
+    }
+}
+
 impl Fields {
     fn add(&mut self, key: &str, value: &Value) {
         if let Value::String(text) = value {
             self.add_text(key, text);
         } else if let Some(room) = self.start(key) {
-            let encoded = value.to_string();
-            if encoded.len() <= room + 2 {
-                self.json.push_str(&encoded);
-            } else {
-                self.write_text(&encoded, room);
+            let start = self.json.len();
+            let mut writer = LimitedText {
+                output: &mut self.json,
+                limit: FIELDS_LIMIT - 1, // Reserve the closing brace.
+            };
+            if write!(writer, "{value}").is_err() {
+                self.cut = true;
+                let part = self.json.split_off(start);
+                self.write_text(&part, room);
             }
         }
     }
@@ -165,18 +196,13 @@ impl Fields {
     }
 
     fn start(&mut self, key: &str) -> Option<usize> {
-        // Reserve the separator or opening brace, closing brace, colon
-        // and two quotes for a possible string value. Never rename a key.
-        let room = FIELDS_LIMIT.saturating_sub(self.json.len() + 5);
-        if key.len() > room {
-            self.cut = true;
-            return None;
-        }
-        let key = serde_json::to_string(key).expect("a string is valid JSON");
-        let Some(room) = room.checked_sub(key.len()) else {
+        // Reserve the closing brace and two quotes for a possible string value.
+        let remaining = FIELDS_LIMIT.saturating_sub(self.json.len() + 3);
+        let Some(room) = value_budget(remaining, key) else {
             self.cut = true;
             return None;
         };
+        let key = serde_json::to_string(key).expect("a string is valid JSON");
         self.json.push(if self.json.is_empty() { '{' } else { ',' });
         self.json.push_str(&key);
         self.json.push(':');
@@ -245,7 +271,24 @@ impl Visit for Record {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        self.record_str(field, &format!("{value:?}"));
+        let message = field.name() == "message";
+        let mut text = String::new();
+        let mut writer = LimitedText {
+            output: &mut text,
+            limit: if message {
+                MESSAGE_LIMIT
+            } else {
+                FIELDS_LIMIT - self.fields.json.len()
+            },
+        };
+        if write!(writer, "{value:?}").is_err() {
+            if message {
+                self.truncated.push("message");
+            } else {
+                self.fields.cut = true;
+            }
+        }
+        self.record_str(field, &text);
     }
 }
 
@@ -253,6 +296,17 @@ impl Visit for Record {
 pub struct JsonLayer<W> {
     pub service: &'static str,
     pub writer: W,
+}
+
+/// Write one JSON line per event. A failed diagnostic must not stop the service.
+pub fn stderr(service: &'static str) -> JsonLayer<impl Fn(&[u8])> {
+    use std::io::Write as _;
+    JsonLayer {
+        service,
+        writer: |line: &[u8]| {
+            let _ = std::io::stderr().write_all(line);
+        },
+    }
 }
 
 impl<S: Subscriber, W: Fn(&[u8]) + Send + Sync + 'static> Layer<S> for JsonLayer<W> {
@@ -305,7 +359,6 @@ mod tests {
     use tracing_subscriber::{Registry, layer::SubscriberExt as _};
 
     use super::*;
-    use crate::SampledSpans;
 
     fn capture(send: impl FnOnce()) -> Value {
         let output = Arc::new(Mutex::new(Vec::new()));
@@ -318,7 +371,7 @@ mod tests {
                 bytes.extend_from_slice(line);
             },
         };
-        tracing::subscriber::with_default(SampledSpans(Registry::default().with(layer)), send);
+        tracing::subscriber::with_default(Registry::default().with(layer), send);
         let bytes = output.lock().unwrap();
         let line = bytes.strip_suffix(b"\n").unwrap();
         assert!(!line.contains(&b'\n'));

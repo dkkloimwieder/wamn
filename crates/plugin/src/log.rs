@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use wamn_engine::invocation_scope::InvocationScopes;
-use wamn_observability::log_event::{Audience, LogContext, Origin, Severity, emit};
+use wamn_log_event::{Audience, FIELDS_LIMIT, LogContext, Origin, Severity, emit, value_budget};
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::{ResolvedWorkload, WorkloadItem};
 use wash_runtime::plugin::{HostPlugin, WitInterfaces};
@@ -101,7 +101,7 @@ impl Logger {
         }
         // Releases without connections have no ReleaseContext. Every admitted
         // application call still carries the host's session identity.
-        let (target, name) = self
+        let (target, name, run) = self
             .scopes
             .read::<crate::scope_registry::Authority, _>(scope, |authority| {
                 let id = &authority.identity;
@@ -110,9 +110,11 @@ impl Logger {
                         .as_ref()
                         .map(wamn_registry::ProjectEnvKey::triple),
                     id.app.clone(),
+                    authority.causation.as_ref().map(|cause| cause.run.clone()),
                 )
             })
             .unwrap_or_default();
+        context.run = run.as_deref();
         let call = crate::invocation::invocation(&self.scopes, scope);
         let edge = self
             .scopes
@@ -154,15 +156,22 @@ impl Logger {
     }
 }
 
-fn decode(fields: Vec<guest::Field>) -> Map<String, Value> {
+fn decode(fields: Vec<guest::Field>) -> (Map<String, Value>, bool) {
     let mut data = Map::new();
+    let mut remaining = FIELDS_LIMIT - 1;
     for field in fields {
-        data.entry(field.name).or_insert_with(|| {
-            let raw = field.value.encoded_json;
-            serde_json::from_str(&raw).unwrap_or(Value::String(raw))
-        });
+        let raw = field.value.encoded_json;
+        // Drop and mark the remaining fields before parsing any that exceed the budget.
+        let Some(room) =
+            value_budget(remaining, &field.name).and_then(|room| room.checked_sub(raw.len()))
+        else {
+            return (data, true);
+        };
+        remaining = room;
+        data.entry(field.name)
+            .or_insert_with(|| serde_json::from_str(&raw).unwrap_or(Value::String(raw)));
     }
-    data
+    (data, false)
 }
 
 macro_rules! severity {
@@ -187,16 +196,18 @@ impl guest::Host for ActiveCtx<'_> {
         fields: Vec<guest::Field>,
     ) -> wash_runtime::wasmtime::Result<()> {
         let logger = self.try_get_plugin::<Logger>(ID)?;
+        let (fields, fields_cut) = decode(fields);
         logger.write(
             &self.component_id,
             LogContext {
                 workload: Some(&self.workload_id),
                 origin: Origin::Guest,
+                fields_cut,
                 ..Default::default()
             },
             severity!(guest, level),
             &message,
-            &decode(fields),
+            &fields,
         );
         Ok(())
     }
@@ -304,7 +315,37 @@ impl HostPlugin for Logger {
 mod tests {
     use super::*;
     use tracing_subscriber::layer::SubscriberExt as _;
-    use wamn_observability::log_event::JsonLayer;
+    use wamn_log_event::JsonLayer;
+
+    #[test]
+    fn oversized_guest_value_is_dropped_before_decoding() {
+        let (fields, cut) = decode(vec![guest::Field {
+            name: "large".into(),
+            value: guest::JsonValue {
+                encoded_json: format!(r#""{}""#, "x".repeat(FIELDS_LIMIT)),
+            },
+        }]);
+        assert!(cut && fields.is_empty());
+    }
+
+    #[test]
+    fn guest_fields_share_one_budget_including_escaped_names() {
+        let key = |i: usize| format!("{i:04}{}", "\n".repeat(256));
+        let fields = (0..2048)
+            .map(|i| guest::Field {
+                name: key(i),
+                value: guest::JsonValue {
+                    encoded_json: "true".into(),
+                },
+            })
+            .collect();
+        let (fields, cut) = decode(fields);
+        assert!(cut);
+        let size = serde_json::to_vec(&fields).unwrap().len();
+        assert!(size <= FIELDS_LIMIT);
+        let next = serde_json::json!({(key(fields.len())): true});
+        assert!(size + next.to_string().len() - 1 > FIELDS_LIMIT);
+    }
 
     #[test]
     fn invocation_without_connections_keeps_identity_and_first_field_values() {
@@ -314,8 +355,13 @@ mod tests {
             .update::<crate::scope_registry::Authority, _>("call", |record| {
                 record.identity.project_env_key = Some("acme--dev--shop".parse().unwrap());
                 record.identity.app = Some("sales".parse().unwrap());
+                record.causation = Some(wamn_event::Causation {
+                    run: "run-1".into(),
+                    root: "root".into(),
+                    depth: 1,
+                });
             });
-        let fields = decode(
+        let (fields, fields_cut) = decode(
             [("app", "fake"), ("data", "[1,true]"), ("data", "null")]
                 .map(|(name, encoded_json)| guest::Field {
                     name: name.into(),
@@ -325,6 +371,7 @@ mod tests {
                 })
                 .into(),
         );
+        assert!(!fields_cut);
         let (tx, rx) = std::sync::mpsc::channel();
         let layer = JsonLayer {
             service: "test",
@@ -334,19 +381,23 @@ mod tests {
             },
         };
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
-            logger.write(
-                "call",
-                LogContext {
-                    workload: Some("workload"),
-                    origin: Origin::Guest,
-                    ..Default::default()
-                },
-                Severity::Info,
-                "message",
-                &fields,
-            );
+            for origin in [Origin::Guest, Origin::WasiLogging] {
+                logger.write(
+                    "call",
+                    LogContext {
+                        workload: Some("workload"),
+                        origin,
+                        ..Default::default()
+                    },
+                    Severity::Info,
+                    "message",
+                    &fields,
+                );
+            }
         });
         let event = rx.try_recv().unwrap();
+        assert_eq!(event["run"], "run-1");
+        assert_eq!(rx.try_recv().unwrap()["run"], "run-1");
         assert_eq!(event["audience"], "application");
         assert_eq!(event["app"], "sales");
         assert_eq!(event["org"], "acme");

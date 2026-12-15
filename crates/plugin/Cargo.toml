@@ -9,7 +9,7 @@ license.workspace = true
 chrono = { workspace = true, features = ["std"] }
 postgres-protocol.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json", "bigdecimal"] }
-wamn-observability.workspace = true
+wamn-log-event.workspace = true
 wamn-postgres.workspace = true
 wamn-scalar.workspace = true
 wamn-workflow-graph.workspace = true

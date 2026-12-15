@@ -6381,6 +6381,7 @@ dependencies = [
  "url",
  "wamn-broker",
  "wamn-event",
+ "wamn-log-event",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",
@@ -6634,7 +6635,7 @@ dependencies = [
  "wamn-engine",
  "wamn-http-client",
  "wamn-identity-protocol",
- "wamn-observability",
+ "wamn-log-event",
  "wamn-package",
  "wamn-plugin",
  "wamn-registry",
@@ -7179,6 +7180,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wamn-log-event"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "opentelemetry",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "wamn-number-pattern"
 version = "0.1.0"
 dependencies = [
@@ -7190,17 +7203,15 @@ name = "wamn-observability"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "opentelemetry",
  "opentelemetry_sdk",
- "serde_json",
  "tokio",
  "tracing",
  "tracing-core",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "uuid",
  "wamn-engine",
+ "wamn-log-event",
  "wash-runtime",
 ]
 
@@ -7307,8 +7318,8 @@ dependencies = [
  "wamn-event",
  "wamn-http",
  "wamn-identity-protocol",
+ "wamn-log-event",
  "wamn-number-pattern",
- "wamn-observability",
  "wamn-package",
  "wamn-postgres",
  "wamn-registry",

@@ -7,9 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono = { workspace = true, features = ["clock"] }
-serde_json.workspace = true
-uuid = { workspace = true, features = ["v7"] }
+wamn-log-event.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
 tracing.workspace = true
 tracing-core.workspace = true
