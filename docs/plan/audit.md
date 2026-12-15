@@ -100,7 +100,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 | 14, forged OAuth callback | The signed state is built (`9cbee453e`). The browser binding is open. It is built with the platform UI connection screens (group F). Its two points (CLI handoff, lifetime of two flows at once) are settled when that build is scoped. |
 | 21, what `mgmt` carries | Done on main at `b9b103cd5`. |
 | 23, control assumes one pod | A read of control and the web proxy for two pods. Not an owner decision. |
-| 24, `apps/` folder, integration catalog, durable integration state | Nothing open. A build. |
+| 24, `apps/` folder, integration catalog | Nothing open. A build. Durable integration state (24.3) moved to group G. |
 | 26, configuration without a build | Nothing open. A build. |
 | RET-01, stream retention | Not an owner decision. Document the limit and measure it, as 27.2 says. |
 
@@ -149,7 +149,7 @@ Closed, for the record: the inventory application (`wamn-q4i6i`), both parts of 
 
 ### G. Workflows, last
 
-Epic 8 of the repository plan: W1 to W13, with W12 undecided and the W13 entries deferred from the earlier audit. With it: decisions 17 and 18 (event format, actor, depth), decision 25 (handlers in application code), the Data change redelivery loop, DES-21 (the CDC placeholder), the workflow call sites of the shared logger (decision 8, deliverable 5), `wamn-6n6uf` and `wamn-gdex`. No workflow code changes before this group (owner ruling 2026-12-12). Workflow findings made earlier go to beads only.
+Epic 8 of the repository plan: W1 to W13, with W12 undecided and the W13 entries deferred from the earlier audit. With it: decisions 17 and 18 (event format, actor, depth), decision 25 (handlers in application code), the Data change redelivery loop, DES-21 (the CDC placeholder), the workflow call sites of the shared logger (decision 8, deliverable 5), durable integration state (decision 24.3), `wamn-6n6uf` and `wamn-gdex`. No workflow code changes before this group (owner ruling 2026-12-12). Workflow findings made earlier go to beads only.
 
 ### H. Cleanup and records
 
@@ -832,7 +832,7 @@ Status, 2026-12-15: built on the branch `packages-layout` (`wamn-g7s1i`). The gu
 - `docs/architecture/execution.md` still describes that lock. The text is removed.
 - `http` is not renamed. One row serves cloud and local targets (F, `crates/http/src/network_policy.rs::allows`).
 
-Status, 2026-12-15: built on the branch `catalog-local-only` (`wamn-brlnk`). `local_only` replaces `exclusive` in system migration 1. The resource key, its index, the refusal `resource_in_use` and the lease text are removed. The refusal code is now `local_only_connection_requires_local_target`.
+Status, 2026-12-15: built. Merged to main in `7a3a93224` (`wamn-brlnk`). `local_only` replaces `exclusive` in system migration 1. The resource key, its index, the refusal `resource_in_use` and the lease text are removed. The refusal code is now `local_only_connection_requires_local_target`.
 
 **24.3 Integration state (ruled)**
 
@@ -872,6 +872,8 @@ interface state {
 - Correction: the interface belongs in `wamn:connection`, which already resolves a connection from a requirement name. `wamn:integration` serves a component bound to one connection and takes no requirement name (F, `wit/`).
 - The guest-facing SQL-only alternative remains rejected: the host resolves a requirement to a connection and authenticated application. Internally, a narrow privileged platform function may perform the write on the **same guest transaction connection**, consistent with project grants. Do not grant broad platform writes or switch to a separate platform-pool transaction.
 - Reuse existing invocation/transaction handles; define JSON validity and a fixed state size bound at implementation. Distinguish independent consumers with state keys inside one application/connection. This API is not a general blob store or a finalized workflow persistence design.
+
+Status, 2026-12-15: not built. Both users of `wamn_integration`, `netsuite` and `rest_connector`, call it from workflow node code and key their writes on the workflow delivery id. The state table, the move of both users and the removal of the delivery-record table are done with the workflow work (group G).
 
 **24.4 Connection diagnostics (amended 2026-12-11)**
 
