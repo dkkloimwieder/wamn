@@ -139,6 +139,22 @@ Workflow owns native event matching.
 Shared WASI definitions live under `wit/wasi-cli` and `wit/wasi-clocks`.
 Application contracts lie under `wit/` in each package's build output, `packages/target/wamn/<package>/wit`, which `wamn build` writes. Do not copy platform WIT into application directories.
 
+### Logging from a component
+
+Use `wamn_guest::log(level, message, fields)` for application diagnostics. Do not print messages.
+Pass each field as a name and a JSON value encoded as text.
+
+```rust
+wamn_guest::log(
+    wamn_guest::Level::Info,
+    "Import finished",
+    &[("rows", "42"), ("complete", "true")],
+)
+```
+
+The [host](../architecture/execution.md#diagnostic-logging) keeps the first value for each name and treats invalid JSON as text.
+A guest that never logs needs no logging import.
+
 ## Platform artifacts
 
 `cargo xtask build-platform` builds, pushes, and stamps the platform artifacts.

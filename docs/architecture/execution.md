@@ -462,9 +462,7 @@ Before execution, the host binds each invocation in one registry with a shared l
 `wamn-connection` owns the release context and the attested connection invocation.
 SQL binding makes sure that the release and identity match before execution.
 HTTP, storage and integration dispatch read the connections record from the same registry.
-Guest logs use wash-runtime's `TracingLogger` and the host tracing exporter.
-Guest context stays a plain attribute.
-The host's native logging callback enters the invocation span stored in the active scope before it emits each record.
+The [guest logger](#diagnostic-logging) reads identity from the workload binding or the active invocation.
 The scope retains signing authority through commit and replay.
 Cancellation or shutdown revokes both records. Normal completion releases them after result signing.
 The release chart starts the workflow component as the `service` of every application WorkloadDaemonSet.
@@ -541,6 +539,30 @@ Every host read still sets its own caller. There is no autocommit read path.
 The host keeps `search_path` and `statement_timeout` local to the transaction.
 The accessors in `wamn_authority` read the caller settings of the current transaction. Application SQL can change them, which the [trust rulings](data-access.md#application-sql-trust) accept.
 
+
+## Diagnostic logging
+
+Native services and the cluster and edge hosts use `wamn-observability` to write one JSON line per event to stderr.
+Native Rust code uses `tracing`. Trace sampling does not suppress logs. OTLP export stays unchanged.
+
+Each event carries `schema_version` (1), `event_id` (UUIDv7), `time` (UTC), `service`, `severity`, `message`, `origin` and `audience`.
+Severity ranges from `trace` through `debug`, `info`, `warn` and `error` to `critical`.
+
+- `origin` identifies the source. Native code uses `native`. The [WAMN log function](../operations/building.md#logging-from-a-component) uses `guest`. Stock `wasi:logging/logging@0.1.0-draft` uses `wasi-logging`.
+- `audience` identifies who can read the event. Native events default to `platform`. The host selects `application` for guest logs only when it knows all four values of `org`, `env`, `project` and `app`. Incomplete identity always gives `platform`.
+- The host takes identity from the workload binding or invocation. The envelope can also carry `component`, `workload`, `package`, `digest`, `operation` and `run` when known. A valid trace context adds `trace_id` and `span_id` even for unsampled traces.
+
+Generated application worlds import `wamn:log/logging@0.1.0`. The application chart binds logging imports without a connection.
+The host treats guest messages and WASI context as text. It never parses them for structure.
+It stores developer fields or WASI context in `fields_json`, a string containing a JSON object.
+Guest data cannot set envelope fields, even when the names match.
+The host logs each line of guest stdout at `info` and stderr at `error` with only the workload identity.
+
+The encoder limits `message` to 16 KiB of UTF-8 and `fields_json` to 1 MiB including JSON escapes and punctuation.
+It skips keys that do not fit. It shortens oversized values as text, including non-string values.
+It cuts text at UTF-8 character boundaries before it serializes the envelope.
+The encoder lists `message`, `fields_json` or both in `truncated` when it shortens or omits data.
+The encoder drops a line if it reaches 16 MiB including the newline.
 
 ## Workflows
 

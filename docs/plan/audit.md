@@ -106,7 +106,7 @@ Spot checks on main, to show this group is still open: the wait is still called 
 
 ### D. Logging and connections
 
-Decisions 8 and 24.4. Deliverables 1 to 4 and their order are in the Action list under "Connections and logging: primary work". Deliverable 5 changes workflow call sites, so that part moves to group G; its operational docs stay here. Nothing is built: the host serves the stock `wasi:logging` (F, `services/host/src/host.rs`), and no wamn logger exists.
+Decisions 8 and 24.4 cover deliverables 1 to 4 in the action list under "Connections and logging: primary work". See 8.6 for progress on shared emission. Group G owns the workflow calls in deliverable 5. Its operational docs stay here.
 
 ### E. Cloud and production (carried in: Epic 7, `wamn-der5n`)
 
@@ -455,7 +455,7 @@ Each decision gives the problem, the ruling or proposed direction, and the state
 
 ### 8. Unified diagnostic logging (slice 2 DT-08; connections and workflows)
 
-**Decision, amended 2026-12-11.** This audit owns the logging design. Application messages, workflow messages, connection diagnostics and native platform diagnostics use one event contract, one collection mechanism and one archive format. Decision 24.4 supplies connection capture policy. The separate logging spec is superseded.
+**Decision, amended 2026-12-15.** This audit owns the logging design. Application messages, workflow messages, connection diagnostics and native platform diagnostics use one event contract, one collection mechanism and one archive format. Decision 24.4 supplies connection capture policy. The separate logging spec is superseded.
 
 The implementation is deliberately small: **structured JSON on stderr → stock Fluent Bit → immutable Parquet in the existing object store → a bounded DuckDB child process invoked by control**. It adds one packaged query binary, no logging database or separately deployed query service. Kubernetes keeps the emitted text for immediate debugging. Tracing keeps its existing export path.
 
@@ -477,27 +477,20 @@ Diagnostics are best effort and asynchronous. An emitted event may survive a gue
 
 #### 8.2 The common interface and trusted context
 
-Use **`wasi:logging/logging@0.1.0-draft`**, already admitted by WAMN. It provides `log(level, context, message)` with `trace`, `debug`, `info`, `warn`, `error`, `critical`. Add the import to generated application worlds and WAMN platform guest worlds, expose it through the shared guest helper, and bind it automatically in application workloads. A guest that calls it needs both its import and the host binding. A guest that never logs need not retain an unused import. No logging connection or application-supplied identity is required. [L1] [L2]
+**Owner decision, 2026-12-15.** Application code calls `wamn_guest::log(level, message, fields)` for structured logs.
+The host still serves stock `wasi:logging` for plain text. It never parses guest text for structure.
+See [diagnostic logging](../architecture/execution.md#diagnostic-logging) for the event format, trusted identity and limits.
 
-Replace stock `TracingLogger` with a WAMN adapter on cluster and edge hosts. Workflow code calls the same helper as application code; migrate WAMN-authored diagnostic `eprintln!` calls. Native Rust services continue using `tracing` and the shared encoder; they do not import WIT. Keep the encoder independent of the Wasm runtime so the CDC reader does not acquire a `wash-runtime` dependency merely to log. Existing `wamn-observability` setup should reuse that encoder. [L3] [L4]
+Replace workflow diagnostic calls to `eprintln!` with the same function. Add run and node identifiers only when the host knows them.
+Send safe connection outcomes to the application audience only with complete trusted application identity.
+Keep internal errors and unattributed output in the platform audience, even when application coordinates are available.
 
-The host supplies identity from existing invocation authority or a trusted workload binding, independently of trace sampling. Guest `context` and message content are ordinary text, not authority. Keep **source** and **audience** separate:
-
-| Source and example | Audience |
-| --- | --- |
-| Application guest; workflow guest reporting an application's run | `application`, with a complete trusted org/env/project/app tuple |
-| Native connection handler deliberately reporting a safe outcome to that application | `application`, with the same tuple |
-| Host startup, shared infrastructure failure, or internal platform error involving an app | `platform`; retain known app coordinates for operators |
-| Captured guest stdout/stderr with a reliable application binding | `application`; static binding alone supplies no request/user/run identity |
-| Unattributed or unparsed output | `platform` fallback |
-
-Native events default to platform audience. Selected native call sites deliberately emit application diagnostics. Application coordinates alone never grant visibility. A workflow service being platform-authored does not make all its messages platform-only. An event without reliable application scope stays available to operators; it is not assigned to a guessed application.
-
-Use one small envelope: schema version, stable producer event ID, event time, severity, audience, origin, message, cluster/service/source metadata; trusted org/env/project/app, component/workload/namespace/package/digest where available; operation, run/node, connection ID and trace/span IDs when established. Two fixed optional string columns, `request_body` and `response_body`, hold captured connection bodies. Additional variable fields go in one JSON-text column, `fields_json`, rather than becoming arbitrary Parquet columns. Optional values may be absent at emission and read as null. A connection event records its integration type when emitted, so historical queries need no live connection-table join.
-
-Captured output goes through host-owned P2 and P3 stdout/stderr wrappers before reaching the process stream. Escape it as message text; never interpret guest JSON as the envelope. Stdout maps to `info`, stderr to `error`. Reuse a bounded line encoder; flush partial content on completion and mark truncation. A reusable stream must not cache the request, principal, role or trace active when it was created. Initially it uses only its stable workload/application association. Invalidate that association with its workload. Public hooks exist in pinned wasmCloud/Wasmtime; the WAMN adapter has not been compiled or exercised. [L5]
-
-The **16 KiB limit applies to free-form messages and captured text lines**. Connection records also accommodate the two 1 MiB body fields in 24.4. Use a **16 MiB maximum serialized JSON line**, with other captured fields bounded to at most 1 MiB encoded. Top-level body strings remove an unnecessary encoding layer, but JSON escaping can still expand two 1 MiB bodies to about 12 MiB in the pathological control-character case (previously about 14 MiB nested). These are calculated bounds, not typical sizes or memory measurements. Truncate values before serialization, preserve valid UTF-8, and mark the cut; never cut encoded JSON bytes. Configure CRI reassembly above the line cap and physical-line Tail buffers separately, as in 8.3. The real-image check must demonstrate both full body caps with escaping-heavy input. Do not introduce a separate large-payload store. [L18]
+For connection diagnostics, add the connection ID and integration type at emission so readers need no live table join.
+Keep `request_body` and `response_body` as separate optional strings of up to 1 MiB each under 24.4.
+Keep headers and other captured fields within the 1 MiB encoded fields limit.
+Read absent optional values as null. Preserve cluster, namespace and source metadata during collection.
+JSON escaping can expand the two bodies to about 12 MiB. Test both limits together with escape-heavy inputs in the real collector image.
+Configure CRI reassembly above the line limit and size Tail buffers separately as in 8.3. [L18]
 
 #### 8.3 Collection, deployment and local debugging
 
@@ -571,15 +564,19 @@ Recheck exact audience and authorized scope in the query. Normalize supported op
 
 | Work | Existing ownership / concrete result |
 | --- | --- |
-| Shared emission | `crates/observability`, `crates/plugin`, host/edge setup, guest helper and generated worlds; trusted audience, stable ID, P2/P3 output wrappers and automatic workload bindings. |
+| 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Branch `log-emission` implements items 1 to 5. Item 6 (printed output) remains pending on that branch. Item 8 tests await a kind run. |
 | Connection diagnostics | `crates/connection`, `crates/plugin/src/bound_http.rs`, HTTP authentication/response owners and blobstore; settings in live facts, one terminal event per logical call, policy in 24.4. |
 | Collection and storage | New thin logs chart; existing platform/org installers, GCP IAM and kind RustFS provisioning; one real-image qualification and scoped lifecycle rules. |
 | Read path | `crates/routes`, `services/control` and control-image packaging; `logs.read` authorization, storage binding, one bounded DuckDB child and existing CLI/UI integration. |
 | Workflow messages | Existing guest helper at workflow diagnostic call sites; established run/node correlation only. No dependency on finishing the workflow persistence redesign. |
 
-Validate the few boundaries that can fail independently: spoofed guest text cannot change audience/scope; unsampled events retain trusted context; P2/P3 output and panic text survive wrapping; connection settings apply to the next call and body/secret rules hold; one real collector-produced fixture is readable with the schema/body limits; cross-org/app and platform access is refused; query cancellation/bounds clean up scratch. Then exercise one existing approved product journey through emit, upload and read. Do not create a separate test framework or run a cluster experiment under this document-edit task.
-
-This delivers a common diagnostic capability without adding a runtime correctness dependency. The collector image, IAM policies, resource constants and new adapter/reader remain implementation work, not verified production behavior.
+Check that guest text cannot change scope or audience and that unsampled events retain trusted context.
+Verify that P2 and P3 capture printed output and panic text. Flush partial lines on completion. [L5]
+Check connection settings on the next call and enforce the body limits and redaction rules.
+Read a Parquet file from Fluent Bit and verify its schema and body limits.
+Verify that DuckDB queries cannot cross org, application or audience boundaries.
+Check that cancellation and resource limits release temporary storage.
+Then run one approved product journey from emission through upload to read.
 
 ### 9. Package tags on the registry (slice 2 DT-06)
 
@@ -1227,7 +1224,7 @@ These are source-supported release concerns, not evidence that every listed fail
 
 | Order | Deliverable | Completion boundary |
 | --- | --- | --- |
-| 1 | Common encoder, standard guest binding and P2/P3 output wrappers | Trusted scope/audience and local raw output work; native services reuse the encoder without runtime coupling. |
+| 1 | Shared emission | See [8.6](#86-implementation-order-and-acceptance) for status and acceptance checks. |
 | 2 | Connection settings and shared emission (24.4) | Existing call owners emit bounded safe diagnostics; no SQL call-log migration, SQL append transaction or dedicated log API. Can proceed alongside collection. |
 | 3 | Thin stock collector deployment and existing-store provisioning | Qualify actual Parquet output, metadata credentials, scoped GET/LIST and lifecycle behavior; disable duplicate OTLP logs for each migrated service only after its collection works. |
 | 4 | One bounded `log.read` reader and `logs.read` authorization | Application/workflow/connection filters use the same route; management-origin separation, permission checks and qualified child-process/resource limits are prerequisites. |
