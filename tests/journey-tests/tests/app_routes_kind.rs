@@ -120,6 +120,7 @@ common::journey! {
             recorded.get("value").is_some(),
             "the first batch records: {recorded}"
         );
+        check_batch_log(&app).await?;
         let retry = routes
             .record_batch("b-2", "k-batch", &[(second, "1.50"), (first, "2")])
             .await?;
@@ -367,4 +368,48 @@ async fn owner(app: &App, args: &[&str]) -> anyhow::Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
+}
+
+async fn check_batch_log(app: &App) -> anyhow::Result<()> {
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::{Api, ResourceExt as _, api::LogParams};
+    use std::time::Duration;
+
+    let env = &app.env;
+    let pods = Api::<Pod>::namespaced(env.org.cluster.client.clone(), &env.namespace());
+    common::request::until(Duration::from_secs(30), "widget batch log", || async {
+        let mut printed = false;
+        let mut logged = false;
+        for pod in common::host::host_pods(env).await? {
+            let lines = pods.logs(&pod.name_any(), &LogParams::default()).await?;
+            for line in lines.lines() {
+                let Ok(event) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if event["audience"] != "application"
+                    || event["org"] != env.triple.org.as_str()
+                    || event["env"] != env.triple.env.as_str()
+                    || event["project"] != env.triple.project.as_str()
+                    || event["app"] != FIXTURE
+                {
+                    continue;
+                }
+                if event["origin"] == "stdout" && event["message"] == "widget batch printed" {
+                    printed = true;
+                }
+                if event["origin"] == "guest" && event["message"] == "Recording widget batch" {
+                    let fields: Value = serde_json::from_str(
+                        event["fields_json"]
+                            .as_str()
+                            .context("missing developer fields")?,
+                    )?;
+                    if fields["widget_count"] == 2 && fields["action"] == "record_batch" {
+                        logged = true;
+                    }
+                }
+            }
+        }
+        Ok((printed && logged).then_some(()))
+    })
+    .await
 }

@@ -8,6 +8,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use wamn_broker::nats::{CA_FILE, PlatformNats};
 use wamn_broker::publisher::JetStreamPublisher;
 use wamn_cdc_reader::readiness::Probes;
@@ -42,10 +44,9 @@ struct Settings {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_log_filter());
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false)
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(wamn_log_event::stderr("wamn-cdc-reader"))
         .init();
 }
 

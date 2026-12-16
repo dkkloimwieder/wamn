@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+wamn-log-event.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
 tracing.workspace = true
 tracing-core.workspace = true

@@ -1,0 +1,16 @@
+package wamn:log@0.1.0;
+
+/// Application diagnostics. The host supplies identity.
+interface logging {
+  /// Severity of one message.
+  enum level { trace, debug, info, warn, error, critical }
+
+  /// One JSON value. Invalid JSON is logged as text.
+  record json-value { encoded-json: string }
+
+  /// A developer field. The first occurrence of a name wins.
+  record field { name: string, value: json-value }
+
+  /// Emit one message and its fields.
+  log: func(level: level, message: string, fields: list<field>);
+}

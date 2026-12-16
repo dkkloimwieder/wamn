@@ -23,6 +23,7 @@ mod file_catalog;
 mod host;
 pub mod host_policy;
 pub mod invocation;
+pub mod log;
 pub mod number_counter;
 mod operation;
 pub mod operation_sql;

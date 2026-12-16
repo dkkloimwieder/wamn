@@ -28,7 +28,7 @@ pub async fn flush() {
 /// Install the process subscriber and configure OTLP export.
 ///
 /// The OTEL environment variables configure the exporters and sampler.
-pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
+pub fn initialize(service: &'static str, level: Level, host_console: bool) -> anyhow::Result<()> {
     let mut fmt_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level.as_str()));
     if host_console {
@@ -37,15 +37,7 @@ pub fn initialize(level: Level, host_console: bool) -> anyhow::Result<()> {
             .add_directive("wasm_pkg_client=error".parse()?)
             .add_directive("wasm_pkg_core=error".parse()?);
     }
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .log_internal_errors(false);
-    let fmt_layer = if host_console {
-        fmt_layer.with_target(false).with_ansi(false)
-    } else {
-        fmt_layer
-    }
-    .with_filter(fmt_filter);
+    let fmt_layer = wamn_log_event::stderr(service).with_filter(fmt_filter);
 
     // Telemetry that cannot be set up is worth a warning, not an exit.
     let providers = match install_providers() {

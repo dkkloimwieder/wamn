@@ -461,15 +461,18 @@ impl HostCommandHandler for Commands {
     async fn start(
         &self,
         defaults: &HostControlDefaults,
-        request: v2::WorkloadStartRequest,
+        mut request: v2::WorkloadStartRequest,
     ) -> anyhow::Result<v2::WorkloadStartResponse> {
-        let workload = request.workload.as_ref().context("start has no workload")?;
-        let components = workload
-            .wit_world
-            .as_ref()
-            .map_or_default(|world| &world.components[..]);
-        for component in components {
+        let workload = request.workload.as_mut().context("start has no workload")?;
+        let world = workload.wit_world.get_or_insert_default();
+        for component in &world.components {
             wamn_oci_reference::validate_component_start_reference(&component.image)?;
+        }
+        // A start request can omit the chart's logger entry even when a guest prints.
+        for interface in wamn_plugin::log::interfaces().map(v2::WitInterface::from) {
+            if !world.host_interfaces.contains(&interface) {
+                world.host_interfaces.push(interface);
+            }
         }
         let owner = self.drain.start(Arc::from(request.workload_id.as_str()))?;
         owner

@@ -1,7 +1,6 @@
 //! The per-call authority of the edge application.
 //!
-//! An edge application imports `wamn:node/types` only, so a call needs no
-//! invocation binding. Activation checks that the release admits the
+//! Activation checks that the release admits the
 //! operation and that the caller has its grant.
 
 use std::collections::{BTreeMap, HashSet};
@@ -20,7 +19,7 @@ use wash_runtime::wit::{WitInterface, WitWorld};
 /// Host-plugin identity of the edge policy.
 pub const EDGE_POLICY_ID: &str = "wamn:edge-operation-policy";
 
-/// The one import an edge application may have: the node ABI types.
+/// The node ABI types served by this policy.
 const NODE_TYPES: &str = "wamn:node/types@0.2.0";
 
 /// The facts of one edge call that only the policy reads.

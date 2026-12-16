@@ -93,16 +93,30 @@ impl GuestCall for NativeCall {
                     .app
                     .policy
                     .activate(active_scope.component_id(), &request)?;
-                accessor.with(|mut access| {
+                let _scope = accessor.with(|mut access| {
                     if let Ok(scopes) = access
                         .get()
                         .active_ctx
                         .try_get_plugin::<wamn_engine::invocation_scope::InvocationScopes>(
                         wamn_engine::invocation_scope::INVOCATION_SCOPES_ID,
                     ) {
+                        let fact = &request.app.workload.facts_by_component_id
+                            [active_scope.component_id()];
+                        let call = Arc::new(wamn_plugin::log::EdgeInvocation {
+                            component: fact.component.to_string(),
+                            package: fact.target.package_id.to_string(),
+                            digest: fact.component_digest,
+                            operation: request.operation.to_string(),
+                        });
+                        let lifetime = scopes.enter(
+                            scope_id.to_string(),
+                            [Box::new(call) as Box<dyn std::any::Any + Send + Sync>],
+                            InvocationTrace::capture(),
+                        )?;
                         scopes.set_execution(&scope_id, execution.clone())?;
+                        return Ok(Some(lifetime));
                     }
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(None)
                 })?;
                 call_operation(
                     accessor,

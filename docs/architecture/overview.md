@@ -294,7 +294,7 @@ PostgreSQL refuses row updates and deletions. The system keeps every row.
 ## Native and cloud boundaries
 
 wasmCloud owns compilation, linking, stores, interruption, and cancellation.
-The host uses its guest logger with the host tracing exporter.
+The host and native services share a [diagnostic log format](execution.md#diagnostic-logging).
 WAMN retains its publication formats, invocation authority, and resource policies.
 [Native alignment](native-alignment.md) records retained implementations and their replacement conditions.
 
