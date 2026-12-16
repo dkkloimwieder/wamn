@@ -542,7 +542,8 @@ The accessors in `wamn_authority` read the caller settings of the current transa
 
 ## Diagnostic logging
 
-Native services and the cluster and edge hosts use `wamn-observability` to write one JSON line per event to stderr.
+Native services and the cluster and edge hosts write one JSON line per event to stderr through the shared encoder crate `wamn-log-event`.
+`wamn-observability` uses it. The CDC reader and the edge use it directly.
 Native Rust code uses `tracing`. Trace sampling does not suppress logs. OTLP export stays unchanged.
 
 Each event carries `schema_version` (1), `event_id` (UUIDv7), `time` (UTC), `service`, `severity`, `message`, `origin` and `audience`.
@@ -552,7 +553,9 @@ Severity ranges from `trace` through `debug`, `info`, `warn` and `error` to `cri
 - `audience` identifies who can read the event. Native events default to `platform`. The host selects `application` for guest logs only when it knows all four values of `org`, `env`, `project` and `app`. Incomplete identity always gives `platform`.
 - The host takes identity from the workload binding or invocation. The envelope can also carry `component`, `workload`, `package`, `digest`, `operation` and `run` when known. A valid trace context adds `trace_id` and `span_id` even for unsampled traces.
 
-Generated application worlds import `wamn:log/logging@0.1.0`. The application chart binds logging imports without a connection.
+Generated application worlds do not import `wamn:log/logging@0.1.0`.
+The guest helper in `packages/crates/guest` carries the import, so only a guest that calls the log function has it.
+The host binds the logger for every workload. The application chart binds logging imports without a connection.
 The host treats guest messages and WASI context as text. It never parses them for structure.
 It stores developer fields or WASI context in `fields_json`, a string containing a JSON object.
 Guest data cannot set envelope fields, even when the names match.
