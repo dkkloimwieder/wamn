@@ -19,7 +19,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 serde-saphyr.workspace = true
-tokio = { workspace = true, features = ["macros", "process"] }
+tokio = { workspace = true, features = ["macros", "process", "test-util"] }
 wamn-test-infrastructure.workspace = true
 
 [lints]
