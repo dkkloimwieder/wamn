@@ -607,8 +607,10 @@ If the retry fails and the caller gets the first response, the event describes t
 The severity is the higher of the severity of the returned response and the severity of the retry outcome.
 A transport failure on either attempt marks the effect as `uncertain` and sets the severity to `error`.
 
-If the caller drops the call, or the invocation is cancelled during DNS, OAuth or the destination request, the event sets `cancelled` to `true`.
-Both cases write the same field.
+If the caller drops the call, or the invocation signal fires during DNS, OAuth or the destination request, the event sets `cancelled` to `true`.
+The invocation signal fires on explicit cancellation and on deadline expiry.
+All these cases write the same field, and `outcome` tells them apart.
+A dropped call has the outcome `cancelled`, and a call that reaches its deadline has the outcome `timeout`.
 The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
 If the request can have reached the destination before the cancellation, the host marks the effect as `uncertain`.
 
@@ -621,10 +623,9 @@ It includes the integration type, principal and HTTP status when known.
 The host captures the guest request before it adds credentials or changes the query.
 The target keeps the base URL when known, the path and the query names. Every query value becomes `redacted`.
 In both directions the host masks credential and session header values, including `Authorization`, `Cookie`, `Set-Cookie` and configured API key and HMAC headers.
-In both directions `Location`, `Content-Location`, `Referer` and `Link` keep the path of each URL.
-The host writes `redacted` for each query value, any user information and any fragment in those URLs.
-If the host cannot split such a value into URLs, it masks the whole value.
-The host masks the whole value of any other header that contains `?` or `//`, because the value can hold a URL.
+In both directions the host masks the whole value of `Location`, `Content-Location`, `Referer` and `Link`.
+The host does not parse URLs or `Link` values in headers.
+It masks the whole value of any other header that contains `?` or `//`, because the value can hold a URL.
 These header rules do not depend on `log_payload`.
 It keeps repeated safe header values within the header limits.
 The host does not remove a credential that is in the URL path or inside a request or response body.
