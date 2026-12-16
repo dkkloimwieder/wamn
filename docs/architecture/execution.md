@@ -597,13 +597,20 @@ Set `log_payload` to `false` where this is unacceptable.
 | --- | --- |
 | `critical` | Unbound or incompatible connection, denied authority, invalid attestation, unavailable credentials or unauthorized connection |
 | `error` | Timeout, transport failure, unavailable client, lost response, uncertain effect or HTTP status of 500 or above |
-| `warn` | HTTP 400 to 499 or cancellation without a known server error or uncertain effect |
+| `warn` | HTTP 400 to 499, or cancellation without a known failure or uncertain effect |
 | `info` | HTTP status below 400 |
 
 `debug` and `trace` only lower the threshold.
+If a call has more than one fact in this table, the event uses the highest severity before the threshold check.
 A credential or OAuth retry belongs to the same call.
 If the retry fails and the caller gets the first response, the event describes that response and records the retry outcome and any known status in `failed_attempt`.
+The severity is the higher of the severity of the returned response and the severity of the retry outcome.
 A transport failure on either attempt marks the effect as `uncertain` and sets the severity to `error`.
+
+If the caller drops the call, or the invocation is cancelled during DNS, OAuth or the destination request, the event sets `cancelled` to `true`.
+Both cases write the same field.
+The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
+If the request can have reached the destination before the cancellation, the host marks the effect as `uncertain`.
 
 With a trusted application identity, the host sets `audience` to `application` and records the requested requirement even if no connection is bound.
 Otherwise it sets `audience` to `platform`.
@@ -614,7 +621,14 @@ It includes the integration type, principal and HTTP status when known.
 The host captures the guest request before it adds credentials or changes the query.
 The target keeps the base URL when known, the path and the query names. Every query value becomes `redacted`.
 In both directions the host masks credential and session header values, including `Authorization`, `Cookie`, `Set-Cookie` and configured API key and HMAC headers.
+In both directions `Location`, `Content-Location`, `Referer` and `Link` keep the path of each URL.
+The host writes `redacted` for each query value, any user information and any fragment in those URLs.
+If the host cannot split such a value into URLs, it masks the whole value.
+The host masks the whole value of any other header that contains `?` or `//`, because the value can hold a URL.
+These header rules do not depend on `log_payload`.
 It keeps repeated safe header values within the header limits.
+The host does not remove a credential that is in the URL path or inside a request or response body.
+If a provider puts a credential there, the event contains it.
 If the host cannot identify the authentication settings, it masks all header values.
 If the connection settings are unavailable, the host marks `policy` as `unresolved`.
 It keeps the result's severity, uses the `warn` threshold, masks all header values and omits body content.
