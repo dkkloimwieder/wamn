@@ -120,7 +120,7 @@ Roles belong to the whole server, so a private server keeps the fixed product ro
 At compile time, the helpers read the same image references as the charts and the kind cluster setup.
 The NATS reference comes from `deploy/charts/platform/values.yaml`.
 
-- NATS: `nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6`
+- NATS: `nats:2.15.4-alpine@sha256:0050e7ff21d17eb1930e244db2c8aa5e1e420920926ee66afbcd8b267add1243`
 - RustFS: `rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c`
 
 The single-server NATS fixture calls `render_platform_with` with clustering off.
