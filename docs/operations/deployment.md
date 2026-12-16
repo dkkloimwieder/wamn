@@ -28,7 +28,9 @@ To refresh an existing stream, the worker uses that connection to check the stre
 If NATS reports that the stream is missing or that JetStream is not enabled for the account, the worker connects to each member.
 It uses its stream administrator credentials for these connections.
 
-If a member is down or refuses the connection, stream provisioning stops and names that member in the error.
+If a member refuses the login, the worker waits about one second and tries that member once more, inside the same deadline.
+If the member refuses the login again, stream provisioning stops and names that member in the error.
+If a member is down, stream provisioning stops at once and names that member in the error.
 Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 
@@ -56,6 +58,8 @@ The platform runs nats-server 2.15.4, set by the `natsImage` anchor in `deploy/c
 The pinned wasmCloud release uses nats-server 2.12.15, so the platform differs from that pin on purpose (owner decision 2026-12-15).
 The platform deploys its own NATS server and keeps the wasmCloud bundled broker disabled, so the wasmCloud pin does not select the server version.
 Version 2.15.4 contains the fix for the 409 `Batch Completed` failure that is described at the end of this section.
+Only fresh installs ran on 2.15.4. Nobody tested an in-place upgrade of a running 2.12.15 cluster to 2.15.4.
+The NATS upgrade guide says: "we highly recommend upgrading from at least v2.14.7 to v2.15.x for the smoothest upgrade experience". [Upgrade to NATS 2.15](https://docs.nats.io/release-notes/upgrade-to-2.15)
 
 - The usage check uses `crates/identity/src/nats/monitor.rs::USAGE_CHECK_TIMEOUT` for a 3 s deadline that starts with the first read. After a conflict, `crates/identity/src/nats/monitor.rs::check_shrink` waits 500 ms before the next read. If the conflict remains at the deadline, identity refuses the decrease.
 - The environment worker's HTTP request to identity has a 5 s limit set by `crates/identity-client/src/lib.rs::REQUEST_TIMEOUT`.

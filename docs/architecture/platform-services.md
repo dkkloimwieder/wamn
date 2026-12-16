@@ -344,7 +344,9 @@ It uses its stream administrator credentials for these connections.
 Each connection loads the environment account and enables JetStream on that member.
 The worker keeps those connections open until it gets the stream request result.
 
-If a member is down or refuses the connection, provisioning stops and names that member in the error.
+If a member refuses the login, the worker waits about one second and tries that member once more, inside the same deadline.
+If the member refuses the login again, provisioning stops and names that member in the error.
+If a member is down, provisioning stops at once and names that member in the error.
 A rerun can finish after the member accepts connections.
 
 Identity uses the operator root key to sign the operator JWT and every account JWT.
