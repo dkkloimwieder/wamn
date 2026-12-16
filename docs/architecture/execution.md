@@ -546,6 +546,17 @@ Native services and the cluster and edge hosts write one JSON line per event to 
 `wamn-observability` uses it. The CDC reader and the edge use it directly.
 Native Rust code uses `tracing`. Trace sampling does not suppress logs.
 
+The calling thread encodes each event as JSON.
+It then gives the finished line to one writer thread for each process, which writes it to stderr.
+The caller never waits for stderr or for queue space.
+The queue holds at most 64 MiB in `wamn-host` and 8 MiB in every other service.
+Each line counts with its allocated size until its write ends.
+If a line does not fit, the logger drops it and counts it.
+After the next written line, the writer thread writes one `warn` event with the message `log events dropped` and `fields_json` `{"dropped": N}`.
+If the writer thread cannot start or a write fails, the logger drops later lines, and the call continues.
+At exit each service waits at most 1 second for the queue to empty.
+If a shutdown takes longer, the process can lose events that are still in the queue.
+
 Each event carries `schema_version` (1), `event_id` (UUIDv7), `time` (UTC), `service`, `severity`, `message`, `origin` and `audience`.
 Severity ranges from `trace` through `debug`, `info`, `warn` and `error` to `critical`.
 

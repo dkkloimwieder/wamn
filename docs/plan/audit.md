@@ -875,7 +875,7 @@ Status, 2026-12-15: not built. Both users of `wamn_integration`, `netsuite` and 
 
 Part 1 is built. See [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for the connection settings and event contract.
 A host service test covers the outbound event. The check in a deployed host pod remains open under `wamn-6n1sb`.
-The common logger writes each event to stderr with a blocking write before the call returns, and a line with bodies can be many megabytes. Plan 8.1 asks for asynchronous, best-effort diagnostics. Options before production are open under `wamn-59356`.
+The common logger encodes each event on the calling thread, and one writer thread for each process writes it to stderr. The queue holds at most 64 MiB in `wamn-host` and 8 MiB in other services. A line that does not fit is dropped, counted and reported in a `log events dropped` event. At exit a service waits at most 1 second, so a longer shutdown can lose queued events. See [diagnostic logging](../architecture/execution.md#diagnostic-logging).
 The host already [checks inbound signatures](../../crates/authentication/src/route_authentication.rs).
 Diagnostics for signed inbound routes and blobstore calls remain unbuilt.
 
