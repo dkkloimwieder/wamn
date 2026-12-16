@@ -675,3 +675,157 @@ async fn deactivation_refuses_only_the_selected_connection() -> anyhow::Result<(
     );
     Ok(())
 }
+
+async fn logging_control(
+    project: &database::Project,
+    system: &mut PgConnection,
+) -> anyhow::Result<PgConnection> {
+    let mut tx = provisioning_transaction(system).await?;
+    sqlx::query(
+        "INSERT INTO registry.env(org,env,namespace,target_id)
+         SELECT 'acme','dev','acme--dev',id FROM registry.target WHERE name='cloud'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let login = project.login_url(wamn_role::PLATFORM_LOGIN)?;
+    wamn_postgres::connect(login.as_str()).await
+}
+
+fn logging_target() -> Value {
+    json!({"project":"billing","env":"dev","name":"upstream"})
+}
+
+fn logging_write() -> Value {
+    let mut request = logging_target();
+    request["integration_type"] = json!("http");
+    request["auth_type"] = json!("api_key");
+    request["parameters"] = json!({
+        "primary-authority":"https://api.example.invalid",
+        "tls-verification":"verify-authority",
+        "auth":{"in":"header","name":"X-Test-Key"}
+    });
+    request
+}
+
+fn logging_create() -> Value {
+    let mut request = logging_write();
+    request["credential"] = json!({"key": Uuid::new_v4()}).to_string().into();
+    request
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn connection_logging_defaults_and_partial_writes() -> anyhow::Result<()> {
+    let project = database::project().await?;
+    let system = database::system().await?;
+    let mut system = system.admin().await?;
+    let mut control = logging_control(&project, &mut system).await?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
+    let mut run = async |operation, payload| {
+        let Outcome::Connection(details) = command(
+            &mut control,
+            &mut system,
+            &envelope,
+            operation,
+            payload,
+            None,
+        )
+        .await
+        .map_err(command_error)?
+        else {
+            anyhow::bail!("expected connection details")
+        };
+        Ok::<_, anyhow::Error>(details.row)
+    };
+    let created = run(HostOperation::ConnectionWrite, logging_create()).await?;
+    assert_eq!(created.log_level, "warn");
+    assert!(created.log_payload);
+
+    let mut update = logging_write();
+    update["log_level"] = json!("debug");
+    run(HostOperation::ConnectionWrite, update).await?;
+    let mut update = logging_write();
+    update["log_payload"] = json!(false);
+    run(HostOperation::ConnectionWrite, update).await?;
+    run(HostOperation::ConnectionWrite, logging_write()).await?;
+    let mut change = logging_target();
+    change["credential"] = json!({"key": Uuid::new_v4()}).to_string().into();
+    run(HostOperation::ConnectionSetCredential, change).await?;
+    let saved = run(HostOperation::ConnectionGet, logging_target()).await?;
+    assert_eq!(saved.log_level, "debug");
+    assert!(!saved.log_payload);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn connection_logging_changes_apply_to_the_next_cached_call() -> anyhow::Result<()> {
+    use wamn_authentication::authorization::Authorization;
+    use wamn_connection::connection_facts::ConnectionSource;
+    use wamn_log_event::Severity;
+    use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
+
+    let database = database::project().await?;
+    let system = database::system().await?;
+    let mut system = system.admin().await?;
+    let mut control = logging_control(&database, &mut system).await?;
+    let mut reader = database::observer(&database.postgres, &database.database).await?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
+    let mut write = async |request| {
+        let Outcome::Connection(details) = command(
+            &mut control,
+            &mut system,
+            &envelope,
+            HostOperation::ConnectionWrite,
+            request,
+            None,
+        )
+        .await
+        .map_err(command_error)?
+        else {
+            anyhow::bail!("expected connection details")
+        };
+        Ok::<_, anyhow::Error>(details.row)
+    };
+    let id = write(logging_create()).await?.id;
+    let postgres = WamnPostgres::with_provider(Arc::new(StaticCredentialProvider::default()));
+    let facts = Arc::new(Authorization::new(Arc::new(postgres))).facts(Arc::new(
+        wamn_app::app_config::AppConfig {
+            org: "acme".parse()?,
+            project: "billing".parse()?,
+            env: "dev".parse()?,
+            app: "sales".parse()?,
+            grant_cache_seconds: 60,
+            connections: vec![],
+            components: vec![],
+        },
+    ))?;
+    let mut source = ConnectionSource::Session(&mut reader);
+    let mut read = async || {
+        facts
+            .answer_from(&id, &mut source)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("connection missing"))
+    };
+    let first = read().await?;
+    assert!(Arc::ptr_eq(&first, &read().await?));
+
+    let mut update = logging_write();
+    update["log_level"] = json!("critical");
+    let saved = write(update).await?;
+    assert_eq!(saved.log_level, "critical");
+    let changed = read().await?;
+    assert_eq!(changed.fact.log_level, Severity::Critical);
+    assert!(changed.fact.log_payload);
+    assert!(Arc::ptr_eq(&changed, &read().await?));
+
+    let mut update = logging_write();
+    update["log_payload"] = json!(false);
+    let saved = write(update).await?;
+    assert!(!saved.log_payload);
+    let changed = read().await?;
+    assert!(!changed.fact.log_payload);
+    assert_eq!(changed.fact.log_level, Severity::Critical);
+    Ok(())
+}

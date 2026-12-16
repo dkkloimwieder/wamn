@@ -35,10 +35,15 @@ impl<'a> ConnectionStore<'a> {
     }
 
     pub(crate) async fn fact(&mut self, id: &Uuid) -> Result<Option<ConnectionFact>, sqlx::Error> {
-        let Some(row) = sqlx::query("SELECT c.active_generation,c.active,g.credential_id,c.service_principal_id,c.authority FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.id=$1")
+        let Some(row) = sqlx::query("SELECT c.active_generation,c.active,g.credential_id,c.service_principal_id,c.authority,c.log_level,c.log_payload FROM platform.connection c JOIN platform.connection_generation g ON (g.connection_id,g.generation)=(c.id,c.active_generation) WHERE c.id=$1")
         .bind(id).fetch_optional(&mut *self.connection).await? else { return Ok(None); };
         Ok(Some(ConnectionFact {
             active_generation: row.try_get("active_generation")?,
+            log_level: row
+                .try_get::<&str, _>("log_level")?
+                .parse()
+                .map_err(|error: &str| sqlx::Error::Decode(error.into()))?,
+            log_payload: row.try_get("log_payload")?,
             status: if row.try_get::<bool, _>("active")? {
                 ConnectionStatus::Active
             } else {

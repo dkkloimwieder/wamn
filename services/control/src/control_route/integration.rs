@@ -487,6 +487,8 @@ fn summary(
         deprecated_fields,
     } = details;
     let ConnectionRow {
+        log_level,
+        log_payload,
         id,
         name,
         integration_type,
@@ -504,6 +506,8 @@ fn summary(
         expires_at,
     } = row;
     ConnectionSummary {
+        log_level,
+        log_payload,
         id: id.to_string(),
         name,
         org: org.to_string(),

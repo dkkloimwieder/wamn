@@ -11,7 +11,7 @@ use wamn_connection::project_connections::{ConnectionEvent, EventOutcome, EventT
 use wamn_identity_protocol::PrincipalId;
 use wamn_registry::{EnvName, OrgId, platform_domain::PlatformDomain};
 
-use crate::connections::administration::EncryptedCredential;
+use crate::connections::administration::{EncryptedCredential, LoggingSettings};
 
 /// Whether administration needs to hold the row until transaction end.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +51,8 @@ pub(crate) struct CopySource {
 /// Connection data projected from the project database for the control wire adapter.
 #[derive(Debug)]
 pub(crate) struct ConnectionRow {
+    pub(crate) log_level: String,
+    pub(crate) log_payload: bool,
     pub(crate) id: Uuid,
     pub(crate) name: String,
     pub(crate) integration_type: String,
@@ -292,6 +294,7 @@ impl<'a, 'session> Administration<'a, 'session> {
         credential_id: Option<Uuid>,
         stored: Option<&EncryptedCredential>,
         token_change: TokenChange,
+        logging: LoggingSettings,
         parameters: &Value,
     ) -> Result<i64, ConnectionError> {
         let credential_id = stored.map(|credential| credential.id).or(credential_id);
@@ -343,12 +346,18 @@ impl<'a, 'session> Administration<'a, 'session> {
             .map_err(database_error)?;
         sqlx::query("INSERT INTO platform.connection_generation(connection_id,generation,parameters,credential_id) VALUES($1,$2,$3,$4)")
             .bind(id).bind(next).bind(parameters).bind(credential_id).execute(&mut **self.project).await.map_err(database_error)?;
-        sqlx::query("UPDATE platform.connection SET active_generation=$2 WHERE id=$1")
-            .bind(id)
-            .bind(next)
-            .execute(&mut **self.project)
-            .await
-            .map_err(database_error)?;
+        sqlx::query(
+            "UPDATE platform.connection SET active_generation=$2,
+                     log_level=COALESCE($3,log_level),log_payload=COALESCE($4,log_payload)
+                     WHERE id=$1",
+        )
+        .bind(id)
+        .bind(next)
+        .bind(logging.level.map(wamn_log_event::Severity::as_str))
+        .bind(logging.payload)
+        .execute(&mut **self.project)
+        .await
+        .map_err(database_error)?;
 
         Ok(next)
     }
@@ -509,7 +518,7 @@ impl<'a, 'session> Administration<'a, 'session> {
     ) -> Result<ConnectionRow, ConnectionError> {
         sqlx::query(
             "SELECT c.id,c.name,c.integration_type,c.auth_type,c.external_system_id,
-                    c.target_id,c.authority,c.active_generation,c.service_principal_id,
+                    c.target_id,c.authority,c.log_level,c.log_payload,c.active_generation,c.service_principal_id,
                     c.active,g.parameters,to_jsonb(k.created_at) #>> '{}' AS credential_created_at,
                     k.created_by AS credential_created_by,
                     (SELECT CASE WHEN r.success THEN 'ok' ELSE 'failing' END
@@ -526,6 +535,8 @@ impl<'a, 'session> Administration<'a, 'session> {
         )
         .bind(id)
         .try_map(|row: PgRow| Ok(ConnectionRow {
+            log_level: row.try_get("log_level")?,
+            log_payload: row.try_get("log_payload")?,
             id: row.try_get("id")?,
             name: row.try_get("name")?,
             integration_type: row.try_get("integration_type")?,

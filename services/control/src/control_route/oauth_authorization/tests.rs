@@ -1,6 +1,6 @@
 use super::*;
 use crate::connections::{
-    administration::EncryptedCredential,
+    administration::{EncryptedCredential, LoggingSettings},
     project::{Administration, TokenChange},
 };
 use anyhow::Context as _;
@@ -101,6 +101,7 @@ async fn oauth_callback_requires_an_unexpired_single_use_row() -> anyhow::Result
             None,
             Some(&credential),
             TokenChange::Keep,
+            LoggingSettings::default(),
             &serde_json::json!({
                 "primary-authority": format!("https://{address}/"),
                 "tls-verification": "verify-authority",
