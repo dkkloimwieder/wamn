@@ -520,6 +520,20 @@ pub struct ConnectionTestRequest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionWriteRequest {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub log_level: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub log_payload: Option<bool>,
     #[schemars(with = "String")]
     pub project: wamn_registry::ProjectId,
     #[schemars(with = "String")]

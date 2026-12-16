@@ -11,10 +11,11 @@ use anyhow::Context as _;
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
 use tracing::{Event, Level, Metadata, Subscriber};
-use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+use tracing_subscriber::filter::{EnvFilter, FilterFn, LevelFilter, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{Layer as _, Registry};
+use wamn_log_event::CONNECTION_TARGET;
 use wash_runtime::observability::{install_providers, log_configuration};
 
 /// Flush pending telemetry while the runtime can still send it.
@@ -37,6 +38,8 @@ pub fn initialize(service: &'static str, level: Level, host_console: bool) -> an
             .add_directive("wasm_pkg_client=error".parse()?)
             .add_directive("wasm_pkg_core=error".parse()?);
     }
+    // The call owner has already applied the connection's live log level.
+    fmt_filter = fmt_filter.add_directive(format!("{CONNECTION_TARGET}=trace").parse()?);
     let fmt_layer = wamn_log_event::stderr(service).with_filter(fmt_filter);
 
     // Telemetry that cannot be set up is worth a warning, not an exit.
@@ -54,10 +57,12 @@ pub fn initialize(service: &'static str, level: Level, host_console: bool) -> an
     // wash-runtime gives the exported signals an `EnvFilter` of the bare level.
     // A `LevelFilter` decides the same, without a span lookup on every enter.
     let level = LevelFilter::from_level(level);
-    let otel_logs_layer = providers.logs_layer().map(|layer| layer.with_filter(level));
+    let otel_logs_layer = providers
+        .logs_layer()
+        .map(|layer| layer.with_filter(export_filter(level)));
     let otel_tracer_layer = providers
         .tracing_layer()
-        .map(|layer| layer.with_filter(level));
+        .map(|layer| layer.with_filter(export_filter(level)));
     SampledSpans(
         Registry::default()
             .with(fmt_layer)
@@ -68,6 +73,15 @@ pub fn initialize(service: &'static str, level: Level, host_console: bool) -> an
     .context("failed to install the tracing subscriber")?;
     log_configuration();
     Ok(())
+}
+
+// The tracing layer can attach events to exported spans. Keep connection
+// events out of both exporters while retaining the spans themselves.
+fn export_filter(level: LevelFilter) -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
+    filter_fn(move |meta| {
+        *meta.level() <= level && (meta.is_span() || meta.target() != CONNECTION_TARGET)
+    })
+    .with_max_level_hint(level)
 }
 
 /// Whether the active OpenTelemetry span lets a new span be created.
@@ -197,6 +211,44 @@ mod tests {
     use wamn_engine::invocation_trace::InvocationTrace;
 
     use super::SampledSpans;
+
+    #[test]
+    fn connection_events_reach_only_the_json_writer() {
+        use std::sync::atomic::AtomicBool;
+        use wamn_log_event::{Body, Connection, JsonLayer, LogContext, Severity, emit};
+
+        let written = Arc::new(AtomicBool::new(false));
+        let exported = Arc::new(AtomicBool::new(false));
+        let sink = |seen: &Arc<AtomicBool>| {
+            let seen = Arc::clone(seen);
+            JsonLayer {
+                service: "test",
+                writer: move |_: &[u8]| seen.store(true, Ordering::Relaxed),
+            }
+        };
+        let subscriber = Registry::default()
+            .with(sink(&written))
+            .with(sink(&exported).with_filter(super::export_filter(LevelFilter::INFO)));
+        tracing::subscriber::with_default(SampledSpans(subscriber), || {
+            let context = LogContext {
+                connection: Some(Connection {
+                    log_payload: true,
+                    request_body: Body::Complete(b"request"),
+                    response_body: Body::Complete(b"response"),
+                    ..Connection::default()
+                }),
+                ..LogContext::default()
+            };
+            let fields = [("direction".into(), "outbound".into())]
+                .into_iter()
+                .collect();
+            emit(Severity::Info, &context, "connection call", &fields);
+            assert!(written.load(Ordering::Relaxed));
+            assert!(!exported.load(Ordering::Relaxed));
+            emit(Severity::Info, &LogContext::default(), "ordinary", &fields);
+            assert!(exported.load(Ordering::Relaxed));
+        });
+    }
 
     /// Counts the spans the registry stores.
     struct CountSpans(Arc<AtomicUsize>);

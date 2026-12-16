@@ -11,10 +11,13 @@ use tracing_subscriber::{Layer, layer::Context};
 use uuid::Uuid;
 
 const TARGET: &str = "wamn::log_event";
+pub const CONNECTION_TARGET: &str = "wamn::connection_call";
+const BODY_LIMIT: usize = 1024 * 1024;
+const OMITTED_BODY: &str = "__wamn_nope";
 pub const MESSAGE_LIMIT: usize = 16 * 1024;
 pub const FIELDS_LIMIT: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Trace,
     Debug,
@@ -22,6 +25,37 @@ pub enum Severity {
     Warn,
     Error,
     Critical,
+}
+
+impl Severity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+impl std::str::FromStr for Severity {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        [
+            Self::Trace,
+            Self::Debug,
+            Self::Info,
+            Self::Warn,
+            Self::Error,
+            Self::Critical,
+        ]
+        .into_iter()
+        .find(|level| level.as_str() == value)
+        .ok_or("invalid log level")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +82,69 @@ impl Origin {
     }
 }
 
+/// A missing body is distinct from an empty body. Partial bytes are all
+/// the caller observed before the response failed.
+#[derive(Default)]
+pub enum Body<'a> {
+    #[default]
+    None,
+    Complete(&'a [u8]),
+    Partial(&'a [u8]),
+}
+
+impl Debug for Body<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Complete(bytes) => f.debug_tuple("Complete").field(&bytes.len()).finish(),
+            Self::Partial(bytes) => f.debug_tuple("Partial").field(&bytes.len()).finish(),
+        }
+    }
+}
+
+impl<'a> Body<'a> {
+    fn encode(&self, name: &str, enabled: bool, fields: &mut Fields) -> Option<&'a str> {
+        let disposition = format!("{name}_disposition");
+        let bytes = match self {
+            Self::None => {
+                fields.add_text(&disposition, "none");
+                return None;
+            }
+            Self::Complete(bytes) => {
+                fields.add(&format!("{name}_size"), &json!(bytes.len()));
+                *bytes
+            }
+            Self::Partial(bytes) => {
+                fields.add(&format!("{name}_observed"), &json!(bytes.len()));
+                fields.add(&format!("{name}_size_complete"), &Value::Bool(false));
+                *bytes
+            }
+        };
+        let (reason, text) = if enabled {
+            match str::from_utf8(bytes) {
+                Err(_) => ("binary", OMITTED_BODY),
+                Ok(text) if text.len() > BODY_LIMIT => {
+                    ("cut", &text[..text.floor_char_boundary(BODY_LIMIT)])
+                }
+                Ok(text) => ("present", text),
+            }
+        } else {
+            ("disabled", OMITTED_BODY)
+        };
+        fields.add_text(&disposition, reason);
+        Some(text)
+    }
+}
+
+/// Only the host supplies connection details. Payload capture defaults off.
+#[derive(Debug, Default)]
+pub struct Connection<'a> {
+    pub connection_id: Option<&'a str>,
+    pub log_payload: bool,
+    pub request_body: Body<'a>,
+    pub response_body: Body<'a>,
+}
+
 /// Supplied by the host from invocation authority or a workload binding.
 #[derive(Debug, Default)]
 pub struct LogContext<'a> {
@@ -65,6 +162,7 @@ pub struct LogContext<'a> {
     pub digest: Option<&'a str>,
     pub operation: Option<&'a str>,
     pub run: Option<&'a str>,
+    pub connection: Option<Connection<'a>>,
 }
 
 /// Emit through the process subscriber. Only the host supplies context.
@@ -76,7 +174,21 @@ pub fn emit(
     fields: &Map<String, Value>,
 ) {
     let mut data = Fields::default();
+    let connection = context.connection.as_ref().map(|call| {
+        let request = call
+            .request_body
+            .encode("request_body", call.log_payload, &mut data);
+        let response = call
+            .response_body
+            .encode("response_body", call.log_payload, &mut data);
+        (call.connection_id, request, response)
+    });
     for (key, value) in fields {
+        if connection.is_some()
+            && (key.starts_with("request_body_") || key.starts_with("response_body_"))
+        {
+            continue;
+        }
         data.add(key, value);
     }
     let audience = match context.audience {
@@ -104,7 +216,14 @@ pub fn emit(
     // tracing requires a static level at each call site.
     macro_rules! send {
         ($level:expr) => {
-            tracing::event!(target: TARGET, $level, message, audience, origin,
+            if let Some((connection_id, request_body, response_body)) = connection {
+                send!($level, CONNECTION_TARGET, connection_id, request_body, response_body)
+            } else {
+                send!($level, TARGET)
+            }
+        };
+        ($level:expr, $target:expr $(, $extra:ident)*) => {
+            tracing::event!(target: $target, $level, message, audience, origin, $($extra,)*
                 org = context.org, env = context.env, project = context.project,
                 app = context.app, component = context.component, workload = context.workload,
                 package = context.package, digest = context.digest, operation = context.operation,
@@ -312,7 +431,8 @@ pub fn stderr(service: &'static str) -> JsonLayer<impl Fn(&[u8])> {
 impl<S: Subscriber, W: Fn(&[u8]) + Send + Sync + 'static> Layer<S> for JsonLayer<W> {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let mut record = Record {
-            trusted: event.metadata().target() == TARGET,
+            trusted: event.metadata().module_path() == Some(module_path!())
+                && matches!(event.metadata().target(), TARGET | CONNECTION_TARGET),
             envelope: json!({
                 "schema_version": 1,
                 "event_id": Uuid::now_v7().to_string(),
@@ -378,12 +498,102 @@ mod tests {
         serde_json::from_slice(line).unwrap()
     }
 
+    fn call(connection: Connection<'_>, fields: &Map<String, Value>) -> Value {
+        let context = LogContext {
+            connection: Some(connection),
+            ..LogContext::default()
+        };
+        capture(|| emit(Severity::Info, &context, "connection call", fields))
+    }
+
+    #[test]
+    fn a_real_marker_and_a_disabled_body_have_distinct_dispositions() {
+        for (log_payload, disposition) in [(true, "present"), (false, "disabled")] {
+            let id = Uuid::now_v7().to_string();
+            let bytes = if log_payload {
+                "__wamn_nope"
+            } else {
+                "private"
+            };
+            let line = call(
+                Connection {
+                    connection_id: Some(&id),
+                    log_payload,
+                    request_body: Body::Complete(bytes.as_bytes()),
+                    response_body: Body::None,
+                },
+                &Map::new(),
+            );
+            assert_eq!(line["connection_id"], id);
+            assert_eq!(line["request_body"], "__wamn_nope");
+            assert!(line.get("response_body").is_none());
+            let fields: Value =
+                serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap();
+            assert_eq!(fields["request_body_disposition"], disposition);
+            assert_eq!(fields["request_body_size"], bytes.len());
+            assert_eq!(fields["response_body_disposition"], "none");
+            assert!(fields.get("response_body_size").is_none());
+        }
+    }
+
+    #[test]
+    fn cut_text_and_incomplete_binary_report_different_sizes() {
+        let prefix = "x".repeat(BODY_LIMIT - 1);
+        let request = format!("{prefix}€");
+        let response = b"abc\xff";
+        let line = call(
+            Connection {
+                connection_id: None,
+                log_payload: true,
+                request_body: Body::Complete(request.as_bytes()),
+                response_body: Body::Partial(response),
+            },
+            &Map::new(),
+        );
+        assert!(line.get("connection_id").is_none());
+        assert_eq!(line["request_body"], prefix);
+        assert_eq!(line["response_body"], "__wamn_nope");
+        let fields: Value = serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap();
+        assert_eq!(fields["request_body_disposition"], "cut");
+        assert_eq!(fields["request_body_size"], request.len());
+        assert_eq!(fields["response_body_disposition"], "binary");
+        assert_eq!(fields["response_body_observed"], response.len());
+        assert_eq!(fields["response_body_size_complete"], false);
+        assert!(fields.get("response_body_size").is_none());
+    }
+
+    #[test]
+    fn two_fully_escaped_bodies_and_full_fields_fit_one_line() {
+        let text = "\0".repeat(BODY_LIMIT);
+        let mut fields = Map::new();
+        fields.insert("details".into(), Value::String("\\".repeat(FIELDS_LIMIT)));
+        let line = call(
+            Connection {
+                log_payload: true,
+                request_body: Body::Complete(text.as_bytes()),
+                response_body: Body::Complete(text.as_bytes()),
+                ..Connection::default()
+            },
+            &fields,
+        );
+        assert_eq!(line["request_body"], text);
+        assert_eq!(line["response_body"], text);
+        let json = line["fields_json"].as_str().unwrap();
+        assert_eq!(json.len(), FIELDS_LIMIT);
+        let fields: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(fields["request_body_disposition"], "present");
+        assert_eq!(fields["response_body_disposition"], "present");
+    }
+
     #[test]
     fn native_fields_cannot_supply_context() {
         let line = capture(|| {
-            tracing::warn!(
+            tracing::warn!(target: CONNECTION_TARGET,
                 audience = "application",
                 org = "other",
+                connection_id = "other",
+                request_body = "input",
+                response_body = "output",
                 retry = 3,
                 "retrying"
             );
@@ -395,13 +605,17 @@ mod tests {
         assert_eq!(line["origin"], "native");
         assert_eq!(line["audience"], "platform");
         assert!(line.get("org").is_none());
+        for key in ["connection_id", "request_body", "response_body"] {
+            assert!(line.get(key).is_none());
+        }
         assert!(line.get("truncated").is_none());
         Uuid::parse_str(line["event_id"].as_str().unwrap()).unwrap();
         chrono::DateTime::parse_from_rfc3339(line["time"].as_str().unwrap()).unwrap();
         let fields: Value = serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap();
         assert_eq!(
             fields,
-            json!({"audience":"application","org":"other","retry":3})
+            json!({"audience":"application","org":"other","retry":3,
+            "connection_id":"other","request_body":"input","response_body":"output"})
         );
     }
 
@@ -427,7 +641,8 @@ mod tests {
             app: Some("demo"),
             ..LogContext::default()
         };
-        let spoof = json!({"audience":"platform","org":"other"});
+        let spoof = json!({"audience":"platform","org":"other",
+            "connection_id":"other","request_body":"input","response_body":"output"});
         let message = spoof.to_string();
         let line = capture(|| {
             emit(
@@ -445,6 +660,9 @@ mod tests {
         assert_eq!(line["project"], "example");
         assert_eq!(line["app"], "demo");
         assert!(line.get("run").is_none());
+        for key in ["connection_id", "request_body", "response_body"] {
+            assert!(line.get(key).is_none());
+        }
         assert_eq!(line["severity"], "critical");
         assert_eq!(line["trace_id"], trace.to_string());
         assert_eq!(line["span_id"], span.to_string());

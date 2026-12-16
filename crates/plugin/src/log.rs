@@ -41,9 +41,16 @@ pub struct Logger {
 }
 
 #[derive(Default)]
-struct Binding {
-    name: Arc<str>,
-    app: Option<Arc<wamn_app::app_config::AppConfig>>,
+pub(crate) struct Binding {
+    pub name: Arc<str>,
+    pub app: Option<Arc<wamn_app::app_config::AppConfig>>,
+}
+
+pub(crate) fn binding(scopes: &InvocationScopes, scope: &str) -> Option<Binding> {
+    scopes.read::<Binding, _>(scope, |binding| Binding {
+        name: Arc::clone(&binding.name),
+        app: binding.app.as_ref().map(Arc::clone),
+    })
 }
 
 /// The edge has no application name or SQL invocation.
@@ -78,15 +85,10 @@ impl Logger {
         message: &str,
         fields: &Map<String, Value>,
     ) {
-        let bound = self.scopes.read::<Binding, _>(scope, |binding| {
-            (
-                Arc::clone(&binding.name),
-                binding.app.as_ref().map(Arc::clone),
-            )
-        });
-        let app = bound.as_ref().and_then(|(_, app)| app.as_deref());
+        let bound = binding(&self.scopes, scope);
+        let app = bound.as_ref().and_then(|b| b.app.as_deref());
         let mut context = LogContext {
-            component: bound.as_ref().map(|(name, _)| name.as_ref()),
+            component: bound.as_ref().map(|b| b.name.as_ref()),
             ..context
         };
         if let Some(app) = app {

@@ -25,6 +25,9 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::Accessor;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
+mod event;
+use event::CallEvent;
+
 mod bindings {
     wash_runtime::wasmtime::component::bindgen!({
         path: [
@@ -76,15 +79,59 @@ impl ConnectionHttp {
         }
     }
     async fn send(&self, scope: &str, request: Request) -> Result<Response, ConnectionError> {
+        let requirement = request.requirement;
+        let request = wamn_connection::bound_http::Request {
+            method: request.method,
+            path_and_query: request.path_and_query,
+            headers: request
+                .headers
+                .into_iter()
+                .map(|header| wamn_connection::bound_http::Header {
+                    name: header.name,
+                    value: header.value,
+                })
+                .collect(),
+            body: request.body.map(bytes::Bytes::from),
+            idempotency_key: request.idempotency_key,
+        };
+        let mut event = CallEvent::new(&self.scopes, scope, &requirement, &request);
+        let result = self.dispatch(scope, &mut event).await;
+        event.finish(&result);
+        let response = result?;
+        Ok(Response {
+            external_system: response.external_system,
+            status: response.status,
+            headers: response
+                .headers
+                .into_iter()
+                .map(|header| Header {
+                    name: header.name,
+                    value: header.value,
+                })
+                .collect(),
+            body: response.body,
+        })
+    }
+
+    async fn dispatch(
+        &self,
+        scope: &str,
+        event: &mut CallEvent<'_>,
+    ) -> Result<wamn_connection::bound_http::Response, ConnectionError> {
         let execution = self
             .scopes
             .execution(scope)
             .ok_or(ConnectionError::AttestationInvalid)?;
-        let context = crate::invocation::context(&self.scopes, scope)
-            .map_err(|_| ConnectionError::AttestationInvalid)?;
-        let invocation = crate::invocation::invocation(&self.scopes, scope)
+        let context = event
+            .context
+            .as_ref()
             .ok_or(ConnectionError::AttestationInvalid)?;
-        let alias = request
+        let invocation = event
+            .invocation
+            .as_ref()
+            .ok_or(ConnectionError::AttestationInvalid)?;
+        let request = event.request;
+        let alias = event
             .requirement
             .parse()
             .map_err(|_| ConnectionError::Incompatible)?;
@@ -101,10 +148,13 @@ impl ConnectionHttp {
             if app.app != context.release {
                 return Err(ConnectionError::AttestationInvalid);
             }
+            event.workload = Some(app.workload.clone());
             invocation
                 .connection(&context.release, &alias)
                 .ok_or(ConnectionError::Unbound)?
         };
+        event.integration = Some(binding.integration_type.as_str().to_owned());
+        event.connection = binding.connection_id.parse().ok();
         if binding.runtime_type != wamn_connection_type::RuntimeType::Host
             || binding.integration_type.as_str() != "http"
         {
@@ -124,32 +174,18 @@ impl ConnectionHttp {
         {
             return Err(ConnectionError::AuthorityDenied);
         }
-        let id = binding
-            .connection_id
-            .parse()
-            .map_err(|_| ConnectionError::Unbound)?;
+        let id = event.connection.ok_or(ConnectionError::Unbound)?;
         let facts = &context.connections;
         let answer = facts
             .answer(&id)
             .await
             .map_err(|_| ConnectionError::CredentialUnavailable)?
-            .filter(|answer| answer.fact.status == ConnectionStatus::Active)
             .ok_or(ConnectionError::Unbound)?;
+        let answer = event.answer.insert(answer);
+        if answer.fact.status != ConnectionStatus::Active {
+            return Err(ConnectionError::Unbound);
+        }
         let execution: Arc<dyn InvocationLifetime> = Arc::new(execution);
-        let request = wamn_connection::bound_http::Request {
-            method: request.method,
-            path_and_query: request.path_and_query,
-            headers: request
-                .headers
-                .into_iter()
-                .map(|header| wamn_connection::bound_http::Header {
-                    name: header.name,
-                    value: header.value,
-                })
-                .collect(),
-            body: request.body.map(bytes::Bytes::from),
-            idempotency_key: request.idempotency_key,
-        };
         let principal = || {
             self.scopes
                 .read::<wamn_connection::invocation::Scope, _>(scope, |record| record.principal)
@@ -161,48 +197,39 @@ impl ConnectionHttp {
             target: addresses,
             execution: &execution,
             host_policy: self.host_policy,
-            request: &request,
+            request,
             principal: &principal,
         };
-        let response = self.send_active(&call, &answer).await?;
-        Ok(Response {
-            external_system: response.external_system,
-            status: response.status,
-            headers: response
-                .headers
-                .into_iter()
-                .map(|header| Header {
-                    name: header.name,
-                    value: header.value,
-                })
-                .collect(),
-            body: response.body,
-        })
+        self.send_active(&call, answer, facts.read_again(&id), &mut event.attempts)
+            .await
     }
+
     async fn send_active(
         &self,
         call: &Call<'_>,
         answer: &ConnectionAnswer,
+        refresh: impl Future<Output = anyhow::Result<Option<Arc<ConnectionAnswer>>>>,
+        attempts: &mut event::Attempts,
     ) -> Result<wamn_connection::bound_http::Response, ConnectionError> {
         let facts = call.facts;
-        let id = call.connection;
         let secret = credential(facts, answer, None).await?;
         let (first, token) = self
             .transport
-            .attempt(
+            .attempt_observed(
                 call,
                 Attempt {
                     answer,
                     material: secret.as_deref().map(Secret::expose),
                     rejected: None,
                 },
+                &mut attempts.observed,
             )
             .await?;
         if !matches!(first.status, 401 | 403) {
             return Ok(first);
         }
-        let fresh = facts
-            .read_again(&id)
+        attempts.first = Some(first);
+        let fresh = refresh
             .await
             .map_err(|_| ConnectionError::CredentialUnavailable)?
             .filter(|answer| answer.fact.status == ConnectionStatus::Active)
@@ -222,20 +249,25 @@ impl ConnectionHttp {
         let same_generation =
             same_credential && fresh.fact.active_generation == answer.fact.active_generation;
         let rejected_token = token.as_deref().filter(|_| same_generation);
+        let fresh = attempts.retry.insert(fresh);
         let result = self
             .transport
-            .attempt(
+            .attempt_observed(
                 call,
                 Attempt {
-                    answer: &fresh,
+                    answer: fresh,
                     material: refreshed.as_deref().map(Secret::expose),
                     rejected: rejected_token,
                 },
+                &mut attempts.observed,
             )
             .await;
         match result {
             Ok((response, _)) => Ok(response),
-            Err(_) if rejected_token.is_some() => Ok(first),
+            Err(error) if rejected_token.is_some() => {
+                attempts.failed = Some(error);
+                Ok(attempts.first.take().expect("a retry follows a response"))
+            }
             Err(error) => Err(error),
         }
     }
@@ -417,3 +449,6 @@ fn wit_error(error: ConnectionError) -> http::ConnectionError {
 
 #[cfg(test)]
 mod inactive;
+
+#[cfg(test)]
+mod tests;

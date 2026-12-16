@@ -8,7 +8,9 @@ use wamn_authority::connection_authority::{
     AuthorityDecision, AuthorityError, AuthorityErrorType, HttpConnectionAuthority, HttpScheme,
     bound_http_target, bound_oauth_token, resolve_http_request,
 };
-use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Header, Request, Response};
+use wamn_connection::bound_http::{
+    Attempt, BoundHttp, Call, Header, Observation, Request, Response,
+};
 use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionFacts};
 use wamn_connection_type::http_auth::{AuthType, OAuth, reserved_header};
 
@@ -81,10 +83,26 @@ pub fn validate_credential(
 
 #[async_trait::async_trait]
 impl BoundHttp for HttpTransport {
-    async fn attempt(
+    async fn attempt_observed(
         &self,
         call: &Call<'_>,
         attempt: Attempt<'_>,
+        observed: &mut Observation,
+    ) -> Result<(Response, Option<String>), ConnectionError> {
+        *observed = Observation::default();
+        let transport = self.for_invocation(call.execution, call.target, call.host_policy);
+        let result = transport.send_bound(call, attempt, observed).await;
+        observed.cancelled = transport.was_cancelled();
+        result
+    }
+}
+
+impl HttpTransport {
+    async fn send_bound(
+        &self,
+        call: &Call<'_>,
+        attempt: Attempt<'_>,
+        observed: &mut Observation,
     ) -> Result<(Response, Option<String>), ConnectionError> {
         let Attempt {
             answer,
@@ -92,7 +110,6 @@ impl BoundHttp for HttpTransport {
             rejected,
         } = attempt;
         let request = call.request;
-        let transport = self.for_invocation(call.execution, call.target, call.host_policy);
         let target = wamn_authority::normalize_portable_http_target(&request.path_and_query)
             .map_err(|_| ConnectionError::AuthorityDenied)?;
         let ConnectionDefinition::Http { authority, auth } = &answer.definition else {
@@ -101,7 +118,7 @@ impl BoundHttp for HttpTransport {
         let authority = authority
             .as_ref()
             .map_err(|_| ConnectionError::AuthorityDenied)?;
-        let mut decision = resolve(&transport, authority, &target)
+        let mut decision = resolve(self, authority, &target)
             .await
             .map_err(|_| ConnectionError::AuthorityDenied)?;
         let auth = auth
@@ -116,7 +133,7 @@ impl BoundHttp for HttpTransport {
                 (auth, material),
                 (call.connection, answer.fact.active_generation),
                 rejected,
-                &transport,
+                self,
             )
             .await?;
             (
@@ -129,7 +146,7 @@ impl BoundHttp for HttpTransport {
                 None,
             )
         };
-        let mut response = execute(&transport, decision, request, headers).await?;
+        let mut response = execute(self, decision, request, headers, observed).await?;
         response
             .external_system
             .clone_from(&answer.generation.external_system);
@@ -211,6 +228,7 @@ async fn execute(
     decision: wamn_authority::connection_authority::AuthorityDecision,
     request: &Request,
     credentials: HeaderMap,
+    observed: &mut Observation,
 ) -> Result<Response, ConnectionError> {
     if request
         .body
@@ -229,11 +247,28 @@ async fn execute(
         .body(body)
         .map_err(|_| ConnectionError::Incompatible)?;
     *outbound.headers_mut() = headers;
-    let response = transport
-        .send_once(&decision, outbound)
+    observed.dispatched = true;
+    transport
+        .send_into(&decision, outbound, |parts| {
+            &mut observed
+                .partial
+                .insert(Response {
+                    external_system: None,
+                    status: parts.status.as_u16(),
+                    headers: parts
+                        .headers
+                        .iter()
+                        .map(|(name, value)| Header {
+                            name: name.as_str().to_string(),
+                            value: value.as_bytes().to_vec(),
+                        })
+                        .collect(),
+                    body: Vec::new(),
+                })
+                .body
+        })
         .await
         .map_err(|error| {
-            tracing::warn!(error = %error, "trusted HTTP transport failed");
             if error.is_before_dispatch() {
                 ConnectionError::ClientUnavailable
             } else if error.is_response_lost() {
@@ -244,22 +279,11 @@ async fn execute(
                 ConnectionError::Transport(error.to_string())
             }
         })?;
-    let status = response.status().as_u16();
-    let headers = response
-        .headers()
-        .iter()
-        .map(|(name, value)| Header {
-            name: name.as_str().to_string(),
-            value: value.as_bytes().to_vec(),
-        })
-        .collect();
-    let body = Vec::from(response.into_body());
-    Ok(Response {
-        external_system: None,
-        status,
-        headers,
-        body,
-    })
+    observed.dispatched = false;
+    Ok(observed
+        .partial
+        .take()
+        .expect("a completed HTTP response has a head"))
 }
 
 fn oauth2_request<'a>(
@@ -318,7 +342,7 @@ async fn resolve(
         &|address| network_policy::allows(transport.addresses(), address),
         &TokioDnsResolver {
             deadline: transport.deadline(),
-            invocation: transport.invocation(),
+            transport,
         },
     )
     .await
@@ -524,6 +548,67 @@ mod tests {
 
     mod oauth2_tests;
     mod outside_call_tests;
+
+    #[tokio::test]
+    async fn truncated_response_keeps_head_and_received_bytes() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use wamn_authority::connection_authority::{TlsPolicy, parse_http_connection_authority};
+
+        let listener = tokio::net::TcpListener::bind((interface_address(), 0))
+            .await
+            .unwrap();
+        let authority = parse_http_connection_authority(
+            &format!("http://{}/", listener.local_addr().unwrap()),
+            TlsPolicy::Disabled,
+        )
+        .unwrap();
+        let execution: Arc<dyn wamn_app::InvocationLifetime> =
+            Arc::new(wamn_engine::invocation_scope::InvocationExecution::default());
+        let transport = HttpTransport::new().unwrap().for_invocation(
+            &execution,
+            Target::Local,
+            &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
+        );
+        let request = effect_request(Vec::new());
+        let target =
+            wamn_authority::normalize_portable_http_target(&request.path_and_query).unwrap();
+        let decision = resolve(&transport, &authority, &target).await.unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Unavailable\r\nContent-Length: 9\r\nX-Tag: one\r\n\r\npart",
+                )
+                .await
+                .unwrap();
+        });
+        let mut observed = Observation::default();
+        let result = execute(
+            &transport,
+            decision,
+            &request,
+            HeaderMap::new(),
+            &mut observed,
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(ConnectionError::ResponseLost)));
+        let received = observed.partial.unwrap();
+        assert_eq!(received.status, 503);
+        assert!(
+            received
+                .headers
+                .iter()
+                .any(|h| h.name == "x-tag" && h.value == b"one")
+        );
+        assert_eq!(received.body, b"part");
+    }
 
     #[test]
     fn credential_validation_distinguishes_parameters_from_material() {

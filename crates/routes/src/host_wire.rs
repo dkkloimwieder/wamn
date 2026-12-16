@@ -226,6 +226,8 @@ pub struct ConnectionTest {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionSummary {
+    pub log_level: String,
+    pub log_payload: bool,
     pub id: String,
     pub name: String,
     pub org: String,

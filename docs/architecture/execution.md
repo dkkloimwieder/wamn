@@ -544,7 +544,7 @@ The accessors in `wamn_authority` read the caller settings of the current transa
 
 Native services and the cluster and edge hosts write one JSON line per event to stderr through the shared encoder crate `wamn-log-event`.
 `wamn-observability` uses it. The CDC reader and the edge use it directly.
-Native Rust code uses `tracing`. Trace sampling does not suppress logs. OTLP export stays unchanged.
+Native Rust code uses `tracing`. Trace sampling does not suppress logs.
 
 Each event carries `schema_version` (1), `event_id` (UUIDv7), `time` (UTC), `service`, `severity`, `message`, `origin` and `audience`.
 Severity ranges from `trace` through `debug`, `info`, `warn` and `error` to `critical`.
@@ -568,6 +568,88 @@ It skips keys that do not fit. It shortens oversized values as text, including n
 It cuts text at UTF-8 character boundaries before it serializes the envelope.
 The encoder lists `message`, `fields_json` or both in `truncated` when it shortens or omits data.
 The encoder drops a line if it reaches 16 MiB including the newline.
+
+### Outbound HTTP diagnostics
+
+When a [bound HTTP call](platform-services.md#outbound-http) ends, the host compares the result's severity with the connection's threshold.
+If the severity meets or exceeds the threshold, the host writes one `connection call` event to stderr.
+This also applies when the caller cancels the call.
+The OTLP log export never receives this event or its bodies.
+A logging failure never changes the result or retries the call.
+
+[Set the connection options](../operations/deployment.md#project-integrations-and-environment-connections) with `connection.write` and read them with `connection.get`.
+
+| Setting | Default on creation | Effect |
+| --- | --- | --- |
+| `log_level` | `warn` | Minimum severity to log. Accepts all six levels above. |
+| `log_payload` | `true` | Allows request and response body text in the event. Set to `false` to omit both. |
+
+Later writes and credential changes keep each setting they omit.
+The host reads both settings from `platform.connection` with the [live connection fact](#connection-memory).
+Changes apply on the next call even when the host reuses cached data.
+
+**Confidential data.** WAMN removes its own credentials from the diagnostic.
+A caller's body or a provider's response can still contain confidential data or an echoed secret.
+Anyone who can read the logs can read that data.
+Set `log_payload` to `false` where this is unacceptable.
+
+| Severity | Call result |
+| --- | --- |
+| `critical` | Unbound or incompatible connection, denied authority, invalid attestation, unavailable credentials or unauthorized connection |
+| `error` | Timeout, transport failure, unavailable client, lost response, uncertain effect or HTTP status of 500 or above |
+| `warn` | HTTP 400 to 499, or cancellation without a known failure or uncertain effect |
+| `info` | HTTP status below 400 |
+
+`debug` and `trace` only lower the threshold.
+If a call has more than one fact in this table, the event uses the highest severity before the threshold check.
+A credential or OAuth retry belongs to the same call.
+If the retry fails and the caller gets the first response, the event describes that response and records the retry outcome and any known status in `failed_attempt`.
+The severity is the higher of the severity of the returned response and the severity of the retry outcome.
+A transport failure on either attempt marks the effect as `uncertain` and sets the severity to `error`.
+
+If the caller drops the call, or the invocation signal fires during DNS, OAuth or the destination request, the event sets `cancelled` to `true`.
+The invocation signal fires on explicit cancellation and on deadline expiry.
+All these cases write the same field, and `outcome` tells them apart.
+A dropped call has the outcome `cancelled`, and a call that reaches its deadline has the outcome `timeout`.
+The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
+If the request can have reached the destination before the cancellation, the host marks the effect as `uncertain`.
+
+With a trusted application identity, the host sets `audience` to `application` and records the requested requirement even if no connection is bound.
+Otherwise it sets `audience` to `platform`.
+The envelope includes `connection_id` when known and the available run and trace identifiers.
+`fields_json` records the requirement, direction, method, target, duration, outcome, headers and body details.
+It includes the integration type, principal and HTTP status when known.
+
+The host captures the guest request before it adds credentials or changes the query.
+The target keeps the base URL when known, the path and the query names. Every query value becomes `redacted`.
+In both directions the host masks credential and session header values, including `Authorization`, `Cookie`, `Set-Cookie` and configured API key and HMAC headers.
+In both directions the host masks the whole value of `Location`, `Content-Location`, `Referer` and `Link`.
+The host does not parse URLs or `Link` values in headers.
+It masks the whole value of any other header that contains `?` or `//`, because the value can hold a URL.
+These header rules do not depend on `log_payload`.
+It keeps repeated safe header values within the header limits.
+The host does not remove a credential that is in the URL path or inside a request or response body.
+If a provider puts a credential there, the event contains it.
+If the host cannot identify the authentication settings, it masks all header values.
+If the connection settings are unavailable, the host marks `policy` as `unresolved`.
+It keeps the result's severity, uses the `warn` threshold, masks all header values and omits body content.
+It never fetches settings or reads extra bytes just for logging.
+Platform credential exchanges, including OAuth token requests and responses, never contribute bodies.
+
+The envelope holds `request_body` and `response_body` separately.
+Read `request_body_disposition` and `response_body_disposition` in `fields_json` to distinguish omitted content from literal text.
+
+| Disposition | Body field |
+| --- | --- |
+| `present` | All observed UTF-8 text, up to 1 MiB per body |
+| `cut` | Longest complete UTF-8 prefix that fits in 1 MiB |
+| `disabled` | `__wamn_nope` because capture is off |
+| `binary` | `__wamn_nope` because the bytes are invalid UTF-8 |
+| `none` | No body field |
+
+The host records each known body size in bytes.
+If a response body read fails after the headers arrive, the event keeps the status and redacted headers.
+It records `response_body_observed` in bytes and sets `response_body_size_complete` to `false`.
 
 ## Workflows
 
@@ -788,7 +870,7 @@ At the login limit, it waits until login expiry.
 ### Connection memory
 
 The host reads the connection fact from the project database on each call.
-The connection ID and project coordinate identify the fact, which includes status, generation, credential UUID, and service principal.
+The connection ID and project coordinate identify the fact, which includes status, generation, credential UUID, service principal and [diagnostic settings](#outbound-http-diagnostics).
 The host caches connection answers for 60 seconds, even when `revocation_seconds` is zero.
 It reuses cached generation data while the answer matches the live fact.
 Inactive connections refuse new calls.

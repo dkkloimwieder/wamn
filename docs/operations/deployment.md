@@ -1165,13 +1165,19 @@ Run `wamn external-system write --file /private/external-system.json`.
 To remove that external system, run `wamn external-system delete --file /private/external-system.json`.
 Control refuses deletion while another record references the external system.
 
-Create the connection request in `/private/connection.json`:
+Review [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for defaults, severity levels and what log readers can see.
+To change logging, set `log_level`, `log_payload` or both at the top level of the `connection.write` request alongside `name`.
+Use `wamn connection get` to check the saved values.
+
+Create the connection request in `/private/connection.json`. This example logs errors and critical failures without body content.
 
 ```json
 {
   "project":"fixture",
   "env":"dev",
   "name":"orders-api",
+  "log_level":"error",
+  "log_payload":false,
   "integration_type":"http",
   "auth_type":"api_key",
   "parameters":{

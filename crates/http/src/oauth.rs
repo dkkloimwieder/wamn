@@ -112,7 +112,7 @@ impl<'c> oauth2::AsyncHttpClient<'c> for Transport<'_> {
                     "OAuth token endpoint refused request"
                 );
             }
-            Ok(response.map(Vec::from))
+            Ok(response)
         })
     }
 }

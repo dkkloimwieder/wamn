@@ -75,6 +75,8 @@ async fn a_local_target_call_reaches_a_private_server_with_its_credential() {
     let answer = ConnectionAnswer::new(
         ConnectionFact {
             active_generation: 1,
+            log_level: "warn".parse().unwrap(),
+            log_payload: true,
             status: ConnectionStatus::Active,
             credential_id: Some(uuid::Uuid::new_v4()),
             service_principal_id: uuid::Uuid::new_v4().to_string().parse().unwrap(),

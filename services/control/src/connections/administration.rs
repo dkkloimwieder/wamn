@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection, Postgres};
 use uuid::Uuid;
 use wamn_identity_protocol::PrincipalId;
+use wamn_log_event::Severity;
 use wamn_registry::{EnvName, OrgId, ProjectId};
 use wamn_routes::host_wire::ConnectionTestRequest;
 use wamn_routes::{HostOperation, host_operations as routes};
@@ -37,8 +38,15 @@ pub(crate) struct RequestTarget {
     pub(crate) write: WriteFields,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LoggingSettings {
+    pub(crate) level: Option<Severity>,
+    pub(crate) payload: Option<bool>,
+}
+
 #[derive(Default)]
 pub(crate) struct WriteFields {
+    logging: LoggingSettings,
     creation: Option<CreationFields>,
     pub(crate) credential: Option<String>,
 }
@@ -128,6 +136,15 @@ pub(crate) fn request_target(
                 return Err(invalid_input("parameters"));
             }
             write = WriteFields {
+                logging: LoggingSettings {
+                    level: request
+                        .log_level
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(|_| invalid_input("log_level"))?,
+                    payload: request.log_payload,
+                },
                 creation: Some(CreationFields {
                     authority: request.authority,
                     parameters: request.parameters,
@@ -301,6 +318,7 @@ pub(crate) enum Outcome {
 
 /// A prepared write that can process credentials outside the transaction.
 pub(crate) struct ConnectionWrite {
+    logging: LoggingSettings,
     expected: Option<ConnectionState>,
     id: Uuid,
     name: String,
@@ -332,6 +350,7 @@ pub(crate) async fn prepare_write(
     source: Option<CopySource>,
 ) -> Result<ConnectionWrite, ConnectionError> {
     let WriteFields {
+        logging,
         mut creation,
         credential,
     } = request;
@@ -477,6 +496,7 @@ pub(crate) async fn prepare_write(
             .service_principal_id
     });
     Ok(ConnectionWrite {
+        logging,
         expected: existing.map(|row| row.state),
         id,
         name,
@@ -646,6 +666,7 @@ impl ConnectionWrite {
                 self.credential_id,
                 stored,
                 self.token_change,
+                self.logging,
                 &self.parameters,
             )
             .await?;
