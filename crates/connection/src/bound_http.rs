@@ -71,6 +71,16 @@ pub trait BoundHttp: fmt::Debug + Send + Sync {
         &self,
         call: &Call<'_>,
         attempt: Attempt<'_>,
+    ) -> Result<(Response, Option<String>), ConnectionError> {
+        self.attempt_observed(call, attempt, &mut None).await
+    }
+
+    /// Leave the response in the caller's buffer if reading it fails or is cancelled.
+    async fn attempt_observed(
+        &self,
+        call: &Call<'_>,
+        attempt: Attempt<'_>,
+        partial: &mut Option<Response>,
     ) -> Result<(Response, Option<String>), ConnectionError>;
 }
 

@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::http::uri::Authority;
 use hyper::{HeaderMap, Request, Response, Uri, header};
@@ -40,8 +40,8 @@ use super::network_policy;
 
 // These limits apply across bindings and credential generations.
 pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_HEADER_BYTES: usize = 32 * 1024;
-pub(crate) const MAX_HEADERS: usize = 100;
+pub const MAX_HEADER_BYTES: usize = 32 * 1024;
+pub const MAX_HEADERS: usize = 100;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -134,8 +134,25 @@ impl HttpTransport {
     pub(crate) async fn send_once(
         &self,
         decision: &AuthorityDecision,
+        request: Request<Bytes>,
+    ) -> Result<Response<Vec<u8>>, TransportError> {
+        let mut response = None;
+        self.send_into(decision, request, |parts| {
+            response
+                .insert(Response::from_parts(parts, Vec::new()))
+                .body_mut()
+        })
+        .await?;
+        Ok(response.expect("a completed HTTP response has a head"))
+    }
+
+    /// Deliver the head before reading frames into the caller's response buffer.
+    pub(crate) async fn send_into<'a>(
+        &self,
+        decision: &AuthorityDecision,
         mut request: Request<Bytes>,
-    ) -> Result<Response<Bytes>, TransportError> {
+        head: impl FnOnce(hyper::http::response::Parts) -> &'a mut Vec<u8>,
+    ) -> Result<(), TransportError> {
         let deadline = self.deadline();
         let target = target(decision, request.uri(), self.addresses)?;
         if request.body().len() > MAX_BODY_BYTES {
@@ -173,9 +190,10 @@ impl HttpTransport {
             let response = http.request(request).await.map_err(head_error)?;
             phase = Phase::ResponseBody;
             let (parts, body) = response.into_parts();
-            let mut budget = header_budget(&parts.headers, (0, 0), phase)?;
+            let budget = header_budget(&parts.headers, (0, 0), phase);
+            let bytes = head(parts);
+            let mut budget = budget?;
             let mut body = Limited::new(body, MAX_BODY_BYTES);
-            let mut bytes = BytesMut::new();
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|error| {
                     TransportError::new(ErrorType::Transport, phase, "HTTP response body lost")
@@ -188,7 +206,7 @@ impl HttpTransport {
                     budget = header_budget(trailers, budget, phase)?;
                 }
             }
-            Ok(Response::from_parts(parts, bytes.freeze()))
+            Ok(())
         });
         let result = match &self.invocation {
             Some(execution) => tokio::select! {

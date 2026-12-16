@@ -23,10 +23,11 @@ struct NoContent;
 
 #[async_trait::async_trait]
 impl BoundHttp for NoContent {
-    async fn attempt(
+    async fn attempt_observed(
         &self,
         _: &Call<'_>,
         _: Attempt<'_>,
+        _: &mut Option<HttpResponse>,
     ) -> Result<(HttpResponse, Option<String>), ConnectionError> {
         Ok((
             HttpResponse {
