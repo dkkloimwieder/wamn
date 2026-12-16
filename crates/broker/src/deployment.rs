@@ -55,22 +55,14 @@ pub async fn provision(
         .max_reconnects(1);
     let mut clients = Vec::new();
     for (name, address) in member_addresses(&service, nats_members)? {
-        let client = timeout_at(deadline, async {
-            let connect = || crate::nats::connect(options.clone(), &address, InitialConnect::Once);
-            match connect().await {
-                Err(error) if should_retry_member_login(&error) => {
-                    // wamn-nthaf: A NATS route that sees the account first registers an expired
-                    // placeholder (route.go). updateAccount (server.go) rejects a refresh within
-                    // one second as "too soon", so the first login after a claim update can fail.
-                    tokio::time::sleep(MEMBER_LOGIN_RETRY_DELAY).await;
-                    connect().await
-                }
-                result => result,
-            }
-        })
+        let client = timeout_at(
+            deadline,
+            connect_member(&name, &address, || {
+                crate::nats::connect(options.clone(), &address, InitialConnect::Once)
+            }),
+        )
         .await
-        .with_context(|| format!("NATS deadline elapsed connecting to member {name}"))?
-        .with_context(|| format!("connect to NATS member {name} at {address}"))?;
+        .with_context(|| format!("NATS deadline elapsed connecting to member {name}"))??;
         let actual = client.server_info().server_name;
         ensure!(
             actual == name,
@@ -96,6 +88,27 @@ pub async fn provision(
             config.name
         )
     })?
+}
+
+async fn connect_member<T, F>(
+    name: &str,
+    address: &str,
+    mut connect: impl FnMut() -> F,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    match connect().await {
+        Err(error) if should_retry_member_login(&error) => {
+            // wamn-nthaf: A NATS route that sees the account first registers an expired
+            // placeholder (route.go). updateAccount (server.go) rejects a refresh within
+            // one second as "too soon", so the first login after a claim update can fail.
+            tokio::time::sleep(MEMBER_LOGIN_RETRY_DELAY).await;
+            connect().await
+        }
+        result => result,
+    }
+    .with_context(|| format!("connect to NATS member {name} at {address}"))
 }
 
 fn should_retry_member_login(error: &anyhow::Error) -> bool {
@@ -185,6 +198,50 @@ fn admin_options(credentials: &str) -> anyhow::Result<ConnectOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::future::ready;
+
+    fn denied_login() -> anyhow::Error {
+        use async_nats::{ConnectError, ConnectErrorKind};
+
+        anyhow::Error::new(ConnectError::new(ConnectErrorKind::AuthorizationViolation))
+            .context("connect to NATS")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn member_login_succeeds_after_one_retry_delay() {
+        let mut attempts = 0;
+        let start = Instant::now();
+        let result = connect_member("nats-0", "nats://nats-0:4222", || {
+            attempts += 1;
+            ready(if attempts == 1 {
+                Err(denied_login())
+            } else {
+                Ok(attempts)
+            })
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(attempts, 2);
+        assert_eq!(start.elapsed(), MEMBER_LOGIN_RETRY_DELAY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn member_login_names_member_after_second_denial() {
+        let mut attempts = 0;
+        let result = connect_member("nats-1", "nats://nats-1:4222", || {
+            attempts += 1;
+            ready(Err::<(), _>(denied_login()))
+        })
+        .await;
+
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "connect to NATS member nats-1 at nats://nats-1:4222"
+        );
+    }
 
     #[test]
     fn member_login_retries_authorization_violation_but_not_io() {
