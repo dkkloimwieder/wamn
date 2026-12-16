@@ -610,7 +610,10 @@ A transport failure on either attempt marks the effect as `uncertain` and sets t
 If the caller drops the call, or the invocation signal fires during DNS, OAuth or the destination request, the event sets `cancelled` to `true`.
 The invocation signal fires on explicit cancellation and on deadline expiry.
 All these cases write the same field, and `outcome` tells them apart.
-A dropped call has the outcome `cancelled`, and a call that reaches its deadline has the outcome `timeout`.
+A dropped call has the outcome `cancelled`.
+A deadline before the response head gives the outcome `timeout`.
+A deadline or an explicit cancellation while the host reads the response body gives the outcome `response_lost`.
+In all these cases `cancelled` is `true`.
 The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
 If the request can have reached the destination before the cancellation, the host marks the effect as `uncertain`.
 
