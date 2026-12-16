@@ -20,7 +20,7 @@ use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 use super::{ConnectionHttp, event::CallEvent};
 use crate::host_policy::CONNECTION_HOST_POLICY;
 
-fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
+pub(super) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::channel();
     let layer = JsonLayer {
         service: "test",
@@ -35,11 +35,11 @@ fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
     )
 }
 
-fn fields(line: &Value) -> Value {
+pub(super) fn fields(line: &Value) -> Value {
     serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap()
 }
 
-fn request() -> Request {
+pub(super) fn request() -> Request {
     Request {
         method: "POST".into(),
         path_and_query: "/send?a=private&a=hidden&b=1=2".into(),
@@ -49,7 +49,7 @@ fn request() -> Request {
     }
 }
 
-fn response(status: u16) -> Response {
+pub(super) fn response(status: u16) -> Response {
     Response {
         status,
         headers: vec![],
@@ -58,7 +58,7 @@ fn response(status: u16) -> Response {
     }
 }
 
-fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
+pub(super) fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
     http_answer(
         log_level,
         log_payload,
@@ -565,6 +565,40 @@ async fn invocation_cancellation_keeps_the_transport_result_before_and_after_the
         }
         assert!(lines.try_recv().is_err());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invocation_deadline_reports_timeout_and_cancellation() {
+    use tokio::time::{Duration, Instant};
+
+    // Keep the listener open without answering the request.
+    let route = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    route.connect("192.0.2.1:9").unwrap();
+    let listener = tokio::net::TcpListener::bind((route.local_addr().unwrap().ip(), 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let answer = http_answer(
+        Severity::Error,
+        false,
+        "none",
+        json!({
+            "primary-authority": format!("http://{address}/"),
+            "tls-verification": "disabled"
+        }),
+    );
+    let (_subscriber, lines) = capture();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let result = run_call(
+        wamn_http::transport::HttpTransport::new().unwrap(),
+        answer,
+        Arc::new(InvocationExecution::new(deadline)),
+    )
+    .await;
+    assert!(matches!(result, Err(ConnectionError::Timeout)));
+    let data = fields(&lines.try_recv().unwrap());
+    assert_eq!(data["outcome"], "timeout");
+    assert_eq!(data["cancelled"], true);
 }
 
 #[tokio::test]

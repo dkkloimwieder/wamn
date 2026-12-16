@@ -10,20 +10,42 @@ fn logged(name: &str, value: &str) -> serde_json::Value {
 
 #[test]
 fn signed_urls_in_request_and_response_headers() {
-    // Both directions pass through this same function even with payload capture off.
-    let url = "https://alice:private@example.org/orders?X-Amz-Signature=abc&token=hidden#part";
-    let expected =
-        "https://redacted@example.org/orders?X-Amz-Signature=redacted&token=redacted#redacted";
-    for name in ["Location", "Content-Location", "Referer"] {
-        assert_eq!(logged(name, url), expected);
+    use super::super::tests::{answer, capture, fields, request, response};
+    use super::{CallEvent, InvocationScopes, Severity};
+
+    let (_subscriber, lines) = capture();
+    let headers = || {
+        ["Location", "Content-Location", "Referer", "Link"]
+            .into_iter()
+            .flat_map(|name| {
+                ["/orders?X-Amz-Signature=abc", "/orders"].map(|path| Header {
+                    name: name.into(),
+                    value: if name == "Link" {
+                        format!("<{path}>").into_bytes()
+                    } else {
+                        path.into()
+                    },
+                })
+            })
+            .collect()
+    };
+    let mut request = request();
+    request.headers = headers();
+    let mut response = response(200);
+    response.headers = headers();
+    let result = Ok(response);
+    for log_payload in [false, true] {
+        let mut event = CallEvent::new(&InvocationScopes::default(), "call", "web", &request);
+        event.answer = Some(answer(Severity::Info, log_payload));
+        event.finish(&result);
+        let data = fields(&lines.try_recv().unwrap());
+        for field in ["request_headers", "response_headers"] {
+            for (i, header) in request.headers.iter().enumerate() {
+                assert_eq!(data[field][i][0], header.name);
+                assert_eq!(data[field][i][1], "redacted");
+            }
+        }
     }
-    let links = format!(
-        r#"<{url}>; title="next, page"; anchor="/a?key=private", <//bob@example.org/more?token=hidden#end>; rel=next"#
-    );
-    assert_eq!(
-        logged("Link", &links),
-        format!("<{expected}>, <//redacted@example.org/more?token=redacted#redacted>")
-    );
 }
 
 #[test]

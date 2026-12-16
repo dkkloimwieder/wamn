@@ -301,104 +301,20 @@ fn redacted_target(answer: Option<&ConnectionAnswer>, path: &str) -> String {
     {
         target.push_str(authority.canonical_base_url().trim_end_matches('/'));
     }
-    if append_url(&mut target, path).is_none() {
-        return "redacted".into();
-    }
-    target
-}
-
-// Keep relative references relative. Never copy an unkeyed query component.
-fn append_url(output: &mut String, url: &str) -> Option<()> {
-    if url.contains(['<', '>', '"', '\\'])
-        || url.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    let (url, fragment) = url.split_once('#').map_or((url, false), |(u, _)| (u, true));
-    let (path, query) = url
+    let (path, query) = path
         .split_once('?')
-        .map_or((url, None), |(p, q)| (p, Some(q)));
-    if path.contains(",//") {
-        return None;
-    }
-    if let Some((scheme, rest)) = path.split_once("//")
-        && (scheme.is_empty() || scheme.ends_with(':'))
-    {
-        let (authority, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        if scheme.contains([',', '/', '@']) || authority.is_empty() || suffix.contains("://") {
-            return None;
-        }
-        output.push_str(scheme);
-        output.push_str("//");
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            output.push_str("redacted@");
-            output.push_str(host);
-        } else {
-            output.push_str(authority);
-        }
-        output.push_str(suffix);
-    } else {
-        if path.contains('@') && path.split('/').next()?.contains(':') {
-            return None;
-        }
-        output.push_str(path);
-    }
+        .map_or((path, None), |(p, q)| (p, Some(q)));
+    target.push_str(path);
     if let Some(query) = query {
         let mut separator = '?';
         for pair in query.split('&') {
-            output.push(separator);
-            if let Some((name, _)) = pair.split_once('=') {
-                output.push_str(name);
-                output.push('=');
-            }
-            output.push_str("redacted");
+            target.push(separator);
+            target.push_str(pair.split_once('=').map_or(pair, |(name, _)| name));
+            target.push_str("=redacted");
             separator = '&';
         }
     }
-    if fragment {
-        output.push_str("#redacted");
-    }
-    Some(())
-}
-
-fn redacted_urls(value: &[u8], link: bool) -> Option<String> {
-    let mut links = std::str::from_utf8(value).ok()?.trim();
-    let mut output = String::new();
-    if !link {
-        append_url(&mut output, links)?;
-        return Some(output);
-    }
-
-    // Link parameters such as anchor and rel can themselves contain URLs.
-    // Omit them, respecting quoted commas and escapes between targets.
-    loop {
-        let (url, params) = links.trim_start().strip_prefix('<')?.split_once('>')?;
-        output.push('<');
-        append_url(&mut output, url)?;
-        output.push('>');
-        let params = params.trim_start();
-        if !params.is_empty() && !params.starts_with([';', ',']) {
-            return None;
-        }
-        let mut quoted = false;
-        let mut chars = params.chars();
-        loop {
-            match chars.next() {
-                Some('"') => quoted = !quoted,
-                Some('\\') if quoted => {
-                    chars.next()?;
-                }
-                Some('<' | '>') if !quoted => return None,
-                Some(',') if !quoted => {
-                    links = chars.as_str();
-                    output.push_str(", ");
-                    break;
-                }
-                None => return (!quoted).then_some(output),
-                _ => {}
-            }
-        }
-    }
+    target
 }
 
 fn auth_header(answer: &ConnectionAnswer) -> Option<&str> {
@@ -428,6 +344,10 @@ fn safe_headers(
         remaining = room;
         let name = header.name.trim().to_ascii_lowercase();
         let sensitive = unresolved
+            || matches!(
+                name.as_str(),
+                "location" | "content-location" | "referer" | "link"
+            )
             || custom.contains(&Some(name.as_str()))
             || [
                 "auth",
@@ -448,11 +368,6 @@ fn safe_headers(
             .any(|part| name.contains(part));
         let value = if sensitive {
             "redacted".into()
-        } else if matches!(
-            name.as_str(),
-            "location" | "content-location" | "referer" | "link"
-        ) {
-            redacted_urls(&header.value, name == "link").map_or("redacted".into(), Into::into)
         } else {
             // Other headers can embed absolute URLs or relative URLs with queries.
             let value = String::from_utf8_lossy(&header.value);
