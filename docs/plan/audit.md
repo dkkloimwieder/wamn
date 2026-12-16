@@ -488,9 +488,7 @@ Replace workflow diagnostic calls to `eprintln!` with the same function. Add run
 Send safe connection outcomes to the application audience only with complete trusted application identity.
 Keep internal errors and unattributed output in the platform audience, even when application coordinates are available.
 
-For connection diagnostics, add the connection ID and integration type at emission so readers need no live table join.
-Keep `request_body` and `response_body` as separate optional strings of up to 1 MiB each under 24.4.
-Keep headers and other captured fields within the 1 MiB encoded fields limit.
+Use the event fields and limits in [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for collection and reading.
 Read absent optional values as null. Preserve cluster, namespace and source metadata during collection.
 JSON escaping can expand the two bodies to about 12 MiB. Test both limits together with escape-heavy inputs in the real collector image.
 Configure CRI reassembly above the line limit and size Tail buffers separately as in 8.3. [L18]
@@ -568,7 +566,7 @@ Recheck exact audience and authorized scope in the query. Normalize supported op
 | Work | Existing ownership / concrete result |
 | --- | --- |
 | 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Built and merged from branch `log-emission`: the encoder, `wamn:log`, the host adapter on cluster and edge, the guest helper, the limits and the P2 and P3 printed-output wrappers. Known limit: Wasmtime copies guest arguments into host memory before the size check. The check bounds parsing and storage, but not that first copy. |
-| Connection diagnostics | `crates/connection`, `crates/plugin/src/bound_http.rs`, HTTP authentication/response owners and blobstore; settings in live facts, one terminal event per logical call, policy in 24.4. |
+| 2. Connection diagnostics | Part 1 built. A host service test covers [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics). The deployed host pod check remains open under `wamn-6n1sb`. Blobstore and signed inbound routes still need diagnostics. See 24.4. |
 | Collection and storage | New thin logs chart; existing platform/org installers, GCP IAM and kind RustFS provisioning; one real-image qualification and scoped lifecycle rules. |
 | Read path | `crates/routes`, `services/control` and control-image packaging; `logs.read` authorization, storage binding, one bounded DuckDB child and existing CLI/UI integration. |
 | Workflow messages | Existing guest helper at workflow diagnostic call sites; established run/node correlation only. No dependency on finishing the workflow persistence redesign. |
@@ -873,57 +871,20 @@ interface state {
 
 Status, 2026-12-15: not built. Both users of `wamn_integration`, `netsuite` and `rest_connector`, call it from workflow node code and key their writes on the workflow delivery id. The state table, the move of both users and the removal of the delivery-record table are done with the workflow work (group G).
 
-**24.4 Connection diagnostics (amended 2026-12-11)**
+**24.4 Connection diagnostics**
 
-Owner's requirement remains a request/response diagnostic with payload, integration, connection, application and severity, controlled at the connection. **It now uses decision 8's common logger, archive and reader.** This replaces the December 10 proposal for `platform.connection_log`, `platform.connection_log_level`, an independent SQL append transaction and a SQL retention job. None of those proposed tables exists on the reviewed main.
+Part 1 is built. See [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for the connection settings and event contract.
+A host service test covers the outbound event. The check in a deployed host pod remains open under `wamn-6n1sb`.
+The host already [checks inbound signatures](../../crates/authentication/src/route_authentication.rs).
+Diagnostics for signed inbound routes and blobstore calls remain unbuilt.
 
-**Settings and emission**
+**Remaining capture and reading work**
 
-- Keep `log_level`, default `warn`, and `log_payload`, default `true`, on `platform.connection`. Validate the level using the shared severity vocabulary; no SQL level table. Standard `critical` represents the earlier proposal's `fatal`.
-- A setting change applies on the next logical call that resolves the connection's current facts. Include both settings in the live `ConnectionFact` read/comparison: it already reads current metadata before reusing cached generation data. Do not place them only inside a cached generation or add another invalidation mechanism (F, `crates/connection/src/connection_facts.rs::answer_from`).
-- Emit one terminal event per logical call when its level passes the threshold. An OAuth/credential retry within that call is an attempt, not a second payload record. Tracing retains attempt details. Preserve the result returned to the caller, and observed cancellation or uncertain effects where known.
-- A logging failure must not fail or retry a successful business call. This is diagnostic recording with the loss/duplication limits in 8.1; it makes no claim that every external effect has a committed audit row.
-- With a trusted application, a missing connection still produces an application diagnostic carrying the requested requirement. An invalid invocation with no trusted application is a platform diagnostic. Do not open an extra connection or invent identity solely to complete log fields.
-- If an early rejection or unavailable connection facts prevent reading the settings, emit safe metadata only at the default `warn` threshold, with body capture off. The event states that policy was unresolved. Do not fetch settings solely for logging or claim an unreadable per-connection threshold was applied.
+Use the same connection settings, event contract and audience rules for the remaining calls.
+Use the shared archive and reader in decision 8. Keep platform credential, password and recovery traffic metadata only.
 
-**Outcome severity**
-
-| Level | Outbound / inbound result |
-| --- | --- |
-| `critical` | Existing unusable-connection cases: unbound, incompatible, authority denied, invalid attestation, unavailable credentials, unauthorized connection; inbound inactive connection or unreadable secret. This signals connection attention, not a promise that the condition is permanent. |
-| `error` | Failed call: timeout, transport/client unavailability, lost response or uncertain failure; HTTP 500 or above. Preserve actual status if a response was received. |
-| `warn` | HTTP 400–499, including an inbound missing/wrong signature. A caller cancellation with no known failure/effect is reported explicitly rather than invented as an HTTP response. |
-| `info` | Successful call; an observed HTTP response below 400. |
-| `debug`, `trace` | More permissive connection thresholds; successful call records remain `info`. Applications/workflows may emit ordinary messages at these levels. |
-
-Cover the full current error vocabulary when implementing the mapping, including `ClientUnavailable`, `ResponseLost`, cancellation and uncertain effects. Record an outcome independently of severity. Do not turn an absent response into status 0 or assert that an uncertain effect did not happen.
-
-**Payload and metadata policy**
-
-The fixed capture limit remains **1 MiB for each request and response body**, at valid UTF-8 boundaries:
-
-| Case | Captured body |
-| --- | --- |
-| No body | Absent/null |
-| Valid UTF-8 within the cap | Full text after the applicable redaction policy |
-| Valid UTF-8 over the cap | Longest valid prefix within the cap, explicitly marked truncated |
-| `log_payload = false` | `__wamn_nope`, with reason `disabled` |
-| Non-UTF-8 body | `__wamn_nope`, with reason `binary` |
-| Rejected inbound signature | `__wamn_nope`, with reason `unauthenticated` |
-| Blobstore object content | `__wamn_nope`, with reason `object-content` |
-
-Preserve the owner's marker from DES-21. Record body disposition separately so a real text body equal to the marker is not ambiguous. Full size is recorded only when known; otherwise record observed bytes and that the size is incomplete/unknown. Do not read a rejected body just to discover its size. Retain known status/headers on a partial response. Enforce the common encoded-event/header limits in 8.2; a 16 KiB whole-event limit cannot support this payload contract.
-
-Snapshot the original logical request **before host credential injection**, including before query-string credentials change the final URL. Redact query values by default and credential/session headers in both directions, including Authorization, Cookie and Set-Cookie; preserve repeated safe header values. Excluding host-added credentials does not make caller bodies/headers or provider responses secret-free. Bodies can contain confidential application data and become readable through both permitted node/pod access and `logs.read`. The owner's `log_payload=true` default is a deliberate capture tradeoff, not a claim of automatic secret removal; turn it off where that retention is unacceptable. This amendment does not silently replace that default with opt-in or lower the agreed cap. Use content type as metadata, not proof of safe text. [L19]
-
-Platform OAuth token exchange, password/recovery and secret-custody traffic remain metadata-only regardless of connection capture settings. Put request/response capture at the bound connection-call owner, not indiscriminately inside shared HTTP transport; the latter also carries platform credential exchange. Ordinary caller payloads can still contain secrets and must not be described as generically sanitized.
-
-The same event holds trusted app/principal context when established, connection ID if resolved, requirement, integration type, direction, operation/method, redacted target, start/end or duration, outcome, known status, safe headers, body dispositions/sizes and available run/trace correlation. Captured bodies occupy the fixed optional `request_body` / `response_body` string columns; other variable connection fields live in `fields_json`, with frequently filtered `connection_id` in the fixed envelope. There is no second payload table or archive.
-
-**Coverage and reading**
-
-- Outbound HTTP emits at the existing bound-call outcome owner. Signed inbound routes emit with trusted route/application context; missing/malformed signatures can fail before connection lookup, so `connection_id` can be absent. Preserve authentication order and omit rejected bodies.
-- Blobstore calls use the same logger for metadata. `method` is the operation; the target is the object key, or container/prefix for list/clear. No fake object key or HTTP status is required.
+- For signed inbound routes, use trusted route and application context. Preserve authentication order. A missing or malformed signature can fail before connection lookup, so `connection_id` can be absent. Use `warn` for a missing or invalid signature and `critical` for an inactive connection or unreadable secret. Record `__wamn_nope` with disposition `unauthenticated` for a rejected body. Never read it to determine its size.
+- For blobstore calls, log metadata only. Record `__wamn_nope` with disposition `object-content` for object content. Use the operation as `method` and the object key as the target. For list and clear, use the container or prefix. Omit any unknown HTTP status.
 - Ordinary user API calls are not automatically given this connection payload policy. They can emit ordinary application diagnostics.
 - Edge and Modbus code can call the common logger. Automatic Modbus request/response capture and edge archive transport remain edge work; do not claim the Kubernetes collector already covers devices.
 - Connection views select an authorized application and call `log.read` with that scope plus a connection filter, using the same `logs.read` permission. A connection may serve several apps; its ID never replaces app authorization. Project-wide administrative aggregation is not required for the initial reader. Capture integration type when emitting rather than joining mutable live state during archive reads. There is no connection-specific read permission, route or expiry job.
@@ -1342,7 +1303,7 @@ Nothing was run. Nothing above rests on these unless it says so.
 - Whether a log event carries the trace id of its request, and whether a guest panic message survives the new streams (decision 8).
 - Every use of control's write connection and its background loop, and the web proxy's in-process state, read for two pods (decision 23).
 - Which line of the env chart README is stale (slice 1 K8s-Prod).
-- Actual connection-event capture through all early-refusal/partial-response paths. The ownership rule is settled: without trusted application scope, emit platform diagnostics (decision 24.4).
+- Check early refusals and partial responses for the remaining connection diagnostics in decision 24.4.
 - That a model name is unique inside one application. The Data change subject in decision 25 is exact only if it is.
 
 **Seen in the re-check, not checked**

@@ -106,6 +106,7 @@ It reads the workflow position and node configuration from the admitted invocati
 Connection memory supplies the binding, status and current generation.
 A configured alias must match the node configuration.
 The host confines the request to that connection.
+Before sending confidential data, check the connection's [outbound HTTP diagnostics](execution.md#outbound-http-diagnostics) for body capture and redaction rules.
 
 The `http-request` palette node sends one request through this contract.
 Its `method` stays a fixed parameter.
