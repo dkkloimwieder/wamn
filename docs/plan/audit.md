@@ -567,7 +567,7 @@ Recheck exact audience and authorized scope in the query. Normalize supported op
 
 | Work | Existing ownership / concrete result |
 | --- | --- |
-| 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Built on branch `log-emission`: the encoder, `wamn:log`, the host adapter on cluster and edge, the guest helper, the limits and the P2 and P3 printed-output wrappers. |
+| 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Built and merged from branch `log-emission`: the encoder, `wamn:log`, the host adapter on cluster and edge, the guest helper, the limits and the P2 and P3 printed-output wrappers. Known limit: Wasmtime copies guest arguments into host memory before the size check. The check bounds parsing and storage, but not that first copy. |
 | Connection diagnostics | `crates/connection`, `crates/plugin/src/bound_http.rs`, HTTP authentication/response owners and blobstore; settings in live facts, one terminal event per logical call, policy in 24.4. |
 | Collection and storage | New thin logs chart; existing platform/org installers, GCP IAM and kind RustFS provisioning; one real-image qualification and scoped lifecycle rules. |
 | Read path | `crates/routes`, `services/control` and control-image packaging; `logs.read` authorization, storage binding, one bounded DuckDB child and existing CLI/UI integration. |
