@@ -222,7 +222,7 @@ impl ConnectionHttp {
                     material: secret.as_deref().map(Secret::expose),
                     rejected: None,
                 },
-                &mut attempts.partial,
+                &mut attempts.observed,
             )
             .await?;
         if !matches!(first.status, 401 | 403) {
@@ -259,7 +259,7 @@ impl ConnectionHttp {
                     material: refreshed.as_deref().map(Secret::expose),
                     rejected: rejected_token,
                 },
-                &mut attempts.partial,
+                &mut attempts.observed,
             )
             .await;
         match result {

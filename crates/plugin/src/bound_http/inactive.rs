@@ -7,7 +7,9 @@ use wamn_app::app_config::{
     AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
 };
 use wamn_authentication::authorization::Authorization;
-use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Response as HttpResponse};
+use wamn_connection::bound_http::{
+    Attempt, BoundHttp, Call, Observation, Response as HttpResponse,
+};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_identity_protocol::AuthorityClass;
@@ -31,7 +33,7 @@ impl BoundHttp for NoContent {
         &self,
         _: &Call<'_>,
         _: Attempt<'_>,
-        _: &mut Option<HttpResponse>,
+        _: &mut Observation,
     ) -> Result<(HttpResponse, Option<String>), ConnectionError> {
         Ok((
             HttpResponse {

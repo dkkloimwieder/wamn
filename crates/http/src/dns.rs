@@ -3,29 +3,25 @@
 use std::net::SocketAddr;
 use tokio::time::{Instant, timeout_at};
 
-use wamn_app::InvocationLifetime;
+use crate::transport::HttpTransport;
 use wamn_authority::connection_authority::{AuthorityError, DnsResolver};
 
 pub(crate) struct TokioDnsResolver<'a> {
     pub(crate) deadline: Instant,
-    pub(crate) invocation: Option<&'a dyn InvocationLifetime>,
+    pub(crate) transport: &'a HttpTransport,
 }
 
 impl DnsResolver for TokioDnsResolver<'_> {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, AuthorityError> {
         let lookup = timeout_at(self.deadline, tokio::net::lookup_host((host, port)));
-        let result = if let Some(invocation) = self.invocation {
-            tokio::select! {
-                biased;
-                () = invocation.cancelled() => {
-                    return Err(AuthorityError::dns_resolution_failed(format!(
-                        "DNS resolution cancelled for {host}:{port}"
-                    )));
-                }
-                result = lookup => result,
+        let result = tokio::select! {
+            biased;
+            () = self.transport.cancelled() => {
+                return Err(AuthorityError::dns_resolution_failed(format!(
+                    "DNS resolution cancelled for {host}:{port}"
+                )));
             }
-        } else {
-            lookup.await
+            result = lookup => result,
         };
         result
             .map_err(|error| {

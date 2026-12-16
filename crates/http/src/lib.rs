@@ -8,7 +8,9 @@ use wamn_authority::connection_authority::{
     AuthorityDecision, AuthorityError, AuthorityErrorType, HttpConnectionAuthority, HttpScheme,
     bound_http_target, bound_oauth_token, resolve_http_request,
 };
-use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Header, Request, Response};
+use wamn_connection::bound_http::{
+    Attempt, BoundHttp, Call, Header, Observation, Request, Response,
+};
 use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionFacts};
 use wamn_connection_type::http_auth::{AuthType, OAuth, reserved_header};
 
@@ -85,7 +87,22 @@ impl BoundHttp for HttpTransport {
         &self,
         call: &Call<'_>,
         attempt: Attempt<'_>,
-        partial: &mut Option<Response>,
+        observed: &mut Observation,
+    ) -> Result<(Response, Option<String>), ConnectionError> {
+        *observed = Observation::default();
+        let transport = self.for_invocation(call.execution, call.target, call.host_policy);
+        let result = transport.send_bound(call, attempt, observed).await;
+        observed.cancelled = transport.was_cancelled();
+        result
+    }
+}
+
+impl HttpTransport {
+    async fn send_bound(
+        &self,
+        call: &Call<'_>,
+        attempt: Attempt<'_>,
+        observed: &mut Observation,
     ) -> Result<(Response, Option<String>), ConnectionError> {
         let Attempt {
             answer,
@@ -93,7 +110,6 @@ impl BoundHttp for HttpTransport {
             rejected,
         } = attempt;
         let request = call.request;
-        let transport = self.for_invocation(call.execution, call.target, call.host_policy);
         let target = wamn_authority::normalize_portable_http_target(&request.path_and_query)
             .map_err(|_| ConnectionError::AuthorityDenied)?;
         let ConnectionDefinition::Http { authority, auth } = &answer.definition else {
@@ -102,7 +118,7 @@ impl BoundHttp for HttpTransport {
         let authority = authority
             .as_ref()
             .map_err(|_| ConnectionError::AuthorityDenied)?;
-        let mut decision = resolve(&transport, authority, &target)
+        let mut decision = resolve(self, authority, &target)
             .await
             .map_err(|_| ConnectionError::AuthorityDenied)?;
         let auth = auth
@@ -117,7 +133,7 @@ impl BoundHttp for HttpTransport {
                 (auth, material),
                 (call.connection, answer.fact.active_generation),
                 rejected,
-                &transport,
+                self,
             )
             .await?;
             (
@@ -130,7 +146,7 @@ impl BoundHttp for HttpTransport {
                 None,
             )
         };
-        let mut response = execute(&transport, decision, request, headers, partial).await?;
+        let mut response = execute(self, decision, request, headers, observed).await?;
         response
             .external_system
             .clone_from(&answer.generation.external_system);
@@ -212,7 +228,7 @@ async fn execute(
     decision: wamn_authority::connection_authority::AuthorityDecision,
     request: &Request,
     credentials: HeaderMap,
-    partial: &mut Option<Response>,
+    observed: &mut Observation,
 ) -> Result<Response, ConnectionError> {
     if request
         .body
@@ -231,9 +247,11 @@ async fn execute(
         .body(body)
         .map_err(|_| ConnectionError::Incompatible)?;
     *outbound.headers_mut() = headers;
+    observed.dispatched = true;
     transport
         .send_into(&decision, outbound, |parts| {
-            &mut partial
+            &mut observed
+                .partial
                 .insert(Response {
                     external_system: None,
                     status: parts.status.as_u16(),
@@ -261,7 +279,9 @@ async fn execute(
                 ConnectionError::Transport(error.to_string())
             }
         })?;
-    Ok(partial
+    observed.dispatched = false;
+    Ok(observed
+        .partial
         .take()
         .expect("a completed HTTP response has a head"))
 }
@@ -322,7 +342,7 @@ async fn resolve(
         &|address| network_policy::allows(transport.addresses(), address),
         &TokioDnsResolver {
             deadline: transport.deadline(),
-            invocation: transport.invocation(),
+            transport,
         },
     )
     .await
@@ -568,18 +588,18 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut partial = None;
+        let mut observed = Observation::default();
         let result = execute(
             &transport,
             decision,
             &request,
             HeaderMap::new(),
-            &mut partial,
+            &mut observed,
         )
         .await;
         server.await.unwrap();
         assert!(matches!(result, Err(ConnectionError::ResponseLost)));
-        let received = partial.unwrap();
+        let received = observed.partial.unwrap();
         assert_eq!(received.status, 503);
         assert!(
             received

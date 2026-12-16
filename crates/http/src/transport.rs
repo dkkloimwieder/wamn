@@ -5,7 +5,7 @@ use std::{
     fmt,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
 };
 
@@ -49,6 +49,8 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 pub struct HttpTransport {
     inner: Arc<Inner>,
     invocation: Option<Arc<dyn InvocationLifetime>>,
+    // One invocation-scoped transport covers DNS, OAuth and the destination request.
+    cancelled: OnceLock<()>,
     addresses: ConnectionTarget,
     host_policy: Option<&'static dyn HostPolicy>,
 }
@@ -94,6 +96,7 @@ impl HttpTransport {
         Self {
             inner: Arc::new(Inner { tls: Arc::new(tls) }),
             invocation: None,
+            cancelled: OnceLock::new(),
             addresses,
             host_policy: None,
         }
@@ -109,6 +112,7 @@ impl HttpTransport {
         Self {
             inner: Arc::clone(&self.inner),
             invocation: Some(Arc::clone(execution)),
+            cancelled: OnceLock::new(),
             addresses,
             host_policy: Some(host_policy),
         }
@@ -126,8 +130,16 @@ impl HttpTransport {
         })
     }
 
-    pub(crate) fn invocation(&self) -> Option<&dyn InvocationLifetime> {
-        self.invocation.as_deref()
+    pub(crate) async fn cancelled(&self) {
+        let Some(execution) = &self.invocation else {
+            return std::future::pending().await;
+        };
+        execution.cancelled().await;
+        let _ = self.cancelled.set(());
+    }
+
+    pub(crate) fn was_cancelled(&self) -> bool {
+        self.cancelled.get().is_some()
     }
 
     /// Send once without retaining a client or acquiring connection identity.
@@ -208,13 +220,10 @@ impl HttpTransport {
             }
             Ok(())
         });
-        let result = match &self.invocation {
-            Some(execution) => tokio::select! {
-                biased;
-                () = execution.cancelled() => None,
-                result = send => Some(result),
-            },
-            None => Some(send.await),
+        let result = tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            result = send => Some(result),
         };
         match result {
             Some(Ok(result)) => result,

@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use tokio::time::Instant;
 use wamn_authority::connection::ConnectionError;
-use wamn_connection::bound_http::{Header, Request, Response};
+use wamn_connection::bound_http::{Header, Observation, Request, Response};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition};
 use wamn_connection::invocation::{ReleaseContext, Scope};
@@ -21,7 +21,7 @@ use crate::scope_registry::Authority;
 pub(super) struct Attempts {
     pub first: Option<Response>,
     pub retry: Option<Arc<ConnectionAnswer>>,
-    pub partial: Option<Response>,
+    pub observed: Observation,
     pub failed: Option<ConnectionError>,
 }
 
@@ -45,13 +45,10 @@ pub(super) struct CallEvent<'a> {
 
 type ResultRef<'a> = Result<&'a Response, &'a ConnectionError>;
 
-fn outcome(result: Option<ResultRef<'_>>, attempts: &Attempts) -> (&'static str, Severity, bool) {
+fn outcome(result: Option<ResultRef<'_>>) -> (&'static str, Severity) {
     use ConnectionError as E;
     use Severity::{Critical, Error, Info, Warn};
-    let uncertain = matches!(result, Some(Err(E::Transport(_))))
-        || matches!(attempts.failed, Some(E::Transport(_)));
-    let (name, level) = match result {
-        None if attempts.partial.as_ref().is_some_and(|r| r.status >= 500) => ("cancelled", Error),
+    match result {
         None => ("cancelled", Warn),
         Some(Ok(response)) => (
             "responded",
@@ -73,8 +70,7 @@ fn outcome(result: Option<ResultRef<'_>>, attempts: &Attempts) -> (&'static str,
             E::ResponseLost => ("response_lost", Error),
             E::Transport(_) => ("transport", Error),
         },
-    };
-    (name, if uncertain { Error } else { level }, uncertain)
+    }
 }
 
 impl<'a> CallEvent<'a> {
@@ -139,16 +135,34 @@ impl<'a> CallEvent<'a> {
 
     fn write(&self, result: Option<ResultRef<'_>>) {
         let attempts = &self.attempts;
-        let (name, level, uncertain) = outcome(result, attempts);
+        let observed = &attempts.observed;
+        let cancelled = result.is_none() || observed.cancelled;
+        let uncertain = matches!(result, Some(Err(ConnectionError::Transport(_))))
+            || matches!(attempts.failed, Some(ConnectionError::Transport(_)))
+            || (cancelled && (observed.dispatched || observed.partial.is_some()));
+        let (name, mut level) = outcome(result);
+        let failed = attempts
+            .failed
+            .as_ref()
+            .map(|error| outcome(Some(Err(error))));
+        if let Some((_, severity)) = failed {
+            level = level.max(severity);
+        }
+        if cancelled {
+            level = level.max(outcome(None).1);
+        }
+        if uncertain {
+            level = level.max(Severity::Error);
+        }
         let answer = self.answer.as_deref();
         if level < answer.map_or(Severity::Warn, |a| a.fact.log_level) {
             return;
         }
 
         let returned = result.and_then(Result::ok);
-        let partial = returned.is_none() && attempts.partial.is_some();
+        let partial = returned.is_none() && observed.partial.is_some();
         let response = returned
-            .or(attempts.partial.as_ref())
+            .or(observed.partial.as_ref())
             .or(attempts.first.as_ref());
         let retry = attempts.retry.as_deref();
         let target = if attempts.failed.is_some() {
@@ -179,12 +193,15 @@ impl<'a> CallEvent<'a> {
         if let Some(user) = self.principal {
             fields.insert("principal".into(), json!(user.to_string()));
         }
+        if cancelled {
+            fields.insert("cancelled".into(), json!(true));
+        }
         if uncertain {
             fields.insert("effect".into(), json!("uncertain"));
         }
-        if let Some(error) = &attempts.failed {
-            let mut failed = json!({"outcome": outcome(Some(Err(error)), attempts).0});
-            if let Some(head) = &attempts.partial {
+        if let Some((failure, _)) = failed {
+            let mut failed = json!({"outcome": failure});
+            if let Some(head) = &observed.partial {
                 failed["status"] = json!(head.status);
             }
             fields.insert("failed_attempt".into(), failed);
@@ -284,20 +301,104 @@ fn redacted_target(answer: Option<&ConnectionAnswer>, path: &str) -> String {
     {
         target.push_str(authority.canonical_base_url().trim_end_matches('/'));
     }
-    let (path, query) = path
+    if append_url(&mut target, path).is_none() {
+        return "redacted".into();
+    }
+    target
+}
+
+// Keep relative references relative. Never copy an unkeyed query component.
+fn append_url(output: &mut String, url: &str) -> Option<()> {
+    if url.contains(['<', '>', '"', '\\'])
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let (url, fragment) = url.split_once('#').map_or((url, false), |(u, _)| (u, true));
+    let (path, query) = url
         .split_once('?')
-        .map_or((path, None), |(p, q)| (p, Some(q)));
-    target.push_str(path);
+        .map_or((url, None), |(p, q)| (p, Some(q)));
+    if path.contains(",//") {
+        return None;
+    }
+    if let Some((scheme, rest)) = path.split_once("//")
+        && (scheme.is_empty() || scheme.ends_with(':'))
+    {
+        let (authority, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        if scheme.contains([',', '/', '@']) || authority.is_empty() || suffix.contains("://") {
+            return None;
+        }
+        output.push_str(scheme);
+        output.push_str("//");
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            output.push_str("redacted@");
+            output.push_str(host);
+        } else {
+            output.push_str(authority);
+        }
+        output.push_str(suffix);
+    } else {
+        if path.contains('@') && path.split('/').next()?.contains(':') {
+            return None;
+        }
+        output.push_str(path);
+    }
     if let Some(query) = query {
         let mut separator = '?';
         for pair in query.split('&') {
-            target.push(separator);
-            target.push_str(pair.split_once('=').map_or(pair, |(name, _)| name));
-            target.push_str("=redacted");
+            output.push(separator);
+            if let Some((name, _)) = pair.split_once('=') {
+                output.push_str(name);
+                output.push('=');
+            }
+            output.push_str("redacted");
             separator = '&';
         }
     }
-    target
+    if fragment {
+        output.push_str("#redacted");
+    }
+    Some(())
+}
+
+fn redacted_urls(value: &[u8], link: bool) -> Option<String> {
+    let mut links = std::str::from_utf8(value).ok()?.trim();
+    let mut output = String::new();
+    if !link {
+        append_url(&mut output, links)?;
+        return Some(output);
+    }
+
+    // Link parameters such as anchor and rel can themselves contain URLs.
+    // Omit them, respecting quoted commas and escapes between targets.
+    loop {
+        let (url, params) = links.trim_start().strip_prefix('<')?.split_once('>')?;
+        output.push('<');
+        append_url(&mut output, url)?;
+        output.push('>');
+        let params = params.trim_start();
+        if !params.is_empty() && !params.starts_with([';', ',']) {
+            return None;
+        }
+        let mut quoted = false;
+        let mut chars = params.chars();
+        loop {
+            match chars.next() {
+                Some('"') => quoted = !quoted,
+                Some('\\') if quoted => {
+                    chars.next()?;
+                }
+                Some('<' | '>') if !quoted => return None,
+                Some(',') if !quoted => {
+                    links = chars.as_str();
+                    output.push_str(", ");
+                    break;
+                }
+                None => return (!quoted).then_some(output),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn auth_header(answer: &ConnectionAnswer) -> Option<&str> {
@@ -347,11 +448,25 @@ fn safe_headers(
             .any(|part| name.contains(part));
         let value = if sensitive {
             "redacted".into()
+        } else if matches!(
+            name.as_str(),
+            "location" | "content-location" | "referer" | "link"
+        ) {
+            redacted_urls(&header.value, name == "link").map_or("redacted".into(), Into::into)
         } else {
-            String::from_utf8_lossy(&header.value)
+            // Other headers can embed absolute URLs or relative URLs with queries.
+            let value = String::from_utf8_lossy(&header.value);
+            if value.contains('?') || value.contains("//") {
+                "redacted".into()
+            } else {
+                value
+            }
         };
         values.push(json!([header.name, value]));
     }
     *cut |= values.len() != headers.len();
     Value::Array(values)
 }
+
+#[cfg(test)]
+mod tests;

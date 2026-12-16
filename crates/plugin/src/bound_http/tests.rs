@@ -1,10 +1,12 @@
 use serde_json::{Value, json};
 use std::sync::{Arc, mpsc};
-use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::{Layer as _, filter::filter_fn, layer::SubscriberExt as _};
 use uuid::Uuid;
 use wamn_app::{InvocationLifetime, app_config::AppConfig};
 use wamn_authority::connection::ConnectionError;
-use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Header, Request, Response, Target};
+use wamn_connection::bound_http::{
+    Attempt, BoundHttp, Call, Header, Observation, Request, Response, Target,
+};
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_connection::connection_credentials::ConnectionCredentials;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionFacts};
@@ -23,7 +25,10 @@ fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
     let layer = JsonLayer {
         service: "test",
         writer: move |line: &[u8]| tx.send(serde_json::from_slice(line).unwrap()).unwrap(),
-    };
+    }
+    .with_filter(filter_fn(|metadata| {
+        metadata.target() == wamn_log_event::CONNECTION_TARGET
+    }));
     (
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
         rx,
@@ -54,6 +59,24 @@ fn response(status: u16) -> Response {
 }
 
 fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
+    http_answer(
+        log_level,
+        log_payload,
+        "api_key",
+        json!({
+            "primary-authority": "http://example.org/",
+            "tls-verification": "disabled",
+            "auth": {"in":"header","name":"x-custom"}
+        }),
+    )
+}
+
+fn http_answer(
+    log_level: Severity,
+    log_payload: bool,
+    auth: &str,
+    parameters: Value,
+) -> Arc<ConnectionAnswer> {
     Arc::new(ConnectionAnswer::new(
         ConnectionFact {
             active_generation: 1,
@@ -67,13 +90,9 @@ fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
         ConnectionGeneration {
             name: "web".into(),
             integration_type: "http".parse().unwrap(),
-            auth_type: "api_key".into(),
+            auth_type: auth.into(),
             external_system: None,
-            parameters: json!({
-                "primary-authority": "http://example.org/",
-                "tls-verification": "disabled",
-                "auth": {"in":"header","name":"x-custom"}
-            }),
+            parameters,
         },
     ))
 }
@@ -298,7 +317,7 @@ impl BoundHttp for Exchange {
         &self,
         _: &Call<'_>,
         attempt: Attempt<'_>,
-        partial: &mut Option<Response>,
+        observed: &mut Observation,
     ) -> Result<(Response, Option<String>), ConnectionError> {
         match self {
             Self::Pending => std::future::pending().await,
@@ -306,7 +325,7 @@ impl BoundHttp for Exchange {
                 Ok((response(403), Some("rejected".into())))
             }
             Self::Lost | Self::RetryLost => {
-                *partial = Some(Response {
+                observed.partial = Some(Response {
                     headers: vec![Header {
                         name: "X-Tag".into(),
                         value: b"one".to_vec(),
@@ -324,10 +343,22 @@ impl BoundHttp for Exchange {
 }
 
 async fn exchange(transport: Exchange) -> Result<Response, ConnectionError> {
+    run_call(
+        transport,
+        answer(Severity::Info, true),
+        Arc::new(InvocationExecution::default()),
+    )
+    .await
+}
+
+async fn run_call(
+    transport: impl BoundHttp + 'static,
+    answer: Arc<ConnectionAnswer>,
+    execution: Arc<dyn InvocationLifetime>,
+) -> Result<Response, ConnectionError> {
     let plugin = ConnectionHttp::new(Arc::default(), Arc::new(transport), &CONNECTION_HOST_POLICY);
     let request = request();
     let mut event = CallEvent::new(&plugin.scopes, "call", "web", &request);
-    let execution: Arc<dyn InvocationLifetime> = Arc::new(InvocationExecution::default());
     let call = Call {
         facts: &facts(),
         connection: Uuid::new_v4(),
@@ -338,7 +369,7 @@ async fn exchange(transport: Exchange) -> Result<Response, ConnectionError> {
         principal: &|| None,
     };
     event.connection = Some(call.connection);
-    let answer = event.answer.insert(answer(Severity::Info, true));
+    let answer = event.answer.insert(answer);
     let result = plugin
         .send_active(
             &call,
@@ -364,6 +395,7 @@ async fn dropped_call_emits_once_without_a_status() {
     assert_eq!(line["severity"], "warn");
     assert_eq!(data["duration_ms"], 7);
     assert_eq!(data["outcome"], "cancelled");
+    assert_eq!(data["cancelled"], true);
     assert!(data.get("status").is_none());
     assert!(lines.try_recv().is_err());
 }
@@ -423,4 +455,134 @@ async fn failed_retry_keeps_its_status_separate_from_the_returned_body() {
     assert_eq!(line["response_body"], "reply");
     assert!(data.get("response_body_observed").is_none());
     assert!(lines.try_recv().is_err());
+}
+
+#[test]
+fn failed_retry_meets_error_threshold_and_preserves_the_returned_response() {
+    use ConnectionError::*;
+    let (_subscriber, lines) = capture();
+    let request = request();
+    let mut returned = response(403);
+    returned.headers.push(Header {
+        name: "X-Tag".into(),
+        value: b"first".to_vec(),
+    });
+    let result = Ok(returned);
+    for (failure, outcome, level) in [
+        (Transport("private".into()), "transport", "error"),
+        (ResponseLost, "response_lost", "error"),
+        (Timeout, "timeout", "error"),
+        (ClientUnavailable, "client_unavailable", "error"),
+        (CredentialUnavailable, "credential_unavailable", "critical"),
+    ] {
+        let mut event = CallEvent::new(&InvocationScopes::default(), "call", "web", &request);
+        event.answer = Some(answer(Severity::Error, true));
+        event.attempts.failed = Some(failure);
+        event.finish(&result);
+        let line = lines.try_recv().unwrap();
+        let data = fields(&line);
+        assert_eq!(line["severity"], level);
+        assert_eq!(data["outcome"], "responded");
+        assert_eq!(data["status"], 403);
+        assert_eq!(data["response_headers"], json!([["X-Tag", "first"]]));
+        assert_eq!(line["response_body"], "reply");
+        assert_eq!(data["failed_attempt"]["outcome"], outcome);
+        assert!(data.get("cancelled").is_none());
+    }
+}
+
+#[tokio::test]
+async fn invocation_cancellation_keeps_the_transport_result_before_and_after_the_head() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use wamn_http::transport::HttpTransport;
+
+    // The local address policy refuses loopback. Keep both peers on this host.
+    let route = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    route.connect("192.0.2.1:9").unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(8192).unwrap();
+    socket
+        .bind((route.local_addr().unwrap().ip(), 0).into())
+        .unwrap();
+    let listener = socket.listen(1).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_subscriber, lines) = capture();
+    for during_body in [false, true] {
+        let answer = http_answer(
+            Severity::Error,
+            false,
+            "none",
+            json!({
+                "primary-authority": format!("http://{address}/"),
+                "tls-verification": "disabled"
+            }),
+        );
+        let execution = Arc::new(InvocationExecution::default());
+        let call = run_call(
+            HttpTransport::new().unwrap(),
+            answer,
+            Arc::clone(&execution) as Arc<dyn InvocationLifetime>,
+        );
+        let server = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut headers = BufReader::new(&mut peer).lines();
+            while let Some(line) = headers.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            if during_body {
+                // Exceed the socket buffers so the client must read frames before cancellation.
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n")
+                    .await
+                    .unwrap();
+                peer.write_all(&vec![b'a'; 1_048_576]).await.unwrap();
+            }
+            execution.cancel();
+            peer
+        };
+        tokio::pin!(call);
+        let _peer = tokio::select! {
+            peer = server => peer,
+            result = &mut call => panic!("call ended before cancellation: {result:?}"),
+        };
+        let result = call.await;
+        let line = lines.try_recv().unwrap();
+        let data = fields(&line);
+        assert_eq!(line["severity"], "error");
+        assert_eq!(data["cancelled"], true);
+        assert_eq!(data["effect"], "uncertain");
+        if during_body {
+            assert!(matches!(result, Err(ConnectionError::ResponseLost)));
+            assert_eq!(data["outcome"], "response_lost");
+            assert_eq!(data["status"], 200);
+            assert!(data["response_body_observed"].as_u64().unwrap() > 0);
+            assert_eq!(data["response_body_size_complete"], false);
+        } else {
+            assert!(matches!(result, Err(ConnectionError::Transport(_))));
+            assert_eq!(data["outcome"], "transport");
+            assert!(data.get("status").is_none());
+        }
+        assert!(lines.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn cancelled_dns_keeps_the_authority_failure_without_a_destination_effect() {
+    let (_subscriber, lines) = capture();
+    let execution = Arc::new(InvocationExecution::default());
+    execution.cancel();
+    let result = run_call(
+        wamn_http::transport::HttpTransport::new().unwrap(),
+        answer(Severity::Critical, false),
+        execution,
+    )
+    .await;
+    assert!(matches!(result, Err(ConnectionError::AuthorityDenied)));
+    let line = lines.try_recv().unwrap();
+    let data = fields(&line);
+    assert_eq!(line["severity"], "critical");
+    assert_eq!(data["outcome"], "authority_denied");
+    assert_eq!(data["cancelled"], true);
+    assert!(data.get("effect").is_none());
 }

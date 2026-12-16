@@ -47,6 +47,15 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Diagnostic state retained by the caller even if the attempt is dropped.
+#[derive(Debug, Default)]
+pub struct Observation {
+    pub partial: Option<Response>,
+    pub cancelled: bool,
+    /// The request may have reached the destination before cancellation.
+    pub dispatched: bool,
+}
+
 pub struct Call<'a> {
     pub facts: &'a ConnectionFacts,
     pub connection: uuid::Uuid,
@@ -72,7 +81,8 @@ pub trait BoundHttp: fmt::Debug + Send + Sync {
         call: &Call<'_>,
         attempt: Attempt<'_>,
     ) -> Result<(Response, Option<String>), ConnectionError> {
-        self.attempt_observed(call, attempt, &mut None).await
+        self.attempt_observed(call, attempt, &mut Observation::default())
+            .await
     }
 
     /// Leave the response in the caller's buffer if reading it fails or is cancelled.
@@ -80,7 +90,7 @@ pub trait BoundHttp: fmt::Debug + Send + Sync {
         &self,
         call: &Call<'_>,
         attempt: Attempt<'_>,
-        partial: &mut Option<Response>,
+        observed: &mut Observation,
     ) -> Result<(Response, Option<String>), ConnectionError>;
 }
 
