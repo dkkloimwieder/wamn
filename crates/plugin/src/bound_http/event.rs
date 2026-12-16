@@ -309,8 +309,11 @@ fn redacted_target(answer: Option<&ConnectionAnswer>, path: &str) -> String {
         let mut separator = '?';
         for pair in query.split('&') {
             target.push(separator);
-            target.push_str(pair.split_once('=').map_or(pair, |(name, _)| name));
-            target.push_str("=redacted");
+            if let Some((name, _)) = pair.split_once('=') {
+                target.push_str(name);
+                target.push('=');
+            }
+            target.push_str("redacted");
             separator = '&';
         }
     }
