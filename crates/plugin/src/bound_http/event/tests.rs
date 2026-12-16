@@ -9,6 +9,17 @@ fn logged(name: &str, value: &str) -> serde_json::Value {
 }
 
 #[test]
+fn target_redacts_query_values_and_bare_parts() {
+    for (path, expected) in [
+        ("/orders?token=private", "/orders?token=redacted"),
+        ("/orders?private", "/orders?redacted"),
+        ("/orders?a=1&private", "/orders?a=redacted&redacted"),
+    ] {
+        assert_eq!(super::redacted_target(None, path), expected, "{path}");
+    }
+}
+
+#[test]
 fn signed_urls_in_request_and_response_headers() {
     use super::super::tests::{answer, capture, fields, request, response};
     use super::{CallEvent, InvocationScopes, Severity};
