@@ -52,6 +52,11 @@ The platform install requires one of these inputs and records the resolved list 
 
 ## NATS cluster timings and known failure
 
+The platform runs nats-server 2.15.4, set by the `natsImage` anchor in `deploy/charts/platform/values.yaml`.
+The pinned wasmCloud release uses nats-server 2.12.15, so the platform differs from that pin on purpose (owner decision 2026-12-15).
+The platform deploys its own NATS server and keeps the wasmCloud bundled broker disabled, so the wasmCloud pin does not select the server version.
+Version 2.15.4 contains the fix for the 409 `Batch Completed` failure that is described at the end of this section.
+
 - The usage check uses `crates/identity/src/nats/monitor.rs::USAGE_CHECK_TIMEOUT` for a 3 s deadline that starts with the first read. After a conflict, `crates/identity/src/nats/monitor.rs::check_shrink` waits 500 ms before the next read. If the conflict remains at the deadline, identity refuses the decrease.
 - The environment worker's HTTP request to identity has a 5 s limit set by `crates/identity-client/src/lib.rs::REQUEST_TIMEOUT`.
 - Claim confirmation uses `services/identity-service/src/nats.rs::REQUEST_TIMEOUT` to wait up to 2 s for all members to acknowledge the account claim. The same limit applies to each claim lookup and usage request.
@@ -60,6 +65,7 @@ The platform install requires one of these inputs and records the resolved list 
 GCP requires each NATS member on its own node. Kind has one node, so its members only prefer separate nodes.
 
 The measurements below are from 2026-12-06 UTC on nats-server 2.12.15 with three NATS members in a one-node kind cluster.
+Nobody repeated these measurements on 2.15.4.
 The machine had an 11th Gen Intel Core i7-1185G7 (4 cores, 8 threads, 3.00 GHz).
 It had 60 GiB of memory and a Samsung SSD 980 PRO 1 TB NVMe disk.
 
@@ -76,9 +82,10 @@ These timings depend on the target hardware.
 Measure these timings and the pull acknowledgment wait on every new target, including different hardware and GKE, before production use.
 Record the results in this section.
 
-On nats-server 2.12.15, the host's workflow fetch of a data-change event fails with status 409 `Batch Completed`.
-For a fetch with a byte limit, the replicated consumer sends the status before the message. The status ends the fetch early. [nats-server issue #8916](https://github.com/nats-io/nats-server/issues/8916)
-The fix is in the nats-server 2.14.11 prerelease. WAMN tracks the failure in `wamn-6n6uf`. [nats-server prerelease](https://github.com/nats-io/nats-server/releases/tag/v2.14.11-RC.2)
+On nats-server 2.12.15, the host's workflow fetch of a data-change event failed with status 409 `Batch Completed`.
+For a fetch with a byte limit, the replicated consumer sent the status before the message. The status ended the fetch early. [nats-server issue #8916](https://github.com/nats-io/nats-server/issues/8916)
+Pull request #8925 fixes the order, and nats-server 2.14.11 and 2.15.4 contain it. [nats-server v2.15.4](https://github.com/nats-io/nats-server/releases/tag/v2.15.4)
+On 2.15.4 the workflows journey passed on kind on 2026-12-16, and no pod log had a `Batch Completed` line (`wamn-6n6uf`).
 
 ## Upgrade the runtime operator to 2.13.1
 
