@@ -1565,7 +1565,7 @@ A disruption budget limits how many Ready pods a voluntary eviction can remove. 
 Make sure that its status shows three healthy pods and one allowed disruption before you evict a member.
 
 Read local JetStream status from each member during a quiet period. The negative limit requests every account.
-If a request fails or reports fewer accounts than its total, stop. [NATS monitoring source](https://github.com/nats-io/nats-server/blob/v2.12.15/server/monitor.go#L3042-L3187)
+If a request fails or reports fewer accounts than its total, stop. [NATS monitoring source](https://github.com/nats-io/nats-server/blob/v2.15.4/server/monitor.go#L3329-L3474)
 
 For the disk move, run this with `MOVE_END_EPOCH` in the same shell.
 It adds each stream's age limit to the timestamp of its oldest stored message.
@@ -1624,7 +1624,7 @@ For each stream in the replica status, set `STREAM` to its name.
 Set `NATS_CONTEXT` to the NATS CLI context for that account on GKE.
 The context needs TLS trust and permission to request stream information and receive replies.
 For WAMN-issued credentials, set `NATS_INBOX_PREFIX` to `_INBOX_wamn.<user-public-key>`. [Private NATS inboxes](https://examples.nats.io/examples/auth/private-inbox/cli)
-The stream leader reports lost messages and follower status, including background catch-up. [NATS stream info API](https://github.com/nats-io/nats-server/blob/v2.12.15/server/jetstream_api.go#L2310-L2313)
+The stream leader reports lost messages and follower status, including background catch-up. [NATS stream info API](https://github.com/nats-io/nats-server/blob/v2.15.4/server/jetstream_api.go#L2195-L2254)
 If the command fails, stop the move.
 
 ```bash

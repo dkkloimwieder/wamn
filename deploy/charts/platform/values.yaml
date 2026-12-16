@@ -128,7 +128,7 @@ nats:
         path: /spec/initContainers
         value:
           - name: wait-for-operator
-            image: &natsImage nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6
+            image: &natsImage nats:2.15.4-alpine@sha256:0050e7ff21d17eb1930e244db2c8aa5e1e420920926ee66afbcd8b267add1243
             resources:
               requests: {cpu: 100m, memory: 256Mi}
               limits: {memory: 2Gi}

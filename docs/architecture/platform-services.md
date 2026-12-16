@@ -335,7 +335,7 @@ Ordinary clients reconnect through the NATS Service.
 The environment worker looks up the project stream through the NATS Service.
 For an existing stream, the worker disables atomic publishing in place.
 If the stream allows per-message expiry and its maximum age is zero, the worker sets the maximum age to seven days.
-NATS 2.12.15 refuses to disable per-message expiry once enabled, so the worker leaves that setting unchanged.
+NATS 2.15.4 refuses to disable per-message expiry once enabled, so the worker leaves that setting unchanged.
 The reader sends no expiry header. The stream enforces the age and byte limits.
 The worker preserves all other fields and compares the proposed configuration and the NATS response with the stream declaration.
 If a required field differs, provisioning fails. The worker never recreates an existing stream.

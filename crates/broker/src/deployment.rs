@@ -19,6 +19,7 @@ mod nats_member_chart;
 
 /// Bound connection setup and stream requests under the environment lock.
 const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(30);
+const MEMBER_LOGIN_RETRY_DELAY: Duration = Duration::from_millis(1100);
 
 /// Validate an existing source stream or connect to every NATS member before creating it.
 pub async fn provision(
@@ -54,10 +55,19 @@ pub async fn provision(
         .max_reconnects(1);
     let mut clients = Vec::new();
     for (name, address) in member_addresses(&service, nats_members)? {
-        let client = timeout_at(
-            deadline,
-            crate::nats::connect(options.clone(), &address, InitialConnect::Once),
-        )
+        let client = timeout_at(deadline, async {
+            let connect = || crate::nats::connect(options.clone(), &address, InitialConnect::Once);
+            match connect().await {
+                Err(error) if should_retry_member_login(&error) => {
+                    // wamn-nthaf: A NATS route that sees the account first registers an expired
+                    // placeholder (route.go). updateAccount (server.go) rejects a refresh within
+                    // one second as "too soon", so the first login after a claim update can fail.
+                    tokio::time::sleep(MEMBER_LOGIN_RETRY_DELAY).await;
+                    connect().await
+                }
+                result => result,
+            }
+        })
         .await
         .with_context(|| format!("NATS deadline elapsed connecting to member {name}"))?
         .with_context(|| format!("connect to NATS member {name} at {address}"))?;
@@ -86,6 +96,13 @@ pub async fn provision(
             config.name
         )
     })?
+}
+
+fn should_retry_member_login(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<async_nats::ConnectError>())
+        .is_some_and(|error| error.kind() == async_nats::ConnectErrorKind::AuthorizationViolation)
 }
 
 async fn apply_source_config(
@@ -168,6 +185,19 @@ fn admin_options(credentials: &str) -> anyhow::Result<ConnectOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_login_retries_authorization_violation_but_not_io() {
+        use async_nats::{ConnectError, ConnectErrorKind};
+
+        let denied =
+            anyhow::Error::new(ConnectError::new(ConnectErrorKind::AuthorizationViolation))
+                .context("connect to NATS");
+        let io =
+            anyhow::Error::new(ConnectError::new(ConnectErrorKind::Io)).context("connect to NATS");
+        assert!(should_retry_member_login(&denied));
+        assert!(!should_retry_member_login(&io));
+    }
 
     #[test]
     fn deployment_disables_atomic_publish_with_or_without_per_message_expiry() {
