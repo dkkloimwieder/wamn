@@ -1,22 +1,26 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use tracing_subscriber::layer::SubscriberExt as _;
 use uuid::Uuid;
 use wamn_app::app_config::{
     AppComponent, AppConfig, AppConnection, AppOperation, AppOperationType,
 };
+use wamn_authentication::authorization::Authorization;
 use wamn_connection::bound_http::{Attempt, BoundHttp, Call, Response as HttpResponse};
 use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_identity_protocol::AuthorityClass;
 use wamn_package::ConnectionMode;
 use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, WamnPostgres};
-use wamn_registry::Triple;
+use wamn_test_infrastructure::database::Project;
 
 use super::{AppBinding, ConnectionError, ConnectionHttp, InvocationScopes, Request};
 use crate::blobstore::file_route::tests::open_file_binding;
 use crate::blobstore::file_route::{FileError, FileRefusal, FileRoutes};
 use crate::host_policy::CONNECTION_HOST_POLICY;
+
+const PROJECT: &str = "billing";
 
 #[derive(Debug)]
 struct NoContent;
@@ -85,6 +89,78 @@ fn binding(
     })
 }
 
+fn project_pools(database: &Project) -> anyhow::Result<Arc<WamnPostgres>> {
+    let login = database.login_url(
+        wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform.login_name(),
+    )?;
+    let mut provider = StaticCredentialProvider::default();
+    provider.insert(
+        PROJECT.parse()?,
+        ProjectConfig {
+            credentials: ClassCredentials::default().with_class(AuthorityClass::Platform, login),
+            guest_pool_max_size: 1,
+            platform_pool_max_size: 2,
+            wait_timeout_ms: 2000,
+            statement_timeout_ms: 5000,
+        },
+    );
+    Ok(Arc::new(WamnPostgres::with_provider(Arc::new(provider))))
+}
+
+fn bound_http(
+    authorization: Authorization,
+    connections: Vec<AppConnection>,
+    transport: Arc<dyn BoundHttp>,
+) -> anyhow::Result<(ConnectionHttp, Arc<ReleaseContext>)> {
+    let operation: wamn_package::canonical_name::CanonicalName = "probe".parse()?;
+    let app = Arc::new(AppConfig {
+        org: "acme".parse()?,
+        project: PROJECT.parse()?,
+        env: "dev".parse()?,
+        app: "probe".parse()?,
+        grant_cache_seconds: 60,
+        connections: Vec::new(),
+        components: vec![AppComponent {
+            name: "probe".into(),
+            package: "probe".parse()?,
+            digest: wamn_digest::bytes_sha256(b"probe"),
+            connections,
+            schema: None,
+            written_join_order: false,
+            operations: [(
+                operation.clone(),
+                AppOperation {
+                    component: "probe".into(),
+                    public: true,
+                    host_transaction: false,
+                    type_: Some(AppOperationType::Read),
+                    idempotency_key: None,
+                    envelope_maximum: None,
+                    signed_result: None,
+                },
+            )]
+            .into(),
+        }],
+    });
+    let facts = Arc::new(authorization).facts(Arc::clone(&app))?;
+    let scopes = Arc::new(InvocationScopes::default());
+    let context = Arc::new(ReleaseContext::new(Arc::clone(&app), facts)?);
+    scopes.update::<Scope, _>("scope", |scope| {
+        scope.context = Some(Arc::clone(&context));
+        scope.invocation = Some(ConnectionInvocation::for_operation(&app, &operation).unwrap());
+    });
+    let mut http = ConnectionHttp::new(scopes, transport, &CONNECTION_HOST_POLICY);
+    http.component = Some("probe".into());
+    http.apps.write().unwrap().insert(
+        "probe".into(),
+        AppBinding {
+            workload: "fixture".into(),
+            app,
+        },
+    );
+    Ok((http, context))
+}
+
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<()> {
@@ -103,76 +179,19 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
     .await?;
     tx.commit().await?;
 
-    let target = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
-    let login = database.login_url(
-        wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform.login_name(),
+    let pools = project_pools(&database)?;
+    let (http, context) = bound_http(
+        Authorization::new(Arc::clone(&pools)),
+        vec![
+            binding("web", "wamn:connection/http", "http", http_id)?,
+            binding("files", "wasmcloud:blobstore", "gcs", store_id)?,
+        ],
+        Arc::new(NoContent),
     )?;
-    let mut provider = StaticCredentialProvider::default();
-    provider.insert(
-        target.project.clone(),
-        ProjectConfig {
-            credentials: ClassCredentials::default().with_class(AuthorityClass::Platform, login),
-            guest_pool_max_size: 1,
-            platform_pool_max_size: 2,
-            wait_timeout_ms: 2000,
-            statement_timeout_ms: 5000,
-        },
-    );
-    let pools = Arc::new(WamnPostgres::with_provider(Arc::new(provider)));
-    let operation: wamn_package::canonical_name::CanonicalName = "probe".parse()?;
-    let app = Arc::new(AppConfig {
-        org: target.org.clone(),
-        project: target.project.clone(),
-        env: target.env.clone(),
-        app: "probe".parse()?,
-        grant_cache_seconds: 60,
-        connections: Vec::new(),
-        components: vec![AppComponent {
-            name: "probe".into(),
-            package: "probe".parse()?,
-            digest: wamn_digest::bytes_sha256(b"probe"),
-            connections: vec![
-                binding("web", "wamn:connection/http", "http", http_id)?,
-                binding("files", "wasmcloud:blobstore", "gcs", store_id)?,
-            ],
-            schema: None,
-            written_join_order: false,
-            operations: [(
-                operation.clone(),
-                AppOperation {
-                    component: "probe".into(),
-                    public: true,
-                    host_transaction: false,
-                    type_: Some(AppOperationType::Read),
-                    idempotency_key: None,
-                    envelope_maximum: None,
-                    signed_result: None,
-                },
-            )]
-            .into(),
-        }],
-    });
-    let authorization = Arc::new(wamn_authentication::authorization::Authorization::new(
-        Arc::clone(&pools),
-    ));
-    let facts = Arc::clone(&authorization).facts(Arc::clone(&app))?;
-    let scopes = Arc::new(InvocationScopes::default());
-    let context = Arc::new(ReleaseContext::new(Arc::clone(&app), Arc::clone(&facts))?);
+    let app = &context.release;
+    let facts = &context.connections;
     let storage = Arc::new(wamn_blobstore::client::ObjectStorage::default());
     let files = FileRoutes::new(Arc::clone(&context), pools, Arc::clone(&storage));
-    scopes.update::<Scope, _>("scope", |scope| {
-        scope.context = Some(context);
-        scope.invocation = Some(ConnectionInvocation::for_operation(&app, &operation).unwrap());
-    });
-    let mut http = ConnectionHttp::new(scopes, Arc::new(NoContent), &CONNECTION_HOST_POLICY);
-    http.component = Some("probe".into());
-    http.apps.write().unwrap().insert(
-        "probe".into(),
-        AppBinding {
-            workload: "fixture".into(),
-            app: Arc::clone(&app),
-        },
-    );
     let request = || Request {
         requirement: "web".into(),
         method: "GET".into(),
@@ -185,7 +204,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
     let file_binding = "files".parse()?;
     assert_eq!(http.send("scope", request()).await?.status, 204);
     assert!(
-        crate::integrations::begin_fixture(&facts, modbus_id)
+        crate::integrations::begin_fixture(facts, modbus_id)
             .await?
             .is_ok()
     );
@@ -205,7 +224,7 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
         Err(ConnectionError::Unbound)
     ));
     assert!(
-        crate::integrations::begin_fixture(&facts, modbus_id)
+        crate::integrations::begin_fixture(facts, modbus_id)
             .await?
             .is_err()
     );
@@ -227,5 +246,150 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
         })
     ));
 
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn bound_http_logs_the_application_and_payload_without_the_api_key() -> anyhow::Result<()> {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper_util::rt::TokioIo;
+    use wamn_connection::connection_credentials::credential_context;
+
+    const STATUS: u16 = 422;
+    const REQUEST: &str = "submit";
+    const RESPONSE: &str = "invalid input";
+    const HEADER: &str = "x-provider-key";
+
+    let database = wamn_test_infrastructure::database::project().await?;
+    // Select the default route's interface because local targets refuse loopback.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect("192.0.2.1:9")?;
+    let listener = tokio::net::TcpListener::bind((socket.local_addr()?.ip(), 0)).await?;
+    let address = listener.local_addr()?;
+
+    let key = Uuid::new_v4().to_string();
+    let credential = Uuid::new_v4();
+    let envelope = wamn_key::from_secret(&[7; 32])?;
+    let encrypted = envelope
+        .encrypt(
+            &serde_json::to_vec(&json!({"key": key}))?,
+            &credential_context(credential),
+        )
+        .await?;
+    let mut project = database.admin().await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO platform.connection(name,integration_type,auth_type,target_id,active_generation,service_principal_id,log_payload)
+         VALUES ('web','http','api_key',uuidv7(),1,uuidv7(),true) RETURNING id",
+    )
+    .fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO platform.credential(id,connection_id) VALUES ($1,$2)")
+        .bind(credential)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO platform.credential_value(credential_id,ciphertext,nonce,wrapped_key,key_id)
+         VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(credential)
+    .bind(encrypted.ciphertext)
+    .bind(encrypted.nonce)
+    .bind(encrypted.wrapped_key)
+    .bind(encrypted.key_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO platform.connection_generation(connection_id,generation,parameters,credential_id)
+         VALUES ($1,1,$2,$3)",
+    )
+    .bind(id)
+    .bind(json!({
+        "primary-authority": format!("http://{address}/"),
+        "tls-verification": "disabled",
+        "auth": {"in": "header", "name": HEADER},
+    }))
+    .bind(credential).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let mut web = binding("web", "wamn:connection/http", "http", id)?;
+    web.target_type = "local".into();
+    let (http, context) = bound_http(
+        Authorization::new(project_pools(&database)?)
+            .with_oauth_encryption(Some(Arc::new(envelope))),
+        vec![web],
+        Arc::new(wamn_http::transport::HttpTransport::new()?),
+    )?;
+    let server = async {
+        let (tcp, _) = listener.accept().await?;
+        let service =
+            hyper::service::service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
+                assert!(
+                    request
+                        .headers()
+                        .get(HEADER)
+                        .is_some_and(|value| value == key.as_str())
+                );
+                request.into_body().collect().await?;
+                Ok::<_, anyhow::Error>(
+                    hyper::Response::builder()
+                        .status(STATUS)
+                        .body(Full::new(bytes::Bytes::from_static(RESPONSE.as_bytes())))?,
+                )
+            });
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(tcp), service)
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let request = Request {
+        requirement: "web".into(),
+        method: "POST".into(),
+        path_and_query: "/notify".into(),
+        headers: Vec::new(),
+        body: Some(REQUEST.as_bytes().to_vec()),
+        idempotency_key: None,
+    };
+    let (tx, lines) = std::sync::mpsc::channel();
+    let layer = wamn_log_event::JsonLayer {
+        service: "host",
+        writer: move |line: &[u8]| tx.send(line.to_vec()).unwrap(),
+    };
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    let call = async { Ok::<_, anyhow::Error>(http.send("scope", request).await?) };
+    let (response, ()) = tokio::try_join!(call, server)?;
+    drop(subscriber);
+    assert_eq!(response.status, STATUS);
+
+    let mut events = Vec::new();
+    for line in lines.try_iter() {
+        assert!(!std::str::from_utf8(&line)?.contains(&key));
+        let event: Value = serde_json::from_slice(&line)?;
+        if event["message"] == "connection call" {
+            events.push(event);
+        }
+    }
+    let [event] = events.as_slice() else {
+        anyhow::bail!("expected one connection call event, got {}", events.len());
+    };
+    let app = &context.release;
+    assert_eq!(event["audience"], "application");
+    assert_eq!(event["org"], app.org.as_str());
+    assert_eq!(event["env"], app.env.as_str());
+    assert_eq!(event["project"], app.project.as_str());
+    assert_eq!(event["app"], app.app.as_str());
+    assert_eq!(event["connection_id"], id.to_string());
+    assert_eq!(event["severity"], "warn");
+    let fields: Value = serde_json::from_str(event["fields_json"].as_str().unwrap())?;
+    assert_eq!(fields["status"], STATUS);
+    assert_eq!(event["request_body"], REQUEST);
+    assert_eq!(event["response_body"], RESPONSE);
+    assert_eq!(fields["request_body_disposition"], "present");
+    assert_eq!(fields["response_body_disposition"], "present");
+    assert_eq!(fields["request_body_size"], REQUEST.len());
+    assert_eq!(fields["response_body_size"], RESPONSE.len());
     Ok(())
 }

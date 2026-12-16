@@ -49,6 +49,9 @@ wamn-role.workspace = true
 wash-runtime = { workspace = true, features = ["wasm_component_model_implements"] }
 
 [dev-dependencies]
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+wamn-key.workspace = true
 wat = "=1.254.2"
 tracing-subscriber.workspace = true
 wamn-test-infrastructure.workspace = true
