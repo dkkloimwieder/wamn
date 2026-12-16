@@ -377,7 +377,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let layer = JsonLayer {
             service: "test",
-            writer: move |line: &[u8]| {
+            writer: move |ref line: Vec<u8>| {
                 tx.send(serde_json::from_slice::<Value>(line).unwrap())
                     .unwrap()
             },

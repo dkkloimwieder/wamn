@@ -10,9 +10,12 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    wamn_observability::initialize("wamn-web", tracing::Level::INFO, false)?;
     let cli = Cli::parse();
-    let result = wamn_web::serve(&cli.settings).await;
+    let result = async {
+        wamn_observability::initialize("wamn-web", tracing::Level::INFO, false)?;
+        wamn_web::serve(&cli.settings).await
+    }
+    .await;
     wamn_observability::flush().await;
     result
 }

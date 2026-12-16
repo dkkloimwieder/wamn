@@ -94,8 +94,12 @@ impl ProvisionEnv {
 async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    wamn_observability::initialize("wamn-control", tracing::Level::INFO, false)?;
-    let result = run(Cli::parse().command).await;
+    let cli = Cli::parse();
+    let result = async {
+        wamn_observability::initialize("wamn-control", tracing::Level::INFO, false)?;
+        run(cli.command).await
+    }
+    .await;
     wamn_observability::flush().await;
     result
 }

@@ -65,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         .build()?;
     let result = runtime.block_on(async_main(cli));
     runtime.shutdown_timeout(wamn_engine::lifecycle::RUNTIME_SHUTDOWN_BUDGET);
+    wamn_observability::flush_logs();
     result
 }
 

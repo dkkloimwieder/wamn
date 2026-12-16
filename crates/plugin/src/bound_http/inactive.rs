@@ -358,7 +358,7 @@ async fn bound_http_logs_the_application_and_payload_without_the_api_key() -> an
     let (tx, lines) = std::sync::mpsc::channel();
     let layer = wamn_log_event::JsonLayer {
         service: "host",
-        writer: move |line: &[u8]| tx.send(line.to_vec()).unwrap(),
+        writer: move |line: Vec<u8>| tx.send(line).unwrap(),
     };
     let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
     let call = async { Ok::<_, anyhow::Error>(http.send("scope", request).await?) };
