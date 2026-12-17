@@ -5,6 +5,7 @@
 //! status of the running edge. Without `--config`, `WAMN_EDGE_CONFIG` names the file.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 use tokio::signal::unix::{SignalKind, signal};
@@ -17,7 +18,7 @@ use wamn_edge::{
 };
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     // The edge logs at info level when RUST_LOG is unset.
     tracing_subscriber::registry()
         .with(
@@ -30,7 +31,13 @@ async fn main() -> anyhow::Result<()> {
             wamn_log_event::SERVICE_QUEUE_BYTES,
         ))
         .init();
-    let result = run().await;
+    let result = match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    };
     let _ =
         tokio::task::spawn_blocking(|| wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET)).await;
     result

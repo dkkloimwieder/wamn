@@ -117,10 +117,7 @@ impl Progress {
 
     fn run(&self, service: &str, lines: mpsc::Receiver<Vec<u8>>, mut writer: impl Write) {
         for line in lines {
-            if !write_line(&mut writer, &line) {
-                self.fail();
-                return;
-            }
+            let _ = writer.write_all(&line);
             let capacity = line.capacity();
             drop(line);
             let dropped = {
@@ -133,10 +130,7 @@ impl Progress {
                 let mut report = envelope(service, Severity::Warn.as_str());
                 report["message"] = json!("log events dropped");
                 report["fields_json"] = Value::String(json!({"dropped": dropped}).to_string());
-                if !write_line(&mut writer, &encode(&report)) {
-                    self.fail();
-                    return;
-                }
+                let _ = writer.write_all(&encode(&report));
                 self.state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -145,17 +139,6 @@ impl Progress {
             self.changed.notify_all();
         }
     }
-}
-
-// Unlike write_all, stop even on repeated interruptions.
-fn write_line(writer: &mut impl Write, mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        match writer.write(bytes) {
-            Ok(0) | Err(_) => return false,
-            Ok(n) => bytes = &bytes[n..],
-        }
-    }
-    true
 }
 
 #[cfg(test)]

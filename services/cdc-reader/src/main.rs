@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,10 +61,16 @@ fn default_log_filter() -> tracing_subscriber::EnvFilter {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing();
-    let result = run(cli).await;
+    let result = match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    };
     let _ =
         tokio::task::spawn_blocking(|| wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET)).await;
     result

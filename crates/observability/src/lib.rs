@@ -16,6 +16,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{Layer as _, Registry};
 use wamn_log_event::CONNECTION_TARGET;
+pub use wamn_log_event::FLUSH_BUDGET as LOG_FLUSH_BUDGET;
 use wash_runtime::observability::{install_providers, log_configuration};
 
 /// Flush pending telemetry while the runtime can still send it.
@@ -29,7 +30,7 @@ pub async fn flush() {
 
 /// Drain service logs after telemetry and runtime shutdown.
 pub fn flush_logs() {
-    wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET);
+    wamn_log_event::flush(LOG_FLUSH_BUDGET);
 }
 
 /// Install the process subscriber and configure OTLP export.

@@ -113,17 +113,45 @@ fn an_oversized_line_leaves_a_report_pending() {
 }
 
 #[test]
-fn failed_writer_releases_shutdown() {
+fn write_error_loses_only_one_line() {
     let (queue, writes, resume) = paused(2);
     queue.send(vec![1]);
     assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [1]);
     queue.send(vec![2]);
+    resume.send(Ok(())).unwrap();
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [2]);
     resume.send(Err(io::ErrorKind::BrokenPipe.into())).unwrap();
-    assert!(!queue.flush(FLUSH_BUDGET));
     queue.send(vec![3]);
-    assert!(
-        writes
-            .recv_timeout(FLUSH_BUDGET)
-            .is_err_and(|error| error == mpsc::RecvTimeoutError::Disconnected)
-    );
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [3]);
+    resume.send(Ok(())).unwrap();
+    assert!(queue.flush(WATCHDOG));
+    assert_eq!(writes.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn interrupted_write_retries_the_whole_line_once() {
+    let (queue, writes, resume) = paused(3);
+    queue.send(b"ab\n".to_vec());
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), b"ab\n");
+    resume.send(Err(io::ErrorKind::Interrupted.into())).unwrap();
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), b"ab\n");
+    resume.send(Ok(())).unwrap();
+    assert!(queue.flush(WATCHDOG));
+    assert_eq!(writes.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn flush_times_out_while_a_write_is_stalled() {
+    let (queue, writes, resume) = paused(1);
+    queue.send(vec![1]);
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [1]);
+    let (finished, result) = channel();
+    std::thread::spawn(move || {
+        let flushed = queue.flush(Duration::from_millis(100));
+        finished.send((queue, flushed)).unwrap();
+    });
+    let (queue, flushed) = result.recv_timeout(WATCHDOG).unwrap();
+    assert!(!flushed);
+    resume.send(Ok(())).unwrap();
+    assert!(queue.flush(WATCHDOG));
 }

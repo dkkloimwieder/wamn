@@ -817,7 +817,7 @@ mod tests {
                 workload_drain: &drain,
                 pools: &pools,
                 delay,
-                budget: shutdown_budget(17, delay).unwrap(),
+                budget: shutdown_budget(18, delay).unwrap(),
             },
         )
         .await
@@ -838,7 +838,7 @@ mod tests {
         let drain = WorkloadDrain::default();
         let pools = test_pools();
         let delay = Duration::from_secs(5);
-        let budget = shutdown_budget(17, delay).unwrap();
+        let budget = shutdown_budget(18, delay).unwrap();
         drain.start_for_test("app");
         let mut operator = drain.stop_action("app").unwrap();
         let mut unbind = std::pin::pin!(operator.stop(
