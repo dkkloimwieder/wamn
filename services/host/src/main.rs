@@ -5,6 +5,7 @@
 //! remain separate services.
 //!
 
+use std::process::ExitCode;
 use std::str::FromStr as _;
 
 use clap::{Parser, Subcommand};
@@ -31,7 +32,7 @@ enum Command {
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     wash_runtime::init_crypto();
 
     let cli = Cli::parse();
@@ -59,16 +60,27 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .event_interval(1)
         .enable_all()
-        .build()?;
-    let result = runtime.block_on(async_main(cli));
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("{error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async_main(cli)).unwrap_or_else(|error| {
+        eprintln!("{error:#}");
+        ExitCode::FAILURE
+    });
     runtime.shutdown_timeout(wamn_engine::lifecycle::RUNTIME_SHUTDOWN_BUDGET);
+    wamn_observability::flush_logs();
     result
 }
 
-async fn async_main(cli: Cli) -> anyhow::Result<()> {
+async fn async_main(cli: Cli) -> anyhow::Result<ExitCode> {
     let level = tracing::Level::from_str(&cli.log_level)
         .map_err(|_| anyhow::anyhow!("invalid log level: {}", cli.log_level))?;
     // OTel exporters activate when OTEL_* env vars are present.
@@ -78,5 +90,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Command::Host(args) => Box::pin(host::run(*args)).await,
     };
 
-    wamn_engine::lifecycle::finish(result).await
+    Ok(match wamn_engine::lifecycle::finish(result).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    })
 }

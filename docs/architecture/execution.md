@@ -546,6 +546,23 @@ Native services and the cluster and edge hosts write one JSON line per event to 
 `wamn-observability` uses it. The CDC reader and the edge use it directly.
 Native Rust code uses `tracing`. Trace sampling does not suppress logs.
 
+The calling thread encodes each event as JSON.
+It then gives the finished line to one writer thread for each process, which writes it to stderr.
+The caller never waits for stderr or for queue space.
+The queue holds at most 64 MiB in `wamn-host` and 8 MiB in every other service.
+Each line counts with its allocated size until its write ends.
+If a line does not fit, the logger drops it and counts it.
+After the next successful event write, the writer thread reports the drop count.
+The report is a `warn` event with the message `log events dropped` and `fields_json` `{"dropped": N}`.
+The writer keeps the count until it writes the full report.
+If the report write fails, the writer adds any new drops and tries again after the next successful event write.
+The writer thread retries an interrupted write.
+On any other write error, the writer thread loses only that line and continues with the next line. The lost line does not count as dropped.
+A failed write can leave part of the line on stderr, so the next line can be unreadable too.
+If the writer thread cannot start or stops, the logger drops later lines, and the call continues.
+At exit each service waits at most 1 second for the queue to empty.
+If a shutdown takes longer, the process can lose events that are still in the queue.
+
 Each event carries `schema_version` (1), `event_id` (UUIDv7), `time` (UTC), `service`, `severity`, `message`, `origin` and `audience`.
 Severity ranges from `trace` through `debug`, `info`, `warn` and `error` to `critical`.
 
@@ -1476,7 +1493,7 @@ If a kept connection closes, the edge retries a request only if Hyper still hold
 Queue shutdown bounds its current turn and auxiliary cleanup.
 A turn beyond the budget retains the existing durable lease for recovery.
 The host sets one deadline for the drain delay, ingress shutdown, and native cleanup.
-The budget is `drain_bound_seconds` minus four seconds. The drain bound must be at least the drain delay plus 12 seconds.
+The budget is `drain_bound_seconds` minus five seconds. The drain bound must be at least the drain delay plus 13 seconds.
 An aborted call loses its invocation authority, and native teardown releases its store.
 After the lease expires, recovery takes a new lease generation. The old generation cannot complete the run.
 The run store refuses a transition of the old generation with `lease-lost`.

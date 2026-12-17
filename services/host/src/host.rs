@@ -840,6 +840,7 @@ fn shutdown_budget(drain_bound_seconds: u64, delay: Duration) -> anyhow::Result<
     );
     let exit_reserve = PROBE_CLEANUP_BUDGET
         + wash_runtime::observability::FLUSH_BUDGET
+        + wamn_observability::LOG_FLUSH_BUDGET
         + wamn_engine::lifecycle::RUNTIME_SHUTDOWN_BUDGET;
     // Allow four seconds for ingress and two seconds each for workloads and native cleanup.
     let minimum = delay.saturating_add(exit_reserve + MIN_INGRESS_DRAIN * 2);
@@ -1037,9 +1038,9 @@ mod tests {
         let pools = test_pools();
         let started = Instant::now();
         let delay = Duration::from_secs(5);
-        assert!(shutdown_budget(17, Duration::from_secs(4)).is_err());
-        assert!(shutdown_budget(16, delay).is_err());
-        let budget = shutdown_budget(17, delay).unwrap();
+        assert!(shutdown_budget(18, Duration::from_secs(4)).is_err());
+        assert!(shutdown_budget(17, delay).is_err());
+        let budget = shutdown_budget(18, delay).unwrap();
         let mut shutdown = std::pin::pin!(stop_combined_after(
             async { Ok(()) },
             std::future::pending(),
@@ -1116,7 +1117,7 @@ mod tests {
         let probes = ProbeState::default();
         let pools = test_pools();
         let delay = Duration::from_secs(5);
-        let budget = shutdown_budget(17, delay).unwrap();
+        let budget = shutdown_budget(18, delay).unwrap();
         let mut shutdown = std::pin::pin!(stop_combined_after(
             async { Ok(()) },
             std::future::pending(),
@@ -1226,7 +1227,7 @@ mod tests {
                 workload_drain: &workload_drain,
                 pools: &pools,
                 delay,
-                budget: shutdown_budget(17, delay).unwrap(),
+                budget: shutdown_budget(18, delay).unwrap(),
             },
         ));
         assert!(futures_util::poll!(&mut shutdown).is_pending());

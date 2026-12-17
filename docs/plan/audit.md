@@ -222,7 +222,7 @@ Each step has its own deadline inside the drain bound.
 | PC-01 | The host still waits for operator stops (step 5). With `hostNamespaces` empty a stop may never come. The step then times out and the host exits with an error. HTTP is already closed, so traffic is not affected. | `commands.rs::WorkloadDrain::wait_for_operator_stops` (F) | Low | Delete the wait. Ruled 2026-12-04. Not built. |
 | PC-02 | The application is a `WorkloadDaemonSet` with one instance on each host; `host_pods` defaults to 1. A sole host has no alternative during failure or replacement. Graceful shutdown serves/drains requests within its bound; it does not invariably cut them. | `deploy/charts/app/templates/workloads.yaml`, `services/host/src/host.rs`, env schema (F) | High availability risk with one host | Decision 1; rollout interruption remains unmeasured. |
 | PC-04 | Done on main. The commit and rollback batches end the transaction and reset the session with no transaction id test. An early guest `COMMIT` on a write is still refused: the commit batch calls `platform.require_caller()`, and the caller settings end with the transaction. | `operation_sql/identity.rs::finish_guest_transaction`, `operation_sql/write_log.rs`, `deploy/sql/project/0002_write_log_functions.sql` (F) | None | None. Built. |
-| AC-02 | A `drain_bound_seconds` of 1 to 16 passes the schema, the Rust check and the SQL check, then fails the env chart render during apply. The chart needs the drain delay plus 12. | `crates/env/env.schema.json`, `crates/env/src/env/document/plan.rs::require_settings`, `deploy/charts/env/templates/host.yaml` (F) | Low | None. Known issue, ruled 2026-12-10: no minimum is added. The chart refuses the value during apply with a clear message. |
+| AC-02 | A `drain_bound_seconds` of 1 to 17 passes the schema, the Rust check and the SQL check, then fails the env chart render during apply. The chart needs the drain delay plus 13. | `crates/env/env.schema.json`, `crates/env/src/env/document/plan.rs::require_settings`, `deploy/charts/env/templates/host.yaml` (F) | Low | None. Known issue, ruled 2026-12-10: no minimum is added. The chart refuses the value during apply with a clear message. |
 | K8s-Prod | The system database chart configures one instance and no backup. Permanent database/storage loss has no configured recovery backup in this deployment; a pod restart alone is not such a loss. Independent live/manual backups were not inspected. | `deploy/charts/infrastructure/templates/system-database.yaml`, project-only backup configuration (F) | High | System backup and recovery qualification. Wanted since 2026-11-20. Not built in the chart. |
 | NEW-1 | Mostly fixed on main. What remains: connects are refused from the end of the drain delay (5 s by default) until the stopped host's address is removed, about 30 s later (I; the operator's side is NV). | `host.rs::stop_combined_after`, `deploy/charts/env/values.yaml` (F) | Medium with two hosts | Decision 1's cluster test. |
 | V-1 | Bounded on main. A client that holds a connection delays the later steps until the HTTP deadline, and the host then exits with an error. | `host.rs::drain_ingress` (F) | Low | None. |
@@ -760,7 +760,7 @@ Keep the increment convention explicit. With the current boundary, a source even
 
 | Item | Ruling | State |
 | --- | --- | --- |
-| Slice 1 AC-02 | `drain_bound_seconds` has a minimum of 10 in the schema, the Rust check and the SQL check. | Withdrawn 2026-12-10. No minimum is added in the schema, the Rust check or the SQL check. Known issue: a value under 17 is refused by the env chart during apply, with a clear message. |
+| Slice 1 AC-02 | `drain_bound_seconds` has a minimum of 10 in the schema, the Rust check and the SQL check. | Withdrawn 2026-12-10. No minimum is added in the schema, the Rust check or the SQL check. Known issue: a value under 18 is refused by the env chart during apply, with a clear message. |
 | Slice 3 AC-03 | `current_role()` is the caller's active role on an HTTP call, as in a workflow. It must never be NULL for a signed-in caller. | Not built. Platform logins also bind an empty role today. |
 | Slice 4 CI-01 | Remove the second row lock on a healthy OAuth token read, retaining a nonlocking active-generation check after decryption. The first lock in `prepare_refresh` and leased-refresh fencing stay. | Not built. Performance impact is unmeasured; preserve generation freshness rather than blindly deleting the recheck. |
 | Slice 5 EF-09 | The S3 region and addressing style are connection parameters. The default style stays path-style. | Not built. The kind object store uses the same client. |
@@ -875,7 +875,7 @@ Status, 2026-12-15: not built. Both users of `wamn_integration`, `netsuite` and 
 
 Part 1 is built. See [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for the connection settings and event contract.
 A host service test covers the outbound event. The check in a deployed host pod remains open under `wamn-6n1sb`.
-The common logger writes each event to stderr with a blocking write before the call returns, and a line with bodies can be many megabytes. Plan 8.1 asks for asynchronous, best-effort diagnostics. Options before production are open under `wamn-59356`.
+The common logger encodes each event on the calling thread, and one writer thread for each process writes it to stderr. The queue holds at most 64 MiB in `wamn-host` and 8 MiB in other services. A line that does not fit is dropped, counted and reported in a `log events dropped` event. At exit a service waits at most 1 second, so a longer shutdown can lose queued events. See [diagnostic logging](../architecture/execution.md#diagnostic-logging).
 The host already [checks inbound signatures](../../crates/authentication/src/route_authentication.rs).
 Diagnostics for signed inbound routes and blobstore calls remain unbuilt.
 
@@ -1248,7 +1248,7 @@ Section 27 records the capture rulings as well as the no-ordering ruling. Implem
 
 **Known issue, no work**
 
-- Slice 1 AC-02: a `drain_bound_seconds` under 17 passes the schema and is refused by the env chart during apply. Ruled 2026-12-10: not everything is constrained in the schema.
+- Slice 1 AC-02: a `drain_bound_seconds` under 18 passes the schema and is refused by the env chart during apply. Ruled 2026-12-10: not everything is constrained in the schema.
 
 ## No evidence found
 

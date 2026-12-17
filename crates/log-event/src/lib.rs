@@ -417,30 +417,35 @@ pub struct JsonLayer<W> {
     pub writer: W,
 }
 
-/// Write one JSON line per event. A failed diagnostic must not stop the service.
-pub fn stderr(service: &'static str) -> JsonLayer<impl Fn(&[u8])> {
-    use std::io::Write as _;
-    JsonLayer {
-        service,
-        writer: |line: &[u8]| {
-            let _ = std::io::stderr().write_all(line);
-        },
-    }
+mod writer;
+pub use writer::{FLUSH_BUDGET, HOST_QUEUE_BYTES, SERVICE_QUEUE_BYTES, flush, stderr};
+
+fn envelope(service: &str, severity: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "event_id": Uuid::now_v7().to_string(),
+        "time": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+        "severity": severity,
+        "audience": "platform", "origin": "native", "message": "",
+        "service": service,
+    })
 }
 
-impl<S: Subscriber, W: Fn(&[u8]) + Send + Sync + 'static> Layer<S> for JsonLayer<W> {
+fn encode(line: &Value) -> Vec<u8> {
+    let mut bytes = line.to_string().into_bytes();
+    bytes.push(b'\n');
+    bytes
+}
+
+impl<S: Subscriber, W: Fn(Vec<u8>) + Send + Sync + 'static> Layer<S> for JsonLayer<W> {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let mut record = Record {
             trusted: event.metadata().module_path() == Some(module_path!())
                 && matches!(event.metadata().target(), TARGET | CONNECTION_TARGET),
-            envelope: json!({
-                "schema_version": 1,
-                "event_id": Uuid::now_v7().to_string(),
-                "time": Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
-                "severity": event.metadata().level().as_str().to_ascii_lowercase(),
-                "audience": "platform", "origin": "native", "message": "",
-                "service": self.service,
-            }),
+            envelope: envelope(
+                self.service,
+                &event.metadata().level().as_str().to_ascii_lowercase(),
+            ),
             fields: Fields::default(),
             truncated: Vec::new(),
         };
@@ -463,10 +468,9 @@ impl<S: Subscriber, W: Fn(&[u8]) + Send + Sync + 'static> Layer<S> for JsonLayer
                 line["span_id"] = json!(ids.span_id().to_string());
             }
         });
-        let mut line = line.to_string();
-        line.push('\n');
+        let line = encode(&line);
         if line.len() < 16 * 1024 * 1024 {
-            (self.writer)(line.as_bytes());
+            (self.writer)(line);
         }
     }
 }
@@ -485,7 +489,7 @@ mod tests {
         let sink = Arc::clone(&output);
         let layer = JsonLayer {
             service: "test",
-            writer: move |line: &[u8]| {
+            writer: move |ref line: Vec<u8>| {
                 let mut bytes = sink.lock().unwrap();
                 assert!(bytes.is_empty());
                 bytes.extend_from_slice(line);

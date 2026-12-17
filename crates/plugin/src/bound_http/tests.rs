@@ -24,7 +24,7 @@ pub(super) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Va
     let (tx, rx) = mpsc::channel();
     let layer = JsonLayer {
         service: "test",
-        writer: move |line: &[u8]| tx.send(serde_json::from_slice(line).unwrap()).unwrap(),
+        writer: move |ref line: Vec<u8>| tx.send(serde_json::from_slice(line).unwrap()).unwrap(),
     }
     .with_filter(filter_fn(|metadata| {
         metadata.target() == wamn_log_event::CONNECTION_TARGET

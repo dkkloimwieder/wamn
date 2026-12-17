@@ -34,7 +34,7 @@ fn capture() -> (tracing::subscriber::DefaultGuard, Receiver<Value>) {
     let (tx, rx) = channel();
     let layer = JsonLayer {
         service: "test",
-        writer: move |line: &[u8]| {
+        writer: move |ref line: Vec<u8>| {
             let event: Value = serde_json::from_slice(line).unwrap();
             if matches!(event["origin"].as_str(), Some("stdout" | "stderr")) {
                 tx.send(event).unwrap();

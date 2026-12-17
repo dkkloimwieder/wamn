@@ -14,17 +14,18 @@ fn main() -> ExitCode {
         .build()
         .expect("identity runtime initialization failed");
     runtime.block_on(async {
-        if let Err(error) =
+        let result = if let Err(error) =
             wamn_observability::initialize("wamn-identity", tracing::Level::INFO, false)
         {
             eprintln!("{error:#}");
-            return ExitCode::FAILURE;
-        }
-        let result = match run(cli).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                tracing::error!("{error}");
-                ExitCode::FAILURE
+            ExitCode::FAILURE
+        } else {
+            match run(cli).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    tracing::error!("{error}");
+                    ExitCode::FAILURE
+                }
             }
         };
         wamn_observability::flush().await;

@@ -16,6 +16,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{Layer as _, Registry};
 use wamn_log_event::CONNECTION_TARGET;
+pub use wamn_log_event::FLUSH_BUDGET as LOG_FLUSH_BUDGET;
 use wash_runtime::observability::{install_providers, log_configuration};
 
 /// Flush pending telemetry while the runtime can still send it.
@@ -24,6 +25,12 @@ pub async fn flush() {
     if !flush_within(FLUSH_BUDGET).await {
         tracing::warn!("OTLP export did not finish before shutdown");
     }
+    let _ = tokio::task::spawn_blocking(flush_logs).await;
+}
+
+/// Drain service logs after telemetry and runtime shutdown.
+pub fn flush_logs() {
+    wamn_log_event::flush(LOG_FLUSH_BUDGET);
 }
 
 /// Install the process subscriber and configure OTLP export.
@@ -40,7 +47,12 @@ pub fn initialize(service: &'static str, level: Level, host_console: bool) -> an
     }
     // The call owner has already applied the connection's live log level.
     fmt_filter = fmt_filter.add_directive(format!("{CONNECTION_TARGET}=trace").parse()?);
-    let fmt_layer = wamn_log_event::stderr(service).with_filter(fmt_filter);
+    let queue_bytes = if host_console {
+        wamn_log_event::HOST_QUEUE_BYTES
+    } else {
+        wamn_log_event::SERVICE_QUEUE_BYTES
+    };
+    let fmt_layer = wamn_log_event::stderr(service, queue_bytes).with_filter(fmt_filter);
 
     // Telemetry that cannot be set up is worth a warning, not an exit.
     let providers = match install_providers() {
@@ -223,7 +235,7 @@ mod tests {
             let seen = Arc::clone(seen);
             JsonLayer {
                 service: "test",
-                writer: move |_: &[u8]| seen.store(true, Ordering::Relaxed),
+                writer: move |_: Vec<u8>| seen.store(true, Ordering::Relaxed),
             }
         };
         let subscriber = Registry::default()

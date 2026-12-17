@@ -121,16 +121,16 @@ fn fractional_drain_delay_rounds_the_minimum_bound_up() -> anyhow::Result<()> {
         HostCapacity::default(),
     )?;
     render["values"]["runtime-operator"]["runtime"]["drainDelaySeconds"] = json!(5.5);
-    render["values"]["drainBoundSeconds"] = json!(17);
+    render["values"]["drainBoundSeconds"] = json!(18);
     assert!(template(&render, &[]).is_err());
 
-    render["values"]["drainBoundSeconds"] = json!(18);
+    render["values"]["drainBoundSeconds"] = json!(19);
     let objects = template(&render, &[])?;
     let pod = &objects
         .iter()
         .find(|object| object["kind"] == "Deployment")
         .context("rendered host Deployment")?["spec"]["template"]["spec"];
-    assert_eq!(pod["terminationGracePeriodSeconds"], 18);
+    assert_eq!(pod["terminationGracePeriodSeconds"], 19);
     assert!(
         pod["containers"]
             .as_array()

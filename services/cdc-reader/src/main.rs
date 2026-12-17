@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,7 +47,10 @@ fn init_tracing() {
         .unwrap_or_else(|_| default_log_filter());
     tracing_subscriber::registry()
         .with(filter)
-        .with(wamn_log_event::stderr("wamn-cdc-reader"))
+        .with(wamn_log_event::stderr(
+            "wamn-cdc-reader",
+            wamn_log_event::SERVICE_QUEUE_BYTES,
+        ))
         .init();
 }
 
@@ -57,9 +61,22 @@ fn default_log_filter() -> tracing_subscriber::EnvFilter {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing();
+    let result = match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    };
+    let _ =
+        tokio::task::spawn_blocking(|| wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET)).await;
+    result
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // As wash_runtime::init_crypto does for the host. An earlier install
     // leaves its provider in place.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -190,6 +207,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             super::init_tracing();
             tracing::info!("the failed log write must not panic");
+            wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET);
             return;
         }
 

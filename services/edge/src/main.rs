@@ -5,6 +5,7 @@
 //! status of the running edge. Without `--config`, `WAMN_EDGE_CONFIG` names the file.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 use tokio::signal::unix::{SignalKind, signal};
@@ -17,7 +18,7 @@ use wamn_edge::{
 };
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     // The edge logs at info level when RUST_LOG is unset.
     tracing_subscriber::registry()
         .with(
@@ -25,8 +26,24 @@ async fn main() -> anyhow::Result<()> {
                 .with_default_directive(LevelFilter::INFO.into())
                 .from_env_lossy(),
         )
-        .with(wamn_log_event::stderr("wamn-edge"))
+        .with(wamn_log_event::stderr(
+            "wamn-edge",
+            wamn_log_event::SERVICE_QUEUE_BYTES,
+        ))
         .init();
+    let result = match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    };
+    let _ =
+        tokio::task::spawn_blocking(|| wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET)).await;
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || format!("usage: wamn-edge [--config <path>] [status]\n{REFUSALS_USAGE}");
     let path = if args.first().map(String::as_str) == Some("--config") {

@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 use std::path::Path;
+use std::process::ExitCode;
 use tracing::Instrument as _;
 
 use wamn_control::{Configuration, SETTINGS_FILE};
@@ -91,11 +92,24 @@ impl ProvisionEnv {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    wamn_observability::initialize("wamn-control", tracing::Level::INFO, false)?;
-    let result = run(Cli::parse().command).await;
+    let cli = Cli::parse();
+    let result = if let Err(error) =
+        wamn_observability::initialize("wamn-control", tracing::Level::INFO, false)
+    {
+        eprintln!("{error:#}");
+        ExitCode::FAILURE
+    } else {
+        match run(cli.command).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                tracing::error!("{error:#}");
+                ExitCode::FAILURE
+            }
+        }
+    };
     wamn_observability::flush().await;
     result
 }
