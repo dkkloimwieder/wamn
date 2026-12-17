@@ -117,24 +117,29 @@ impl Progress {
 
     fn run(&self, service: &str, lines: mpsc::Receiver<Vec<u8>>, mut writer: impl Write) {
         for line in lines {
-            let _ = writer.write_all(&line);
+            let written = writer.write_all(&line).is_ok();
             let capacity = line.capacity();
             drop(line);
             let dropped = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.retained -= capacity;
-                state.reporting = state.dropped != 0;
-                std::mem::take(&mut state.dropped)
+                if written && state.dropped != 0 {
+                    state.reporting = true;
+                    std::mem::take(&mut state.dropped)
+                } else {
+                    0
+                }
             };
             if dropped != 0 {
                 let mut report = envelope(service, Severity::Warn.as_str());
                 report["message"] = json!("log events dropped");
                 report["fields_json"] = Value::String(json!({"dropped": dropped}).to_string());
-                let _ = writer.write_all(&encode(&report));
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reporting = false;
+                let result = writer.write_all(&encode(&report));
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if result.is_err() {
+                    state.dropped += dropped;
+                }
+                state.reporting = false;
             }
             self.changed.notify_all();
         }

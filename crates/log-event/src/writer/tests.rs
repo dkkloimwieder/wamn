@@ -89,6 +89,41 @@ fn drops_during_a_report_follow_the_next_line() {
 }
 
 #[test]
+fn failed_line_defers_the_drop_report() {
+    let (queue, writes, resume) = paused(2);
+    queue.send(vec![1]);
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [1]);
+    queue.send(vec![2]);
+    queue.send(vec![3]);
+    queue.send(vec![4]);
+    resume.send(Err(io::ErrorKind::BrokenPipe.into())).unwrap();
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [2]);
+    resume.send(Ok(())).unwrap();
+    assert_report(&writes.recv_timeout(WATCHDOG).unwrap(), 2);
+    resume.send(Ok(())).unwrap();
+    assert!(queue.flush(WATCHDOG));
+}
+
+#[test]
+fn failed_report_preserves_old_and_new_drops() {
+    let (queue, writes, resume) = paused(1);
+    queue.send(vec![1]);
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [1]);
+    queue.send(vec![2]);
+    resume.send(Ok(())).unwrap();
+    assert_report(&writes.recv_timeout(WATCHDOG).unwrap(), 1);
+    queue.send(vec![3]);
+    queue.send(vec![4]);
+    queue.send(vec![5]);
+    resume.send(Err(io::ErrorKind::BrokenPipe.into())).unwrap();
+    assert_eq!(writes.recv_timeout(WATCHDOG).unwrap(), [3]);
+    resume.send(Ok(())).unwrap();
+    assert_report(&writes.recv_timeout(WATCHDOG).unwrap(), 3);
+    resume.send(Ok(())).unwrap();
+    assert!(queue.flush(WATCHDOG));
+}
+
+#[test]
 fn flush_includes_the_last_write() {
     let (queue, writes, resume) = paused(1);
     assert!(queue.flush(Duration::ZERO));

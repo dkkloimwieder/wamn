@@ -552,9 +552,13 @@ The caller never waits for stderr or for queue space.
 The queue holds at most 64 MiB in `wamn-host` and 8 MiB in every other service.
 Each line counts with its allocated size until its write ends.
 If a line does not fit, the logger drops it and counts it.
-After the next written line, the writer thread writes one `warn` event with the message `log events dropped` and `fields_json` `{"dropped": N}`.
+After the next successful event write, the writer thread reports the drop count.
+The report is a `warn` event with the message `log events dropped` and `fields_json` `{"dropped": N}`.
+The writer keeps the count until it writes the full report.
+If the report write fails, the writer adds any new drops and tries again after the next successful event write.
 The writer thread retries an interrupted write.
 On any other write error, the writer thread loses only that line and continues with the next line. The lost line does not count as dropped.
+A failed write can leave part of the line on stderr, so the next line can be unreadable too.
 If the writer thread cannot start or stops, the logger drops later lines, and the call continues.
 At exit each service waits at most 1 second for the queue to empty.
 If a shutdown takes longer, the process can lose events that are still in the queue.

@@ -207,6 +207,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             super::init_tracing();
             tracing::info!("the failed log write must not panic");
+            wamn_log_event::flush(wamn_log_event::FLUSH_BUDGET);
             return;
         }
 

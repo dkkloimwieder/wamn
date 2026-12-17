@@ -6370,6 +6370,7 @@ dependencies = [
  "hyper-util",
  "pg_walstream",
  "postgres-protocol",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",

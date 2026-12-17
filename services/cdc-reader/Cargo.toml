@@ -35,6 +35,7 @@ serde.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+rustix.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 wamn-test-infrastructure.workspace = true
 
