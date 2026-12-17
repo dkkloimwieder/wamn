@@ -90,6 +90,8 @@ fn record<T: Send + 'static, H: 'static, R>(
         Err(_) => Some("execution_failed"),
     } {
         accessor.with(|mut access| {
+            // Both hosts set ingress poolSize to zero, so each HTTP request gets a fresh store.
+            // The guest calls authenticate once per request, leaving at most one caller here.
             if let Some(event) = access
                 .get()
                 .table

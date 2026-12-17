@@ -8,9 +8,9 @@ use tokio::{
 };
 use tracing_subscriber::{Layer as _, filter::filter_fn, layer::SubscriberExt as _};
 use wamn_app::ingress::{
-    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialType, RouteAuthenticator,
-    RoutePolicy, RouteProvider, SignatureFailure, SignatureObservation, SignedConnection,
-    signature_unauthorized,
+    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialHeader, CredentialType,
+    RouteAuthenticator, RoutePolicy, RouteProvider, SignatureFailure, SignatureObservation,
+    SignedConnection, signature_unauthorized,
 };
 use wamn_digest::{bytes_sha256, canonical_json_bytes};
 use wamn_edge_document::{
@@ -107,6 +107,7 @@ impl RouteAuthenticator for Routes {
         observed: &mut SignatureObservation,
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
         observed.connection = Some(SignedConnection {
+            credential_header: CredentialHeader::None,
             integration_type: "http".parse().unwrap(),
             log_level: Severity::Info,
             log_payload: true,

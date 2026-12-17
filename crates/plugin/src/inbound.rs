@@ -1,7 +1,7 @@
 //! Connection diagnostics for signed HTTP routes.
 use crate::call_event::safe_headers;
 use serde_json::{Map, json};
-use wamn_app::ingress::SignatureFailure;
+use wamn_app::ingress::{CredentialHeader, SignatureFailure};
 use wamn_engine::ingress::{InboundRequest, RequestBody, RequestState};
 use wamn_log_event::{Audience, Body, Connection, LogContext, Severity, emit};
 use wamn_package::AttachmentAuthPolicy;
@@ -102,6 +102,11 @@ pub fn write(request: &InboundRequest) {
     if let Some(principal) = &request.principal {
         fields.insert("principal".into(), json!(principal));
     }
+    let (credential, mask_all) = match connection.map(|c| &c.credential_header) {
+        Some(CredentialHeader::Named(name)) => (Some(name.as_ref()), false),
+        Some(CredentialHeader::None) => (None, false),
+        Some(CredentialHeader::Unreadable) | None => (None, true),
+    };
     let mut fields_cut = false;
     fields.insert(
         "request_headers".into(),
@@ -110,8 +115,8 @@ pub fn write(request: &InboundRequest) {
                 .headers
                 .iter()
                 .map(|h| (h.name.as_str(), h.value.as_bytes())),
-            &[Some(header)],
-            connection.is_none(),
+            &[Some(header), credential],
+            mask_all,
             &mut fields_cut,
         ),
     );

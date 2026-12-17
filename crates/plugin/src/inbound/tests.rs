@@ -111,6 +111,7 @@ fn resolved_refusals_apply_the_connection_threshold_and_hide_the_body() {
                 failure: Some(reason),
                 connection_id: Some(id),
                 connection: Some(SignedConnection {
+                    credential_header: CredentialHeader::None,
                     integration_type: "http".parse().unwrap(),
                     log_level: threshold,
                     log_payload: true,
@@ -138,6 +139,35 @@ fn resolved_refusals_apply_the_connection_threshold_and_hide_the_body() {
 }
 
 #[test]
+fn signed_requests_mask_both_credential_headers_even_with_payload_logging() {
+    let (_guard, lines) = capture();
+    for log_payload in [false, true] {
+        for (credential_header, plain_value) in [
+            (CredentialHeader::Named("x-stamp".into()), "text/plain"),
+            (CredentialHeader::Unreadable, "redacted"),
+        ] {
+            let mut event = request(RequestState::Responded(200));
+            event.headers.push(Header {
+                name: "X-Stamp".into(),
+                value: "private".into(),
+            });
+            event.observed.connection = Some(SignedConnection {
+                credential_header,
+                integration_type: "http".parse().unwrap(),
+                log_level: Severity::Info,
+                log_payload,
+            });
+            drop(event);
+            let data = fields(&lines.try_recv().unwrap());
+            assert_eq!(data["policy"], "resolved");
+            assert_eq!(data["request_headers"][0], json!(["x-mac", "redacted"]));
+            assert_eq!(data["request_headers"][1], json!(["accept", plain_value]));
+            assert_eq!(data["request_headers"][2], json!(["X-Stamp", "redacted"]));
+        }
+    }
+}
+
+#[test]
 fn trusted_context_and_response_levels_follow_connection_settings() {
     use Severity::{Error, Info, Warn};
     let (_guard, lines) = capture();
@@ -145,6 +175,7 @@ fn trusted_context_and_response_levels_follow_connection_settings() {
         for threshold in [Info, Warn, Error] {
             let mut event = request(RequestState::Responded(status));
             event.observed.connection = Some(SignedConnection {
+                credential_header: CredentialHeader::None,
                 integration_type: "http".parse().unwrap(),
                 log_level: threshold,
                 log_payload: false,

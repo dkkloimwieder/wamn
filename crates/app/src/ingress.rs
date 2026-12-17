@@ -205,9 +205,18 @@ pub struct SignatureObservation {
 /// The integration and logging settings read from the signing connection.
 #[derive(Debug)]
 pub struct SignedConnection {
+    pub credential_header: CredentialHeader,
     pub integration_type: wamn_registry::integration_code::IntegrationCode,
     pub log_level: wamn_log_event::Severity,
     pub log_payload: bool,
+}
+
+/// The connection's HTTP credential header, independent of the route signature header.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CredentialHeader {
+    Named(Box<str>),
+    None,
+    Unreadable,
 }
 
 /// Why the host refused admission or authentication for a signed route.

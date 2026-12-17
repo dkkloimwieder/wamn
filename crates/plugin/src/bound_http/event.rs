@@ -7,7 +7,6 @@ use tokio::time::Instant;
 use wamn_authority::connection::ConnectionError;
 use wamn_connection::bound_http::{Header, Observation, Request, Response};
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition};
-use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
 use wamn_engine::invocation_scope::InvocationScopes;
 use wamn_log_event::{Body, Severity};
 
@@ -138,14 +137,10 @@ impl<'a> CallEvent<'a> {
             "target".into(),
             json!(redacted_target(target, &self.request.path_and_query)),
         );
-        let custom = [answer.and_then(auth_header), retry.and_then(auth_header)];
-        let unknown = answer.is_none()
-            || [answer, retry].into_iter().flatten().any(|a| {
-                matches!(
-                    a.definition,
-                    ConnectionDefinition::Http { auth: Err(_), .. }
-                )
-            });
+        let headers =
+            [answer, retry].map(|a| a.map_or(Ok(None), ConnectionAnswer::credential_header));
+        let unknown = answer.is_none() || headers.iter().any(Result::is_err);
+        let custom = headers.map(Result::unwrap_or_default);
         let mut fields_cut = false;
         let mut headers = |values: &[Header]| {
             safe_headers(
@@ -230,16 +225,6 @@ fn redacted_target(answer: Option<&ConnectionAnswer>, path: &str) -> String {
         }
     }
     target
-}
-
-fn auth_header(answer: &ConnectionAnswer) -> Option<&str> {
-    match &answer.definition {
-        ConnectionDefinition::Http {
-            auth: Ok(AuthType::ApiKey(ApiKeyLocation::Header(header)) | AuthType::Hmac { header }),
-            ..
-        } => Some(header.as_header_name().as_str()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

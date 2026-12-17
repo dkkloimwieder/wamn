@@ -15,8 +15,8 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use tracing::Instrument as _;
 use wamn_app::ingress::{
-    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialType, Header,
-    RouteAuthenticator, SignatureFailure, SignatureObservation, SignedConnection,
+    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialHeader, CredentialType,
+    Header, RouteAuthenticator, SignatureFailure, SignatureObservation, SignedConnection,
     authentication_unavailable, signature_unauthorized, unauthorized,
 };
 use wamn_identity_protocol::PAT_TOKEN_PREFIX;
@@ -118,6 +118,11 @@ impl PlatformRouteAuthenticator {
             .ok_or_else(|| refuse(observed, ConnectionUnavailable))?;
         let fact = &answer.fact;
         observed.connection = Some(SignedConnection {
+            credential_header: match answer.credential_header() {
+                Ok(Some(name)) => CredentialHeader::Named(name.into()),
+                Ok(None) => CredentialHeader::None,
+                Err(_) => CredentialHeader::Unreadable,
+            },
             integration_type: answer.generation.integration_type.clone(),
             log_level: fact.log_level,
             log_payload: fact.log_payload,

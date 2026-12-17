@@ -1,10 +1,11 @@
 //! Signed route authentication against project connections.
+use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{
-    AuthenticationRequest, Header, RouteAuthenticator, SignatureFailure, SignatureObservation,
-    signature_unauthorized,
+    AuthenticationRequest, CredentialHeader, Header, RouteAuthenticator, SignatureFailure,
+    SignatureObservation, signature_unauthorized,
 };
 use wamn_authentication::{
     authorization::Authorization, route_authentication::PlatformRouteAuthenticator,
@@ -73,12 +74,22 @@ async fn signature_observations_preserve_the_public_refusal() -> anyhow::Result<
             .execute(&mut *tx)
             .await?;
         }
+        let auth = if name == "missing" {
+            json!({"algorithm": "sha256"})
+        } else {
+            json!({"algorithm": "sha256", "header": "X-Stamp"})
+        };
         sqlx::query(
-            "INSERT INTO platform.connection_generation(connection_id,generation,credential_id)
-             VALUES ($1,1,$2)",
+            "INSERT INTO platform.connection_generation(connection_id,generation,credential_id,parameters)
+             VALUES ($1,1,$2,$3)",
         )
         .bind(id)
         .bind(credential)
+        .bind(json!({
+            "primary-authority": "https://hooks.example.test/",
+            "tls-verification": "verify-authority",
+            "auth": auth,
+        }))
         .execute(&mut *tx)
         .await?;
     }
@@ -150,6 +161,12 @@ async fn signature_observations_preserve_the_public_refusal() -> anyhow::Result<
             assert_eq!(connection.integration_type.as_str(), "http");
             assert_eq!(connection.log_level, wamn_log_event::Severity::Info);
             assert!(connection.log_payload);
+            let expected = if name == "missing" {
+                CredentialHeader::Unreadable
+            } else {
+                CredentialHeader::Named("x-stamp".into())
+            };
+            assert_eq!(connection.credential_header, expected);
         } else {
             assert!(observed.connection.is_none());
         }
