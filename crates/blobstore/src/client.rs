@@ -8,7 +8,6 @@ use wamn_app::MAX_HOST_CALL_DURATION;
 use wamn_connection::connection_facts::{
     ConnectionAnswer, ConnectionDefinition, ConnectionFacts, ConnectionSource,
 };
-use wamn_connection::connection_memory::ConnectionStatus;
 use wamn_connection::invocation::ReleaseContext;
 use wamn_connection_type::{
     BlobstoreDefinition, BlobstoreProvider, ConnectionDefinitionError, RuntimeType,
@@ -203,5 +202,5 @@ async fn active_answer(
     Ok(facts
         .answer_from(id, source)
         .await?
-        .filter(|answer| answer.fact.status == ConnectionStatus::Active))
+        .filter(|answer| crate::observation::authorized(Some(answer), None)))
 }

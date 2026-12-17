@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::observation::{Refusal, authorized, record};
 use wamn_connection::connection_facts::{ConnectionFacts, ConnectionSource};
-use wamn_connection::connection_memory::ConnectionStatus;
 pub use wamn_storage::store::ObjectErrorType;
 use wamn_storage::store::{ObjectError, ObjectPath, Objects};
 
@@ -167,17 +167,13 @@ impl ConnectionAuthority {
         verb: &'static str,
         source: &mut ConnectionSource<'_>,
     ) -> Result<(), StoreError> {
-        if !self
+        let answer = self
             .facts
             .answer_from(&self.id, source)
             .await
             .ok()
-            .flatten()
-            .is_some_and(|answer| {
-                answer.fact.status == ConnectionStatus::Active
-                    && answer.fact.active_generation == self.generation
-            })
-        {
+            .flatten();
+        if !authorized(answer.as_ref(), Some(self.generation)) {
             return Err(StoreError::Refused {
                 verb,
                 reason: "the connection is disabled, unavailable, or its generation changed",
@@ -212,6 +208,7 @@ impl ContainerObjects {
 
     pub(super) fn permit_write(&self, verb: &'static str) -> Result<(), StoreError> {
         if self.read_only {
+            record(|call| call.refusal = Some(Refusal::ReadOnly));
             return Err(StoreError::Refused {
                 verb,
                 reason: "the connection binding is read-only",
@@ -236,6 +233,7 @@ impl ContainerObjects {
     pub(super) async fn put(&self, author_key: &str, body: Vec<u8>) -> Result<(), StoreError> {
         self.permit_write("put")?;
         let path = self.raw_mutation_path(author_key)?;
+        record(|call| call.dispatched = true);
         self.store.put(&path, body).await.map_err(backend)
     }
 
@@ -248,6 +246,7 @@ impl ContainerObjects {
     ) -> Result<Vec<u8>, StoreError> {
         let path = self.path(author_key)?;
         permit_raw_key(path.as_ref(), "get")?;
+        record(|call| call.dispatched = true);
         let meta = self.store.head(&path).await.map_err(|error| match error {
             error if error.is_not_found() => StoreError::NoSuchObject,
             error => backend(error),
@@ -268,15 +267,22 @@ impl ContainerObjects {
             .get_range(&path, start..to)
             .await
             .map(Vec::from)
-            .map_err(|error| StoreError::ResponseLost(error.into_source()))
+            .map_err(|error| {
+                record(|call| call.lost = Some(error.type_()));
+                StoreError::ResponseLost(error.into_source())
+            })
     }
 
     pub(super) async fn has(&self, author_key: &str) -> Result<bool, StoreError> {
         let path = self.path(author_key)?;
         permit_raw_key(path.as_ref(), "has")?;
+        record(|call| call.dispatched = true);
         match self.store.head(&path).await {
             Ok(_) => Ok(true),
-            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) if error.is_not_found() => {
+                record(|call| call.absent = true);
+                Ok(false)
+            }
             Err(error) => Err(backend(error)),
         }
     }
@@ -284,9 +290,13 @@ impl ContainerObjects {
     pub(super) async fn delete(&self, author_key: &str) -> Result<(), StoreError> {
         self.permit_write("delete")?;
         let path = self.raw_mutation_path(author_key)?;
+        record(|call| call.dispatched = true);
         match self.store.delete(&path).await {
             Ok(()) => Ok(()),
-            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) if error.is_not_found() => {
+                record(|call| call.absent = true);
+                Ok(())
+            }
             Err(error) => Err(backend(error)),
         }
     }
@@ -294,6 +304,7 @@ impl ContainerObjects {
     pub(super) async fn head(&self, author_key: &str) -> Result<ObjectHead, StoreError> {
         let path = self.path(author_key)?;
         permit_raw_key(path.as_ref(), "head")?;
+        record(|call| call.dispatched = true);
         match self.store.head(&path).await {
             Ok(meta) => Ok(ObjectHead {
                 size: meta.size,
@@ -317,9 +328,12 @@ impl ContainerObjects {
     {
         self.permit_write("clear")?;
         permit("list").await?;
-        for key in self.collect_keys(usize::MAX).await? {
+        let keys = self.collect_keys(usize::MAX).await?;
+        record(|call| call.requested = Some(keys.len()));
+        for key in keys {
             permit("delete").await?;
             self.delete(&key).await?;
+            record(|call| call.completed += 1);
         }
         Ok(())
     }
@@ -339,6 +353,7 @@ impl ContainerObjects {
         let strip = scope
             .as_ref()
             .map_or_default(|path| format!("{}/", path.as_ref()));
+        record(|call| call.dispatched = true);
         let mut entries = self.store.list(scope.as_ref());
         let mut keys = Vec::new();
         let mut observed = 0usize;

@@ -18,6 +18,7 @@ use wamn_postgres::{ClassCredentials, ProjectConfig, StaticCredentialProvider, W
 use wamn_test_infrastructure::database::Project;
 
 use super::{AppBinding, ConnectionError, ConnectionHttp, InvocationScopes, Request};
+use crate::blobstore::event::Event;
 use crate::blobstore::file_route::tests::open_file_binding;
 use crate::blobstore::file_route::{FileError, FileRefusal, FileRoutes};
 use crate::host_policy::CONNECTION_HOST_POLICY;
@@ -91,7 +92,7 @@ fn binding(
     })
 }
 
-fn project_pools(database: &Project) -> anyhow::Result<Arc<WamnPostgres>> {
+pub(crate) fn project_pools(database: &Project) -> anyhow::Result<Arc<WamnPostgres>> {
     let login = database.login_url(
         wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform.login_name(),
     )?;
@@ -210,7 +211,10 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
             .await?
             .is_ok()
     );
-    let container = blobstore.container_for("scope", &file_binding).await?;
+    let mut open = Event::new("get-container", None);
+    blobstore.identify("scope", &mut open);
+    let container = blobstore.open("scope", &file_binding, &mut open).await?;
+    drop(open);
     open_file_binding(&files, &app.app, &file_binding).await?;
 
     let mut tx =
@@ -230,12 +234,15 @@ async fn inactive_connections_refuse_warm_runtime_bindings() -> anyhow::Result<(
             .await?
             .is_err()
     );
+    let mut open = Event::new("get-container", None);
+    blobstore.identify("scope", &mut open);
     assert!(
         blobstore
-            .container_for("scope", &file_binding)
+            .open("scope", &file_binding, &mut open)
             .await
             .is_err()
     );
+    drop(open);
     assert!(matches!(
         container.put("item", Vec::new()).await,
         Err(wamn_blobstore::store::StoreError::Refused { .. })
@@ -394,4 +401,20 @@ async fn bound_http_logs_the_application_and_payload_without_the_api_key() -> an
     assert_eq!(fields["request_body_size"], REQUEST.len());
     assert_eq!(fields["response_body_size"], RESPONSE.len());
     Ok(())
+}
+
+pub(crate) fn store_fixture(
+    authorization: Authorization,
+    endpoint: Option<url::Url>,
+    id: Uuid,
+) -> anyhow::Result<crate::blobstore::WamnBlobstore> {
+    let (http, _) = bound_http(
+        authorization,
+        vec![binding("files", "wasmcloud:blobstore", "s3", id)?],
+        Arc::new(NoContent),
+    )?;
+    Ok(crate::blobstore::WamnBlobstore::new(
+        http.scopes,
+        Arc::new(wamn_blobstore::client::ObjectStorage::new(endpoint)),
+    ))
 }

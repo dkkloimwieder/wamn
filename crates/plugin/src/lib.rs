@@ -18,6 +18,7 @@ use wash_runtime::wit::{WitInterface, WitWorld};
 
 pub mod blobstore;
 pub mod bound_http;
+mod call_event;
 pub mod capture;
 mod file_catalog;
 mod host;

@@ -20,7 +20,7 @@ use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 use super::{ConnectionHttp, event::CallEvent};
 use crate::host_policy::CONNECTION_HOST_POLICY;
 
-pub(super) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
+pub(crate) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::channel();
     let layer = JsonLayer {
         service: "test",
@@ -35,7 +35,7 @@ pub(super) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Va
     )
 }
 
-pub(super) fn fields(line: &Value) -> Value {
+pub(crate) fn fields(line: &Value) -> Value {
     serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap()
 }
 
@@ -58,7 +58,7 @@ pub(super) fn response(status: u16) -> Response {
     }
 }
 
-pub(super) fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
+pub(crate) fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
     http_answer(
         log_level,
         log_payload,

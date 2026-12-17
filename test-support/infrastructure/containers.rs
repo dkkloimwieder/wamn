@@ -24,7 +24,7 @@ const PLATFORM_VALUES: &str = include_str!("../../deploy/charts/platform/values.
 const POSTGRES_IMAGE: &str = include_str!("../../deploy/charts/infrastructure/postgres-image");
 const POSTGRES_PORT: u16 = 5432;
 const OBJECT_STORE_IMAGE: &str = include_str!("../../deploy/kind/object-store-image");
-const OBJECT_STORE_PORT: u16 = 9000;
+pub const OBJECT_STORE_PORT: u16 = 9000;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The Secret and key to which identity-service writes the bootstrap operator include.
 const OPERATOR_SECRET: (&str, &str) = ("wamn-nats-operator", "operator.conf");

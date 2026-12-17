@@ -22,9 +22,12 @@ use wamn_connection::connection::ConnectionInvocation;
 
 mod bindings;
 mod drain;
+pub(crate) mod event;
 pub mod file_route;
 mod host;
 pub(crate) mod result_signing;
+#[cfg(test)]
+mod tests;
 mod wit_error;
 
 #[doc(inline)]
@@ -56,38 +59,68 @@ impl WamnBlobstore {
         crate::invocation::invocation(&self.scopes, component_id)
     }
 
-    pub(super) async fn container_for(
+    pub(super) fn identify(&self, component_id: &str, call: &mut event::Event) {
+        call.caller = crate::call_event::CallContext::new(&self.scopes, component_id);
+    }
+
+    pub(super) async fn open(
         &self,
         component_id: &str,
         alias: &wamn_package::canonical_name::CanonicalName,
+        call: &mut event::Event,
     ) -> Result<Arc<BoundContainer>, BindingError> {
         let resolve = async {
-            let context = crate::invocation::context(&self.scopes, component_id)?;
-            let invocation = self
-                .invocation(component_id)
-                .ok_or_else(|| anyhow::anyhow!("no connection invocation"))?;
-            let binding = invocation
-                .connection(&context.release, alias)
-                .filter(|binding| {
-                    binding.interface == ComponentConnectionType::Blobstore.import_package()
-                })
-                .ok_or_else(|| anyhow::anyhow!("no declared blobstore binding"))?;
-            let package = &invocation.package_id;
-            let read_only = binding
-                .mode
-                .read_only(package, &binding.name)
-                .ok_or_else(|| anyhow::anyhow!("no connection mode"))?;
-            let id = binding.connection_id.parse()?;
-            self.storage
-                .container(&context.connections, id, read_only)
-                .await
+            let (context, id, read_only) = declaration(&call.caller, &mut call.binding, alias)?;
+            wamn_blobstore::observation::observe(
+                &call.progress,
+                self.storage.container(&context.connections, id, read_only),
+            )
+            .await
         }
         .await;
+        call.resolved(resolve.is_ok());
         resolve.map_err(|error| {
             tracing::warn!(%error, component_id, %alias, "blobstore authority refused");
             BindingError::unauthorized()
         })
     }
+}
+
+// The declaration supplies identity even when a refusal precedes the live check.
+fn declaration<'a>(
+    caller: &'a crate::call_event::CallContext,
+    details: &mut Arc<event::Binding>,
+    alias: &wamn_package::canonical_name::CanonicalName,
+) -> anyhow::Result<(
+    &'a wamn_connection::invocation::ReleaseContext,
+    uuid::Uuid,
+    bool,
+)> {
+    *details = Arc::new(event::Binding {
+        alias: alias.to_string(),
+        ..Default::default()
+    });
+    let context = caller
+        .context
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("no release authority"))?;
+    let invocation = caller
+        .invocation
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no connection invocation"))?;
+    let binding = invocation
+        .connection(&context.release, alias)
+        .filter(|binding| binding.interface == ComponentConnectionType::Blobstore.import_package())
+        .ok_or_else(|| anyhow::anyhow!("no declared blobstore binding"))?;
+    let details = Arc::make_mut(details);
+    details.integration = Some(binding.integration_type.as_str().to_owned());
+    let id = binding.connection_id.parse()?;
+    details.id = Some(id);
+    let read_only = binding
+        .mode
+        .read_only(&invocation.package_id, &binding.name)
+        .ok_or_else(|| anyhow::anyhow!("no connection mode"))?;
+    Ok((context, id, read_only))
 }
 
 pub(super) fn blobstore_span(
