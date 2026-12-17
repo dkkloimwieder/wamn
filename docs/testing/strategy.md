@@ -163,6 +163,24 @@ Use existing command timings to separate preparation, compilation, publication, 
 A split into named cases establishes no speedup until an independently run case avoids the unrelated work.
 For defect detection, use `mutation.md` at the owning interface. Source inspection alone does not establish refactor tolerance or faster execution.
 
+## When to run which tests
+
+The green head is the commit at which the merge run passed.
+
+1. While you build, run the smallest test that shows the changed behavior.
+2. Before you send a branch for review, run the tests of the changed packages. Do not run the complete selection.
+3. For review fixes, run the tests that cover the findings. Do not run the complete selection.
+4. If a change touches only documents or beads, do not build Rust and do not run a test.
+5. Before merge, after review is settled, do the merge run once.
+   The merge run is the selection that `cargo xtask test-changes` prints for the branch diff.
+   It also runs `cargo test --workspace --no-run` in both workspaces.
+6. If you commit after the green run, run `cargo xtask test-changes --base <green head>` and both no-run builds.
+   Do not run the whole branch selection again.
+
+A green result stays valid for the inputs that did not change.
+Run kind only when a block names the run.
+Every report names the tests that ran and the head that they ran on.
+
 ## Diagnose and decide
 
 | Cause | Evidence and response |

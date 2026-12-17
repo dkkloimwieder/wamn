@@ -75,6 +75,9 @@ The change set holds four groups of files:
 - the unstaged files
 - the untracked files that Git does not ignore
 
+Paths under `docs/` and `.beads/` at the repository root select nothing.
+If no other paths remain, the command prints nothing.
+
 The command reads the Cargo metadata of both workspaces, `Cargo.toml` and `packages/Cargo.toml`.
 The owner of a file is the package with the deepest directory that holds the file.
 A changed file selects its owner.
@@ -84,10 +87,7 @@ Dependents count across both workspaces.
 If selection includes the device guest, it also includes `wamn-edge` for the bundle digest test.
 
 A change to a `Cargo.toml` or a `Cargo.lock` selects every package of its workspace.
-A file that no package owns also selects every package of a workspace.
-The workspace is the one with the deepest directory that holds the file.
-So an unowned file under `packages/` selects the packages workspace, and other unowned files select the root workspace.
-A change set with no files prints nothing.
+Any other file that no package owns selects every package in both workspaces.
 
 The command prints five tab-separated fields. It prints one line for most selected packages.
 
