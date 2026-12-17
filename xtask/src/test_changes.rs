@@ -20,7 +20,10 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
 fn select_rows(root: &Path, mut paths: BTreeSet<PathBuf>) -> Result<Vec<String>> {
     let docs = root.join("docs");
     let beads = root.join(".beads");
-    paths.retain(|path| !path.starts_with(&docs) && !path.starts_with(&beads));
+    paths.retain(|path| {
+        let root_markdown = path.parent() == Some(root) && path.extension() == Some("md".as_ref());
+        !path.starts_with(&docs) && !path.starts_with(&beads) && !root_markdown
+    });
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -255,12 +258,16 @@ mod tests {
         let root = crate::root();
         let docs = root.join("docs/README.md");
         let beads = root.join(".beads/issues.jsonl");
-        assert!(select_rows(&root, [docs, beads].into())?.is_empty());
+        let markdown = root.join("AGENTS.md");
+        assert!(select_rows(&root, [docs, beads, markdown].into())?.is_empty());
 
         let file = root.join("xtask/src/lib.rs");
         let expected = select_rows(&root, [file.clone()].into())?;
         assert!(!expected.is_empty());
-        let mixed = select_rows(&root, [file, root.join("docs/README.md")].into())?;
+        let mixed = select_rows(
+            &root,
+            [file, root.join("docs/README.md"), root.join("AGENTS.md")].into(),
+        )?;
         assert_eq!(mixed, expected);
         Ok(())
     }

@@ -75,7 +75,7 @@ The change set holds four groups of files:
 - the unstaged files
 - the untracked files that Git does not ignore
 
-Paths under `docs/` and `.beads/` at the repository root select nothing.
+Markdown files directly in the repository root and paths under the root directories `docs/` and `.beads/` select nothing.
 If no other paths remain, the command prints nothing.
 
 The command reads the Cargo metadata of both workspaces, `Cargo.toml` and `packages/Cargo.toml`.
