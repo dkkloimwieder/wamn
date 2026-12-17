@@ -543,7 +543,7 @@ where
                     StoreError::Backend(error) => error.source(),
                     _ => error.source(),
                 };
-                tracing::warn!(
+                tracing::debug!(
                     effect.operation = operation,
                     effect.outcome = observation.label(),
                     error = %error,
@@ -577,15 +577,22 @@ where
             return Err(BindingError::unauthorized());
         }
     };
-    let store_alias = store_alias.parse().map_err(|_| {
-        Arc::make_mut(&mut event.binding).alias = bounded(store_alias);
-        event.refuse(Failure::Unbound);
-        BindingError::unauthorized()
-    })?;
+    let store_alias = parse_alias(store_alias, event)?;
     let store = plugin.open(&component_id, &store_alias, event).await?;
     Ok(ContainerHandle {
         store,
         binding: Arc::clone(&event.binding),
+    })
+}
+
+fn parse_alias(
+    store_alias: &str,
+    event: &mut Event,
+) -> Result<wamn_package::canonical_name::CanonicalName, BindingError> {
+    store_alias.parse().map_err(|_| {
+        Arc::make_mut(&mut event.binding).alias = bounded(store_alias);
+        event.refuse(Failure::InvalidAlias);
+        BindingError::unauthorized()
     })
 }
 
@@ -638,6 +645,19 @@ mod tests {
 
     use crate::bound_http::tests::{capture, fields};
     use std::future::{pending, ready};
+
+    #[test]
+    fn malformed_alias_warns() {
+        let (_subscriber, lines) = capture();
+        for method in ["container-exists", "get-container"] {
+            let mut event = Event::new(method, None);
+            assert!(parse_alias("", &mut event).is_err());
+            drop(event);
+            let line = lines.try_recv().unwrap();
+            assert_eq!(line["severity"], "warn");
+            assert_eq!(fields(&line)["failure"], "invalid_alias");
+        }
+    }
 
     #[tokio::test]
     async fn cancelled_blobstore_calls_emit_once() {

@@ -22,7 +22,11 @@ pub(super) enum Failure {
     BackendTimeout,
     Transport,
     ResponseLost,
+    InvalidAlias,
+    AuthorityDenied,
+    Incompatible,
     Unbound,
+    MissingProbeBinding,
     Disabled,
     Unavailable,
     GenerationChanged,
@@ -46,6 +50,10 @@ impl Failure {
             Self::BackendTimeout => ("backend_timeout", Error),
             Self::Transport => ("transport", Error),
             Self::ResponseLost => ("response_lost", Error),
+            Self::InvalidAlias => ("invalid_alias", Warn),
+            Self::AuthorityDenied => ("authority_denied", Critical),
+            Self::Incompatible => ("incompatible", Critical),
+            Self::MissingProbeBinding => ("unbound", Info),
             Self::Unbound => ("unbound", Critical),
             Self::Disabled => ("disabled", Critical),
             Self::Unavailable => ("unusable", Critical),
@@ -56,7 +64,7 @@ impl Failure {
         }
     }
 
-    fn refused(observed: &Observation, fallback: Self) -> Self {
+    pub(super) fn refused(observed: &Observation, fallback: Self) -> Self {
         match observed.refusal {
             Some(Refusal::Disabled) => Self::Disabled,
             Some(Refusal::GenerationChanged) => Self::GenerationChanged,
@@ -138,19 +146,14 @@ impl Event {
         self.outcome = EffectOutcome::ResponseLost;
     }
 
-    pub(super) fn resolved(&mut self, success: bool) {
-        if success {
-            self.outcome = EffectOutcome::Responded;
-        } else {
-            let failure = Failure::refused(
-                &self.state(),
-                if self.binding.id.is_some() {
-                    Failure::Unavailable
-                } else {
-                    Failure::Unbound
-                },
-            );
-            self.refuse(failure);
+    pub(super) fn resolved(&mut self, failure: Option<Failure>) {
+        match failure {
+            None => self.outcome = EffectOutcome::Responded,
+            Some(Failure::Unbound) if self.method == "container-exists" => {
+                self.failure = Some(Failure::MissingProbeBinding);
+                self.outcome = EffectOutcome::Responded;
+            }
+            Some(failure) => self.refuse(failure),
         }
     }
 
@@ -219,11 +222,10 @@ impl Event {
             }
             fields.insert("completed".into(), json!(state.completed));
         }
-        let outcome = if state.completed > 0 && self.outcome == EffectOutcome::RefusedBeforeDispatch
-        {
-            "partial"
-        } else {
-            self.outcome.label()
+        let outcome = match self.outcome {
+            EffectOutcome::RefusedBeforeDispatch if state.completed > 0 => "partial",
+            EffectOutcome::RefusedBeforeDispatch if state.dispatched => "refused_after_dispatch",
+            outcome => outcome.label(),
         };
         let uncertain =
             self.outcome == EffectOutcome::EffectUncertain || (state.dispatched && cancelled);

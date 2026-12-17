@@ -11,6 +11,66 @@ use wamn_postgres::provisioning_transaction::provisioning_transaction;
 use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 
 #[tokio::test]
+async fn undeclared_probe_is_silent_only_with_valid_authority() -> anyhow::Result<()> {
+    let database = Arc::new(WamnPostgres::with_provider(Arc::new(
+        StaticCredentialProvider::default(),
+    )));
+    let plugin = store_fixture(Authorization::new(database), None, Uuid::new_v4())?;
+    let alias = "missing".parse()?;
+    let (_subscriber, lines) = crate::bound_http::tests::capture_calls(true);
+    let mut probe = Event::new("container-exists", None);
+    plugin.identify("scope", &mut probe);
+    assert!(plugin.open("scope", &alias, &mut probe).await.is_err());
+    drop(probe);
+    assert!(lines.try_recv().is_err());
+
+    for invocation_missing in [true, false] {
+        let mut probe = Event::new("container-exists", None);
+        plugin.identify("scope", &mut probe);
+        if invocation_missing {
+            probe.caller.invocation = None;
+        } else {
+            probe.caller.invocation.as_mut().unwrap().operation = "unknown".parse()?;
+        }
+        assert!(plugin.open("scope", &alias, &mut probe).await.is_err());
+        drop(probe);
+        let line = lines.try_recv()?;
+        assert_eq!(line["severity"], "critical");
+        assert_eq!(fields(&line)["failure"], "authority_denied");
+        assert!(lines.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusal_after_metadata_dispatch() -> anyhow::Result<()> {
+    use wamn_blobstore::observation::{Refusal, record};
+    let (_subscriber, lines) = capture();
+    for method in ["get-data", "clear"] {
+        let mut event = Event::new(method, None);
+        let result = event
+            .run(async {
+                record(|state| {
+                    state.dispatched = true;
+                    state.refusal = Some(Refusal::Disabled);
+                });
+                Ok(Err::<(), _>(StoreError::Refused {
+                    verb: method,
+                    reason: "",
+                }))
+            })
+            .await?;
+        assert!(result.is_err());
+        drop(event);
+        let data = fields(&lines.try_recv()?);
+        assert_eq!(data["outcome"], "refused_after_dispatch");
+        assert_eq!(data["failure"], "disabled");
+        assert!(data.get("effect").is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unbound_alias_emits_once() -> anyhow::Result<()> {
     let (_subscriber, lines) = capture();
     let database = Arc::new(WamnPostgres::with_provider(Arc::new(

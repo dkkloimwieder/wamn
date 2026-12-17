@@ -688,13 +688,23 @@ The `failure` field identifies the cause without backend error text.
 
 | Severity | Result |
 | --- | --- |
-| `critical` | Missing binding, disabled or unusable connection, changed generation or denied backend access |
+| `critical` | Missing or invalid authority, incompatible binding, disabled or unusable connection, changed generation or denied backend access |
 | `error` | Deadline, backend timeout, transport failure, lost response, uncertain effect or cancellation after dispatch |
 | `warn` | Invalid key, read-only binding, unsupported operation, intake failure, oversized listing, existing object or cancellation before dispatch |
 | `info` | Success or missing object |
 
+For a valid caller and an undeclared alias, `container-exists` returns `false` with outcome `responded` and failure `unbound`.
+The default `warn` threshold hides this `info` event.
+The same lookup with `get-container` is `critical`.
+A malformed alias is `warn` for both calls.
+Both calls report authority and connection failures at `critical`.
+On failure, the guest receives `false` from `container-exists` or `no-such-container` from `get-container`.
+
+A refusal before the first backend request reports `refused_before_dispatch`.
+After a request, a refusal reports `refused_after_dispatch` unless a batch delete has succeeded.
+A completed metadata read alone does not make the effect uncertain.
 For `delete-objects` and `clear`, `requested` counts keys when known and `completed` counts successful deletes.
-A later refusal reports a partial result.
+A refusal after one or more successful deletes reports `partial`.
 Cancellation keeps both available counts and marks the effect as uncertain after dispatch.
 
 The host never reads object content for logging.

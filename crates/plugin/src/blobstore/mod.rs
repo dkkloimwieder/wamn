@@ -18,6 +18,7 @@ use wash_runtime::wit::{WitInterface, WitWorld};
 /// The host registration for wasmcloud:blobstore.
 pub const WAMN_BLOBSTORE_ID: &str = "wamn-blobstore";
 
+use event::Failure;
 use wamn_connection::connection::ConnectionInvocation;
 
 mod bindings;
@@ -76,14 +77,23 @@ impl WamnBlobstore {
                 self.storage.container(&context.connections, id, read_only),
             )
             .await
+            .map_err(|source| ResolutionError {
+                failure: Failure::refused(&call.state(), Failure::Unavailable),
+                source,
+            })
         }
         .await;
-        call.resolved(resolve.is_ok());
-        resolve.map_err(|error| {
-            tracing::warn!(%error, component_id, %alias, "blobstore authority refused");
+        call.resolved(resolve.as_ref().err().map(|error| error.failure));
+        resolve.map_err(|ResolutionError { source: error, .. }| {
+            tracing::debug!(%error, component_id, %alias, "blobstore authority refused");
             BindingError::unauthorized()
         })
     }
+}
+
+struct ResolutionError {
+    failure: Failure,
+    source: anyhow::Error,
 }
 
 // The declaration supplies identity even when a refusal precedes the live check.
@@ -91,35 +101,55 @@ fn declaration<'a>(
     caller: &'a crate::call_event::CallContext,
     details: &mut Arc<event::Binding>,
     alias: &wamn_package::canonical_name::CanonicalName,
-) -> anyhow::Result<(
-    &'a wamn_connection::invocation::ReleaseContext,
-    uuid::Uuid,
-    bool,
-)> {
+) -> Result<
+    (
+        &'a wamn_connection::invocation::ReleaseContext,
+        uuid::Uuid,
+        bool,
+    ),
+    ResolutionError,
+> {
     *details = Arc::new(event::Binding {
         alias: alias.to_string(),
         ..Default::default()
     });
-    let context = caller
-        .context
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("no release authority"))?;
-    let invocation = caller
-        .invocation
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("no connection invocation"))?;
-    let binding = invocation
-        .connection(&context.release, alias)
-        .filter(|binding| binding.interface == ComponentConnectionType::Blobstore.import_package())
-        .ok_or_else(|| anyhow::anyhow!("no declared blobstore binding"))?;
+    let denied = || ResolutionError {
+        failure: Failure::AuthorityDenied,
+        source: anyhow::anyhow!("invalid invocation authority"),
+    };
+    let context = caller.context.as_deref().ok_or_else(denied)?;
+    let invocation = caller.invocation.as_ref().ok_or_else(denied)?;
+    let component = invocation
+        .authorized_component_name(&context.release)
+        .ok_or_else(denied)?;
+    let binding = wamn_app::app_config::binding(&context.release, component, alias.as_str())
+        .ok_or_else(|| ResolutionError {
+            failure: Failure::Unbound,
+            source: anyhow::anyhow!("no declared blobstore binding"),
+        })?;
+    if binding.interface != ComponentConnectionType::Blobstore.import_package() {
+        return Err(ResolutionError {
+            failure: Failure::Incompatible,
+            source: anyhow::anyhow!("incompatible blobstore binding"),
+        });
+    }
     let details = Arc::make_mut(details);
     details.integration = Some(binding.integration_type.as_str().to_owned());
-    let id = binding.connection_id.parse()?;
+    let id = binding
+        .connection_id
+        .parse()
+        .map_err(|error| ResolutionError {
+            failure: Failure::Unavailable,
+            source: anyhow::Error::from(error),
+        })?;
     details.id = Some(id);
     let read_only = binding
         .mode
         .read_only(&invocation.package_id, &binding.name)
-        .ok_or_else(|| anyhow::anyhow!("no connection mode"))?;
+        .ok_or_else(|| ResolutionError {
+            failure: Failure::Incompatible,
+            source: anyhow::anyhow!("no connection mode"),
+        })?;
     Ok((context, id, read_only))
 }
 

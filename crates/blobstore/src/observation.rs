@@ -27,6 +27,7 @@ tokio::task_local! {
 }
 
 /// Only observe the future being polled, including its repeated authority checks.
+/// Keep store work inside this future or pass the observation to the task that runs it.
 pub async fn observe<T>(state: &Arc<Mutex<Observation>>, effect: impl Future<Output = T>) -> T {
     CALL.scope(Arc::clone(state), effect).await
 }

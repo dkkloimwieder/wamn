@@ -875,10 +875,10 @@ Status, 2026-12-15: not built. Both users of `wamn_integration`, `netsuite` and 
 
 The host implements [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) and [guest blobstore diagnostics](../architecture/execution.md#guest-blobstore-diagnostics).
 Host service tests cover both interfaces. The check in a deployed host pod remains open under `wamn-6n1sb`.
-Blobstore events record metadata only. Object bodies use `__wamn_nope` with disposition `object-content` regardless of the payload setting.
+Blobstore events record metadata only. For guest container operations, the declared alias is the target. Object bodies use `__wamn_nope` with disposition `object-content` regardless of the payload setting.
 The common logger encodes each event on the calling thread, and one writer thread for each process writes it to stderr. The queue holds at most 64 MiB in `wamn-host` and 8 MiB in other services. A line that does not fit is dropped, counted and reported in a `log events dropped` event. At exit a service waits at most 1 second, so a longer shutdown can lose queued events. See [diagnostic logging](../architecture/execution.md#diagnostic-logging).
 The host already [checks inbound signatures](../../crates/authentication/src/route_authentication.rs).
-Diagnostics for native file routes and signed inbound routes remain unbuilt.
+Diagnostics for native file routes are not built. Signed inbound routes also lack diagnostics.
 
 **Remaining capture and reading work**
 
@@ -886,7 +886,6 @@ Use the same connection settings, event contract and audience rules for the rema
 Use the shared archive and reader in decision 8. Keep platform credential, password and recovery traffic metadata only.
 
 - For signed inbound routes, use trusted route and application context. Preserve authentication order. A missing or malformed signature can fail before connection lookup, so `connection_id` can be absent. Use `warn` for a missing or invalid signature and `critical` for an inactive connection or unreadable secret. Record `__wamn_nope` with disposition `unauthenticated` for a rejected body. Never read it to determine its size.
-- For native file routes, record metadata only and omit object content.
 - Ordinary user API calls are not automatically given this connection payload policy. They can emit ordinary application diagnostics.
 - Edge and Modbus code can call the common logger. Automatic Modbus request/response capture and edge archive transport remain edge work; do not claim the Kubernetes collector already covers devices.
 - Connection views select an authorized application and call `log.read` with that scope plus a connection filter, using the same `logs.read` permission. A connection may serve several apps; its ID never replaces app authorization. Project-wide administrative aggregation is not required for the initial reader. Capture integration type when emitting rather than joining mutable live state during archive reads. There is no connection-specific read permission, route or expiry job.
