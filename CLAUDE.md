@@ -154,6 +154,7 @@ Make sure that every rendered image resolves. Run each rendered WAMN container c
 At epic close, smoke-test platform install, org creation, environment apply, and application deploy on kind. Call the application and control through web.
 Make sure that a pod in one org cannot reach a host or PostgreSQL pod in another org. Collect every pod failure at the failed step before stopping.
 Get explicit owner approval before running on kind or another cluster.
+[Kind runs](docs/testing/strategy.md#kind-runs) says which journeys a kind run covers and when a change gets one.
 For a wasmCloud chart update, render the platform and environment charts with the old and new versions and the same values. Review the object changes before merge.
 
 ### Test rules

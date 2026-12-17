@@ -178,8 +178,16 @@ The green head is the commit at which the merge run passed.
    Do not run the whole branch selection again.
 
 A green result stays valid for the inputs that did not change.
-Run kind only when a block names the run.
 Every report names the tests that ran and the head that they ran on.
+
+### Kind runs
+
+- A kind run happens only when a block names it.
+- The block names each journey and the reason that the change can break it. No block asks for the complete journey run by default.
+- A change gets its own kind run only when it touches the runtime, the operator, a chart or deploy code. Other changes get no kind run while they are built and merged.
+- The complete journey run happens at a milestone that the owner names, for example before a GKE run or a release. It does not happen for each branch.
+- If a journey is red on an open bead, leave it out until the bead is fixed. The report names the journey and the bead.
+- If a journey fails, retry it once. Then report it.
 
 ## Diagnose and decide
 
