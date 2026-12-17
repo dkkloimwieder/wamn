@@ -320,3 +320,21 @@ For a kind run:
 - each `prepare-tests`, the journey no-run build, the tracker web build and preflight
 - for each journey: `kind delete cluster`, `kind create cluster`, `journey-cluster`, the test step and the snapshot
 - the final teardown and the total
+
+## Adopted
+
+1. Run records go to `/var/tmp/wamn-records/<branch>/<head>/`, as B6 proposes. The merge cleanup does not remove that folder, and the close reason of the bead names the record path. [Run records](running-tests.md#run-records) gives the rule.
+2. The next merge run or kind run that is required anyway records the numbers of B7. No run is done for this alone. The run scripts of root record them.
+3. The changed-package run and the merge run of one worktree use one cargo target, `~/.cache/wamn-target/<worktree>-test`. The journey builds of a kind run use it too. The image bundle target `<worktree>-b` stays as it is.
+
+The two runs do not need separate targets. They run the same `cargo test` commands with the same environment in the same worktree.
+They never run at the same time, because the changed-package run ends before review and the merge run starts after it.
+The target now stays on disk during review. The merge cleanup removes it. The machine still keeps 150G free.
+A merge run then starts from a filled target, so its root no-run time no longer measures a cold target. The cold number in B4 stays the reference.
+
+## Not adopted
+
+- Keep compatible build outputs between worktrees. The saving is not recorded, and a shared target served stale crates before. The wamn-mhgvz ruling keeps one target for each worktree.
+- Generate only the files that the packages workspace needs. The saving is not recorded and is at most 80 s for each merge run. A wrong choice of inputs gives a red run.
+- Batch compatible cargo test commands, and skip commands that run zero tests. The saving is not recorded. A batched command unifies features, and a skipped zero-test command can hide a wrong filter.
+- Share one kind cluster and platform setup across journeys. The saving is not recorded, and the cluster capacity after each journey is not recorded. The kind runs part already limits a run to the named journeys.
