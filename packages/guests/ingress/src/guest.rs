@@ -76,6 +76,9 @@ impl Backend for GuestBackend {
         )
         .await
     }
+    async fn finish(&mut self, caller: Self::AuthenticatedCaller, status: u16) {
+        bindings::wamn::ingress::routing::finish(caller, status).await;
+    }
     fn validate_input(
         &mut self,
         route: &RouteDefinition,
@@ -86,7 +89,7 @@ impl Backend for GuestBackend {
     async fn invoke(
         &mut self,
         route: &RouteDefinition,
-        request: OperationRequest<Self::AuthenticatedCaller>,
+        request: OperationRequest<&Self::AuthenticatedCaller>,
     ) -> HttpResponse {
         entry::invoke(route, request).await
     }

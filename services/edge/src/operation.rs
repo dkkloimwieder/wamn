@@ -15,6 +15,7 @@ use wamn_app::native_routes::{authorize_registered_operation, bounded_node_deadl
 use wamn_edge_document::ServingRoute;
 use wamn_engine::entry_operation::operation::{self, Refusal};
 use wamn_engine::entry_operation::postgres_types::PgError;
+use wamn_engine::ingress::CallerResource;
 use wamn_engine::operation::logged::{
     self, Claim, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
 };
@@ -260,7 +261,10 @@ impl HostPlugin for EdgeOperation {
             Arc::clone(&self.scopes) as _,
         );
         if interfaces.contains("wamn", "operation", &["operation"]) {
-            operation::add_to_linker::<_, EdgeOperationHost>(item.linker()?, extract_active_ctx)?;
+            operation::add_to_linker::<
+                _,
+                wamn_engine::ingress::ObservedOperation<EdgeOperationHost>,
+            >(item.linker()?, extract_active_ctx)?;
         }
         Ok(())
     }
@@ -335,7 +339,7 @@ impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
     }
     async fn authorize(
         accessor: &Accessor<T, Self>,
-        caller: Option<Resource<AuthenticatedCaller>>,
+        caller: Option<Resource<CallerResource>>,
         operation: String,
     ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
         let (plugin, state) = plugin(accessor)?;
@@ -364,7 +368,7 @@ impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
 
     async fn invoke_write(
         accessor: &Accessor<T, Self>,
-        caller: Option<Resource<AuthenticatedCaller>>,
+        caller: Option<Resource<CallerResource>>,
         attachment_id: String,
         operation: String,
         context: node_types::NodeContext,
@@ -474,12 +478,18 @@ impl<T: 'static + Send> operation::HostWithStore<T> for EdgeOperationHost {
 }
 fn caller_from_store<T: 'static + Send>(
     accessor: &Accessor<T, EdgeOperationHost>,
-    caller: Option<Resource<AuthenticatedCaller>>,
+    caller: Option<Resource<CallerResource>>,
 ) -> Result<Option<AuthenticatedCaller>, Refusal> {
     accessor
         .with(|mut access| {
             caller
-                .map(|caller| access.get().table.get(&caller).cloned())
+                .map(|caller| {
+                    access
+                        .get()
+                        .table
+                        .get(&caller)
+                        .map(|resource| resource.caller.clone())
+                })
                 .transpose()
         })
         .map_err(|_| Refusal::InvalidCaller)

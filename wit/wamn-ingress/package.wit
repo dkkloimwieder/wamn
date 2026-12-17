@@ -21,4 +21,7 @@ interface routing {
 
   /// Authenticate the credential accepted by the selected route.
   authenticate: async func(attachment-id: string, headers: list<header>, body: list<u8>) -> result<option<authenticated-caller>, auth-rejection>;
+
+  /// Record the HTTP status that ingress selected for an authenticated request.
+  finish: async func(caller: authenticated-caller, status: u16);
 }

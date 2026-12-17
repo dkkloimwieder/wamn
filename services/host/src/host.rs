@@ -742,8 +742,9 @@ async fn plugins(
         })
         .transpose()?;
     let authentication = Arc::new(PlatformRouteAuthenticator::new(authorization, verifier));
-    let ingress_routing = IngressRouting::new(Arc::clone(&postgres.scopes))
-        .with_authenticator(authentication as Arc<_>);
+    let ingress_routing =
+        IngressRouting::new(Arc::clone(&postgres.scopes), wamn_plugin::inbound::write)
+            .with_authenticator(authentication as Arc<_>);
     let ingress_routing = Arc::new(ingress_routing);
     let operations = Arc::new(wamn_engine::operation::WamnOperation::new(
         Arc::clone(&postgres) as Arc<dyn plugin::HostPlugin>,

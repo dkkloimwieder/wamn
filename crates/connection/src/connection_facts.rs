@@ -12,7 +12,7 @@ use crate::project_connections::store::{ConnectionGeneration, ConnectionStore};
 use wamn_authority::connection_authority::{
     AuthorityError, HttpConnectionAuthority, parse_http_definition,
 };
-use wamn_connection_type::http_auth::AuthType;
+use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
 use wamn_connection_type::{BlobstoreDefinition, ConnectionDefinitionError, RequirementType};
 use wamn_postgres::WamnPostgres;
 
@@ -36,6 +36,19 @@ pub enum ConnectionDefinition {
 }
 
 impl ConnectionAnswer {
+    /// Return the configured HTTP credential header or the error that prevented parsing the settings.
+    pub fn credential_header(&self) -> Result<Option<&str>, &serde_json::Error> {
+        let ConnectionDefinition::Http { auth, .. } = &self.definition else {
+            return Ok(None);
+        };
+        Ok(match auth.as_ref()? {
+            AuthType::ApiKey(ApiKeyLocation::Header(header)) | AuthType::Hmac { header } => {
+                Some(header.as_header_name().as_str())
+            }
+            _ => None,
+        })
+    }
+
     pub fn new(fact: ConnectionFact, generation: ConnectionGeneration) -> Self {
         let parameters = &generation.parameters;
         let definition = match RequirementType::for_integration(&generation.integration_type) {

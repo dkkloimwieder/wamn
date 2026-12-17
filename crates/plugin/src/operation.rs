@@ -14,6 +14,7 @@ use wamn_app::native_routes::{DeliveryClass, EXECUTION_FAILED, OperationRefusal}
 use wamn_app::result_signing::{ResultSigning, ResultSigningError};
 use wamn_connection::connection::{ConnectionInvocation, InvocationEntry};
 use wamn_engine::entry_operation::operation::{self as wit, Refusal};
+use wamn_engine::ingress::CallerResource;
 use wamn_engine::invocation_trace::invocation_trace;
 use wamn_engine::operation::logged::{
     self, Answer, Entry, LoggedOperation, NodeOutcome, Settlement, SettlementError,
@@ -427,7 +428,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
 
     async fn authorize(
         accessor: &Accessor<T, Self>,
-        caller: Option<Resource<AuthenticatedCaller>>,
+        caller: Option<Resource<CallerResource>>,
         operation: String,
     ) -> wash_runtime::wasmtime::Result<Result<(), Refusal>> {
         let (store, postgres, caller) = match entry_state(accessor, caller)? {
@@ -470,7 +471,7 @@ impl<T: 'static + Send> wit::HostWithStore<T> for PostgresOperation {
 
     async fn invoke_write(
         accessor: &Accessor<T, Self>,
-        caller: Option<Resource<AuthenticatedCaller>>,
+        caller: Option<Resource<CallerResource>>,
         attachment_id: String,
         operation: String,
         context: NodeContext,
@@ -545,12 +546,16 @@ type EntryState = (
 
 fn entry_state<T: 'static + Send>(
     accessor: &Accessor<T, PostgresOperation>,
-    caller: Option<Resource<AuthenticatedCaller>>,
+    caller: Option<Resource<CallerResource>>,
 ) -> wash_runtime::wasmtime::Result<Result<EntryState, Refusal>> {
     accessor.with(|mut access| {
         let ctx = access.get();
         let Ok(caller) = caller
-            .map(|caller| ctx.table.get(&caller).cloned())
+            .map(|caller| {
+                ctx.table
+                    .get(&caller)
+                    .map(|resource| resource.caller.clone())
+            })
             .transpose()
         else {
             return Ok(Err(Refusal::InvalidCaller));

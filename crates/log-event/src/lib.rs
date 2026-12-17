@@ -88,6 +88,12 @@ impl Origin {
 pub enum Body<'a> {
     #[default]
     None,
+    /// Authentication has not succeeded, so omit the request bytes and size.
+    Unauthenticated,
+    /// The host observed neither the body nor its size.
+    Unobserved,
+    /// Payload capture was disabled, so only the byte count is available.
+    Length(usize),
     ObjectContent(Option<usize>),
     Complete(&'a [u8]),
     Partial(&'a [u8]),
@@ -98,6 +104,9 @@ impl Debug for Body<'_> {
         match self {
             Self::ObjectContent(size) => f.debug_tuple("ObjectContent").field(size).finish(),
             Self::None => f.write_str("None"),
+            Self::Unauthenticated => f.write_str("Unauthenticated"),
+            Self::Unobserved => f.write_str("Unobserved"),
+            Self::Length(size) => f.debug_tuple("Length").field(size).finish(),
             Self::Complete(bytes) => f.debug_tuple("Complete").field(&bytes.len()).finish(),
             Self::Partial(bytes) => f.debug_tuple("Partial").field(&bytes.len()).finish(),
         }
@@ -108,6 +117,19 @@ impl<'a> Body<'a> {
     fn encode(&self, name: &str, enabled: bool, fields: &mut Fields) -> Option<&'a str> {
         let disposition = format!("{name}_disposition");
         let bytes = match self {
+            Self::Unauthenticated => {
+                fields.add_text(&disposition, "unauthenticated");
+                return Some(OMITTED_BODY);
+            }
+            Self::Unobserved => {
+                fields.add_text(&disposition, "unobserved");
+                return None;
+            }
+            Self::Length(size) => {
+                fields.add(&format!("{name}_size"), &json!(size));
+                fields.add_text(&disposition, "disabled");
+                return Some(OMITTED_BODY);
+            }
             Self::ObjectContent(size) => {
                 fields.add_text(&disposition, "object-content");
                 if let Some(size) = size {

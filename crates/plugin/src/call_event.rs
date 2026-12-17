@@ -1,4 +1,4 @@
-//! Trusted identity and common fields for outbound connection calls.
+//! Trusted identity and common fields for connection calls.
 use crate::scope_registry::Authority;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -7,6 +7,7 @@ use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::connection_facts::ConnectionAnswer;
 use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_engine::invocation_scope::InvocationScopes;
+use wamn_http::transport::{MAX_HEADER_BYTES, MAX_HEADERS};
 use wamn_identity_protocol::PrincipalId;
 use wamn_log_event::{Audience, Body, Connection, LogContext, Severity, emit};
 use wamn_registry::{AppName, Triple};
@@ -153,4 +154,64 @@ pub(crate) struct Outbound<'a> {
     pub connection_id: Option<uuid::Uuid>,
     pub request_body: Body<'a>,
     pub response_body: Body<'a>,
+}
+
+pub(crate) fn safe_headers<'a>(
+    headers: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>,
+    custom: &[Option<&str>],
+    unresolved: bool,
+    cut: &mut bool,
+) -> Value {
+    // A refused guest request may exceed the transport's input limits.
+    let mut remaining = MAX_HEADER_BYTES;
+    let mut values = Vec::with_capacity(headers.len().min(MAX_HEADERS));
+    let count = headers.len();
+    for (key, bytes) in headers.take(MAX_HEADERS) {
+        let size = key.len().saturating_add(bytes.len());
+        let Some(room) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = room;
+        let name = key.trim().to_ascii_lowercase();
+        let sensitive = unresolved
+            || matches!(
+                name.as_str(),
+                "location" | "content-location" | "referer" | "link"
+            )
+            || custom
+                .iter()
+                .flatten()
+                .any(|h| name.eq_ignore_ascii_case(h))
+            || [
+                "auth",
+                "cookie",
+                "key",
+                "token",
+                "secret",
+                "session",
+                "credential",
+                "password",
+                "signature",
+                "csrf",
+                "xsrf",
+                "bearer",
+                "passwd",
+            ]
+            .iter()
+            .any(|part| name.contains(part));
+        let value = if sensitive {
+            "redacted".into()
+        } else {
+            // Other headers can embed absolute URLs or relative URLs with queries.
+            let value = String::from_utf8_lossy(bytes);
+            if value.contains('?') || value.contains("//") {
+                "redacted".into()
+            } else {
+                value
+            }
+        };
+        values.push(json!([key, value]));
+    }
+    *cut |= values.len() != count;
+    Value::Array(values)
 }

@@ -15,8 +15,9 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 use tracing::Instrument as _;
 use wamn_app::ingress::{
-    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialType, Header,
-    RouteAuthenticator, authentication_unavailable, signature_unauthorized, unauthorized,
+    AuthRejection, AuthenticatedCaller, AuthenticationRequest, CredentialHeader, CredentialType,
+    Header, RouteAuthenticator, SignatureFailure, SignatureObservation, SignedConnection,
+    authentication_unavailable, signature_unauthorized, unauthorized,
 };
 use wamn_identity_protocol::PAT_TOKEN_PREFIX;
 use wamn_identity_protocol::secret::PatToken;
@@ -26,6 +27,11 @@ use crate::authorization::{Authorization, held_grants};
 use wamn_connection::connection_credentials::MissingCredential;
 use wamn_connection::connection_facts::ConnectionFacts;
 use wamn_connection::connection_memory::ConnectionStatus;
+
+fn refuse(observed: &mut SignatureObservation, failure: SignatureFailure) -> AuthRejection {
+    observed.failure = Some(failure);
+    signature_unauthorized()
+}
 
 fn signature_read_error(error: &anyhow::Error) -> AuthRejection {
     if error
@@ -67,54 +73,80 @@ impl PlatformRouteAuthenticator {
         credential: &str,
         headers: &[Header],
         body: &[u8],
+        observed: &mut SignatureObservation,
     ) -> Result<wamn_identity_protocol::PrincipalId, AuthRejection> {
+        use SignatureFailure::{
+            ConnectionUnavailable, InactiveConnection, InvalidSignature, MissingSignature,
+            UnboundConnection, UnreadableSecret,
+        };
         let mut values = headers
             .iter()
             .filter(|value| value.name.eq_ignore_ascii_case(header));
-        let value = values.next().ok_or_else(signature_unauthorized)?;
+        let value = values
+            .next()
+            .ok_or_else(|| refuse(observed, MissingSignature))?;
         if values.next().is_some() {
-            return Err(signature_unauthorized());
+            return Err(refuse(observed, InvalidSignature));
         }
         let signature = value
             .value
             .strip_prefix("sha256=")
-            .ok_or_else(signature_unauthorized)?;
+            .ok_or_else(|| refuse(observed, InvalidSignature))?;
         let signature = format!("sha256:{signature}")
             .parse::<wamn_digest::Digest>()
-            .map_err(|_| signature_unauthorized())?;
+            .map_err(|_| refuse(observed, InvalidSignature))?;
         let name = facts
             .reader()
             .connection_name(credential)
-            .map_err(|_| signature_unauthorized())?;
-        let connections = facts
-            .env_connections()
-            .await
-            .map_err(|error| signature_read_error(&error))?;
+            .map_err(|_| refuse(observed, UnboundConnection))?;
+        let connections = facts.env_connections().await.map_err(|error| {
+            observed.failure = Some(ConnectionUnavailable);
+            signature_read_error(&error)
+        })?;
         let connection = connections
             .connections
             .get(name)
-            .ok_or_else(signature_unauthorized)?;
-        let fact = facts
-            .connection(connection)
+            .ok_or_else(|| refuse(observed, UnboundConnection))?;
+        observed.connection_id = Some(*connection);
+        let answer = facts
+            .answer(connection)
             .await
-            .map_err(|error| signature_read_error(&error))?
-            .filter(|fact| fact.status == ConnectionStatus::Active)
-            .ok_or_else(signature_unauthorized)?;
-        let credential = fact.credential_id.ok_or_else(signature_unauthorized)?;
-        let secret = facts
-            .secret(credential, None)
-            .await
-            .map_err(|error| signature_read_error(&error))?;
-        let secret: SignatureSecret =
-            serde_json::from_str(secret.expose()).map_err(|_| signature_unauthorized())?;
+            .map_err(|error| {
+                observed.failure = Some(ConnectionUnavailable);
+                signature_read_error(&error)
+            })?
+            .ok_or_else(|| refuse(observed, ConnectionUnavailable))?;
+        let fact = &answer.fact;
+        observed.connection = Some(SignedConnection {
+            credential_header: match answer.credential_header() {
+                Ok(Some(name)) => CredentialHeader::Named(name.into()),
+                Ok(None) => CredentialHeader::None,
+                Err(_) => CredentialHeader::Unreadable,
+            },
+            integration_type: answer.generation.integration_type.clone(),
+            log_level: fact.log_level,
+            log_payload: fact.log_payload,
+        });
+        if fact.status != ConnectionStatus::Active {
+            return Err(refuse(observed, InactiveConnection));
+        }
+        let credential = fact
+            .credential_id
+            .ok_or_else(|| refuse(observed, UnreadableSecret))?;
+        let secret = facts.secret(credential, None).await.map_err(|error| {
+            observed.failure = Some(UnreadableSecret);
+            signature_read_error(&error)
+        })?;
+        let secret: SignatureSecret = serde_json::from_str(secret.expose())
+            .map_err(|_| refuse(observed, UnreadableSecret))?;
         if secret.hmac.algorithm != "sha256" {
-            return Err(signature_unauthorized());
+            return Err(refuse(observed, UnreadableSecret));
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.hmac.secret.as_bytes())
-            .map_err(|_| signature_unauthorized())?;
+            .map_err(|_| refuse(observed, UnreadableSecret))?;
         mac.update(body);
         mac.verify_slice(signature.as_bytes())
-            .map_err(|_| signature_unauthorized())?;
+            .map_err(|_| refuse(observed, InvalidSignature))?;
         Ok(fact.service_principal_id)
     }
 
@@ -201,26 +233,35 @@ impl RouteAuthenticator for PlatformRouteAuthenticator {
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,
+        observed: &mut SignatureObservation,
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
         let coordinate = wamn_registry::ProjectEnvKey::triple(request.target);
         let project = &coordinate.project;
         if let AttachmentAuthPolicy::Signature { header, credential } = request.policy {
             let principal = self
                 .authenticate_signature(
-                    self.connection_facts(request.target)?.as_ref(),
+                    self.connection_facts(request.target)
+                        .inspect_err(|_| {
+                            observed.failure = Some(SignatureFailure::ConnectionUnavailable);
+                        })?
+                        .as_ref(),
                     header,
                     credential,
                     request.headers,
                     request.body,
+                    observed,
                 )
                 .await?;
             let grants = self
                 .postgres
                 .principal_grants(project, request.target, &principal)
                 .await
-                .map_err(|error| signature_read_error(&error))?;
+                .map_err(|error| {
+                    observed.failure = Some(SignatureFailure::ConnectionUnavailable);
+                    signature_read_error(&error)
+                })?;
             if !grants.active || grants.user {
-                return Err(signature_unauthorized());
+                return Err(refuse(observed, SignatureFailure::CallerRefused));
             }
             let permissions = held_grants(&grants);
             return Ok(Some(AuthenticatedCaller::new(
@@ -434,7 +475,14 @@ mod tests {
             value: format!("sha256={}", "0".repeat(64)),
         };
         let rejection = PlatformRouteAuthenticator::new(store, None)
-            .authenticate_signature(&facts, "signature", "org:org:webhook", &[header], b"")
+            .authenticate_signature(
+                &facts,
+                "signature",
+                "org:org:webhook",
+                &[header],
+                b"",
+                &mut SignatureObservation::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(rejection.status, 503);

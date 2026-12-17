@@ -2,7 +2,7 @@
 
 use wamn_app::ingress::{
     AuthRejection, AuthenticatedCaller, AuthenticationRequest, RouteAuthenticator,
-    signature_unauthorized, unauthorized,
+    SignatureFailure, SignatureObservation, signature_unauthorized, unauthorized,
 };
 
 /// The device does not admit callers to protected HTTP routes.
@@ -18,9 +18,13 @@ impl RouteAuthenticator for EdgeAuthenticator {
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,
+        observed: &mut SignatureObservation,
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
         Err(match request.policy {
-            wamn_package::AttachmentAuthPolicy::Signature { .. } => signature_unauthorized(),
+            wamn_package::AttachmentAuthPolicy::Signature { .. } => {
+                observed.failure = Some(SignatureFailure::UnboundConnection);
+                signature_unauthorized()
+            }
             _ => unauthorized(),
         })
     }

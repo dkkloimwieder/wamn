@@ -128,6 +128,44 @@ If that deploy fails, Helm rolls back to the WorkloadDeployment. So the worker a
 The project admission policy checks WorkloadDeployments, and the environment quota counts them. These rights and checks exist only for the move. Bead wamn-il8am removes them.
 If the readiness check fails after Helm reports success, the worker rolls back and Helm restores the WorkloadDeployment. The worker then reports the rollback as failed, because the restored release has no WorkloadDaemonSet to check.
 
+## Upgrade the ingress guest for signed request events
+
+The ingress guest is the component that receives the HTTP requests of an application. It now calls `finish` in `wamn:ingress/routing@0.1.0`.
+The host uses that call to write the [event for a signed request](../architecture/execution.md#signed-inbound-route-diagnostics).
+The interface version stays 0.1.0, so the version does not show whether a host supplies `finish`.
+The upgrade and rollback orders in this section come from the code. Nobody tried them on a cluster yet.
+
+`wamn platform rollout` replaces the hosts. It does not replace the ingress guest, because each application release pins its own ingress image.
+Upgrade in this order:
+
+1. Run `wamn platform deploy`.
+2. Run `wamn platform rollout`, and wait until it finishes.
+3. Deploy each application again with its current package digest. `wamn status` reports that digest.
+
+```bash
+wamn deploy --env env.yaml --app <app> --release <digest>
+```
+
+Do not deploy an application while the rollout runs. For each org, the rollout first gives control the new chart bundle, and then it replaces the hosts of each environment.
+A deploy between these two steps selects the new ingress guest for a host that does not supply `finish`. That host cannot start the workload.
+The deploy then fails, and the application returns to its previous release. A first install is removed.
+
+Between steps 2 and 3, the old ingress guest runs on the new host. Requests and responses work as before.
+The host writes an `unfinished` event without a status for each authenticated signed request, also for a request that succeeded.
+The severity is `warn`, or `error` if the host knows an operation failure. The `log_level` of the connection still applies.
+Do not read these events as failed requests until you deploy the application again. Events for refused requests are correct.
+
+An old host cannot start the new ingress guest. If you roll back the hosts first, each application from step 3 has no instance until you deploy it again.
+To roll back the hosts, do these steps in this order:
+
+1. Run `wamn rollback <app> --revision <N> --env env.yaml` for each application. Select a revision from before step 3. It restores the old ingress guest, which runs on both hosts.
+2. Run `wamn platform deploy` with the previous chart bundle.
+3. Run `wamn platform rollout`.
+4. If an application has no such revision, deploy it again now. It has no instance from the rollout until this deploy finishes.
+
+After step 1 of the rollback, the `unfinished` events return until the old hosts run.
+A revision from before step 3 can also contain an older package. Make sure that it works with the installed schema, as [rollback](#rollback-and-maintenance) describes.
+
 ## Local platform
 
 Use Docker, kind 0.33.0, Helm, kubectl, OpenSSL, and the pinned KCL compiler on the deployment host.

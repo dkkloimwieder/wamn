@@ -6,7 +6,7 @@ use std::sync::Arc;
 use wamn_app::app_config::AppConfig;
 use wamn_app::ingress::{
     self, AuthRejection, AuthenticatedCaller, Header, RouteAuthenticator, RoutePolicy,
-    authentication_unavailable,
+    RouteProvider, SignatureObservation, authentication_unavailable,
 };
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
 use wash_runtime::engine::workload::WorkloadItem;
@@ -18,9 +18,69 @@ use crate::route_bindings::wamn::ingress::routing;
 
 pub const INGRESS_ID: &str = "wamn-ingress";
 
+mod failure;
+pub use failure::ObservedOperation;
+
+/// The guest's caller resource owns the authenticated caller and any signed request event.
+#[derive(Debug)]
+pub struct CallerResource {
+    pub caller: AuthenticatedCaller,
+    event: Option<InboundRequest>,
+}
+
+/// Whether the host refused the request, ingress chose a response, or neither finished.
+#[derive(Clone, Copy, Debug)]
+pub enum RequestState {
+    Unfinished,
+    Refused(u16),
+    Responded(u16),
+}
+
+/// Request data retained according to authentication and the connection's payload setting.
+pub enum RequestBody {
+    Unauthenticated,
+    Length(usize),
+    Complete(Vec<u8>),
+}
+
+impl std::fmt::Debug for RequestBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthenticated => f.write_str("Unauthenticated"),
+            Self::Length(size) => f.debug_tuple("Length").field(size).finish(),
+            Self::Complete(bytes) => f.debug_tuple("Complete").field(&bytes.len()).finish(),
+        }
+    }
+}
+
+/// Drop writes the request's one event with all context captured before the operation replaces the component ID.
+#[derive(Debug)]
+pub struct InboundRequest {
+    pub started: tokio::time::Instant,
+    pub trace: crate::invocation_trace::InvocationTrace,
+    pub routes: Arc<dyn RouteProvider>,
+    pub attachment_id: wamn_package::canonical_name::CanonicalName,
+    pub app: Option<Arc<AppConfig>>,
+    pub workload: Arc<str>,
+    pub headers: Vec<Header>,
+    pub body: RequestBody,
+    pub observed: SignatureObservation,
+    pub principal: Option<String>,
+    pub operation_failure: Option<&'static str>,
+    pub state: RequestState,
+    pub write: fn(&InboundRequest),
+}
+
+impl Drop for InboundRequest {
+    fn drop(&mut self) {
+        self.trace.in_scope(|| (self.write)(self));
+    }
+}
+
 /// Authoritative HTTP route supply for the ingress adapter.
 pub struct IngressRouting {
     scopes: Arc<crate::invocation_scope::InvocationScopes>,
+    write: fn(&InboundRequest),
     authenticator: Option<Arc<dyn RouteAuthenticator>>,
 }
 impl std::fmt::Debug for IngressRouting {
@@ -29,9 +89,13 @@ impl std::fmt::Debug for IngressRouting {
     }
 }
 impl IngressRouting {
-    pub fn new(scopes: Arc<crate::invocation_scope::InvocationScopes>) -> Self {
+    pub fn new(
+        scopes: Arc<crate::invocation_scope::InvocationScopes>,
+        write: fn(&InboundRequest),
+    ) -> Self {
         Self {
             scopes,
+            write,
             authenticator: None,
         }
     }
@@ -63,6 +127,7 @@ impl IngressRouting {
             route,
             headers,
             body,
+            &mut SignatureObservation::default(),
         )
         .await
     }
@@ -140,14 +205,15 @@ impl<T: 'static + Send> routing::HostWithStore<T> for SharedCtx {
         headers: Vec<routing::Header>,
         body: Vec<u8>,
     ) -> wash_runtime::wasmtime::Result<
-        Result<Option<Resource<AuthenticatedCaller>>, routing::AuthRejection>,
+        Result<Option<Resource<CallerResource>>, routing::AuthRejection>,
     > {
+        let started = tokio::time::Instant::now();
         let Ok(attachment_id) =
             attachment_id.parse::<wamn_package::canonical_name::CanonicalName>()
         else {
             return Ok(Err(authentication_unavailable().into()));
         };
-        let headers: Vec<_> = headers
+        let mut headers: Vec<_> = headers
             .into_iter()
             .map(|routing::Header { name, value }| Header { name, value })
             .collect();
@@ -165,28 +231,99 @@ impl<T: 'static + Send> routing::HostWithStore<T> for SharedCtx {
             }
             Ok::<_, wash_runtime::wasmtime::Error>((plugin, release, trace))
         })?;
+
+        let Some(release) = release else {
+            return Ok(Err(authentication_unavailable().into()));
+        };
+        let Some(route) = release.route(&attachment_id) else {
+            return Ok(Err(authentication_unavailable().into()));
+        };
+        let mut event = matches!(
+            route.policy,
+            wamn_package::AttachmentAuthPolicy::Signature { .. }
+        )
+        .then(|| {
+            accessor.with(|mut access| {
+                let ctx = access.get();
+                InboundRequest {
+                    started,
+                    trace: trace.clone(),
+                    routes: Arc::clone(&release),
+                    attachment_id: attachment_id.clone(),
+                    app: plugin.app_config(&ctx.component_id),
+                    workload: Arc::clone(&ctx.workload_id),
+                    headers: std::mem::take(&mut headers),
+                    body: RequestBody::Unauthenticated,
+                    observed: SignatureObservation::default(),
+                    principal: None,
+                    operation_failure: None,
+                    state: RequestState::Unfinished,
+                    write: plugin.write,
+                }
+            })
+        });
         trace
-            .run(async move {
-                let Some(release) = release else {
-                    return Ok(Err(authentication_unavailable().into()));
+            .run(async {
+                let mut unused = SignatureObservation::default();
+                let (headers, observed) = match &mut event {
+                    Some(event) => (&event.headers, &mut event.observed),
+                    None => (&headers, &mut unused),
                 };
-                let Some(route) = release.route(&attachment_id) else {
-                    return Ok(Err(authentication_unavailable().into()));
-                };
-                let caller = match plugin
-                    .authenticate_policy(release.target(), &attachment_id, route, &headers, &body)
-                    .await
+                let caller = match ingress::authenticate_policy(
+                    plugin.authenticator.as_deref(),
+                    release.target(),
+                    &attachment_id,
+                    route,
+                    headers,
+                    &body,
+                    observed,
+                )
+                .await
                 {
-                    Ok(caller) => caller,
-                    Err(rejection) => return Ok(Err(rejection.into())),
+                    Ok(Some(caller)) => caller,
+                    Ok(None) => return Ok(Ok(None)),
+                    Err(rejection) => {
+                        if let Some(event) = &mut event {
+                            event.state = RequestState::Refused(rejection.status);
+                        }
+                        return Ok(Err(rejection.into()));
+                    }
                 };
+                if let Some(event) = &mut event {
+                    event.principal = Some(caller.principal_id().to_string());
+                    event.body = if event
+                        .observed
+                        .connection
+                        .as_ref()
+                        .is_some_and(|c| c.log_payload)
+                    {
+                        RequestBody::Complete(body)
+                    } else {
+                        RequestBody::Length(body.len())
+                    };
+                }
                 accessor.with(|mut access| {
-                    Ok(Ok(caller
-                        .map(|caller| access.get().table.push(caller))
-                        .transpose()?))
+                    Ok(Ok(Some(
+                        access.get().table.push(CallerResource { caller, event })?,
+                    )))
                 })
             })
             .await
+    }
+
+    fn finish(
+        accessor: &Accessor<T, Self>,
+        caller: Resource<CallerResource>,
+        status: u16,
+    ) -> impl Future<Output = wash_runtime::wasmtime::Result<()>> {
+        accessor.with(|mut access| {
+            if let Ok(resource) = access.get().table.delete(caller)
+                && let Some(mut event) = resource.event
+            {
+                event.state = RequestState::Responded(status);
+            }
+        });
+        std::future::ready(Ok(()))
     }
 }
 
@@ -200,7 +337,7 @@ impl routing::Host for ActiveCtx<'_> {}
 impl routing::HostAuthenticatedCaller for ActiveCtx<'_> {
     async fn drop(
         &mut self,
-        caller: Resource<AuthenticatedCaller>,
+        caller: Resource<CallerResource>,
     ) -> wash_runtime::wasmtime::Result<()> {
         self.table.delete(caller)?;
         Ok(())

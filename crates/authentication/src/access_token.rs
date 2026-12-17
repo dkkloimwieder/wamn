@@ -565,16 +565,19 @@ mod tests {
         let authorization = Arc::new(Authorization::new(postgres));
         let reject = async |authenticator: &PlatformRouteAuthenticator, jwt: &str| {
             let rejection = authenticator
-                .authenticate(AuthenticationRequest {
-                    target: &target,
-                    attachment_id: &attachment,
-                    policy: &AttachmentAuthPolicy::Session,
-                    headers: &[RequestHeader {
-                        name: "authorization".to_owned(),
-                        value: format!("Bearer {jwt}"),
-                    }],
-                    body: &[],
-                })
+                .authenticate(
+                    AuthenticationRequest {
+                        target: &target,
+                        attachment_id: &attachment,
+                        policy: &AttachmentAuthPolicy::Session,
+                        headers: &[RequestHeader {
+                            name: "authorization".to_owned(),
+                            value: format!("Bearer {jwt}"),
+                        }],
+                        body: &[],
+                    },
+                    &mut wamn_app::ingress::SignatureObservation::default(),
+                )
                 .await
                 .expect_err("the session must be refused");
             (rejection.status, rejection.code)
