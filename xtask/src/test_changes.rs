@@ -11,9 +11,21 @@ use std::process::Command;
 const MANIFESTS: [&str; 2] = ["Cargo.toml", "packages/Cargo.toml"];
 
 pub(super) fn run(root: &Path, base: &str) -> Result<()> {
-    let paths = changed_paths(root, base)?;
+    for row in select_rows(root, changed_paths(root, base)?)? {
+        println!("{row}");
+    }
+    Ok(())
+}
+
+fn select_rows(root: &Path, mut paths: BTreeSet<PathBuf>) -> Result<Vec<String>> {
+    let docs = root.join("docs");
+    let beads = root.join(".beads");
+    paths.retain(|path| {
+        let root_markdown = path.parent() == Some(root) && path.extension() == Some("md".as_ref());
+        !path.starts_with(&docs) && !path.starts_with(&beads) && !root_markdown
+    });
     if paths.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let workspaces = MANIFESTS
         .iter()
@@ -89,6 +101,7 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
             .entry(edge.manifest_path.as_std_path())
             .or_insert_with(|| reason("test input", root, &device));
     }
+    let mut rows = Vec::new();
     for (manifest, mut packages) in MANIFESTS.into_iter().zip(members) {
         packages.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         for package in packages {
@@ -107,14 +120,14 @@ pub(super) fn run(root: &Path, base: &str) -> Result<()> {
                 targets.sort_unstable_by_key(|&name| (name != "rollout", name));
                 for target in targets {
                     let command = format!("{test} --test {target}");
-                    println!("{row}\t{command}\t{command} -- --ignored");
+                    rows.push(format!("{row}\t{command}\t{command} -- --ignored"));
                 }
             } else {
-                println!("{row}\t{test}\t{test} -- --ignored");
+                rows.push(format!("{row}\t{test}\t{test} -- --ignored"));
             }
         }
     }
-    Ok(())
+    Ok(rows)
 }
 
 fn changed_paths(root: &Path, base: &str) -> Result<BTreeSet<PathBuf>> {
@@ -198,18 +211,18 @@ fn add_dependents<'a>(
             }
         }
     }
-    let mut closure: Vec<_> = selected.keys().copied().collect();
+    let mut dependencies: Vec<_> = selected.keys().copied().collect();
     let mut next = 0;
-    while let Some(&dependency) = closure.get(next) {
+    while let Some(&dependency) = dependencies.get(next) {
         next += 1;
         for &dependent in reverse.get(dependency).into_iter().flatten() {
             if let Entry::Vacant(entry) = selected.entry(dependent) {
                 entry.insert(reason("depends on", root, dependency));
-                closure.push(dependent);
+                dependencies.push(dependent);
             }
         }
     }
-    for dependency in closure {
+    for dependency in dependencies {
         for &dependent in development.get(dependency).into_iter().flatten() {
             selected
                 .entry(dependent)
@@ -234,4 +247,28 @@ fn package_root(package: &Package) -> &Path {
 fn reason(prefix: &str, root: &Path, path: &Path) -> String {
     let path = path.strip_prefix(root).unwrap_or(path);
     format!("{prefix} {path:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docs_and_beads_do_not_affect_selection() -> Result<()> {
+        let root = crate::root();
+        let docs = root.join("docs/README.md");
+        let beads = root.join(".beads/issues.jsonl");
+        let markdown = root.join("AGENTS.md");
+        assert!(select_rows(&root, [docs, beads, markdown].into())?.is_empty());
+
+        let file = root.join("xtask/src/lib.rs");
+        let expected = select_rows(&root, [file.clone()].into())?;
+        assert!(!expected.is_empty());
+        let mixed = select_rows(
+            &root,
+            [file, root.join("docs/README.md"), root.join("AGENTS.md")].into(),
+        )?;
+        assert_eq!(mixed, expected);
+        Ok(())
+    }
 }
