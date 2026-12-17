@@ -689,6 +689,16 @@ Report unresolved cleanup failures.
 Before you remove a worktree, keep its source changes and branch.
 Remove only that worktree and its own target directory, after no process uses them.
 
+### Run records
+
+Keep the records of each merge run and kind run in `/var/tmp/wamn-records/<branch>/<head>/`.
+A record set holds the head, the selection, the phase times, the summary rows and the timing lines of each cargo log.
+It does not hold whole logs. It holds no credential, token or Secret value.
+[The build time report](build-time-2026-12-17.md#b7-numbers-that-the-next-required-merge-run-must-record) lists the numbers that a record set holds.
+The merge cleanup removes the worktree, its targets, its bundles and its work folders. It does not remove `/var/tmp/wamn-records`.
+The close reason of the bead names the record path.
+The owner decides when a record set is deleted.
+
 ## Host and package runtime
 
 Run the lifecycle tests of the combined host:
