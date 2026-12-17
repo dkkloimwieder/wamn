@@ -532,6 +532,7 @@ pub(crate) mod tests {
                     namespace: "test".to_owned(),
                     name: "socket-policy-test".to_owned(),
                     owner: None,
+                    plugin_secrets: Vec::new(),
                     annotations: HashMap::new(),
                     service: None,
                     components: vec![wash_runtime::types::Component {

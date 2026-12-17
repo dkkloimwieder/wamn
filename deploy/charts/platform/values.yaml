@@ -32,7 +32,7 @@ runtime-operator:
   operator:
     image:
       # The upstream template appends this value after a colon.
-      tag: "2.13.1@sha256:2b8100eb6b890153829d4aa6e3c284324bcca1213264a805c6850c872d84798c"
+      tag: "2.14.0@sha256:757a6818b7cee8855e79b91ff43b4fe66a3ba313b75965b142ef75103f4e7a43"
     allowSharedHosts: false
     extraArgs:
       - --nats-inbox-prefix=_INBOX_wasmcloud-operator

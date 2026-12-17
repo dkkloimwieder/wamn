@@ -279,6 +279,7 @@ fn ingress_workload(release: &mut EdgeRelease, route_host: &str) -> WorkloadStar
             namespace: release.release().target().env.to_string(),
             name: INGRESS_WORKLOAD.to_owned(),
             owner: None,
+            plugin_secrets: Vec::new(),
             annotations: HashMap::new(),
             service: None,
             components: vec![Component {

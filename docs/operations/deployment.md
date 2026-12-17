@@ -91,16 +91,18 @@ For a fetch with a byte limit, the replicated consumer sent the status before th
 Pull request #8925 fixes the order, and nats-server 2.14.11 and 2.15.4 contain it. [nats-server v2.15.4](https://github.com/nats-io/nats-server/releases/tag/v2.15.4)
 On 2.15.4 the workflows journey passed on kind on 2026-12-16, and no pod log had a `Batch Completed` line (`wamn-6n6uf`).
 
-## Upgrade the runtime operator to 2.13.1
+## Upgrade the runtime operator to 2.14.0
 
-This release leaves the custom resource definitions (CRDs) unchanged.
-If an existing cluster still uses older definitions, apply the five definitions below before you run `wamn platform deploy`.
+This release changes five custom resource definitions (CRDs).
+Host adds optional `reservedPorts`.
+Workload and the three workload templates add optional `pluginSecretFrom` and `service.ports` fields.
+On existing clusters, apply all five definitions before you run `wamn platform deploy`.
 Helm installs these definitions on a fresh cluster and skips existing definitions in the chart's `crds/` directory. [Helm CRD handling](https://helm.sh/docs/chart_best_practices/custom_resource_definitions/)
 
 Run this command from the repository root with the target Kubernetes context selected.
 
 ```bash
-tar -xOzf deploy/charts/platform/charts/runtime-operator-2.13.1.tgz \
+tar -xOzf deploy/charts/platform/charts/runtime-operator-2.14.0.tgz \
   runtime-operator/crds/runtime.wasmcloud.dev_hosts.yaml \
   runtime-operator/crds/runtime.wasmcloud.dev_workloaddaemonsets.yaml \
   runtime-operator/crds/runtime.wasmcloud.dev_workloaddeployments.yaml \
@@ -992,7 +994,7 @@ When the last table drops, Helm removes the Publication object. The `retain` pol
 The CDC reader waits up to 120 seconds for its slot before it starts replication.
 The worker obtains a short-lived stream administration JWT from identity and creates the stream. It then saves the project configuration, including app removals.
 The reader stays paused while a capture gap is open.
-The shared host group uses the runtime operator chart at version 2.13.1.
+The shared host group uses the runtime operator chart at version 2.14.0.
 At startup, the host uses `POD_NAME` as its host ID and generates a scheduler user key in memory.
 It sends the public key and its projected service account token to identity over HTTPS using `/etc/identity-ca/ca.crt`.
 The host reads its other NATS credentials from `/etc/wamn/nats/` and trusts the broker CA at `/etc/wamn/nats-ca/ca.crt`.

@@ -308,6 +308,7 @@ async fn load_component_workload(
         namespace: namespace.to_owned(),
         name: name.to_owned(),
         owner: None,
+        plugin_secrets: Vec::new(),
         annotations: HashMap::new(),
         service: None,
         components: vec![component],

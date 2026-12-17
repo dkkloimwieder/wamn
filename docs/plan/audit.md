@@ -310,7 +310,7 @@ The edge device rows of this slice are in the edge doc.
 
 - **EF-09 corrected:** signing an S3 request for the wrong bucket region is a documented interoperability failure, not merely an unsupported concern. WAMN fixes `us-east-1` today; a real AWS request was not run. Region/addressing parameters remain ruled in decision 22. [C4]
 - **AC-03:** public object content-type policy remains ruled in decision 22.
-- **Stock blobstore.** Stock wasmCloud v2.13.1 has no GCS backend, and it takes credentials from host config, which the credential rulings of 2026-10-30 and 2026-11-30 exclude. It does not replace wamn's blobstore code. Not re-read in the re-check.
+- **Stock blobstore.** Stock wasmCloud v2.14.0 has no GCS backend. It takes credentials from host configuration, which the credential rulings of 2026-10-30 and 2026-11-30 exclude. It does not replace wamn's blobstore code. Not re-read in the re-check.
 
 ## Slice 6: web platform and browser runtime
 
@@ -1336,7 +1336,7 @@ References retain their pinned revisions as listed in â€œHow this was checked.â€
 | [L2] | WAMN component admission; [workload interface construction](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/crates/env/src/app_chart/plan.rs) and [generated guest worlds](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/crates/codegen/src/generate/component.rs). |
 | [L3] | Native observability, formatting and sampled spans; [invocation authority](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/crates/plugin/src/scope_registry.rs) supplies trusted context separately. |
 | [L4] | Workflow service diagnostics; [host-owned workflow app association](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/services/host/src/host/workflow.rs). |
-| [L5] | Runtime plugin override hooks; pinned Wasmtime [P2 output](https://github.com/bytecodealliance/wasmtime/blob/v48.0.10/crates/wasi/src/p2/stdio.rs) and [P3 output](https://github.com/bytecodealliance/wasmtime/blob/v48.0.10/crates/wasi/src/p3/cli/host.rs), plus [inherited streams](https://github.com/wasmCloud/wasmCloud/blob/d3c15be871f65b82a60cd33ba80aa7d450fa7dc7/crates/wash-runtime/src/engine/linked_call.rs). |
+| [L5] | Runtime plugin override hooks, pinned Wasmtime [P2 output](https://github.com/bytecodealliance/wasmtime/blob/v48.0.11/crates/wasi/src/p2/stdio.rs) and [P3 output](https://github.com/bytecodealliance/wasmtime/blob/v48.0.11/crates/wasi/src/p3/cli/host.rs), plus [inherited streams](https://github.com/wasmCloud/wasmCloud/blob/d3c15be871f65b82a60cd33ba80aa7d450fa7dc7/crates/wash-runtime/src/engine/linked_call.rs). |
 | [L6] | Fluent Bit Tail, offsets, buffers and source-file handling; [pinned chart defaults](https://github.com/fluent/helm-charts/blob/fluent-bit-0.59.0/charts/fluent-bit/values.yaml), [v5.1.5 size parsers](https://github.com/fluent/fluent-bit/blob/v5.1.5/src/flb_utils.c), and [Tail buffer settings](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/in_tail/tail.c). |
 | [L7] | Native GCS output; [v5.1.5 upload-time/key generation](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/out_gcs/gcs.c) and [per-tag storage](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/out_gcs/gcs_store.c). |
 | [L8] | Native S3 output and Parquet PUT mode; [pinned key formatting](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/out_s3/s3.c). |
