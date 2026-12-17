@@ -5,7 +5,13 @@ fn logged(name: &str, value: &str) -> serde_json::Value {
         name: name.into(),
         value: value.into(),
     };
-    safe_headers(&[header], &[], false, &mut false)[0][1].take()
+    safe_headers(
+        std::iter::once((header.name.as_str(), header.value.as_slice())),
+        &[],
+        false,
+        &mut false,
+    )[0][1]
+        .take()
 }
 
 #[test]
@@ -82,7 +88,14 @@ fn credential_and_unresolved_policy_mask_even_the_path() {
     }];
     for (custom, unresolved) in [(Some("location"), false), (None, true)] {
         assert_eq!(
-            safe_headers(&headers, &[custom], unresolved, &mut false)[0][1],
+            safe_headers(
+                headers
+                    .iter()
+                    .map(|h| (h.name.as_str(), h.value.as_slice())),
+                &[custom],
+                unresolved,
+                &mut false
+            )[0][1],
             "redacted"
         );
     }

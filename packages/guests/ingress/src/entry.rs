@@ -12,7 +12,7 @@ use wamn_routes::http_route_data::{EtagType, RouteDefinition};
 
 pub(super) async fn invoke(
     route: &RouteDefinition,
-    request: OperationRequest<AuthenticatedCaller>,
+    request: OperationRequest<&AuthenticatedCaller>,
 ) -> HttpResponse {
     let mut etag = None;
     let mut response = execute(route, request, &mut etag)
@@ -45,13 +45,13 @@ fn list_etag(route: &RouteDefinition, position: Option<String>) -> Option<String
 
 async fn execute(
     route: &RouteDefinition,
-    request: OperationRequest<AuthenticatedCaller>,
+    request: OperationRequest<&AuthenticatedCaller>,
     etag: &mut Option<String>,
 ) -> Result<HttpResponse, HttpResponse> {
     let deadline = super::bindings::wasi::clocks::monotonic_clock::now()
         .saturating_add(route.operation_deadline_ms.saturating_mul(1_000_000));
     let operation_id = &route.sealed_operation_id;
-    let caller = request.caller.as_ref();
+    let caller = request.caller;
     if route.idempotency_rule.is_some() {
         let outcome = operation::invoke_write(
             caller,
@@ -135,7 +135,7 @@ fn remaining_ms(deadline: u64) -> u64 {
         .div_ceil(1_000_000)
 }
 
-fn context(request: &OperationRequest<AuthenticatedCaller>, deadline_ms: u64) -> NodeContext {
+fn context(request: &OperationRequest<&AuthenticatedCaller>, deadline_ms: u64) -> NodeContext {
     NodeContext {
         graph_id: String::new(),
         graph_version: 0,
@@ -229,7 +229,7 @@ fn tag_digest(value: &Value) -> String {
     wamn_digest::canonical_json_sha256(value).hex()[..32].to_owned()
 }
 
-fn matches_tag(request: &OperationRequest<AuthenticatedCaller>, tag: Option<&str>) -> bool {
+fn matches_tag(request: &OperationRequest<&AuthenticatedCaller>, tag: Option<&str>) -> bool {
     let (Some(value), Some(tag)) = (&request.if_none_match, tag) else {
         return false;
     };

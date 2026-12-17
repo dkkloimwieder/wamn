@@ -76,9 +76,11 @@ fn health_head_needs_no_route_authentication_or_body() {
 enum Fault {
     None,
     Routes,
+    Schema,
 }
 
 struct FakeBackend {
+    finished: Vec<u16>,
     route: RouteDefinition,
     auth: Result<Option<String>, AuthRejection>,
     response: HttpResponse,
@@ -93,6 +95,7 @@ struct FakeBackend {
 impl FakeBackend {
     fn new(route: RouteDefinition) -> Self {
         Self {
+            finished: Vec::new(),
             route,
             etag: None,
             auth: Ok(Some(AUTHENTICATED_USER_ID.to_string())),
@@ -140,11 +143,18 @@ impl Backend for FakeBackend {
         self.auth.clone()
     }
 
+    async fn finish(&mut self, _: String, status: u16) {
+        self.finished.push(status);
+    }
+
     fn validate_input(
         &mut self,
         route: &RouteDefinition,
         payload: &str,
     ) -> Result<(), SchemaInvalid> {
+        if self.fault == Fault::Schema {
+            return Err(SchemaInvalid::from_refusal(String::new()));
+        }
         self.validated_inputs
             .push((route.attachment_id.clone(), payload.to_string()));
         Ok(())
@@ -157,9 +167,14 @@ impl Backend for FakeBackend {
     async fn invoke(
         &mut self,
         _route: &RouteDefinition,
-        request: OperationRequest<Self::AuthenticatedCaller>,
+        request: OperationRequest<&Self::AuthenticatedCaller>,
     ) -> HttpResponse {
-        self.invocations.push(request);
+        self.invocations.push(OperationRequest {
+            caller: request.caller.cloned(),
+            payload: request.payload,
+            trace: request.trace,
+            if_none_match: request.if_none_match,
+        });
         let mut response = self.response.clone();
         response.read = Some(Box::new(ReadCache {
             cache_control: None,
@@ -665,5 +680,33 @@ fn response(status: u16, body: &str) -> HttpResponse {
         body: body.as_bytes().to_vec(),
         retry_after_ms: None,
         read: None,
+    }
+}
+
+#[test]
+fn finish_reports_the_selected_response_for_each_caller() {
+    for (body, fault, auth, status, expected) in [
+        ("{}", Fault::None, Ok(Some("user")), 200, Some(200)),
+        ("{", Fault::None, Ok(Some("user")), 200, Some(400)),
+        ("{}", Fault::Schema, Ok(Some("user")), 200, Some(400)),
+        ("{}", Fault::None, Ok(Some("user")), 500, Some(500)),
+        (
+            "{}",
+            Fault::None,
+            Err(AuthRejection {
+                status: 401,
+                code: String::new(),
+            }),
+            200,
+            None,
+        ),
+        ("{}", Fault::None, Ok(None), 200, None),
+    ] {
+        let mut backend = FakeBackend::new(route());
+        backend.auth = auth.map(|caller| caller.map(str::to_owned));
+        backend.fault = fault;
+        backend.response.status = status;
+        request(&mut backend, &head(), body.as_bytes());
+        assert_eq!(backend.finished, expected.as_slice());
     }
 }

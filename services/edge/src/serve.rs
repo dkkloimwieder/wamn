@@ -163,8 +163,8 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let route_workload = ingress_workload(&mut release, &config.http.route_host);
     let release = Arc::new(release);
     let app = Arc::new(app);
-    let routing =
-        IngressRouting::new(Arc::clone(&scopes)).with_authenticator(Arc::new(EdgeAuthenticator));
+    let routing = IngressRouting::new(Arc::clone(&scopes), wamn_plugin::inbound::write)
+        .with_authenticator(Arc::new(EdgeAuthenticator));
     let operation = Arc::new(EdgeOperation::new(
         Arc::clone(&release),
         app,

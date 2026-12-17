@@ -23,6 +23,7 @@ pub mod capture;
 mod file_catalog;
 mod host;
 pub mod host_policy;
+pub mod inbound;
 pub mod invocation;
 pub mod log;
 pub mod number_counter;
@@ -64,7 +65,7 @@ mod bindings {
         },
         with: {
             "wamn:postgres/statements.transaction": super::PgStatementTransaction,
-            "wamn:ingress/routing.authenticated-caller": wamn_app::ingress::AuthenticatedCaller,
+            "wamn:ingress/routing.authenticated-caller": wamn_engine::ingress::CallerResource,
             // The engine owns the operation binding and the types its refusal names.
             "wamn:postgres/types": wamn_engine::entry_operation::postgres_types,
             "wamn:operation/operation": wamn_engine::entry_operation::operation,
@@ -146,7 +147,7 @@ impl OperationHost {
         if interfaces.contains("wamn", "operation", &["operation"]) {
             wamn_engine::entry_operation::operation::add_to_linker::<
                 _,
-                operation::PostgresOperation,
+                wamn_engine::ingress::ObservedOperation<operation::PostgresOperation>,
             >(linker, extract_active_ctx)?;
         }
         if has_types {

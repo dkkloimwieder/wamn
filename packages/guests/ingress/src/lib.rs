@@ -212,6 +212,7 @@ trait Backend {
         headers: &[Header],
         body: &[u8],
     ) -> Result<Option<Self::AuthenticatedCaller>, AuthRejection>;
+    async fn finish(&mut self, caller: Self::AuthenticatedCaller, status: u16);
     fn validate_input(
         &mut self,
         route: &RouteDefinition,
@@ -220,7 +221,7 @@ trait Backend {
     async fn invoke(
         &mut self,
         route: &RouteDefinition,
-        request: OperationRequest<Self::AuthenticatedCaller>,
+        request: OperationRequest<&Self::AuthenticatedCaller>,
     ) -> HttpResponse;
 }
 
@@ -230,15 +231,21 @@ async fn handle_request(
     body: &mut impl BodyReader,
     head: &RequestHead,
 ) -> HttpResponse {
-    try_handle(backend, body, head)
+    let mut caller = None;
+    let response = try_handle(backend, body, head, &mut caller)
         .await
-        .unwrap_or_else(|response| response)
+        .unwrap_or_else(|response| response);
+    if let Some(caller) = caller {
+        backend.finish(caller, response.status).await;
+    }
+    response
 }
 
-async fn try_handle(
-    backend: &mut impl Backend,
+async fn try_handle<B: Backend>(
+    backend: &mut B,
     body: &mut impl BodyReader,
     head: &RequestHead,
+    caller: &mut Option<B::AuthenticatedCaller>,
 ) -> Result<HttpResponse, HttpResponse> {
     let method =
         normalize_method(&head.method).ok_or_else(|| error_response(405, "method-not-allowed"))?;
@@ -270,7 +277,7 @@ async fn try_handle(
     } else {
         None
     };
-    let caller = backend
+    *caller = backend
         .authenticate(
             &route,
             &head.headers,
@@ -316,7 +323,7 @@ async fn try_handle(
         .filter(|value| !value.is_empty());
     let request = OperationRequest {
         payload,
-        caller,
+        caller: caller.as_ref(),
         trace,
         if_none_match,
     };

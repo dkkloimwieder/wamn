@@ -1,7 +1,7 @@
 //! One diagnostic for the logical call, including cancellation during an attempt.
 
-use crate::call_event::{CallContext, Outbound, enabled};
-use serde_json::{Map, Value, json};
+use crate::call_event::{CallContext, Outbound, enabled, safe_headers};
+use serde_json::{Map, json};
 use std::sync::Arc;
 use tokio::time::Instant;
 use wamn_authority::connection::ConnectionError;
@@ -9,7 +9,6 @@ use wamn_connection::bound_http::{Header, Observation, Request, Response};
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition};
 use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
 use wamn_engine::invocation_scope::InvocationScopes;
-use wamn_http::transport::{MAX_HEADER_BYTES, MAX_HEADERS};
 use wamn_log_event::{Body, Severity};
 
 #[derive(Default)]
@@ -148,8 +147,14 @@ impl<'a> CallEvent<'a> {
                 )
             });
         let mut fields_cut = false;
-        let mut headers =
-            |values: &[Header]| safe_headers(values, &custom, unknown, &mut fields_cut);
+        let mut headers = |values: &[Header]| {
+            safe_headers(
+                values.iter().map(|h| (h.name.as_str(), h.value.as_slice())),
+                &custom,
+                unknown,
+                &mut fields_cut,
+            )
+        };
         fields.insert("request_headers".into(), headers(&self.request.headers));
         if let Some(response) = response {
             fields.insert("status".into(), json!(response.status));
@@ -235,62 +240,6 @@ fn auth_header(answer: &ConnectionAnswer) -> Option<&str> {
         } => Some(header.as_header_name().as_str()),
         _ => None,
     }
-}
-
-fn safe_headers(
-    headers: &[Header],
-    custom: &[Option<&str>],
-    unresolved: bool,
-    cut: &mut bool,
-) -> Value {
-    // A refused guest request may exceed the transport's input limits.
-    let mut remaining = MAX_HEADER_BYTES;
-    let mut values = Vec::with_capacity(headers.len().min(MAX_HEADERS));
-    for header in headers.iter().take(MAX_HEADERS) {
-        let size = header.name.len().saturating_add(header.value.len());
-        let Some(room) = remaining.checked_sub(size) else {
-            break;
-        };
-        remaining = room;
-        let name = header.name.trim().to_ascii_lowercase();
-        let sensitive = unresolved
-            || matches!(
-                name.as_str(),
-                "location" | "content-location" | "referer" | "link"
-            )
-            || custom.contains(&Some(name.as_str()))
-            || [
-                "auth",
-                "cookie",
-                "key",
-                "token",
-                "secret",
-                "session",
-                "credential",
-                "password",
-                "signature",
-                "csrf",
-                "xsrf",
-                "bearer",
-                "passwd",
-            ]
-            .iter()
-            .any(|part| name.contains(part));
-        let value = if sensitive {
-            "redacted".into()
-        } else {
-            // Other headers can embed absolute URLs or relative URLs with queries.
-            let value = String::from_utf8_lossy(&header.value);
-            if value.contains('?') || value.contains("//") {
-                "redacted".into()
-            } else {
-                value
-            }
-        };
-        values.push(json!([header.name, value]));
-    }
-    *cut |= values.len() != headers.len();
-    Value::Array(values)
 }
 
 #[cfg(test)]

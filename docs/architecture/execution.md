@@ -712,6 +712,55 @@ For either `log_payload` setting, the `write-data` request and `get-data` respon
 The event includes the byte count when known, including zero for an empty read.
 A missing object has no response body and uses disposition `none`.
 
+### Signed inbound route diagnostics
+
+The host writes one `connection call` event for each request to a route with the `signature` policy.
+Requests to routes with other policies produce no such event.
+The event has the same envelope, trace and redaction rules as [outbound HTTP](#outbound-http-diagnostics), with `direction` set to `inbound`.
+The host owns the event. The ingress guest supplies only the HTTP status that it selected, through `finish` in `wamn:ingress/routing`.
+
+| Outcome | When the host writes the event |
+| --- | --- |
+| `unauthenticated` | At once, when authentication refuses the request. `status` is the status of the refusal. |
+| `responded` | When `finish` arrives for an authenticated request. `status` is the selected status. |
+| `unfinished` | When the host cleans up a request that has no refusal and no `finish`. There is no `status`. |
+
+The guest calls `finish` once, after it selects the response.
+That includes an answer of 400 for malformed JSON or for input that the route schema refuses.
+`status` does not prove that the client received the response.
+The connection can still fail while the host sends it.
+A request that the guest refuses before authentication produces no event, for example a body over the route limit.
+
+The `failure` field names the cause when the host knows it.
+For an authenticated request, it is the first refusal or error of the operation.
+The public response does not change, and it never shows this cause.
+
+| Severity | Result |
+| --- | --- |
+| `critical` | Refused: `inactive_connection`, `unreadable_secret`, `unbound_connection`, `connection_unavailable`, `caller_refused` or `admission_unavailable` |
+| `error` | HTTP status of 500 or above, or an unfinished request with a known operation failure |
+| `warn` | Refused: `missing_signature`, `invalid_signature` or `environment_inactive`. HTTP 400 to 499. An unfinished request without a known failure. |
+| `info` | HTTP status below 400 |
+
+The threshold is the `log_level` of the connection that the route names.
+If authentication did not read a connection, the threshold is `warn` and `policy` is `unresolved`.
+The host uses the connection settings that authentication reads. It makes no extra read for the event.
+`connection_id` is absent when authentication fails before it finds the connection, for example without a signature.
+
+`method` and `route` come from the trusted route definition, never from the request.
+`fields_json` also records the integration type, the principal, the duration and the request headers when known.
+The host always masks the signature header of the route.
+With an unresolved connection, it masks all header values.
+
+| Body | Content |
+| --- | --- |
+| Request body of a refused or unfinished authentication | `__wamn_nope` with disposition `unauthenticated`. The event has no size, because the host does not read the body for it. |
+| Request body of an authenticated request | The same as outbound HTTP, under `log_payload` and the same limits |
+| Response body | No body field, and disposition `unobserved`. The host does not see this body. |
+
+The edge device service writes the same events, with `audience` set to `platform`.
+It has no connections, so it refuses each signed request with `unbound_connection`.
+
 ## Workflows
 
 A workflow is an authored graph that belongs to one application.

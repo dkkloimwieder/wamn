@@ -191,6 +191,39 @@ pub trait RouteProvider: Send + Sync + std::fmt::Debug {
     fn route(&self, id: &wamn_package::canonical_name::CanonicalName) -> Option<RoutePolicy<'_>>;
 }
 
+/// Facts learned while authenticating a signed route, including refused requests.
+#[derive(Debug, Default)]
+pub struct SignatureObservation {
+    /// The internal cause of a refusal, omitted from the HTTP response.
+    pub failure: Option<SignatureFailure>,
+    /// Set as soon as the credential name resolves in the environment.
+    pub connection_id: Option<uuid::Uuid>,
+    /// Remains `None` until authentication reads the connection.
+    pub connection: Option<SignedConnection>,
+}
+
+/// The integration and logging settings read from the signing connection.
+#[derive(Debug)]
+pub struct SignedConnection {
+    pub integration_type: wamn_registry::integration_code::IntegrationCode,
+    pub log_level: wamn_log_event::Severity,
+    pub log_payload: bool,
+}
+
+/// Why the host refused admission or authentication for a signed route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureFailure {
+    MissingSignature,
+    InvalidSignature,
+    UnboundConnection,
+    InactiveConnection,
+    UnreadableSecret,
+    ConnectionUnavailable,
+    CallerRefused,
+    EnvironmentInactive,
+    AdmissionUnavailable,
+}
+
 /// The host's mechanism for route admission and credential checks.
 ///
 /// [`authenticate_policy`] checks admission before it applies the route policy.
@@ -205,6 +238,7 @@ pub trait RouteAuthenticator: Send + Sync + std::fmt::Debug {
     async fn authenticate(
         &self,
         request: AuthenticationRequest<'_>,
+        observed: &mut SignatureObservation,
     ) -> Result<Option<AuthenticatedCaller>, AuthRejection>;
 }
 
@@ -242,13 +276,21 @@ pub async fn authenticate_policy(
     route: RoutePolicy<'_>,
     headers: &[Header],
     body: &[u8],
+    observed: &mut SignatureObservation,
 ) -> Result<Option<AuthenticatedCaller>, AuthRejection> {
+    let signed = matches!(route.policy, AttachmentAuthPolicy::Signature { .. });
     if let Some(authenticator) = authenticator {
         let inactive = authenticator.inactive(target).await.map_err(|error| {
+            if signed {
+                observed.failure = Some(SignatureFailure::AdmissionUnavailable);
+            }
             tracing::warn!(error = %error, "host admission status unavailable");
             authentication_unavailable()
         })?;
         if inactive {
+            if signed {
+                observed.failure = Some(SignatureFailure::EnvironmentInactive);
+            }
             return Err(AuthRejection {
                 status: ENV_INACTIVE_STATUS,
                 code: ENV_INACTIVE_CODE.to_owned(),
@@ -260,20 +302,24 @@ pub async fn authenticate_policy(
         return Ok(None);
     }
     let authenticator = authenticator.ok_or_else(|| {
-        if matches!(policy, AttachmentAuthPolicy::Signature { .. }) {
+        if signed {
+            observed.failure = Some(SignatureFailure::AdmissionUnavailable);
             signature_unauthorized()
         } else {
             authentication_unavailable()
         }
     })?;
     authenticator
-        .authenticate(AuthenticationRequest {
-            target,
-            attachment_id,
-            policy,
-            headers,
-            body,
-        })
+        .authenticate(
+            AuthenticationRequest {
+                target,
+                attachment_id,
+                policy,
+                headers,
+                body,
+            },
+            observed,
+        )
         .await
 }
 
