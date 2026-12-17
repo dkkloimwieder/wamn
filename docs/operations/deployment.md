@@ -133,6 +133,7 @@ If the readiness check fails after Helm reports success, the worker rolls back a
 The ingress guest is the component that receives the HTTP requests of an application. It now calls `finish` in `wamn:ingress/routing@0.1.0`.
 The host uses that call to write the [event for a signed request](../architecture/execution.md#signed-inbound-route-diagnostics).
 The interface version stays 0.1.0, so the version does not show whether a host supplies `finish`.
+The upgrade and rollback orders in this section come from the code. Nobody tried them on a cluster yet.
 
 `wamn platform rollout` replaces the hosts. It does not replace the ingress guest, because each application release pins its own ingress image.
 Upgrade in this order:
