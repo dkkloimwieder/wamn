@@ -123,10 +123,12 @@ impl ConnectionHttp {
             .execution(scope)
             .ok_or(ConnectionError::AttestationInvalid)?;
         let context = event
+            .caller
             .context
             .as_ref()
             .ok_or(ConnectionError::AttestationInvalid)?;
         let invocation = event
+            .caller
             .invocation
             .as_ref()
             .ok_or(ConnectionError::AttestationInvalid)?;
@@ -448,7 +450,7 @@ fn wit_error(error: ConnectionError) -> http::ConnectionError {
 }
 
 #[cfg(test)]
-mod inactive;
+pub(crate) mod inactive;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -671,6 +671,47 @@ The host records each known body size in bytes.
 If a response body read fails after the headers arrive, the event keeps the status and redacted headers.
 It records `response_body_observed` in bytes and sets `response_body_size_complete` to `false`.
 
+### Guest blobstore diagnostics
+
+The host applies the [outbound connection settings](#outbound-http-diagnostics) to each guest call of `wasmcloud:blobstore`.
+The local name lookup and resource drop produce no event.
+The host uses the live connection check, including checks on an open handle.
+Without a live fact, the host uses the `warn` threshold and sets `policy` to `unresolved`.
+It keeps the connection ID when known.
+
+Each qualifying call produces one outbound event, including a call cancelled while the host reads a guest stream.
+The event uses the same trusted identity and trace as outbound HTTP.
+The declared alias is the `requirement`, and the operation is the `method`.
+The `target` is the guest key, limited to 1024 bytes, or the alias for container operations, lists and batches.
+The event includes the integration type when known and omits HTTP status.
+The `failure` field identifies the cause without backend error text.
+
+| Severity | Result |
+| --- | --- |
+| `critical` | Missing or invalid authority, incompatible binding, disabled or unusable connection, changed generation or denied backend access |
+| `error` | Deadline, backend timeout, transport failure, lost response, uncertain effect or cancellation after dispatch |
+| `warn` | Invalid key, read-only binding, unsupported operation, intake failure, oversized listing, existing object or cancellation before dispatch |
+| `info` | Success or missing object |
+
+For a valid caller and an undeclared alias, `container-exists` returns `false` with outcome `responded` and failure `unbound`.
+The default `warn` threshold hides this `info` event.
+The same lookup with `get-container` is `critical`.
+A malformed alias is `warn` for both calls.
+Both calls report authority and connection failures at `critical`.
+On failure, the guest receives `false` from `container-exists` or `no-such-container` from `get-container`.
+
+A refusal before the first backend request reports `refused_before_dispatch`.
+After a request, a refusal reports `refused_after_dispatch` unless a batch delete has succeeded.
+A completed metadata read alone does not make the effect uncertain.
+For `delete-objects` and `clear`, `requested` counts keys when known and `completed` counts successful deletes.
+A refusal after one or more successful deletes reports `partial`.
+Cancellation keeps both available counts and marks the effect as uncertain after dispatch.
+
+The host never reads object content for logging.
+For either `log_payload` setting, the `write-data` request and `get-data` response use `__wamn_nope` with disposition `object-content`.
+The event includes the byte count when known, including zero for an empty read.
+A missing object has no response body and uses disposition `none`.
+
 ## Workflows
 
 A workflow is an authored graph that belongs to one application.

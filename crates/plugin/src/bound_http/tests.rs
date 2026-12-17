@@ -20,14 +20,21 @@ use wamn_postgres::{StaticCredentialProvider, WamnPostgres};
 use super::{ConnectionHttp, event::CallEvent};
 use crate::host_policy::CONNECTION_HOST_POLICY;
 
-pub(super) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
+pub(crate) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
+    capture_calls(false)
+}
+
+pub(crate) fn capture_calls(
+    include_warnings: bool,
+) -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::channel();
     let layer = JsonLayer {
         service: "test",
         writer: move |ref line: Vec<u8>| tx.send(serde_json::from_slice(line).unwrap()).unwrap(),
     }
-    .with_filter(filter_fn(|metadata| {
+    .with_filter(filter_fn(move |metadata| {
         metadata.target() == wamn_log_event::CONNECTION_TARGET
+            || (include_warnings && *metadata.level() <= tracing::Level::WARN)
     }));
     (
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
@@ -35,7 +42,7 @@ pub(super) fn capture() -> (tracing::subscriber::DefaultGuard, mpsc::Receiver<Va
     )
 }
 
-pub(super) fn fields(line: &Value) -> Value {
+pub(crate) fn fields(line: &Value) -> Value {
     serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap()
 }
 
@@ -58,7 +65,7 @@ pub(super) fn response(status: u16) -> Response {
     }
 }
 
-pub(super) fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
+pub(crate) fn answer(log_level: Severity, log_payload: bool) -> Arc<ConnectionAnswer> {
     http_answer(
         log_level,
         log_payload,

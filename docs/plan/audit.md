@@ -566,7 +566,7 @@ Recheck exact audience and authorized scope in the query. Normalize supported op
 | Work | Existing ownership / concrete result |
 | --- | --- |
 | 1. [Shared emission](../architecture/execution.md#diagnostic-logging) | Built and merged from branch `log-emission`: the encoder, `wamn:log`, the host adapter on cluster and edge, the guest helper, the limits and the P2 and P3 printed-output wrappers. Known limit: Wasmtime copies guest arguments into host memory before the size check. The check bounds parsing and storage, but not that first copy. |
-| 2. Connection diagnostics | Part 1 built. A host service test covers [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics). The deployed host pod check remains open under `wamn-6n1sb`. Blobstore and signed inbound routes still need diagnostics. See 24.4. |
+| 2. Connection diagnostics | The host implements [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) and [guest blobstore diagnostics](../architecture/execution.md#guest-blobstore-diagnostics). The deployed host pod check remains open under `wamn-6n1sb`. Diagnostics for native file routes and signed inbound routes remain unbuilt. See 24.4. |
 | Collection and storage | New thin logs chart; existing platform/org installers, GCP IAM and kind RustFS provisioning; one real-image qualification and scoped lifecycle rules. |
 | Read path | `crates/routes`, `services/control` and control-image packaging; `logs.read` authorization, storage binding, one bounded DuckDB child and existing CLI/UI integration. |
 | Workflow messages | Existing guest helper at workflow diagnostic call sites; established run/node correlation only. No dependency on finishing the workflow persistence redesign. |
@@ -873,11 +873,12 @@ Status, 2026-12-15: not built. Both users of `wamn_integration`, `netsuite` and 
 
 **24.4 Connection diagnostics**
 
-Part 1 is built. See [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) for the connection settings and event contract.
-A host service test covers the outbound event. The check in a deployed host pod remains open under `wamn-6n1sb`.
+The host implements [outbound HTTP diagnostics](../architecture/execution.md#outbound-http-diagnostics) and [guest blobstore diagnostics](../architecture/execution.md#guest-blobstore-diagnostics).
+Host service tests cover both interfaces. The check in a deployed host pod remains open under `wamn-6n1sb`.
+Blobstore events record metadata only. For guest container operations, the declared alias is the target. Object bodies use `__wamn_nope` with disposition `object-content` regardless of the payload setting.
 The common logger encodes each event on the calling thread, and one writer thread for each process writes it to stderr. The queue holds at most 64 MiB in `wamn-host` and 8 MiB in other services. A line that does not fit is dropped, counted and reported in a `log events dropped` event. At exit a service waits at most 1 second, so a longer shutdown can lose queued events. See [diagnostic logging](../architecture/execution.md#diagnostic-logging).
 The host already [checks inbound signatures](../../crates/authentication/src/route_authentication.rs).
-Diagnostics for signed inbound routes and blobstore calls remain unbuilt.
+Diagnostics for native file routes are not built. Signed inbound routes also lack diagnostics.
 
 **Remaining capture and reading work**
 
@@ -885,7 +886,6 @@ Use the same connection settings, event contract and audience rules for the rema
 Use the shared archive and reader in decision 8. Keep platform credential, password and recovery traffic metadata only.
 
 - For signed inbound routes, use trusted route and application context. Preserve authentication order. A missing or malformed signature can fail before connection lookup, so `connection_id` can be absent. Use `warn` for a missing or invalid signature and `critical` for an inactive connection or unreadable secret. Record `__wamn_nope` with disposition `unauthenticated` for a rejected body. Never read it to determine its size.
-- For blobstore calls, log metadata only. Record `__wamn_nope` with disposition `object-content` for object content. Use the operation as `method` and the object key as the target. For list and clear, use the container or prefix. Omit any unknown HTTP status.
 - Ordinary user API calls are not automatically given this connection payload policy. They can emit ordinary application diagnostics.
 - Edge and Modbus code can call the common logger. Automatic Modbus request/response capture and edge archive transport remain edge work; do not claim the Kubernetes collector already covers devices.
 - Connection views select an authorized application and call `log.read` with that scope plus a connection filter, using the same `logs.read` permission. A connection may serve several apps; its ID never replaces app authorization. Project-wide administrative aggregation is not required for the initial reader. Capture integration type when emitting rather than joining mutable live state during archive reads. There is no connection-specific read permission, route or expiry job.

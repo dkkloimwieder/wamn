@@ -84,10 +84,11 @@ impl Origin {
 
 /// A missing body is distinct from an empty body. Partial bytes are all
 /// the caller observed before the response failed.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub enum Body<'a> {
     #[default]
     None,
+    ObjectContent(Option<usize>),
     Complete(&'a [u8]),
     Partial(&'a [u8]),
 }
@@ -95,6 +96,7 @@ pub enum Body<'a> {
 impl Debug for Body<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ObjectContent(size) => f.debug_tuple("ObjectContent").field(size).finish(),
             Self::None => f.write_str("None"),
             Self::Complete(bytes) => f.debug_tuple("Complete").field(&bytes.len()).finish(),
             Self::Partial(bytes) => f.debug_tuple("Partial").field(&bytes.len()).finish(),
@@ -106,6 +108,13 @@ impl<'a> Body<'a> {
     fn encode(&self, name: &str, enabled: bool, fields: &mut Fields) -> Option<&'a str> {
         let disposition = format!("{name}_disposition");
         let bytes = match self {
+            Self::ObjectContent(size) => {
+                fields.add_text(&disposition, "object-content");
+                if let Some(size) = size {
+                    fields.add(&format!("{name}_size"), &json!(size));
+                }
+                return Some(OMITTED_BODY);
+            }
             Self::None => {
                 fields.add_text(&disposition, "none");
                 return None;
@@ -508,6 +517,29 @@ mod tests {
             ..LogContext::default()
         };
         capture(|| emit(Severity::Info, &context, "connection call", fields))
+    }
+
+    #[test]
+    fn object_content_only_reports_known_sizes() {
+        for log_payload in [true, false] {
+            let line = call(
+                Connection {
+                    log_payload,
+                    request_body: Body::ObjectContent(None),
+                    response_body: Body::ObjectContent(Some(0)),
+                    ..Default::default()
+                },
+                &Map::new(),
+            );
+            let fields: Value =
+                serde_json::from_str(line["fields_json"].as_str().unwrap()).unwrap();
+            for body in ["request_body", "response_body"] {
+                assert_eq!(line[body], OMITTED_BODY);
+                assert_eq!(fields[format!("{body}_disposition")], "object-content");
+            }
+            assert!(fields.get("request_body_size").is_none());
+            assert_eq!(fields["response_body_size"], 0);
+        }
     }
 
     #[test]

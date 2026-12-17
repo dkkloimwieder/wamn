@@ -19,4 +19,5 @@ pub mod client;
 pub mod confinement;
 pub mod files;
 pub mod intake;
+pub mod observation;
 pub mod store;

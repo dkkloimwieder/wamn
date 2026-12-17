@@ -27,13 +27,19 @@ impl ConnectionInvocation {
         app: &'a AppConfig,
         alias: &wamn_package::canonical_name::CanonicalName,
     ) -> Option<&'a AppConnection> {
+        let name = self.authorized_component_name(app)?;
+        wamn_app::app_config::binding(app, name, alias.as_str())
+    }
+
+    /// Identify the executing component only if it declares this operation.
+    pub fn authorized_component_name<'a>(&self, app: &'a AppConfig) -> Option<&'a str> {
         let component = app.components.iter().find(|component| {
             component.package == self.package_id
                 && component.digest == self.component_digest
                 && component.name == self.component.as_str()
         })?;
         component.operations.get(&self.operation)?;
-        wamn_app::app_config::binding(app, &component.name, alias.as_str())
+        Some(&component.name)
     }
 
     /// Build call authority from the configured operation and its exact sibling.

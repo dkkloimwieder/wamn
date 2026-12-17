@@ -33,11 +33,52 @@ use super::{WAMN_BLOBSTORE_ID, WamnBlobstore};
 
 use wamn_authority::effect_span::EffectOutcomeGuard;
 
-pub type ContainerHandle = Arc<BoundContainer>;
+use super::event::{Binding, Event, Failure, bounded};
+
+pub struct ContainerHandle {
+    store: Arc<BoundContainer>,
+    binding: Arc<Binding>,
+}
+
+fn start_call<T: 'static>(
+    accessor: &Accessor<T, SharedCtx>,
+    method: &'static str,
+    key: Option<&str>,
+) -> Event {
+    let mut event = Event::new(method, key);
+    if let Ok((plugin, id)) = plugin_and_caller(accessor) {
+        plugin.identify(&id, &mut event);
+    }
+    event.trace = accessor
+        .with(|mut access| wamn_engine::invocation_trace::invocation_trace(&mut access.get()));
+    event
+}
+
+fn bound<T: 'static>(
+    accessor: &Accessor<T, SharedCtx>,
+    handle: &Resource<Container>,
+    event: &mut Event,
+) -> wash_runtime::wasmtime::Result<Arc<BoundContainer>> {
+    let handle =
+        container_of(accessor, handle).inspect_err(|_| event.refuse(Failure::Unavailable))?;
+    event.binding = handle.binding;
+    Ok(handle.store)
+}
 
 /// The refusal a store-owned verb returns.
-fn refused(verb: &'static str, reason: &'static str) -> WitError {
-    to_wit(&StoreError::Refused { verb, reason })
+fn refused(event: &mut Event, alias: Option<&str>, reason: &'static str) -> WitError {
+    if let Some(alias) = alias {
+        if let Ok(name) = alias.parse() {
+            let _ = super::declaration(&event.caller, &mut event.binding, &name);
+        } else {
+            Arc::make_mut(&mut event.binding).alias = bounded(alias);
+        }
+    }
+    event.refuse(Failure::Unsupported);
+    to_wit(&StoreError::Refused {
+        verb: event.method,
+        reason,
+    })
 }
 
 /// Read the bound container out of the resource table.
@@ -53,7 +94,10 @@ where
             .get()
             .table
             .get(handle)
-            .map(Arc::clone)
+            .map(|handle| ContainerHandle {
+                store: Arc::clone(&handle.store),
+                binding: Arc::clone(&handle.binding),
+            })
             .map_err(Into::into)
     })
 }
@@ -87,7 +131,10 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         accessor: &Accessor<T, Self>,
         handle: Resource<Container>,
     ) -> wash_runtime::wasmtime::Result<Result<String, WitError>> {
-        Ok(Ok(container_of(accessor, &handle)?.container().to_owned()))
+        Ok(Ok(container_of(accessor, &handle)?
+            .store
+            .container()
+            .to_owned()))
     }
 
     /// Container metadata is not available from an object store.
@@ -97,11 +144,14 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
     /// fabricated `0` would be a timestamp a guest could reasonably act on, so
     /// this reports unavailability instead.
     async fn info(
-        _accessor: &Accessor<T, Self>,
-        _handle: Resource<Container>,
+        accessor: &Accessor<T, Self>,
+        handle: Resource<Container>,
     ) -> wash_runtime::wasmtime::Result<Result<ContainerMetadata, WitError>> {
+        let mut event = start_call(accessor, "info", None);
+        let _ = bound(accessor, &handle, &mut event);
         Ok(Err(refused(
-            "info",
+            &mut event,
+            None,
             "an object store exposes no container creation time, and a fabricated one would be \
              a timestamp a guest could act on",
         )))
@@ -116,10 +166,11 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
     ) -> wash_runtime::wasmtime::Result<
         Result<wash_runtime::wasmtime::component::StreamReader<u8>, WitError>,
     > {
-        let container = container_of(accessor, &handle)?;
+        let mut event = start_call(accessor, "get-data", Some(&name));
+        let container = bound(accessor, &handle, &mut event)?;
         let body = match Box::pin(instrumented(
             accessor,
-            "get-data",
+            &mut event,
             container.get_range(&name, start, end),
         ))
         .await?
@@ -127,9 +178,12 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
             Ok(body) => body,
             Err(error) => return Ok(Err(to_wit(&error))),
         };
-        let reader = accessor.with(|mut access| {
-            wash_runtime::wasmtime::component::StreamReader::new(&mut access, body)
-        })?;
+        event.read(body.len());
+        let reader = accessor
+            .with(|mut access| {
+                wash_runtime::wasmtime::component::StreamReader::new(&mut access, body)
+            })
+            .inspect_err(|_| event.response_lost())?;
         Ok(Ok(reader))
     }
 
@@ -139,17 +193,19 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         name: String,
         data: wash_runtime::wasmtime::component::StreamReader<u8>,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
-        let container = container_of(accessor, &handle)?;
+        let mut event = start_call(accessor, "write-data", Some(&name));
+        event.write_body(None);
+        let container = bound(accessor, &handle, &mut event)?;
         // The host tests that the body is complete before it touches the store. A truncated
         // stream never reaches `put`, so it cannot overwrite a good object
         // under the caller's deterministic key.
-        let body = match drain_body(accessor, data, MAX_OBJECT_BYTES).await? {
+        let body = match intake(&mut event, drain_body(accessor, data, MAX_OBJECT_BYTES)).await? {
             Ok(body) => body,
             Err(error) => return Ok(Err(to_wit(&StoreError::Intake(error)))),
         };
         Ok(Box::pin(instrumented(
             accessor,
-            "write-data",
+            &mut event,
             container.put(&name, body),
         ))
         .await?
@@ -162,14 +218,17 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
     ) -> wash_runtime::wasmtime::Result<
         Result<wash_runtime::wasmtime::component::StreamReader<String>, WitError>,
     > {
-        let container = container_of(accessor, &handle)?;
-        let keys = match Box::pin(instrumented(accessor, "list-objects", container.list())).await? {
+        let mut event = start_call(accessor, "list-objects", None);
+        let container = bound(accessor, &handle, &mut event)?;
+        let keys = match Box::pin(instrumented(accessor, &mut event, container.list())).await? {
             Ok(keys) => keys,
             Err(error) => return Ok(Err(to_wit(&error))),
         };
-        let reader = accessor.with(|mut access| {
-            wash_runtime::wasmtime::component::StreamReader::new(&mut access, keys)
-        })?;
+        let reader = accessor
+            .with(|mut access| {
+                wash_runtime::wasmtime::component::StreamReader::new(&mut access, keys)
+            })
+            .inspect_err(|_| event.response_lost())?;
         Ok(Ok(reader))
     }
 
@@ -178,14 +237,13 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         handle: Resource<Container>,
         name: String,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
-        let container = container_of(accessor, &handle)?;
-        Ok(Box::pin(instrumented(
-            accessor,
-            "delete-object",
-            container.delete(&name),
-        ))
-        .await?
-        .map_err(|error| to_wit(&error)))
+        let mut event = start_call(accessor, "delete-object", Some(&name));
+        let container = bound(accessor, &handle, &mut event)?;
+        Ok(
+            Box::pin(instrumented(accessor, &mut event, container.delete(&name)))
+                .await?
+                .map_err(|error| to_wit(&error)),
+        )
     }
 
     async fn delete_objects(
@@ -193,17 +251,13 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         handle: Resource<Container>,
         names: Vec<String>,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
-        let container = container_of(accessor, &handle)?;
+        let mut event = start_call(accessor, "delete-objects", None);
+        let container = bound(accessor, &handle, &mut event)?;
         // ONE span for the batch, not one per key: the guest asked for one
         // effect. Each key is still resolved and refused on its own inside it,
         // so a containment breach cannot ride in behind valid siblings.
-        let batch = async {
-            for name in &names {
-                container.delete(name).await?;
-            }
-            Ok(())
-        };
-        Ok(Box::pin(instrumented(accessor, "delete-objects", batch))
+        let batch = delete_many(&names, &event, |name| container.delete(name));
+        Ok(Box::pin(instrumented(accessor, &mut event, batch))
             .await?
             .map_err(|error| to_wit(&error)))
     }
@@ -213,9 +267,10 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         handle: Resource<Container>,
         name: String,
     ) -> wash_runtime::wasmtime::Result<Result<bool, WitError>> {
-        let container = container_of(accessor, &handle)?;
+        let mut event = start_call(accessor, "has-object", Some(&name));
+        let container = bound(accessor, &handle, &mut event)?;
         Ok(
-            Box::pin(instrumented(accessor, "has-object", container.has(&name)))
+            Box::pin(instrumented(accessor, &mut event, container.has(&name)))
                 .await?
                 .map_err(|error| to_wit(&error)),
         )
@@ -236,8 +291,9 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         handle: Resource<Container>,
         name: String,
     ) -> wash_runtime::wasmtime::Result<Result<ObjectMetadata, WitError>> {
-        let container = container_of(accessor, &handle)?;
-        match Box::pin(instrumented(accessor, "object-info", container.head(&name))).await? {
+        let mut event = start_call(accessor, "object-info", Some(&name));
+        let container = bound(accessor, &handle, &mut event)?;
+        match Box::pin(instrumented(accessor, &mut event, container.head(&name))).await? {
             Ok(meta) => Ok(Ok(ObjectMetadata {
                 name,
                 container: container.container().to_owned(),
@@ -253,10 +309,13 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
         accessor: &Accessor<T, Self>,
         handle: Resource<Container>,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
-        let container = container_of(accessor, &handle)?;
-        Ok(Box::pin(instrumented(accessor, "clear", container.clear()))
-            .await?
-            .map_err(|error| to_wit(&error)))
+        let mut event = start_call(accessor, "clear", None);
+        let container = bound(accessor, &handle, &mut event)?;
+        Ok(
+            Box::pin(instrumented(accessor, &mut event, container.clear()))
+                .await?
+                .map_err(|error| to_wit(&error)),
+        )
     }
 }
 
@@ -267,11 +326,13 @@ impl<T: 'static + Send> HostContainerWithStore<T> for SharedCtx {
 )]
 impl<T: 'static + Send> HostWithStore<T> for SharedCtx {
     async fn create_container(
-        _accessor: &Accessor<T, Self>,
-        _name: String,
+        accessor: &Accessor<T, Self>,
+        name: String,
     ) -> wash_runtime::wasmtime::Result<Result<Resource<Container>, WitError>> {
+        let mut event = start_call(accessor, "create-container", None);
         Ok(Err(refused(
-            "create-container",
+            &mut event,
+            Some(&name),
             "the environment owns the container; a guest that could create one would own its own \
              authority",
         )))
@@ -290,19 +351,24 @@ impl<T: 'static + Send> HostWithStore<T> for SharedCtx {
         // Every refusal reports `no-such-container`. Distinguishing "unbound"
         // from "bound but unauthorized" would tell a guest which aliases
         // exist, which is the leak `container-exists` is also shaped to avoid.
-        let Ok(container) = resolve_alias(accessor, &name).await else {
+        let mut event = start_call(accessor, "get-container", None);
+        let Ok(container) = resolve_alias(accessor, &name, &mut event).await else {
             return Ok(Err(WitError::NoSuchContainer));
         };
-        let handle = accessor.with(|mut access| access.get().table.push(container))?;
+        let handle = accessor
+            .with(|mut access| access.get().table.push(container))
+            .inspect_err(|_| event.refuse(Failure::Unavailable))?;
         Ok(Ok(handle))
     }
 
     async fn delete_container(
-        _accessor: &Accessor<T, Self>,
-        _name: String,
+        accessor: &Accessor<T, Self>,
+        name: String,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
+        let mut event = start_call(accessor, "delete-container", None);
         Ok(Err(refused(
-            "delete-container",
+            &mut event,
+            Some(&name),
             "the environment owns the container; a guest cannot destroy the store it was lent",
         )))
     }
@@ -311,23 +377,34 @@ impl<T: 'static + Send> HostWithStore<T> for SharedCtx {
         accessor: &Accessor<T, Self>,
         name: String,
     ) -> wash_runtime::wasmtime::Result<Result<bool, WitError>> {
-        Ok(Ok(resolve_alias(accessor, &name).await.is_ok()))
+        let mut event = start_call(accessor, "container-exists", None);
+        Ok(Ok(resolve_alias(accessor, &name, &mut event).await.is_ok()))
     }
 
     async fn copy_object(
-        _accessor: &Accessor<T, Self>,
-        _src: ObjectId,
+        accessor: &Accessor<T, Self>,
+        src: ObjectId,
         _dest: ObjectId,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
-        Ok(Err(refused("copy-object", REFUSED_OBJECT_ID_REASON)))
+        let mut event = start_call(accessor, "copy-object", Some(&src.object));
+        Ok(Err(refused(
+            &mut event,
+            Some(&src.container),
+            REFUSED_OBJECT_ID_REASON,
+        )))
     }
 
     async fn move_object(
-        _accessor: &Accessor<T, Self>,
-        _src: ObjectId,
+        accessor: &Accessor<T, Self>,
+        src: ObjectId,
         _dest: ObjectId,
     ) -> wash_runtime::wasmtime::Result<Result<(), WitError>> {
-        Ok(Err(refused("move-object", REFUSED_OBJECT_ID_REASON)))
+        let mut event = start_call(accessor, "move-object", Some(&src.object));
+        Ok(Err(refused(
+            &mut event,
+            Some(&src.container),
+            REFUSED_OBJECT_ID_REASON,
+        )))
     }
 }
 
@@ -361,7 +438,7 @@ where
 ///
 /// The host records a backend transport timeout as an uncertain effect.
 /// The guest receives a timeout error.
-fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
+pub(super) fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
     let Some(error) = error else {
         return EffectOutcome::Responded;
     };
@@ -387,17 +464,17 @@ fn store_outcome(error: Option<&StoreError>) -> EffectOutcome {
 /// that is invisible to a trace.
 async fn instrumented<T, F, R>(
     accessor: &Accessor<T, SharedCtx>,
-    operation: &'static str,
+    event: &mut Event,
     effect: F,
 ) -> wash_runtime::wasmtime::Result<Result<R, StoreError>>
 where
     T: 'static,
     F: std::future::Future<Output = Result<R, StoreError>>,
 {
-    let trace = accessor
-        .with(|mut access| wamn_engine::invocation_trace::invocation_trace(&mut access.get()));
-    trace
-        .run(async move {
+    let operation = event.method;
+    let trace = event.trace.clone();
+    event
+        .run(trace.run(async move {
             use tracing::Instrument as _;
 
             let (plugin, component_id) = plugin_and_caller(accessor)?;
@@ -466,7 +543,7 @@ where
                     StoreError::Backend(error) => error.source(),
                     _ => error.source(),
                 };
-                tracing::warn!(
+                tracing::debug!(
                     effect.operation = operation,
                     effect.outcome = observation.label(),
                     error = %error,
@@ -475,7 +552,7 @@ where
                 );
             }
             Ok(outcome)
-        })
+        }))
         .await
 }
 
@@ -486,6 +563,7 @@ where
 async fn resolve_alias<T>(
     accessor: &Accessor<T, SharedCtx>,
     store_alias: &str,
+    event: &mut Event,
 ) -> Result<ContainerHandle, BindingError>
 where
     T: 'static,
@@ -494,13 +572,64 @@ where
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(error = %error, "blobstore plugin is not registered on this host");
+            Arc::make_mut(&mut event.binding).alias = bounded(store_alias);
+            event.refuse(Failure::Unavailable);
             return Err(BindingError::unauthorized());
         }
     };
-    let store_alias = store_alias
-        .parse()
-        .map_err(|_| BindingError::unauthorized())?;
-    plugin.container_for(&component_id, &store_alias).await
+    let store_alias = parse_alias(store_alias, event)?;
+    let store = plugin.open(&component_id, &store_alias, event).await?;
+    Ok(ContainerHandle {
+        store,
+        binding: Arc::clone(&event.binding),
+    })
+}
+
+fn parse_alias(
+    store_alias: &str,
+    event: &mut Event,
+) -> Result<wamn_package::canonical_name::CanonicalName, BindingError> {
+    store_alias.parse().map_err(|_| {
+        Arc::make_mut(&mut event.binding).alias = bounded(store_alias);
+        event.refuse(Failure::InvalidAlias);
+        BindingError::unauthorized()
+    })
+}
+
+pub(super) async fn intake(
+    event: &mut Event,
+    drain: impl Future<
+        Output = wash_runtime::wasmtime::Result<
+            Result<Vec<u8>, wamn_blobstore::intake::IntakeError>,
+        >,
+    >,
+) -> wash_runtime::wasmtime::Result<Result<Vec<u8>, wamn_blobstore::intake::IntakeError>> {
+    let result = drain.await;
+    match &result {
+        Ok(Ok(body)) => event.write_body(Some(body.len())),
+        _ => event.refuse(Failure::Intake),
+    }
+    result
+}
+
+fn delete_many<'a, F, D>(
+    names: &'a [String],
+    event: &Event,
+    delete: D,
+) -> impl Future<Output = Result<(), StoreError>> + use<'a, F, D>
+where
+    F: Future<Output = Result<(), StoreError>>,
+    D: Fn(&'a str) -> F,
+{
+    // Record the request before the deadline check can skip the first poll.
+    event.state().requested = Some(names.len());
+    async move {
+        for name in names {
+            delete(name).await?;
+            wamn_blobstore::observation::record(|call| call.completed += 1);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -512,5 +641,96 @@ mod tests {
         let error = StoreError::ListingTooLarge;
         assert_eq!(store_outcome(Some(&error)), EffectOutcome::Responded);
         assert!(matches!(to_wit(&error), WitError::QuotaExceeded));
+    }
+
+    use crate::bound_http::tests::{capture, fields};
+    use std::future::{pending, ready};
+
+    #[test]
+    fn malformed_alias_warns() {
+        let (_subscriber, lines) = capture();
+        for method in ["container-exists", "get-container"] {
+            let mut event = Event::new(method, None);
+            assert!(parse_alias("", &mut event).is_err());
+            drop(event);
+            let line = lines.try_recv().unwrap();
+            assert_eq!(line["severity"], "warn");
+            assert_eq!(fields(&line)["failure"], "invalid_alias");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_blobstore_calls_emit_once() {
+        let (_subscriber, lines) = capture();
+        for dispatched in [false, true] {
+            let call = async {
+                let mut event = Event::new("write-data", Some("record"));
+                event.write_body(None);
+                if dispatched {
+                    event.state().dispatched = true;
+                    let _ = event.run::<()>(pending()).await;
+                } else {
+                    let _ = intake(&mut event, pending()).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = call => unreachable!(),
+                () = ready(()) => {}
+            }
+            let line = lines.try_recv().unwrap();
+            let data = fields(&line);
+            assert_eq!(line["severity"], if dispatched { "error" } else { "warn" });
+            assert_eq!(data["cancelled"], true);
+            assert_eq!(data["effect"].as_str(), dispatched.then_some("uncertain"));
+            assert_eq!(data["request_body_disposition"], "object-content");
+            assert!(lines.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn write_intake_failure_precedes_dispatch() {
+        let (_subscriber, lines) = capture();
+        let mut event = Event::new("write-data", Some("record"));
+        event.write_body(None);
+        let error = wamn_blobstore::intake::Intake::with_limit(0).abort("incomplete");
+        assert!(
+            intake(&mut event, ready(Ok(Err(error))))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        drop(event);
+        let line = lines.try_recv().unwrap();
+        assert_eq!(line["severity"], "warn");
+        let data = fields(&line);
+        assert_eq!(data["failure"], "intake");
+        assert_eq!(data["request_body_disposition"], "object-content");
+        assert!(data.get("request_body_size").is_none());
+        assert!(lines.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_batch_keeps_completed_deletes() {
+        let (_subscriber, lines) = capture();
+        let names = ["first".to_owned(), String::new()];
+        let mut event = Event::new("delete-objects", None);
+        let batch = delete_many(&names, &event, |name| {
+            ready(if name.is_empty() {
+                Err(StoreError::Confinement(
+                    wamn_blobstore::confinement::KeyRefusal::Empty,
+                ))
+            } else {
+                Ok(())
+            })
+        });
+        assert!(event.run(async { Ok(batch.await) }).await.unwrap().is_err());
+        drop(event);
+        let data = fields(&lines.try_recv().unwrap());
+        assert_eq!(data["requested"], names.len());
+        assert_eq!(data["completed"], 1);
+        assert_eq!(data["outcome"], "partial");
+        assert_eq!(data["failure"], "invalid_key");
+        assert!(lines.try_recv().is_err());
     }
 }

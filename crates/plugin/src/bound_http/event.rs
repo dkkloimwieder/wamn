@@ -1,21 +1,16 @@
 //! One diagnostic for the logical call, including cancellation during an attempt.
 
+use crate::call_event::{CallContext, Outbound, enabled};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use tokio::time::Instant;
 use wamn_authority::connection::ConnectionError;
 use wamn_connection::bound_http::{Header, Observation, Request, Response};
-use wamn_connection::connection::ConnectionInvocation;
 use wamn_connection::connection_facts::{ConnectionAnswer, ConnectionDefinition};
-use wamn_connection::invocation::{ReleaseContext, Scope};
 use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
 use wamn_engine::invocation_scope::InvocationScopes;
 use wamn_http::transport::{MAX_HEADER_BYTES, MAX_HEADERS};
-use wamn_identity_protocol::PrincipalId;
-use wamn_log_event::{Audience, Body, Connection, LogContext, Severity, emit};
-use wamn_registry::{AppName, Triple};
-
-use crate::scope_registry::Authority;
+use wamn_log_event::{Body, Severity};
 
 #[derive(Default)]
 pub(super) struct Attempts {
@@ -28,17 +23,12 @@ pub(super) struct Attempts {
 pub(super) struct CallEvent<'a> {
     pub requirement: &'a str,
     pub request: &'a Request,
-    pub context: Option<Arc<ReleaseContext>>,
-    pub invocation: Option<ConnectionInvocation>,
+    pub caller: CallContext,
     pub integration: Option<String>,
     pub connection: Option<uuid::Uuid>,
     pub answer: Option<Arc<ConnectionAnswer>>,
     pub attempts: Attempts,
     pub workload: Option<String>,
-    binding: Option<crate::log::Binding>,
-    application: Option<(Triple, AppName)>,
-    principal: Option<PrincipalId>,
-    run: Option<String>,
     started: Instant,
     finished: bool,
 }
@@ -81,45 +71,12 @@ impl<'a> CallEvent<'a> {
         request: &'a Request,
     ) -> Self {
         let started = Instant::now();
-        let (context, invocation, principal) = scopes
-            .read::<Scope, _>(scope, |record| {
-                (
-                    record.context.as_ref().map(Arc::clone),
-                    record.invocation.clone(),
-                    record.principal,
-                )
-            })
-            .unwrap_or_default();
-        let binding = crate::log::binding(scopes, scope);
-        let (application, user, run) = scopes
-            .read::<Authority, _>(scope, |record| {
-                let id = &record.identity;
-                let app = if context.is_none() && binding.as_ref().is_none_or(|b| b.app.is_none()) {
-                    id.project_env_key
-                        .as_ref()
-                        .zip(id.app.as_ref())
-                        .map(|(key, app)| (key.triple(), app.clone()))
-                } else {
-                    None
-                };
-                (
-                    app,
-                    id.user_id,
-                    record.causation.as_ref().map(|cause| cause.run.clone()),
-                )
-            })
-            .unwrap_or_default();
         Self {
             started,
-            binding,
+            caller: CallContext::new(scopes, scope),
             workload: None,
             requirement,
             request,
-            context,
-            invocation,
-            application,
-            run,
-            principal: principal.or(user),
             integration: None,
             connection: None,
             answer: None,
@@ -155,7 +112,7 @@ impl<'a> CallEvent<'a> {
             level = level.max(Severity::Error);
         }
         let answer = self.answer.as_deref();
-        if level < answer.map_or(Severity::Warn, |a| a.fact.log_level) {
+        if !enabled(answer, level) {
             return;
         }
 
@@ -171,34 +128,6 @@ impl<'a> CallEvent<'a> {
             retry.or(answer)
         };
         let mut fields = Map::new();
-        fields.insert("direction".into(), json!("outbound"));
-        fields.insert("requirement".into(), json!(self.requirement));
-        fields.insert("method".into(), json!(self.request.method));
-        fields.insert(
-            "duration_ms".into(),
-            json!(self.started.elapsed().as_millis()),
-        );
-        fields.insert("outcome".into(), json!(name));
-        fields.insert(
-            "policy".into(),
-            json!(if answer.is_some() {
-                "resolved"
-            } else {
-                "unresolved"
-            }),
-        );
-        if let Some(integration) = &self.integration {
-            fields.insert("integration_type".into(), json!(integration));
-        }
-        if let Some(user) = self.principal {
-            fields.insert("principal".into(), json!(user.to_string()));
-        }
-        if cancelled {
-            fields.insert("cancelled".into(), json!(true));
-        }
-        if uncertain {
-            fields.insert("effect".into(), json!("uncertain"));
-        }
         if let Some((failure, _)) = failed {
             let mut failed = json!({"outcome": failure});
             if let Some(head) = &observed.partial {
@@ -226,15 +155,20 @@ impl<'a> CallEvent<'a> {
             fields.insert("status".into(), json!(response.status));
             fields.insert("response_headers".into(), headers(&response.headers));
         }
-        let id = self.connection.map(|id| id.to_string());
-        let mut context = LogContext {
-            fields_cut,
-            run: self.run.as_deref(),
-            workload: self.workload.as_deref(),
-            component: self.binding.as_ref().map(|b| b.name.as_ref()),
-            connection: Some(Connection {
-                connection_id: id.as_deref(),
-                log_payload: answer.is_some_and(|a| a.fact.log_payload),
+        self.caller.emit(
+            level,
+            &Outbound {
+                started: self.started,
+                method: &self.request.method,
+                requirement: self.requirement,
+                integration: self.integration.as_deref(),
+                outcome: name,
+                answer,
+                cancelled,
+                uncertain,
+                fields_cut,
+                workload: self.workload.as_deref(),
+                connection_id: self.connection,
                 request_body: self
                     .request
                     .body
@@ -251,36 +185,9 @@ impl<'a> CallEvent<'a> {
                     }
                     _ => Body::None,
                 },
-            }),
-            ..Default::default()
-        };
-        if let Some(app) = self
-            .context
-            .as_ref()
-            .map(|c| c.release.as_ref())
-            .or_else(|| self.binding.as_ref()?.app.as_deref())
-        {
-            context.org = Some(app.org.as_str());
-            context.env = Some(app.env.as_str());
-            context.project = Some(app.project.as_str());
-            context.app = Some(app.app.as_str());
-            context.audience = Audience::Application;
-        } else if let Some((target, app)) = &self.application {
-            context.org = Some(target.org.as_str());
-            context.env = Some(target.env.as_str());
-            context.project = Some(target.project.as_str());
-            context.app = Some(app.as_str());
-            context.audience = Audience::Application;
-        }
-        let digest;
-        if let Some(call) = &self.invocation {
-            context.component = Some(call.component.as_str());
-            context.package = Some(call.package_id.as_str());
-            context.operation = Some(call.operation.as_str());
-            digest = call.component_digest.to_string();
-            context.digest = Some(&digest);
-        }
-        emit(level, &context, "connection call", &fields);
+            },
+            fields,
+        );
     }
 }
 
