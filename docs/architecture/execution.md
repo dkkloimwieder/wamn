@@ -749,8 +749,8 @@ The host uses the connection settings that authentication reads. It makes no ext
 
 `method` and `route` come from the trusted route definition, never from the request.
 `fields_json` also records the integration type, the principal, the duration and the request headers when known.
-The host always masks the signature header of the route.
-With an unresolved connection, it masks all header values.
+The host always masks the signature header of the route and the API key or HMAC header that the connection configures.
+If the connection is unresolved or its HTTP authentication settings cannot be read, the host masks all header values.
 
 | Body | Content |
 | --- | --- |
