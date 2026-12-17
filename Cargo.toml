@@ -94,17 +94,17 @@ wamn-http-client = { path = "crates/http-client", version = "0.1.0" }
 wamn-log-event = { path = "crates/log-event", version = "0.1.0" }
 wamn-observability = { path = "crates/observability", version = "0.1.0" }
 mimalloc = "0.1.52"
-# Stock wasmCloud v2.13.1.
+# Stock wasmCloud v2.14.0.
 # default-features off keeps the excluded `wasi-webgpu` surface disabled.
 # No `oci` here, because wamn-engine must not link it. A crate that uses the
 # OCI registry source turns `oci` on in its own manifest.
 # Pin shared crates to the versions in the wasmCloud release lockfile.
 # Conformance enforces one crates.io Wasmtime type universe.
-wash-runtime = { git = "https://github.com/wasmCloud/wasmCloud", tag = "v2.13.1", default-features = false }
+wash-runtime = { git = "https://github.com/wasmCloud/wasmCloud", tag = "v2.14.0", default-features = false }
 # Enable parallel compilation explicitly so Cranelift can use more than one core.
-wasmtime = { version = "=48.0.10", default-features = false, features = ["cache", "parallel-compilation"] }
-wasmtime-wasi = "=48.0.10"
-wasmtime-wasi-http = "=48.0.10"
+wasmtime = { version = "=48.0.11", default-features = false, features = ["cache", "parallel-compilation"] }
+wasmtime-wasi = "=48.0.11"
+wasmtime-wasi-http = "=48.0.11"
 # This revision provides typed keepalive messages and native TLS client certificates.
 pg_walstream = { git = "https://github.com/dkkloimwieder/pg-walstream", rev = "9957974fc64efb2431ba77fb2670c034da869756" }
 anyhow = "1"

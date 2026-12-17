@@ -183,8 +183,10 @@ async fn entry_call_returns_while_cli_run_waits() {
                 namespace: "test".to_owned(),
                 name: "workflow".to_owned(),
                 owner: None,
+                plugin_secrets: Vec::new(),
                 annotations: HashMap::new(),
                 service: Some(Service {
+                    ports: Vec::new(),
                     bytes: bytes.into(),
                     digest: None,
                     local_resources: LocalResources::default(),

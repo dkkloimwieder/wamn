@@ -783,8 +783,7 @@ mod tests {
         assert!(!pod_finished(None));
     }
 
-    /// A WorkloadDaemonSet with its status as runtime operator 2.13.1 writes it:
-    /// the Ready condition carries no observedGeneration.
+    /// Runtime operator 2.14.0 omits observedGeneration from the WorkloadDaemonSet Ready condition.
     fn daemon_set(digest: &str, revision: &str, hosts: i64) -> anyhow::Result<DynamicObject> {
         Ok(serde_json::from_value(json!({
             "metadata": {"name": "app-http", "generation": 3, "uid": DAEMON_SET_UID},

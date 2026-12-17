@@ -279,6 +279,7 @@ async fn print(bytes: Vec<u8>, traps: bool) -> anyhow::Result<Value> {
     let logger: Arc<dyn HostPlugin> = Arc::new(Logger::new(Arc::default()));
     let workload = Workload {
         owner: None,
+        plugin_secrets: Vec::new(),
         name: "test".into(),
         namespace: "test".into(),
         annotations: HashMap::new(),

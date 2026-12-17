@@ -62,6 +62,7 @@ async fn admitted_read_dispatches_during_workload_stop() -> anyhow::Result<()> {
                 name: "fixture".into(),
                 namespace: "test".into(),
                 owner: None,
+                plugin_secrets: Vec::new(),
                 annotations: HashMap::new(),
                 service: None,
                 components: vec![component],

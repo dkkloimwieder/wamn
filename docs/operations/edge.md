@@ -62,7 +62,7 @@ Both the platform chart and `wamn-web` default to three seconds and accept whole
 If the field is absent from `web.json`, `wamn-web` uses three seconds.
 The environment chart requires a host drain delay of at least five seconds.
 Every environment chart version from 0.1.143 through 0.1.150 defaults to five seconds. See the [environment values](../../deploy/charts/env/values.yaml).
-The bundled runtime-operator also sets five seconds in `runtime-operator/values.yaml` inside the [chart archive](../../deploy/charts/env/charts/runtime-operator-2.13.1.tgz).
+The bundled runtime-operator also sets five seconds in `runtime-operator/values.yaml` inside the [chart archive](../../deploy/charts/env/charts/runtime-operator-2.14.0.tgz).
 Each edge process keeps up to 32 idle upstream connections across all origins.
 The same renewal time applies to host, control, and identity connections. A request already in progress can finish after the connection reaches that age.
 Count trusted proxies from the direct peer toward the client. Zero uses the direct peer.

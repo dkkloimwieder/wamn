@@ -1,12 +1,12 @@
 dependencies:
 - name: runtime-operator
   repository: oci://ghcr.io/wasmcloud/charts
-  version: 2.13.1
+  version: 2.14.0
 - name: nats
   repository: https://nats-io.github.io/k8s/helm/charts
   version: 2.15.2
 - name: opentelemetry-collector
   repository: https://open-telemetry.github.io/opentelemetry-helm-charts
   version: 0.184.1
-digest: sha256:c6dbcda9b9ffae56154af19ebe11effa09786c5872d29371a0a17c24dd76cc16
-generated: "2026-12-04T07:51:37.487488066-05:00"
+digest: sha256:0545bc5460c8ced56bfa7dac677bca35b56f34fabb083c162c409e437a8e515d
+generated: "2026-12-17T00:19:56.534761632-05:00"

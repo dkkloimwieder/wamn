@@ -187,6 +187,7 @@ async fn target(engine: &Engine, components: Vec<Component>) -> DispatchTarget {
                 name: "deadline-test".to_owned(),
                 namespace: "deadline-test".to_owned(),
                 owner: None,
+                plugin_secrets: Vec::new(),
                 annotations: HashMap::new(),
                 service: None,
                 components,
