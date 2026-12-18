@@ -1,4 +1,4 @@
-//! Measure the reader with one full connection event and 50 MiB of compressed events.
+//! Measure the reader with a full event, a 50 MiB scan and a full response.
 
 #[path = "../tests/common/duckdb.rs"]
 mod duckdb;
@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use duckdb::{archive, event, fixture, full, query};
+use duckdb::{ORG, archive, event, fixture, full, query};
 use serde_json::Value;
 use wamn_control::log_read::{Outcome, Reader};
 
@@ -44,10 +44,32 @@ async fn main() -> Result<()> {
     )?;
     fs::set_permissions(&settings.binary, fs::Permissions::from_mode(0o700))?;
     let reader = Reader::new(settings);
-    for large in [false, true] {
+    for case in ["full_event", "scan", "full_response"] {
         let mut files = Vec::new();
         let mut compressed = 0;
-        let mut q = if large {
+        let mut q = if case == "full_response" {
+            let mut q = query();
+            q.row_limit = reader.settings.max_rows;
+            let count = q.row_limit as usize;
+            let per_file = count / reader.settings.max_files;
+            // One separator per row and one extra byte for the array brackets.
+            let available = reader.settings.response_bytes - count - 1;
+            let mut batch = Vec::new();
+            for index in 0..count {
+                let mut row = event();
+                let size = available / count + usize::from(index < available % count);
+                row["request_body"] =
+                    Value::String("x".repeat(size - serde_json::to_vec(&row)?.len()));
+                batch.push(row);
+                if batch.len() == per_file {
+                    let file = archive(&dir, &batch)?;
+                    compressed += file.metadata()?.len();
+                    files.push(file);
+                    batch.clear();
+                }
+            }
+            q
+        } else if case == "scan" {
             let mut random = File::open("/dev/urandom")?;
             let mut bytes = vec![0; 768 << 10];
             while compressed < 50 << 20 {
@@ -68,10 +90,12 @@ async fn main() -> Result<()> {
             files.push(file);
             q
         };
-        q.row_limit = 1;
+        if case != "full_response" {
+            q.row_limit = 1;
+        }
         let mut peak = 0;
         let start = Instant::now();
-        let read = reader.read(&work, &q, &files);
+        let read = reader.read(&work, &q, ORG, &files);
         tokio::pin!(read);
         let outcome = loop {
             tokio::select! {
@@ -81,13 +105,23 @@ async fn main() -> Result<()> {
         };
         let elapsed = start.elapsed();
         let rss: u64 = serde_json::from_slice(&fs::read(dir.path().join("rss"))?)?;
+        let Outcome::Rows(rows) = outcome else {
+            anyhow::bail!("{outcome:?}")
+        };
+        let mut encoded = 1;
+        for row in &rows {
+            encoded += serde_json::to_vec(row)?.len() + 1;
+        }
         println!(
-            "compressed={compressed} elapsed={elapsed:?} peak_rss_kib={rss} peak_spill_bytes={peak}"
+            "{case} files={} rows={} encoded_bytes={encoded} compressed={compressed} elapsed={elapsed:?} child_peak_rss_kib={rss} peak_spill_bytes={peak}",
+            files.len(),
+            rows.len()
         );
-        ensure!(
-            matches!(outcome, Outcome::Rows(ref rows) if !rows.is_empty()),
-            "{outcome:?}"
-        );
+        ensure!(!rows.is_empty());
+        if case == "full_response" {
+            ensure!(files.len() == reader.settings.max_files && rows.len() == q.row_limit as usize);
+            ensure!(encoded == reader.settings.response_bytes);
+        }
     }
     Ok(())
 }

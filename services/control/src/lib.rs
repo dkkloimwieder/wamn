@@ -86,6 +86,7 @@ pub struct Configuration {
     pub host_capture_throttle: Option<serde_json::Value>,
     /// Platform object store settings for environment host releases.
     pub object_store: Option<serde_json::Value>,
+    pub log_store: Option<log_read::LogStore>,
     pub oauth_encryption: Option<wamn_envelope::encryption::Configuration>,
 }
 

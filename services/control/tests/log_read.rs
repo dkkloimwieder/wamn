@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use duckdb::{archive, event, fixture, full, query};
+use duckdb::{ORG, archive, event, fixture, full, query};
 use serde_json::{Value, json};
 use wamn_control::log_read::{Incomplete, Outcome, Query, Reader, Refusal};
 use wamn_log_event::Severity;
@@ -41,7 +41,7 @@ async fn preserves_full_connection_event() -> Result<()> {
     let file = archive(&dir, std::slice::from_ref(&expected))?;
     let result = rows(
         Reader::new(settings)
-            .read(&dir.path().join("work"), &q, &[file])
+            .read(&dir.path().join("work"), &q, ORG, &[file])
             .await,
     )?;
     check_event(&result, &expected)
@@ -83,7 +83,7 @@ async fn preserves_text_and_filters_exact_scope() -> Result<()> {
     expected.as_object_mut().unwrap().remove("bytes");
     let result = rows(
         Reader::new(settings)
-            .read(&dir.path().join("work"), &q, &[file])
+            .read(&dir.path().join("work"), &q, ORG, &[file])
             .await,
     )?;
     check_event(&result, &expected)?;
@@ -118,7 +118,7 @@ async fn applies_age_and_threshold_then_deduplicates_before_limit() -> Result<()
     let files = [archive(&dir, &events)?, archive(&dir, &events[..1])?];
     let reader = Reader::new(settings);
     let work = dir.path().join("work");
-    let result = rows(reader.read(&work, &query(), &files).await)?;
+    let result = rows(reader.read(&work, &query(), ORG, &files).await)?;
     ensure!(
         result
             .iter()
@@ -131,7 +131,7 @@ async fn applies_age_and_threshold_then_deduplicates_before_limit() -> Result<()
     };
     for _ in 0..2 {
         let files = [archive(&dir, &events)?, archive(&dir, &events[..1])?];
-        let limited = rows(reader.read(&work, &q, &files).await)?;
+        let limited = rows(reader.read(&work, &q, ORG, &files).await)?;
         ensure!(limited == result[..3]);
     }
     Ok(())
@@ -161,7 +161,7 @@ async fn refuses_invalid_events_outside_the_requested_scope() -> Result<()> {
         }
         let file = archive(&dir, &[event(), invalid, event()])?;
         assert_eq!(
-            reader.read(&work, &q, &[file]).await,
+            reader.read(&work, &q, ORG, &[file]).await,
             Outcome::Refused(Refusal::UnreadableObject),
             "invalid {field}"
         );
@@ -185,7 +185,7 @@ async fn reaps_child_and_releases_reader_after_resource_limit() -> Result<()> {
     let (row, q) = full()?;
     let file = archive(&dir, std::slice::from_ref(&row))?;
     assert_eq!(
-        reader.read(&work, &q, &[file]).await,
+        reader.read(&work, &q, ORG, &[file]).await,
         Outcome::Refused(Refusal::ResourceLimit)
     );
     let pid: u32 = serde_json::from_slice(&fs::read(dir.path().join("pid"))?)?;
@@ -193,7 +193,7 @@ async fn reaps_child_and_releases_reader_after_resource_limit() -> Result<()> {
     ensure!(fs::read_dir(&work)?.next().is_none());
     reader.settings.memory_mib = memory;
     let file = archive(&dir, &[row])?;
-    ensure!(!rows(reader.read(&work, &q, &[file]).await)?.is_empty());
+    ensure!(!rows(reader.read(&work, &q, ORG, &[file]).await)?.is_empty());
     Ok(())
 }
 
@@ -208,19 +208,19 @@ async fn refuses_bad_objects_and_bounds_output() -> Result<()> {
     bad["time"] = json!("invalid");
     let files = [archive(&dir, &[event()])?, archive(&dir, &[bad])?];
     assert_eq!(
-        reader.read(&work, &query(), &files).await,
+        reader.read(&work, &query(), ORG, &files).await,
         Outcome::Refused(Refusal::UnreadableObject)
     );
     let file = archive(&dir, &[event(), json!({})])?;
     assert_eq!(
-        reader.read(&work, &query(), &[file]).await,
+        reader.read(&work, &query(), ORG, &[file]).await,
         Outcome::Refused(Refusal::UnreadableObject)
     );
     let mut large = event();
     large["message"] = Value::String("x".repeat(128 << 10));
     large["time"] = json!("2026-12-15T00:00:00Z");
     let file = archive(&dir, &[event(), large])?;
-    let outcome = reader.read(&work, &query(), &[file]).await;
+    let outcome = reader.read(&work, &query(), ORG, &[file]).await;
     ensure!(
         matches!(outcome, Outcome::Incomplete(ref kept, Incomplete::ResponseLimit) if kept.len() == 1),
         "{outcome:?}"
@@ -246,7 +246,7 @@ async fn busy_until_deadline_reaps_the_child() -> Result<()> {
     let q = query();
     let files = [archive(&dir, &[event()])?];
     let next = [archive(&dir, &[event()])?];
-    let first = reader.read(&work, &q, &files);
+    let first = reader.read(&work, &q, ORG, &files);
     tokio::pin!(first);
     tokio::select! {
         biased;
@@ -263,7 +263,7 @@ async fn busy_until_deadline_reaps_the_child() -> Result<()> {
         request.starts_with(&work) && request.metadata()?.permissions().mode() & 0o777 == 0o700
     );
     assert_eq!(
-        reader.read(&work, &q, &next).await,
+        reader.read(&work, &q, ORG, &next).await,
         Outcome::Refused(Refusal::Busy)
     );
     tokio::time::advance(deadline).await;
@@ -273,7 +273,7 @@ async fn busy_until_deadline_reaps_the_child() -> Result<()> {
     let script = dir.path().join("blocked.sql");
     fs::remove_file(&script)?;
     fs::copy(real, script)?;
-    ensure!(!rows(reader.read(&work, &q, &next).await)?.is_empty());
+    ensure!(!rows(reader.read(&work, &q, ORG, &next).await)?.is_empty());
     Ok(())
 }
 
@@ -326,7 +326,9 @@ async fn denies_external_reads_including_symlinks() -> Result<()> {
     let link = dir.path().join("link");
     symlink(archive(&dir, &[event()])?, &link)?;
     assert_eq!(
-        Reader::new(settings).read(&work, &query(), &[link]).await,
+        Reader::new(settings)
+            .read(&work, &query(), ORG, &[link])
+            .await,
         Outcome::Refused(Refusal::UnreadableObject)
     );
     Ok(())

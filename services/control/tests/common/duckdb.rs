@@ -19,6 +19,8 @@ use uuid::Uuid;
 use wamn_control::log_read::{Query, Settings};
 use wamn_log_event::{Audience, Body, Connection, JsonLayer, LogContext, Origin, Severity, emit};
 
+pub const ORG: &str = "alpha";
+
 fn extract(binary: &Path) -> Result<()> {
     let image = include_str!("../../../../deploy/duckdb-image").trim();
     let name = Uuid::new_v4().to_string();
@@ -71,7 +73,6 @@ fn retention() -> BTreeMap<Severity, u32> {
 
 pub fn query() -> Query<'static> {
     Query {
-        org: "alpha",
         env: "dev",
         project: "demo",
         app: "client",
@@ -93,7 +94,7 @@ pub fn event() -> Value {
         "container":"host", "event_id":Uuid::new_v4().to_string(),
         "time":"2026-12-17T02:03:04.123456789Z", "service":"host", "severity":"info",
         "message":"2026-12-17", "origin":"guest", "audience":"application",
-        "org":"alpha", "env":"dev", "project":"demo", "app":"client",
+        "org":ORG, "env":"dev", "project":"demo", "app":"client",
         "component":"api", "workload":"worker", "package":"007", "digest":"00012.50",
         "operation":"call", "run":"true", "trace_id":"null", "span_id":"false",
         "connection_id":"example", "request_body":"", "response_body":"café ☕",
@@ -114,7 +115,7 @@ pub fn full() -> Result<(Value, Query<'static>)> {
     let app = LogContext {
         audience: Audience::Application,
         origin: Origin::Guest,
-        org: Some(q.org),
+        org: Some(ORG),
         env: Some(q.env),
         project: Some(q.project),
         app: Some(q.app),
