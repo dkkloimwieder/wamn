@@ -141,7 +141,7 @@ A line that is not a wamn event becomes a platform record with four fields: `tim
 
 ### Results
 
-Run `review-r2` at commit `1ebe4f813` passed in 17 seconds. Its records are in `/var/tmp/wamn-records/collector-check/1ebe4f813/review-r2/`.
+Run `final` at commit `72c2e9d74` passed in 15 seconds. Its records are in `/var/tmp/wamn-records/collector-check/72c2e9d74/final/`.
 The test wrote all input as CRI lines with 16 KiB partial lines, and it read only finished objects.
 Every check passed:
 
@@ -165,12 +165,12 @@ The encoder always stamps the current time, and the collector, not the encoder, 
 | Object | Stored bytes | Uncompressed bytes |
 | --- | --- | --- |
 | `retention=14d/apps/org=alpha`, late event hour | 209 | 263 |
-| `retention=14d/apps/org=alpha`, two applications and the two body cases | 437 | 1576 |
-| `retention=14d/platform/cluster=local`, platform text hour | 421 | 2313 |
-| `retention=30d/apps/org=alpha`, 1 MiB `fields_json` | 1304 | 1048888 |
-| `retention=7d/apps/org=alpha`, exact text events | 1088 | 10831 |
-| `retention=90d/apps/org=alpha`, two 1 MiB bodies | 18745 | 12583485 |
-| `retention=90d/apps/org=beta` | 205 | 261 |
+| `retention=14d/apps/org=alpha`, two applications and the two body cases | 435 | 1576 |
+| `retention=14d/platform/cluster=local`, platform text hour | 450 | 2837 |
+| `retention=30d/apps/org=alpha`, 1 MiB `fields_json` | 1305 | 1048888 |
+| `retention=7d/apps/org=alpha`, exact text events | 1081 | 10831 |
+| `retention=90d/apps/org=alpha`, two 1 MiB bodies | 18726 | 12583485 |
+| `retention=90d/apps/org=beta` | 206 | 261 |
 | `retention=90d/platform/cluster=local` | 209 | 265 |
 
 The wamn-storage client reports a refused read, write or delete with `AccessDenied`, and the test requires that type.
