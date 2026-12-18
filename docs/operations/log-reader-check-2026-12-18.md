@@ -75,37 +75,7 @@ The reader does not do the collector's check again.
 
 The operator makes the reader key of an org outside control, and control reads it from a file for each query.
 The key has two rights only. It can get objects under the four application prefixes of the org, and it can list the bucket with these prefixes.
-Make the key with the RustFS client `rc`, as the tests do:
-
-1. Write a policy file with the four prefixes of the org. Take the days from `deploy/charts/logs/files/retention`.
-
-   ```json
-   {"Version":"2012-10-17","Statement":[
-     {"Effect":"Allow","Action":["s3:GetObject"],"Resource":[
-       "arn:aws:s3:::<bucket>/logs/retention=7d/apps/org=<org>/*",
-       "arn:aws:s3:::<bucket>/logs/retention=14d/apps/org=<org>/*",
-       "arn:aws:s3:::<bucket>/logs/retention=30d/apps/org=<org>/*",
-       "arn:aws:s3:::<bucket>/logs/retention=90d/apps/org=<org>/*"]},
-     {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::<bucket>"],
-      "Condition":{"StringLike":{"s3:prefix":[
-       "logs/retention=7d/apps/org=<org>/*",
-       "logs/retention=14d/apps/org=<org>/*",
-       "logs/retention=30d/apps/org=<org>/*",
-       "logs/retention=90d/apps/org=<org>/*"]}}}]}
-   ```
-
-2. Add a user, create the policy from the file and attach it to the user:
-
-   ```bash
-   rc admin user add <alias>/ "$ACCOUNT" "$SECRET"
-   rc admin policy create <alias>/ logs-reader-<org> policy.json
-   rc admin policy attach <alias>/ logs-reader-<org> --user "$ACCOUNT"
-   ```
-
-3. Put the key in the file that `log_store.credential_file` names, as JSON with the fields `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`. The org chart does not mount this file yet.
-
-If the key changes, write the new file. The next query uses it, and control needs no restart.
-On GCS, control uses its pod credentials and reads no key file.
+The steps are in [Org log reader key](deployment.md#org-log-reader-key).
 
 ## Store behavior
 
@@ -115,6 +85,8 @@ On GCS, control uses its pod credentials and reads no key file.
 
 ## Archive selection
 
+The store must list keys in sorted order, as S3 and RustFS do. The reader stops a listing at the first key past the requested hours.
+A test forces pages of two keys at a test proxy, and the selection stays correct over more than one page.
 The reader makes one list request for each needed retention class, plus one for each further page.
 Each listing covers the org prefix `logs/retention=<days>d/apps/org=<org>/`.
 It starts at the later of the range start and the retention boundary of the class, rounded down to the hour.
@@ -135,3 +107,22 @@ If the caller goes away or the deadline passes during a download, the reader rem
 The archive tests do not check the permissions of the reader key at the store directly.
 The collector test covers those permissions.
 The archive tests check which prefixes the reader lists and which objects it gets, at a test proxy.
+
+## Route
+
+The route `log.read` (bead `wamn-7fo2u.3`) gives each reader refusal as an existing route refusal.
+
+| Reader refusal | Route answer |
+| --- | --- |
+| Busy | Retry after 1000 ms |
+| NoStore, also a missing reader key file | `not_found` on the field `log_store` |
+| NotFound, an object deleted after the listing | `not_found` on the field `object` |
+| RangeLimit, FileLimit, ByteLimit, ResourceLimit | `invalid_input` on the field `start`, with a request for a shorter range |
+| AccessDenied, StoreOther, Deadline, UnreadableObject, ChildFailure | Execution failed |
+
+A store refusal of control's own key is not a refusal of the caller, so AccessDenied does not give the caller's permission refusal.
+An incomplete result keeps its rows and has `incomplete` set to `response_limit`.
+
+The response limit of the reader is 15 MiB. The remaining 1 MiB of the CLI's 16 MiB limit holds the response envelope.
+A unit test fills 1000 rows to exactly 15 MiB and makes sure that the whole response fits the CLI limit.
+The measurement example ran again at `32cdad15f` with the new paths. The largest result, now 15 MiB, took 529 ms with a child peak of 137,728 KiB and no spill.

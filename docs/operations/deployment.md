@@ -283,6 +283,57 @@ If the logs install fails after the platform is installed, install the logs rele
 wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only logs
 ```
 
+### Org log reader key
+
+Control reads application logs of its org from the log store with a reader key.
+When `logs.enabled` is true, the org install gives control the store settings of the collector.
+It also mounts the Secret `wamn-logs-reader` from the org namespace at `/etc/wamn/log-reader`.
+The org chart does not make this Secret. If it does not exist, `wamn logs read` refuses with `not_found` on the field `log_store`.
+On kind, `cargo xtask journey-inputs` for the org makes a reader account and writes the Secret.
+The store must list keys in sorted order, as S3 and RustFS do. The reader stops a listing at the first key past the requested hours.
+
+To make the key on another S3 store, do these steps:
+
+1. Write a policy file with the four application prefixes of the org. Take the days from [the retention file](../../deploy/charts/logs/files/retention).
+   ```json
+   {"Version":"2012-10-17","Statement":[
+     {"Effect":"Allow","Action":["s3:GetObject"],"Resource":[
+       "arn:aws:s3:::<bucket>/logs/retention=7d/apps/org=<org>/*",
+       "arn:aws:s3:::<bucket>/logs/retention=14d/apps/org=<org>/*",
+       "arn:aws:s3:::<bucket>/logs/retention=30d/apps/org=<org>/*",
+       "arn:aws:s3:::<bucket>/logs/retention=90d/apps/org=<org>/*"]},
+     {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::<bucket>"],
+      "Condition":{"StringLike":{"s3:prefix":[
+       "logs/retention=7d/apps/org=<org>/*",
+       "logs/retention=14d/apps/org=<org>/*",
+       "logs/retention=30d/apps/org=<org>/*",
+       "logs/retention=90d/apps/org=<org>/*"]}}}]}
+   ```
+2. Add a user, create the policy from the file, and attach the policy to the user. With RustFS, use `rc`:
+   ```bash
+   rc admin user add <alias>/ "$ACCOUNT" "$SECRET"
+   rc admin policy create <alias>/ logs-reader-<org> policy.json
+   rc admin policy attach <alias>/ logs-reader-<org> --user "$ACCOUNT"
+   ```
+3. Write the key as JSON with the fields `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY` to the key `credentials.json` of the Secret `wamn-logs-reader` in the org namespace. Do not put the key in Helm values.
+
+If the key changes, replace the Secret. Kubernetes updates the mounted file, and the next query uses it. Control needs no restart.
+On GCS, control uses its pod credentials and reads no key file. The GCS check is not done yet.
+
+### Read application logs
+
+An org admin or the admin of the project reads the logs of one application with `wamn logs read`.
+The command prints one JSON object for each event.
+
+```bash
+wamn logs read --project <project> --env <env> --app <app> \
+  --start 2026-12-18T10:00:00Z --end 2026-12-18T11:00:00Z --lowest info --row-limit 100
+```
+
+The time range is at most 7 days. `--connection-id`, `--run` and `--trace-id` limit the result further.
+If the result is incomplete, the command prints the rows, names the reason, and exits with an error.
+Application grants do not give access to logs yet (`wamn-6fjy0`).
+
 For app file storage on kind, bind a connection with `integration_type` and `auth_type` set to `s3`.
 Set the connection's `parameters` to these values. Use a nonempty `prefix` for the app's files.
 
