@@ -62,3 +62,40 @@ This includes the event id, `time`, the 1 MiB `fields_json`, the `truncated` lis
 
 Any application message, field or body can hold date-like text, so the archive cannot depend on the value of a field.
 The owner chose gzip JSON lines from the same stock collector.
+
+## Gzip JSON lines check
+
+Commit `0a1e522c2` holds this check, and run `jsonl-r1` passed in 78 seconds.
+Its records are in `/var/tmp/wamn-records/collector-check/e8fb2101f/jsonl-r1/`.
+The S3 output used `format json_lines`, `compression gzip` and `json_date_key false`.
+The test wrote the same objects as the Parquet check, one batch per object.
+It made sure that each downloaded object starts with the gzip magic bytes, so the client got the stored bytes.
+DuckDB read all objects with `read_json` with these settings:
+
+```sql
+read_json('/data/*.jsonl.gz', format='newline_delimited', compression='gzip',
+    auto_detect=false, ignore_errors=false, maximum_object_size=20971520, columns={...})
+```
+
+The stated columns are `schema_version` as `INTEGER`, `truncated` as `VARCHAR[]`, and every other envelope field as `VARCHAR`.
+The test makes sure that every field of every original event is a stated column.
+The query parses `time` as `TIMESTAMPTZ` for the filter and the order, and it returns the original `time` text.
+Every decoded field value matched the original, and every absent field read as null.
+
+| Object | Content | Stored bytes | Uncompressed bytes |
+| --- | --- | --- | --- |
+| A | two application messages, one with a 1 MiB `fields_json` and `truncated` | 1448 | 1049155 |
+| B | connection event with body, connection and trace fields | 325 | 574 |
+| C-date | `2026-12-17` | 304 | 511 |
+| C-utc | `2026-12-17T10:00:00Z` | 303 | 521 |
+| C-micros | `2026-12-17T10:00:00.123456Z` | 310 | 528 |
+| C-local | `2026-12-17 10:00:00` | 308 | 520 |
+| C-time | `10:00:00` | 305 | 509 |
+| C-integer | `1765965600` | 312 | 511 |
+| C-decimal | `12.5` | 307 | 505 |
+| C-boolean | `true` | 308 | 505 |
+| D | ordinary text | 303 | 503 |
+| E | two escape-heavy bodies of 1 MiB each | 18712 | 12583411 |
+
+Each `C` object also holds `2026-12-17T10:00:00Z` in `request_body` and `10:00:00` in `response_body`.
+The E event is 12 MiB as JSON, because each body byte is a control character that JSON escapes as six bytes.
