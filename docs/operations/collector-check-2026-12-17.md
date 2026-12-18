@@ -119,7 +119,7 @@ The SERVICE section sets `multiline_buffer_limit 20971520`.
 Tail uses a 32 KiB chunk and a 64 KiB maximum buffer for the physical CRI lines.
 The S3 output uses `format json_lines`, `compression gzip`, `json_date_key false`, `use_put_object On`, a `store_dir` and a finite `store_dir_limit_size`.
 The test uses an upload timeout of 2 seconds and a store limit of 64M.
-There is no `unify_tag`.
+The S3 output has no `unify_tag` setting. That setting belongs to the GCS output, and it stays off there.
 
 Routing uses only fields that the event already has: `schema_version`, `event_id`, `time`, `severity`, `audience`, `org`, `env`, `project` and `app`.
 No encoder change was necessary.
@@ -179,6 +179,8 @@ The test `collector_store_outage` at commit `4e0c71fce` ran once and is not part
 Its records are in `/var/tmp/wamn-records/collector-check/4e0c71fce/outage/`.
 The test stopped the RustFS container, wrote 50 known events, waited, and started RustFS again.
 A loopback relay kept the collector's endpoint fixed, because Docker can assign a new port at restart.
+The collector used the settings of commit `4e0c71fce`: `use_put_object On`, `compression gzip`, an upload timeout of 2 seconds, and a store limit of 64M or 1M.
+That commit did not set `total_file_size`, so the plugin default applied. The later setting of 5242880 bytes does not change these cases, because both store limits and both batches stayed below 5 MiB.
 
 | Case | Sent | Delivered | Lost | Duplicated | Peak store bytes |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +189,10 @@ A loopback relay kept the collector's endpoint fixed, because Docker can assign 
 | After the second restart, the next 50 events | 50 | 50 | 0 | 0 | not measured |
 
 Above the limit, the plugin discards data that does not fit in its store, and it delivers new events after the store comes back.
-The peak store size stayed below the limit.
+The peak store size is a sampled peak. The test read the size of the store directory every 50 ms, from the first write until 10 seconds after the last write, while RustFS was down.
+The sampled peak stayed below the limit. A short peak between two samples is not measured.
+The test did not record the store size at the end of that window, so it does not show how much data was still buffered while RustFS was down.
+When the observation ended, after the restart, the store directory held 0 bytes in both cases, and the object list had not changed for more than 2 seconds.
 
 ## Left for kind
 

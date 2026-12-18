@@ -533,7 +533,7 @@ logs/retention=<days>d/apps/org=<org>/hour=<UTC-hour>/<uuid>.jsonl.gz
 logs/retention=<days>d/platform/cluster=<cluster>/hour=<UTC-hour>/<uuid>.jsonl.gz
 ```
 
-Four prefix lifecycle rules cover the entire archive; each org reader receives access to its own four application/org prefixes. All four share one query budget. Application output tags contain retention class, audience, org and event hour; platform tags contain retention class, audience, cluster and event hour. Keep `env`, `project` and `app` as trusted row columns, rather than separate upload streams. Keep `unify_tag` off so different organizations, audiences and retention classes do not mix. Idle scopes do not imply periodic empty uploads. Generate explicit unique filenames with `$UUID` and encode path/tag components unambiguously. Normalize actual stored keys: GCS configuration starts `logs/...`, while S3's request key format starts `/logs/...`.
+Four prefix lifecycle rules cover the entire archive; each org reader receives access to its own four application/org prefixes. All four share one query budget. Application output tags contain retention class, audience, org and event hour; platform tags contain retention class, audience, cluster and event hour. Keep `env`, `project` and `app` as trusted row columns, rather than separate upload streams. `unify_tag` is a setting of the GCS output: keep it off on GKE so different organizations, audiences and retention classes do not mix. The S3 output has no such setting. Idle scopes do not imply periodic empty uploads. Generate explicit unique filenames with `$UUID` and encode path/tag components unambiguously. Normalize actual stored keys: GCS configuration starts `logs/...`, while S3's request key format starts `/logs/...`.
 
 This grouping does not broaden control's existing planned org-prefix grant. It reduces sparse files at the cost of reading other applications' records within an org/hour. Authorize the requested full application scope before listing, then apply exact audience/env/project/app row predicates before deduplication, ordering and limiting. Those extra scanned records count against the same file/byte/deadline budget. No adaptive partitioning or compaction service is introduced.
 
@@ -1340,13 +1340,13 @@ References retain their pinned revisions as listed in â€œHow this was checked.â€
 | [L6] | Fluent Bit Tail, offsets, buffers and source-file handling; [pinned chart defaults](https://github.com/fluent/helm-charts/blob/fluent-bit-0.59.0/charts/fluent-bit/values.yaml), [v5.1.5 size parsers](https://github.com/fluent/fluent-bit/blob/v5.1.5/src/flb_utils.c), and [Tail buffer settings](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/in_tail/tail.c). |
 | [L7] | Native GCS output; [v5.1.5 upload-time/key generation](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/out_gcs/gcs.c) and [per-tag storage](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/out_gcs/gcs_store.c). |
 | [L8] | Native S3 output and Parquet PUT mode; [pinned key formatting](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/out_s3/s3.c). |
-| [L9] | AWS image's upstream version; [Arrow build flag](https://github.com/aws/aws-for-fluent-bit/blob/v3.5.12/scripts/dockerfiles/build/Dockerfile.compile) and [stock chart version](https://github.com/fluent/helm-charts/blob/fluent-bit-0.59.0/charts/fluent-bit/Chart.yaml). |
+| [L9] | AWS for Fluent Bit 3.5.13 image source and its upstream version; [build file](https://github.com/aws/aws-for-fluent-bit/blob/v3.5.13/scripts/dockerfiles/build/Dockerfile.compile) and [stock chart version](https://github.com/fluent/helm-charts/blob/fluent-bit-0.59.0/charts/fluent-bit/Chart.yaml). |
 | [L10] | Existing WAMN storage clients; [streaming object APIs](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/crates/storage/src/store.rs), [GKE workload identity](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity), and [GCS managed folders](https://docs.cloud.google.com/storage/docs/managed-folders). |
 | [L11] | Existing host OTLP settings; [current GCP logs/traces archive](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/deploy/charts/platform/values-gcp.yaml). |
 | [L12] | Kubernetes source logs, rotation, previous-container access and node history. |
 | [L13] | GCS lifecycle rules and timing; [S3 lifecycle prefix filters](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-filters.html). RustFS parity is a deployment check. |
 | [L14] | Arrow JSON inference, including nested values and date-like strings. |
-| [L15] | DuckDB Parquet reading; [JSON-lines alternative](https://duckdb.org/docs/stable/data/json/loading_json). |
+| [L15] | DuckDB JSON-lines reading with stated column types; [Parquet reading](https://duckdb.org/docs/stable/data/parquet/overview) for a later review. |
 | [L16] | Existing control authorization; [route authority declarations](https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/crates/routes/src/host_route.rs). |
 | [L17] | Existing control scratch/resources; [DuckDB configuration](https://duckdb.org/docs/2.0/configuration/overview) and [allocation limits](https://duckdb.org/docs/2.0/guides/performance/oom). |
 | [L18] | JSON escaping; [Fluent Bit multiline limits](https://docs.fluentbit.io/manual/data-pipeline/parsers/multiline-parsing), [v5.1.5 global setting](https://github.com/fluent/fluent-bit/blob/v5.1.5/src/flb_config.c), and [truncation implementation](https://github.com/fluent/fluent-bit/blob/v5.1.5/src/multiline/flb_ml_group.c). The 12 MiB top-level / 14 MiB nested examples are calculated from two escaped 1 MiB strings. |
@@ -1414,13 +1414,13 @@ References retain their pinned revisions as listed in â€œHow this was checked.â€
 [L6]: https://docs.fluentbit.io/manual/data-pipeline/inputs/tail
 [L7]: https://docs.fluentbit.io/manual/data-pipeline/outputs/gcs
 [L8]: https://docs.fluentbit.io/manual/data-pipeline/outputs/s3
-[L9]: https://github.com/aws/aws-for-fluent-bit/blob/v3.5.12/linux.version
+[L9]: https://github.com/aws/aws-for-fluent-bit/blob/v3.5.13/linux.version
 [L10]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/crates/storage/src/client.rs
 [L11]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/deploy/charts/env/templates/host.yaml
 [L12]: https://kubernetes.io/docs/concepts/cluster-administration/logging/
 [L13]: https://docs.cloud.google.com/storage/docs/lifecycle
 [L14]: https://arrow.apache.org/docs/cpp/json.html
-[L15]: https://duckdb.org/docs/stable/data/parquet/overview
+[L15]: https://duckdb.org/docs/stable/data/json/loading_json
 [L16]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/services/control/src/control_route.rs
 [L17]: https://github.com/dkkloimwieder/wamn/blob/7a44f4e2f937d10526b5b712bf4fa00b2ece5aee/deploy/charts/org/templates/control.yaml
 [L18]: https://www.rfc-editor.org/rfc/rfc8259#section-7
