@@ -42,6 +42,7 @@ type TraceCheck = Box<dyn FnOnce(&Path) -> anyhow::Result<()> + Send>;
 #[derive(Default)]
 struct Capture {
     results: Option<PathBuf>,
+    log_namespace: Option<&'static str>,
     trace_start: Option<traces::Position>,
     trace_check: Option<TraceCheck>,
     errors: Vec<anyhow::Error>,
@@ -134,7 +135,7 @@ where
     }
     if let Some(cluster) = &cluster {
         if let Some(root) = &results {
-            let (traces, nats) = tokio::join!(
+            let (traces, nats, logs) = tokio::join!(
                 async {
                     if let Some(start) = &capture.trace_start {
                         collect("capture traces", async {
@@ -153,8 +154,16 @@ where
                     "save NATS diagnostics",
                     nats::save(cluster, root, started, false),
                 ),
+                collect("save pod logs", async {
+                    if let Some(namespace) = capture.log_namespace {
+                        let pods = Api::<Pod>::namespaced(cluster.client.clone(), namespace);
+                        capture_logs(&pods, &root.join(namespace), &cluster.observer_password)
+                            .await;
+                    }
+                    Ok(())
+                }),
             );
-            errors.extend([traces, nats].into_iter().filter_map(Result::err));
+            errors.extend([traces, nats, logs].into_iter().filter_map(Result::err));
         }
         if wait_for_workers {
             for namespace in &capture.envs {
@@ -202,6 +211,22 @@ where
         Ok(result) => result.and(cleanup_result).and(evidence),
         Err(payload) => resume_unwind(payload),
     }
+}
+
+/// Save the namespace's pod logs even when the journey passes.
+pub(crate) fn capture_pod_logs(namespace: &'static str) {
+    CAPTURE.with(|capture| capture.borrow_mut().log_namespace = Some(namespace));
+}
+
+pub(crate) fn result_path(file: &str) -> anyhow::Result<PathBuf> {
+    CAPTURE.with(|capture| {
+        Ok(capture
+            .borrow()
+            .results
+            .as_ref()
+            .context(MISSING_RESULTS)?
+            .join(file))
+    })
 }
 
 /// Require trace capture and check the saved file after the journey body passes.

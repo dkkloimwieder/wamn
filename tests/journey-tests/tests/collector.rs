@@ -28,23 +28,24 @@ use wamn_log_event::{
 use wamn_platform_install::install::{LOGS, LOGS_WRITER, WRITER_KEYS};
 use wamn_storage::{
     client::s3,
-    store::{ObjectErrorType, ObjectPath, Objects},
+    store::{ObjectError, ObjectErrorType, ObjectPath, Objects},
 };
 
 const SOURCES: &str = include_str!("../../../deploy/charts/logs/files/sources");
 const RETENTION: &str = include_str!("../../../deploy/charts/logs/files/retention");
 const WAIT: Duration = Duration::from_secs(120);
+const PADDING_LINE_BYTES: usize = 8192;
 const SIDECAR: &str = "host-sidecar";
 const OUTSIDE: &str = "default";
 
 common::journey! {
     "requires: cluster, docker, bin:helm, bin:gzip, env:WAMN_RESULTS",
     async fn collector_preserves_container_events() -> anyhow::Result<()> {
-        let dir = std::env::var("WAMN_RESULTS")?;
-        ensure!(!dir.is_empty(), "missing results directory");
+        common::failure::capture_pod_logs(LOGS);
+        let path = common::failure::result_path("collector.json")?;
         let mut report = json!({});
         let result = exercise(&mut report).await;
-        std::fs::write(Path::new(&dir).join("collector.json"), serde_json::to_vec_pretty(&report)?)?;
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?)?;
         result
     }
 }
@@ -337,7 +338,8 @@ async fn exercise(report: &mut Value) -> Result<()> {
                 row: full_event()?,
             };
             let collector = collector_id(client, node).await?;
-            rotate(client, &selected, &real, container, node, &full.row, report).await?;
+            archive.full_line =
+                rotate(client, &selected, &real, container, node, &full.row, report).await?;
             let [host, control, plain, forged] = markers;
             let events = [host, control, plain, forged, full];
             let result = archive.poll(&reader, &events, &pod, upload).await;
@@ -345,8 +347,9 @@ async fn exercise(report: &mut Value) -> Result<()> {
             if let Ok(bytes) = &memory {
                 report["peak_memory_bytes"] = json!(bytes);
             }
-            archive.check(&events[4].row, report)?;
+            archive.record(&events[4].row, report, result.is_ok());
             result?;
+            archive.check(report)?;
             access?;
             memory?;
             Ok::<_, anyhow::Error>(())
@@ -542,7 +545,7 @@ async fn rotate(
     node: &str,
     event: &Value,
     report: &mut Value,
-) -> Result<()> {
+) -> Result<String> {
     let request =
         hyper::Request::get(format!("/api/v1/nodes/{node}/proxy/configz")).body(Vec::new())?;
     let config: Value = client.request(request).await?;
@@ -567,15 +570,15 @@ async fn rotate(
         .try_into()?;
     let pieces = period.as_secs() * 2 + 2;
     // Leave room for CRI headers on each 8 KiB padding line.
-    let padding = limit / (8192 + 64);
-    let line = serde_json::to_vec(event)?;
+    let padding = limit / (PADDING_LINE_BYTES + 64);
+    let line = serde_json::to_string(event)?;
     report["event_bytes"] = json!(line.len());
     let mut input = format!(
         "{padding} {pieces} {}\n",
         line.len() / (usize::try_from(pieces)? + 1)
     )
     .into_bytes();
-    input.extend(line);
+    input.extend_from_slice(line.as_bytes());
     input.push(b'\n');
     let name = pod.name_any();
     write(api, &name, container, "event", &input).await?;
@@ -618,7 +621,7 @@ async fn rotate(
     }
     report["cri_files"] = partials;
     report["overlap"] = json!(overlap > 1);
-    Ok(())
+    Ok(line)
 }
 
 async fn download(reader: &Objects, key: &str) -> Result<Vec<u8>> {
@@ -626,7 +629,10 @@ async fn download(reader: &Objects, key: &str) -> Result<Vec<u8>> {
         .get(&ObjectPath::new(key)?)
         .await
         .map_err(|e| anyhow::anyhow!("read archive: {:?}", e.type_()))?;
-    let bytes = object.bytes().await.ok().context("read object bytes")?;
+    let bytes = object
+        .bytes()
+        .await
+        .map_err(|e| anyhow::anyhow!("read object bytes: {:?}", ObjectError::from(e).type_()))?;
     let mut gzip = Command::new("gzip")
         .arg("-dc")
         .stdin(Stdio::piped())
@@ -725,6 +731,8 @@ struct Archive {
     excluded: bool,
     marker_key: Option<String>,
     copies: Vec<Value>,
+    full_line: String,
+    pieces: Vec<Value>,
 }
 
 impl Archive {
@@ -743,9 +751,12 @@ impl Archive {
                     if self.seen.contains(&key) {
                         continue;
                     }
-                    let bytes = download(reader, &key).await?;
-                    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                        let row: Value = serde_json::from_slice(line)?;
+                    let bytes = download(reader, &key)
+                        .await
+                        .with_context(|| format!("download archive object {key}"))?;
+                    'records: for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                        let row: Value = serde_json::from_slice(line)
+                            .with_context(|| format!("decode archive object {key}"))?;
                         self.excluded |= negative.iter().any(|text| row["message"] == *text);
                         for (i, event) in events.iter().enumerate() {
                             let found = match event.row.get("event_id") {
@@ -763,8 +774,24 @@ impl Archive {
                                 if i == 4 {
                                     self.copies.push(row);
                                 }
-                                break;
+                                continue 'records;
                             }
+                        }
+                        if let Some(full) = events.get(4)
+                            && row["audience"] == "platform"
+                            && row.get("event_id").is_none()
+                            && row["pod"] == pod
+                            && row["namespace"] == full.source["namespace"]
+                            && row["container"] == full.source["container"]
+                            && let Some(message) = row["message"].as_str()
+                            && !message.is_empty()
+                            // Skip numeric stderr padding before searching the full line.
+                            && !(message.len() == PADDING_LINE_BYTES - 1 && message.bytes().all(|b| b.is_ascii_digit()))
+                            && (message
+                                .contains(full.row["event_id"].as_str().context("full event id")?)
+                                || self.full_line.contains(message))
+                        {
+                            self.pieces.push(row);
                         }
                     }
                     self.seen.insert(key);
@@ -784,9 +811,20 @@ impl Archive {
         .context("archive did not settle")?
     }
 
-    fn check(&self, full: &Value, report: &mut Value) -> Result<()> {
+    fn record(&mut self, full: &Value, report: &mut Value, settled: bool) {
         report["content"] = content(full, &self.copies);
-        report["outcome"] = json!(if report["content"]["exact"] != true {
+        // Platform text carries the CRI timestamp. Objects may arrive out of order.
+        self.pieces
+            .sort_by(|a, b| a["time"].as_str().cmp(&b["time"].as_str()));
+        let messages = self.pieces.iter().filter_map(|row| row["message"].as_str());
+        let lengths: Vec<_> = messages.clone().map(str::len).collect();
+        let total = lengths.iter().sum::<usize>();
+        let exact = total == self.full_line.len()
+            && messages.flat_map(str::bytes).eq(self.full_line.bytes());
+        report["content"]["platform_text"] = json!({
+            "count": lengths.len(), "piece_bytes": lengths, "total_bytes": total, "exact": exact
+        });
+        report["outcome"] = json!(if !settled || report["content"]["exact"] != true {
             "fail"
         } else if report["overlap"] == true {
             "pass"
@@ -795,6 +833,9 @@ impl Archive {
         });
         let [host, control, plain, conflict, full] = self.matches;
         report["archive"] = json!({"host":host,"control":control,"plain":plain,"conflict":conflict,"full":full,"excluded_seen":self.excluded});
+    }
+
+    fn check(&self, report: &Value) -> Result<()> {
         ensure!(
             report["content"]["exact"] == true,
             "full event missing, duplicated or changed"
