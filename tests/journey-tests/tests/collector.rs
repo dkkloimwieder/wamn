@@ -383,11 +383,7 @@ async fn markers(
         forged[field] = json!("forged");
     }
     let text = format!("plain-{pod}");
-    let message = include_str!("../../../deploy/charts/logs/files/route.lua")
-        .lines()
-        .find_map(|line| line.strip_prefix("local replacement = "))
-        .context("collector replacement message")?;
-    let message: &str = serde_json::from_str(message)?;
+    let message = "Invalid log event omitted";
     let plain =
         json!({"message":message,"bytes":text.len(),"severity":"info","audience":"platform"});
     let positive = format!("{text}\n{forged}\n");
