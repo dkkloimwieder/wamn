@@ -1,5 +1,8 @@
 //! Check the stock collector's gzip files against the emitted JSON lines.
 
+#[path = "collector/chart.rs"]
+mod chart;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
 use std::io::Write;
@@ -32,6 +35,18 @@ use wamn_test_infrastructure::containers::{
     create_object_store_account, object_store_admin, pinned_image, start_object_store,
 };
 
+const CHART: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/logs");
+const POD: &str = "hostgroup-h-alpha-dev-abc123-xyz";
+const NAMESPACE: &str = "alpha--dev";
+const CONTAINER: &str = "host";
+
+fn collector_image() -> &'static str {
+    include_str!("../../../deploy/charts/logs/values.yaml")
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("repository: "))
+        .expect("collector image")
+}
+
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 const BUCKET: &str = "diagnostics";
 const CLUSTER: &str = "local";
@@ -60,7 +75,14 @@ fn cri(file: &mut File, time: &str, text: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
+fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
+    let log = |container: &str| {
+        File::create(input.join(format!(
+            "{POD}_{NAMESPACE}_{container}-{}.log",
+            "a".repeat(64)
+        )))
+    };
+    let mut file = log(CONTAINER)?;
     let (sender, lines) = mpsc::channel();
     let layer = JsonLayer {
         service: "host",
@@ -85,6 +107,11 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
             };
             if let Some(stamp) = event_time {
                 event["time"] = json!(stamp.to_rfc3339_opts(SecondsFormat::Micros, true));
+                if group == "late" {
+                    for field in ["cluster", "namespace", "pod", "container"] {
+                        event[field] = json!("forged");
+                    }
+                }
                 line = serde_json::to_vec(&event)?;
             }
             cri(&mut file, &time, &line)?;
@@ -225,6 +252,30 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
             "platform_text",
             json!({"time":observed,"message":text,"severity":"info","audience":"platform"}),
         ));
+    }
+    emit(
+        Severity::Info,
+        &application(),
+        "unknown source",
+        empty.as_object().unwrap(),
+    );
+    let mut unknown: Value = serde_json::from_slice(&lines.try_recv()?)?;
+    unknown["container"] = json!(CONTAINER);
+    let text = unknown.to_string();
+    cri(&mut log("other")?, &observed, text.as_bytes())?;
+    events.push((
+        "unknown",
+        json!({"time":observed,"message":text,"severity":"info","audience":"platform"}),
+    ));
+    for (group, event) in &mut events {
+        event["cluster"] = json!(CLUSTER);
+        event["namespace"] = json!(NAMESPACE);
+        event["pod"] = json!(POD);
+        event["container"] = json!(if *group == "unknown" {
+            "other"
+        } else {
+            CONTAINER
+        });
     }
     Ok(events)
 }
@@ -459,33 +510,42 @@ async fn start_collector(
     secret: String,
 ) -> Result<Container> {
     let owner = buffer.metadata()?;
-    let settings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/collector");
-    Ok(
-        pinned_image(include_str!("collector/fluent-bit-image").trim())?
-            .with_entrypoint("/fluent-bit/bin/fluent-bit")
-            .with_cmd(["-c", "/settings/fluent-bit.conf"])
-            .with_network("host")
-            .with_user(format!("{}:{}", owner.uid(), owner.gid()))
-            .with_mount(Mount::bind_mount(buffer.to_str().unwrap(), "/buffer"))
-            .with_env_var("STORE_DIR_LIMIT_SIZE", limit)
-            .with_env_var("UPLOAD_TIMEOUT", format!("{}s", UPLOAD_TIMEOUT.as_secs()))
-            .with_mount(read_only(&settings, "/settings"))
-            .with_mount(read_only(input, "/input"))
-            .with_env_var("ENDPOINT", url)
-            .with_env_var("CLUSTER", CLUSTER)
-            .with_env_var("LOG_PATH", "/input/events.log")
-            .with_env_var("BUCKET", BUCKET)
-            .with_env_var("AWS_ACCESS_KEY_ID", access)
-            .with_env_var("AWS_SECRET_ACCESS_KEY", secret)
-            .start()
-            .await?,
-    )
+    let settings = Path::new(CHART).join("files");
+    Ok(pinned_image(collector_image())?
+        .with_entrypoint("/fluent-bit/bin/fluent-bit")
+        .with_cmd(["-c", "/fluent-bit/etc/conf/fluent-bit.conf"])
+        .with_network("host")
+        .with_user(format!("{}:{}", owner.uid(), owner.gid()))
+        .with_mount(Mount::bind_mount(
+            buffer.join("s3").to_str().unwrap(),
+            "/buffer",
+        ))
+        .with_env_var("STORE_DIR_LIMIT_SIZE", limit)
+        .with_env_var("UPLOAD_TIMEOUT", format!("{}s", UPLOAD_TIMEOUT.as_secs()))
+        .with_mount(read_only(&settings, "/fluent-bit/etc/conf"))
+        .with_mount(read_only(input, "/var/log/containers"))
+        .with_mount(Mount::bind_mount(
+            buffer.join("tail").to_str().unwrap(),
+            "/tail",
+        ))
+        .with_env_var("HTTP_SERVER", "Off")
+        .with_env_var("USE_TAG_FOR_META", "On")
+        .with_env_var("REGION", "us-east-1")
+        .with_env_var("TLS", "Off")
+        .with_env_var("ENDPOINT", url)
+        .with_env_var("CLUSTER", CLUSTER)
+        .with_env_var("LOG_PATH", "/var/log/containers/*.log")
+        .with_env_var("BUCKET", BUCKET)
+        .with_env_var("AWS_ACCESS_KEY_ID", access)
+        .with_env_var("AWS_SECRET_ACCESS_KEY", secret)
+        .start()
+        .await?)
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn collector_preserves_events() -> Result<()> {
-    let days: Retention = include_str!("collector/retention")
+    let days: Retention = include_str!("../../../deploy/charts/logs/files/retention")
         .lines()
         .map(|line| {
             let (level, duration) = line.split_once(' ').unwrap();
@@ -530,8 +590,10 @@ async fn collector_preserves_events() -> Result<()> {
     let input = private.tempdir()?;
     let data = private.tempdir()?;
     let start = (Utc::now() - chrono::Duration::hours(4)).timestamp();
-    let events = write_input(File::create(input.path().join("events.log"))?)?;
+    let events = write_input(input.path())?;
     let buffer = private.tempdir()?;
+    fs::create_dir(buffer.path().join("tail"))?;
+    fs::create_dir(buffer.path().join("s3"))?;
     let collector =
         start_collector(input.path(), buffer.path(), "64M", url, access, secret).await?;
     let expected = events
@@ -554,6 +616,10 @@ async fn collector_preserves_events() -> Result<()> {
     }
     let mut columns = BTreeMap::from([("schema_version", "INTEGER"), ("truncated", "VARCHAR[]")]);
     for field in [
+        "cluster",
+        "namespace",
+        "pod",
+        "container",
         "event_id",
         "time",
         "service",

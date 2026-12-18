@@ -1,0 +1,6 @@
+dependencies:
+- name: fluent-bit
+  repository: https://fluent.github.io/helm-charts
+  version: 0.59.0
+digest: sha256:23f7eae5d97ce2854d4abc32cc7d6cd62d9a4e86944a8c84263e92b0fc95a80c
+generated: "2026-12-17T23:50:25.968234664-05:00"
