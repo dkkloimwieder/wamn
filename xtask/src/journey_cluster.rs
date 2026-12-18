@@ -213,9 +213,10 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         &client,
         HOSTS,
         kind::OBJECT_STORE_NAME,
-        ["access-key", "secret-key"],
-        object_store.access_key,
-        object_store.secret_key,
+        [
+            ("access-key", object_store.access_key),
+            ("secret-key", object_store.secret_key),
+        ],
     )
     .await?;
     for &chart in deploy_steps(platform_installed) {
@@ -406,6 +407,19 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
         }
     } else {
         ensure_oauth_key(&client, &namespace, OAUTH_STATE_SECRET).await?;
+        if inputs["logsEnabled"] == "true" {
+            let root = crate::root();
+            let outputs: Outputs =
+                serde_json::from_slice(&std::fs::read(root.join(OUTPUTS).join("cluster.json"))?)?;
+            kind::provision_log_reader(
+                &root,
+                &client,
+                &org,
+                field(&inputs, "logBucket")?,
+                &outputs.bundle.join("platform/logs/files/retention"),
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -510,19 +524,14 @@ pub(crate) async fn reconcile_object_store_secret(
     client: &kube::Client,
     namespace: &str,
     name: &str,
-    [access, secret]: [&str; 2],
-    access_key: String,
-    secret_key: String,
+    entries: impl IntoIterator<Item = (&'static str, String)>,
 ) -> anyhow::Result<()> {
     let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
-    let access_key = k8s_openapi::ByteString(access_key.into_bytes());
-    let secret_key = k8s_openapi::ByteString(secret_key.into_bytes());
     let data = Some(
-        [
-            (access.to_owned(), access_key),
-            (secret.to_owned(), secret_key),
-        ]
-        .into(),
+        entries
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), k8s_openapi::ByteString(value.into_bytes())))
+            .collect(),
     );
     let params = PostParams::default();
     let result = match secrets.get_opt(name).await {

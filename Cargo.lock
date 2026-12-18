@@ -9044,6 +9044,7 @@ dependencies = [
  "wamn-http-client",
  "wamn-kubernetes",
  "wamn-kubernetes-client",
+ "wamn-log-event",
  "wamn-oci",
  "wamn-package",
  "wamn-platform-install",

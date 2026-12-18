@@ -297,3 +297,50 @@ pub struct ConnectionEventsRequest {
     #[schemars(with = "String")]
     pub before: Option<String>,
 }
+
+/// Maximum encoded response accepted by the CLI transport.
+pub const CLI_RESPONSE_BYTES: usize = 16 << 20;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogReadRequest {
+    #[schemars(with = "String")]
+    pub project: ProjectId,
+    #[schemars(with = "String")]
+    pub env: EnvName,
+    #[schemars(with = "String")]
+    pub app: wamn_registry::AppName,
+    /// Inclusive RFC 3339 UTC timestamp.
+    pub start: String,
+    /// Exclusive RFC 3339 UTC timestamp.
+    pub end: String,
+    pub lowest: String,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String")]
+    pub connection_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String")]
+    pub run: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "String")]
+    pub trace_id: Option<String>,
+    pub row_limit: u32,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogReadResult {
+    pub rows: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub incomplete: Option<&'static str>,
+}
+
+impl std::fmt::Debug for LogReadResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogReadResult")
+            .field("row_count", &self.rows.len())
+            .field("incomplete", &self.incomplete)
+            .finish()
+    }
+}

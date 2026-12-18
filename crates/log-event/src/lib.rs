@@ -60,6 +60,24 @@ impl std::str::FromStr for Severity {
     }
 }
 
+/// Parse the deployed severity table. Each severity must occur exactly once.
+pub fn parse_retention(text: &str) -> Option<std::collections::BTreeMap<Severity, u32>> {
+    let mut table = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let (level, days) = line.split_once(' ')?;
+        let days = days.parse::<u32>().ok()?;
+        if days == 0
+            || Utc::now()
+                .checked_sub_days(chrono::Days::new(days.into()))
+                .is_none()
+            || table.insert(level.parse().ok()?, days).is_some()
+        {
+            return None;
+        }
+    }
+    (table.len() == Severity::ALL.len()).then_some(table)
+}
+
 #[derive(Debug, Default)]
 pub enum Audience {
     Application,
@@ -516,6 +534,20 @@ mod tests {
     use tracing_subscriber::{Registry, layer::SubscriberExt as _};
 
     use super::*;
+
+    #[test]
+    fn retention_requires_one_positive_duration_per_severity() {
+        let policy = include_str!("../../../deploy/charts/logs/files/retention");
+        let parsed = parse_retention(policy).unwrap();
+        assert!(Severity::ALL.iter().all(|level| parsed.contains_key(level)));
+        let (first, rest) = policy.split_once('\n').unwrap();
+        assert!(parse_retention(rest).is_none());
+        assert!(parse_retention(&format!("{first}\n{policy}")).is_none());
+        let (level, _) = first.split_once(' ').unwrap();
+        for days in ["0", "invalid", "4294967295"] {
+            assert!(parse_retention(&format!("{level} {days}\n{rest}")).is_none());
+        }
+    }
 
     fn capture(send: impl FnOnce()) -> Value {
         let output = Arc::new(Mutex::new(Vec::new()));

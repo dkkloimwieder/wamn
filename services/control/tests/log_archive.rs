@@ -23,6 +23,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use log_proxy::{Call, Proxy, Stage};
+use object_store::aws::AwsCredential;
 use serde_json::json;
 use tempfile::TempDir;
 use testcontainers::{ContainerAsync, GenericImage};
@@ -43,7 +44,7 @@ use zeroize::Zeroizing;
 const BUCKET: &str = "wamn-logs";
 type Container = ContainerAsync<GenericImage>;
 
-async fn account(store: &Container, org: &str) -> Result<Zeroizing<String>> {
+async fn account(store: &Container, org: &str) -> Result<(Zeroizing<String>, AwsCredential)> {
     let days: BTreeSet<_> = duckdb::query().retention.into_values().collect();
     let prefixes: Vec<_> = days
         .iter()
@@ -61,8 +62,14 @@ async fn account(store: &Container, org: &str) -> Result<Zeroizing<String>> {
         ]),
     )
     .await?;
-    Ok(Zeroizing::new(
-        json!({"ACCESS_KEY_ID":id,"ACCESS_SECRET_KEY":secret}).to_string(),
+    let key = Zeroizing::new(json!({"ACCESS_KEY_ID":id,"ACCESS_SECRET_KEY":secret}).to_string());
+    Ok((
+        key,
+        AwsCredential {
+            key_id: id,
+            secret_key: secret,
+            token: None,
+        },
     ))
 }
 
@@ -113,16 +120,21 @@ struct Archive {
 
 impl Archive {
     async fn new(hold: Option<Stage>) -> Result<Self> {
+        Self::setup(hold, false).await
+    }
+
+    async fn setup(hold: Option<Stage>, small_pages: bool) -> Result<Self> {
         let (dir, settings) = duckdb::fixture()?;
         let work = dir.path().join("work");
         let (store, endpoint, admin) = start_object_store(BUCKET).await?;
-        let proxy = Proxy::start(&endpoint, hold).await?;
         let definition = endpoint.into();
         let admin = s3(&definition, BUCKET, &admin, Duration::from_secs(10), |ip| {
             ip == Ipv4Addr::LOCALHOST
         })?
         .store;
-        let key = account(&store, "alpha").await?;
+        let (key, credential) = account(&store, "alpha").await?;
+        let signer = small_pages.then(|| (credential, definition.region.clone()));
+        let proxy = Proxy::start(&definition.endpoint, hold, signer).await?;
         let mut config = configuration()?;
         config.log_store = Some(serde_json::from_value(json!({
             "provider":"s3","bucket":BUCKET,"endpoint":proxy.endpoint,
@@ -210,6 +222,7 @@ impl Archive {
             let Call::List {
                 prefix,
                 start_after: Some(offset),
+                continued: false,
             } = self.proxy.calls.try_recv()?
             else {
                 anyhow::bail!("expected list with start-after");
@@ -247,6 +260,58 @@ async fn lists_only_selected_hours_and_retention_and_downloads_only_own_org() ->
         Call::Get(format!("{BUCKET}/{key}"))
     );
     ensure!(a.proxy.calls.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:docker, bin:gzip"]
+async fn selects_only_in_range_objects_across_list_pages() -> Result<()> {
+    let mut a = Archive::setup(None, true).await?;
+    let mut keys = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for _ in 0..3 {
+        let row = duckdb::event();
+        ids.insert(
+            row["event_id"]
+                .as_str()
+                .context("missing event ID")?
+                .to_owned(),
+        );
+        let (key, _) = a.put_event(row, Severity::Info, a.query.start).await?;
+        keys.insert(format!("{BUCKET}/{key}"));
+    }
+    for _ in 0..2 {
+        let mut row = duckdb::event();
+        row["time"] = json!(a.query.end);
+        a.put_event(row, Severity::Info, a.query.end).await?;
+    }
+
+    let Outcome::Rows(rows) = a.read().await? else {
+        anyhow::bail!("archive refused")
+    };
+    let mut continued = false;
+    while let Ok(call) = a.proxy.calls.try_recv() {
+        match call {
+            Call::List {
+                prefix,
+                continued: true,
+                ..
+            } => {
+                ensure!(
+                    keys.iter()
+                        .any(|key| key.starts_with(&format!("{BUCKET}/{prefix}")))
+                );
+                continued = true;
+            }
+            Call::List { .. } => {}
+            Call::Get(key) => ensure!(keys.remove(&key)),
+        }
+    }
+    ensure!(continued && keys.is_empty());
+    for row in rows {
+        ensure!(ids.remove(row["event_id"].as_str().context("missing event ID")?));
+    }
+    ensure!(ids.is_empty());
     Ok(())
 }
 
@@ -352,7 +417,7 @@ async fn reads_replaced_key_at_same_path() -> Result<()> {
     let mut a = Archive::new(None).await?;
     a.put("alpha").await?;
     ensure!(matches!(a.read().await?, Outcome::Rows(rows) if !rows.is_empty()));
-    a.key = account(&a.store, "beta").await?;
+    a.key = account(&a.store, "beta").await?.0;
     assert_eq!(a.read().await?, Outcome::Refused(Refusal::StoreOther));
     Ok(())
 }

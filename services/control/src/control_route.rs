@@ -45,6 +45,7 @@ use wamn_routes::host_wire::{
 };
 mod connection_test;
 pub(crate) mod integration;
+mod logs;
 pub(crate) mod oauth_authorization;
 mod oauth_authorization_store;
 pub(crate) mod oauth_callback;
@@ -383,6 +384,7 @@ impl ControlRoutes<'_> {
                 self.integration_administration(attachment, caller, payload)
                     .await
             }
+            HostOperation::LogRead => self.read_logs(attachment, caller, &payload).await,
             HostOperation::ConnectionTest => {
                 self.connection_test(attachment, caller, payload).await
             }

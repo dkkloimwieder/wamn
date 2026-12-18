@@ -237,6 +237,23 @@ pub fn org_values(
             .context("decode hostCoreInstances from wamn-org-inputs")?;
         values["control"]["configuration"]["host_core_instances"] = core_instances.get().into();
     }
+    if inputs["logsEnabled"] == "true" {
+        let endpoint: Value = serde_json::from_str(field(inputs, "logEndpoint")?)
+            .context("decode logEndpoint from wamn-org-inputs")?;
+        values["control"]["configuration"]["log_store"] = json!({
+            "provider": "s3", "bucket": field(inputs, "logBucket")?,
+            "endpoint": crate::install::log_endpoint(&endpoint)?, "region": field(inputs, "logRegion")?,
+            "addressing_style": "path",
+            "credential_file": format!("/etc/wamn/log-reader/{}", crate::install::READER_KEY),
+        });
+        values["logReader"] = json!({
+            "secret": crate::install::LOGS_READER,
+            "key": crate::install::READER_KEY,
+        });
+        let mut objects: Value = serde_json::from_str(field(inputs, "objectStore")?)
+            .context("decode objectStore from wamn-org-inputs")?;
+        values["networkPolicy"]["logStore"] = objects["egress"].take();
+    }
     Ok(values)
 }
 

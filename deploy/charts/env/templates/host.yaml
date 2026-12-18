@@ -130,6 +130,9 @@ data:
 {{- $_ := set $runtime "terminationGracePeriodSeconds" $drain }}
 {{- $_ := set $runtime.serviceAccount "name" (required "Set serviceAccount." .Values.serviceAccount) }}
 {{- $_ := set $runtime "podAnnotations" (dict "checksum/host-settings" (sha256sum $settingsJson)) }}
+{{- if and .Values.objectStore .Values.objectStore.logsEnabled }}
+{{- $_ := set $group "env" (append $group.env (dict "name" "OTEL_LOGS_EXPORTER" "value" "none")) }}
+{{- end }}
 {{- if not .Values.registryTokenMetadata }}
 {{- $_ := set $stockValues.global.image "pullSecrets" (list (dict "name" "wamn-registry-pull")) }}
 {{- end }}

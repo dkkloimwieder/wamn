@@ -25,6 +25,14 @@ data:
   podRegistry: {{ .Values.podRegistry | default "wamn-registry.platform.svc.cluster.local:5000" | quote }}
   {{- end }}
   registryEgress: {{ .Values.registryEgress | toJson | quote }}
+  {{- $collect := and .Values.logs.enabled (not (empty .Values.objectStore)) }}
+  logsEnabled: {{ $collect | quote }}
+  {{- if $collect }}
+  {{- $defaults := .Files.Get "logs-values.yaml" | fromYaml }}
+  logBucket: {{ required "Set logs.bucket." .Values.logs.bucket | quote }}
+  logEndpoint: {{ pick .Values.objectStore "address" "port" | toJson | quote }}
+  logRegion: {{ required "Set the collector region." $defaults.objectStore.region | quote }}
+  {{- end }}
   {{- with .Values.objectStore }}
   objectStore: {{ dict "origin" (include "wamn-platform.objectStoreOrigin" $) "egress" .egress | toJson | quote }}
   {{- end }}

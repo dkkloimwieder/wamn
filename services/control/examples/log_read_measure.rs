@@ -15,10 +15,10 @@ use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use duckdb::{ORG, archive, event, fixture, full, query};
 use serde_json::Value;
-use wamn_control::log_read::{Outcome, Reader};
+use wamn_control::log_read::{LOG_READ_DIR, Outcome, Reader};
 
 fn spill_bytes(work: &Path) -> u64 {
-    fs::read_dir(work)
+    fs::read_dir(work.join(LOG_READ_DIR))
         .into_iter()
         .flatten()
         .flatten()
@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
     settings.binary = dir.path().join("measure");
     fs::write(
         &settings.binary,
-        "#!/bin/sh\nexec /usr/bin/time -f %M -o ../../rss ../../duckdb \"$@\"\n",
+        "#!/bin/sh\nexec /usr/bin/time -f %M -o \"${0%/*}/rss\" \"${0%/*}/duckdb\" \"$@\"\n",
     )?;
     fs::set_permissions(&settings.binary, fs::Permissions::from_mode(0o700))?;
     let reader = Reader::new(settings);

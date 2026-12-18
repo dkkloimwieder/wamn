@@ -213,6 +213,12 @@ async fn wait_for_system_schema(
 
 /// Serve org routes on native HTTP and drain active requests on shutdown.
 pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow::Result<()> {
+    let retention = wamn_log_event::parse_retention(
+        &tokio::fs::read_to_string("/etc/wamn/log_retention")
+            .await
+            .context("read log retention")?,
+    )
+    .context("invalid log retention table")?;
     let state_key = wamn_key::read_key(Path::new(OAUTH_STATE_KEY))
         .with_context(|| format!("read OAuth state key at {OAUTH_STATE_KEY}"))?;
     let identity_ca = Path::new(IDENTITY_CA);
@@ -282,6 +288,9 @@ pub async fn serve(mut config: Configuration, tracing: TraceSettings) -> anyhow:
         org: config.org.clone(),
         control_authenticator: ControlRouteAuthenticator::new(verifier),
         worker: config.worker(),
+        log_reader: Arc::new(log_read::Reader::new(log_read::Settings::default())),
+        log_store: config.log_store,
+        retention,
         worker_tracing: tracing,
         kubernetes: kubernetes.clone(),
         registry_token_metadata: config.registry_token_metadata,

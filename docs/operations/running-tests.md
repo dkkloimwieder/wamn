@@ -333,7 +333,7 @@ If `XDG_RUNTIME_DIR` is absent, it uses `~/.local/state/wamn-journey`.
 It records the paths in `target/journey/cluster.json`.
 A missing file or entry fails the test.
 
-Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace, pull Secret, and OAuth state signing Secret.
+Each test calls `journey-inputs` in the `xtask` binary to prepare the org namespace, pull Secret, OAuth state signing Secret and, when logs are on, the log reader Secret.
 It creates its own org with `wamn org create` and a unique owner email, then opens the owner session.
 It creates the project through `project.create`.
 The test calls `journey-inputs` again to prepare the environment namespace and pull Secret.

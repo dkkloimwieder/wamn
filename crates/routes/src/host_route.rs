@@ -38,7 +38,7 @@ use crate::host_wire::{
 };
 use crate::host_wire::{
     AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
-    FileLookupResult,
+    FileLookupResult, LogReadRequest, LogReadResult,
 };
 use crate::{route_attachment_id, route_path};
 use RefusalSource::{MalformedInput, PermissionDenied, TransactionInvariant};
@@ -505,6 +505,13 @@ host_routes! {
     ConnectionList(CONNECTION_LIST, CaptureGapCloseRequest, ConnectionListResult):
         Control, "connection.list", Get, "GET", ProjectAdmin,
         INTEGRATION_REFUSALS;
+    LogRead(LOG_READ, LogReadRequest, LogReadResult):
+        Control, "log.read", Get, "GET", ProjectAdmin,
+        &[
+            TransactionInvariant("invalid_input", None),
+            TransactionInvariant("not_found", None),
+            PermissionDenied,
+        ];
     ConnectionEvents(CONNECTION_EVENTS, ConnectionEventsRequest, ConnectionEventsResult):
         Control, "connection.events", Get, "GET", ProjectAdmin,
         &[
@@ -1019,6 +1026,15 @@ fn wire_item(member: &str, value: Value, keyed: bool) -> Value {
 mod tests {
     use super::*;
     use crate::host_operations::NUMBER_SEQUENCE_SET;
+
+    #[test]
+    fn log_read_requires_project_admin() {
+        let (_, route) = HostRouteSet::Control
+            .attachments()
+            .find(|(_, item)| item.route.operation == HostOperation::LogRead)
+            .expect("log.read is a control route");
+        assert_eq!(route.route.authority, HostRouteAuthority::ProjectAdmin);
+    }
 
     #[test]
     fn number_sequence_set_is_a_granted_app_command() {

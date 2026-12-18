@@ -28,6 +28,9 @@ mod tests;
 pub(crate) struct HostRouteHandlers {
     /// The `control` login for reads.
     pub(crate) control: sqlx::PgPool,
+    pub(crate) log_reader: Arc<crate::log_read::Reader>,
+    pub(crate) log_store: Option<crate::log_read::LogStore>,
+    pub(crate) retention: std::collections::BTreeMap<wamn_log_event::Severity, u32>,
     /// A second `control` login that holds one write transaction at a
     /// time, so a read never runs inside a write.
     pub(crate) writer: Writer,
@@ -203,6 +206,7 @@ impl HostRouteDelivery {
             | HostOperation::ConnectionDeactivate
             | HostOperation::ConnectionActivate
             | HostOperation::ConnectionList
+            | HostOperation::LogRead
             | HostOperation::ConnectionEvents
             | HostOperation::ConnectionGet
             | HostOperation::UserList

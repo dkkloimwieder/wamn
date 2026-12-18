@@ -119,6 +119,7 @@ ENV RES_OPTIONS="ndots:1 timeout:1 attempts:5"
 # ---- native org control service and its operation worker -----------------
 FROM control-base AS control
 COPY --from=duckdb /duckdb /usr/local/bin/duckdb
+COPY deploy/charts/logs/files/retention /etc/wamn/log_retention
 COPY services/control/log_read.sql /etc/wamn/log_read.sql
 COPY --from=build-native /native-output/wamn-control /usr/local/bin/wamn-control
 ENTRYPOINT ["/usr/local/bin/wamn-control"]

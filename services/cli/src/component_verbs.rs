@@ -19,6 +19,55 @@ pub struct ConfigurationArgs {
     pub credential_file: Option<PathBuf>,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum LogsCommand {
+    /// Print one JSON object per event.
+    Read(LogRead),
+}
+
+#[derive(Debug, Args, serde::Serialize)]
+pub struct LogRead {
+    #[arg(long)]
+    project: wamn_registry::ProjectId,
+    #[arg(long)]
+    env: wamn_registry::EnvName,
+    #[arg(long)]
+    app: wamn_registry::AppName,
+    /// Inclusive RFC 3339 UTC timestamp.
+    #[arg(long)]
+    start: String,
+    /// Exclusive RFC 3339 UTC timestamp.
+    #[arg(long)]
+    end: String,
+    /// Lowest severity to include.
+    #[arg(long)]
+    lowest: String,
+    #[arg(long)]
+    row_limit: u32,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<String>,
+}
+
+pub async fn logs(LogsCommand::Read(input): LogsCommand) -> anyhow::Result<()> {
+    let result = ControlHost::from_env(None)?
+        .call("log.read", &serde_json::to_value(input)?)
+        .await?;
+    for row in result["rows"].as_array().context("missing log rows")? {
+        println!("{row}");
+    }
+    if let Some(reason) = result.get("incomplete") {
+        anyhow::bail!("log.read incomplete: {reason}");
+    }
+    Ok(())
+}
+
 /// Environment connection administration.
 #[derive(Debug, Args)]
 pub struct ConnectionArgs {

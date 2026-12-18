@@ -304,6 +304,10 @@ fn copy_package_output(from: &Path, to: &Path) -> anyhow::Result<()> {
             // Package the shared chart inputs as files so each chart runs on its own.
             let shared = [
                 (
+                    "deploy/charts/platform/logs-values.yaml",
+                    "../logs/values.yaml",
+                ),
+                (
                     "deploy/charts/platform/postgres-image",
                     "../infrastructure/postgres-image",
                 ),

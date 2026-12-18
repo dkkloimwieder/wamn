@@ -208,6 +208,15 @@ pub async fn control_response(
     operation: &str,
     value: Value,
 ) -> anyhow::Result<HttpResponse> {
+    control_response_as(org, operation, value, &org.token().await?).await
+}
+
+pub async fn control_response_as(
+    org: &Org,
+    operation: &str,
+    value: Value,
+    token: &str,
+) -> anyhow::Result<HttpResponse> {
     let attachment = control_route(operation)?;
     let path = attachment.path().context("control route path")?;
     let outputs = &org.cluster.outputs;
@@ -216,9 +225,7 @@ pub async fn control_response(
     let method = hyper::Method::from_bytes(attachment.method().as_bytes())?;
     let request = if method == hyper::Method::GET {
         let input = value.as_object().context("control read request object")?;
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(input.iter().map(|(name, value)| (name, value.to_string())))
-            .finish();
+        let query = wamn_routes::read_query::encode_read_query(input);
         if !query.is_empty() {
             url.push('?');
             url.push_str(&query);
@@ -231,7 +238,7 @@ pub async fn control_response(
     };
     Ok(request
         .header("Host", &org.management_host)
-        .bearer_auth(org.token().await?)
+        .bearer_auth(token)
         .send()
         .await?)
 }

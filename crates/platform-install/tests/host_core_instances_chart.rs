@@ -43,3 +43,149 @@ fn a_large_host_core_instance_limit_reaches_the_control_settings() -> anyhow::Re
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn control_reads_the_collector_store_only_when_logs_are_enabled() -> anyhow::Result<()> {
+    use serde_json::json;
+    use wamn_platform_install::install::{LOGS, LOGS_READER, READER_KEY, logs_values};
+
+    let charts = Path::new(PLATFORM_CHART).parent().unwrap();
+    let chart = charts.join("org");
+    let metadata: Value = serde_saphyr::from_slice(&std::fs::read(chart.join("Chart.yaml"))?)?;
+    let triple = wamn_registry::Triple::new("acme".parse()?, "prod".parse()?, "billing".parse()?);
+    let database =
+        wamn_postgres::database::connection_for(&triple, &"abcd1234".parse()?, "acme--prod");
+    let mut platform: Value =
+        serde_saphyr::from_slice(&std::fs::read(charts.join("platform/values-kind.yaml"))?)?;
+    let digest = "a".repeat(64);
+    platform["appChart"] = format!("oci://registry.example/wamn/app@sha256:{digest}").into();
+    platform["systemSql"]["image"] = format!("registry.example/control@sha256:{digest}").into();
+    platform["registryEgress"] = json!([{"cidr":"172.18.0.2/32","port":5000}]);
+    platform["objectStore"] = json!({
+        "addressType":"IPv4", "address":"172.18.0.4", "port":9000,
+        "egress":[{"cidr":"172.18.0.4/32","port":9000}]
+    });
+    for enabled in [true, false] {
+        platform["logs"]["enabled"] = enabled.into();
+        let logs = logs_values(charts, &platform, &[])?;
+        let objects = render_platform_with(platform.clone(), &["templates/org-provisioning.yaml"])?;
+        let inputs = &objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "wamn-org-inputs")
+            .unwrap()["data"];
+        let values = org_values(
+            inputs,
+            Provider::from_inputs(inputs)?,
+            &database,
+            &triple.org,
+            &[],
+        )?;
+        let boundary = wamn_platform_install::env_install::chart_inputs(
+            &triple.org,
+            &triple.env,
+            inputs,
+            &database,
+            &[],
+        )?;
+        let worker = &boundary["workerSettings"];
+        assert_eq!(worker["object_store"]["logsEnabled"], enabled);
+        assert!(worker.get("log_store").is_none());
+        if let Some(logs) = &logs {
+            let collector = charts.join("logs");
+            let metadata: Value =
+                serde_saphyr::from_slice(&std::fs::read(collector.join("Chart.yaml"))?)?;
+            let rendered = wamn_test_infrastructure::helm::template(
+                &json!({"chart":collector, "version":metadata["version"], "name":LOGS, "namespace":LOGS, "values":logs}),
+                &["templates/settings.yaml"],
+            )?;
+            let store = &rendered
+                .iter()
+                .find(|o| o["metadata"]["name"] == "wamn-logs-environment")
+                .unwrap()["data"];
+
+            assert_eq!(
+                values["control"]["configuration"]["log_store"]["region"],
+                store["REGION"]
+            );
+        }
+        let objects = wamn_test_infrastructure::helm::template(
+            &json!({
+                "chart":chart, "version":metadata["version"], "name":"wamn-org",
+                "namespace":wamn_kubernetes::helm::org_release_namespace(triple.org.as_str()),
+                "values":values
+            }),
+            &[],
+        )?;
+        let settings: Value = serde_json::from_str(
+            objects
+                .iter()
+                .find_map(|o| o["data"]["settings.json"].as_str())
+                .unwrap(),
+        )?;
+        let pod = &objects.iter().find(|o| o["kind"] == "Deployment").unwrap()["spec"]["template"]
+            ["spec"];
+        let volume = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["secret"]["secretName"] == LOGS_READER);
+        let policy = objects
+            .iter()
+            .find(|o| o["metadata"]["name"] == "allow-control-to-log-store");
+        assert!(
+            !objects
+                .iter()
+                .any(|o| o["kind"] == "Secret" && o["metadata"]["name"] == LOGS_READER)
+        );
+        // Both preflight and installation use org_values before rendering control.
+        assert_eq!(
+            settings.get("log_store"),
+            values["control"]["configuration"].get("log_store")
+        );
+        let Some(logs) = logs else {
+            assert!(settings.get("log_store").is_none());
+            assert!(volume.is_none() && policy.is_none());
+            continue;
+        };
+        let store = &settings["log_store"];
+        assert_eq!(store["provider"], "s3");
+        assert_eq!(store["addressing_style"], "path");
+        assert_eq!(store["bucket"], logs["objectStore"]["bucket"]);
+        assert_eq!(store["endpoint"], logs["objectStore"]["endpoint"]);
+        let volume = volume.unwrap();
+        let secret = &volume["secret"];
+        assert_eq!(secret["optional"], true);
+        assert_eq!(secret["defaultMode"], 0o400);
+        let item = &secret["items"][0];
+        assert_eq!(item["key"], READER_KEY);
+        let mount = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == volume["name"])
+            .unwrap();
+        assert_eq!(mount["readOnly"], true);
+        assert_eq!(
+            store["credential_file"],
+            format!(
+                "{}/{}",
+                mount["mountPath"].as_str().unwrap(),
+                item["path"].as_str().unwrap()
+            )
+        );
+        let expected: Vec<_> = logs["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dest| {
+                json!({
+                    "to": [{"ipBlock": {"cidr":dest["cidr"]}}],
+                    "ports": [{"port":dest["port"],"protocol":"TCP"}]
+                })
+            })
+            .collect();
+        assert_eq!(policy.unwrap()["spec"]["egress"], Value::Array(expected));
+    }
+    Ok(())
+}

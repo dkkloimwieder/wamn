@@ -90,7 +90,18 @@ spec:
             - {name: identity-ca, mountPath: "/etc/identity-ca", readOnly: true}
             - {name: identity-token, mountPath: /var/run/secrets/wamn-identity, readOnly: true}
             - {name: registry, mountPath: /credentials/registry, readOnly: true}
+            {{- with .Values.logReader }}
+            - {name: log-reader, mountPath: {{ dir $configuration.log_store.credential_file | quote }}, readOnly: true}
+            {{- end }}
       volumes:
+        {{- with .Values.logReader }}
+        - name: log-reader
+          secret:
+            secretName: {{ .secret | quote }}
+            optional: true
+            defaultMode: 256
+            items: [{key: {{ .key | quote }}, path: {{ .key | quote }}}]
+        {{- end }}
         - name: configuration
           configMap: {name: {{ $name }}-settings}
         - {name: work, emptyDir: {}}
