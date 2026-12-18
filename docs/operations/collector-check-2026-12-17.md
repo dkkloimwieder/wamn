@@ -237,6 +237,10 @@ The peak memory of the collector container was 66396160 bytes, read from the cgr
 
 The same run passed `smoke` with 5 tests, which inspects the `wamn-logs` release that `wamn platform deploy` now installs. It also passed `app_routes_kind` with 6 tests. The ingress upgrade order from `deployment.md` was not tried, because no old release was at hand.
 
+### Second kind run
+
+The second kind run used head `2ed5b6630`, after the owner decision in part "Rotation". The journey wrote the full-size event of 14778526 bytes without forced rotation. It passed on the first try. The archive held the whole event exactly once, with no differences and no platform text pieces. The host, control, plain text and conflicting source cases were right, and the excluded cases were not seen. Plain text from the environment namespace arrived as the replacement record. The kubelet settings were the same as in the first run. The peak memory of the collector container was 157708288 bytes, from `memory.peak`. The writer key got `AccessDenied` for a read and for a delete, and `Other` for a list. The results are in `/var/tmp/wamn-records/logs-chart/2ed5b6630/kind/`.
+
 ## Rotation
 
 The Docker test `collector_preserves_rotated_event` in `crates/log-event/tests/collector/rotation.rs` reproduces the kind result without a cluster. It uses the pinned collector image and the chart settings files without change. It writes the full-size event of 14778526 bytes as partial CRI lines of 16 KiB and one final line. It rotates the way the kubelet does: the test renames `0.log`, the writer goes on in a new `0.log`, and the test compresses the older rotated file at the next rotation. Each rotation happens inside the one event. The test requires the whole event exactly once, so it fails now. The finding is open under `wamn-537z7.6`.
