@@ -1,13 +1,23 @@
 //! Local kind cluster, registry, and object store setup.
 
-use crate::process;
+use crate::{
+    journey_cluster::{ensure_release_namespace, reconcile_object_store_secret},
+    journey_support::PLATFORM,
+    process,
+};
 use anyhow::{Context as _, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
+use wamn_platform_install::{
+    install::{LOGS, LOGS_WRITER, WRITER_KEYS},
+    platform_install::PLATFORM_RELEASE,
+};
 
 pub(crate) const CLUSTER: &str = "wamn-local";
 /// The registry address that local tools use.
@@ -41,6 +51,26 @@ pub(crate) struct ObjectStore {
 }
 
 pub async fn create_cluster(root: &Path) -> anyhow::Result<(RegistryEndpoint, ObjectStore)> {
+    let resources = cluster_resources(root).await?;
+    let config = process::output(root, "kind", &["get", "kubeconfig", "--name", CLUSTER]).await?;
+    let config = kube::Config::from_custom_kubeconfig(
+        kube::config::Kubeconfig::from_yaml(&config)?,
+        &kube::config::KubeConfigOptions {
+            context: Some(context()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let client = kube::Client::try_from(config)?;
+    ensure_release_namespace(&client, LOGS, PLATFORM_RELEASE, PLATFORM).await?;
+    provision_logs(root, &client).await?;
+    Ok(resources)
+}
+
+/// Preflight needs the endpoints without rotating the collector credentials.
+pub(crate) async fn cluster_resources(
+    root: &Path,
+) -> anyhow::Result<(RegistryEndpoint, ObjectStore)> {
     let clusters = process::output(root, "kind", &["get", "clusters"]).await?;
     if !clusters.lines().any(|cluster| cluster == CLUSTER) {
         process::run(
@@ -319,4 +349,117 @@ async fn ensure_object_store(root: &Path) -> anyhow::Result<ObjectStore> {
         access_key,
         secret_key,
     })
+}
+
+fn lifecycle_rules(retention: &str) -> anyhow::Result<Value> {
+    let mut periods = std::collections::BTreeSet::new();
+    for line in retention.lines() {
+        let (_, days) = line
+            .split_once(' ')
+            .context("expected severity and retention days")?;
+        periods.insert(
+            days.trim()
+                .parse::<std::num::NonZeroU32>()
+                .context("invalid log retention days")?,
+        );
+    }
+    ensure!(!periods.is_empty(), "missing log retention periods");
+    let rules: Vec<_> = periods
+        .into_iter()
+        .map(|days| {
+            json!({
+                "id": format!("logs-{days}"),
+                "prefix": format!("logs/retention={days}d/"),
+                "status": "Enabled",
+                "expiration": {"days": days}
+            })
+        })
+        .collect();
+    Ok(json!({"rules": rules}))
+}
+
+async fn provision_logs(root: &Path, client: &kube::Client) -> anyhow::Result<()> {
+    let retention = std::fs::read_to_string(root.join("deploy/charts/logs/files/retention"))?;
+    let rules = lifecycle_rules(&retention)?;
+    let policy = json!({"Version":"2012-10-17","Statement":[{
+        "Effect":"Allow", "Action":["s3:PutObject"], "Resource":[format!("arn:aws:s3:::{LOGS}/logs/*")]
+    }]});
+    // A stable account also lets a recreated cluster replace the previous writer.
+    let account = URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(LOGS_WRITER.as_bytes())[..15]);
+    let mut bytes = [0; 30];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let secret = URL_SAFE_NO_PAD.encode(bytes);
+    let mut child = Command::new("docker")
+        .current_dir(root)
+        .args([
+            "exec",
+            "-i",
+            OBJECT_STORE_NAME,
+            "sh",
+            "-ec",
+            r#"
+            read -r account
+            read -r secret
+            export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
+            rc bucket create --ignore-existing "local/$2"
+            dir=$(mktemp -d)
+            trap 'rm -rf "$dir"' EXIT
+            printf '%s' "$3" > "$dir/rules.json"
+            rc ilm rule import "local/$2" "$dir/rules.json"
+            printf '%s' "$4" > "$dir/policy.json"
+            rc admin policy create local/ "$5" "$dir/policy.json"
+            if rc admin user info local/ "$account"; then
+                rc admin user rm local/ "$account"
+            fi
+            rc admin user add local/ -- "$account" "$secret"
+            rc admin policy attach local/ "$5" --user "$account"
+        "#,
+            "sh",
+            &OBJECT_STORE_PORT.to_string(),
+            LOGS,
+            &rules.to_string(),
+            &policy.to_string(),
+            LOGS_WRITER,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().context("open RustFS admin input")?;
+    input
+        .write_all(format!("{account}\n{secret}\n").as_bytes())
+        .await?;
+    drop(input);
+    ensure!(
+        child.wait().await?.success(),
+        "configure RustFS log retention and writer"
+    );
+    reconcile_object_store_secret(client, LOGS, LOGS_WRITER, WRITER_KEYS, account, secret).await
+}
+
+#[test]
+fn collector_uses_the_kind_store_and_api_destinations() -> anyhow::Result<()> {
+    use wamn_platform_install::install::logs_values;
+
+    let charts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/charts");
+    let mut values: Value =
+        serde_saphyr::from_slice(&std::fs::read(charts.join("platform/values-kind.yaml"))?)?;
+    let api = [json!({"cidr": "10.96.0.1/32", "port": 443})];
+    let address = Ipv4Addr::new(172, 18, 0, 4);
+    values["objectStore"] = object_store_values(address);
+    let logs = logs_values(&charts, &values, &api)?.context("kind enables log collection")?;
+    assert_eq!(
+        logs["objectStore"]["endpoint"],
+        format!("http://{address}:{OBJECT_STORE_PORT}")
+    );
+    assert_eq!(logs["objectStore"]["bucket"], LOGS);
+    assert_eq!(logs["clusterName"], CLUSTER);
+    assert_eq!(logs["egress"], values["objectStore"]["egress"]);
+    assert_eq!(logs["apiServer"], json!(api));
+    assert_eq!(
+        logs["buffer"]["storeDirLimitSize"],
+        values["logs"]["storeDirLimitSize"]
+    );
+    Ok(())
 }

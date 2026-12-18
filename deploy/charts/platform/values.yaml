@@ -6,6 +6,12 @@ podRegistry: null
 registryEndpoint: null
 registryEgress: []
 objectStore: null
+logs:
+  enabled: false
+  bucket: wamn-logs
+  clusterName: ""
+  storeDirLimitSize: ""
+  uploadTimeout: 30s
 # Run project database instances on nodes labeled and tainted wamn.dev/role=database,
 # and environment hosts on nodes labeled and tainted wamn.dev/role=host.
 nodeRoles: false

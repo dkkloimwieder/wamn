@@ -177,13 +177,18 @@ pub fn app_chart_reference(
 
 /// Read the explicit registry destinations or derive them from the registry endpoint.
 pub fn registry_egress(path: &Path) -> anyhow::Result<serde_json::Value> {
+    let mut values = read_values(path)?;
+    registry_destinations(&mut values)
+}
+
+pub(crate) fn read_values(path: &Path) -> anyhow::Result<Value> {
     let read_context = || format!("read platform values from {}", path.display());
     let file = std::fs::File::open(path).with_context(read_context)?;
-    let mut values: Value = serde_saphyr::from_reader_with_options(
-        file,
-        serde_saphyr::options! { with_snippet: false },
-    )
-    .map_err(|_| anyhow::anyhow!(read_context()))?;
+    serde_saphyr::from_reader_with_options(file, serde_saphyr::options! { with_snippet: false })
+        .map_err(|_| anyhow::anyhow!(read_context()))
+}
+
+fn registry_destinations(values: &mut Value) -> anyhow::Result<Value> {
     if let Some(egress) = values
         .get_mut("registryEgress")
         .filter(|egress| !egress.is_null())
@@ -210,7 +215,7 @@ pub fn registry_egress(path: &Path) -> anyhow::Result<serde_json::Value> {
     Ok(serde_json::json!([{"cidr": format!("{address}/{prefix}"), "port": port}]))
 }
 
-async fn upgrade(
+pub(crate) async fn upgrade(
     target: &Target,
     chart: &Path,
     release: &str,

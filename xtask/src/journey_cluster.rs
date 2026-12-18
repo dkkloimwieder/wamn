@@ -29,6 +29,7 @@ use wamn_kubernetes_client::client::status_matches;
 use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
 use wamn_platform_install::{
     env_install::boundary_release,
+    install::LOGS,
     org::{Provider, field},
     org_install::ORG_RELEASE,
     platform_install::PLATFORM_RELEASE,
@@ -37,8 +38,8 @@ use wamn_platform_install::{
 use wamn_registry::{EnvName, OrgId, name};
 
 const HOSTS: &str = "hosts";
-/// The namespaces that the infrastructure and platform charts fill.
-const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, HOSTS, "cert-manager"];
+/// Namespaces with shared services.
+const PLATFORM_NAMESPACES: [&str; 4] = [PLATFORM, HOSTS, "cert-manager", LOGS];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
 const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
@@ -102,6 +103,19 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
         response.status()
     );
     Ok(())
+}
+
+fn final_deploy_step(platform_installed: bool) -> &'static str {
+    if platform_installed {
+        "logs"
+    } else {
+        "platform"
+    }
+}
+
+#[test]
+fn retry_after_platform_install_reconciles_logs() {
+    assert_eq!(final_deploy_step(true), "logs");
 }
 
 /// Create or reuse the cluster and platform, then write the outputs file.
@@ -213,13 +227,16 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
     }
     ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
-    reconcile_object_store_secret(&client, object_store.access_key, object_store.secret_key)
-        .await?;
-    if platform_installed {
-        println!("The platform is installed at {}.", reference.trim());
-    } else {
-        process::execute(&mut deploy("platform")).await?;
-    }
+    reconcile_object_store_secret(
+        &client,
+        HOSTS,
+        kind::OBJECT_STORE_NAME,
+        ["access-key", "secret-key"],
+        object_store.access_key,
+        object_store.secret_key,
+    )
+    .await?;
+    process::execute(&mut deploy(final_deploy_step(platform_installed))).await?;
     check_startup(&client).await?;
     let observer_password = create_observer(&client).await?;
     let observer_password_file = private.join("observer-password");
@@ -397,7 +414,7 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
 }
 
 /// Create the workload namespace with the ownership Helm requires for adoption.
-async fn ensure_release_namespace(
+pub(crate) async fn ensure_release_namespace(
     client: &kube::Client,
     name: &str,
     release: &str,
@@ -492,19 +509,21 @@ async fn ensure_oauth_key(
     .await
 }
 
-async fn reconcile_object_store_secret(
+pub(crate) async fn reconcile_object_store_secret(
     client: &kube::Client,
+    namespace: &str,
+    name: &str,
+    [access, secret]: [&str; 2],
     access_key: String,
     secret_key: String,
 ) -> anyhow::Result<()> {
-    let name = kind::OBJECT_STORE_NAME;
-    let secrets = Api::<Secret>::namespaced(client.clone(), HOSTS);
+    let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
     let access_key = k8s_openapi::ByteString(access_key.into_bytes());
     let secret_key = k8s_openapi::ByteString(secret_key.into_bytes());
     let data = Some(
         [
-            ("access-key".to_owned(), access_key),
-            ("secret-key".to_owned(), secret_key),
+            (access.to_owned(), access_key),
+            (secret.to_owned(), secret_key),
         ]
         .into(),
     );
@@ -519,7 +538,7 @@ async fn reconcile_object_store_secret(
             let secret = Secret {
                 metadata: ObjectMeta {
                     name: Some(name.to_owned()),
-                    namespace: Some(HOSTS.to_owned()),
+                    namespace: Some(namespace.to_owned()),
                     ..ObjectMeta::default()
                 },
                 data,
@@ -532,9 +551,9 @@ async fn reconcile_object_store_secret(
     match result {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(status)) => {
-            anyhow::bail!("reconcile Secret {HOSTS}/{name} (HTTP {})", status.code)
+            anyhow::bail!("reconcile Secret {namespace}/{name} (HTTP {})", status.code)
         }
-        Err(_) => anyhow::bail!("send the request to reconcile Secret {HOSTS}/{name}"),
+        Err(_) => anyhow::bail!("send the request to reconcile Secret {namespace}/{name}"),
     }
 }
 

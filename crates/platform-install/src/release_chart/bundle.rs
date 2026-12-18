@@ -146,6 +146,30 @@ pub async fn select(
         let metadata = read_yaml(&platform.join(leaf).join("Chart.yaml"))?;
         require_chart_version(&metadata, name)?;
     }
+    let logs = platform.join("logs");
+    let metadata = read_yaml(&logs.join("Chart.yaml"))?;
+    require_chart_version(&metadata, crate::install::LOGS)?;
+    require_file(&logs.join("files/retention"))?;
+    let lock = read_yaml(&logs.join("Chart.lock"))?;
+    let dependency = &lock["dependencies"][0];
+    ensure!(
+        dependency["name"] == "fluent-bit" && metadata["dependencies"] == lock["dependencies"],
+        "missing or inconsistent fluent-bit dependency"
+    );
+    let fluent_version = dependency["version"]
+        .as_str()
+        .context("missing fluent-bit version")?;
+    require_file(&logs.join(format!("charts/fluent-bit-{fluent_version}.tgz")))?;
+    let defaults = read_yaml(&logs.join("values.yaml"))?;
+    let image = &defaults["fluent-bit"]["image"];
+    let repository = image["repository"]
+        .as_str()
+        .context("missing Fluent Bit repository")?;
+    ensure!(
+        image["tag"] == "-" && image["digest"].is_null(),
+        "use the digest in the Fluent Bit repository reference"
+    );
+    require_image_digest(repository).context("invalid Fluent Bit image")?;
     let values = read_yaml(&directory.join("values.yaml"))?;
     let host = values["platform"]["host"]["image"]
         .as_str()
@@ -238,6 +262,7 @@ pub fn prepare_payload(repository: &Path, chart: &Path) -> anyhow::Result<()> {
     for (name, source) in [
         ("infra", "deploy/charts/infrastructure"),
         ("platform", "deploy/charts/platform"),
+        ("logs", "deploy/charts/logs"),
         ("org", "deploy/charts/org"),
         ("env", "deploy/charts/env"),
         ("env-boundary", "deploy/charts/env-boundary"),
