@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     num::NonZeroUsize,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -26,6 +26,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use wamn_log_event::Severity;
+
+pub const LOG_READ_DIR: &str = "log-read";
 
 #[derive(Debug)]
 pub struct Settings {
@@ -191,6 +193,16 @@ impl Reader {
             .try_acquire_owned()
             .map_err(|_| Refusal::Busy)?;
         let deadline = Instant::now() + self.settings.deadline;
+        let root = root.join(LOG_READ_DIR);
+        if let Err(error) = fs::remove_dir_all(&root)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(Refusal::ChildFailure);
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Refusal::ChildFailure)?;
         let directory = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(root)

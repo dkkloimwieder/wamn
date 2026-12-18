@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{TimeDelta, Timelike as _};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::{TryStreamExt as _, stream};
 use serde::Deserialize;
 use tokio::{
@@ -84,6 +84,10 @@ impl From<ObjectError> for Refusal {
     }
 }
 
+fn hour_prefix(prefix: &str, hour: DateTime<Utc>) -> String {
+    format!("{prefix}hour={}", hour.format("%Y-%m-%dT%H"))
+}
+
 impl Reader {
     /// Control supplies the organization for both the object prefixes and SQL.
     pub async fn read_archive(
@@ -132,28 +136,34 @@ impl Reader {
         let store = store.open(self.settings.deadline).await?;
         let mut files = Vec::new();
         let mut remaining = self.settings.stored_bytes;
-        let mut hour = query
-            .start
-            .date_naive()
-            .and_hms_opt(query.start.hour(), 0, 0)
-            .unwrap()
-            .and_utc();
-        while hour < query.end {
-            for days in &days {
-                let prefix = ObjectPath::new(&format!(
-                    "logs/retention={days}d/apps/org={org}/hour={}/",
-                    hour.format("%Y-%m-%dT%H")
-                ))?;
-                let mut list = store.list(Some(&prefix));
-                while let Some(meta) = list.try_next().await? {
-                    if files.len() >= self.settings.max_files {
-                        return Err(Refusal::FileLimit);
-                    }
-                    remaining = remaining.checked_sub(meta.size).ok_or(Refusal::ByteLimit)?;
-                    files.push((ObjectPath::from(meta.location), meta.size));
+        let last_instant = query.end - TimeDelta::nanoseconds(1);
+        for days in days {
+            let start = query.start.max(query.now - TimeDelta::days(days.into()));
+            let prefix = format!("logs/retention={days}d/apps/org={org}/");
+            let offset = hour_prefix(&prefix, start);
+            let lower = format!("{offset}/");
+            let upper = format!(
+                "{}/",
+                hour_prefix(&prefix, last_instant + TimeDelta::hours(1))
+            );
+            let mut list = store.list(
+                Some(&ObjectPath::new(&prefix)?),
+                Some(&ObjectPath::new(&offset)?),
+            );
+            while let Some(meta) = list.try_next().await? {
+                let key = meta.location.as_ref();
+                if key >= upper.as_str() {
+                    break;
                 }
+                if key < lower.as_str() {
+                    continue;
+                }
+                if files.len() >= self.settings.max_files {
+                    return Err(Refusal::FileLimit);
+                }
+                remaining = remaining.checked_sub(meta.size).ok_or(Refusal::ByteLimit)?;
+                files.push((ObjectPath::from(meta.location), meta.size));
             }
-            hour += TimeDelta::hours(1);
         }
         if files.is_empty() {
             return Ok(false);

@@ -7,6 +7,8 @@ use std::sync::{
 };
 
 use anyhow::{Result, ensure};
+use futures_util::stream;
+use http_body_util::{BodyExt as _, StreamBody};
 use hyper::{
     Request, body::Incoming, client::conn::http1::handshake, server::conn::http1,
     service::service_fn,
@@ -20,7 +22,10 @@ use url::Url;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Call {
-    List(String),
+    List {
+        prefix: String,
+        start_after: Option<String>,
+    },
     Get(String),
 }
 
@@ -28,6 +33,7 @@ pub enum Call {
 pub enum Stage {
     List,
     Download,
+    FirstFrame,
 }
 
 pub struct Proxy {
@@ -57,16 +63,21 @@ impl Proxy {
                 tokio::spawn(async move {
                     let service = service_fn(|request: Request<Incoming>| async {
                         let uri = request.uri();
-                        let prefix =
-                            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-                                .find(|(key, _)| key == "prefix");
+                        let mut params =
+                            url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
+                        let prefix = params.clone().find(|(key, _)| key == "prefix");
                         let stage = if prefix.is_some() {
                             Stage::List
                         } else {
                             Stage::Download
                         };
                         let call = match prefix {
-                            Some((_, prefix)) => Call::List(prefix.into_owned()),
+                            Some((_, prefix)) => Call::List {
+                                prefix: prefix.into_owned(),
+                                start_after: params
+                                    .find(|(key, _)| key == "start-after")
+                                    .map(|(_, value)| value.into_owned()),
+                            },
                             None => Call::Get(
                                 object_store::path::Path::from_url_path(uri.path())?.to_string(),
                             ),
@@ -80,7 +91,25 @@ impl Proxy {
                         let (mut sender, conn) =
                             handshake(TokioIo::new(TcpStream::connect(target).await?)).await?;
                         tokio::spawn(conn);
-                        Ok::<_, anyhow::Error>(sender.send_request(request).await?)
+                        let response = sender.send_request(request).await?;
+                        let after_first = (hold == Some(Stage::FirstFrame)
+                            && stage == Stage::Download
+                            && !already_paused.swap(true, Ordering::Relaxed))
+                        .then(|| pause.clone());
+                        Ok::<_, anyhow::Error>(response.map(|body| {
+                            StreamBody::new(stream::unfold(
+                                (body, after_first, false),
+                                |(mut body, mut pause, sent)| async move {
+                                    if sent && let Some(pause) = pause.take() {
+                                        let (release, wait) = oneshot::channel();
+                                        let _ = pause.send(release);
+                                        let _ = wait.await;
+                                    }
+                                    let frame = body.frame().await?;
+                                    Some((frame, (body, pause, true)))
+                                },
+                            ))
+                        }))
                     });
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(socket), service)

@@ -74,7 +74,7 @@ async fn store(
 
 async fn keys(reader: &Objects) -> Result<BTreeSet<String>> {
     reader
-        .list(Some(&ObjectPath::new("logs")?))
+        .list(Some(&ObjectPath::new("logs")?), None)
         .map_ok(|item| item.location.to_string())
         .try_collect()
         .await
@@ -86,7 +86,7 @@ async fn refusals(writer: &Objects, key: &str, report: &mut Value) -> Result<()>
     let path = ObjectPath::new(key)?;
     let get = writer.get(&path).await.err().map(|e| e.type_());
     let list = writer
-        .list(Some(&ObjectPath::new("logs")?))
+        .list(Some(&ObjectPath::new("logs")?), None)
         .try_next()
         .await
         .err()

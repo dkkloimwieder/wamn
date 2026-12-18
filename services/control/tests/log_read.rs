@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use duckdb::{ORG, archive, event, fixture, full, query};
 use serde_json::{Value, json};
-use wamn_control::log_read::{Incomplete, Outcome, Query, Reader, Refusal};
+use wamn_control::log_read::{Incomplete, LOG_READ_DIR, Outcome, Query, Reader, Refusal};
 use wamn_log_event::Severity;
 
 fn rows(outcome: Outcome) -> Result<Vec<Value>> {
@@ -177,7 +177,7 @@ async fn reaps_child_and_releases_reader_after_resource_limit() -> Result<()> {
     settings.binary = dir.path().join("record-pid");
     fs::write(
         &settings.binary,
-        "#!/bin/sh\necho $$ > ../../pid\nexec ../../duckdb \"$@\"\n",
+        "#!/bin/sh\necho $$ > ../../../pid\nexec ../../../duckdb \"$@\"\n",
     )?;
     fs::set_permissions(&settings.binary, fs::Permissions::from_mode(0o700))?;
     let mut reader = Reader::new(settings);
@@ -190,7 +190,7 @@ async fn reaps_child_and_releases_reader_after_resource_limit() -> Result<()> {
     );
     let pid: u32 = serde_json::from_slice(&fs::read(dir.path().join("pid"))?)?;
     ensure!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
-    ensure!(fs::read_dir(&work)?.next().is_none());
+    ensure!(fs::read_dir(work.join(LOG_READ_DIR))?.next().is_none());
     reader.settings.memory_mib = memory;
     let file = archive(&dir, &[row])?;
     ensure!(!rows(reader.read(&work, &q, ORG, &[file]).await)?.is_empty());
@@ -260,7 +260,8 @@ async fn busy_until_deadline_reaps_the_child() -> Result<()> {
         .context("missing DuckDB process")?;
     let request = fs::read_link(process.path().join("cwd"))?;
     ensure!(
-        request.starts_with(&work) && request.metadata()?.permissions().mode() & 0o777 == 0o700
+        request.starts_with(work.join(LOG_READ_DIR))
+            && request.metadata()?.permissions().mode() & 0o777 == 0o700
     );
     assert_eq!(
         reader.read(&work, &q, ORG, &next).await,

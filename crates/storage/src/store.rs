@@ -203,14 +203,18 @@ impl Objects {
         upload.finish().await
     }
 
-    /// Stream object metadata under a canonical prefix.
+    /// Stream object metadata under a canonical prefix, starting after the optional offset.
     pub fn list(
         &self,
         prefix: Option<&ObjectPath>,
+        offset: Option<&ObjectPath>,
     ) -> impl Stream<Item = Result<ObjectMeta, ObjectError>> + Send + 'static + use<> {
-        self.0
-            .list(prefix.map(Deref::deref))
-            .map(|entry| entry.map_err(Into::into))
+        let prefix = prefix.map(Deref::deref);
+        match offset {
+            Some(offset) => self.0.list_with_offset(prefix, offset),
+            None => self.0.list(prefix),
+        }
+        .map(|entry| entry.map_err(Into::into))
     }
 
     /// Start a multipart upload with a deadline for abort attempts on drop.
