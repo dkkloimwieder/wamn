@@ -111,3 +111,27 @@ On GCS, control uses its pod credentials and reads no key file.
 
 - The stored keys on RustFS start with `logs/`, with no leading slash, as the collector check recorded.
 - A list that the store refuses gives the error type `Other`, and a refused get gives `AccessDenied` (`wamn-81dt0`). So the reader refuses a refused list with the reason "other".
+- RustFS honors the S3 `start-after` position. A list of a prefix with a start position returned only the keys after it.
+
+## Archive selection
+
+The reader makes one list request for each needed retention class, plus one for each further page.
+Each listing covers the org prefix `logs/retention=<days>d/apps/org=<org>/`.
+It starts at the later of the range start and the retention boundary of the class, rounded down to the hour.
+It stops at the first key past the last hour of the range.
+The reader keeps only the keys in that span, so the result is correct also on a store that ignores the start position.
+The file and byte budgets count only the kept keys, so expired objects do not cause a refusal.
+A test with a 7-day range and all severities counted one list request for each class.
+
+## Request files
+
+All log reads use the directory `log-read` under the work root.
+When a query takes the permit, the reader empties that directory before it makes the request directory.
+So files that a killed process left behind go away at the next query.
+If the caller goes away or the deadline passes during a download, the reader removes the partly written file with its request directory.
+
+## Test scope
+
+The archive tests do not check the permissions of the reader key at the store directly.
+The collector test covers those permissions.
+The archive tests check which prefixes the reader lists and which objects it gets, at a test proxy.
