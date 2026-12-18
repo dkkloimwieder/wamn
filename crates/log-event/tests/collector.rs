@@ -1,4 +1,4 @@
-//! Check the stock collector's Parquet files against the emitted JSON lines.
+//! Check the stock collector's gzip files against the emitted JSON lines.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
@@ -91,11 +91,7 @@ async fn duckdb(data: &Path, sql: &str) -> Result<Vec<Value>> {
         .with_mount(read_only(data, "/data"))
         .start()
         .await?;
-    ensure!(
-        db.exit_code().await? == Some(0),
-        "DuckDB failed: {}",
-        String::from_utf8_lossy(&db.stderr_to_vec().await?)
-    );
+    ensure!(db.exit_code().await? == Some(0), "DuckDB failed");
     Ok(serde_json::from_slice(&db.stdout_to_vec().await?)?)
 }
 
@@ -135,7 +131,36 @@ async fn collector_preserves_events() -> Result<()> {
 
     let prefix = ObjectPath::new("logs")?;
     let mut seen = BTreeSet::new();
-    let mut originals = BTreeMap::new();
+    let mut columns = BTreeMap::from([("schema_version", "INTEGER"), ("truncated", "VARCHAR[]")]);
+    for field in [
+        "event_id",
+        "time",
+        "service",
+        "severity",
+        "message",
+        "origin",
+        "audience",
+        "org",
+        "env",
+        "project",
+        "app",
+        "component",
+        "workload",
+        "package",
+        "digest",
+        "operation",
+        "run",
+        "trace_id",
+        "span_id",
+        "connection_id",
+        "request_body",
+        "response_body",
+        "fields_json",
+    ] {
+        columns.insert(field, "VARCHAR");
+    }
+    let start = chrono::Utc::now().timestamp();
+    let mut objects = Vec::new();
     for (name, message) in [
         ("A", "started"),
         ("B", "connection call"),
@@ -152,10 +177,16 @@ async fn collector_preserves_events() -> Result<()> {
     ] {
         let mut events = Vec::new();
         for line in batch(name, message) {
-            events.push(serde_json::from_slice::<Value>(&line)?);
+            let event: Value = serde_json::from_slice(&line)?;
+            for field in event.as_object().unwrap().keys() {
+                ensure!(
+                    columns.contains_key(field.as_str()),
+                    "undeclared column {field}"
+                );
+            }
+            events.push(event);
             log.write_all(&line)?;
         }
-        originals.insert(name, events);
         let key = timeout(Duration::from_secs(60), async {
             loop {
                 let mut objects = client.store.list(Some(&prefix));
@@ -170,114 +201,60 @@ async fn collector_preserves_events() -> Result<()> {
         })
         .await
         .with_context(|| format!("waiting for object {name}"))??;
+        ensure!(
+            key.as_ref().ends_with(".jsonl.gz"),
+            "unexpected key for {name}"
+        );
         let bytes = client.store.get(&key).await?.bytes().await?;
-        fs::write(data.path().join(format!("{name}.parquet")), bytes)?;
-    }
-    std::io::stdout().write_all(&collector.stdout_to_vec().await?)?;
-    check(data.path(), &originals).await
-}
-
-// Parquet lists include child rows. Compare the whole subtree as one column.
-async fn schema(data: &Path, name: &str) -> Result<BTreeMap<String, Vec<Value>>> {
-    let sql = format!(
-        "SELECT name, type, logical_type, converted_type, repetition_type, num_children
-         FROM parquet_schema('/data/{name}.parquet')"
-    );
-    let mut rows = duckdb(data, &sql).await?.into_iter().skip(1);
-    let mut columns = BTreeMap::new();
-    while let Some(row) = rows.next() {
-        let column = row["name"].as_str().unwrap().to_owned();
-        let mut parts = vec![row];
-        let mut index = 0;
-        while index < parts.len() {
-            let children = parts[index]["num_children"].as_u64().unwrap_or(0);
-            parts.extend(rows.by_ref().take(usize::try_from(children)?));
-            index += 1;
-        }
-        columns.insert(column, parts);
-    }
-    Ok(columns)
-}
-
-async fn check(data: &Path, originals: &BTreeMap<&str, Vec<Value>>) -> Result<()> {
-    let mut schemas = BTreeMap::new();
-    for &name in originals.keys() {
-        schemas.insert(name, schema(data, name).await?);
-    }
-    let columns: BTreeSet<_> = schemas.values().flat_map(|s| s.keys()).collect();
-    let mut missing = BTreeMap::new();
-    let mut changed = BTreeSet::new();
-    for &column in &columns {
-        let text = originals
-            .values()
-            .flatten()
-            .any(|event| event[column].is_string());
-        let mut first = None;
-        for (&name, schema) in &schemas {
-            let Some(parts) = schema.get(column) else {
-                missing.entry(name).or_insert_with(Vec::new).push(column);
-                continue;
-            };
-            let field = &parts[0];
-            let utf8 = field["type"] == "BYTE_ARRAY"
-                && (field["converted_type"] == "UTF8" || field["logical_type"] == "StringType()");
-            if first.is_some_and(|other| other != parts) || (text && !utf8) {
-                changed.insert(column);
-            }
-            first = Some(parts);
-        }
+        ensure!(bytes.starts_with(&[0x1f, 0x8b]), "{name} lacks gzip magic");
+        // Each PutObject writes one gzip member under 4 GiB. ISIZE ends its trailer.
+        let uncompressed = u32::from_le_bytes(*bytes.last_chunk().context("missing gzip trailer")?);
+        objects.push((name, events, bytes.len(), uncompressed));
+        fs::write(data.path().join(format!("{name}.jsonl.gz")), bytes)?;
     }
 
-    let read = duckdb(
-        data,
-        "SELECT * FROM read_parquet('/data/*.parquet',
-        union_by_name=true, hive_partitioning=false, filename=false)",
-    )
-    .await;
-    let mut rows = read
-        .as_deref()
-        .unwrap_or_default()
+    let end = chrono::Utc::now().timestamp() + 1;
+    let types = columns
         .iter()
-        .collect::<Vec<_>>();
-    let mut comparisons = Vec::new();
-    let mut passed = changed.is_empty();
-    for (&name, events) in originals {
+        .map(|(field, ty)| format!("'{field}':'{ty}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT * EXCLUDE (event_time) FROM (
+            SELECT *, time::TIMESTAMPTZ AS event_time
+            FROM read_json('/data/*.jsonl.gz', format='newline_delimited', compression='gzip',
+                auto_detect=false, ignore_errors=false, maximum_object_size=20971520,
+                columns={{{types}}})
+         ) WHERE event_time >= to_timestamp({start}) AND event_time < to_timestamp({end})
+         ORDER BY event_time"
+    );
+    let mut rows = duckdb(data.path(), &sql).await?;
+    let mut summary = Vec::new();
+    let mut passed = true;
+    for (name, events, stored, uncompressed) in objects {
+        let mut mismatches = BTreeSet::new();
         for event in events {
             let row = rows
                 .iter()
-                .position(|row| row["event_id"] == event["event_id"])
+                .position(|r| r["event_id"] == event["event_id"])
                 .map(|i| rows.swap_remove(i));
-            let mut mismatches = Vec::new();
-            let mut values = BTreeMap::new();
-            for (key, original) in event.as_object().unwrap() {
-                let decoded = row.and_then(|r| r.get(key));
-                if decoded != Some(original) {
-                    mismatches.push(key);
-                    if original
-                        .as_str()
-                        .map_or_else(|| original.to_string().len(), str::len)
-                        <= 64
-                    {
-                        values.insert(key, json!({"original": original, "decoded": decoded}));
-                    }
+            for &field in columns.keys() {
+                // Indexing the original yields null for an absent optional field.
+                if row.as_ref().and_then(|r| r.get(field)) != Some(&event[field]) {
+                    mismatches.insert(field);
                 }
             }
-            let nulls = columns
-                .iter()
-                .filter(|key| event.get(**key).is_none() || !schemas[name].contains_key(**key))
-                .all(|key| row.and_then(|r| r.get(*key)) == Some(&Value::Null));
-            passed &= mismatches.is_empty() && nulls;
-            comparisons.push(json!({"object": name, "event_id": event["event_id"],
-                "mismatches": mismatches, "values": values, "missing_are_null": nulls}));
         }
+        passed &= mismatches.is_empty();
+        summary.push(
+            json!({"object":name, "stored_bytes":stored, "uncompressed_bytes":uncompressed,
+            "matched":mismatches.is_empty(), "mismatches":mismatches}),
+        );
     }
     println!(
         "{}",
-        json!({"schemas":schemas, "missing":missing, "type_changes":changed,
-        "comparisons":comparisons, "unexpected_rows":rows.len(), "read_ok":read.is_ok()})
+        json!({"objects":summary, "unexpected_rows":rows.len()})
     );
-    passed &= rows.is_empty();
-    read?;
-    ensure!(passed, "archive changed log events");
+    ensure!(passed && rows.is_empty(), "archive changed log events");
     Ok(())
 }
