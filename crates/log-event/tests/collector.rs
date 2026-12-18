@@ -57,6 +57,16 @@ const CLUSTER: &str = "local";
 const ORG: &str = "alpha";
 type Retention = BTreeMap<&'static str, u32>;
 
+fn retention() -> Retention {
+    include_str!("../../../deploy/charts/logs/files/retention")
+        .lines()
+        .map(|line| {
+            let (level, duration) = line.split_once(' ').unwrap();
+            (level, duration.parse().unwrap())
+        })
+        .collect()
+}
+
 fn prefix(event: &Value, days: &Retention) -> String {
     let scope = if event["audience"] == "application" {
         format!("apps/org={}", event["org"].as_str().unwrap())
@@ -77,6 +87,23 @@ fn cri(file: &mut File, time: &str, text: &[u8]) -> Result<()> {
         file.write_all(b"\n")?;
     }
     Ok(())
+}
+
+fn application() -> LogContext<'static> {
+    LogContext {
+        audience: Audience::Application,
+        origin: Origin::Guest,
+        org: Some(ORG),
+        env: Some("dev"),
+        project: Some("demo"),
+        app: Some("client"),
+        ..Default::default()
+    }
+}
+
+fn replacement(time: &str, bytes: &Value) -> Value {
+    json!({"time":time,"message":"Invalid log event omitted","severity":"info","audience":"platform",
+           "bytes":bytes, "cluster":CLUSTER,"namespace":NAMESPACE,"pod":POD,"container":CONTAINER})
 }
 
 fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
@@ -126,15 +153,6 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
             events.push((group, event));
             Ok(())
         };
-    let application = || LogContext {
-        audience: Audience::Application,
-        origin: Origin::Guest,
-        org: Some(ORG),
-        env: Some("dev"),
-        project: Some("demo"),
-        app: Some("client"),
-        ..Default::default()
-    };
     let mut app = application();
     let empty = json!({});
     let full = json!({"detail":"x".repeat(FIELDS_LIMIT)});
@@ -240,8 +258,9 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
     )?;
 
     let observed = (now - chrono::Duration::hours(3)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let mut platform_text = vec![
+    let mut invalid_lines = vec![
         "plain text".to_owned(),
+        "café ☕".to_owned(),
         r#"{"audience":"application","org":"alpha","severity":"error","time":"2000-01-01T00:00:00Z"}"#.to_owned(),
     ];
     for (key, invalid) in [
@@ -259,14 +278,11 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
         );
         let mut event: Value = serde_json::from_slice(&lines.try_recv()?)?;
         event[key] = invalid;
-        platform_text.push(event.to_string());
+        invalid_lines.push(event.to_string());
     }
-    for text in platform_text {
+    for text in invalid_lines {
         cri(&mut file, &observed, text.as_bytes())?;
-        events.push((
-            "platform_text",
-            json!({"time":observed,"message":text,"severity":"info","audience":"platform"}),
-        ));
+        events.push(("replacement", replacement(&observed, &json!(text.len()))));
     }
     emit(
         Severity::Info,
@@ -293,6 +309,9 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
     )?;
     cri(&mut log(UNLABELLED, CONTAINER)?, &observed, text.as_bytes())?;
     for (group, event) in &mut events {
+        if *group == "replacement" {
+            continue;
+        }
         if *group == "cross_org" {
             event["org"] = json!(ORG);
         }
@@ -600,13 +619,7 @@ async fn start_collector(
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn collector_preserves_events() -> Result<()> {
-    let days: Retention = include_str!("../../../deploy/charts/logs/files/retention")
-        .lines()
-        .map(|line| {
-            let (level, duration) = line.split_once(' ').unwrap();
-            (level, duration.parse().unwrap())
-        })
-        .collect();
+    let days = retention();
     let rules: BTreeMap<_, _> = days
         .values()
         .map(|&n| (format!("logs/retention={n}d/"), n))
@@ -669,7 +682,11 @@ async fn collector_preserves_events() -> Result<()> {
         sources.insert(format!("/data/{file}"), key.rsplit_once('/').unwrap().0);
         fs::write(data.path().join(file), bytes)?;
     }
-    let mut columns = BTreeMap::from([("schema_version", "INTEGER"), ("truncated", "VARCHAR[]")]);
+    let mut columns = BTreeMap::from([
+        ("bytes", "INTEGER"),
+        ("schema_version", "INTEGER"),
+        ("truncated", "VARCHAR[]"),
+    ]);
     for field in [
         "cluster",
         "namespace",
@@ -717,13 +734,25 @@ async fn collector_preserves_events() -> Result<()> {
          ORDER BY event_time"
     );
     let mut rows = duckdb(data.path(), &sql).await?;
+    // The typed read cannot see extra fields carrying the original text.
+    let mut replacements = duckdb(
+        data.path(),
+        "SELECT json AS record FROM read_json_objects('/data/*.jsonl.gz',
+            format='newline_delimited', compression='gzip', maximum_object_size=20971520)
+         WHERE json_exists(json, '$.bytes')",
+    )
+    .await?;
     let mut checks = BTreeMap::new();
     let mut routing = true;
     let mut shared = None;
     for (group, event) in events {
         let row = rows
             .iter()
-            .position(|r| r["event_id"] == event["event_id"] && r["message"] == event["message"])
+            .position(|r| {
+                r["event_id"] == event["event_id"]
+                    && r["message"] == event["message"]
+                    && r["bytes"] == event["bytes"]
+            })
             .map(|i| rows.swap_remove(i));
         let mut matched = event
             .as_object()
@@ -733,6 +762,17 @@ async fn collector_preserves_events() -> Result<()> {
             && columns
                 .keys()
                 .all(|&key| row.as_ref().and_then(|r| r.get(key)) == Some(&event[key]));
+        if group == "replacement" {
+            let index = replacements
+                .iter()
+                .position(|r| {
+                    let record = &r["record"];
+                    record["bytes"].as_f64() == event["bytes"].as_f64()
+                        && record == &replacement(event["time"].as_str().unwrap(), &record["bytes"])
+                })
+                .context("missing exact replacement")?;
+            replacements.swap_remove(index);
+        }
         if matches!(group, "disabled" | "present")
             && let Some(row) = &row
         {
@@ -756,7 +796,10 @@ async fn collector_preserves_events() -> Result<()> {
         routing &= routed;
         *checks.entry(group).or_insert(true) &= matched && routed;
     }
-    checks.insert("routing", routing && rows.is_empty());
+    checks.insert(
+        "routing",
+        routing && rows.is_empty() && replacements.is_empty(),
+    );
     let mut errors = Vec::new();
     let access_check = permissions(
         &store,

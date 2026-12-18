@@ -8,7 +8,7 @@ use wamn_log_event::MESSAGE_LIMIT;
 
 // BODY_LIMIT is private. Ask the encoder for its accepted prefix, then emit
 // complete bodies of that size. Each byte needs six bytes in the JSON line.
-fn full_event() -> Result<Value> {
+fn full_event(application_source: bool) -> Result<Value> {
     let (tx, rx) = std::sync::mpsc::channel();
     let layer = JsonLayer {
         service: "collector-test",
@@ -25,7 +25,11 @@ fn full_event() -> Result<Value> {
                 request_body: Body::Complete(&request),
                 response_body: Body::Complete(&response),
             }),
-            ..Default::default()
+            ..if application_source {
+                application()
+            } else {
+                LogContext::default()
+            }
         };
         emit(
             Severity::Error,
@@ -62,7 +66,13 @@ fn full_event() -> Result<Value> {
     Ok(event)
 }
 
-async fn write_event(path: &Path, mut file: File, line: &[u8], rotations: usize) -> Result<()> {
+async fn write_event(
+    path: &Path,
+    mut file: File,
+    line: &[u8],
+    rotations: usize,
+) -> Result<BTreeSet<String>> {
+    let mut times = BTreeSet::new();
     let mut previous = None;
     // The two rotations observed on the node left 40 and 785 partial lines.
     let mut boundaries = [40, 40 + 785].into_iter().take(rotations).peekable();
@@ -84,14 +94,15 @@ async fn write_event(path: &Path, mut file: File, line: &[u8], rotations: usize)
         let time = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
         let flag = if parts.peek().is_some() { 'P' } else { 'F' };
         write!(file, "{time} stdout {flag} ")?;
+        times.insert(time);
         file.write_all(part)?;
         file.write_all(b"\n")?;
     }
     ensure!(boundaries.next().is_none(), "event ended before rotation");
-    Ok(())
+    Ok(times)
 }
 
-async fn observe(rotations: usize, event: &Value, line: &[u8], results: &Path) -> Result<Value> {
+async fn observe(rotations: usize, event: &Value, line: &[u8]) -> Result<Value> {
     let (rustfs, endpoint, credential) = start_object_store(BUCKET).await?;
     let (access, secret) = writer_account(&rustfs).await?;
     let url = endpoint.origin().ascii_serialization();
@@ -114,34 +125,24 @@ async fn observe(rotations: usize, event: &Value, line: &[u8], results: &Path) -
     }
     let path = input.join("pod/0.log");
     let file = File::create(&path)?;
+    let pod = event["pod"].as_str().unwrap();
+    let namespace = event["namespace"].as_str().unwrap();
+    let container = event["container"].as_str().unwrap();
     symlink(
         "pod/0.log",
         input.join(format!(
-            "{POD}_{NAMESPACE}_{CONTAINER}-{}.log",
+            "{pod}_{namespace}_{container}-{}.log",
             "a".repeat(64)
         )),
     )?;
     let collector = start_collector(&input, work.path(), "64M", url, access, secret).await?;
     sleep(Duration::from_secs(1)).await;
-    write_event(&path, file, line, rotations).await?;
+    let times = write_event(&path, file, line, rotations).await?;
     // Tail checks rotated files every five seconds. Allow two checks and
     // time for the filters and S3 worker to finish uploading late pieces.
     sleep(Duration::from_secs(16) + 2 * UPLOAD_TIMEOUT).await;
-    let log_path = results.join(format!("rotation-{rotations}.log"));
-    let mut log = collector.stderr_to_vec().await?;
-    log.extend(collector.stdout_to_vec().await?);
-    fs::write(&log_path, &log)?;
-    let log = String::from_utf8_lossy(&log);
-    let diagnostics: Vec<_> = log
-        .lines()
-        .filter(|line| {
-            let level = line
-                .split(']')
-                .nth(1)
-                .and_then(|field| field.trim().strip_prefix('['));
-            matches!(level.map(str::trim), Some("warn" | "error"))
-        })
-        .collect();
+    let days = retention();
+    let mut replacements = Vec::new();
     let mut whole = 0;
     let mut rows = 0;
     let mut pieces = Vec::new();
@@ -156,56 +157,91 @@ async fn observe(rotations: usize, event: &Value, line: &[u8], results: &Path) -
             rows += 1;
             if row == *event {
                 whole += 1;
-            } else if row["audience"] == "platform" && row["event_id"].is_null() {
+            } else if namespace == NAMESPACE {
+                let time = row["time"].as_str().context("missing CRI time")?;
+                let bytes = row["bytes"].as_f64().context("missing replacement bytes")?;
+                ensure!(bytes > 0.0 && bytes.fract() == 0.0, "invalid byte count");
+                ensure!(
+                    times.contains(time) && row == replacement(time, &row["bytes"]),
+                    "unexpected application fragment"
+                );
+                replacements.push(bytes);
+            } else {
                 let Value::String(text) = row["message"].take() else {
                     anyhow::bail!("missing platform text")
                 };
-                pieces.push((row["time"].take(), text));
+                ensure!(
+                    row.get("bytes").is_none()
+                        && row["audience"] == "platform"
+                        && row["severity"] == "info"
+                        && row["namespace"] == namespace
+                        && row["pod"] == pod
+                        && row["container"] == container
+                        && row["cluster"] == CLUSTER
+                        && row.get("event_id").is_none(),
+                    "unexpected platform fragment"
+                );
+                pieces.push((
+                    row["time"].as_str().context("missing CRI time")?.to_owned(),
+                    text,
+                ));
             }
+            ensure!(
+                key.rsplit_once('/').unwrap().0 == prefix(&row, &days),
+                "wrong archive prefix"
+            );
         }
     }
-    pieces.sort_by(|a, b| a.0.as_str().cmp(&b.0.as_str()));
+    pieces.sort_by(|a, b| a.0.cmp(&b.0));
     let sizes: Vec<_> = pieces.iter().map(|(_, s)| s.len()).collect();
     let joined = pieces
         .iter()
         .flat_map(|(_, s)| s.bytes())
         .eq(line.iter().copied());
+    let intact = whole == 1 && rows == 1;
+    let split = rotations > 0
+        && whole == 0
+        && if namespace == NAMESPACE {
+            !replacements.is_empty()
+        } else {
+            joined
+        };
+    ensure!(collector.exit_code().await?.is_none(), "collector exited");
+    ensure!(
+        intact || split,
+        "unexpected archive for {namespace} with {rotations} rotations"
+    );
     Ok(json!({
-        "rotations": rotations, "whole": whole, "rows": rows,
-        "pieces": pieces.len(), "piece_bytes": sizes, "bytes": sizes.iter().sum::<usize>(),
-        "join_to_event": joined, "log": log_path, "diagnostics": diagnostics,
-        "exit_code": collector.exit_code().await?
+        "namespace":namespace, "rotations":rotations, "event_bytes":line.len(), "whole":whole,
+        "piece_bytes":sizes, "join_to_event":joined, "replacement_bytes":replacements
     }))
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
-async fn collector_preserves_rotated_event() -> Result<()> {
+async fn collector_keeps_platform_text_and_omits_application_fragments_on_rotation() -> Result<()> {
     let results = match std::env::var_os("WAMN_RESULTS").filter(|p| !p.is_empty()) {
         Some(path) => path.into(),
         None => tempfile::tempdir()?.keep(),
     };
     fs::create_dir_all(&results)?;
-    let mut event = full_event()?;
-    let line = serde_json::to_vec(&event)?;
-    event["cluster"] = json!(CLUSTER);
-    event["namespace"] = json!(NAMESPACE);
-    event["pod"] = json!(POD);
-    event["container"] = json!(CONTAINER);
-    let run = |n| observe(n, &event, &line, &results);
-    let (control, once, twice) = tokio::try_join!(run(0), run(1), run(2))?;
-    let cases = [control, once, twice];
+    let mut cases = Vec::new();
+    for (pod, namespace, container) in [
+        ("identity-test", "platform", "identity"),
+        (POD, NAMESPACE, CONTAINER),
+    ] {
+        let mut event = full_event(namespace == NAMESPACE)?;
+        let line = serde_json::to_vec(&event)?;
+        event["cluster"] = json!(CLUSTER);
+        event["namespace"] = json!(namespace);
+        event["pod"] = json!(pod);
+        event["container"] = json!(container);
+        let run = |n| observe(n, &event, &line);
+        let (control, once, twice) = tokio::try_join!(run(0), run(1), run(2))?;
+        cases.extend([control, once, twice]);
+    }
     let path = results.join("rotation.json");
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&json!({"event_bytes":line.len(),"cases":cases}))?,
-    )?;
+    fs::write(&path, serde_json::to_vec_pretty(&json!({"cases":cases}))?)?;
     println!("{}", path.display());
-    ensure!(
-        cases
-            .iter()
-            .all(|c| c["whole"] == 1 && c["rows"] == 1 && c["exit_code"].is_null()),
-        "expected one intact event in every case"
-    );
     Ok(())
 }

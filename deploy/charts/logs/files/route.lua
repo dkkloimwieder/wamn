@@ -5,6 +5,8 @@ for line in io.lines("/fluent-bit/etc/conf/retention") do
 end
 local cluster = assert(os.getenv("CLUSTER"):match("^[%w_.%-]+$"))
 
+local replacement = "Invalid log event omitted"
+
 local sources = {}
 for line in io.lines("/fluent-bit/etc/conf/sources") do
     local prefix, namespace, container = line:match("^([^_]*)%*_([^_]+)_([^_]+)$")
@@ -81,7 +83,8 @@ function route(tag, stamp, r)
         end
     else
         local time = os.date("!%Y-%m-%dT%H:%M:%S", stamp.sec) .. string.format(".%09dZ", stamp.nsec)
-        r = {time = time, message = r.log, severity = "info", audience = "platform"}
+        r = {time = time, message = org and replacement or r.log, severity = "info", audience = "platform",
+             bytes = org and #r.log}
     end
     r.cluster, r.namespace, r.pod, r.container = cluster, namespace, pod, container
     r.archive = days[r.severity] .. ":" .. scope .. ":" .. r.time:sub(1, 13)
