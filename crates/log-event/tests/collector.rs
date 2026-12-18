@@ -26,7 +26,7 @@ use wamn_log_event::{
 use wamn_storage::{client::s3, store::ObjectPath};
 use wamn_test_infrastructure::containers::{pinned_image, start_object_store};
 
-fn batch(name: &str) -> Vec<Vec<u8>> {
+fn batch(name: &str, message: &str) -> Vec<Vec<u8>> {
     let (sender, lines) = mpsc::channel();
     let layer = JsonLayer {
         service: "host",
@@ -43,7 +43,7 @@ fn batch(name: &str) -> Vec<Vec<u8>> {
         };
         if name == "A" {
             context.origin = Origin::Guest;
-            emit(Severity::Info, &context, "started", &Map::new());
+            emit(Severity::Info, &context, message, &Map::new());
             let fields =
                 Map::from_iter([("detail".into(), Value::String("x".repeat(FIELDS_LIMIT)))]);
             emit(Severity::Info, &context, "details", &fields);
@@ -60,16 +60,11 @@ fn batch(name: &str) -> Vec<Vec<u8>> {
                 ))
                 .attach()
         });
-        let (message, request, response) = match name {
-            "B" => ("connection call", "sent".into(), "received".into()),
-            "C" => (
-                "2026-12-17",
-                "2026-12-17T10:00:00Z".into(),
-                "10:00:00".into(),
-            ),
-            "D" => ("ordinary message", "request".into(), "response".into()),
-            "E" => ("connection call", vec![1; 1 << 20], vec![2; 1 << 20]),
-            _ => unreachable!(),
+        let (request, response) = match name {
+            "B" => ("sent".into(), "received".into()),
+            "D" => ("request".into(), "response".into()),
+            "E" => (vec![1; 1 << 20], vec![2; 1 << 20]),
+            _ => ("2026-12-17T10:00:00Z".into(), "10:00:00".into()),
         };
         context.connection = Some(Connection {
             connection_id: Some("example"),
@@ -141,9 +136,22 @@ async fn collector_preserves_events() -> Result<()> {
     let prefix = ObjectPath::new("logs")?;
     let mut seen = BTreeSet::new();
     let mut originals = BTreeMap::new();
-    for name in ["A", "B", "C", "D", "E"] {
+    for (name, message) in [
+        ("A", "started"),
+        ("B", "connection call"),
+        ("C-date", "2026-12-17"),
+        ("C-utc", "2026-12-17T10:00:00Z"),
+        ("C-micros", "2026-12-17T10:00:00.123456Z"),
+        ("C-local", "2026-12-17 10:00:00"),
+        ("C-time", "10:00:00"),
+        ("C-integer", "1765965600"),
+        ("C-decimal", "12.5"),
+        ("C-boolean", "true"),
+        ("D", "ordinary message"),
+        ("E", "connection call"),
+    ] {
         let mut events = Vec::new();
-        for line in batch(name) {
+        for line in batch(name, message) {
             events.push(serde_json::from_slice::<Value>(&line)?);
             log.write_all(&line)?;
         }
@@ -165,6 +173,7 @@ async fn collector_preserves_events() -> Result<()> {
         let bytes = client.store.get(&key).await?.bytes().await?;
         fs::write(data.path().join(format!("{name}.parquet")), bytes)?;
     }
+    std::io::stdout().write_all(&collector.stdout_to_vec().await?)?;
     check(data.path(), &originals).await
 }
 
@@ -238,20 +247,28 @@ async fn check(data: &Path, originals: &BTreeMap<&str, Vec<Value>>) -> Result<()
                 .iter()
                 .position(|row| row["event_id"] == event["event_id"])
                 .map(|i| rows.swap_remove(i));
-            let mismatches: Vec<_> = event
-                .as_object()
-                .unwrap()
-                .iter()
-                .filter(|(key, value)| row.and_then(|r| r.get(key)) != Some(*value))
-                .map(|(key, _)| key)
-                .collect();
+            let mut mismatches = Vec::new();
+            let mut values = BTreeMap::new();
+            for (key, original) in event.as_object().unwrap() {
+                let decoded = row.and_then(|r| r.get(key));
+                if decoded != Some(original) {
+                    mismatches.push(key);
+                    if original
+                        .as_str()
+                        .map_or_else(|| original.to_string().len(), str::len)
+                        <= 64
+                    {
+                        values.insert(key, json!({"original": original, "decoded": decoded}));
+                    }
+                }
+            }
             let nulls = columns
                 .iter()
                 .filter(|key| event.get(**key).is_none() || !schemas[name].contains_key(**key))
                 .all(|key| row.and_then(|r| r.get(*key)) == Some(&Value::Null));
             passed &= mismatches.is_empty() && nulls;
             comparisons.push(json!({"object": name, "event_id": event["event_id"],
-                "mismatches": mismatches, "missing_are_null": nulls}));
+                "mismatches": mismatches, "values": values, "missing_are_null": nulls}));
         }
     }
     println!(
