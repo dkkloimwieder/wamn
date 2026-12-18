@@ -12,5 +12,6 @@ These pages contain current commands and their prerequisites. Start with the dev
 - [backup-and-recovery.md](backup-and-recovery.md): cluster backup, point-in-time recovery, and one-table recovery.
 - [observability.md](observability.md): the trace bucket layout and the DuckDB queries of one hour.
 - [collector-check-2026-12-17.md](collector-check-2026-12-17.md): the stock Fluent Bit archive check, Parquet and gzip JSON lines.
+- [log-reader-check-2026-12-18.md](log-reader-check-2026-12-18.md): the DuckDB log reader binary check and its time and memory measurements.
 - Serve the edge device, read its status, and resolve refused samples. [Edge device](edge.md)
 - [queued-automation.md](queued-automation.md): start, park, release, and list queued workflow runs.

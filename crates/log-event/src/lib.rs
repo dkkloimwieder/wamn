@@ -28,6 +28,15 @@ pub enum Severity {
 }
 
 impl Severity {
+    pub const ALL: [Self; 6] = [
+        Self::Trace,
+        Self::Debug,
+        Self::Info,
+        Self::Warn,
+        Self::Error,
+        Self::Critical,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Trace => "trace",
@@ -44,17 +53,10 @@ impl std::str::FromStr for Severity {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        [
-            Self::Trace,
-            Self::Debug,
-            Self::Info,
-            Self::Warn,
-            Self::Error,
-            Self::Critical,
-        ]
-        .into_iter()
-        .find(|level| level.as_str() == value)
-        .ok_or("invalid log level")
+        Self::ALL
+            .into_iter()
+            .find(|level| level.as_str() == value)
+            .ok_or("invalid log level")
     }
 }
 

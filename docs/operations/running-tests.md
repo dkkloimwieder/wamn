@@ -176,6 +176,8 @@ A target sits in the tier of its strongest resource.
 | `bin:helm` | `helm` on `PATH`. The test renders chart templates with `helm template`. |
 | `bin:cargo` | `cargo` on `PATH`. The test builds a guest workspace. |
 | `bin:docker` | The `docker` command on `PATH`. |
+| `bin:gzip` | The `gzip` command on `PATH`. |
+| `bin:mkfifo` | The `mkfifo` command on `PATH`. |
 | `cluster` | An installed platform on a kind cluster. |
 | `env:NAME` | The environment variable `NAME`, set to the input that the test reads. |
 
