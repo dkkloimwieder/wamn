@@ -1,0 +1,215 @@
+# Collector check, 2026-12-17
+
+This report gives the results of the collector check in [audit 8.3 and 8.4](../plan/audit.md#83-collection-deployment-and-local-debugging) for bead `wamn-537z7.1`.
+The stock collector image cannot keep the event text in Parquet, so the archive uses gzip JSON lines.
+
+## Images
+
+| Image | Pin | Reported version |
+| --- | --- | --- |
+| AWS for Fluent Bit 3.5.13 | `sha256:c88c37c025bbb1a4aaffe31f79a3c5480ce6eb751907e5edb6907263a3912739` (index of `linux/amd64` and `linux/arm64/v8`) | Fluent Bit v5.1.5, commit `0039c4f0` |
+| DuckDB CLI 2.0.1 | `sha256:bea79f93bb3af272364f74739bf14348d12cc7f998e743258c9bbbd0915b2f95` (index of `linux/amd64` and `linux/arm64`) | v2.0.1 `8d78114e90` |
+
+The S3 output offers `format parquet`. When the format is Parquet, `compression` sets the page codec.
+The output has no schema option. Its options are the ones that `fluent-bit -o s3 -h` lists in the pinned image.
+
+## Parquet result
+
+Fluent Bit infers a column type from the values of each upload, and it stores some text as a timestamp.
+The S3 output has no setting that fixes the schema.
+The ignored test `crates/log-event/tests/collector.rs` at commit `3db0ec39e` reproduces the change.
+Commit `3750850af` splits the timestamp-like values into one object each, and the table below comes from that version.
+It writes events from the `wamn-log-event` encoder to a file that Fluent Bit reads with Tail and the JSON parser.
+The S3 output writes each batch to RustFS as one Parquet object under `logs/`.
+The test waits for each object before it writes the next batch.
+The test downloads each object with `wamn-storage` into a private folder.
+DuckDB reads the folder read-only, without network and without a store credential.
+The test reads the schema of each file alone with `parquet_schema()`.
+It then reads all files with `read_parquet` and `union_by_name`, without folder columns or casts.
+It compares each decoded field with the original event.
+
+Run it at that commit with this command:
+
+```sh
+cargo test -p wamn-log-event --test collector -- --ignored --nocapture
+```
+
+Run `step2-r2` of the `3750850af` version failed as expected.
+Its records are in `/var/tmp/wamn-records/collector-check/3db0ec39e/step2-r2/`.
+
+Text turned into another type. Each `C` object holds one value in `message` and `2026-12-17T10:00:00Z` in `request_body`.
+
+| Text in one file | Parquet type | Decoded text |
+| --- | --- | --- |
+| `2026-12-17` | `INT64 TIMESTAMP_MILLIS` | `2026-12-17 00:00:00` |
+| `2026-12-17T10:00:00Z` | `INT64 TIMESTAMP_MILLIS` | `2026-12-17 10:00:00` |
+| `2026-12-17 10:00:00` | `INT64 TIMESTAMP_MILLIS` | `2026-12-17 10:00:00` |
+| `2026-12-17T10:00:00.123456Z` | `BYTE_ARRAY UTF8` | unchanged |
+| `10:00:00`, `1765965600`, `12.5`, `true` | `BYTE_ARRAY UTF8` | unchanged |
+
+The timestamps have `isAdjustedToUTC=0`, so the `Z` offset is lost too.
+The value `2026-12-17 10:00:00` decodes to the same text by chance, but its column type still differs from the other files.
+The Fluent Bit `stdout` output in the same run shows the original strings, so the Parquet writer makes the change.
+The multi-file read succeeds, because DuckDB combines the timestamp and text columns.
+Only the per-file schemas show the change.
+
+Optional columns missing in some files read back as null with `union_by_name`.
+The missing columns are `connection_id`, `request_body`, `response_body`, `trace_id`, `span_id` and `truncated`.
+The encoder leaves an absent value out of the line, so no file has a column that is null in every row.
+
+Every other value kept its text.
+This includes the event id, `time`, the 1 MiB `fields_json`, the `truncated` list and two escape-heavy bodies of 1 MiB each.
+
+Any application message, field or body can hold date-like text, so the archive cannot depend on the value of a field.
+The owner chose gzip JSON lines from the same stock collector.
+
+## Gzip JSON lines check
+
+Commit `0a1e522c2` holds this check, and run `jsonl-r1` passed in 78 seconds.
+Its records are in `/var/tmp/wamn-records/collector-check/e8fb2101f/jsonl-r1/`.
+The S3 output used `format json_lines`, `compression gzip` and `json_date_key false`.
+The test wrote the same objects as the Parquet check, one batch per object.
+It made sure that each downloaded object starts with the gzip magic bytes, so the client got the stored bytes.
+DuckDB read all objects with `read_json` with these settings:
+
+```sql
+read_json('/data/*.jsonl.gz', format='newline_delimited', compression='gzip',
+    auto_detect=false, ignore_errors=false, maximum_object_size=20971520, columns={...})
+```
+
+The stated columns are `schema_version` as `INTEGER`, `truncated` as `VARCHAR[]`, and every other envelope field as `VARCHAR`.
+The test makes sure that every field of every original event is a stated column.
+The query parses `time` as `TIMESTAMPTZ` for the filter and the order, and it returns the original `time` text.
+Every decoded field value matched the original, and every absent field read as null.
+
+| Object | Content | Stored bytes | Uncompressed bytes |
+| --- | --- | --- | --- |
+| A | two application messages, one with a 1 MiB `fields_json` and `truncated` | 1448 | 1049155 |
+| B | connection event with body, connection and trace fields | 325 | 574 |
+| C-date | `2026-12-17` | 304 | 511 |
+| C-utc | `2026-12-17T10:00:00Z` | 303 | 521 |
+| C-micros | `2026-12-17T10:00:00.123456Z` | 310 | 528 |
+| C-local | `2026-12-17 10:00:00` | 308 | 520 |
+| C-time | `10:00:00` | 305 | 509 |
+| C-integer | `1765965600` | 312 | 511 |
+| C-decimal | `12.5` | 307 | 505 |
+| C-boolean | `true` | 308 | 505 |
+| D | ordinary text | 303 | 503 |
+| E | two escape-heavy bodies of 1 MiB each | 18712 | 12583411 |
+
+Each `C` object also holds `2026-12-17T10:00:00Z` in `request_body` and `10:00:00` in `response_body`.
+The E event is 12 MiB as JSON, because each body byte is a control character that JSON escapes as six bytes.
+
+## Collector test
+
+The kept ignored test `collector_preserves_events` in `crates/log-event/tests/collector.rs` checks the archive settings.
+Its settings files are in `crates/log-event/tests/collector/`, so that the later logs chart can ship the same files.
+The chart supplies `BUCKET`, `ENDPOINT`, `CLUSTER`, `LOG_PATH`, `UPLOAD_TIMEOUT` and `STORE_DIR_LIMIT_SIZE` as environment variables.
+
+### Settings
+
+| File | Content |
+| --- | --- |
+| `fluent-bit.conf` | Tail with `multiline.parser cri`, the JSON parser on `log`, the Lua filter, `rewrite_tag`, removal of the routing field, and the S3 output. |
+| `parsers.conf` | The JSON parser. |
+| `route.lua` | Checks the wamn envelope and computes the archive tag. |
+| `retention` | The one mapping from severity to retention days. |
+
+The SERVICE section sets `multiline_buffer_limit 20971520`.
+Tail uses a 32 KiB chunk and a 64 KiB maximum buffer for the physical CRI lines.
+The S3 output uses `format json_lines`, `compression gzip`, `json_date_key false`, `use_put_object On`, `total_file_size 5242880`, a `store_dir` and a finite `store_dir_limit_size`.
+The test uses an upload timeout of 2 seconds and a store limit of 64M.
+The S3 output has no `unify_tag` setting. That setting belongs to the GCS output, and it stays off there.
+
+Routing uses only fields that the event already has: `schema_version`, `event_id`, `time`, `severity`, `audience`, `org`, `env`, `project` and `app`.
+No encoder change was necessary.
+The stock filters cannot check the envelope, look up the retention days and cut the hour from `time` in one rule, so a Lua filter of the stock image does it.
+The Lua filter reads the `retention` file, and the test derives the four lifecycle rules from the same file.
+The filter writes the tag into a field, `rewrite_tag` moves it into the record tag, and `modify` removes the field before upload.
+The S3 key comes from the tag parts:
+
+```text
+logs/retention=<days>d/apps/org=<org>/hour=<YYYY-MM-DDTHH>/<uuid>.jsonl.gz
+logs/retention=<days>d/platform/cluster=<cluster>/hour=<YYYY-MM-DDTHH>/<uuid>.jsonl.gz
+```
+
+The hour is the first 13 characters of the event's own `time`.
+An event goes to the application prefix only when its audience is `application` and it has `org`, `env`, `project` and `app`.
+The filter also checks only the fields that routing or the typed reader needs: `fields_json` and both bodies are text when present, `truncated` is a list of text with keys 1 to n when present, and `time` is a real UTC time.
+A line that fails a check stays platform text.
+A line that is not a wamn event becomes a platform record with four fields: `time` from the CRI line, `message` with the original text, `severity` `info` and `audience` `platform`.
+
+### Results
+
+Run `final` at commit `72c2e9d74` passed in 15 seconds. Its records are in `/var/tmp/wamn-records/collector-check/72c2e9d74/final/`.
+The test wrote all input as CRI lines with 16 KiB partial lines, and it read only finished objects.
+Every check passed:
+
+- Exact text after the round trip: dates, UTC times, fractional seconds, `+02:00` and `-05:30` offsets, `007`, `00012.50`, the text `null`, `true` and `false`, empty text, an omitted field, a JSON null and nested JSON in `fields_json`, and two escape-heavy bodies of 1 MiB each.
+- The 12 MiB event is whole after CRI reassembly, with `total_file_size` at 5 MiB.
+- Each event is under the prefix of its retention, audience, org and event hour.
+- Two applications of one org share one prefix and keep their own `env`, `project` and `app`. Their events have one stated time, so the hour does not depend on the clock.
+- A platform event with valid application fields stays in the platform prefix.
+- A late event, with an event time two hours before its CRI line and its upload, is under the hour of its event time.
+- A plain text line and a JSON line that is not a wamn event stay platform text under the hour of their CRI time.
+- Five lines that look like application events also stay platform text, and the typed read of their prefix succeeds: `fields_json` as an object, `truncated` as text, `truncated` as an object, the time `2026-02-30T10:00:00.000000Z`, and a time with a valid hour and the minute 61.
+- A body with `log_payload` off and a body whose real text is `__wamn_nope` both read back as `__wamn_nope`. Their `request_body_disposition` values are `disabled` and `present`.
+- Envelope names inside `fields_json` do not move an event.
+- The writer key has only `s3:PutObject` on `logs/*`. The S3 plugin needs no read or list right. RustFS refuses the writer's read, list, delete and write outside `logs/`.
+- The org reader key can list and read the org's application prefixes under all four retention prefixes. RustFS refuses its list of the bucket root, its list and read of the other org and of the platform prefixes, and its write and delete.
+- RustFS accepts the four lifecycle rules, and the read-back rules have the same prefixes and days.
+
+The late event comes from the encoder, and the test then sets only its `time` value two hours earlier.
+The encoder always stamps the current time, and the collector, not the encoder, is under test.
+
+| Object | Stored bytes | Uncompressed bytes |
+| --- | --- | --- |
+| `retention=14d/apps/org=alpha`, late event hour | 209 | 263 |
+| `retention=14d/apps/org=alpha`, two applications and the two body cases | 435 | 1576 |
+| `retention=14d/platform/cluster=local`, platform text hour | 450 | 2837 |
+| `retention=30d/apps/org=alpha`, 1 MiB `fields_json` | 1305 | 1048888 |
+| `retention=7d/apps/org=alpha`, exact text events | 1081 | 10831 |
+| `retention=90d/apps/org=alpha`, two 1 MiB bodies | 18726 | 12583485 |
+| `retention=90d/apps/org=beta` | 206 | 261 |
+| `retention=90d/platform/cluster=local` | 209 | 265 |
+
+The wamn-storage client reports a refused read, write or delete with `AccessDenied`, and the test requires that type.
+A refused delete is `AccessDenied` because the client sends a single-object DELETE. The bulk DeleteObjects reply carries the refusal only as text.
+A refused list is `Other`, because object_store keeps the HTTP status of a list in a private type. `AccessDenied` for a list needs an object_store change (bead `wamn-81dt0`).
+For a list, the test accepts `AccessDenied` or `Other`. No result, a timeout or another type fails the test. The test also compares the result with the administrator's listing.
+The ignored test `refused_delete_reports_access_denied` in `crates/storage/tests/delete.rs` checks the delete type on RustFS. Run `storage-r2` passed.
+
+### Store outage
+
+The test `collector_store_outage` at commit `4e0c71fce` ran once and is not part of the routine test.
+Its records are in `/var/tmp/wamn-records/collector-check/4e0c71fce/outage/`.
+The test stopped the RustFS container, wrote 50 known events, waited, and started RustFS again.
+A loopback relay kept the collector's endpoint fixed, because Docker can assign a new port at restart.
+The collector used the settings of commit `4e0c71fce`: `use_put_object On`, `compression gzip`, an upload timeout of 2 seconds, and a store limit of 64M or 1M.
+That commit did not set `total_file_size`, so the plugin default applied. Both input batches were under 5 MiB, and the store limits were 64M and 1M. A file size of 5242880 bytes does not split either batch, so the run was not repeated.
+
+| Case | Sent | Delivered | Lost | Duplicated | Peak store bytes |
+| --- | --- | --- | --- | --- | --- |
+| Below the limit: 64M, events of about 0.5 KiB | 50 | 50 | 0 | 0 | 36864 |
+| Above the limit: 1M, events of about 96 KiB | 50 | 7 | 43 | 0 | 692224 |
+| After the second restart, the next 50 events | 50 | 50 | 0 | 0 | not measured |
+
+Above the limit, the plugin discards data that does not fit in its store, and it delivers new events after the store comes back.
+The peak store size is a sampled peak. The test read the size of the store directory every 50 ms, from the first write until 10 seconds after the last write, while RustFS was down.
+The sampled peak stayed below the limit. A short peak between two samples is not measured.
+The test did not record the store size at the end of that window, so it does not show how much data was still buffered while RustFS was down.
+When the observation ended, after the restart, the store directory held 0 bytes in both cases, and the object list had not changed for more than 2 seconds.
+
+## Left for kind
+
+- Real container log files written by the container runtime, and kubelet rotation during a large event.
+- The Kubernetes metadata filter, and cluster, namespace and source metadata on each record.
+- DaemonSet placement on the nodes of the selected WAMN containers, tolerations and the logging namespace.
+- Read-only log mounts, node-local offset and buffer directories, and the hostPath policy.
+- The writer and reader keys from the existing storage provisioning, and the lifecycle rules on the kind RustFS.
+
+## Left for GCS
+
+- The native GCS output with the workload-identity service account, and the same key layout without the leading slash.
+- The GCS output sets `contentEncoding=gzip`. The check must show that the downloaded bytes are the stored gzip bytes, that sizes count stored bytes, that DuckDB reads the objects the same way, and that the download budget holds.
+- Collector write access and org reader access to their prefixes with IAM, and the four lifecycle rules on the bucket.

@@ -254,6 +254,51 @@ pub async fn start_object_store(
     Ok((container, endpoint, credential.to_string()))
 }
 
+/// Run an rc script with the RustFS admin credentials confined to the container.
+pub fn object_store_admin(script: &str) -> ExecCommand {
+    let command = format!(
+        r#"
+        export RC_HOST_local="http://${{RUSTFS_ACCESS_KEY}}:${{RUSTFS_SECRET_KEY}}@127.0.0.1:{OBJECT_STORE_PORT}"
+        {script}"#
+    );
+    ExecCommand::new(["sh", "-ec", &command]).with_cmd_ready_condition(CmdWaitFor::exit_code(0))
+}
+
+/// Create a RustFS user with the supplied policy statements and return its access and secret keys.
+///
+/// # Errors
+/// Returns an error if key generation, user creation or policy setup fails.
+pub async fn create_object_store_account(
+    rustfs: &ContainerAsync<GenericImage>,
+    role: &str,
+    statements: Value,
+) -> Result<(String, String)> {
+    let mut user = random_password()?;
+    user.truncate(20);
+    let mut secret = random_password()?;
+    secret.truncate(32);
+    let policy = json!({"Version":"2012-10-17","Statement":statements}).to_string();
+    let command = object_store_admin(
+        r#"
+        printf '%s' "$POLICY" > "/tmp/$ROLE.json"
+        rc admin user add local/ "$ACCOUNT" "$SECRET" >/dev/null || exit 11
+        rc admin policy create local/ "$ROLE" "/tmp/$ROLE.json" >/dev/null || exit 12
+        rc admin policy attach local/ "$ROLE" --user "$ACCOUNT" >/dev/null || exit 13
+    "#,
+    )
+    .with_env_vars([
+        ("ACCOUNT", user.as_str()),
+        ("SECRET", secret.as_str()),
+        ("ROLE", role),
+        ("POLICY", &policy),
+    ]);
+    rustfs
+        .exec(command)
+        .await
+        .with_context(|| format!("create {role}"))?;
+    Ok((user, secret))
+}
+
 /// Render the platform release with values and optional template paths.
 pub fn render_platform_with(values: Value, show_only: &[&str]) -> Result<Vec<Value>> {
     use wamn_platform_install::platform_install::{ChartPhase, write_chart_values};

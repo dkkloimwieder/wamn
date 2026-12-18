@@ -23,6 +23,7 @@ wamn-gcp-metadata.workspace = true
 wamn-registry.workspace = true
 
 [dev-dependencies]
+wamn-test-infrastructure.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros"] }
 
 [lints]

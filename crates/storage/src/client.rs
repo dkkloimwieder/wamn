@@ -100,6 +100,8 @@ fn s3_builder(
         .with_access_key_id(credential.access_key)
         .with_secret_access_key(credential.secret_key)
         .with_region(&s3.region)
+        // A refused single-object DELETE is reported as PermissionDenied.
+        .with_disable_bulk_delete(true)
         .with_virtual_hosted_style_request(s3.addressing_style == S3AddressingStyle::VirtualHosted)
         .with_client_options(
             ClientOptions::new()

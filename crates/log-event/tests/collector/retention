@@ -1,0 +1,6 @@
+critical 90
+error 90
+warn 30
+info 14
+debug 7
+trace 7
