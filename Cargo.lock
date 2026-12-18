@@ -7191,12 +7191,19 @@ dependencies = [
 name = "wamn-log-event"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
+ "futures-util",
  "opentelemetry",
  "serde_json",
+ "tempfile",
+ "testcontainers",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wamn-storage",
+ "wamn-test-infrastructure",
 ]
 
 [[package]]
