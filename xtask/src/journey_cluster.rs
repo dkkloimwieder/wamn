@@ -407,7 +407,7 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
         }
     } else {
         ensure_oauth_key(&client, &namespace, OAUTH_STATE_SECRET).await?;
-        if let Some(store) = wamn_platform_install::org_install::log_store(&target).await? {
+        if inputs["logsEnabled"] == "true" {
             let root = crate::root();
             let outputs: Outputs =
                 serde_json::from_slice(&std::fs::read(root.join(OUTPUTS).join("cluster.json"))?)?;
@@ -415,7 +415,7 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
                 &root,
                 &client,
                 &org,
-                field(&store, "BUCKET")?,
+                field(&inputs, "logBucket")?,
                 &outputs.bundle.join("platform/logs/files/retention"),
             )
             .await?;

@@ -23,37 +23,7 @@ pub const READER_KEY: &str = "credentials.json";
 /// Environment variables read by the S3 output.
 pub const WRITER_KEYS: [&str; 2] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
 
-pub(crate) fn logs_enabled(values: &Value) -> anyhow::Result<bool> {
-    let Some(logs) = values.get("logs") else {
-        return Ok(false);
-    };
-    ensure!(logs.is_object(), "logs must be a mapping");
-    match logs.get("enabled") {
-        None => Ok(false),
-        Some(Value::Bool(enabled)) => Ok(*enabled),
-        _ => anyhow::bail!("logs.enabled must be a boolean"),
-    }
-}
-
-/// Resolve the collector inputs for deployment and preflight.
-pub fn logs_values(
-    charts: &Path,
-    values: &Value,
-    api_server: &[Value],
-) -> anyhow::Result<Option<Value>> {
-    if !logs_enabled(values)? {
-        return Ok(None);
-    }
-    let logs = &values["logs"];
-    let defaults = read_values(&charts.join("platform/values.yaml"))?;
-    let setting = |key: &str| {
-        logs.get(key)
-            .unwrap_or(&defaults["logs"][key])
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .with_context(|| format!("logs.{key} is required when logs.enabled is true"))
-    };
-    let store = &values["objectStore"];
+pub(crate) fn log_endpoint(store: &Value) -> anyhow::Result<String> {
     let address: IpAddr = store["address"]
         .as_str()
         .context("objectStore.address is required for the logs endpoint")?
@@ -64,13 +34,40 @@ pub fn logs_values(
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p != 0)
         .context("objectStore.port is required for the logs endpoint")?;
+    Ok(format!("http://{}", SocketAddr::new(address, port)))
+}
+
+/// Resolve the collector inputs for deployment and preflight.
+pub fn logs_values(
+    charts: &Path,
+    values: &Value,
+    api_server: &[Value],
+) -> anyhow::Result<Option<Value>> {
+    let Some(logs) = values.get("logs") else {
+        return Ok(None);
+    };
+    ensure!(logs.is_object(), "logs must be a mapping");
+    match logs.get("enabled") {
+        None | Some(Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => {}
+        _ => anyhow::bail!("logs.enabled must be a boolean"),
+    }
+    let defaults = read_values(&charts.join("platform/values.yaml"))?;
+    let setting = |key: &str| {
+        logs.get(key)
+            .unwrap_or(&defaults["logs"][key])
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .with_context(|| format!("logs.{key} is required when logs.enabled is true"))
+    };
+    let store = &values["objectStore"];
     let egress = store["egress"]
         .as_array()
         .filter(|rules| !rules.is_empty())
         .context("objectStore.egress is required for logs")?;
     Ok(Some(json!({
         "clusterName": setting("clusterName")?,
-        "objectStore": {"bucket": setting("bucket")?, "endpoint": format!("http://{}", SocketAddr::new(address,port))},
+        "objectStore": {"bucket": setting("bucket")?, "endpoint": log_endpoint(store)?},
         "buffer": {"storeDirLimitSize": setting("storeDirLimitSize")?, "uploadTimeout": setting("uploadTimeout")?},
         "egress": egress,
         "apiServer": api_server,

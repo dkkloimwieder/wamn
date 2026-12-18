@@ -129,11 +129,9 @@ pub async fn install(
     let inputs = &inputs["data"];
     let image = control_image(inputs)?;
     let provider = Provider::from_inputs(inputs)?;
-    let mut values = org_values(inputs, provider, database, org, api_server)?;
+    let values = org_values(inputs, provider, database, org, api_server)?;
     installation.require_oauth_state_key(org).await?;
-    installation
-        .install_release(org, inputs, &mut values)
-        .await?;
+    installation.install_release(org, &values).await?;
     let job_uid = installation.provision_logins(org, image, database).await?;
     installation.wait_for_trust(org).await?;
     installation.reload_control(org, &values, &job_uid).await?;
@@ -239,28 +237,24 @@ pub fn org_values(
             .context("decode hostCoreInstances from wamn-org-inputs")?;
         values["control"]["configuration"]["host_core_instances"] = core_instances.get().into();
     }
+    if inputs["logsEnabled"] == "true" {
+        let endpoint: Value = serde_json::from_str(field(inputs, "logEndpoint")?)
+            .context("decode logEndpoint from wamn-org-inputs")?;
+        values["control"]["configuration"]["log_store"] = json!({
+            "provider": "s3", "bucket": field(inputs, "logBucket")?,
+            "endpoint": crate::install::log_endpoint(&endpoint)?, "region": field(inputs, "logRegion")?,
+            "addressing_style": "path",
+            "credential_file": format!("/etc/wamn/log-reader/{}", crate::install::READER_KEY),
+        });
+        values["logReader"] = json!({
+            "secret": crate::install::LOGS_READER,
+            "key": crate::install::READER_KEY,
+        });
+        let mut objects: Value = serde_json::from_str(field(inputs, "objectStore")?)
+            .context("decode objectStore from wamn-org-inputs")?;
+        values["networkPolicy"]["logStore"] = objects["egress"].take();
+    }
     Ok(values)
-}
-
-/// Add the collector's public S3 settings to the org release.
-pub fn configure_log_store(
-    values: &mut Value,
-    inputs: &Value,
-    store: &Value,
-) -> anyhow::Result<()> {
-    values["control"]["configuration"]["log_store"] = json!({
-        "provider": "s3", "bucket": field(store, "BUCKET")?,
-        "endpoint": field(store, "ENDPOINT")?, "region": field(store, "REGION")?,
-        "addressing_style": "path",
-    });
-    values["logReader"] = json!({
-        "secret": crate::install::LOGS_READER,
-        "key": crate::install::READER_KEY,
-    });
-    let mut objects: Value = serde_json::from_str(field(inputs, "objectStore")?)
-        .context("decode objectStore from wamn-org-inputs")?;
-    values["networkPolicy"]["logStore"] = objects["egress"].take();
-    Ok(())
 }
 
 pub(crate) fn gcp_metadata_destinations() -> [Value; 2] {

@@ -1028,6 +1028,15 @@ mod tests {
     use crate::host_operations::NUMBER_SEQUENCE_SET;
 
     #[test]
+    fn log_read_requires_project_admin() {
+        let (_, route) = HostRouteSet::Control
+            .attachments()
+            .find(|(_, item)| item.route.operation == HostOperation::LogRead)
+            .expect("log.read is a control route");
+        assert_eq!(route.route.authority, HostRouteAuthority::ProjectAdmin);
+    }
+
+    #[test]
     fn number_sequence_set_is_a_granted_app_command() {
         let (_, attachment) = HostRouteSet::App
             .attachments()

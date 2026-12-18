@@ -355,24 +355,12 @@ async fn ensure_object_store(root: &Path) -> anyhow::Result<ObjectStore> {
     })
 }
 
-fn retention_periods(
-    retention: &Path,
-) -> anyhow::Result<std::collections::BTreeSet<std::num::NonZeroU32>> {
-    let retention = std::fs::read_to_string(retention)
+fn retention_periods(retention: &Path) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+    let text = std::fs::read_to_string(retention)
         .with_context(|| format!("read {}", retention.display()))?;
-    let mut periods = std::collections::BTreeSet::new();
-    for line in retention.lines() {
-        let (_, days) = line
-            .split_once(' ')
-            .context("expected severity and retention days")?;
-        periods.insert(
-            days.trim()
-                .parse::<std::num::NonZeroU32>()
-                .context("invalid log retention days")?,
-        );
-    }
-    ensure!(!periods.is_empty(), "missing log retention periods");
-    Ok(periods)
+    let days = wamn_log_event::parse_retention(&text)
+        .with_context(|| format!("invalid retention policy in {}", retention.display()))?;
+    Ok(days.into_values().collect())
 }
 
 pub(crate) async fn provision_logs(

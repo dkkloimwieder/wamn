@@ -74,7 +74,23 @@ fn control_reads_the_collector_store_only_when_logs_are_enabled() -> anyhow::Res
             .iter()
             .find(|o| o["metadata"]["name"] == "wamn-org-inputs")
             .unwrap()["data"];
-        let mut values = org_values(inputs, Provider::Kind, &database, &triple.org, &[])?;
+        let values = org_values(
+            inputs,
+            Provider::from_inputs(inputs)?,
+            &database,
+            &triple.org,
+            &[],
+        )?;
+        let boundary = wamn_platform_install::env_install::chart_inputs(
+            &triple.org,
+            &triple.env,
+            inputs,
+            &database,
+            &[],
+        )?;
+        let worker = &boundary["workerSettings"];
+        assert_eq!(worker["object_store"]["logsEnabled"], enabled);
+        assert!(worker.get("log_store").is_none());
         if let Some(logs) = &logs {
             let collector = charts.join("logs");
             let metadata: Value =
@@ -87,7 +103,7 @@ fn control_reads_the_collector_store_only_when_logs_are_enabled() -> anyhow::Res
                 .iter()
                 .find(|o| o["metadata"]["name"] == "wamn-logs-environment")
                 .unwrap()["data"];
-            wamn_platform_install::org::configure_log_store(&mut values, inputs, store)?;
+
             assert_eq!(
                 values["control"]["configuration"]["log_store"]["region"],
                 store["REGION"]
@@ -121,6 +137,11 @@ fn control_reads_the_collector_store_only_when_logs_are_enabled() -> anyhow::Res
             !objects
                 .iter()
                 .any(|o| o["kind"] == "Secret" && o["metadata"]["name"] == LOGS_READER)
+        );
+        // Both preflight and installation use org_values before rendering control.
+        assert_eq!(
+            settings.get("log_store"),
+            values["control"]["configuration"].get("log_store")
         );
         let Some(logs) = logs else {
             assert!(settings.get("log_store").is_none());

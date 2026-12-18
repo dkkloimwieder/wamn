@@ -96,11 +96,10 @@ impl ControlRoutes<'_> {
                 &mut files,
             )
             .await;
-        let (status, count) = match &outcome {
-            Outcome::Rows(rows) => ("complete", rows.len()),
-            Outcome::Incomplete(rows, _) => ("incomplete", rows.len()),
-            Outcome::Refused(_) => ("refused", 0),
-        };
+        let mut fields = outcome_fields(&outcome);
+        fields.insert("caller".into(), json!(caller));
+        fields.insert("files".into(), json!(files));
+        fields.insert("duration_ms".into(), json!(started.elapsed().as_millis()));
         emit(
             Severity::Info,
             &LogContext {
@@ -112,15 +111,7 @@ impl ControlRoutes<'_> {
                 ..Default::default()
             },
             "log.read",
-            &[
-                ("caller".into(), json!(caller)),
-                ("outcome".into(), json!(status)),
-                ("rows".into(), json!(count)),
-                ("files".into(), json!(files)),
-                ("duration_ms".into(), json!(started.elapsed().as_millis())),
-            ]
-            .into_iter()
-            .collect(),
+            &fields,
         );
         let result = match outcome {
             Outcome::Rows(rows) => LogReadResult {
@@ -137,6 +128,24 @@ impl ControlRoutes<'_> {
             .answer(result)
             .map_err(anyhow::Error::from)?)
     }
+}
+
+fn outcome_fields(outcome: &Outcome) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    let (status, count) = match outcome {
+        Outcome::Rows(rows) => ("complete", rows.len()),
+        Outcome::Incomplete(rows, Incomplete::ResponseLimit) => {
+            fields.insert("incomplete".into(), json!(RESPONSE_LIMIT));
+            ("incomplete", rows.len())
+        }
+        Outcome::Refused(reason) => {
+            fields.insert("refusal".into(), json!(reason));
+            ("refused", 0)
+        }
+    };
+    fields.insert("outcome".into(), json!(status));
+    fields.insert("rows".into(), json!(count));
+    fields
 }
 
 fn refusal(reason: &ReadRefusal) -> Refusal {
@@ -171,6 +180,23 @@ mod tests {
     use super::*;
     use crate::log_read::Settings;
     use wamn_routes::host_wire::{CLI_RESPONSE_BYTES, outcome_element};
+
+    #[test]
+    fn log_event_reports_the_reason_without_row_content() {
+        let refused = outcome_fields(&Outcome::Refused(ReadRefusal::NoStore));
+        assert_eq!(refused["refusal"], "no_store");
+        assert!(!refused.contains_key("incomplete"));
+
+        let partial = Outcome::Incomplete(
+            vec![json!({"message":"private"})],
+            Incomplete::ResponseLimit,
+        );
+        let fields = outcome_fields(&partial);
+        assert_eq!(fields["incomplete"], RESPONSE_LIMIT);
+        assert_eq!(fields["rows"], 1);
+        assert!(!fields.contains_key("refusal"));
+        assert!(!serde_json::to_string(&fields).unwrap().contains("private"));
+    }
 
     #[test]
     fn log_scope_time_severity_and_rows_are_validated() {

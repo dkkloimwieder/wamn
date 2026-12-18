@@ -286,7 +286,9 @@ wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --o
 ### Org log reader key
 
 Control reads application logs of its org from the log store with a reader key.
-When `logs.enabled` is true, the org install gives control the store settings of the collector.
+When `logs.enabled` is true and `objectStore` is set, the platform chart writes `logsEnabled`, `logBucket`, `logEndpoint` and `logRegion` to `wamn-org-inputs`.
+The org install and preflight build control's store settings from these inputs. The collector writes to the same store.
+The environment install then sets `OTEL_LOGS_EXPORTER=none` on the host, because the collector reads the host's events.
 It also mounts the Secret `wamn-logs-reader` from the org namespace at `/etc/wamn/log-reader`.
 The org chart does not make this Secret. If it does not exist, `wamn logs read` refuses with `not_found` on the field `log_store`.
 On kind, `cargo xtask journey-inputs` for the org makes a reader account and writes the Secret.

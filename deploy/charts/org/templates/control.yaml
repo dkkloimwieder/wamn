@@ -14,10 +14,6 @@
 {{- $_ := set $database.credentials "name" $login }}
 {{- $_ := set $database "credential_root" $databaseRoot }}
 {{- $ca := required "Set control.configuration.database.server_ca.name." $database.server_ca.name }}
-{{- $readerRoot := "/etc/wamn/log-reader" }}
-{{- with .Values.logReader }}
-{{- $_ := set $configuration.log_store "credential_file" (printf "%s/%s" $readerRoot .key) }}
-{{- end }}
 {{- $settings := merge (dict "public_origin" (printf "https://%s" $host)) $configuration | toJson }}
 apiVersion: v1
 kind: ConfigMap
@@ -95,7 +91,7 @@ spec:
             - {name: identity-token, mountPath: /var/run/secrets/wamn-identity, readOnly: true}
             - {name: registry, mountPath: /credentials/registry, readOnly: true}
             {{- with .Values.logReader }}
-            - {name: log-reader, mountPath: {{ $readerRoot | quote }}, readOnly: true}
+            - {name: log-reader, mountPath: {{ dir $configuration.log_store.credential_file | quote }}, readOnly: true}
             {{- end }}
       volumes:
         {{- with .Values.logReader }}

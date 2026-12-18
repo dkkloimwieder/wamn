@@ -210,15 +210,17 @@ pub fn chart_inputs(
     let apply_host = field(inputs, "applyDatabaseHost")?;
     let transaction_host = field(inputs, "applyTransactionDatabaseHost")?;
     let mut configuration = values["control"]["configuration"].take();
-    configuration
+    let worker = configuration
         .as_object_mut()
-        .context("missing worker settings")?
-        .remove("database");
+        .context("missing worker settings")?;
+    worker.remove("database");
+    let logs_enabled = worker.remove("log_store").is_some();
     configuration["public_origin"] =
         format!("https://{}", name::management_host(org, &base)).into();
     if inputs.get("objectStore").is_some() {
         configuration["object_store"] = serde_json::from_str(field(inputs, "objectStore")?)
             .context("decode objectStore from wamn-org-inputs")?;
+        configuration["object_store"]["logsEnabled"] = logs_enabled.into();
     }
     configuration["apply_transaction_host"] = transaction_host.into();
     configuration["apply_database"] = json!({
