@@ -243,7 +243,7 @@ The second kind run used head `2ed5b6630`, after the owner decision in part "Rot
 
 ## Rotation
 
-The Docker test `collector_preserves_rotated_event` in `crates/log-event/tests/collector/rotation.rs` reproduces the kind result without a cluster. It uses the pinned collector image and the chart settings files without change. It writes the full-size event of 14778526 bytes as partial CRI lines of 16 KiB and one final line. It rotates the way the kubelet does: the test renames `0.log`, the writer goes on in a new `0.log`, and the test compresses the older rotated file at the next rotation. Each rotation happens inside the one event. The test requires the whole event exactly once, so it fails now. The finding is open under `wamn-537z7.6`.
+The Docker test `collector_preserves_rotated_event` in `crates/log-event/tests/collector/rotation.rs` reproduced the kind result without a cluster. It used the pinned collector image and the chart settings files without change. It wrote the full-size event of 14778526 bytes as partial CRI lines of 16 KiB and one final line. It rotated the way the kubelet does: the test renamed `0.log`, the writer went on in a new `0.log`, and the test compressed the older rotated file at the next rotation. Each rotation happened inside the one event. The test required the whole event exactly once, so it failed for one and two rotations. The test `collector_keeps_platform_text_and_omits_application_fragments_on_rotation` replaced it after the decision below. The decision closed `wamn-537z7.6`.
 
 | Rotations | Whole event | Pieces as platform text | Piece bytes | Pieces join to the event | Collector warnings and errors |
 | --- | --- | --- | --- | --- | --- |
