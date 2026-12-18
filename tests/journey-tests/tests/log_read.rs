@@ -61,9 +61,24 @@ async fn exercise() -> Result<()> {
         .and_then(|s| s.strip_suffix('s'))
         .context("upload timeout in seconds")?
         .parse::<u64>()?;
+    // Both apps share the project's unique widget codes.
+    let manifest: Value = serde_json::from_slice(&common::compiled_manifest(&host::fixture())?)?;
+    let mut codes = manifest["compiled_operations"]["widget.create"]["input"]["writable_fields"]
+        .as_array()
+        .context("widget.create fields")?
+        .iter()
+        .find(|field| field["field"] == "code")
+        .and_then(|field| field["values"].as_array())
+        .context("widget code values")?
+        .iter()
+        .filter_map(Value::as_str);
+    let first_code = codes.next().context("first widget code")?;
+    let second_code = codes
+        .find(|&code| code != first_code)
+        .context("distinct widget code")?;
     let start = (Timestamp::now() - Duration::from_secs(1)).to_string();
-    let first = guest_event(&env, FIXTURE).await?;
-    let second = guest_event(&env, SECOND).await?;
+    let first = guest_event(&env, FIXTURE, first_code).await?;
+    let second = guest_event(&env, SECOND, second_code).await?;
     let end = (Timestamp::now() + Duration::from_secs(1)).to_string();
     let project = env.triple.project.as_str();
     let environment = env.triple.env.as_str();
@@ -125,10 +140,18 @@ async fn exercise() -> Result<()> {
     missing_key(org, &token, query).await
 }
 
-async fn guest_event(env: &Env, app: &str) -> Result<String> {
-    let routes = Routes::for_app(env, app, env.org.token().await?)?;
+async fn guest_event(env: &Env, app: &str, code: &str) -> Result<String> {
+    let (_, bearer) = common::prepare_caller(
+        &env.org,
+        &env.triple,
+        &env.file,
+        &host::fixture(),
+        &env.app_api_url(app)?,
+    )
+    .await?;
+    let routes = Routes::for_app(env, app, bearer)?;
     let id = Uuid::now_v7().to_string();
-    let widget = routes.create("create", &id, &id, "standard").await?;
+    let widget = routes.create("create", &id, &id, code).await?;
     let batch = routes
         .record_batch(
             "batch",
