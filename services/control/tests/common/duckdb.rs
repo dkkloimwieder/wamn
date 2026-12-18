@@ -6,7 +6,6 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    str::FromStr as _,
     sync::mpsc,
 };
 
@@ -62,13 +61,10 @@ pub fn fixture() -> Result<(TempDir, Settings)> {
 }
 
 fn retention() -> BTreeMap<Severity, u32> {
-    include_str!("../../../../deploy/charts/logs/files/retention")
-        .lines()
-        .map(|line| {
-            let (severity, days) = line.split_once(' ').unwrap();
-            (Severity::from_str(severity).unwrap(), days.parse().unwrap())
-        })
-        .collect()
+    wamn_log_event::parse_retention(include_str!(
+        "../../../../deploy/charts/logs/files/retention"
+    ))
+    .expect("valid log retention table")
 }
 
 pub fn query() -> Query<'static> {

@@ -50,11 +50,13 @@ impl LogStore {
                 addressing_style,
                 credential_file,
             } => {
-                let secret = Zeroizing::new(
-                    fs::read_to_string(credential_file)
-                        .await
-                        .map_err(|_| Refusal::StoreOther)?,
-                );
+                let secret =
+                    Zeroizing::new(fs::read_to_string(credential_file).await.map_err(|error| {
+                        match error.kind() {
+                            std::io::ErrorKind::NotFound => Refusal::NoStore,
+                            _ => Refusal::StoreOther,
+                        }
+                    })?);
                 let definition = S3Definition {
                     endpoint: endpoint.clone(),
                     region: region.clone(),
@@ -96,7 +98,25 @@ impl Reader {
         config: &Configuration,
         query: &Query<'_>,
     ) -> Outcome {
-        let Some(store) = &config.log_store else {
+        self.read_counted(
+            root,
+            config.org.as_str(),
+            config.log_store.as_ref(),
+            query,
+            &mut 0,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_counted(
+        &self,
+        root: &Path,
+        org: &str,
+        store: Option<&LogStore>,
+        query: &Query<'_>,
+        file_count: &mut usize,
+    ) -> Outcome {
+        let Some(store) = store else {
             return Outcome::Refused(Refusal::NoStore);
         };
         if query.end - query.start > self.settings.max_range {
@@ -106,9 +126,13 @@ impl Reader {
             Ok(request) => request,
             Err(reason) => return Outcome::Refused(reason),
         };
-        let org = config.org.as_str();
         let deadline = request.deadline;
-        match timeout_at(deadline, self.stage(&request, store, org, query)).await {
+        match timeout_at(
+            deadline,
+            self.stage(&request, store, org, query, file_count),
+        )
+        .await
+        {
             Err(_) => Outcome::Refused(Refusal::Deadline),
             Ok(_) if Instant::now() >= deadline => Outcome::Refused(Refusal::Deadline),
             Ok(Err(reason)) => Outcome::Refused(reason),
@@ -123,6 +147,7 @@ impl Reader {
         store: &LogStore,
         org: &str,
         query: &Query<'_>,
+        file_count: &mut usize,
     ) -> Result<bool, Refusal> {
         let days: BTreeSet<_> = query
             .retention
@@ -163,6 +188,7 @@ impl Reader {
                 }
                 remaining = remaining.checked_sub(meta.size).ok_or(Refusal::ByteLimit)?;
                 files.push((ObjectPath::from(meta.location), meta.size));
+                *file_count = files.len();
             }
         }
         if files.is_empty() {
@@ -200,4 +226,25 @@ async fn download(
         return Err(Refusal::UnreadableObject);
     }
     file.flush().await.map_err(|_| Refusal::ChildFailure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_reader_key_refuses_as_no_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = LogStore::S3 {
+            bucket: "logs".into(),
+            endpoint: Url::parse("https://store.invalid").unwrap(),
+            region: "us-east-1".into(),
+            addressing_style: S3AddressingStyle::default(),
+            credential_file: directory.path().join("reader"),
+        };
+        assert!(matches!(
+            store.open(Duration::from_secs(1)).await,
+            Err(Refusal::NoStore)
+        ));
+    }
 }

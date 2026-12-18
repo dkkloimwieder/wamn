@@ -30,6 +30,9 @@ enum Command {
     Role(wamn_cli::role_verbs::RoleCommand),
     /// Create an API service and save its private PAT.
     CreateApiService(wamn_cli::identity_verbs::ApiServiceArgs),
+    /// Read archived application logs.
+    #[command(subcommand)]
+    Logs(wamn_cli::component_verbs::LogsCommand),
     /// Manage connections through control routes.
     Connection(wamn_cli::component_verbs::ConnectionArgs),
     /// Manage project external systems.
@@ -125,6 +128,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Role(command) => wamn_cli::role_verbs::run(command).await,
 
         Command::CreateApiService(args) => wamn_cli::identity_verbs::create_api_service(args).await,
+        Command::Logs(args) => wamn_cli::component_verbs::logs(args).await,
         Command::Connection(args) => wamn_cli::component_verbs::connection(args).await,
         Command::ExternalSystem(args) => wamn_cli::component_verbs::external_system(args).await,
         Command::IntegrationType(args) => wamn_cli::component_verbs::integration_type(args).await,

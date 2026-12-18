@@ -151,7 +151,17 @@ impl OrgInstaller {
         require_oauth_key(&self.target, org.as_str(), OAUTH_STATE_SECRET).await
     }
 
-    pub(crate) async fn install_release(&self, org: &OrgId, values: &Value) -> anyhow::Result<()> {
+    pub(crate) async fn install_release(
+        &self,
+        org: &OrgId,
+        inputs: &Value,
+        values: &mut Value,
+    ) -> anyhow::Result<()> {
+        if inputs.get("objectStore").is_some()
+            && let Some(store) = log_store(&self.target).await?
+        {
+            crate::org::configure_log_store(values, inputs, &store)?;
+        }
         let storage = helm::org_release_namespace(org.as_str());
         if org_resources::namespace_exists(&self.target, &storage).await? {
             helm::recover_pending(&self.target, &storage, ORG_RELEASE, helm::Wait::None).await?;
@@ -242,6 +252,31 @@ impl OrgInstaller {
         .await?;
         Ok(())
     }
+}
+
+/// Read the collector's public settings only when the platform enables logs.
+/// Disabling collection leaves the previous collector release in place.
+pub async fn log_store(target: &Target) -> anyhow::Result<Option<Value>> {
+    let output = helm::run(&[
+        "--kube-context".as_ref(),
+        target.context.as_ref(),
+        "--namespace".as_ref(),
+        PLATFORM.as_ref(),
+        "get".as_ref(),
+        "values".as_ref(),
+        crate::platform_install::PLATFORM_RELEASE.as_ref(),
+        "--output".as_ref(),
+        "json".as_ref(),
+    ])
+    .await?;
+    let values: Value =
+        serde_json::from_slice(&output).context("decode platform release values")?;
+    if !crate::install::logs_enabled(&values)? {
+        return Ok(None);
+    }
+    let mut environment =
+        org_resources::config_map(target, crate::install::LOGS, "wamn-logs-environment").await?;
+    Ok(Some(environment["data"].take()))
 }
 
 pub(crate) async fn provisioning_inputs(target: &Target) -> anyhow::Result<OrgInputs> {

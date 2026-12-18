@@ -53,7 +53,7 @@ pub(crate) async fn send(
         .send(
             hyper::Request::from_parts(parts, body),
             std::time::Duration::from_secs(60),
-            16 * 1024 * 1024,
+            wamn_routes::host_wire::CLI_RESPONSE_BYTES,
         )
         .await
 }

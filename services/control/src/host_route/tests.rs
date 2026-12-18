@@ -99,6 +99,8 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
          INSERT INTO registry.project_env (org, env, project, instance_suffix)
            SELECT org, env, 'alpha', 'a1b2c3d4'
            FROM registry.env WHERE org = 'acme';
+         INSERT INTO registry.env_app (org, env, project, app, active)
+           VALUES ('acme', 'paused', 'alpha', 'history', false);
          INSERT INTO identity.principal (id, type, subject, email, display_name) VALUES
            ('00000000-0000-0000-0000-000000000001', 'user', 'admin@example.invalid', 'admin@example.invalid', 'Admin'),
            ('00000000-0000-0000-0000-000000000002', 'user', 'member@example.invalid', 'member@example.invalid', 'Member'),
@@ -177,6 +179,29 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
             (status, serde_json::from_str(expected)?),
             "{line}"
         );
+    }
+    // The inactive scope reaches the reader only for an authorized caller.
+    let mut logs = json!({
+        "project":"alpha", "env":"paused", "app":"history",
+        "start":"2026-12-18T00:00:00Z", "end":"2026-12-18T01:00:00Z",
+        "lowest":"info", "row_limit":1
+    });
+    let log_request = |input: &Value| {
+        let query = wamn_routes::read_query::encode_read_query(input.as_object().unwrap());
+        format!("GET /wamn_control/log/read?{query}")
+    };
+    let line = log_request(&logs);
+    for actor in [0, 2] {
+        let (status, body) = request(address, &tokens[actor], &line, "").await?;
+        assert_eq!(status, 200);
+        assert_eq!(body[0]["error"]["code"], "not_found");
+        assert_eq!(body[0]["error"]["detail"]["field"], "log_store");
+    }
+    logs["project"] = json!("beta");
+    let line = log_request(&logs);
+    for actor in [1, 2] {
+        let (status, _) = request(address, &tokens[actor], &line, "").await?;
+        assert_eq!(status, 403);
     }
     for (actor, line) in [
         (0, "GET /wamn_control/env/document?env=%22BAD%20NAME%22"),
@@ -804,6 +829,11 @@ async fn control_delivery(
     let identity = unused_identity_client(&database, identity_issuer)?;
     let delivery = HostRouteDelivery::new(HostRouteHandlers {
         logins: Arc::new(project_logins),
+        log_reader: Arc::new(crate::log_read::Reader::new(
+            crate::log_read::Settings::default(),
+        )),
+        log_store: None,
+        retention: std::collections::BTreeMap::new(),
         org,
         control,
         writer: Writer::new(database, writer),

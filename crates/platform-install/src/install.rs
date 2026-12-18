@@ -16,8 +16,24 @@ use crate::platform_install::{install_infrastructure, install_platform, read_val
 pub const LOGS: &str = "wamn-logs";
 /// The operator-supplied S3 writer Secret.
 pub const LOGS_WRITER: &str = "wamn-logs-writer";
+/// Operator-supplied S3 reader Secret in each org namespace.
+pub const LOGS_READER: &str = "wamn-logs-reader";
+/// The JSON key file in the reader Secret.
+pub const READER_KEY: &str = "credentials.json";
 /// Environment variables read by the S3 output.
 pub const WRITER_KEYS: [&str; 2] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
+
+pub(crate) fn logs_enabled(values: &Value) -> anyhow::Result<bool> {
+    let Some(logs) = values.get("logs") else {
+        return Ok(false);
+    };
+    ensure!(logs.is_object(), "logs must be a mapping");
+    match logs.get("enabled") {
+        None => Ok(false),
+        Some(Value::Bool(enabled)) => Ok(*enabled),
+        _ => anyhow::bail!("logs.enabled must be a boolean"),
+    }
+}
 
 /// Resolve the collector inputs for deployment and preflight.
 pub fn logs_values(
@@ -25,15 +41,10 @@ pub fn logs_values(
     values: &Value,
     api_server: &[Value],
 ) -> anyhow::Result<Option<Value>> {
-    let Some(logs) = values.get("logs") else {
+    if !logs_enabled(values)? {
         return Ok(None);
-    };
-    ensure!(logs.is_object(), "logs must be a mapping");
-    match logs.get("enabled") {
-        None | Some(Value::Bool(false)) => return Ok(None),
-        Some(Value::Bool(true)) => {}
-        _ => anyhow::bail!("logs.enabled must be a boolean"),
     }
+    let logs = &values["logs"];
     let defaults = read_values(&charts.join("platform/values.yaml"))?;
     let setting = |key: &str| {
         logs.get(key)

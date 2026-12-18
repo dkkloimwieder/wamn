@@ -15,7 +15,7 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use wamn_platform_install::{
-    install::{LOGS, LOGS_WRITER, WRITER_KEYS},
+    install::{LOGS, LOGS_READER, LOGS_WRITER, READER_KEY, WRITER_KEYS},
     platform_install::PLATFORM_RELEASE,
 };
 
@@ -355,7 +355,11 @@ async fn ensure_object_store(root: &Path) -> anyhow::Result<ObjectStore> {
     })
 }
 
-fn lifecycle_rules(retention: &str) -> anyhow::Result<Value> {
+fn retention_periods(
+    retention: &Path,
+) -> anyhow::Result<std::collections::BTreeSet<std::num::NonZeroU32>> {
+    let retention = std::fs::read_to_string(retention)
+        .with_context(|| format!("read {}", retention.display()))?;
     let mut periods = std::collections::BTreeSet::new();
     for line in retention.lines() {
         let (_, days) = line
@@ -368,7 +372,16 @@ fn lifecycle_rules(retention: &str) -> anyhow::Result<Value> {
         );
     }
     ensure!(!periods.is_empty(), "missing log retention periods");
-    let rules: Vec<_> = periods
+    Ok(periods)
+}
+
+pub(crate) async fn provision_logs(
+    root: &Path,
+    client: &kube::Client,
+    retention: &Path,
+) -> anyhow::Result<()> {
+    ensure_release_namespace(client, LOGS, PLATFORM_RELEASE, PLATFORM).await?;
+    let rules: Vec<_> = retention_periods(retention)?
         .into_iter()
         .map(|days| {
             json!({
@@ -379,75 +392,132 @@ fn lifecycle_rules(retention: &str) -> anyhow::Result<Value> {
             })
         })
         .collect();
-    Ok(json!({"rules": rules}))
-}
-
-pub(crate) async fn provision_logs(
-    root: &Path,
-    client: &kube::Client,
-    retention: &Path,
-) -> anyhow::Result<()> {
-    let retention = std::fs::read_to_string(retention)
-        .with_context(|| format!("read {}", retention.display()))?;
-    ensure_release_namespace(client, LOGS, PLATFORM_RELEASE, PLATFORM).await?;
-    let rules = lifecycle_rules(&retention)?;
+    let rules = json!({"rules": rules});
     let policy = json!({"Version":"2012-10-17","Statement":[{
         "Effect":"Allow", "Action":["s3:PutObject"], "Resource":[format!("arn:aws:s3:::{LOGS}/logs/*")]
     }]});
+    let prefix = "wamnlog-";
+    let (account, secret) = log_account(root, prefix, LOGS_WRITER, &policy, Some(&rules)).await?;
+    // Include the original fixed account and any writers left by interrupted runs.
+    let original = URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(LOGS_WRITER.as_bytes())[..15]);
+    let keep = format!("{account}\n{original}\n");
+    reconcile_object_store_secret(
+        client,
+        LOGS,
+        LOGS_WRITER,
+        WRITER_KEYS.into_iter().zip([account, secret]),
+    )
+    .await?;
+    remove_old_accounts(root, prefix, &keep).await
+}
+
+pub(crate) async fn provision_log_reader(
+    root: &Path,
+    client: &kube::Client,
+    org: &wamn_registry::OrgId,
+    bucket: &str,
+    retention: &Path,
+) -> anyhow::Result<()> {
+    let prefixes: Vec<_> = retention_periods(retention)?
+        .into_iter()
+        .map(|days| format!("logs/retention={days}d/apps/org={org}/*"))
+        .collect();
+    let arn = format!("arn:aws:s3:::{bucket}");
+    let objects: Vec<_> = prefixes
+        .iter()
+        .map(|prefix| format!("{arn}/{prefix}"))
+        .collect();
+    let policy = json!({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":["s3:GetObject"],"Resource":objects},
+        {"Effect":"Allow","Action":["s3:ListBucket"],"Resource":[arn],
+         "Condition":{"StringLike":{"s3:prefix":prefixes}}}
+    ]});
+    // Keep the 20-character account name specific to this org across rotations.
+    let prefix = format!(
+        "r{}",
+        URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(org.as_str().as_bytes())[..8])
+    );
+    let (account, secret) = log_account(
+        root,
+        &prefix,
+        &format!("{LOGS_READER}-{org}"),
+        &policy,
+        None,
+    )
+    .await?;
+    let key = json!({"ACCESS_KEY_ID":account,"ACCESS_SECRET_KEY":secret}).to_string();
+    reconcile_object_store_secret(client, org.as_str(), LOGS_READER, [(READER_KEY, key)]).await?;
+    remove_old_accounts(root, &prefix, &format!("{account}\n\n")).await
+}
+
+async fn log_account(
+    root: &Path,
+    prefix: &str,
+    name: &str,
+    policy: &Value,
+    lifecycle: Option<&Value>,
+) -> anyhow::Result<(String, String)> {
     let mut bytes = [0; 39];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let account = format!("wamnlog-{}", URL_SAFE_NO_PAD.encode(&bytes[..9]));
+    let mut account = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(&bytes[..9]));
+    account.truncate(20);
     let secret = URL_SAFE_NO_PAD.encode(&bytes[9..]);
-    writer_admin(
+    logs_admin(
         root,
         r#"
             read -r account
             read -r secret
             export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
-            rc bucket create --ignore-existing "local/$2"
             dir=$(mktemp -d)
             trap 'rm -rf "$dir"' EXIT
-            printf '%s' "$3" > "$dir/rules.json"
-            rc ilm rule import "local/$2" "$dir/rules.json"
+            if [ -n "$3" ]; then
+                rc bucket create --ignore-existing "local/$2"
+                printf '%s' "$3" > "$dir/rules.json"
+                rc ilm rule import "local/$2" "$dir/rules.json"
+            fi
             printf '%s' "$4" > "$dir/policy.json"
             rc admin policy create local/ "$5" "$dir/policy.json"
             rc admin user add local/ -- "$account" "$secret"
             rc admin policy attach local/ "$5" --user "$account"
         "#,
-        &[LOGS, &rules.to_string(), &policy.to_string(), LOGS_WRITER],
+        &[
+            LOGS,
+            &lifecycle.map_or_else(String::new, Value::to_string),
+            &policy.to_string(),
+            name,
+        ],
         &format!("{account}\n{secret}\n"),
     )
     .await
-    .context("configure RustFS log retention and writer")?;
+    .context("configure RustFS log account")?;
+    Ok((account, secret))
+}
 
-    // Include the original fixed account and any writers left by interrupted runs.
-    let original = URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(LOGS_WRITER.as_bytes())[..15]);
-    let keep = format!("{account}\n{original}\n");
-    reconcile_object_store_secret(client, LOGS, LOGS_WRITER, WRITER_KEYS, account, secret).await?;
-    writer_admin(
+async fn remove_old_accounts(root: &Path, prefix: &str, input: &str) -> anyhow::Result<()> {
+    logs_admin(
         root,
         r#"
         read -r current
         read -r original
         export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
         users=$(rc admin user ls local/ --json)
-        writers=$(printf '%s' "$users" | jq -r --arg original "$original" '
-            .users[].accessKey | select(. == $original or test("^wamnlog-[A-Za-z0-9_-]{12}$"))
+        previous=$(printf '%s' "$users" | jq -r --arg original "$original" --arg prefix "$2" '
+            .users[].accessKey | select(. == $original or (startswith($prefix) and test("^[A-Za-z0-9_-]{20}$")))
         ')
-        for user in $writers; do
+        for user in $previous; do
             if [ "$user" != "$current" ]; then
                 rc admin user rm local/ -- "$user"
             fi
         done
     "#,
-        &[],
-        &keep,
+        &[prefix],
+        input,
     )
     .await
-    .context("remove previous RustFS log writers")
+    .context("remove previous RustFS log accounts")
 }
 
-async fn writer_admin(root: &Path, script: &str, args: &[&str], input: &str) -> anyhow::Result<()> {
+async fn logs_admin(root: &Path, script: &str, args: &[&str], input: &str) -> anyhow::Result<()> {
     let mut child = Command::new("docker")
         .current_dir(root)
         .args([
@@ -474,7 +544,7 @@ async fn writer_admin(root: &Path, script: &str, args: &[&str], input: &str) -> 
         .await?;
     ensure!(
         child.wait().await?.success(),
-        "RustFS writer administration failed"
+        "RustFS log administration failed"
     );
     Ok(())
 }

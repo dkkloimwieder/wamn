@@ -57,7 +57,8 @@ impl Default for Settings {
             threads: 2,
             spill_mib: 1024,
             max_rows: 1000,
-            response_bytes: 16 << 20,
+            // Leave 1 MiB for the native envelope, array separators and incomplete reason.
+            response_bytes: 15 << 20,
             binary: "/usr/local/bin/duckdb".into(),
             script: "/etc/wamn/log_read.sql".into(),
         }

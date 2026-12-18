@@ -205,3 +205,38 @@ fn host_render(
         "namespace": wamn_kubernetes::helm::org_release_namespace(&namespace), "values": values,
     }))
 }
+
+#[test]
+#[ignore = "requires: bin:helm"]
+fn only_kind_disables_host_otlp_logs() -> anyhow::Result<()> {
+    let mut render = host_render(
+        &"sample".parse()?,
+        &"dev".parse()?,
+        None,
+        HostCapacity::default(),
+    )?;
+    for gcp in [false, true] {
+        render["values"]["registryTokenMetadata"] = gcp.into();
+        let objects = template(&render, &[])?;
+        let deployment = objects
+            .iter()
+            .find(|object| object["kind"] == "Deployment")
+            .context("rendered host Deployment")?;
+        let env = deployment["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .context("host containers")?
+            .iter()
+            .filter_map(|container| container["env"].as_array())
+            .find(|env| {
+                env.iter()
+                    .any(|var| var["name"] == "OTEL_SERVICE_NAME" && var["value"] == "wamn-host")
+            })
+            .context("host environment")?;
+        let exporter = env.iter().find(|var| var["name"] == "OTEL_LOGS_EXPORTER");
+        assert_eq!(
+            exporter.map(|var| &var["value"]),
+            (!gcp).then_some(&json!("none"))
+        );
+    }
+    Ok(())
+}

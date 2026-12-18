@@ -1,0 +1,243 @@
+//! Read uploaded guest events through org control.
+mod common;
+
+use anyhow::{Context as _, Result, ensure};
+use common::{
+    Env, Org, Routes,
+    host::{self, FIXTURE},
+    request::until,
+};
+use k8s_openapi::{
+    api::core::v1::{ConfigMap, Pod, Secret},
+    jiff::Timestamp,
+};
+use kube::{
+    Api, ResourceExt as _,
+    api::{AttachParams, DeleteParams, ListParams, LogParams, PostParams},
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::timeout;
+use uuid::Uuid;
+use wamn_platform_install::install::{LOGS, LOGS_READER, READER_KEY};
+
+const SECOND: &str = "second";
+const WAIT: Duration = Duration::from_secs(180);
+
+common::journey! {
+    "requires: cluster, bin:helm, env:WAMN_RESULTS",
+    async fn project_admin_reads_only_the_requested_app() -> anyhow::Result<()> {
+        common::failure::capture_pod_logs(LOGS);
+        let path = common::failure::result_path("log-read.json")?;
+        let result = exercise().await;
+        let outcome = if result.is_ok() { "pass" } else { "fail" };
+        std::fs::write(path, serde_json::to_vec(&json!({"outcome": outcome}))?)?;
+        result
+    }
+}
+
+async fn exercise() -> Result<()> {
+    let env = Org::create().await?.apply(FIXTURE).await?;
+    host::reapply(&env, |file| host::declare(file, SECOND)).await?;
+    let org = &env.org;
+    for app in [FIXTURE, SECOND] {
+        env.deploy(&host::fixture(), app).await?;
+    }
+    host::control(org, "project.create", json!({"project":"beta"})).await?;
+    let (admin, token) = host::member(org, &format!("admin-{}@example.com", org.name)).await?;
+    host::control(
+        org,
+        "project_admin.grant",
+        json!({"project":env.triple.project,"principal_id":admin}),
+    )
+    .await?;
+    let settings = Api::<ConfigMap>::namespaced(org.cluster.client.clone(), LOGS)
+        .get("wamn-logs-environment")
+        .await?
+        .data
+        .context("collector settings")?;
+    let upload = settings
+        .get("UPLOAD_TIMEOUT")
+        .and_then(|s| s.strip_suffix('s'))
+        .context("upload timeout in seconds")?
+        .parse::<u64>()?;
+    let start = (Timestamp::now() - Duration::from_secs(1)).to_string();
+    let first = guest_event(&env, FIXTURE).await?;
+    let second = guest_event(&env, SECOND).await?;
+    let end = (Timestamp::now() + Duration::from_secs(1)).to_string();
+    let project = env.triple.project.as_str();
+    let environment = env.triple.env.as_str();
+    let lowest = "info";
+    let limit = 1000;
+    let query = json!({
+        "project":project, "env":environment, "app":FIXTURE,
+        "start":start, "end":end, "lowest":lowest, "row_limit":limit
+    });
+    // Observe the second event through its own read before checking isolation.
+    let deadline = Duration::from_secs(upload) * 5;
+    timeout(deadline, async {
+        for (app, expected) in [(SECOND, &second), (FIXTURE, &first)] {
+            let mut read = tokio::process::Command::from(org.cluster.command());
+            read.env("WAMN_CONTROL_URL", org.control_url())
+                .env("WAMN_TOKEN", &token)
+                .args(["logs", "read", "--project", project, "--env", environment])
+                .args(["--app", app, "--start", &start, "--end", &end])
+                .args(["--lowest", lowest, "--row-limit", &limit.to_string()])
+                .kill_on_drop(true);
+            until(deadline, "guest event in logs read", async || {
+                let output = read.output().await?;
+                ensure!(output.status.success(), "logs read failed for {app}");
+                let mut found = false;
+                for row in serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>()
+                {
+                    let row = row?;
+                    ensure!(row["app"] == app, "logs read returned another app");
+                    let id = row["event_id"].as_str().context("event id")?;
+                    ensure!(app != FIXTURE || id != second, "second guest event leaked");
+                    found |= id == expected;
+                }
+                Ok(found.then_some(()))
+            })
+            .await?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("guest event upload")??;
+
+    let (member, other) = host::member(org, &format!("member-{}@example.com", org.name)).await?;
+    for project_admin in [false, true] {
+        if project_admin {
+            host::control(
+                org,
+                "project_admin.grant",
+                json!({"project":"beta","principal_id":member}),
+            )
+            .await?;
+        }
+        let response = host::control_response_as(org, "log.read", query.clone(), &other).await?;
+        ensure!(
+            response.status() == hyper::StatusCode::FORBIDDEN,
+            "unexpected log.read status {}",
+            response.status()
+        );
+    }
+    missing_key(org, &token, query).await
+}
+
+async fn guest_event(env: &Env, app: &str) -> Result<String> {
+    let routes = Routes::for_app(env, app, env.org.token().await?)?;
+    let id = Uuid::now_v7().to_string();
+    let widget = routes.create("create", &id, &id, "standard").await?;
+    let batch = routes
+        .record_batch(
+            "batch",
+            &Uuid::now_v7().to_string(),
+            &[(widget["value"]["id"].as_str().context("widget id")?, "2")],
+        )
+        .await?;
+    ensure!(batch.get("value").is_some(), "widget batch failed");
+    // The fixture logs the line count. Use the host's unique event ID for correlation.
+    let pods = Api::<Pod>::namespaced(env.org.cluster.client.clone(), &env.namespace());
+    until(WAIT, "guest event ID", async || {
+        for pod in host::host_pods(env).await? {
+            let lines = pods
+                .logs(
+                    &pod.name_any(),
+                    &LogParams {
+                        container: Some("host".into()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            for row in lines
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            {
+                if row["app"] == app
+                    && row["origin"] == "guest"
+                    && row["message"] == "Recording widget batch"
+                {
+                    return Ok(Some(
+                        row["event_id"]
+                            .as_str()
+                            .context("guest event ID")?
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    })
+    .await
+}
+
+async fn missing_key(org: &Org, token: &str, query: Value) -> Result<()> {
+    let client = &org.cluster.client;
+    let pods = Api::<Pod>::namespaced(client.clone(), org.name.as_str());
+    let name = wamn_registry::name::control_resource(&org.name);
+    let pod = pods
+        .list(&ListParams::default().labels(&format!("app.kubernetes.io/name={name}")))
+        .await?
+        .items
+        .into_iter()
+        .find(host::ready)
+        .context("ready control pod")?
+        .name_any();
+    let wait_for_key = async |present: bool| {
+        until(WAIT, "control reader key projection", async || {
+            let state = common::cluster::exec(
+                &pods,
+                &pod,
+                &AttachParams::default().container("control"),
+                [
+                    "sh",
+                    "-c",
+                    r#"if test -f "$1"; then echo present; else echo absent; fi"#,
+                    "sh",
+                    &format!("/etc/wamn/log-reader/{READER_KEY}"),
+                ],
+            )
+            .await?;
+            Ok((state.trim() == if present { "present" } else { "absent" }).then_some(()))
+        })
+        .await
+    };
+    wait_for_key(true).await?;
+    let secrets = Api::<Secret>::namespaced(client.clone(), org.name.as_str());
+    let mut saved = secrets
+        .get(LOGS_READER)
+        .await
+        .map_err(|_| anyhow::anyhow!("read log reader Secret"))?;
+    saved.metadata.resource_version = None;
+    saved.metadata.uid = None;
+    saved.metadata.managed_fields = None;
+    saved.metadata.creation_timestamp = None;
+    secrets
+        .delete(LOGS_READER, &DeleteParams::default())
+        .await
+        .map_err(|_| anyhow::anyhow!("delete log reader Secret"))?;
+    let result = async {
+        wait_for_key(false).await?;
+        let response = host::control_response_as(org, "log.read", query, token).await?;
+        ensure!(
+            response.status() == hyper::StatusCode::OK,
+            "missing key status {}",
+            response.status()
+        );
+        let [answer]: [Value; 1] = serde_json::from_slice(&common::response_body(response).await?)?;
+        ensure!(
+            answer["error"]["code"] == "not_found"
+                && answer["error"]["detail"]["field"] == "log_store",
+            "expected a missing log store refusal"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    secrets
+        .create(&PostParams::default(), &saved)
+        .await
+        .map_err(|_| anyhow::anyhow!("restore log reader Secret"))?;
+    wait_for_key(true).await?;
+    result
+}

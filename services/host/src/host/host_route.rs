@@ -213,6 +213,7 @@ impl HostRouteDelivery {
             | HostOperation::ConnectionActivate
             | HostOperation::ConnectionList
             | HostOperation::ConnectionEvents
+            | HostOperation::LogRead
             | HostOperation::ConnectionGet
             | HostOperation::AppMine
             | HostOperation::AppDefault

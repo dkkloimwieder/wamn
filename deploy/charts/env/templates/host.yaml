@@ -131,6 +131,7 @@ data:
 {{- $_ := set $runtime.serviceAccount "name" (required "Set serviceAccount." .Values.serviceAccount) }}
 {{- $_ := set $runtime "podAnnotations" (dict "checksum/host-settings" (sha256sum $settingsJson)) }}
 {{- if not .Values.registryTokenMetadata }}
+{{- $_ := set $group "env" (append $group.env (dict "name" "OTEL_LOGS_EXPORTER" "value" "none")) }}
 {{- $_ := set $stockValues.global.image "pullSecrets" (list (dict "name" "wamn-registry-pull")) }}
 {{- end }}
 {{- $context := merge (dict) $stock }}

@@ -38,7 +38,7 @@ use crate::host_wire::{
 };
 use crate::host_wire::{
     AppUserLookupResult, ConnectionEventsRequest, ConnectionEventsResult, FileLookupRequest,
-    FileLookupResult,
+    FileLookupResult, LogReadRequest, LogReadResult,
 };
 use crate::{route_attachment_id, route_path};
 use RefusalSource::{MalformedInput, PermissionDenied, TransactionInvariant};
@@ -505,6 +505,13 @@ host_routes! {
     ConnectionList(CONNECTION_LIST, CaptureGapCloseRequest, ConnectionListResult):
         Control, "connection.list", Get, "GET", ProjectAdmin,
         INTEGRATION_REFUSALS;
+    LogRead(LOG_READ, LogReadRequest, LogReadResult):
+        Control, "log.read", Get, "GET", ProjectAdmin,
+        &[
+            TransactionInvariant("invalid_input", None),
+            TransactionInvariant("not_found", None),
+            PermissionDenied,
+        ];
     ConnectionEvents(CONNECTION_EVENTS, ConnectionEventsRequest, ConnectionEventsResult):
         Control, "connection.events", Get, "GET", ProjectAdmin,
         &[

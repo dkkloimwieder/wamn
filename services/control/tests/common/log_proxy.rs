@@ -14,6 +14,10 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use object_store::{
+    aws::{AwsAuthorizer, AwsCredential},
+    client::HttpRequestBody,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
@@ -25,6 +29,7 @@ pub enum Call {
     List {
         prefix: String,
         start_after: Option<String>,
+        continued: bool,
     },
     Get(String),
 }
@@ -43,7 +48,11 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub async fn start(store: &Url, hold: Option<Stage>) -> Result<Self> {
+    pub async fn start(
+        store: &Url,
+        hold: Option<Stage>,
+        small_pages: Option<(AwsCredential, String)>,
+    ) -> Result<Self> {
         // Control refuses loopback. Select a local interface without sending a packet.
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.connect("172.17.0.1:80")?;
@@ -54,14 +63,16 @@ impl Proxy {
         ensure!(target.ip().is_loopback());
         let (record, calls) = mpsc::unbounded_channel();
         let (pause, paused) = mpsc::unbounded_channel();
+        let small_pages = small_pages.map(Arc::new);
         tokio::spawn(async move {
             let already_paused = Arc::new(AtomicBool::new(false));
             while let Ok((socket, _)) = listener.accept().await {
+                let small_pages = small_pages.as_ref().map(Arc::clone);
                 let record = record.clone();
                 let pause = pause.clone();
                 let already_paused = Arc::clone(&already_paused);
                 tokio::spawn(async move {
-                    let service = service_fn(|request: Request<Incoming>| async {
+                    let service = service_fn(|mut request: Request<Incoming>| async {
                         let uri = request.uri();
                         let mut params =
                             url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
@@ -74,6 +85,9 @@ impl Proxy {
                         let call = match prefix {
                             Some((_, prefix)) => Call::List {
                                 prefix: prefix.into_owned(),
+                                continued: params
+                                    .clone()
+                                    .any(|(key, _)| key == "continuation-token"),
                                 start_after: params
                                     .find(|(key, _)| key == "start-after")
                                     .map(|(_, value)| value.into_owned()),
@@ -82,6 +96,22 @@ impl Proxy {
                                 object_store::path::Path::from_url_path(uri.path())?.to_string(),
                             ),
                         };
+                        if stage == Stage::List
+                            && let Some((credential, region)) = small_pages.as_deref()
+                        {
+                            // The S3 signature covers the query, including max-keys.
+                            let mut url = Url::parse(&format!("http://{target}{uri}"))?;
+                            url.query_pairs_mut().append_pair("max-keys", "2");
+                            let mut signed =
+                                Request::get(url.as_str()).body(HttpRequestBody::empty())?;
+                            AwsAuthorizer::new(credential, "s3", region)
+                                .try_authorize(&mut signed, None)?;
+                            *request.uri_mut() = url[url::Position::BeforePath..].parse()?;
+                            request
+                                .headers_mut()
+                                .insert(hyper::header::HOST, target.to_string().parse()?);
+                            request.headers_mut().extend(signed.into_parts().0.headers);
+                        }
                         record.send(call)?;
                         if hold == Some(stage) && !already_paused.swap(true, Ordering::Relaxed) {
                             let (release, wait) = oneshot::channel();
