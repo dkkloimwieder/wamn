@@ -208,6 +208,35 @@ When the observation ended, after the restart, the store directory held 0 bytes 
 - Read-only log mounts, node-local offset and buffer directories, and the hostPath policy.
 - The writer and reader keys from the existing storage provisioning, and the lifecycle rules on the kind RustFS.
 
+## Kind results
+
+The kind run used branch `logs-chart` at head `7dafb4ce2` on 2026-12-18. The journey `collector_preserves_container_events` ran on a fresh cluster, failed, and failed again on a second fresh cluster. Both tries stopped with `full event missing, duplicated or changed`. The collector check stays open under `wamn-537z7.5`.
+
+The results below come from the second try. The second try wrote its `collector.json` over the file of the first try, so the first try has only its error line.
+
+| Case | Result |
+| --- | --- |
+| Event from a real host pod | Archived under the right retention, audience, org and hour prefix |
+| Event from a real control pod | Archived under the right prefix |
+| Plain text from a selected container | Archived as platform text with its source identity |
+| Event with conflicting source fields | Archived with the identity from Kubernetes |
+| Pod in a namespace outside the list, container outside the list | Not seen in the archive |
+| Full-size event through a real container stream | Missing: 0 copies in the archive |
+
+The kubelet on node `wamn-local-control-plane` used `containerLogMaxSize` 10Mi, `containerLogMaxFiles` 5 and `containerLogMonitorInterval` 10s. The full-size event was 14778526 bytes as one JSON line. The container runtime split it into partial CRI lines of 16 KiB. The node's CRI files held these partial stdout lines of the event:
+
+| File | Partial lines |
+| --- | --- |
+| `0.log.20261218-065641.gz` | 40 |
+| `0.log.20261218-065701` | 785 |
+| `0.log` | 78 |
+
+Two kubelet rotations overlapped the event, and the kubelet compressed the oldest of the three files. The archive held no record with the event id `01a287f0-4635-761c-8aeb-fa74fae0c401`. The journey did not record whether parts of the event arrived as platform text, and the run kept no collector pod log. So the exact lost content is not known: at least the whole event as one record is lost. The body limits were not lowered and no chunking was added.
+
+The peak memory of the collector container was 66396160 bytes, read from the cgroup `memory.peak` file after the exercise. The writer key got `AccessDenied` for a read and for a delete, and `Other` for a list.
+
+The same run passed `smoke` with 5 tests, which inspects the `wamn-logs` release that `wamn platform deploy` now installs. It also passed `app_routes_kind` with 6 tests. The ingress upgrade order from `deployment.md` was not tried, because no old release was at hand.
+
 ## Left for GCS
 
 - The native GCS output with the workload-identity service account, and the same key layout without the leading slash.
