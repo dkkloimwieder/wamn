@@ -9,6 +9,7 @@ mod env_status;
 mod execution;
 pub mod first_owner;
 mod host_route;
+pub mod log_read;
 mod paging;
 pub mod platform;
 mod platform_event;

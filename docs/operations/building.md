@@ -159,6 +159,7 @@ A guest that never logs needs no logging import.
 
 `cargo xtask build-platform` builds, pushes, and stamps the platform artifacts.
 It builds `host`, `control`, `identity`, and `edge-web` through Docker BuildKit.
+It passes the pinned DuckDB image reference from `deploy/duckdb-image` as `DUCKDB_IMAGE`. The control image includes its CLI and `services/control/log_read.sql`.
 These images set `RES_OPTIONS="ndots:1 timeout:1 attempts:5"` so DNS can retry a lost reply within the connection deadline.
 `build-platform` uses its own `wamn-platform` builder (docker-container driver, host network so it reaches `localhost:5001`), and creates it if it is missing.
 The native host image includes `wamn-cdc-reader`.
@@ -414,7 +415,7 @@ The edge device is an aarch64 Linux computer, for example a Raspberry Pi 3B.
 Build its release binary with the Dockerfile target `edge`:
 
 ```bash
-docker build --build-arg WAMN_CHECKOUT_KEY="$(printf '%s' "$(realpath .)" | sha256sum | cut -c1-16)" --target edge --output type=local,dest="$CARGO_TARGET_DIR/edge" .
+docker build --build-arg DUCKDB_IMAGE="$(cat deploy/duckdb-image)" --build-arg WAMN_CHECKOUT_KEY="$(printf '%s' "$(realpath .)" | sha256sum | cut -c1-16)" --target edge --output type=local,dest="$CARGO_TARGET_DIR/edge" .
 ```
 
 The result is one stripped file, `$CARGO_TARGET_DIR/edge/wamn-edge`.

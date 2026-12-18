@@ -168,6 +168,11 @@ pub async fn run(args: Args, registry_auth_file: Option<&Path>) -> anyhow::Resul
                 &format!("type=registry,ref={cache},mode=max"),
                 "--build-arg",
                 &format!("WAMN_CHECKOUT_KEY={key}"),
+                "--build-arg",
+                &format!(
+                    "DUCKDB_IMAGE={}",
+                    include_str!("../../deploy/duckdb-image").trim()
+                ),
             ]);
             // The version manager and Docker consume the same pinned downloads.
             let pin = &pins["tools"]["http:helm"];

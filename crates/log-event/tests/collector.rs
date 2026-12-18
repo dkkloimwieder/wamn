@@ -332,7 +332,7 @@ fn read_only(path: &Path, target: &str) -> Mount {
 }
 
 async fn duckdb(data: &Path, sql: &str) -> Result<Vec<Value>> {
-    let db = pinned_image(include_str!("collector/duckdb-image").trim())?
+    let db = pinned_image(include_str!("../../../deploy/duckdb-image").trim())?
         .with_entrypoint("/duckdb")
         .with_wait_for(WaitFor::exit(ExitWaitStrategy::new()))
         .with_cmd(["-batch", "-json", "-c", sql])

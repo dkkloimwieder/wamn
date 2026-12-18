@@ -7,6 +7,9 @@
 # BuildKit locks the shared registry and Git caches and each checkout's target cache.
 # The build-native stage compiles host, control, identity, the CDC reader, and the credential helper together.
 # The host executable links no provisioning or replication credential code.
+ARG DUCKDB_IMAGE
+FROM ${DUCKDB_IMAGE} AS duckdb
+
 FROM rust:1.100.1-trixie AS toolchain
 # libprotobuf-dev carries the well-known types (google/protobuf/*.proto)
 # that protobuf-compiler alone does not ship on Debian.
@@ -115,6 +118,8 @@ ENV RES_OPTIONS="ndots:1 timeout:1 attempts:5"
 
 # ---- native org control service and its operation worker -----------------
 FROM control-base AS control
+COPY --from=duckdb /duckdb /usr/local/bin/duckdb
+COPY services/control/log_read.sql /etc/wamn/log_read.sql
 COPY --from=build-native /native-output/wamn-control /usr/local/bin/wamn-control
 ENTRYPOINT ["/usr/local/bin/wamn-control"]
 
