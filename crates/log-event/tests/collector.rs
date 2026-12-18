@@ -398,9 +398,9 @@ async fn refused_list(
     errors: &mut Vec<Value>,
 ) -> Result<bool> {
     // wamn-81dt0: object_store reports refused LIST as Other. AccessDenied needs an object_store change.
-    let failure = reader.list(prefix).try_next().await.err();
+    let failure = reader.list(prefix, None).try_next().await.err();
     store
-        .list(prefix)
+        .list(prefix, None)
         .try_next()
         .await?
         .context("empty admin listing")?;
@@ -434,7 +434,7 @@ async fn permissions(
     for scope in scopes {
         let path = ObjectPath::new(scope)?;
         let listed: BTreeSet<_> = reader
-            .list(Some(&path))
+            .list(Some(&path), None)
             .map_ok(|o| o.location.to_string())
             .try_collect()
             .await
@@ -502,7 +502,7 @@ async fn permissions(
 
 async fn list_keys(store: &Objects) -> Result<Vec<String>> {
     let mut keys: Vec<_> = store
-        .list(None)
+        .list(None, None)
         .map_ok(|object| object.location.to_string())
         .try_collect()
         .await?;

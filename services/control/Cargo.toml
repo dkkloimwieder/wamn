@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-util.workspace = true
+wamn-connection-type.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 tempfile.workspace = true
 wamn-log-event.workspace = true
@@ -32,10 +34,10 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["http1", "tokio"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["process", "io-util", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "process", "io-util", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tracing.workspace = true
 wamn-observability.workspace = true
-url.workspace = true
+url = { workspace = true, features = ["serde"] }
 zeroize.workspace = true
 wamn-env = { workspace = true }
 wamn-platform-install.workspace = true
@@ -53,6 +55,9 @@ wamn-http = { workspace = true }
 wamn-authentication = { workspace = true }
 
 [dev-dependencies]
+testcontainers.workspace = true
+object_store.workspace = true
+hyper = { workspace = true, features = ["client"] }
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true

@@ -1,9 +1,14 @@
-//! Query already downloaded collector files in a private DuckDB process.
+//! Select and query collector files in a private DuckDB process.
+
+mod archive;
+
+pub use archive::LogStore;
 
 use std::{
     collections::BTreeMap,
     fs, io,
-    os::unix::fs::PermissionsExt as _,
+    num::NonZeroUsize,
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -22,8 +27,14 @@ use tokio::{
 };
 use wamn_log_event::Severity;
 
+pub const LOG_READ_DIR: &str = "log-read";
+
 #[derive(Debug)]
 pub struct Settings {
+    pub max_files: usize,
+    pub stored_bytes: u64,
+    pub max_range: chrono::TimeDelta,
+    pub downloads: NonZeroUsize,
     pub deadline: Duration,
     pub memory_mib: u32,
     pub threads: u32,
@@ -37,6 +48,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            max_files: 200,
+            stored_bytes: 256 << 20,
+            max_range: chrono::TimeDelta::days(7),
+            downloads: NonZeroUsize::new(4).unwrap(),
             deadline: Duration::from_secs(45),
             memory_mib: 512,
             threads: 2,
@@ -51,7 +66,6 @@ impl Default for Settings {
 
 #[derive(Debug)]
 pub struct Query<'a> {
-    pub org: &'a str,
     pub env: &'a str,
     pub project: &'a str,
     pub app: &'a str,
@@ -67,7 +81,7 @@ pub struct Query<'a> {
 }
 
 impl Query<'_> {
-    fn parameters(&self, settings: &Settings) -> Value {
+    fn parameters(&self, org: &str, settings: &Settings) -> Value {
         let retention: BTreeMap<_, _> = self
             .retention
             .iter()
@@ -79,7 +93,7 @@ impl Query<'_> {
             .map(|(level, _)| level.as_str())
             .collect();
         json!({
-            "org": self.org, "env": self.env, "project": self.project, "app": self.app,
+            "org": org, "env": self.env, "project": self.project, "app": self.app,
             "start": self.start, "end": self.end, "now": self.now,
             "connection_id": self.connection_id, "run": self.run, "trace_id": self.trace_id,
             "retention": retention, "severities": severities,
@@ -94,6 +108,13 @@ impl Query<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     Busy,
+    NoStore,
+    RangeLimit,
+    FileLimit,
+    ByteLimit,
+    AccessDenied,
+    NotFound,
+    StoreOther,
     Deadline,
     UnreadableObject,
     ResourceLimit,
@@ -142,35 +163,80 @@ impl Reader {
     }
 
     /// Takes ownership of the files as they move into the request directory.
-    pub async fn read(&self, root: &Path, query: &Query<'_>, files: &[PathBuf]) -> Outcome {
+    pub async fn read(
+        &self,
+        root: &Path,
+        query: &Query<'_>,
+        org: &str,
+        files: &[PathBuf],
+    ) -> Outcome {
         if files.is_empty() {
             return Outcome::Rows(Vec::new());
         }
-        let Ok(permit) = Arc::clone(&self.permit).try_acquire_owned() else {
-            return Outcome::Refused(Refusal::Busy);
+        let request = match self.admit(root) {
+            Ok(request) => request,
+            Err(reason) => return Outcome::Refused(reason),
         };
+        for (index, path) in files.iter().enumerate() {
+            if Instant::now() >= request.deadline {
+                return Outcome::Refused(Refusal::Deadline);
+            }
+            if fs::rename(path, request.file(index)).is_err() {
+                return Outcome::Refused(Refusal::UnreadableObject);
+            }
+        }
+        self.run(request, query, org).await
+    }
+
+    fn admit(&self, root: &Path) -> Result<Request, Refusal> {
+        let permit = Arc::clone(&self.permit)
+            .try_acquire_owned()
+            .map_err(|_| Refusal::Busy)?;
         let deadline = Instant::now() + self.settings.deadline;
-        let params = query.parameters(&self.settings);
-        let mut request =
-            match Request::start(root, files, &params, &self.settings, permit, deadline) {
-                Ok(request) => request,
-                Err(reason) => return Outcome::Refused(reason),
-            };
+        let root = root.join(LOG_READ_DIR);
+        if let Err(error) = fs::remove_dir_all(&root)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(Refusal::ChildFailure);
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|_| Refusal::ChildFailure)?;
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)
+            .map_err(|_| Refusal::ChildFailure)?;
+        fs::create_dir(directory.path().join("data")).map_err(|_| Refusal::ChildFailure)?;
+        Ok(Request {
+            directory,
+            _permit: permit,
+            deadline,
+        })
+    }
+
+    async fn run(&self, request: Request, query: &Query<'_>, org: &str) -> Outcome {
+        let deadline = request.deadline;
+        let params = query.parameters(org, &self.settings);
+        let mut child = match request.start(&params, &self.settings) {
+            Ok(child) => child,
+            Err(reason) => return Outcome::Refused(reason),
+        };
         let limit = self.settings.response_bytes;
         let (mut send, receive) = oneshot::channel();
         // The task survives caller cancellation until it has reaped the process.
         tokio::spawn(async move {
             let outcome = tokio::select! {
                 () = send.closed() => Outcome::Refused(Refusal::ChildFailure),
-                result = timeout_at(deadline, output(&mut request.child, limit)) => match result {
+                result = timeout_at(deadline, output(&mut child, limit)) => match result {
                     Ok(Ok(_)) if Instant::now() >= deadline => Outcome::Refused(Refusal::Deadline),
                     Ok(Ok(rows)) => rows,
                     Ok(Err(_)) => Outcome::Refused(Refusal::ChildFailure),
                     Err(_) => Outcome::Refused(Refusal::Deadline),
                 },
             };
-            let _ = request.child.start_kill();
-            let _ = request.child.wait().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             drop(request);
             let _ = send.send(outcome);
         });
@@ -181,36 +247,27 @@ impl Reader {
 }
 
 struct Request {
-    child: Child,
-    _directory: TempDir,
+    directory: TempDir,
     _permit: OwnedSemaphorePermit,
+    deadline: Instant,
 }
 
 impl Request {
-    fn start(
-        root: &Path,
-        files: &[PathBuf],
-        params: &Value,
-        settings: &Settings,
-        permit: OwnedSemaphorePermit,
-        deadline: Instant,
-    ) -> Result<Self, Refusal> {
-        let directory = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(root)
-            .map_err(|_| Refusal::ChildFailure)?;
-        let data = directory.path().join("data");
-        fs::create_dir(&data).map_err(|_| Refusal::ChildFailure)?;
-        for (index, path) in files.iter().enumerate() {
-            if Instant::now() >= deadline {
-                return Err(Refusal::Deadline);
-            }
-            fs::rename(path, data.join(format!("{index}.jsonl.gz")))
-                .map_err(|_| Refusal::UnreadableObject)?;
-        }
+    fn file(&self, index: usize) -> PathBuf {
+        self.directory
+            .path()
+            .join("data")
+            .join(format!("{index}.jsonl.gz"))
+    }
+
+    fn start(&self, params: &Value, settings: &Settings) -> Result<Child, Refusal> {
+        let directory = &self.directory;
         fs::write(directory.path().join("params.json"), params.to_string())
             .map_err(|_| Refusal::ChildFailure)?;
-        let child = Command::new(&settings.binary)
+        if Instant::now() >= self.deadline {
+            return Err(Refusal::Deadline);
+        }
+        Command::new(&settings.binary)
             .args([
                 "-no-init",
                 "-batch",
@@ -228,12 +285,7 @@ impl Request {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| Refusal::ChildFailure)?;
-        Ok(Self {
-            child,
-            _directory: directory,
-            _permit: permit,
-        })
+            .map_err(|_| Refusal::ChildFailure)
     }
 }
 
