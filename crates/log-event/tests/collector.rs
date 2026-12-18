@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -16,7 +16,7 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, Tra
 use serde_json::{Value, json};
 use testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
-    core::{AccessMode, CmdWaitFor, ExecCommand, Mount, WaitFor, wait::ExitWaitStrategy},
+    core::{AccessMode, Mount, WaitFor, wait::ExitWaitStrategy},
     runners::AsyncRunner,
 };
 use tokio::time::{Instant, sleep, timeout};
@@ -28,7 +28,9 @@ use wamn_storage::{
     client::s3,
     store::{ObjectError, ObjectErrorType, ObjectPath, Objects},
 };
-use wamn_test_infrastructure::containers::{OBJECT_STORE_PORT, pinned_image, start_object_store};
+use wamn_test_infrastructure::containers::{
+    create_object_store_account, object_store_admin, pinned_image, start_object_store,
+};
 
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 const BUCKET: &str = "diagnostics";
@@ -74,11 +76,15 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
             let mut line = lines.try_recv()?;
             line.pop();
             let mut event: Value = serde_json::from_slice(&line)?;
-            if group == "late" {
+            let event_time = match group {
                 // This stands for a line written two hours earlier and uploaded late.
-                event["time"] = json!(
-                    (now - chrono::Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Micros, true)
-                );
+                "late" => Some(now - chrono::Duration::hours(2)),
+                // Both applications share an hour even if emission crosses the hour boundary.
+                "applications" => Some(now),
+                _ => None,
+            };
+            if let Some(stamp) = event_time {
+                event["time"] = json!(stamp.to_rfc3339_opts(SecondsFormat::Micros, true));
                 line = serde_json::to_vec(&event)?;
             }
             cri(&mut file, &time, &line)?;
@@ -163,6 +169,18 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
         });
         send("text", Severity::Trace, &app, text, &fields)?;
     }
+    for (disposition, log_payload, body) in [
+        ("disabled", false, "private payload"),
+        ("present", true, "__wamn_nope"),
+    ] {
+        app.connection = Some(Connection {
+            connection_id: Some("example"),
+            log_payload,
+            request_body: Body::Complete(body.as_bytes()),
+            ..Default::default()
+        });
+        send(disposition, Severity::Info, &app, "connection call", &empty)?;
+    }
     let request = vec![1; 1 << 20];
     let response = vec![2; 1 << 20];
     app.connection = Some(Connection {
@@ -180,10 +198,27 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
     )?;
 
     let observed = (now - chrono::Duration::hours(3)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    for text in [
-        "plain text",
-        r#"{"audience":"application","org":"alpha","severity":"error","time":"2000-01-01T00:00:00Z"}"#,
+    let mut platform_text = vec![
+        "plain text".to_owned(),
+        r#"{"audience":"application","org":"alpha","severity":"error","time":"2000-01-01T00:00:00Z"}"#.to_owned(),
+    ];
+    for (key, invalid) in [
+        ("fields_json", json!({"detail":"text"})),
+        ("truncated", json!("message")),
+        ("time", json!("2026-02-30T10:00:00.000000Z")),
+        ("time", json!("2026-02-28T10:61:00.000000Z")),
     ] {
+        emit(
+            Severity::Info,
+            &application(),
+            "invalid",
+            empty.as_object().unwrap(),
+        );
+        let mut event: Value = serde_json::from_slice(&lines.try_recv()?)?;
+        event[key] = invalid;
+        platform_text.push(event.to_string());
+    }
+    for text in platform_text {
         cri(&mut file, &observed, text.as_bytes())?;
         events.push((
             "platform_text",
@@ -213,44 +248,8 @@ async fn duckdb(data: &Path, sql: &str) -> Result<Vec<Value>> {
 
 type Container = ContainerAsync<GenericImage>;
 
-fn admin(script: &str) -> ExecCommand {
-    let command = format!(
-        r#"
-        export RC_HOST_local="http://${{RUSTFS_ACCESS_KEY}}:${{RUSTFS_SECRET_KEY}}@127.0.0.1:{OBJECT_STORE_PORT}"
-        {script}"#
-    );
-    ExecCommand::new(["sh", "-ec", &command]).with_cmd_ready_condition(CmdWaitFor::exit_code(0))
-}
-
-async fn account(rustfs: &Container, role: &str, statements: Value) -> Result<(String, String)> {
-    let mut random = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let secret = format!("{:032x}", u128::from_ne_bytes(random));
-    let user = format!("{:020x}", uuid::Uuid::now_v7().as_u128() >> 48);
-    let policy = json!({"Version":"2012-10-17","Statement":statements}).to_string();
-    let command = admin(
-        r#"
-        printf '%s' "$POLICY" > "/tmp/$ROLE.json"
-        rc admin user add local/ "$ACCOUNT" "$SECRET" >/dev/null || exit 11
-        rc admin policy create local/ "$ROLE" "/tmp/$ROLE.json" >/dev/null || exit 12
-        rc admin policy attach local/ "$ROLE" --user "$ACCOUNT" >/dev/null || exit 13
-    "#,
-    )
-    .with_env_vars([
-        ("ACCOUNT", user.as_str()),
-        ("SECRET", secret.as_str()),
-        ("ROLE", role),
-        ("POLICY", &policy),
-    ]);
-    rustfs
-        .exec(command)
-        .await
-        .with_context(|| format!("create {role}"))?;
-    Ok((user, secret))
-}
-
 async fn writer_account(rustfs: &Container) -> Result<(String, String)> {
-    account(rustfs, "writer", json!([
+    create_object_store_account(rustfs, "writer", json!([
         {"Effect":"Allow","Action":["s3:PutObject"],"Resource":[format!("arn:aws:s3:::{BUCKET}/logs/*")]}
     ])).await
 }
@@ -263,7 +262,7 @@ async fn lifecycle(rustfs: &Container, rules: &BTreeMap<String, u32>) -> Result<
             "status": "Enabled", "expiration": {"days": days}})
         })
         .collect();
-    let command = admin(
+    let command = object_store_admin(
         r#"
         printf '%s' "$RULES" > /tmp/rules.json
         rc ilm rule import "local/$BUCKET" /tmp/rules.json >/dev/null
@@ -299,6 +298,7 @@ async fn refused_list(
     prefix: Option<&ObjectPath>,
     errors: &mut Vec<Value>,
 ) -> Result<bool> {
+    // wamn-81dt0: object_store hides the HTTP status of a failed LIST.
     let failure = reader.list(prefix).try_next().await.err();
     store
         .list(prefix)
@@ -365,13 +365,31 @@ async fn permissions(
         "reader_put_denied",
         denied(reader.put(&path, Vec::new()).await),
     );
+    checks.insert("writer_get_denied", denied(writer.get(&path).await));
+    checks.insert(
+        "writer_list_denied",
+        refused_list(writer, store, Some(&ObjectPath::new("logs")?), errors).await?,
+    );
+    checks.insert(
+        "writer_outside_put_denied",
+        denied(
+            writer
+                .put(&ObjectPath::new("other/event")?, Vec::new())
+                .await,
+        ),
+    );
     for (check, client) in [
         ("reader_delete_denied", reader),
         ("writer_delete_denied", writer),
     ] {
         let failure = client.delete(&path).await.err();
         store.get(&path).await?.bytes().await?;
-        checks.insert(check, failure.is_some());
+        checks.insert(
+            check,
+            failure
+                .as_ref()
+                .is_some_and(|e| e.type_() == ObjectErrorType::AccessDenied),
+        );
         if let Some(error) = failure {
             errors.push(json!({"delete":check, "type":format!("{:?}",error.type_())}));
         }
@@ -487,7 +505,7 @@ async fn collector_preserves_events() -> Result<()> {
         {"Effect":"Allow", "Action":["s3:ListBucket"], "Resource":[arn],
             "Condition":{"StringLike":{"s3:prefix":prefixes}}}
     ]);
-    let (reader_id, reader_secret) = account(&rustfs, "reader", grants).await?;
+    let (reader_id, reader_secret) = create_object_store_account(&rustfs, "reader", grants).await?;
     let url = endpoint.origin().ascii_serialization();
     let definition = endpoint.into();
     let client = |key: &str| {
@@ -581,7 +599,7 @@ async fn collector_preserves_events() -> Result<()> {
             .iter()
             .position(|r| r["event_id"] == event["event_id"] && r["message"] == event["message"])
             .map(|i| rows.swap_remove(i));
-        let matched = event
+        let mut matched = event
             .as_object()
             .unwrap()
             .keys()
@@ -589,6 +607,17 @@ async fn collector_preserves_events() -> Result<()> {
             && columns
                 .keys()
                 .all(|&key| row.as_ref().and_then(|r| r.get(key)) == Some(&event[key]));
+        if matches!(group, "disabled" | "present")
+            && let Some(row) = &row
+        {
+            let fields: Value = serde_json::from_str(
+                row["fields_json"]
+                    .as_str()
+                    .context("missing body details")?,
+            )?;
+            matched &=
+                row["request_body"] == "__wamn_nope" && fields["request_body_disposition"] == group;
+        }
         let parent = row
             .as_ref()
             .and_then(|r| r["filename"].as_str())
