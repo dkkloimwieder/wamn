@@ -31,7 +31,8 @@ cargo build -p wamn-control --example log_read_measure
 | One full-size connection event, 1 MiB request and response bodies | 18,750 | 341 to 362 ms | 83,696 to 84,228 KiB | 0 |
 | 36 files, each with one event of two 1 MiB random base64 bodies | 53,974,268 to 53,974,621 | 351 to 353 ms | 171,624 to 174,896 KiB | 0 |
 
-Each row gives the range of three runs.
+Each row gives the range of three runs at `ed3c89cf0`, before the validity check of the next section.
+Each query asked for one row, so the result is small. Memory with the largest result is not measured yet.
 The wall time includes the move of the files, the child start and the read of the result.
 DuckDB alone read the 36 files in 0.26 s with 47,756 KiB peak memory, with only three columns.
 No run used spill space.
@@ -43,6 +44,8 @@ No run used spill space.
 
 ## Script details
 
-- The script sets `errors_as_json = true`. The reader reads the typed `exception_type` from the bounded error output to tell an unreadable object from a child failure.
+- Before any filter, the script makes sure that every row is a valid event. A valid event has `schema_version` 1, one of the six severities, the audience `application` or `platform`, and `event_id`, `time`, `service`, `origin` and `message`. An application event also has `org`, `env`, `project` and `app`. If one row is not valid, the reader refuses the query as an unreadable object and drops no row.
+- The script sets `errors_as_json = true`. The reader reads the typed `exception_type` from the bounded error output. `Invalid Input`, `Conversion`, `IO` and `Permission` give an unreadable object.
+- `Out of Memory` gives the refusal `ResourceLimit`. DuckDB gives this type when a query goes over its memory limit or its spill limit. Any other failure gives a child failure.
 - `SET memory_limit`, `threads` and `max_temp_directory_size` accept `getvariable(...)`. The values come from `params.json` and are not SQL text.
 - A symbolic link in `data/` that points outside the request directory gives a `Permission` error. The reader refuses the query.
