@@ -62,8 +62,12 @@ pub async fn create_cluster(root: &Path) -> anyhow::Result<(RegistryEndpoint, Ob
     )
     .await?;
     let client = kube::Client::try_from(config)?;
-    ensure_release_namespace(&client, LOGS, PLATFORM_RELEASE, PLATFORM).await?;
-    provision_logs(root, &client).await?;
+    provision_logs(
+        root,
+        &client,
+        &root.join("deploy/charts/logs/files/retention"),
+    )
+    .await?;
     Ok(resources)
 }
 
@@ -378,26 +382,25 @@ fn lifecycle_rules(retention: &str) -> anyhow::Result<Value> {
     Ok(json!({"rules": rules}))
 }
 
-async fn provision_logs(root: &Path, client: &kube::Client) -> anyhow::Result<()> {
-    let retention = std::fs::read_to_string(root.join("deploy/charts/logs/files/retention"))?;
+pub(crate) async fn provision_logs(
+    root: &Path,
+    client: &kube::Client,
+    retention: &Path,
+) -> anyhow::Result<()> {
+    let retention = std::fs::read_to_string(retention)
+        .with_context(|| format!("read {}", retention.display()))?;
+    ensure_release_namespace(client, LOGS, PLATFORM_RELEASE, PLATFORM).await?;
     let rules = lifecycle_rules(&retention)?;
     let policy = json!({"Version":"2012-10-17","Statement":[{
         "Effect":"Allow", "Action":["s3:PutObject"], "Resource":[format!("arn:aws:s3:::{LOGS}/logs/*")]
     }]});
-    // A stable account also lets a recreated cluster replace the previous writer.
-    let account = URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(LOGS_WRITER.as_bytes())[..15]);
-    let mut bytes = [0; 30];
+    let mut bytes = [0; 39];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let secret = URL_SAFE_NO_PAD.encode(bytes);
-    let mut child = Command::new("docker")
-        .current_dir(root)
-        .args([
-            "exec",
-            "-i",
-            OBJECT_STORE_NAME,
-            "sh",
-            "-ec",
-            r#"
+    let account = format!("wamnlog-{}", URL_SAFE_NO_PAD.encode(&bytes[..9]));
+    let secret = URL_SAFE_NO_PAD.encode(&bytes[9..]);
+    writer_admin(
+        root,
+        r#"
             read -r account
             read -r secret
             export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
@@ -408,34 +411,72 @@ async fn provision_logs(root: &Path, client: &kube::Client) -> anyhow::Result<()
             rc ilm rule import "local/$2" "$dir/rules.json"
             printf '%s' "$4" > "$dir/policy.json"
             rc admin policy create local/ "$5" "$dir/policy.json"
-            if rc admin user info local/ "$account"; then
-                rc admin user rm local/ "$account"
-            fi
             rc admin user add local/ -- "$account" "$secret"
             rc admin policy attach local/ "$5" --user "$account"
         "#,
+        &[LOGS, &rules.to_string(), &policy.to_string(), LOGS_WRITER],
+        &format!("{account}\n{secret}\n"),
+    )
+    .await
+    .context("configure RustFS log retention and writer")?;
+
+    // Include the original fixed account and any writers left by interrupted runs.
+    let original = URL_SAFE_NO_PAD.encode(&wamn_digest::sha256(LOGS_WRITER.as_bytes())[..15]);
+    let keep = format!("{account}\n{original}\n");
+    reconcile_object_store_secret(client, LOGS, LOGS_WRITER, WRITER_KEYS, account, secret).await?;
+    writer_admin(
+        root,
+        r#"
+        read -r current
+        read -r original
+        export RC_HOST_local="http://${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}@127.0.0.1:$1"
+        users=$(rc admin user ls local/ --json)
+        writers=$(printf '%s' "$users" | jq -r --arg original "$original" '
+            .users[].accessKey | select(. == $original or test("^wamnlog-[A-Za-z0-9_-]{12}$"))
+        ')
+        for user in $writers; do
+            if [ "$user" != "$current" ]; then
+                rc admin user rm local/ -- "$user"
+            fi
+        done
+    "#,
+        &[],
+        &keep,
+    )
+    .await
+    .context("remove previous RustFS log writers")
+}
+
+async fn writer_admin(root: &Path, script: &str, args: &[&str], input: &str) -> anyhow::Result<()> {
+    let mut child = Command::new("docker")
+        .current_dir(root)
+        .args([
+            "exec",
+            "-i",
+            OBJECT_STORE_NAME,
+            "sh",
+            "-ec",
+            script,
             "sh",
             &OBJECT_STORE_PORT.to_string(),
-            LOGS,
-            &rules.to_string(),
-            &policy.to_string(),
-            LOGS_WRITER,
         ])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let mut input = child.stdin.take().context("open RustFS admin input")?;
-    input
-        .write_all(format!("{account}\n{secret}\n").as_bytes())
+    child
+        .stdin
+        .take()
+        .context("open RustFS admin input")?
+        .write_all(input.as_bytes())
         .await?;
-    drop(input);
     ensure!(
         child.wait().await?.success(),
-        "configure RustFS log retention and writer"
+        "RustFS writer administration failed"
     );
-    reconcile_object_store_secret(client, LOGS, LOGS_WRITER, WRITER_KEYS, account, secret).await
+    Ok(())
 }
 
 #[test]

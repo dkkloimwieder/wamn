@@ -18,7 +18,7 @@ end
 
 local function selected(pod, namespace, container)
     local source = sources[container]
-    if not source or pod:sub(1, #source.prefix) ~= source.prefix then return false end
+    if pod:sub(1, #source.prefix) ~= source.prefix then return false end
     local pattern = source.namespace
     if namespace == pattern then return true end
     local org, env = namespace:match("^(.+)%-%-(.+)$")
@@ -71,14 +71,30 @@ local function envelope(r)
     return r.org:match("^[%w%-]+$")
 end
 
+local function trusted_org(namespace, metadata)
+    if not metadata or metadata.name ~= namespace then return end
+    local labels = metadata.labels
+    if not labels or labels["wamn.dev/org-workloads"] ~= "true" then return end
+    local org = namespace:match("^(.+)%-%-") or namespace
+    local marker = org == namespace and "wamn.dev/org" or "wamn.dev/env"
+    if labels[marker] == "true" and labels["wamn.dev/org-name"] == org then return org end
+end
+
 function route(tag, stamp, r)
     local scope = "platform:cluster=" .. cluster
-    -- Only Tail creates this tag. The JSON parser can replace any record field.
+    -- Only Tail creates this tag.
     local pod, namespace, container, id = tag:match(
         "^cri%.var%.log%.containers%.([^_]+)_([^_]+)_([%w%-]+)%-(%x+)%.log$")
-    if id and #id == 64 and selected(pod, namespace, container) and envelope(r) then
+    if not id or #id ~= 64 or not sources[container] then return -1, stamp, r end
+    local org = trusted_org(namespace, r.kubernetes_namespace)
+    r.kubernetes, r.kubernetes_namespace = nil, nil
+    if selected(pod, namespace, container) and envelope(r)
+        and (r.audience == "platform" or org) then
         r.log = nil
-        if r.audience == "application" then scope = "apps:org=" .. r.org end
+        if r.audience == "application" then
+            r.org = org
+            scope = "apps:org=" .. org
+        end
     else
         local time = os.date("!%Y-%m-%dT%H:%M:%S", stamp.sec) .. string.format(".%09dZ", stamp.nsec)
         r = {time = time, message = r.log, severity = "info", audience = "platform"}

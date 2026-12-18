@@ -1,9 +1,9 @@
 //! Install the local kind platform for journey tests and record their inputs.
 
 use crate::journey_support::{
-    NATS, OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER,
-    SYSTEM_DATABASE, nats_replicas, nats_replicas_ready, nats_stateful_sets, secret_key,
-    system_primary_pod,
+    NATS, OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PLATFORM_RELEASE_NAMESPACES, PortForward,
+    SYSTEM_CLUSTER, SYSTEM_DATABASE, nats_replicas, nats_replicas_ready, nats_stateful_sets,
+    secret_key, system_primary_pod,
 };
 use crate::kind::REGISTRY_ADDRESS;
 use crate::{kind, platform, process};
@@ -29,7 +29,6 @@ use wamn_kubernetes_client::client::status_matches;
 use wamn_oci::package_artifact::REGISTRY_AUTH_FILE_ENV;
 use wamn_platform_install::{
     env_install::boundary_release,
-    install::LOGS,
     org::{Provider, field},
     org_install::ORG_RELEASE,
     platform_install::PLATFORM_RELEASE,
@@ -38,8 +37,6 @@ use wamn_platform_install::{
 use wamn_registry::{EnvName, OrgId, name};
 
 const HOSTS: &str = "hosts";
-/// Namespaces with shared services.
-const PLATFORM_NAMESPACES: [&str; 4] = [PLATFORM, HOSTS, "cert-manager", LOGS];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
 const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
@@ -105,22 +102,23 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn final_deploy_step(platform_installed: bool) -> &'static str {
+fn deploy_steps(platform_installed: bool) -> &'static [&'static str] {
     if platform_installed {
-        "logs"
+        &["logs"]
     } else {
-        "platform"
+        // Deploying the platform also installs the collector.
+        &["infrastructure", "platform"]
     }
 }
 
 #[test]
-fn retry_after_platform_install_reconciles_logs() {
-    assert_eq!(final_deploy_step(true), "logs");
+fn installed_platform_still_deploys_logs() {
+    assert!(deploy_steps(true).contains(&"logs"));
 }
 
 /// Create or reuse the cluster and platform, then write the outputs file.
 pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
-    let (endpoint, object_store) = kind::create_cluster(root).await?;
+    let (endpoint, object_store) = kind::cluster_resources(root).await?;
     remove_tracker_web_tag(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
@@ -176,6 +174,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
+    kind::provision_logs(root, &client, &bundle.join("platform/logs/files/retention")).await?;
     let (values, base_domain, oauth_secret) =
         platform_values(&bundle, &endpoint, object_store.values)?;
     let registry_auth_file = directory.join("registry-auth.json");
@@ -209,23 +208,6 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .and_then(|spec| spec.validation_actions)
         .is_some_and(|actions| actions == ["Deny"]);
     let platform_installed = installed.as_deref() == Some(reference.trim()) && denies;
-    let deploy = |chart| {
-        let mut command = tokio::process::Command::new(&wamn);
-        command
-            .current_dir(root)
-            .args(["platform", "deploy"])
-            .arg(values.path())
-            .arg("--chart")
-            .arg(&bundle)
-            .args(["--only", chart])
-            .env("KUBECONFIG", &kubeconfig)
-            .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
-        command
-    };
-    if !platform_installed {
-        process::execute(&mut deploy("infrastructure")).await?;
-        ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
-    }
     ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
     reconcile_object_store_secret(
         &client,
@@ -236,7 +218,22 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         object_store.secret_key,
     )
     .await?;
-    process::execute(&mut deploy(final_deploy_step(platform_installed))).await?;
+    for &chart in deploy_steps(platform_installed) {
+        let mut command = tokio::process::Command::new(&wamn);
+        command
+            .current_dir(root)
+            .args(["platform", "deploy"])
+            .arg(values.path())
+            .arg("--chart")
+            .arg(&bundle)
+            .args(["--only", chart])
+            .env("KUBECONFIG", &kubeconfig)
+            .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
+        process::execute(&mut command).await?;
+        if chart == "infrastructure" {
+            ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
+        }
+    }
     check_startup(&client).await?;
     let observer_password = create_observer(&client).await?;
     let observer_password_file = private.join("observer-password");
@@ -294,8 +291,8 @@ pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
         .recursive(true)
         .create(path)
         .with_context(|| format!("create {}", path.display()))?;
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect {}", path.display()))?;
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
         metadata.is_dir()
             && metadata.mode() & 0o7777 == 0o700
@@ -589,7 +586,10 @@ async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
     let nats = nats_stateful_sets(client);
     loop {
         let mut pods = Vec::new();
-        for namespace in PLATFORM_NAMESPACES {
+        for namespace in PLATFORM_RELEASE_NAMESPACES
+            .into_iter()
+            .chain([HOSTS, "cert-manager"])
+        {
             pods.extend(
                 Api::<Pod>::namespaced(client.clone(), namespace)
                     .list(&ListParams::default())
@@ -613,8 +613,13 @@ async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
         let set = nats.get(NATS).await.context("read the NATS StatefulSet")?;
         let replicas = nats_replicas(&set)?;
         if replicas == 0 || !nats_replicas_ready(&set, replicas) {
-            let ready = set.status.and_then(|status| status.ready_replicas).unwrap_or(0);
-            waiting.push(format!("{PLATFORM}/{NATS} ({ready}/{replicas} replicas ready)"));
+            let ready = set
+                .status
+                .and_then(|status| status.ready_replicas)
+                .unwrap_or(0);
+            waiting.push(format!(
+                "{PLATFORM}/{NATS} ({ready}/{replicas} replicas ready)"
+            ));
         }
         if waiting.is_empty() {
             for pod in &pods {

@@ -3,9 +3,13 @@
 Install release `wamn-logs` in the platform-owned `wamn-logs` namespace after
 provisioning `wamn-logs-writer`. The stock Fluent Bit chart 0.59.0 runs AWS for
 Fluent Bit 3.5.13 by digest. The stock config volume mounts the settings
-ConfigMap read-only at `/fluent-bit/etc/conf`. Restart the DaemonSet after
-changing either ConfigMap or the writer Secret so the process reloads its
-files and environment.
+ConfigMap read-only at `/fluent-bit/etc/conf`.
+
+Local setup creates a new writer, updates the Secret, then removes previous
+writers. Running collector pods use the new key only after a restart.
+Deploying the logs release updates the
+`wamn.dev/logs-revision` pod annotation to trigger that restart. Disabling
+logs leaves the namespace, Secret and installed collector in place.
 
 ## Sources and access
 
@@ -17,11 +21,23 @@ In the namespace position, `*` means the registry OrgId and `*--*` means
 `name::env_key` (`<org>--<env>`). Lua checks slug lengths, hyphens and
 reserved names after glob expansion. The collector has no matching entry.
 
-The configured cluster and kubelet namespace, pod and container overwrite
-event fields of the same names. An unrecognized source or invalid event
-stays platform text with the observed CRI time. Missing filename data cannot
-be supplied by the event. The Kubernetes filter uses the API and ignores
-pod annotations. The Docker test uses tag metadata without an API server.
+The collector drops containers without an exact source match, including
+`host-sidecar` when Tail selects `host-*.log`. The configured cluster and
+kubelet namespace, pod and container overwrite event fields of the same names.
+
+The stock Kubernetes filter reads namespace labels from the API after
+the collector removes any event-supplied namespace metadata. Application
+records require `wamn.dev/org-workloads=true`, a matching `wamn.dev/org-name`
+and either `wamn.dev/org=true` on an org namespace or `wamn.dev/env=true`
+on an environment namespace. The namespace org overwrites a conflicting
+event org in both the record and the archive path. Missing or mismatched
+labels on application records, invalid events and unrecognized namespaces
+produce platform text with the observed CRI time.
+
+The Docker test preloads Namespace API responses as `<namespace>.namespace_meta`
+files in the [Kubernetes filter cache](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/filter_kubernetes/kube_meta.c).
+The filter supplies the same `kubernetes_namespace.labels` field to Lua as
+it does on the cluster.
 
 Only host nodes need the host role toleration. Database nodes run none of
 these sources. The stock HTTP probes need the health server on port 2020.

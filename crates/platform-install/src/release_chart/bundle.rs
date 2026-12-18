@@ -149,7 +149,25 @@ pub async fn select(
     let logs = platform.join("logs");
     let metadata = read_yaml(&logs.join("Chart.yaml"))?;
     require_chart_version(&metadata, crate::install::LOGS)?;
-    require_file(&logs.join("files/retention"))?;
+    let files = logs.join("files");
+    for input in ["sources", "retention", "fluent-bit.conf"] {
+        require_file(&files.join(input))?;
+    }
+    let config = std::fs::read_to_string(files.join("fluent-bit.conf"))?;
+    for line in config.lines() {
+        let mut fields = line.split_whitespace();
+        if let Some(key) = fields.next()
+            && ["@include", "parsers_file", "script"]
+                .iter()
+                .any(|k| key.eq_ignore_ascii_case(k))
+        {
+            let path = fields.next().context("missing Fluent Bit file reference")?;
+            let name = Path::new(path)
+                .file_name()
+                .context("invalid Fluent Bit file reference")?;
+            require_file(&files.join(name))?;
+        }
+    }
     let lock = read_yaml(&logs.join("Chart.lock"))?;
     let dependency = &lock["dependencies"][0];
     ensure!(
@@ -349,6 +367,25 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[tokio::test]
+    async fn selection_requires_each_collector_setting() -> anyhow::Result<()> {
+        let chart = prepared_chart();
+        let files = chart.path().join("platform/logs/files");
+        select(chart.path(), None, &[], None).await?;
+        for entry in std::fs::read_dir(files)? {
+            let path = entry?.path();
+            let saved = std::fs::read(&path)?;
+            std::fs::remove_file(&path)?;
+            assert!(
+                select(chart.path(), None, &[], None).await.is_err(),
+                "{}",
+                path.display()
+            );
+            std::fs::write(path, saved)?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

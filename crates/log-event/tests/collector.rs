@@ -38,6 +38,8 @@ use wamn_test_infrastructure::containers::{
 const CHART: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/logs");
 const POD: &str = "hostgroup-h-alpha-dev-abc123-xyz";
 const NAMESPACE: &str = "alpha--dev";
+const OTHER_NAMESPACE: &str = "beta--dev";
+const UNLABELLED: &str = "alpha--other";
 const CONTAINER: &str = "host";
 
 fn collector_image() -> &'static str {
@@ -76,13 +78,13 @@ fn cri(file: &mut File, time: &str, text: &[u8]) -> Result<()> {
 }
 
 fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
-    let log = |container: &str| {
+    let log = |namespace: &str, container: &str| {
         File::create(input.join(format!(
-            "{POD}_{NAMESPACE}_{container}-{}.log",
+            "{POD}_{namespace}_{container}-{}.log",
             "a".repeat(64)
         )))
     };
-    let mut file = log(CONTAINER)?;
+    let mut file = log(NAMESPACE, CONTAINER)?;
     let (sender, lines) = mpsc::channel();
     let layer = JsonLayer {
         service: "host",
@@ -114,7 +116,11 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
                 }
                 line = serde_json::to_vec(&event)?;
             }
-            cri(&mut file, &time, &line)?;
+            if group == "other_org" {
+                cri(&mut log(OTHER_NAMESPACE, CONTAINER)?, &time, &line)?;
+            } else {
+                cri(&mut file, &time, &line)?;
+            }
             events.push((group, event));
             Ok(())
         };
@@ -158,6 +164,13 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
         ..application()
     };
     send("other_org", Severity::Error, &beta, "other", &empty)?;
+    send(
+        "cross_org",
+        Severity::Error,
+        &beta,
+        "conflicting org",
+        &empty,
+    )?;
 
     let _trace = opentelemetry::Context::new()
         .with_remote_span_context(SpanContext::new(
@@ -261,21 +274,32 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
     );
     let mut unknown: Value = serde_json::from_slice(&lines.try_recv()?)?;
     unknown["container"] = json!(CONTAINER);
+    unknown["kubernetes_namespace"] = json!({"name": UNLABELLED, "labels": {
+        "wamn.dev/env":"true", "wamn.dev/org-name":ORG, "wamn.dev/org-workloads":"true"
+    }});
     let text = unknown.to_string();
-    cri(&mut log("other")?, &observed, text.as_bytes())?;
+    cri(
+        &mut log(NAMESPACE, "host-sidecar")?,
+        &observed,
+        text.as_bytes(),
+    )?;
+    cri(&mut log(UNLABELLED, CONTAINER)?, &observed, text.as_bytes())?;
     events.push((
-        "unknown",
+        "unlabelled",
         json!({"time":observed,"message":text,"severity":"info","audience":"platform"}),
     ));
     for (group, event) in &mut events {
+        if *group == "cross_org" {
+            event["org"] = json!(ORG);
+        }
         event["cluster"] = json!(CLUSTER);
-        event["namespace"] = json!(NAMESPACE);
-        event["pod"] = json!(POD);
-        event["container"] = json!(if *group == "unknown" {
-            "other"
-        } else {
-            CONTAINER
+        event["namespace"] = json!(match *group {
+            "unlabelled" => UNLABELLED,
+            "other_org" => OTHER_NAMESPACE,
+            _ => NAMESPACE,
         });
+        event["pod"] = json!(POD);
+        event["container"] = json!(CONTAINER);
     }
     Ok(events)
 }
@@ -511,9 +535,30 @@ async fn start_collector(
 ) -> Result<Container> {
     let owner = buffer.metadata()?;
     let settings = Path::new(CHART).join("files");
+    // Preload the API responses in the stock Kubernetes filter's cache.
+    let labels = |org: &str| {
+        json!({
+            "wamn.dev/org-name":org, "wamn.dev/env":"true", "wamn.dev/org-workloads":"true"
+        })
+    };
+    for (namespace, labels) in [
+        (NAMESPACE, labels(ORG)),
+        (OTHER_NAMESPACE, labels("beta")),
+        (UNLABELLED, json!({})),
+    ] {
+        fs::write(
+            input.join(format!("{namespace}.namespace_meta")),
+            json!({"metadata":{"name":namespace,"labels":labels}}).to_string(),
+        )?;
+    }
+    let config = fs::read_to_string(settings.join("fluent-bit.conf"))?.replace(
+        "Name kubernetes",
+        "Name kubernetes\n    Kube_meta_preload_cache_dir /var/log/containers",
+    );
+    fs::write(input.join("test.conf"), config)?;
     Ok(pinned_image(collector_image())?
         .with_entrypoint("/fluent-bit/bin/fluent-bit")
-        .with_cmd(["-c", "/fluent-bit/etc/conf/fluent-bit.conf"])
+        .with_cmd(["-c", "/var/log/containers/test.conf"])
         .with_network("host")
         .with_user(format!("{}:{}", owner.uid(), owner.gid()))
         .with_mount(Mount::bind_mount(
