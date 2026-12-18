@@ -205,6 +205,7 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
     for (key, invalid) in [
         ("fields_json", json!({"detail":"text"})),
         ("truncated", json!("message")),
+        ("truncated", json!({"field":"message"})),
         ("time", json!("2026-02-30T10:00:00.000000Z")),
         ("time", json!("2026-02-28T10:61:00.000000Z")),
     ] {
@@ -298,7 +299,7 @@ async fn refused_list(
     prefix: Option<&ObjectPath>,
     errors: &mut Vec<Value>,
 ) -> Result<bool> {
-    // wamn-81dt0: object_store hides the HTTP status of a failed LIST.
+    // wamn-81dt0: object_store reports refused LIST as Other. AccessDenied needs an object_store change.
     let failure = reader.list(prefix).try_next().await.err();
     store
         .list(prefix)
@@ -306,11 +307,15 @@ async fn refused_list(
         .await?
         .context("empty admin listing")?;
     if let Some(error) = failure {
+        let error_type = error.type_();
         errors.push(
             json!({"list":prefix.map_or_else(|| "/".to_owned(), |p| p.to_string()),
-            "type":format!("{:?}",error.type_())}),
+            "type":format!("{error_type:?}")}),
         );
-        return Ok(true);
+        return Ok(matches!(
+            error_type,
+            ObjectErrorType::AccessDenied | ObjectErrorType::Other
+        ));
     }
     Ok(false)
 }

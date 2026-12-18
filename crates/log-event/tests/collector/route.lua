@@ -31,8 +31,10 @@ local function envelope(r)
     end
     if r.truncated ~= nil then
         if type(r.truncated) ~= "table" then return false end
-        for _, value in pairs(r.truncated) do
-            if type(value) ~= "string" then return false end
+        local n = 0
+        for _ in pairs(r.truncated) do
+            n = n + 1
+            if type(r.truncated[n]) ~= "string" then return false end
         end
     end
     if r.audience == "platform" then return true end

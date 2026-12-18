@@ -135,7 +135,7 @@ logs/retention=<days>d/platform/cluster=<cluster>/hour=<YYYY-MM-DDTHH>/<uuid>.js
 
 The hour is the first 13 characters of the event's own `time`.
 An event goes to the application prefix only when its audience is `application` and it has `org`, `env`, `project` and `app`.
-The filter also checks only the fields that routing or the typed reader needs: `fields_json` and both bodies are text when present, `truncated` is a list of text when present, and `time` is a real UTC time.
+The filter also checks only the fields that routing or the typed reader needs: `fields_json` and both bodies are text when present, `truncated` is a list of text with keys 1 to n when present, and `time` is a real UTC time.
 A line that fails a check stays platform text.
 A line that is not a wamn event becomes a platform record with four fields: `time` from the CRI line, `message` with the original text, `severity` `info` and `audience` `platform`.
 
@@ -152,7 +152,7 @@ Every check passed:
 - A platform event with valid application fields stays in the platform prefix.
 - A late event, with an event time two hours before its CRI line and its upload, is under the hour of its event time.
 - A plain text line and a JSON line that is not a wamn event stay platform text under the hour of their CRI time.
-- Four lines that look like application events also stay platform text, and the typed read of their prefix succeeds: `fields_json` as an object, `truncated` as text, the time `2026-02-30T10:00:00.000000Z`, and a time with a valid hour and the minute 61.
+- Five lines that look like application events also stay platform text, and the typed read of their prefix succeeds: `fields_json` as an object, `truncated` as text, `truncated` as an object, the time `2026-02-30T10:00:00.000000Z`, and a time with a valid hour and the minute 61.
 - A body with `log_payload` off and a body whose real text is `__wamn_nope` both read back as `__wamn_nope`. Their `request_body_disposition` values are `disabled` and `present`.
 - Envelope names inside `fields_json` do not move an event.
 - The writer key has only `s3:PutObject` on `logs/*`. The S3 plugin needs no read or list right. RustFS refuses the writer's read, list, delete and write outside `logs/`.
@@ -175,8 +175,8 @@ The encoder always stamps the current time, and the collector, not the encoder, 
 
 The wamn-storage client reports a refused read, write or delete with `AccessDenied`, and the test requires that type.
 A refused delete is `AccessDenied` because the client sends a single-object DELETE. The bulk DeleteObjects reply carries the refusal only as text.
-A refused list is still `Other`, because object_store keeps the HTTP status of a list in a private type (bead `wamn-81dt0`).
-For a list, the test makes sure that the call fails and that nothing was listed or changed.
+A refused list is `Other`, because object_store keeps the HTTP status of a list in a private type. `AccessDenied` for a list needs an object_store change (bead `wamn-81dt0`).
+For a list, the test accepts `AccessDenied` or `Other`. No result, a timeout or another type fails the test. The test also compares the result with the administrator's listing.
 The ignored test `refused_delete_reports_access_denied` in `crates/storage/tests/delete.rs` checks the delete type on RustFS. Run `storage-r2` passed.
 
 ### Store outage
@@ -186,7 +186,7 @@ Its records are in `/var/tmp/wamn-records/collector-check/4e0c71fce/outage/`.
 The test stopped the RustFS container, wrote 50 known events, waited, and started RustFS again.
 A loopback relay kept the collector's endpoint fixed, because Docker can assign a new port at restart.
 The collector used the settings of commit `4e0c71fce`: `use_put_object On`, `compression gzip`, an upload timeout of 2 seconds, and a store limit of 64M or 1M.
-That commit did not set `total_file_size`, so the plugin default applied. The later setting of 5242880 bytes does not change these cases, because both store limits and both batches stayed below 5 MiB.
+That commit did not set `total_file_size`, so the plugin default applied. Both input batches were under 5 MiB, and the store limits were 64M and 1M. A file size of 5242880 bytes does not split either batch, so the run was not repeated.
 
 | Case | Sent | Delivered | Lost | Duplicated | Peak store bytes |
 | --- | --- | --- | --- | --- | --- |
