@@ -354,7 +354,7 @@ impl ContainerObjects {
             .as_ref()
             .map_or_default(|path| format!("{}/", path.as_ref()));
         record(|call| call.dispatched = true);
-        let mut entries = self.store.list(scope.as_ref());
+        let mut entries = self.store.list(scope.as_ref(), None);
         let mut keys = Vec::new();
         let mut observed = 0usize;
         while let Some(meta) = entries.try_next().await.map_err(backend)? {
