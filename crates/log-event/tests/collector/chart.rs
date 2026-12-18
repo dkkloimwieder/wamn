@@ -83,7 +83,12 @@ fn collector_chart() -> Result<()> {
         .unwrap();
     let paths: BTreeSet<_> = include_str!("../../../../deploy/charts/logs/files/sources")
         .lines()
-        .map(|source| format!("/var/log/containers/{source}-*.log"))
+        .map(|source| {
+            format!(
+                "/var/log/containers/{}-*.log",
+                source.replace("_*--*_", "_*_")
+            )
+        })
         .collect();
     assert_eq!(
         settings["data"]["LOG_PATH"]

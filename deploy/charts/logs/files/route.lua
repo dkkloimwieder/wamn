@@ -11,26 +11,6 @@ for line in io.lines("/fluent-bit/etc/conf/sources") do
     sources[container] = {prefix = prefix, namespace = namespace}
 end
 
-local function slug(value)
-    return value and #value <= 40 and value:match("^[a-z0-9%-]+$")
-        and not value:match("^%-") and not value:match("%-$") and not value:match("%-%-")
-end
-
-local function selected(pod, namespace, container)
-    local source = sources[container]
-    if pod:sub(1, #source.prefix) ~= source.prefix then return false end
-    local pattern = source.namespace
-    if namespace == pattern then return true end
-    local org, env = namespace:match("^(.+)%-%-(.+)$")
-    if pattern == "*" then
-        org = namespace
-    elseif pattern ~= "*--*" or not slug(env) or env == "mgmt" then
-        return false
-    end
-    return slug(org) and org ~= "platform" and org ~= "hosts" and org ~= "cert-manager"
-        and org ~= "default" and org ~= "wamn" and not org:match("^wamn%-") and not org:match("^kube%-")
-end
-
 local month_days = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 
 local function valid_time(time)
@@ -71,13 +51,14 @@ local function envelope(r)
     return r.org:match("^[%w%-]+$")
 end
 
-local function trusted_org(namespace, metadata)
+local function trusted_org(namespace, metadata, pattern)
     if not metadata or metadata.name ~= namespace then return end
     local labels = metadata.labels
     if not labels or labels["wamn.dev/org-workloads"] ~= "true" then return end
-    local org = namespace:match("^(.+)%-%-") or namespace
-    local marker = org == namespace and "wamn.dev/org" or "wamn.dev/env"
-    if labels[marker] == "true" and labels["wamn.dev/org-name"] == org then return org end
+    local org = labels["wamn.dev/org-name"]
+    if not org or org == "" then return end
+    if pattern == "*" and labels["wamn.dev/org"] == "true" then return org end
+    if pattern == "*--*" and labels["wamn.dev/env"] == "true" then return org end
 end
 
 function route(tag, stamp, r)
@@ -85,11 +66,14 @@ function route(tag, stamp, r)
     -- Only Tail creates this tag.
     local pod, namespace, container, id = tag:match(
         "^cri%.var%.log%.containers%.([^_]+)_([^_]+)_([%w%-]+)%-(%x+)%.log$")
-    if not id or #id ~= 64 or not sources[container] then return -1, stamp, r end
-    local org = trusted_org(namespace, r.kubernetes_namespace)
+    local source = sources[container]
+    if not id or #id ~= 64 or not source or pod:sub(1, #source.prefix) ~= source.prefix then
+        return -1, stamp, r
+    end
+    local org = trusted_org(namespace, r.kubernetes_namespace, source.namespace)
+    if namespace ~= source.namespace and not org then return -1, stamp, r end
     r.kubernetes, r.kubernetes_namespace = nil, nil
-    if selected(pod, namespace, container) and envelope(r)
-        and (r.audience == "platform" or org) then
+    if envelope(r) and (r.audience == "platform" or org) then
         r.log = nil
         if r.audience == "application" then
             r.org = org

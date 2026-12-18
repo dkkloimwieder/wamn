@@ -2,6 +2,8 @@
 
 #[path = "collector/chart.rs"]
 mod chart;
+#[path = "collector/rotation.rs"]
+mod rotation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
@@ -38,7 +40,7 @@ use wamn_test_infrastructure::containers::{
 const CHART: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/logs");
 const POD: &str = "hostgroup-h-alpha-dev-abc123-xyz";
 const NAMESPACE: &str = "alpha--dev";
-const OTHER_NAMESPACE: &str = "beta--dev";
+const OTHER_NAMESPACE: &str = "customer-dev";
 const UNLABELLED: &str = "alpha--other";
 const CONTAINER: &str = "host";
 
@@ -278,25 +280,27 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
         "wamn.dev/env":"true", "wamn.dev/org-name":ORG, "wamn.dev/org-workloads":"true"
     }});
     let text = unknown.to_string();
+    // Any extra row fails the routing check, even if stored as platform text.
     cri(
         &mut log(NAMESPACE, "host-sidecar")?,
         &observed,
         text.as_bytes(),
     )?;
+    cri(
+        &mut log(ORG, CONTAINER)?,
+        &observed,
+        b"namespace outside the list",
+    )?;
     cri(&mut log(UNLABELLED, CONTAINER)?, &observed, text.as_bytes())?;
-    events.push((
-        "unlabelled",
-        json!({"time":observed,"message":text,"severity":"info","audience":"platform"}),
-    ));
     for (group, event) in &mut events {
         if *group == "cross_org" {
             event["org"] = json!(ORG);
         }
         event["cluster"] = json!(CLUSTER);
-        event["namespace"] = json!(match *group {
-            "unlabelled" => UNLABELLED,
-            "other_org" => OTHER_NAMESPACE,
-            _ => NAMESPACE,
+        event["namespace"] = json!(if *group == "other_org" {
+            OTHER_NAMESPACE
+        } else {
+            NAMESPACE
         });
         event["pod"] = json!(POD);
         event["container"] = json!(CONTAINER);
@@ -544,6 +548,12 @@ async fn start_collector(
     for (namespace, labels) in [
         (NAMESPACE, labels(ORG)),
         (OTHER_NAMESPACE, labels("beta")),
+        (
+            ORG,
+            json!({
+                "wamn.dev/org-name":ORG, "wamn.dev/org":"true", "wamn.dev/org-workloads":"true"
+            }),
+        ),
         (UNLABELLED, json!({})),
     ] {
         fs::write(

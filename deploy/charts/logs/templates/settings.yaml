@@ -3,7 +3,7 @@
 {{- end -}}
 {{- $paths := list -}}
 {{- range $line := splitList "\n" (.Files.Get "files/sources" | trim) -}}
-{{- $paths = append $paths (printf "/var/log/containers/%s-*.log" $line) -}}
+{{- $paths = append $paths (printf "/var/log/containers/%s-*.log" (replace "_*--*_" "_*_" $line)) -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap

@@ -13,26 +13,22 @@ logs leaves the namespace, Secret and installed collector in place.
 
 ## Sources and access
 
-Each line in `files/sources` is the pod, namespace and container part of a
-kubelet filename. Helm adds the log directory and container ID glob. Tail
-expands the path into the tag before parsing the event. Lua checks the pod
-prefix, exact container and namespace from that tag against the same file.
-In the namespace position, `*` means the registry OrgId and `*--*` means
-`name::env_key` (`<org>--<env>`). Lua checks slug lengths, hyphens and
-reserved names after glob expansion. The collector has no matching entry.
+Each line in `files/sources` specifies a pod prefix, namespace and exact
+container name. Tail reads both wildcard namespace patterns as `*`. Lua
+checks the kubelet filename against the source and drops mismatches,
+including `host-sidecar` when Tail selects `host-*.log`.
 
-The collector drops containers without an exact source match, including
-`host-sidecar` when Tail selects `host-*.log`. The configured cluster and
-kubelet namespace, pod and container overwrite event fields of the same names.
+Literal namespaces must match exactly. For wildcard sources the Kubernetes
+filter reads namespace labels from the API after the collector removes
+event-supplied metadata. Both patterns require `wamn.dev/org-workloads=true`
+and a nonempty `wamn.dev/org-name`. An org source (`*`) also requires
+`wamn.dev/org=true`, and an environment source (`*--*`) requires
+`wamn.dev/env=true`. The collector drops records missing the required labels.
 
-The stock Kubernetes filter reads namespace labels from the API after
-the collector removes any event-supplied namespace metadata. Application
-records require `wamn.dev/org-workloads=true`, a matching `wamn.dev/org-name`
-and either `wamn.dev/org=true` on an org namespace or `wamn.dev/env=true`
-on an environment namespace. The namespace org overwrites a conflicting
-event org in both the record and the archive path. Missing or mismatched
-labels on application records, invalid events and unrecognized namespaces
-produce platform text with the observed CRI time.
+The org label supplies the application org in the record and archive path.
+Plain text, invalid events and application events from fixed sources become
+platform text with the observed CRI time. All retained records carry the
+configured cluster and the namespace, pod and container from the filename.
 
 The Docker test preloads Namespace API responses as `<namespace>.namespace_meta`
 files in the [Kubernetes filter cache](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/filter_kubernetes/kube_meta.c).
