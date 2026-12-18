@@ -1,9 +1,7 @@
-# Collector Parquet check
+# Collector check, 2026-12-17
 
-This report gives the result of the Parquet check in [audit 8.3 and 8.4](audit.md#83-collection-deployment-and-local-debugging) for bead `wamn-537z7.1`.
-The stock collector image cannot keep the event text in Parquet.
-Fluent Bit infers a column type from the values of each upload, and it stores some text as a timestamp.
-The S3 output has no setting that fixes the schema, so the check stops at step 3.
+This report gives the results of the collector check in [audit 8.3 and 8.4](../plan/audit.md#83-collection-deployment-and-local-debugging) for bead `wamn-537z7.1`.
+The stock collector image cannot keep the event text in Parquet, so the archive uses gzip JSON lines.
 
 ## Images
 
@@ -15,9 +13,12 @@ The S3 output has no setting that fixes the schema, so the check stops at step 3
 The S3 output offers `format parquet`. When the format is Parquet, `compression` sets the page codec.
 The output has no schema option. Its options are the ones that `fluent-bit -o s3 -h` lists in the pinned image.
 
-## Method
+## Parquet result
 
-The ignored test [`crates/log-event/tests/collector.rs`](../../crates/log-event/tests/collector.rs) is the reproducer.
+Fluent Bit infers a column type from the values of each upload, and it stores some text as a timestamp.
+The S3 output has no setting that fixes the schema.
+The ignored test `crates/log-event/tests/collector.rs` at commit `3db0ec39e` reproduces the change.
+Commit `3750850af` splits the timestamp-like values into one object each, and the table below comes from that version.
 It writes events from the `wamn-log-event` encoder to a file that Fluent Bit reads with Tail and the JSON parser.
 The S3 output writes each batch to RustFS as one Parquet object under `logs/`.
 The test waits for each object before it writes the next batch.
@@ -27,15 +28,13 @@ The test reads the schema of each file alone with `parquet_schema()`.
 It then reads all files with `read_parquet` and `union_by_name`, without folder columns or casts.
 It compares each decoded field with the original event.
 
-Run it with this command:
+Run it at that commit with this command:
 
 ```sh
 cargo test -p wamn-log-event --test collector -- --ignored --nocapture
 ```
 
-## Results
-
-Run `step2-r2` at `3db0ec39e` plus the reproducer change failed as expected.
+Run `step2-r2` of the `3750850af` version failed as expected.
 Its records are in `/var/tmp/wamn-records/collector-check/3db0ec39e/step2-r2/`.
 
 Text turned into another type. Each `C` object holds one value in `message` and `2026-12-17T10:00:00Z` in `request_body`.
@@ -61,8 +60,5 @@ The encoder leaves an absent value out of the line, so no file has a column that
 Every other value kept its text.
 This includes the event id, `time`, the 1 MiB `fields_json`, the `truncated` list and two escape-heavy bodies of 1 MiB each.
 
-## Decision
-
 Any application message, field or body can hold date-like text, so the archive cannot depend on the value of a field.
-The block that started this check forbids JSON lines, a custom image, a converter and a schema service.
-The owner decides the next step. Audit 8.4 names compressed JSON lines as the bounded alternative.
+The owner chose gzip JSON lines from the same stock collector.
