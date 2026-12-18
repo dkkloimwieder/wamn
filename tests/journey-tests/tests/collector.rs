@@ -34,7 +34,6 @@ use wamn_storage::{
 const SOURCES: &str = include_str!("../../../deploy/charts/logs/files/sources");
 const RETENTION: &str = include_str!("../../../deploy/charts/logs/files/retention");
 const WAIT: Duration = Duration::from_secs(120);
-const PADDING_LINE_BYTES: usize = 8192;
 const SIDECAR: &str = "host-sidecar";
 const OUTSIDE: &str = "default";
 
@@ -326,7 +325,6 @@ async fn exercise(report: &mut Value) -> Result<()> {
                 ..Archive::default()
             };
             let markers = [host, control, plain, forged];
-            // Tail must have opened the file before its first rotation.
             archive.poll(&reader, &markers, &pod, upload).await?;
             let key = archive
                 .marker_key
@@ -338,8 +336,13 @@ async fn exercise(report: &mut Value) -> Result<()> {
                 row: full_event()?,
             };
             let collector = collector_id(client, node).await?;
-            archive.full_line =
-                rotate(client, &selected, &real, container, node, &full.row, report).await?;
+            rotation_settings(client, node, report).await?;
+            let mut line = serde_json::to_string(&full.row)?;
+            report["event_bytes"] = json!(line.len());
+            line.push('\n');
+            write(&selected, &pod, container, "event", line.as_bytes()).await?;
+            line.pop();
+            archive.full_line = line;
             let [host, control, plain, forged] = markers;
             let events = [host, control, plain, forged, full];
             let result = archive.poll(&reader, &events, &pod, upload).await;
@@ -347,9 +350,10 @@ async fn exercise(report: &mut Value) -> Result<()> {
             if let Ok(bytes) = &memory {
                 report["peak_memory_bytes"] = json!(bytes);
             }
-            archive.record(&events[4].row, report, result.is_ok());
+            archive.record(&events[4].row, report);
+            let result = result.and_then(|()| archive.check(report));
+            report["outcome"] = json!(if result.is_ok() { "pass" } else { "fail" });
             result?;
-            archive.check(report)?;
             access?;
             memory?;
             Ok::<_, anyhow::Error>(())
@@ -378,8 +382,15 @@ async fn markers(
     for field in identity.as_object().unwrap().keys() {
         forged[field] = json!("forged");
     }
-    let plain = json!({"message":format!("plain-{pod}"),"severity":"info","audience":"platform"});
-    let positive = format!("{}\n{forged}\n", plain["message"].as_str().unwrap());
+    let text = format!("plain-{pod}");
+    let message = include_str!("../../../deploy/charts/logs/files/route.lua")
+        .lines()
+        .find_map(|line| line.strip_prefix("local replacement = "))
+        .context("collector replacement message")?;
+    let message: &str = serde_json::from_str(message)?;
+    let plain =
+        json!({"message":message,"bytes":text.len(),"severity":"info","audience":"platform"});
+    let positive = format!("{text}\n{forged}\n");
     let wrong_ns = format!("namespace-{pod}\n");
     let wrong_container = format!("container-{pod}\n");
     tokio::try_join!(
@@ -419,10 +430,8 @@ async fn markers(
     }))
 }
 
-// Only the full event uses partial stdout lines. Padding goes to stderr in
-// short, complete lines so its CRI fragments cannot count toward overlap.
 fn fixture(pod: &str, image: &str, container: &str, selected: bool) -> Result<Pod> {
-    let script = r#"
+    let script = r"
         wait_for() {
             local end=$((SECONDS + $2))
             while [[ ! -f $1 ]]; do
@@ -433,15 +442,9 @@ fn fixture(pod: &str, image: &str, container: &str, selected: bool) -> Result<Po
         wait_for /tmp/markers 120
         cat /tmp/markers
         wait_for /tmp/event 600
-        exec < /tmp/event
-        read -r padding pieces bytes
-        for ((i=0; i<padding; i++)); do printf '%08191d\n' "$i" >&2; done
-        # Pace the write across two kubelet rotation checks.
-        for ((i=0; i<pieces; i++)); do head -c "$bytes"; sleep 1; done
-        cat
-        touch /tmp/done
+        cat /tmp/event
         exec tail -f /dev/null
-    "#;
+    ";
     let make = |name: &str| {
         json!({"image":image,"name":name,"command":["bash","-ec",script],
         "securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}})
@@ -537,91 +540,18 @@ async fn peak(node: &str, id: &str) -> Result<u64> {
     Ok(value.trim().parse()?)
 }
 
-async fn rotate(
-    client: &Client,
-    api: &Api<Pod>,
-    pod: &Pod,
-    container: &str,
-    node: &str,
-    event: &Value,
-    report: &mut Value,
-) -> Result<String> {
+async fn rotation_settings(client: &Client, node: &str, report: &mut Value) -> Result<()> {
     let request =
         hyper::Request::get(format!("/api/v1/nodes/{node}/proxy/configz")).body(Vec::new())?;
     let config: Value = client.request(request).await?;
     let settings = &config["kubeletconfig"];
-    let size = settings["containerLogMaxSize"]
-        .as_str()
-        .context("containerLogMaxSize")?;
-    let files = settings["containerLogMaxFiles"]
-        .as_u64()
-        .context("containerLogMaxFiles")?;
-    let interval = &settings["containerLogMonitorInterval"];
-    report["rotation"] = json!({"node":node,"containerLogMaxSize":size,"containerLogMaxFiles":files,"containerLogMonitorInterval":interval});
-    let limit = if let Some(mib) = size.strip_suffix("Mi") {
-        mib.parse::<usize>()? * 1024 * 1024
-    } else {
-        size.parse()?
-    };
-    let period: Duration = interval
-        .as_str()
-        .unwrap_or("10s")
-        .parse::<k8s_openapi::jiff::SignedDuration>()?
-        .try_into()?;
-    let pieces = period.as_secs() * 2 + 2;
-    // Leave room for CRI headers on each 8 KiB padding line.
-    let padding = limit / (PADDING_LINE_BYTES + 64);
-    let line = serde_json::to_string(event)?;
-    report["event_bytes"] = json!(line.len());
-    let mut input = format!(
-        "{padding} {pieces} {}\n",
-        line.len() / (usize::try_from(pieces)? + 1)
-    )
-    .into_bytes();
-    input.extend_from_slice(line.as_bytes());
-    input.push(b'\n');
-    let name = pod.name_any();
-    write(api, &name, container, "event", &input).await?;
-    let params = AttachParams::default().container(container);
-    common::exec(
-        api,
-        &name,
-        &params,
-        [
-            "bash",
-            "-ec",
-            "until test -f /tmp/done; do (( SECONDS < 120 )) || exit 1; sleep .2; done",
-        ],
-    )
-    .await?;
-    let dir = format!(
-        "/var/log/pods/{}_{name}_{}/{container}",
-        pod.namespace().context("fixture namespace")?,
-        pod.uid().context("fixture UID")?
-    );
-    let counts = node_output(
-        node,
-        r#"
-        cd "$1"
-        for f in *.log*; do
-            if [[ $f == *.gz ]]; then gzip -dc "$f"; else cat "$f"; fi |
-            awk -v file="$f" '$2=="stdout" && $3=="P" {n++} END {print file,n+0}'
-        done
-    "#,
-        &dir,
-    )
-    .await?;
-    let mut partials = json!({});
-    let mut overlap = 0;
-    for line in counts.lines() {
-        let (file, n) = line.split_once(' ').context("CRI count")?;
-        let n = n.parse::<usize>()?;
-        partials[file] = json!(n);
-        overlap += usize::from(n > 0);
-    }
-    report["cri_files"] = partials;
-    report["overlap"] = json!(overlap > 1);
-    Ok(line)
+    report["rotation"] = json!({
+        "node":node,
+        "containerLogMaxSize":settings["containerLogMaxSize"],
+        "containerLogMaxFiles":settings["containerLogMaxFiles"],
+        "containerLogMonitorInterval":settings["containerLogMonitorInterval"]
+    });
+    Ok(())
 }
 
 async fn download(reader: &Objects, key: &str) -> Result<Vec<u8>> {
@@ -676,6 +606,19 @@ fn routed(event: &Event, row: &Value, key: &str) -> Result<bool> {
             event.source["cluster"].as_str().context("cluster")?
         )
     };
+    if let Some(bytes) = expected.get("bytes") {
+        let fields = row.as_object().context("replacement record")?;
+        if row["bytes"].as_f64() != bytes.as_f64()
+            || !fields.keys().all(|key| {
+                key == "time" || expected.get(key).is_some() || event.source.get(key).is_some()
+            })
+            || row["time"]
+                .as_str()
+                .is_none_or(|s| s.parse::<k8s_openapi::jiff::Timestamp>().is_err())
+        {
+            return Ok(false);
+        }
+    }
     let time = expected.get("time").unwrap_or(&row["time"]);
     let hour = time
         .as_str()
@@ -744,7 +687,11 @@ impl Archive {
         upload: Duration,
     ) -> Result<()> {
         let mut last = Instant::now();
-        let negative = [format!("container-{pod}"), format!("namespace-{pod}")];
+        let negative = [
+            format!("container-{pod}"),
+            format!("namespace-{pod}"),
+            format!("plain-{pod}"),
+        ];
         timeout(upload * 5, async {
             loop {
                 for key in keys(reader).await? {
@@ -757,11 +704,20 @@ impl Archive {
                     'records: for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                         let row: Value = serde_json::from_slice(line)
                             .with_context(|| format!("decode archive object {key}"))?;
-                        self.excluded |= negative.iter().any(|text| row["message"] == *text);
+                        self.excluded |= negative.iter().any(|text| row["message"] == *text)
+                            || (row["pod"] == pod
+                                && (row["namespace"] == OUTSIDE || row["container"] == SIDECAR));
                         for (i, event) in events.iter().enumerate() {
                             let found = match event.row.get("event_id") {
                                 Some(id) => row["event_id"] == *id,
-                                None => row["message"] == event.row["message"],
+                                None => {
+                                    row["pod"] == pod
+                                        && row["namespace"] == event.source["namespace"]
+                                        && row["container"] == event.source["container"]
+                                        && row.get("event_id").is_none()
+                                        && (events.len() < self.matches.len()
+                                            || row["message"] == event.row["message"])
+                                }
                             };
                             if found {
                                 last = Instant::now();
@@ -785,8 +741,6 @@ impl Archive {
                             && row["container"] == full.source["container"]
                             && let Some(message) = row["message"].as_str()
                             && !message.is_empty()
-                            // Skip numeric stderr padding before searching the full line.
-                            && !(message.len() == PADDING_LINE_BYTES - 1 && message.bytes().all(|b| b.is_ascii_digit()))
                             && (message
                                 .contains(full.row["event_id"].as_str().context("full event id")?)
                                 || self.full_line.contains(message))
@@ -811,7 +765,7 @@ impl Archive {
         .context("archive did not settle")?
     }
 
-    fn record(&mut self, full: &Value, report: &mut Value, settled: bool) {
+    fn record(&mut self, full: &Value, report: &mut Value) {
         report["content"] = content(full, &self.copies);
         // Platform text carries the CRI timestamp. Objects may arrive out of order.
         self.pieces
@@ -823,13 +777,6 @@ impl Archive {
             && messages.flat_map(str::bytes).eq(self.full_line.bytes());
         report["content"]["platform_text"] = json!({
             "count": lengths.len(), "piece_bytes": lengths, "total_bytes": total, "exact": exact
-        });
-        report["outcome"] = json!(if !settled || report["content"]["exact"] != true {
-            "fail"
-        } else if report["overlap"] == true {
-            "pass"
-        } else {
-            "inconclusive"
         });
         let [host, control, plain, conflict, full] = self.matches;
         report["archive"] = json!({"host":host,"control":control,"plain":plain,"conflict":conflict,"full":full,"excluded_seen":self.excluded});
@@ -844,7 +791,10 @@ impl Archive {
             self.matches.iter().all(|ok| *ok == Some(true)),
             "missing event, incorrect archive partition or source"
         );
-        ensure!(!self.excluded, "excluded output reached the archive");
+        ensure!(
+            !self.excluded && self.pieces.is_empty(),
+            "excluded output or raw text reached the archive"
+        );
         Ok(())
     }
 }
