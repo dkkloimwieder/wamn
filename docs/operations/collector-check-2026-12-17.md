@@ -237,6 +237,36 @@ The peak memory of the collector container was 66396160 bytes, read from the cgr
 
 The same run passed `smoke` with 5 tests, which inspects the `wamn-logs` release that `wamn platform deploy` now installs. It also passed `app_routes_kind` with 6 tests. The ingress upgrade order from `deployment.md` was not tried, because no old release was at hand.
 
+## Rotation
+
+The Docker test `collector_preserves_rotated_event` in `crates/log-event/tests/collector/rotation.rs` reproduces the kind result without a cluster. It uses the pinned collector image and the chart settings files without change. It writes the full-size event of 14778526 bytes as partial CRI lines of 16 KiB and one final line. It rotates the way the kubelet does: the test renames `0.log`, the writer goes on in a new `0.log`, and the test compresses the older rotated file at the next rotation. Each rotation happens inside the one event. The test requires the whole event exactly once, so it fails now. The finding is open under `wamn-537z7.6`.
+
+| Rotations | Whole event | Pieces as platform text | Piece bytes | Pieces join to the event | Collector warnings and errors |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1 copy | 0 | none | not applicable | none |
+| 1 | 0 copies | 2 | 655360, 14123166 | yes | none |
+| 2 | 0 copies | 3 | 655360, 12861440, 1261726 | yes | none |
+
+No content was lost in the local cases, but the event did not arrive as one record. Each piece arrived as a separate platform text record with the source identity. The pieces of an application event go to the platform prefix in the same way. The collector logged no warning or error for the split. The first piece was 40 partial lines of 16 KiB, the same count as in the compressed file on kind.
+
+Fluent Bit 5.1.5 Tail keeps one multiline stream for each file inode. When Tail stops reading a rotated file, it flushes the pending group of that stream. The new `0.log` starts a new stream, so the rest of the event becomes a second group.
+
+The options below keep the body limits and use stock parts only. The test tried each option against a copy of the settings, with simulated CRI files.
+
+| Option | Tried | Result | Cost |
+| --- | --- | --- | --- |
+| Kubelet `containerLogMaxSize` 32Mi instead of 10Mi | yes | Passed when the file was empty at the start of the event. Split when the file was nearly full. | Up to 160 MiB of disk for each container with five files. GKE Standard allows 10 to 500 MiB. It only makes a split less likely. |
+| Tail `Rotate_Wait 30` | yes | 3 pieces | Tail keeps rotated files open longer. |
+| Tail `Refresh_Interval 1`, and the polling watcher | yes | 3 pieces. The polling watcher logged ENOENT. | More file system work. |
+| Tail `Multiline_Flush 60` | yes | 3 pieces | None. This older setting does not control the CRI parser. |
+| CRI parser flush timeout 60s | yes | A slow event without rotation passed. Rotation still split the event. | Incomplete groups stay in memory longer. |
+| `multiline_buffer_limit` 32 MiB | yes | 3 pieces | More possible memory use. |
+| One CRI line for each event: containerd `max_container_log_line_size` -1 | yes | With Tail `Buffer_Max_Size` 64K, Tail skipped the line. With 20M, the event arrived whole once. | Memory in containerd and Tail for each long line. GKE has no documented setting for the containerd line size. |
+| Tail also reads rotated and compressed files | yes | 3 pieces that join exactly | Decompression, more reads, and a risk of duplicate records. |
+| Multiline filter with buffering, CRI parser, flush 60s | yes | All three slow-write cases arrived whole once. With the default flush of 2s, two rotations gave 12 pieces. | More memory, and incomplete records wait up to the flush time. The filter flushes a group at the timeout, so a slower writer can still split an event. |
+
+The multiline filter groups records by input and tag, not by file, so a rotation does not end a group. It is the strongest option inside the collector, but its flush timeout means that it does not guarantee a whole event. No option is built in this branch.
+
 ## Left for GCS
 
 - The native GCS output with the workload-identity service account, and the same key layout without the leading slash.
