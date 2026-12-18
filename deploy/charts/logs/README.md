@@ -26,9 +26,24 @@ and a nonempty `wamn.dev/org-name`. An org source (`*`) also requires
 `wamn.dev/env=true`. The collector drops records missing the required labels.
 
 The org label supplies the application org in the record and archive path.
-Plain text, invalid events and application events from fixed sources become
-platform text with the observed CRI time. All retained records carry the
+Plain text, invalid events and application events from sources in platform
+namespaces (fixed sources) become platform text with the observed CRI time.
+A record from an org or environment namespace that is not a valid event is
+never archived with its content. The collector archives a replacement record
+instead: the fixed message in `files/route.lua`, time, cluster, namespace,
+pod, container, the byte count of the original text, severity `info` and
+audience `platform`. Panic text and other raw text from org and environment
+namespaces is only in the container log files. All retained records carry the
 configured cluster and the namespace, pod and container from the filename.
+
+## Limits
+
+The collector does not promise a whole event when a kubelet log rotation
+happens inside it. Tail keeps one CRI reassembly stream for each file, so a
+rotation ends the pending group. An event split this way is lost to the
+archive. From an org or environment namespace, each piece becomes a
+replacement record. From a platform namespace, each piece becomes platform
+text. Diagnostics are best effort.
 
 The Docker test preloads Namespace API responses as `<namespace>.namespace_meta`
 files in the [Kubernetes filter cache](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/filter_kubernetes/kube_meta.c).

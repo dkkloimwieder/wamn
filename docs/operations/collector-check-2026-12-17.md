@@ -267,6 +267,12 @@ The options below keep the body limits and use stock parts only. The test tried 
 
 The multiline filter groups records by input and tag, not by file, so a rotation does not end a group. It is the strongest option inside the collector, but its flush timeout means that it does not guarantee a whole event. No option is built in this branch.
 
+### Decision
+
+The owner decided on 2026-12-18 to accept the limit. The collector does not promise a whole event when a log rotation happens inside it. An event split this way is lost to the archive, and diagnostics are best effort. The multiline filter is not used, and the body limits stay.
+
+A record from an org or environment namespace that is not a valid event is never archived with its content. The collector archives a replacement record in its place, with the fixed message in `files/route.lua`, time, cluster, namespace, pod, container, the byte count of the original text and severity `info`. So the pieces of a split event from an org or environment namespace become replacement records, and no content of the event reaches any prefix. Sources in platform namespaces keep the plain text fallback, so their pieces stay platform text. Panic text and other raw text from org and environment namespaces is only in the container log files. The Tail offset database and its WAL have no byte bound.
+
 ## Left for GCS
 
 - The native GCS output with the workload-identity service account, and the same key layout without the leading slash.
