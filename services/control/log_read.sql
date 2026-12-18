@@ -11,7 +11,8 @@ SET VARIABLE p = (
     SELECT params FROM read_json('./params.json', auto_detect=false, columns={
         'org':'VARCHAR', 'env':'VARCHAR', 'project':'VARCHAR', 'app':'VARCHAR',
         'start':'TIMESTAMPTZ', 'end':'TIMESTAMPTZ', 'now':'TIMESTAMPTZ',
-        'severities':'VARCHAR[]', 'retention':'MAP(VARCHAR, INTEGER)',
+        'severities':'VARCHAR[]', 'all_severities':'VARCHAR[]',
+        'retention':'MAP(VARCHAR, INTEGER)',
         'connection_id':'VARCHAR', 'run':'VARCHAR', 'trace_id':'VARCHAR',
         'row_limit':'UINTEGER', 'memory':'VARCHAR', 'threads':'UINTEGER', 'spill':'VARCHAR'
     }) AS params
@@ -26,7 +27,7 @@ WITH events AS (
     FROM read_json('data/*.jsonl.gz', format='newline_delimited', compression='gzip',
         auto_detect=false, ignore_errors=false, maximum_object_size=20971520,
         columns={
-            'bytes':'INTEGER', 'schema_version':'INTEGER', 'truncated':'VARCHAR[]',
+            'schema_version':'INTEGER', 'truncated':'VARCHAR[]',
             'cluster':'VARCHAR', 'namespace':'VARCHAR', 'pod':'VARCHAR', 'container':'VARCHAR',
             'event_id':'VARCHAR', 'time':'VARCHAR', 'service':'VARCHAR', 'severity':'VARCHAR',
             'message':'VARCHAR', 'origin':'VARCHAR', 'audience':'VARCHAR', 'org':'VARCHAR',
@@ -39,7 +40,13 @@ WITH events AS (
 SELECT * EXCLUDE (event_time)
 FROM events
 WHERE CASE
-    WHEN time IS NULL OR severity IS NULL OR audience IS NULL THEN error('Invalid log event')
+    WHEN schema_version IS DISTINCT FROM 1
+      OR list_contains(getvariable('p').all_severities, severity) IS NOT TRUE
+      OR audience IS NULL OR audience NOT IN ('application', 'platform')
+      OR event_id IS NULL OR event_time IS NULL OR service IS NULL
+      OR origin IS NULL OR message IS NULL
+      OR (audience = 'application' AND (org IS NULL OR env IS NULL OR project IS NULL OR app IS NULL))
+    THEN error('Invalid log event')
     WHEN audience = 'application' THEN
       org = getvariable('p').org AND env = getvariable('p').env
       AND project = getvariable('p').project AND app = getvariable('p').app
@@ -51,6 +58,6 @@ WHERE CASE
       AND (getvariable('p').trace_id IS NULL OR trace_id = getvariable('p').trace_id)
     ELSE false
   END
-QUALIFY event_id IS NULL OR row_number() OVER (PARTITION BY event_id ORDER BY event_time DESC) = 1
-ORDER BY event_time DESC
+QUALIFY row_number() OVER (PARTITION BY event_id ORDER BY event_time DESC) = 1
+ORDER BY event_time DESC, event_id
 LIMIT (getvariable('p').row_limit);

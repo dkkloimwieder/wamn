@@ -83,6 +83,7 @@ impl Query<'_> {
             "start": self.start, "end": self.end, "now": self.now,
             "connection_id": self.connection_id, "run": self.run, "trace_id": self.trace_id,
             "retention": retention, "severities": severities,
+            "all_severities": Severity::ALL.map(Severity::as_str),
             "row_limit": self.row_limit.min(settings.max_rows),
             "memory": format!("{}MiB", settings.memory_mib),
             "threads": settings.threads, "spill": format!("{}MiB", settings.spill_mib),
@@ -95,6 +96,7 @@ pub enum Refusal {
     Busy,
     Deadline,
     UnreadableObject,
+    ResourceLimit,
     ChildFailure,
 }
 
@@ -127,7 +129,7 @@ impl std::fmt::Debug for Outcome {
 
 #[derive(Debug)]
 pub struct Reader {
-    settings: Settings,
+    pub settings: Settings,
     permit: Arc<Semaphore>,
 }
 
@@ -237,7 +239,9 @@ impl Request {
 
 #[derive(Deserialize)]
 #[serde(tag = "exception_type")]
-enum ObjectError {
+enum DuckDbError {
+    #[serde(rename = "Out of Memory")]
+    OutOfMemory,
     #[serde(rename = "Invalid Input")]
     InvalidInput,
     Conversion,
@@ -269,10 +273,10 @@ async fn output(child: &mut Child, limit: usize) -> io::Result<Outcome> {
         }
     )?;
     if !child.wait().await?.success() && size <= limit {
-        let reason = if serde_json::from_slice::<ObjectError>(&error).is_ok() {
-            Refusal::UnreadableObject
-        } else {
-            Refusal::ChildFailure
+        let reason = match serde_json::from_slice::<DuckDbError>(&error) {
+            Ok(DuckDbError::OutOfMemory) => Refusal::ResourceLimit,
+            Ok(_) => Refusal::UnreadableObject,
+            Err(_) => Refusal::ChildFailure,
         };
         return Ok(Outcome::Refused(reason));
     }
