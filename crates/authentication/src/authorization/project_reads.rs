@@ -49,7 +49,7 @@ fn principal_grants_from_rows(
 }
 
 /// Read the current user, roles and permissions without choosing the transaction identity.
-async fn principal_grants(
+pub async fn principal_grants(
     connection: &mut sqlx::PgConnection,
     user_id: &wamn_identity_protocol::PrincipalId,
 ) -> Result<PrincipalGrants, sqlx::Error> {

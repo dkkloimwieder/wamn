@@ -143,6 +143,25 @@ async fn permission_grants_and_revokes_store_rows() {
     })
     .unwrap_err();
 
+    let (_, logs) = wamn_routes::HostRouteSet::Control
+        .attachments()
+        .find(|(_, route)| route.route.operation == wamn_routes::HostOperation::LogRead)
+        .expect("log.read control route");
+    for grant in [true, false] {
+        change!(client, |tx| mutate_grant(
+            &mut tx,
+            &project_env_key,
+            GrantAuthority::Provisioning,
+            GrantChange::Permission {
+                role: "clerk",
+                reference: &logs.reference,
+                grant,
+            },
+        ))
+        .unwrap();
+        assert_eq!(rows(&mut client).await.contains(&logs.reference), grant);
+    }
+
     // A reference the release does not serve is stored.
     let dormant = change!(client, |tx| {
         wamn_authentication::administration::mutate_grant(

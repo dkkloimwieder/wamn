@@ -5,6 +5,7 @@ use std::{path::Path, time::Instant};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use wamn_app::native_routes::{DeliveryError, Refusal, parse_route};
+use wamn_authentication::authorization::{held_grants, principal_grants};
 use wamn_identity_protocol::PrincipalId;
 use wamn_log_event::{LogContext, Severity, emit};
 use wamn_routes::{
@@ -50,7 +51,126 @@ fn query(input: &LogReadRequest, max_rows: u32) -> Result<Query<'_>, Refusal> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AccessRefusal {
+    UnknownProject,
+    UnknownEnv,
+    NoLogin,
+    InactiveUser,
+    NoGrant,
+}
+
+async fn project_log_access(
+    client: &mut sqlx::PgConnection,
+    caller: &PrincipalId,
+    attachment: &HostAttachment,
+) -> Result<Option<AccessRefusal>, Refusal> {
+    let mut transaction =
+        wamn_identity::identity::transaction::read_connection(client, caller)
+            .await
+            .map_err(anyhow::Error::from)?;
+    let grants = principal_grants(&mut transaction, caller)
+        .await
+        .map_err(anyhow::Error::from)?;
+    transaction.commit().await.map_err(anyhow::Error::from)?;
+    if grants.present && !grants.active {
+        return Ok(Some(AccessRefusal::InactiveUser));
+    }
+    let held = held_grants(&grants);
+    let allowed =
+        wamn_app::ingress::permits(held.admin, attachment.operation.as_str(), |reference| {
+            held.references.contains(reference)
+        });
+    Ok((!allowed).then_some(AccessRefusal::NoGrant))
+}
+
 impl ControlRoutes<'_> {
+    fn log_event(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        input: &LogReadRequest,
+        started: Instant,
+        files: usize,
+        mut fields: serde_json::Map<String, Value>,
+    ) {
+        fields.insert("caller".into(), json!(caller));
+        fields.insert("files".into(), json!(files));
+        fields.insert("duration_ms".into(), json!(started.elapsed().as_millis()));
+        emit(
+            Severity::Info,
+            &LogContext {
+                org: Some(self.org.as_str()),
+                project: Some(input.project.as_str()),
+                env: Some(input.env.as_str()),
+                app: Some(input.app.as_str()),
+                operation: Some(attachment.route.operation.name()),
+                ..Default::default()
+            },
+            "log.read",
+            &fields,
+        );
+    }
+
+    pub(super) async fn admits_logs(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        payload: &Value,
+    ) -> Result<bool, Refusal> {
+        let started = Instant::now();
+        let input = parse_route(&routes::LOG_READ, payload)?;
+        let mut control = self.read_transaction(caller).await?;
+        if self
+            .admits(&mut control, caller, Some(&input.project))
+            .await?
+        {
+            control.commit().await.map_err(anyhow::Error::from)?;
+            return Ok(true);
+        }
+        let known_env = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM registry.project_env
+                WHERE org=p.org AND project=p.id AND env=$3)
+             FROM registry.project p JOIN registry.org o ON o.id=p.org
+             WHERE p.org=$1 AND p.id=$2 AND p.active AND o.active",
+        )
+        .bind(self.org.as_str())
+        .bind(input.project.as_str())
+        .bind(input.env.as_str())
+        .fetch_optional(&mut *control)
+        .await
+        .map_err(anyhow::Error::from)?;
+        control.commit().await.map_err(anyhow::Error::from)?;
+        let refusal = match known_env {
+            None => Some(AccessRefusal::UnknownProject),
+            Some(false) => Some(AccessRefusal::UnknownEnv),
+            Some(true) => self.log_grant(attachment, caller, &input).await?,
+        };
+        let Some(reason) = refusal else {
+            return Ok(true);
+        };
+        let mut fields = serde_json::Map::new();
+        fields.insert("outcome".into(), json!("refused"));
+        fields.insert("refusal".into(), json!(reason));
+        fields.insert("rows".into(), json!(0));
+        self.log_event(attachment, caller, &input, started, 0, fields);
+        Ok(false)
+    }
+
+    async fn log_grant(
+        &self,
+        attachment: &HostAttachment,
+        caller: &PrincipalId,
+        input: &LogReadRequest,
+    ) -> Result<Option<AccessRefusal>, Refusal> {
+        let Ok(login) = self.login(&input.project, &input.env).await else {
+            return Ok(Some(AccessRefusal::NoLogin));
+        };
+        let mut client = wamn_postgres::connect(login).await?;
+        project_log_access(&mut client, caller, attachment).await
+    }
+
     pub(super) async fn read_logs(
         &self,
         attachment: &HostAttachment,
@@ -96,23 +216,8 @@ impl ControlRoutes<'_> {
                 &mut files,
             )
             .await;
-        let mut fields = outcome_fields(&outcome);
-        fields.insert("caller".into(), json!(caller));
-        fields.insert("files".into(), json!(files));
-        fields.insert("duration_ms".into(), json!(started.elapsed().as_millis()));
-        emit(
-            Severity::Info,
-            &LogContext {
-                org: Some(self.org.as_str()),
-                project: Some(query.project),
-                env: Some(query.env),
-                app: Some(query.app),
-                operation: Some(attachment.route.operation.name()),
-                ..Default::default()
-            },
-            "log.read",
-            &fields,
-        );
+        let fields = outcome_fields(&outcome);
+        self.log_event(attachment, caller, &input, started, files, fields);
         let result = match outcome {
             Outcome::Rows(rows) => LogReadResult {
                 rows,
@@ -180,6 +285,101 @@ mod tests {
     use super::*;
     use crate::log_read::Settings;
     use wamn_routes::host_wire::{CLI_RESPONSE_BYTES, outcome_element};
+
+    #[tokio::test]
+    #[ignore = "requires: docker, bin:helm"]
+    async fn log_read_uses_current_grants_in_the_requested_environment() -> anyhow::Result<()> {
+        use wamn_authentication::administration::{GrantAuthority, GrantChange, mutate_grant};
+        use wamn_postgres::provisioning_transaction::provisioning_transaction;
+        use wamn_routes::{HostOperation, HostRouteSet};
+        use wamn_test_infrastructure::database;
+
+        let (_, logs) = HostRouteSet::Control
+            .attachments()
+            .find(|(_, route)| route.route.operation == HostOperation::LogRead)
+            .expect("log.read control route");
+        let key = "acme--dev--alpha".parse()?;
+        let user = uuid::Uuid::now_v7();
+        let caller = PrincipalId::from(user);
+        let dev = database::project().await?;
+        let prod = database::project().await?;
+        let beta = database::project().await?;
+        for project in [&dev, &prod, &beta] {
+            let mut client = project.admin().await?;
+            let mut seed = provisioning_transaction(&mut client).await?;
+            sqlx::query(
+                r#"INSERT INTO platform."user" (id, issuer, sub, type, email)
+                VALUES ($1, 'https://reader.invalid', 'reader', 'user', 'reader@example.invalid')"#,
+            )
+            .bind(user)
+            .execute(&mut *seed)
+            .await?;
+            sqlx::raw_sql(
+                "INSERT INTO platform.role (name) VALUES ('reader'), ('admin');
+                INSERT INTO platform.user_role (user_id, role_name)
+                SELECT id, 'reader' FROM platform.\"user\" WHERE email='reader@example.invalid';",
+            )
+            .execute(&mut *seed)
+            .await?;
+            seed.commit().await?;
+        }
+        let check = async |project: &database::Project, expected| -> anyhow::Result<()> {
+            let login = project.login_url(wamn_role::PLATFORM_LOGIN)?;
+            let mut client = wamn_postgres::connect(login.as_str()).await?;
+            let access = project_log_access(&mut client, &caller, logs).await.unwrap();
+            assert_eq!(access, expected);
+            Ok(())
+        };
+        let mut client = dev.admin().await?;
+        let permission = async |client: &mut sqlx::PgConnection, grant| -> anyhow::Result<()> {
+            let mut tx = provisioning_transaction(client).await?;
+            mutate_grant(
+                &mut tx,
+                &key,
+                GrantAuthority::Provisioning,
+                GrantChange::Permission {
+                    role: "reader",
+                    reference: &logs.reference,
+                    grant,
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        };
+        check(&dev, Some(AccessRefusal::NoGrant)).await?;
+        permission(&mut client, true).await?;
+        check(&dev, None).await?;
+        check(&prod, Some(AccessRefusal::NoGrant)).await?;
+        check(&beta, Some(AccessRefusal::NoGrant)).await?;
+        for (role_active, user_active, expected) in [
+            (false, true, Some(AccessRefusal::NoGrant)),
+            (true, false, Some(AccessRefusal::InactiveUser)),
+            (true, true, None),
+        ] {
+            let mut tx = provisioning_transaction(&mut client).await?;
+            sqlx::query("UPDATE platform.role SET active=$1 WHERE name='reader'")
+                .bind(role_active)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(r#"UPDATE platform."user" SET active=$1 WHERE id=$2"#)
+                .bind(user_active)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            check(&dev, expected).await?;
+        }
+        permission(&mut client, false).await?;
+        check(&dev, Some(AccessRefusal::NoGrant)).await?;
+        let mut tx = provisioning_transaction(&mut client).await?;
+        sqlx::query("INSERT INTO platform.user_role (user_id, role_name) VALUES ($1, 'admin')")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        check(&dev, None).await
+    }
 
     #[test]
     fn log_event_reports_the_reason_without_row_content() {

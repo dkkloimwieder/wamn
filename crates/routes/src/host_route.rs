@@ -506,7 +506,7 @@ host_routes! {
         Control, "connection.list", Get, "GET", ProjectAdmin,
         INTEGRATION_REFUSALS;
     LogRead(LOG_READ, LogReadRequest, LogReadResult):
-        Control, "log.read", Get, "GET", ProjectAdmin,
+        Control, "log.read", Get, "GET", Granted,
         &[
             TransactionInvariant("invalid_input", None),
             TransactionInvariant("not_found", None),
@@ -836,11 +836,14 @@ impl HostAttachment {
         self.route.method
     }
 
-    /// The operation an `admin`-only or a granted route requires. A member
-    /// route requires none.
+    /// Ingress checks application operations. Control authorizes its own
+    /// routes after reading the request scope.
     pub fn registered_operation(
         &self,
     ) -> Option<&wamn_package::registered_operation::RegisteredOperation> {
+        if self.route.operation.set() == HostRouteSet::Control {
+            return None;
+        }
         matches!(
             self.route.authority,
             HostRouteAuthority::Admin | HostRouteAuthority::Granted
@@ -1028,12 +1031,14 @@ mod tests {
     use crate::host_operations::NUMBER_SEQUENCE_SET;
 
     #[test]
-    fn log_read_requires_project_admin() {
+    fn log_read_is_granted_in_the_requested_environment() {
         let (_, route) = HostRouteSet::Control
             .attachments()
             .find(|(_, item)| item.route.operation == HostOperation::LogRead)
             .expect("log.read is a control route");
-        assert_eq!(route.route.authority, HostRouteAuthority::ProjectAdmin);
+        assert_eq!(route.route.authority, HostRouteAuthority::Granted);
+        assert!(is_granted_host_route_operation(&route.reference));
+        assert!(route.registered_operation().is_none());
     }
 
     #[test]

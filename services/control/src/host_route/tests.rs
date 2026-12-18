@@ -197,11 +197,17 @@ async fn literal_control_http_wire() -> anyhow::Result<()> {
         assert_eq!(body[0]["error"]["code"], "not_found");
         assert_eq!(body[0]["error"]["detail"]["field"], "log_store");
     }
-    logs["project"] = json!("beta");
-    let line = log_request(&logs);
-    for actor in [1, 2] {
-        let (status, _) = request(address, &tokens[actor], &line, "").await?;
+    for (actor, project, env) in [
+        (1, "alpha", "missing"),
+        (1, "missing", "paused"),
+        (1, "beta", "paused"),
+        (2, "beta", "paused"),
+    ] {
+        logs["project"] = json!(project);
+        logs["env"] = json!(env);
+        let (status, body) = request(address, &tokens[actor], &log_request(&logs), "").await?;
         assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], "permission-denied");
     }
     for (actor, line) in [
         (0, "GET /wamn_control/env/document?env=%22BAD%20NAME%22"),
