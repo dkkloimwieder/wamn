@@ -1,9 +1,9 @@
 //! Install the local kind platform for journey tests and record their inputs.
 
 use crate::journey_support::{
-    NATS, OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PortForward, SYSTEM_CLUSTER,
-    SYSTEM_DATABASE, nats_replicas, nats_replicas_ready, nats_stateful_sets, secret_key,
-    system_primary_pod,
+    NATS, OBSERVER_ROLE_SQL, OUTPUTS, Outputs, PLATFORM, PLATFORM_RELEASE_NAMESPACES, PortForward,
+    SYSTEM_CLUSTER, SYSTEM_DATABASE, nats_replicas, nats_replicas_ready, nats_stateful_sets,
+    secret_key, system_primary_pod,
 };
 use crate::kind::REGISTRY_ADDRESS;
 use crate::{kind, platform, process};
@@ -37,8 +37,6 @@ use wamn_platform_install::{
 use wamn_registry::{EnvName, OrgId, name};
 
 const HOSTS: &str = "hosts";
-/// The namespaces that the infrastructure and platform charts fill.
-const PLATFORM_NAMESPACES: [&str; 3] = [PLATFORM, HOSTS, "cert-manager"];
 /// `deploy/kind/kind-config.yaml` maps host port 80 to the ingress.
 const WEB_PORT: u16 = 80;
 const OBSERVER: &str = "wamn_journey_observer";
@@ -104,9 +102,23 @@ async fn remove_tracker_web_tag(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn deploy_steps(platform_installed: bool) -> &'static [&'static str] {
+    if platform_installed {
+        &["logs"]
+    } else {
+        // Deploying the platform also installs the collector.
+        &["infrastructure", "platform"]
+    }
+}
+
+#[test]
+fn installed_platform_still_deploys_logs() {
+    assert!(deploy_steps(true).contains(&"logs"));
+}
+
 /// Create or reuse the cluster and platform, then write the outputs file.
 pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> anyhow::Result<()> {
-    let (endpoint, object_store) = kind::create_cluster(root).await?;
+    let (endpoint, object_store) = kind::cluster_resources(root).await?;
     remove_tracker_web_tag(root).await?;
     let directory = root.join(OUTPUTS);
     std::fs::create_dir_all(&directory)?;
@@ -162,6 +174,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .await?;
         out
     };
+    kind::provision_logs(root, &client, &bundle.join("platform/logs/files/retention")).await?;
     let (values, base_domain, oauth_secret) =
         platform_values(&bundle, &endpoint, object_store.values)?;
     let registry_auth_file = directory.join("registry-auth.json");
@@ -195,7 +208,17 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         .and_then(|spec| spec.validation_actions)
         .is_some_and(|actions| actions == ["Deny"]);
     let platform_installed = installed.as_deref() == Some(reference.trim()) && denies;
-    let deploy = |chart| {
+    ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
+    reconcile_object_store_secret(
+        &client,
+        HOSTS,
+        kind::OBJECT_STORE_NAME,
+        ["access-key", "secret-key"],
+        object_store.access_key,
+        object_store.secret_key,
+    )
+    .await?;
+    for &chart in deploy_steps(platform_installed) {
         let mut command = tokio::process::Command::new(&wamn);
         command
             .current_dir(root)
@@ -206,19 +229,10 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             .args(["--only", chart])
             .env("KUBECONFIG", &kubeconfig)
             .env(REGISTRY_AUTH_FILE_ENV, &registry_auth_file);
-        command
-    };
-    if !platform_installed {
-        process::execute(&mut deploy("infrastructure")).await?;
-        ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
-    }
-    ensure_release_namespace(&client, HOSTS, PLATFORM_RELEASE, PLATFORM).await?;
-    reconcile_object_store_secret(&client, object_store.access_key, object_store.secret_key)
-        .await?;
-    if platform_installed {
-        println!("The platform is installed at {}.", reference.trim());
-    } else {
-        process::execute(&mut deploy("platform")).await?;
+        process::execute(&mut command).await?;
+        if chart == "infrastructure" {
+            ensure_oauth_key(&client, PLATFORM, &oauth_secret).await?;
+        }
     }
     check_startup(&client).await?;
     let observer_password = create_observer(&client).await?;
@@ -277,8 +291,8 @@ pub(super) fn create_private_directory(path: &Path) -> anyhow::Result<()> {
         .recursive(true)
         .create(path)
         .with_context(|| format!("create {}", path.display()))?;
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect {}", path.display()))?;
+    let metadata =
+        std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
         metadata.is_dir()
             && metadata.mode() & 0o7777 == 0o700
@@ -397,7 +411,7 @@ pub async fn prepare_inputs(args: InputArgs) -> anyhow::Result<()> {
 }
 
 /// Create the workload namespace with the ownership Helm requires for adoption.
-async fn ensure_release_namespace(
+pub(crate) async fn ensure_release_namespace(
     client: &kube::Client,
     name: &str,
     release: &str,
@@ -492,19 +506,21 @@ async fn ensure_oauth_key(
     .await
 }
 
-async fn reconcile_object_store_secret(
+pub(crate) async fn reconcile_object_store_secret(
     client: &kube::Client,
+    namespace: &str,
+    name: &str,
+    [access, secret]: [&str; 2],
     access_key: String,
     secret_key: String,
 ) -> anyhow::Result<()> {
-    let name = kind::OBJECT_STORE_NAME;
-    let secrets = Api::<Secret>::namespaced(client.clone(), HOSTS);
+    let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
     let access_key = k8s_openapi::ByteString(access_key.into_bytes());
     let secret_key = k8s_openapi::ByteString(secret_key.into_bytes());
     let data = Some(
         [
-            ("access-key".to_owned(), access_key),
-            ("secret-key".to_owned(), secret_key),
+            (access.to_owned(), access_key),
+            (secret.to_owned(), secret_key),
         ]
         .into(),
     );
@@ -519,7 +535,7 @@ async fn reconcile_object_store_secret(
             let secret = Secret {
                 metadata: ObjectMeta {
                     name: Some(name.to_owned()),
-                    namespace: Some(HOSTS.to_owned()),
+                    namespace: Some(namespace.to_owned()),
                     ..ObjectMeta::default()
                 },
                 data,
@@ -532,9 +548,9 @@ async fn reconcile_object_store_secret(
     match result {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(status)) => {
-            anyhow::bail!("reconcile Secret {HOSTS}/{name} (HTTP {})", status.code)
+            anyhow::bail!("reconcile Secret {namespace}/{name} (HTTP {})", status.code)
         }
-        Err(_) => anyhow::bail!("send the request to reconcile Secret {HOSTS}/{name}"),
+        Err(_) => anyhow::bail!("send the request to reconcile Secret {namespace}/{name}"),
     }
 }
 
@@ -570,7 +586,10 @@ async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
     let nats = nats_stateful_sets(client);
     loop {
         let mut pods = Vec::new();
-        for namespace in PLATFORM_NAMESPACES {
+        for namespace in PLATFORM_RELEASE_NAMESPACES
+            .into_iter()
+            .chain([HOSTS, "cert-manager"])
+        {
             pods.extend(
                 Api::<Pod>::namespaced(client.clone(), namespace)
                     .list(&ListParams::default())
@@ -594,8 +613,13 @@ async fn check_startup(client: &kube::Client) -> anyhow::Result<()> {
         let set = nats.get(NATS).await.context("read the NATS StatefulSet")?;
         let replicas = nats_replicas(&set)?;
         if replicas == 0 || !nats_replicas_ready(&set, replicas) {
-            let ready = set.status.and_then(|status| status.ready_replicas).unwrap_or(0);
-            waiting.push(format!("{PLATFORM}/{NATS} ({ready}/{replicas} replicas ready)"));
+            let ready = set
+                .status
+                .and_then(|status| status.ready_replicas)
+                .unwrap_or(0);
+            waiting.push(format!(
+                "{PLATFORM}/{NATS} ({ready}/{replicas} replicas ready)"
+            ));
         }
         if waiting.is_empty() {
             for pod in &pods {

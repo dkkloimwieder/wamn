@@ -191,6 +191,13 @@ cargo xtask kind-cluster-create
 
 The command reuses the `wamn-local` cluster and the registry at `localhost:5001` if they already exist.
 It creates or reuses the RustFS container at `127.0.0.1:9100` and prepares the `wamn-files` and `wamn-web` buckets.
+It also prepares the `wamn-logs` bucket for the [logs collector](../../deploy/charts/logs/README.md).
+It installs one lifecycle rule for each retention class in [the retention file](../../deploy/charts/logs/files/retention).
+Each rule deletes objects under `logs/retention=<days>d/` after that number of days.
+It makes a writer account that can only put objects under `logs/` in `wamn-logs`.
+It writes the writer keys to the Secret `wamn-logs/wamn-logs-writer` as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+It first creates the `wamn-logs` namespace with the ownership metadata of the platform Helm release.
+Each run replaces the writer account, so only the newest key is valid.
 It uses the pinned node image when it creates a cluster. [Kind configuration](../../deploy/kind/kind-config.yaml)
 Copy the kind values file to `platform-kind.yaml`.
 Add the printed `registryEndpoint` and `objectStore` blocks.
@@ -263,6 +270,17 @@ Install the platform. Helm adopts the `hosts` namespace.
 
 ```bash
 wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only platform
+```
+
+If `logs.enabled` is true in the values, the platform step also installs the `wamn-logs` release after the platform release.
+The kind values file sets `logs.enabled` to true.
+Before any install starts, the command makes sure that `logs.clusterName`, `logs.bucket`, `logs.storeDirLimitSize`, the `objectStore` address and egress, the `wamn-logs` namespace, and the `wamn-logs-writer` Secret with both keys exist.
+If one of them is missing, the command stops and names it.
+The command waits until the collector DaemonSet is ready.
+If the logs install fails after the platform is installed, install the logs release again with `--only logs`.
+
+```bash
+wamn platform deploy platform-kind.yaml --chart /var/tmp/wamn-platform-chart --only logs
 ```
 
 For app file storage on kind, bind a connection with `integration_type` and `auth_type` set to `s3`.

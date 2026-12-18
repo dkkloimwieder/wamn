@@ -6,3 +6,15 @@ metadata:
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/warn: restricted
     wamn.dev/identity-trust: "true"
+{{- if .Values.logs.enabled }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: wamn-logs
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/warn: privileged
+{{- end }}

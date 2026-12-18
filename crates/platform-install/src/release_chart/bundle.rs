@@ -146,6 +146,48 @@ pub async fn select(
         let metadata = read_yaml(&platform.join(leaf).join("Chart.yaml"))?;
         require_chart_version(&metadata, name)?;
     }
+    let logs = platform.join("logs");
+    let metadata = read_yaml(&logs.join("Chart.yaml"))?;
+    require_chart_version(&metadata, crate::install::LOGS)?;
+    let files = logs.join("files");
+    for input in ["sources", "retention", "fluent-bit.conf"] {
+        require_file(&files.join(input))?;
+    }
+    let config = std::fs::read_to_string(files.join("fluent-bit.conf"))?;
+    for line in config.lines() {
+        let mut fields = line.split_whitespace();
+        if let Some(key) = fields.next()
+            && ["@include", "parsers_file", "script"]
+                .iter()
+                .any(|k| key.eq_ignore_ascii_case(k))
+        {
+            let path = fields.next().context("missing Fluent Bit file reference")?;
+            let name = Path::new(path)
+                .file_name()
+                .context("invalid Fluent Bit file reference")?;
+            require_file(&files.join(name))?;
+        }
+    }
+    let lock = read_yaml(&logs.join("Chart.lock"))?;
+    let dependency = &lock["dependencies"][0];
+    ensure!(
+        dependency["name"] == "fluent-bit" && metadata["dependencies"] == lock["dependencies"],
+        "missing or inconsistent fluent-bit dependency"
+    );
+    let fluent_version = dependency["version"]
+        .as_str()
+        .context("missing fluent-bit version")?;
+    require_file(&logs.join(format!("charts/fluent-bit-{fluent_version}.tgz")))?;
+    let defaults = read_yaml(&logs.join("values.yaml"))?;
+    let image = &defaults["fluent-bit"]["image"];
+    let repository = image["repository"]
+        .as_str()
+        .context("missing Fluent Bit repository")?;
+    ensure!(
+        image["tag"] == "-" && image["digest"].is_null(),
+        "use the digest in the Fluent Bit repository reference"
+    );
+    require_image_digest(repository).context("invalid Fluent Bit image")?;
     let values = read_yaml(&directory.join("values.yaml"))?;
     let host = values["platform"]["host"]["image"]
         .as_str()
@@ -238,6 +280,7 @@ pub fn prepare_payload(repository: &Path, chart: &Path) -> anyhow::Result<()> {
     for (name, source) in [
         ("infra", "deploy/charts/infrastructure"),
         ("platform", "deploy/charts/platform"),
+        ("logs", "deploy/charts/logs"),
         ("org", "deploy/charts/org"),
         ("env", "deploy/charts/env"),
         ("env-boundary", "deploy/charts/env-boundary"),
@@ -324,6 +367,25 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[tokio::test]
+    async fn selection_requires_each_collector_setting() -> anyhow::Result<()> {
+        let chart = prepared_chart();
+        let files = chart.path().join("platform/logs/files");
+        select(chart.path(), None, &[], None).await?;
+        for entry in std::fs::read_dir(files)? {
+            let path = entry?.path();
+            let saved = std::fs::read(&path)?;
+            std::fs::remove_file(&path)?;
+            assert!(
+                select(chart.path(), None, &[], None).await.is_err(),
+                "{}",
+                path.display()
+            );
+            std::fs::write(path, saved)?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

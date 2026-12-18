@@ -1,0 +1,10 @@
+hostgroup-*_*--*_host
+wamn-cdc-*_*--*_reader
+op-*_*--*_operation
+c-*_*_control
+wamn-org-invitation-*_*_wamn-org-invitation
+wamn-edge-*_hosts_web
+identity-*_platform_identity
+*_platform_system-sql
+*_platform_wamn-org-sql
+*_platform_wamn-env-sql

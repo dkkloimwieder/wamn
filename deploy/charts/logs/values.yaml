@@ -1,0 +1,45 @@
+clusterName: ""
+objectStore:
+  bucket: ""
+  endpoint: ""
+  region: us-east-1
+buffer:
+  storeDirLimitSize: ""
+  uploadTimeout: 30s
+egress: []
+apiServer: []
+
+fluent-bit:
+  kind: DaemonSet
+  image:
+    repository: public.ecr.aws/aws-observability/aws-for-fluent-bit:3.5.13@sha256:c88c37c025bbb1a4aaffe31f79a3c5480ce6eb751907e5edb6907263a3912739
+    tag: "-"
+  testFramework:
+    enabled: false
+  existingConfigMap: wamn-logs-settings
+  envFrom:
+    - configMapRef: {name: wamn-logs-environment}
+    - secretRef: {name: wamn-logs-writer}
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+  tolerations:
+    - {key: wamn.dev/role, operator: Equal, value: host, effect: NoSchedule}
+  daemonSetVolumes:
+    # Kubelet log links selected by Tail.
+    - name: containers
+      hostPath: {path: /var/log/containers, type: Directory}
+    # CRI files targeted by those links.
+    - name: pods
+      hostPath: {path: /var/log/pods, type: Directory}
+    # SQLite offsets across pod restarts.
+    - name: tail
+      hostPath: {path: /var/lib/wamn-logs/tail, type: DirectoryOrCreate}
+    # Unsent S3 batches across pod restarts.
+    - name: s3
+      hostPath: {path: /var/lib/wamn-logs/s3, type: DirectoryOrCreate}
+  daemonSetVolumeMounts:
+    - {name: containers, mountPath: /var/log/containers, readOnly: true}
+    - {name: pods, mountPath: /var/log/pods, readOnly: true}
+    - {name: tail, mountPath: /tail}
+    - {name: s3, mountPath: /buffer}

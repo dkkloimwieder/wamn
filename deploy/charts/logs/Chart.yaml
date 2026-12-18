@@ -1,0 +1,8 @@
+apiVersion: v2
+name: wamn-logs
+type: application
+version: 0.1.0
+dependencies:
+- name: fluent-bit
+  version: 0.59.0
+  repository: https://fluent.github.io/helm-charts

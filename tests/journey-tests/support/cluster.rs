@@ -16,6 +16,8 @@ pub(crate) use wamn_registry::name::SYSTEM_DATABASE;
 
 pub(crate) const OUTPUTS: &str = "target/journey";
 pub(crate) const PLATFORM: &str = "platform";
+pub(crate) const PLATFORM_RELEASE_NAMESPACES: [&str; 2] =
+    [PLATFORM, wamn_platform_install::install::LOGS];
 pub(crate) const NATS: &str = "wamn-nats";
 pub(crate) const SYSTEM_CLUSTER: &str = "wamn-pg";
 

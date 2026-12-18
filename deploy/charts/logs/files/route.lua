@@ -1,9 +1,17 @@
 local days = {}
-for line in io.lines("/settings/retention") do
+for line in io.lines("/fluent-bit/etc/conf/retention") do
     local severity, duration = line:match("^(%a+) (%d+)$")
     days[severity] = duration
 end
 local cluster = assert(os.getenv("CLUSTER"):match("^[%w_.%-]+$"))
+
+local replacement = "Invalid log event omitted"
+
+local sources = {}
+for line in io.lines("/fluent-bit/etc/conf/sources") do
+    local prefix, namespace, container = line:match("^([^_]*)%*_([^_]+)_([^_]+)$")
+    sources[container] = {prefix = prefix, namespace = namespace}
+end
 
 local month_days = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
 
@@ -45,15 +53,40 @@ local function envelope(r)
     return r.org:match("^[%w%-]+$")
 end
 
+local function trusted_org(namespace, metadata, pattern)
+    if not metadata or metadata.name ~= namespace then return end
+    local labels = metadata.labels
+    if not labels or labels["wamn.dev/org-workloads"] ~= "true" then return end
+    local org = labels["wamn.dev/org-name"]
+    if not org or org == "" then return end
+    if pattern == "*" and labels["wamn.dev/org"] == "true" then return org end
+    if pattern == "*--*" and labels["wamn.dev/env"] == "true" then return org end
+end
+
 function route(tag, stamp, r)
     local scope = "platform:cluster=" .. cluster
-    if envelope(r) then
+    -- Only Tail creates this tag.
+    local pod, namespace, container, id = tag:match(
+        "^cri%.var%.log%.containers%.([^_]+)_([^_]+)_([%w%-]+)%-(%x+)%.log$")
+    local source = sources[container]
+    if not id or #id ~= 64 or not source or pod:sub(1, #source.prefix) ~= source.prefix then
+        return -1, stamp, r
+    end
+    local org = trusted_org(namespace, r.kubernetes_namespace, source.namespace)
+    if namespace ~= source.namespace and not org then return -1, stamp, r end
+    r.kubernetes, r.kubernetes_namespace = nil, nil
+    if envelope(r) and (r.audience == "platform" or org) then
         r.log = nil
-        if r.audience == "application" then scope = "apps:org=" .. r.org end
+        if r.audience == "application" then
+            r.org = org
+            scope = "apps:org=" .. org
+        end
     else
         local time = os.date("!%Y-%m-%dT%H:%M:%S", stamp.sec) .. string.format(".%09dZ", stamp.nsec)
-        r = {time = time, message = r.log, severity = "info", audience = "platform"}
+        r = {time = time, message = org and replacement or r.log, severity = "info", audience = "platform",
+             bytes = org and #r.log}
     end
+    r.cluster, r.namespace, r.pod, r.container = cluster, namespace, pod, container
     r.archive = days[r.severity] .. ":" .. scope .. ":" .. r.time:sub(1, 13)
     return 2, stamp, r
 end

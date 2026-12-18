@@ -1,4 +1,8 @@
 provider: kind
+logs:
+  enabled: true
+  clusterName: wamn-local
+  storeDirLimitSize: 1G
 traceSamplingRatio: 1
 registry: localhost:5001
 envDefaultCpuMillicores: 10

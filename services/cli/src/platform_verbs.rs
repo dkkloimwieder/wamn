@@ -29,7 +29,7 @@ pub struct DeployArgs {
     /// Prepared chart bundle directory or OCI digest.
     #[arg(long, env = "WAMN_RELEASE_CHART")]
     chart: PathBuf,
-    /// Install or upgrade only the selected chart.
+    /// Select the deploy step. The platform step includes enabled log collection.
     #[arg(long, value_enum)]
     only: Option<DeployChart>,
 }
@@ -38,6 +38,7 @@ pub struct DeployArgs {
 enum DeployChart {
     Infrastructure,
     Platform,
+    Logs,
 }
 
 pub async fn run_product(
@@ -61,8 +62,8 @@ async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow:
         .values
         .canonicalize()
         .context("resolve the Helm values file")?;
-    let infrastructure = !matches!(args.only, Some(DeployChart::Platform));
-    let platform = !matches!(args.only, Some(DeployChart::Infrastructure));
+    let infrastructure = matches!(args.only, None | Some(DeployChart::Infrastructure));
+    let platform = matches!(args.only, None | Some(DeployChart::Platform));
     let registry_egress = platform.then(|| registry_egress(&values)).transpose()?;
     let ca_paths = crate::package_verbs::registry_ca_paths();
     let chart = bundle::select(&args.chart, registry_auth_file, &ca_paths, None).await?;
@@ -75,6 +76,7 @@ async fn deploy(args: &DeployArgs, registry_auth_file: Option<&Path>) -> anyhow:
         infrastructure,
         &app_chart,
         registry_egress,
+        !matches!(args.only, Some(DeployChart::Infrastructure)),
     )
     .await
 }

@@ -1,0 +1,34 @@
+{{- if not (regexMatch "^[1-9][0-9]*([kKmMgG][bB]?)?$" .Values.buffer.storeDirLimitSize) -}}
+{{- fail "Set buffer.storeDirLimitSize to a positive Fluent Bit size" -}}
+{{- end -}}
+{{- $paths := list -}}
+{{- range $line := splitList "\n" (.Files.Get "files/sources" | trim) -}}
+{{- $paths = append $paths (printf "/var/log/containers/%s-*.log" (replace "_*--*_" "_*_" $line)) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wamn-logs-environment
+  namespace: {{ .Release.Namespace }}
+data:
+  LOG_PATH: {{ join "," $paths | quote }}
+  CLUSTER: {{ required "Set clusterName" .Values.clusterName | quote }}
+  BUCKET: {{ required "Set objectStore.bucket" .Values.objectStore.bucket | quote }}
+  ENDPOINT: {{ required "Set objectStore.endpoint" .Values.objectStore.endpoint | quote }}
+  REGION: {{ .Values.objectStore.region | quote }}
+  STORE_DIR_LIMIT_SIZE: {{ .Values.buffer.storeDirLimitSize | quote }}
+  UPLOAD_TIMEOUT: {{ .Values.buffer.uploadTimeout | quote }}
+  TLS: {{ ternary "On" "Off" (hasPrefix "https://" .Values.objectStore.endpoint) | quote }}
+  HTTP_SERVER: "On"
+  USE_TAG_FOR_META: "Off"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wamn-logs-settings
+  namespace: {{ .Release.Namespace }}
+data:
+  {{- range $path, $_ := .Files.Glob "files/*" }}
+  {{ base $path }}: |
+    {{- $.Files.Get $path | trimSuffix "\n" | nindent 4 }}
+  {{- end }}

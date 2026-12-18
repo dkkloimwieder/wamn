@@ -164,7 +164,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
             None,
         )
     } else {
-        let (endpoint, object_store) = kind::create_cluster(root).await?;
+        let (endpoint, object_store) = kind::cluster_resources(root).await?;
         let options = kube::config::KubeConfigOptions {
             context: Some(kind::context()),
             ..Default::default()
@@ -301,6 +301,25 @@ async fn render(
         .context("decode the platform env CPU request")?
         .unwrap_or(200);
     rendered.push(infrastructure);
+    if let Some(logs) =
+        wamn_platform_install::install::logs_values(&charts, &platform_values, api_server)?
+    {
+        use wamn_platform_install::install::LOGS;
+        let file = write_json(directory, "logs-resolved.json", &logs)?;
+        rendered.push(
+            template(
+                directory,
+                "logs",
+                LOGS,
+                &charts.join("logs"),
+                LOGS,
+                &[&file],
+                true,
+                tally,
+            )
+            .await?,
+        );
+    }
     let provider = Provider::from_inputs(inputs)?;
     let org_values =
         wamn_platform_install::org::org_values(inputs, provider, &database, &org, api_server)?;

@@ -1,5 +1,10 @@
 //! Check the stock collector's gzip files against the emitted JSON lines.
 
+#[path = "collector/chart.rs"]
+mod chart;
+#[path = "collector/rotation.rs"]
+mod rotation;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
 use std::io::Write;
@@ -32,11 +37,35 @@ use wamn_test_infrastructure::containers::{
     create_object_store_account, object_store_admin, pinned_image, start_object_store,
 };
 
+const CHART: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/charts/logs");
+const POD: &str = "hostgroup-h-alpha-dev-abc123-xyz";
+const NAMESPACE: &str = "alpha--dev";
+const OTHER_NAMESPACE: &str = "customer-dev";
+const UNLABELLED: &str = "alpha--other";
+const CONTAINER: &str = "host";
+
+fn collector_image() -> &'static str {
+    include_str!("../../../deploy/charts/logs/values.yaml")
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("repository: "))
+        .expect("collector image")
+}
+
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(2);
 const BUCKET: &str = "diagnostics";
 const CLUSTER: &str = "local";
 const ORG: &str = "alpha";
 type Retention = BTreeMap<&'static str, u32>;
+
+fn retention() -> Retention {
+    include_str!("../../../deploy/charts/logs/files/retention")
+        .lines()
+        .map(|line| {
+            let (level, duration) = line.split_once(' ').unwrap();
+            (level, duration.parse().unwrap())
+        })
+        .collect()
+}
 
 fn prefix(event: &Value, days: &Retention) -> String {
     let scope = if event["audience"] == "application" {
@@ -60,7 +89,31 @@ fn cri(file: &mut File, time: &str, text: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
+fn application() -> LogContext<'static> {
+    LogContext {
+        audience: Audience::Application,
+        origin: Origin::Guest,
+        org: Some(ORG),
+        env: Some("dev"),
+        project: Some("demo"),
+        app: Some("client"),
+        ..Default::default()
+    }
+}
+
+fn replacement(time: &str, bytes: &Value) -> Value {
+    json!({"time":time,"message":"Invalid log event omitted","severity":"info","audience":"platform",
+           "bytes":bytes, "cluster":CLUSTER,"namespace":NAMESPACE,"pod":POD,"container":CONTAINER})
+}
+
+fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
+    let log = |namespace: &str, container: &str| {
+        File::create(input.join(format!(
+            "{POD}_{namespace}_{container}-{}.log",
+            "a".repeat(64)
+        )))
+    };
+    let mut file = log(NAMESPACE, CONTAINER)?;
     let (sender, lines) = mpsc::channel();
     let layer = JsonLayer {
         service: "host",
@@ -85,21 +138,21 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
             };
             if let Some(stamp) = event_time {
                 event["time"] = json!(stamp.to_rfc3339_opts(SecondsFormat::Micros, true));
+                if group == "late" {
+                    for field in ["cluster", "namespace", "pod", "container"] {
+                        event[field] = json!("forged");
+                    }
+                }
                 line = serde_json::to_vec(&event)?;
             }
-            cri(&mut file, &time, &line)?;
+            if group == "other_org" {
+                cri(&mut log(OTHER_NAMESPACE, CONTAINER)?, &time, &line)?;
+            } else {
+                cri(&mut file, &time, &line)?;
+            }
             events.push((group, event));
             Ok(())
         };
-    let application = || LogContext {
-        audience: Audience::Application,
-        origin: Origin::Guest,
-        org: Some(ORG),
-        env: Some("dev"),
-        project: Some("demo"),
-        app: Some("client"),
-        ..Default::default()
-    };
     let mut app = application();
     let empty = json!({});
     let full = json!({"detail":"x".repeat(FIELDS_LIMIT)});
@@ -131,6 +184,13 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
         ..application()
     };
     send("other_org", Severity::Error, &beta, "other", &empty)?;
+    send(
+        "cross_org",
+        Severity::Error,
+        &beta,
+        "conflicting org",
+        &empty,
+    )?;
 
     let _trace = opentelemetry::Context::new()
         .with_remote_span_context(SpanContext::new(
@@ -198,8 +258,9 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
     )?;
 
     let observed = (now - chrono::Duration::hours(3)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let mut platform_text = vec![
+    let mut invalid_lines = vec![
         "plain text".to_owned(),
+        "café ☕".to_owned(),
         r#"{"audience":"application","org":"alpha","severity":"error","time":"2000-01-01T00:00:00Z"}"#.to_owned(),
     ];
     for (key, invalid) in [
@@ -217,14 +278,51 @@ fn write_input(mut file: File) -> Result<Vec<(&'static str, Value)>> {
         );
         let mut event: Value = serde_json::from_slice(&lines.try_recv()?)?;
         event[key] = invalid;
-        platform_text.push(event.to_string());
+        invalid_lines.push(event.to_string());
     }
-    for text in platform_text {
+    for text in invalid_lines {
         cri(&mut file, &observed, text.as_bytes())?;
-        events.push((
-            "platform_text",
-            json!({"time":observed,"message":text,"severity":"info","audience":"platform"}),
-        ));
+        events.push(("replacement", replacement(&observed, &json!(text.len()))));
+    }
+    emit(
+        Severity::Info,
+        &application(),
+        "unknown source",
+        empty.as_object().unwrap(),
+    );
+    let mut unknown: Value = serde_json::from_slice(&lines.try_recv()?)?;
+    unknown["container"] = json!(CONTAINER);
+    unknown["kubernetes_namespace"] = json!({"name": UNLABELLED, "labels": {
+        "wamn.dev/env":"true", "wamn.dev/org-name":ORG, "wamn.dev/org-workloads":"true"
+    }});
+    let text = unknown.to_string();
+    // Any extra row fails the routing check, even if stored as platform text.
+    cri(
+        &mut log(NAMESPACE, "host-sidecar")?,
+        &observed,
+        text.as_bytes(),
+    )?;
+    cri(
+        &mut log(ORG, CONTAINER)?,
+        &observed,
+        b"namespace outside the list",
+    )?;
+    cri(&mut log(UNLABELLED, CONTAINER)?, &observed, text.as_bytes())?;
+    for (group, event) in &mut events {
+        if *group == "replacement" {
+            continue;
+        }
+        if *group == "cross_org" {
+            event["org"] = json!(ORG);
+        }
+        event["cluster"] = json!(CLUSTER);
+        event["namespace"] = json!(if *group == "other_org" {
+            OTHER_NAMESPACE
+        } else {
+            NAMESPACE
+        });
+        event["pod"] = json!(POD);
+        event["container"] = json!(CONTAINER);
     }
     Ok(events)
 }
@@ -459,39 +557,69 @@ async fn start_collector(
     secret: String,
 ) -> Result<Container> {
     let owner = buffer.metadata()?;
-    let settings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/collector");
-    Ok(
-        pinned_image(include_str!("collector/fluent-bit-image").trim())?
-            .with_entrypoint("/fluent-bit/bin/fluent-bit")
-            .with_cmd(["-c", "/settings/fluent-bit.conf"])
-            .with_network("host")
-            .with_user(format!("{}:{}", owner.uid(), owner.gid()))
-            .with_mount(Mount::bind_mount(buffer.to_str().unwrap(), "/buffer"))
-            .with_env_var("STORE_DIR_LIMIT_SIZE", limit)
-            .with_env_var("UPLOAD_TIMEOUT", format!("{}s", UPLOAD_TIMEOUT.as_secs()))
-            .with_mount(read_only(&settings, "/settings"))
-            .with_mount(read_only(input, "/input"))
-            .with_env_var("ENDPOINT", url)
-            .with_env_var("CLUSTER", CLUSTER)
-            .with_env_var("LOG_PATH", "/input/events.log")
-            .with_env_var("BUCKET", BUCKET)
-            .with_env_var("AWS_ACCESS_KEY_ID", access)
-            .with_env_var("AWS_SECRET_ACCESS_KEY", secret)
-            .start()
-            .await?,
-    )
+    let settings = Path::new(CHART).join("files");
+    // Preload the API responses in the stock Kubernetes filter's cache.
+    let labels = |org: &str| {
+        json!({
+            "wamn.dev/org-name":org, "wamn.dev/env":"true", "wamn.dev/org-workloads":"true"
+        })
+    };
+    for (namespace, labels) in [
+        (NAMESPACE, labels(ORG)),
+        (OTHER_NAMESPACE, labels("beta")),
+        (
+            ORG,
+            json!({
+                "wamn.dev/org-name":ORG, "wamn.dev/org":"true", "wamn.dev/org-workloads":"true"
+            }),
+        ),
+        (UNLABELLED, json!({})),
+    ] {
+        fs::write(
+            input.join(format!("{namespace}.namespace_meta")),
+            json!({"metadata":{"name":namespace,"labels":labels}}).to_string(),
+        )?;
+    }
+    let config = fs::read_to_string(settings.join("fluent-bit.conf"))?.replace(
+        "Name kubernetes",
+        "Name kubernetes\n    Kube_meta_preload_cache_dir /var/log/containers",
+    );
+    fs::write(input.join("test.conf"), config)?;
+    Ok(pinned_image(collector_image())?
+        .with_entrypoint("/fluent-bit/bin/fluent-bit")
+        .with_cmd(["-c", "/var/log/containers/test.conf"])
+        .with_network("host")
+        .with_user(format!("{}:{}", owner.uid(), owner.gid()))
+        .with_mount(Mount::bind_mount(
+            buffer.join("s3").to_str().unwrap(),
+            "/buffer",
+        ))
+        .with_env_var("STORE_DIR_LIMIT_SIZE", limit)
+        .with_env_var("UPLOAD_TIMEOUT", format!("{}s", UPLOAD_TIMEOUT.as_secs()))
+        .with_mount(read_only(&settings, "/fluent-bit/etc/conf"))
+        .with_mount(read_only(input, "/var/log/containers"))
+        .with_mount(Mount::bind_mount(
+            buffer.join("tail").to_str().unwrap(),
+            "/tail",
+        ))
+        .with_env_var("HTTP_SERVER", "Off")
+        .with_env_var("USE_TAG_FOR_META", "On")
+        .with_env_var("REGION", "us-east-1")
+        .with_env_var("TLS", "Off")
+        .with_env_var("ENDPOINT", url)
+        .with_env_var("CLUSTER", CLUSTER)
+        .with_env_var("LOG_PATH", "/var/log/containers/*.log")
+        .with_env_var("BUCKET", BUCKET)
+        .with_env_var("AWS_ACCESS_KEY_ID", access)
+        .with_env_var("AWS_SECRET_ACCESS_KEY", secret)
+        .start()
+        .await?)
 }
 
 #[tokio::test]
 #[ignore = "requires: docker"]
 async fn collector_preserves_events() -> Result<()> {
-    let days: Retention = include_str!("collector/retention")
-        .lines()
-        .map(|line| {
-            let (level, duration) = line.split_once(' ').unwrap();
-            (level, duration.parse().unwrap())
-        })
-        .collect();
+    let days = retention();
     let rules: BTreeMap<_, _> = days
         .values()
         .map(|&n| (format!("logs/retention={n}d/"), n))
@@ -530,8 +658,10 @@ async fn collector_preserves_events() -> Result<()> {
     let input = private.tempdir()?;
     let data = private.tempdir()?;
     let start = (Utc::now() - chrono::Duration::hours(4)).timestamp();
-    let events = write_input(File::create(input.path().join("events.log"))?)?;
+    let events = write_input(input.path())?;
     let buffer = private.tempdir()?;
+    fs::create_dir(buffer.path().join("tail"))?;
+    fs::create_dir(buffer.path().join("s3"))?;
     let collector =
         start_collector(input.path(), buffer.path(), "64M", url, access, secret).await?;
     let expected = events
@@ -552,8 +682,16 @@ async fn collector_preserves_events() -> Result<()> {
         sources.insert(format!("/data/{file}"), key.rsplit_once('/').unwrap().0);
         fs::write(data.path().join(file), bytes)?;
     }
-    let mut columns = BTreeMap::from([("schema_version", "INTEGER"), ("truncated", "VARCHAR[]")]);
+    let mut columns = BTreeMap::from([
+        ("bytes", "INTEGER"),
+        ("schema_version", "INTEGER"),
+        ("truncated", "VARCHAR[]"),
+    ]);
     for field in [
+        "cluster",
+        "namespace",
+        "pod",
+        "container",
         "event_id",
         "time",
         "service",
@@ -596,13 +734,25 @@ async fn collector_preserves_events() -> Result<()> {
          ORDER BY event_time"
     );
     let mut rows = duckdb(data.path(), &sql).await?;
+    // The typed read cannot see extra fields carrying the original text.
+    let mut replacements = duckdb(
+        data.path(),
+        "SELECT json AS record FROM read_json_objects('/data/*.jsonl.gz',
+            format='newline_delimited', compression='gzip', maximum_object_size=20971520)
+         WHERE json_exists(json, '$.bytes')",
+    )
+    .await?;
     let mut checks = BTreeMap::new();
     let mut routing = true;
     let mut shared = None;
     for (group, event) in events {
         let row = rows
             .iter()
-            .position(|r| r["event_id"] == event["event_id"] && r["message"] == event["message"])
+            .position(|r| {
+                r["event_id"] == event["event_id"]
+                    && r["message"] == event["message"]
+                    && r["bytes"] == event["bytes"]
+            })
             .map(|i| rows.swap_remove(i));
         let mut matched = event
             .as_object()
@@ -612,6 +762,17 @@ async fn collector_preserves_events() -> Result<()> {
             && columns
                 .keys()
                 .all(|&key| row.as_ref().and_then(|r| r.get(key)) == Some(&event[key]));
+        if group == "replacement" {
+            let index = replacements
+                .iter()
+                .position(|r| {
+                    let record = &r["record"];
+                    record["bytes"].as_f64() == event["bytes"].as_f64()
+                        && record == &replacement(event["time"].as_str().unwrap(), &record["bytes"])
+                })
+                .context("missing exact replacement")?;
+            replacements.swap_remove(index);
+        }
         if matches!(group, "disabled" | "present")
             && let Some(row) = &row
         {
@@ -635,7 +796,10 @@ async fn collector_preserves_events() -> Result<()> {
         routing &= routed;
         *checks.entry(group).or_insert(true) &= matched && routed;
     }
-    checks.insert("routing", routing && rows.is_empty());
+    checks.insert(
+        "routing",
+        routing && rows.is_empty() && replacements.is_empty(),
+    );
     let mut errors = Vec::new();
     let access_check = permissions(
         &store,

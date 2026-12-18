@@ -408,7 +408,10 @@ async fn latest_trust_release_records(env: &common::Env) -> anyhow::Result<Vec<(
     let org_storage = org_release_namespace(env.org.name.as_str());
     let env_storage = org_release_namespace(&namespace);
     let mut releases = Vec::new();
-    for storage in ["platform", org_storage.as_ref(), env_storage.as_ref()] {
+    for storage in common::cluster_support::PLATFORM_RELEASE_NAMESPACES
+        .into_iter()
+        .chain([org_storage.as_str(), env_storage.as_str()])
+    {
         let deployed = Api::<Secret>::namespaced(env.org.cluster.client.clone(), storage)
             .list_metadata(&ListParams::default().labels("owner=helm,status=deployed"))
             .await?;
