@@ -34,6 +34,7 @@ use wamn_storage::{
 const SOURCES: &str = include_str!("../../../deploy/charts/logs/files/sources");
 const RETENTION: &str = include_str!("../../../deploy/charts/logs/files/retention");
 const WAIT: Duration = Duration::from_secs(120);
+const SIDECAR: &str = "host-sidecar";
 const OUTSIDE: &str = "default";
 
 common::journey! {
@@ -174,7 +175,6 @@ async fn product_events(app: &App, cluster: &str) -> Result<[Event; 2]> {
                     if row["event_id"].is_string()
                         && if container == "host" {
                             row["audience"] == "application"
-                                && row["org"] == org
                                 && row["app"] == FIXTURE
                                 && row["origin"] == "guest"
                                 && row["message"] == "Recording widget batch"
@@ -269,16 +269,12 @@ async fn exercise(report: &mut Value) -> Result<()> {
     let app = App::prepare(&host::fixture(), FIXTURE).await?;
     let cluster = &app.env.org.cluster;
     let client = &cluster.client;
-    let name = cluster
-        .outputs
-        .context
-        .strip_prefix("kind-")
-        .context("kind context")?;
     let settings = Api::<ConfigMap>::namespaced(client.clone(), LOGS)
         .get("wamn-logs-environment")
         .await?
         .data
         .context("collector settings")?;
+    let name = settings.get("CLUSTER").context("collector cluster")?;
     let upload = Duration::from_secs(
         settings["UPLOAD_TIMEOUT"]
             .strip_suffix('s')
@@ -288,12 +284,13 @@ async fn exercise(report: &mut Value) -> Result<()> {
     let [host, control] = product_events(&app, name).await?;
     let image =
         common::probe_image(client, PLATFORM, common::cluster_support::SYSTEM_CLUSTER).await?;
+    let host_pattern = wamn_registry::name::host_deployment_name("*") + "_*--*_";
     let container = SOURCES
         .lines()
-        .find_map(|line| line.strip_prefix(&format!("*_{PLATFORM}_")))
-        .context("platform source")?;
-    let pod = format!("collector-{}", Uuid::new_v4());
-    let selected = Api::<Pod>::namespaced(client.clone(), PLATFORM);
+        .find_map(|line| line.strip_prefix(&host_pattern))
+        .context("host source")?;
+    let pod = wamn_registry::name::host_deployment_name(&format!("collector-{}", Uuid::new_v4()));
+    let selected = Api::<Pod>::namespaced(client.clone(), &app.env.namespace());
     let outside = Api::<Pod>::namespaced(client.clone(), OUTSIDE);
     selected
         .create(
@@ -314,7 +311,15 @@ async fn exercise(report: &mut Value) -> Result<()> {
         let result = async {
             ready(&outside, &pod).await?;
             let identity = source(&real, container, name)?;
-            let [plain, forged] = markers(&selected, &outside, &pod, container, &identity).await?;
+            let [plain, forged] = markers(
+                &selected,
+                &outside,
+                &pod,
+                container,
+                &identity,
+                &app.env.triple,
+            )
+            .await?;
             let mut archive = Archive {
                 seen,
                 ..Archive::default()
@@ -361,9 +366,11 @@ async fn markers(
     pod: &str,
     container: &str,
     identity: &Value,
+    triple: &wamn_registry::Triple,
 ) -> Result<[Event; 2]> {
     let mut forged = json!({"schema_version":1,"service":"collector-test","severity":"warn","origin":"native",
-                "audience":"platform","event_id":Uuid::now_v7(),"message":pod,
+                "audience":"application","org":"other-org","env":triple.env,"project":triple.project,"app":FIXTURE,
+                "event_id":Uuid::now_v7(),"message":pod,
                 "time":format!("{:.6}", k8s_openapi::jiff::Timestamp::now())});
     for field in identity.as_object().unwrap().keys() {
         forged[field] = json!("forged");
@@ -378,7 +385,7 @@ async fn markers(
         write(
             selected,
             pod,
-            "excluded",
+            SIDECAR,
             "markers",
             wrong_container.as_bytes()
         )
@@ -386,7 +393,7 @@ async fn markers(
     for (api, c, text) in [
         (selected, container, positive),
         (outside, container, wrong_ns),
-        (selected, "excluded", wrong_container),
+        (selected, SIDECAR, wrong_container),
     ] {
         until(WAIT, "fixture output", async || {
             let lines = api
@@ -413,16 +420,24 @@ async fn markers(
 // short, complete lines so its CRI fragments cannot count toward overlap.
 fn fixture(pod: &str, image: &str, container: &str, selected: bool) -> Result<Pod> {
     let script = r#"
-        while [[ ! -f /tmp/markers ]]; do sleep .1; done
+        wait_for() {
+            local end=$((SECONDS + $2))
+            while [[ ! -f $1 ]]; do
+                (( SECONDS < end )) || exit 1
+                sleep .1
+            done
+        }
+        wait_for /tmp/markers 120
         cat /tmp/markers
-        while [[ ! -f /tmp/event ]]; do sleep .1; done
+        wait_for /tmp/event 600
         exec < /tmp/event
         read -r padding pieces bytes
         for ((i=0; i<padding; i++)); do printf '%08191d\n' "$i" >&2; done
+        # Pace the write across two kubelet rotation checks.
         for ((i=0; i<pieces; i++)); do head -c "$bytes"; sleep 1; done
         cat
         touch /tmp/done
-        sleep infinity
+        exec tail -f /dev/null
     "#;
     let make = |name: &str| {
         json!({"image":image,"name":name,"command":["bash","-ec",script],
@@ -430,7 +445,7 @@ fn fixture(pod: &str, image: &str, container: &str, selected: bool) -> Result<Po
     };
     let mut containers = vec![make(container)];
     if selected {
-        containers.push(make("excluded"));
+        containers.push(make(SIDECAR));
     }
     Ok(serde_json::from_value(
         json!({"metadata":{"name":pod},"spec":{
@@ -569,11 +584,16 @@ async fn rotate(
         api,
         &name,
         &params,
-        ["bash", "-ec", "until test -f /tmp/done; do sleep .2; done"],
+        [
+            "bash",
+            "-ec",
+            "until test -f /tmp/done; do (( SECONDS < 120 )) || exit 1; sleep .2; done",
+        ],
     )
     .await?;
     let dir = format!(
-        "/var/log/pods/{PLATFORM}_{name}_{}/{container}",
+        "/var/log/pods/{}_{name}_{}/{container}",
+        pod.namespace().context("fixture namespace")?,
         pod.uid().context("fixture UID")?
     );
     let counts = node_output(
@@ -633,8 +653,18 @@ fn routed(event: &Event, row: &Value, key: &str) -> Result<bool> {
         .context("unknown severity")?
         .1;
     let scope = if expected["audience"] == "application" {
-        format!("apps/org={}", expected["org"].as_str().context("org")?)
+        let (org, _) = event.source["namespace"]
+            .as_str()
+            .and_then(|ns| ns.split_once("--"))
+            .context("application namespace")?;
+        if row["org"] != org {
+            return Ok(false);
+        }
+        format!("apps/org={org}")
     } else {
+        if row["org"] != expected["org"] {
+            return Ok(false);
+        }
         format!(
             "platform/cluster={}",
             event.source["cluster"].as_str().context("cluster")?
@@ -655,7 +685,7 @@ fn routed(event: &Event, row: &Value, key: &str) -> Result<bool> {
             .unwrap()
             .iter()
             .all(|(k, v)| row[k] == *v)
-        && ["audience", "severity", "org", "message"]
+        && ["audience", "severity", "message"]
             .iter()
             .all(|k| row[*k] == expected[*k])
         && row["time"] == *time)
@@ -664,21 +694,27 @@ fn routed(event: &Event, row: &Value, key: &str) -> Result<bool> {
 fn content(expected: &Value, rows: &[Value]) -> Value {
     let mut differences = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        for field in ["request_body", "response_body", "fields_json", "message"] {
-            let want = expected[field].as_str().unwrap().as_bytes();
-            if row[field] != expected[field] {
+        for (field, value) in expected.as_object().unwrap() {
+            if row[field] != *value {
+                let Some(want) = value.as_str().map(str::as_bytes) else {
+                    differences
+                        .push(json!({"copy":i,"field":field,"expected":value,"actual":row[field]}));
+                    continue;
+                };
                 let got = row[field].as_str().unwrap_or_default().as_bytes();
                 let first = want.iter().zip(got).take_while(|(a, b)| a == b).count();
                 differences.push(json!({"copy":i,"field":field,"expected_bytes":want.len(),"actual_bytes":got.len(),"first_difference":first}));
             }
         }
         if row["truncated"] != expected["truncated"] {
-            differences.push(json!({"copy":i,"field":"truncated"}));
+            differences.push(json!({"copy":i,"field":"truncated","actual":row["truncated"]}));
         }
     }
     json!({"event_id":expected["event_id"],"copies":rows.len(),"missing":rows.is_empty(),
         "request_bytes":expected["request_body"].as_str().unwrap().len(),
         "response_bytes":expected["response_body"].as_str().unwrap().len(),
+        "fields_bytes":expected["fields_json"].as_str().unwrap().len(),
+        "message_bytes":expected["message"].as_str().unwrap().len(),
         "exact":rows.len()==1 && differences.is_empty(),"differences":differences})
 }
 
