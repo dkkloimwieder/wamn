@@ -117,7 +117,7 @@ The chart supplies `BUCKET`, `ENDPOINT`, `CLUSTER`, `LOG_PATH`, `UPLOAD_TIMEOUT`
 
 The SERVICE section sets `multiline_buffer_limit 20971520`.
 Tail uses a 32 KiB chunk and a 64 KiB maximum buffer for the physical CRI lines.
-The S3 output uses `format json_lines`, `compression gzip`, `json_date_key false`, `use_put_object On`, a `store_dir` and a finite `store_dir_limit_size`.
+The S3 output uses `format json_lines`, `compression gzip`, `json_date_key false`, `use_put_object On`, `total_file_size 5242880`, a `store_dir` and a finite `store_dir_limit_size`.
 The test uses an upload timeout of 2 seconds and a store limit of 64M.
 The S3 output has no `unify_tag` setting. That setting belongs to the GCS output, and it stays off there.
 
@@ -135,23 +135,27 @@ logs/retention=<days>d/platform/cluster=<cluster>/hour=<YYYY-MM-DDTHH>/<uuid>.js
 
 The hour is the first 13 characters of the event's own `time`.
 An event goes to the application prefix only when its audience is `application` and it has `org`, `env`, `project` and `app`.
+The filter also checks only the fields that routing or the typed reader needs: `fields_json` and both bodies are text when present, `truncated` is a list of text when present, and `time` is a real UTC time.
+A line that fails a check stays platform text.
 A line that is not a wamn event becomes a platform record with four fields: `time` from the CRI line, `message` with the original text, `severity` `info` and `audience` `platform`.
 
 ### Results
 
-Run `kept-r2` passed in 16 seconds. Its records are in `/var/tmp/wamn-records/collector-check/33135f182/kept-r2/`.
+Run `review-r2` at commit `1ebe4f813` passed in 17 seconds. Its records are in `/var/tmp/wamn-records/collector-check/1ebe4f813/review-r2/`.
 The test wrote all input as CRI lines with 16 KiB partial lines, and it read only finished objects.
 Every check passed:
 
 - Exact text after the round trip: dates, UTC times, fractional seconds, `+02:00` and `-05:30` offsets, `007`, `00012.50`, the text `null`, `true` and `false`, empty text, an omitted field, a JSON null and nested JSON in `fields_json`, and two escape-heavy bodies of 1 MiB each.
-- The 12 MiB event is whole after CRI reassembly.
+- The 12 MiB event is whole after CRI reassembly, with `total_file_size` at 5 MiB.
 - Each event is under the prefix of its retention, audience, org and event hour.
-- Two applications of one org and hour share one prefix and keep their own `env`, `project` and `app`.
+- Two applications of one org share one prefix and keep their own `env`, `project` and `app`. Their events have one stated time, so the hour does not depend on the clock.
 - A platform event with valid application fields stays in the platform prefix.
 - A late event, with an event time two hours before its CRI line and its upload, is under the hour of its event time.
 - A plain text line and a JSON line that is not a wamn event stay platform text under the hour of their CRI time.
+- Four lines that look like application events also stay platform text, and the typed read of their prefix succeeds: `fields_json` as an object, `truncated` as text, the time `2026-02-30T10:00:00.000000Z`, and a time with a valid hour and the minute 61.
+- A body with `log_payload` off and a body whose real text is `__wamn_nope` both read back as `__wamn_nope`. Their `request_body_disposition` values are `disabled` and `present`.
 - Envelope names inside `fields_json` do not move an event.
-- The writer key has only `s3:PutObject` on `logs/*`. The S3 plugin needs no read or list right, and the writer cannot delete.
+- The writer key has only `s3:PutObject` on `logs/*`. The S3 plugin needs no read or list right. RustFS refuses the writer's read, list, delete and write outside `logs/`.
 - The org reader key can list and read the org's application prefixes under all four retention prefixes. RustFS refuses its list of the bucket root, its list and read of the other org and of the platform prefixes, and its write and delete.
 - RustFS accepts the four lifecycle rules, and the read-back rules have the same prefixes and days.
 
@@ -160,18 +164,20 @@ The encoder always stamps the current time, and the collector, not the encoder, 
 
 | Object | Stored bytes | Uncompressed bytes |
 | --- | --- | --- |
-| `retention=14d/apps/org=alpha`, late event hour | 207 | 263 |
-| `retention=14d/apps/org=alpha`, two applications | 255 | 525 |
-| `retention=14d/platform/cluster=local`, platform text hour | 175 | 305 |
-| `retention=30d/apps/org=alpha`, 1 MiB `fields_json` | 1310 | 1048888 |
-| `retention=7d/apps/org=alpha`, exact text events | 1108 | 10831 |
-| `retention=90d/apps/org=alpha`, two 1 MiB bodies | 18749 | 12583485 |
-| `retention=90d/apps/org=beta` | 207 | 261 |
-| `retention=90d/platform/cluster=local` | 211 | 265 |
+| `retention=14d/apps/org=alpha`, late event hour | 209 | 263 |
+| `retention=14d/apps/org=alpha`, two applications and the two body cases | 437 | 1576 |
+| `retention=14d/platform/cluster=local`, platform text hour | 421 | 2313 |
+| `retention=30d/apps/org=alpha`, 1 MiB `fields_json` | 1304 | 1048888 |
+| `retention=7d/apps/org=alpha`, exact text events | 1088 | 10831 |
+| `retention=90d/apps/org=alpha`, two 1 MiB bodies | 18745 | 12583485 |
+| `retention=90d/apps/org=beta` | 205 | 261 |
+| `retention=90d/platform/cluster=local` | 209 | 265 |
 
-The wamn-storage client reports a refused list or delete with the error type `Other`, and a refused read or write with `AccessDenied`.
-The test therefore makes sure that a refused list or delete fails and changes nothing.
-The later reader cannot tell a refused list from another failure by its type.
+The wamn-storage client reports a refused read, write or delete with `AccessDenied`, and the test requires that type.
+A refused delete is `AccessDenied` because the client sends a single-object DELETE. The bulk DeleteObjects reply carries the refusal only as text.
+A refused list is still `Other`, because object_store keeps the HTTP status of a list in a private type (bead `wamn-81dt0`).
+For a list, the test makes sure that the call fails and that nothing was listed or changed.
+The ignored test `refused_delete_reports_access_denied` in `crates/storage/tests/delete.rs` checks the delete type on RustFS. Run `storage-r2` passed.
 
 ### Store outage
 
