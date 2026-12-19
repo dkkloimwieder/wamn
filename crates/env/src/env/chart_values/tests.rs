@@ -1479,3 +1479,53 @@ async fn submit_restores_publication_member_removed_by_rollback() -> anyhow::Res
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn empty_selection_removes_last_unmapped_member() -> anyhow::Result<()> {
+    use crate::env::operation::PublicationSelection;
+    use crate::env_sql_effects::published_tables;
+    use wamn_test_infrastructure::database;
+
+    let project = database::project().await?;
+    let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+    let instance = "a1b2c3d4".parse()?;
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    database::execute(
+        &mut project.admin().await?,
+        &format!(
+            "CREATE TABLE acme_model.unmapped(id int PRIMARY KEY);
+             ALTER PUBLICATION {} ADD TABLE ONLY acme_model.unmapped",
+            postgres_protocol::escape::escape_identifier(&publication),
+        ),
+    )
+    .await?;
+    let observer = database::observer_url(&project.postgres, &project.database).await?;
+    let before = published_tables(observer.as_str(), &publication).await?;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].name.as_str(), "unmapped");
+    let selection = PublicationSelection::from_manifests(owner.as_str(), &publication, []).await?;
+    assert!(selection.tables.is_empty());
+    let mut values = super::publication_values(
+        &triple,
+        &instance,
+        "billing",
+        &publication,
+        &selection.schemas,
+        &selection.tables,
+    );
+    values["namespace"] = json!(namespace);
+    let objects = template_chart("project", "billing", &namespace, &values)?;
+    let rendered = objects.iter().find(|object| object["kind"] == "Publication");
+    assert_eq!(
+        rendered.map(|object| &object["spec"]["target"]["objects"]),
+        None
+    );
+
+    // No object means no ALTER, and retain skips DROP on removal.
+    let after = published_tables(observer.as_str(), &publication).await?;
+    assert!(after.is_empty(), "members after empty selection: {after:?}");
+    Ok(())
+}
