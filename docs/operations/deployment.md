@@ -336,7 +336,6 @@ The time range is at most 7 days. `--connection-id`, `--run` and `--trace-id` li
 If the result is incomplete, the command prints the rows, names the reason, and exits with an error.
 To let a user read logs without admin rights, give one of the user's roles the `log.read` operation in the project environment.
 The grant covers every app of that project environment.
-The `admin` role holds it already.
 
 ```bash
 wamn grant-permission --app-url "$WAMN_APP_URL" --role <role> --operation wamn-control:log/read

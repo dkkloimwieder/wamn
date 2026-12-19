@@ -159,18 +159,13 @@ impl AuthenticatedCaller {
     /// except a granted host route such as `number_counter.set`
     /// (docs/architecture/data-access.md#setting-a-counter).
     pub fn permits(&self, operation: &str) -> bool {
-        permits(self.admin, operation, |reference| {
-            self.permissions.contains(reference)
-        })
+        self.admin
+            || ((!wamn_routes::is_host_route_operation(operation)
+                || wamn_routes::is_granted_host_route_operation(operation))
+                && self
+                    .permissions
+                    .contains(wamn_package::sealed_operation_reference(operation)))
     }
-}
-
-/// Check a sealed operation against the active roles of one project environment.
-pub fn permits(admin: bool, operation: &str, holds: impl FnOnce(&str) -> bool) -> bool {
-    admin
-        || ((!wamn_routes::is_host_route_operation(operation)
-            || wamn_routes::is_granted_host_route_operation(operation))
-            && holds(wamn_package::sealed_operation_reference(operation)))
 }
 
 /// Authentication facts resolved by the host for one route.
