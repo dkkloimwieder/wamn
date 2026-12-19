@@ -9,7 +9,10 @@ use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 use wamn_app::{
     app_config::AppConfig,
-    ingress::{Header, RoutePolicy, SignatureObservation, authenticate_policy},
+    ingress::{
+        Header, RoutePolicy, SignatureFailure, SignatureObservation, authenticate_policy,
+        signature_unauthorized,
+    },
 };
 use wamn_authentication::{
     authorization::Authorization, route_authentication::PlatformRouteAuthenticator,
@@ -189,5 +192,21 @@ async fn published_signature_accepts_control_hmac_credential() -> anyhow::Result
         Uuid::from(*caller.principal_id()),
         saved.row.service_principal_id
     );
+
+    let mut changed_body = *body;
+    changed_body[0] ^= 1;
+    let mut observed = SignatureObservation::default();
+    let result = authenticate_policy(
+        Some(&auth),
+        &wamn_registry::project_env_key(&app.org, &app.project, &app.env),
+        &attachment_id,
+        RoutePolicy { policy: &policy },
+        &headers,
+        &changed_body,
+        &mut observed,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), signature_unauthorized());
+    assert_eq!(observed.failure, Some(SignatureFailure::InvalidSignature));
     Ok(())
 }

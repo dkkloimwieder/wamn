@@ -6237,7 +6237,6 @@ dependencies = [
  "wamn-envelope",
  "wamn-http-client",
  "wamn-identity-protocol",
- "wamn-key",
  "wamn-log-event",
  "wamn-package",
  "wamn-postgres",

@@ -31,11 +31,13 @@ A failed read answers 503 `authentication-unavailable`.
 The control host checks the org and project flags for its own routes. An edge device reads no status.
 The [status routes](#host-run-routes) of the control host write the row.
 
-An attachment with auth policy `none` or `signature` has no principal, so it cannot write.
-[Route deployment](../../crates/release/src/publish_release.rs) refuses an anonymous attachment to a registered operation or an operation that begins a host transaction.
+An attachment with auth policy `none` has no principal, so it cannot write.
+[Route deployment](../../crates/release/src/publish_release.rs) treats a `signature` attachment the same way, and refuses an anonymous attachment to a registered operation or an operation that begins a host transaction.
 
-An authored attachment selects signature authentication with `{"modes":["signature"],"header":"X-Signature","credential":"<handle>"}` in its `auth-policy`.
+The signature policy is `{"modes":["signature"],"header":"X-Signature","credential":"<handle>"}`.
+Package authoring cannot declare it: the package manifest, the build and the CLI have no signature option.
 The host resolves the handle through the connection facts reader for its project.
+After a valid signature, the runtime returns the connection's active service principal with that principal's grants.
 The HTTP connection uses HMAC with SHA-256 and the same header as the route.
 The credential is `{"secret":"…"}`.
 
