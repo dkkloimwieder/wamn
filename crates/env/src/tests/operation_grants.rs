@@ -36,6 +36,7 @@ async fn admin_role_has_no_rows_and_authored_rows_are_grants_live() -> anyhow::R
         )?;
         let artifact_digest = fixture_artifact_digest(&path)?;
         apply_package(ApplyPackageRequest {
+            previous: None,
             package: PackageRoot {
                 path,
                 artifact_digest: Some(artifact_digest),

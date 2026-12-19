@@ -25,8 +25,9 @@ use wamn_identity_protocol::secret::PatToken;
 use crate::access_token::AccessTokenVerifier;
 use crate::authorization::{Authorization, held_grants};
 use wamn_connection::connection_credentials::MissingCredential;
-use wamn_connection::connection_facts::ConnectionFacts;
+use wamn_connection::connection_facts::{ConnectionDefinition, ConnectionFacts};
 use wamn_connection::connection_memory::ConnectionStatus;
+use wamn_connection_type::http_auth::{AuthType, HmacCredential};
 
 fn refuse(observed: &mut SignatureObservation, failure: SignatureFailure) -> AuthRejection {
     observed.failure = Some(failure);
@@ -130,6 +131,20 @@ impl PlatformRouteAuthenticator {
         if fact.status != ConnectionStatus::Active {
             return Err(refuse(observed, InactiveConnection));
         }
+        let ConnectionDefinition::Http {
+            auth: Ok(AuthType::Hmac { header: configured }),
+            ..
+        } = &answer.definition
+        else {
+            return Err(refuse(observed, UnreadableSecret));
+        };
+        if !configured
+            .as_header_name()
+            .as_str()
+            .eq_ignore_ascii_case(header)
+        {
+            return Err(refuse(observed, InvalidSignature));
+        }
         let credential = fact
             .credential_id
             .ok_or_else(|| refuse(observed, UnreadableSecret))?;
@@ -137,12 +152,9 @@ impl PlatformRouteAuthenticator {
             observed.failure = Some(UnreadableSecret);
             signature_read_error(&error)
         })?;
-        let secret: SignatureSecret = serde_json::from_str(secret.expose())
-            .map_err(|_| refuse(observed, UnreadableSecret))?;
-        if secret.hmac.algorithm != "sha256" {
-            return Err(refuse(observed, UnreadableSecret));
-        }
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.hmac.secret.as_bytes())
+        let key = HmacCredential::parse_secret(secret.expose())
+            .ok_or_else(|| refuse(observed, UnreadableSecret))?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
             .map_err(|_| refuse(observed, UnreadableSecret))?;
         mac.update(body);
         mac.verify_slice(signature.as_bytes())
@@ -206,19 +218,6 @@ impl PlatformRouteAuthenticator {
             active_role,
         ))
     }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignatureSecret {
-    hmac: SignatureHmac,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignatureHmac {
-    algorithm: String,
-    secret: String,
 }
 
 #[async_trait::async_trait]

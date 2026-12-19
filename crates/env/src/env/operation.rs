@@ -1,5 +1,7 @@
 //! Project operations under the registry and project lifecycle locks.
 
+#[cfg(test)]
+mod capture_recovery_live;
 mod rollback;
 
 use super::database::DatabaseConnection;
@@ -199,7 +201,14 @@ pub(super) async fn app(
         "application {name} is not declared"
     );
     if matches!(operation, App::Deploy { .. } | App::Apply(_)) {
-        env_sql_effects::require_project_applied(system, triple).await?;
+        let (instance, applied) = env_sql_effects::read_project_applied(system, triple)
+            .await?
+            .with_context(|| {
+                format!("project {triple} has no applied chart settings. Run env apply.")
+            })?;
+        let saved = [(triple.project.clone(), instance, applied)];
+        let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
+        super::lifecycle::check_project_memory(&[], &saved, capacity)?;
     }
     let connection = env_sql_effects::connection(system, triple).await?;
     platform.prepare_database(&connection).await?;
@@ -411,9 +420,10 @@ async fn apply_sql(
         .iter()
         .map(|(id, _, manifest)| (id, manifest))
         .collect();
-    for (id, _, previous) in &installed {
-        if let Some(next) = packages.manifests.get(id) {
-            require_same_capture(previous, next)?;
+    {
+        let mut client = wamn_postgres::connect(owner).await?;
+        for (id, next) in &packages.manifests {
+            require_release_capture(&mut client, current.get(id).copied(), next).await?;
         }
     }
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
@@ -426,6 +436,7 @@ async fn apply_sql(
     let mut result = Ok(());
     for (id, artifact) in order {
         result = apply_package(ApplyPackageRequest {
+            previous: current.get(id).copied(),
             package: artifact.package_root(),
             database_url: owner.into(),
             migration_database_url: migration.clone(),
@@ -442,17 +453,16 @@ async fn apply_sql(
     // Publish the committed packages even if a later migration failed.
     let mut invalid = Vec::new();
     let capture = async {
-        let mut selection = PublicationSelection::from_manifests(current.values().copied());
+        let mut selection =
+            PublicationSelection::from_manifests(owner, &publication, current.values().copied())
+                .await?;
         if result.is_err() {
             invalid = env_sql_effects::retain_publishable_tables(
                 owner,
-                &publication,
+                &selection.published,
                 &mut selection.tables,
             )
             .await?;
-        } else {
-            env_sql_effects::retain_published_tables(owner, &publication, &mut selection.tables)
-                .await?;
         }
         super::release::update_capture(
             platform,
@@ -491,6 +501,99 @@ fn deployment_result(
     anyhow::bail!(message)
 }
 
+#[derive(Debug)]
+pub(crate) struct CaptureChange {
+    pub(crate) package: PackageName,
+    pub(crate) model: wamn_package::manifest::source_name::SourceName,
+}
+
+impl std::fmt::Display for CaptureChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Package {} cannot change capture for model {} after creation",
+            self.package, self.model
+        )
+    }
+}
+
+impl std::error::Error for CaptureChange {}
+
+pub(crate) async fn require_release_capture(
+    client: &mut sqlx::PgConnection,
+    previous: Option<&PackageManifest>,
+    next: &PackageManifest,
+) -> anyhow::Result<()> {
+    use crate::apply_package::entity_maps::{SchemaMove, relation_maps_sql};
+    use postgres_protocol::escape::escape_identifier;
+    use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
+
+    let package = &next.package.id;
+    let maps = relation_maps_sql(client).await?;
+    if !maps.is_empty() {
+        let mapped = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT map_schema, model_id FROM ({maps}) AS origins
+             JOIN pg_catalog.pg_class AS relation ON relation.oid = origins.relation_oid
+             WHERE package_id = $1"
+        )))
+        .bind(package.as_str())
+        .fetch_all(&mut *client)
+        .await?;
+        for (from_schema, id) in mapped {
+            if let Some(model) = next.models.get(id.as_str())
+                && &model.owner == package
+                && model.schema.as_str() != from_schema
+            {
+                return Err(SchemaMove {
+                    relation: format!("{}.{}", model.schema, model.table),
+                    from_schema,
+                }
+                .into());
+            }
+        }
+    }
+    if let Some(previous) = previous {
+        require_same_capture(previous, next)?;
+    }
+    for (id, model) in &next.models {
+        if &model.owner != package {
+            continue;
+        }
+        let opposite = if model.cdc.is_none() {
+            CDC_EXCLUSION_TABLE
+        } else {
+            ENTITY_TABLE
+        };
+        let schema = escape_identifier(model.schema.as_str());
+        let map = format!("{schema}.{opposite}");
+        // A first install can leave committed tables before either map exists.
+        let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&map)
+            .fetch_one(&mut *client)
+            .await?;
+        if !present {
+            continue;
+        }
+        let conflict: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT FROM {map} WHERE relation_oid=to_regclass($1))"
+        )))
+        .bind(format!(
+            "{schema}.{}",
+            escape_identifier(model.table.as_str())
+        ))
+        .fetch_one(&mut *client)
+        .await?;
+        ensure!(
+            !conflict,
+            CaptureChange {
+                package: package.clone(),
+                model: id.clone(),
+            }
+        );
+    }
+    Ok(())
+}
+
 fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> anyhow::Result<()> {
     let package = &previous.package.id;
     for (id, model) in &previous.models {
@@ -500,7 +603,10 @@ fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> a
         {
             ensure!(
                 model.cdc == replacement.cdc,
-                "Package {package} cannot change capture for model {id} after creation"
+                CaptureChange {
+                    package: package.clone(),
+                    model: id.clone(),
+                }
             );
         }
     }
@@ -510,12 +616,20 @@ fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> a
 pub(super) struct PublicationSelection {
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
     pub tables: Vec<wamn_package::package_schema::PublicationTable>,
+    published: Vec<wamn_package::package_schema::PublicationTable>,
 }
 
 impl PublicationSelection {
-    fn from_manifests<'a>(manifests: impl IntoIterator<Item = &'a PackageManifest>) -> Self {
+    pub(super) async fn from_manifests<'a>(
+        owner: &str,
+        publication: &str,
+        manifests: impl IntoIterator<Item = &'a PackageManifest>,
+    ) -> anyhow::Result<Self> {
+        use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
+        use wamn_package::package_schema::{PublicationTable, captured_models};
+
         let mut schemas = BTreeSet::new();
-        let mut tables = BTreeSet::new();
+        let mut candidates = BTreeMap::new();
         for manifest in manifests {
             schemas.extend(
                 manifest
@@ -523,24 +637,106 @@ impl PublicationSelection {
                     .values()
                     .map(|model| model.schema.clone().into()),
             );
-            tables.extend(wamn_package::package_schema::captured_tables(manifest));
+            for (id, model) in captured_models(manifest) {
+                candidates
+                    .entry(model.schema.as_str())
+                    .or_insert_with(BTreeSet::new)
+                    .insert((model.table.as_str(), model.owner.as_str(), id.as_str()));
+            }
         }
-        Self {
+        // Migrations commit before package metadata. Only send CloudNativePG
+        // additions whose current OID already has its committed reader mapping.
+        let mut client = wamn_postgres::connect(owner).await?;
+        let mapped_schemas: Vec<(String, Vec<sqlx::postgres::types::Oid>)> = sqlx::query_as(
+            "SELECT n.nspname::text, ARRAY(
+                 SELECT r.prrelid FROM pg_publication_rel r
+                 JOIN pg_publication p ON p.oid=r.prpubid
+                 JOIN pg_class c ON c.oid=r.prrelid
+                 WHERE p.pubname=$3 AND c.relnamespace=n.oid
+             )
+             FROM pg_namespace n
+             JOIN pg_class m ON m.relnamespace=n.oid AND m.relname=$1 AND m.relkind='r'
+             JOIN pg_class x ON x.relnamespace=n.oid AND x.relname=$2 AND x.relkind='r'
+             ORDER BY n.nspname",
+        )
+        .bind(ENTITY_TABLE)
+        .bind(CDC_EXCLUSION_TABLE)
+        .bind(publication)
+        .fetch_all(&mut client)
+        .await?;
+        let mut tables = Vec::new();
+        let mut published = Vec::new();
+        for (schema, members) in mapped_schemas {
+            let models = candidates.get(schema.as_str());
+            if models.is_none() && members.is_empty() {
+                continue;
+            }
+            let quoted = postgres_protocol::escape::escape_identifier(&schema);
+            let mapped: Vec<(String, String, String, bool)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT c.relname::text, m.package_id, m.entity_id, c.oid=ANY($2)
+                     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                     JOIN {quoted}.{ENTITY_TABLE} m ON m.relation_oid=c.oid
+                     LEFT JOIN {quoted}.{CDC_EXCLUSION_TABLE} x ON x.relation_oid=c.oid
+                     WHERE n.nspname=$1 AND x.relation_oid IS NULL ORDER BY c.relname"
+                )))
+                .bind(&schema)
+                .bind(&members)
+                .fetch_all(&mut client)
+                .await?;
+            for (name, package, entity, member) in mapped {
+                if member
+                    || models.is_some_and(|models| {
+                        models.contains(&(name.as_str(), package.as_str(), entity.as_str()))
+                    })
+                {
+                    let table = PublicationTable {
+                        schema: schema.parse()?,
+                        name: name.parse()?,
+                    };
+                    if member {
+                        published.push(table.clone());
+                    }
+                    schemas.insert(table.schema.clone().into());
+                    tables.push(table);
+                }
+            }
+        }
+        Ok(Self {
             schemas: schemas.into_iter().collect(),
-            tables: tables.into_iter().collect(),
-        }
+            tables,
+            published,
+        })
     }
 }
 
 pub(super) async fn publication_selection(
     platform: &Platform,
-    owner: &str,
-) -> anyhow::Result<PublicationSelection> {
-    let installed = env_sql_effects::installed_packages_in_database(owner).await?;
+    connection: &wamn_postgres::database::ConnectionConfig,
+    publication: &str,
+    schemas: &mut Vec<wamn_package::canonical_name::CanonicalName>,
+    tables: &mut Option<Vec<wamn_package::package_schema::PublicationTable>>,
+    registered: bool,
+) -> anyhow::Result<()> {
+    if !registered && schemas.is_empty() {
+        if let Some(tables) = tables {
+            tables.clear();
+        }
+        return Ok(());
+    }
+    platform.prepare_database(connection).await?;
+    let owner = connection.to_json()?;
+    let installed = env_sql_effects::installed_packages_in_database(&owner).await?;
     let installed = stage::open(platform, installed).await?;
-    Ok(PublicationSelection::from_manifests(
+    let selection = PublicationSelection::from_manifests(
+        &owner,
+        publication,
         installed.iter().map(|(_, _, manifest)| manifest),
-    ))
+    )
+    .await?;
+    *schemas = selection.schemas;
+    *tables = Some(selection.tables);
+    Ok(())
 }
 
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.
@@ -615,8 +811,7 @@ mod capture_tests {
         )
         .execute(&mut db)
         .await?;
-        let mut published = Vec::new();
-        env_sql_effects::retain_published_tables(url, "changes", &mut published).await?;
+        let published = env_sql_effects::published_tables(url, "changes").await?;
         sqlx::query("ALTER TABLE item DROP CONSTRAINT item_pkey")
             .execute(&mut db)
             .await?;
@@ -625,9 +820,9 @@ mod capture_tests {
             .await
             .unwrap_err();
         let cause = migration.to_string();
-        let mut tables = Vec::new();
+        let mut tables = env_sql_effects::published_tables(url, "changes").await?;
         let invalid =
-            env_sql_effects::retain_publishable_tables(url, "changes", &mut tables).await?;
+            env_sql_effects::retain_publishable_tables(url, &published, &mut tables).await?;
         assert_eq!(tables, published);
         assert!(env_sql_effects::cdc_in_place(&mut db, "changes", &tables).await?);
         let error = deployment_result(Err(migration.into()), &invalid, Ok(()))

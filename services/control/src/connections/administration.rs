@@ -319,6 +319,7 @@ pub(crate) enum Outcome {
 /// A prepared write that can process credentials outside the transaction.
 pub(crate) struct ConnectionWrite {
     logging: LoggingSettings,
+    logging_only: bool,
     expected: Option<ConnectionState>,
     id: Uuid,
     name: String,
@@ -497,6 +498,12 @@ pub(crate) async fn prepare_write(
     });
     Ok(ConnectionWrite {
         logging,
+        logging_only: operation == HostOperation::ConnectionWrite
+            && (logging.level.is_some() || logging.payload.is_some())
+            && credential.is_none()
+            && previous
+                .as_ref()
+                .is_some_and(|(stored, _)| stored == parameters),
         expected: existing.map(|row| row.state),
         id,
         name,
@@ -633,7 +640,7 @@ impl ConnectionWrite {
         Ok(Some(EncryptedCredential { id, encrypted }))
     }
 
-    /// Publish the validated generation. The caller commits before using the result.
+    /// Publish the validated write. The caller commits before using the result.
     pub(crate) async fn publish(
         &self,
         database: &mut Administration<'_, '_>,
@@ -644,6 +651,12 @@ impl ConnectionWrite {
         let current = database.lock_connection(&self.name).await?;
         if current.map(|row| row.state) != self.expected {
             return Err(refuse("invalid_input", "connection"));
+        }
+        if self.logging_only {
+            database.update_logging(self.id, self.logging).await?;
+            return Ok(Outcome::Connection(
+                details(database, facts, self.id).await?,
+            ));
         }
         if let Some(connection) = &self.insert {
             let domain = facts

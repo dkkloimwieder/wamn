@@ -41,9 +41,9 @@ pub fn grant_replication_access_sql(database: &str, role: &str, schema: &str) ->
     )
 }
 
-/// The decode-time map of explicitly declared package mechanism relations that
-/// must not enter the event plane. OID keys preserve the disposition for WAL
-/// written before a rename or replacement; rows are therefore never deleted.
+/// The reader uses this map for excluded models, history and internal tables.
+/// OID keys preserve the disposition for WAL written before a rename or
+/// replacement, so rows are never deleted.
 /// The schema owner owns the map, including when an administrator creates it.
 pub fn ensure_cdc_exclusion_map_sql(schema: &str) -> String {
     format!(
@@ -79,7 +79,7 @@ pub fn upsert_cdc_exclusion_map_sql(schema: &str) -> String {
     )
 }
 
-/// Map each relation OID to its stable package-local entity identity.
+/// Map each captured relation OID to its stable package-local entity identity.
 /// The OID survives a table rename, so the reader can resolve events from
 /// before the rename. `apply-package` updates the map in the same transaction
 /// as the schema change and retains entries for dropped entities so the reader
@@ -193,6 +193,38 @@ pub(crate) async fn ensure_publication(
     create.context("create the project publication")
 }
 
+/// CloudNativePG retains the publication when the chart omits its last table.
+pub(crate) async fn apply_empty_publication(
+    owner: &mut sqlx::PgConnection,
+    capture: &mut sqlx::PgConnection,
+    database: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    ensure_publication(owner, capture, database, name).await?;
+    let members: Option<String> = sqlx::query_scalar(
+        "SELECT string_agg(format('ONLY %I.%I', n.nspname, c.relname), ', ' ORDER BY c.oid)
+         FROM pg_publication_rel r
+         JOIN pg_publication p ON p.oid = r.prpubid
+         JOIN pg_class c ON c.oid = r.prrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE p.pubname = $1",
+    )
+    .bind(name)
+    .fetch_one(&mut *capture)
+    .await?;
+    if let Some(members) = members {
+        sqlx::QueryBuilder::new("ALTER PUBLICATION ")
+            .push(escape_identifier(name))
+            .push(" DROP TABLE ")
+            .push(members)
+            .build()
+            .execute(capture)
+            .await
+            .context("remove retained publication members")?;
+    }
+    Ok(())
+}
+
 /// Prepare the publication, maps and grants before creating the capture position.
 pub async fn apply_cdc_sql(
     admin_database_url: &str,
@@ -222,7 +254,7 @@ pub async fn apply_cdc_sql(
     .context("restore CDC maps and grants")?;
     let mut capture = wamn_postgres::connect(capture_database_url).await?;
     if tables.is_empty() {
-        ensure_publication(&mut client, &mut capture, database, cdc_name).await?;
+        apply_empty_publication(&mut client, &mut capture, database, cdc_name).await?;
     }
     drop(client);
     crate::env_sql_effects::wait_publication(admin_database_url, cdc_name, tables).await?;

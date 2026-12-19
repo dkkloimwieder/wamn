@@ -288,6 +288,25 @@ impl<'a, 'session> Administration<'a, 'session> {
         Ok(())
     }
 
+    pub(crate) async fn update_logging(
+        &mut self,
+        id: Uuid,
+        logging: LoggingSettings,
+    ) -> Result<(), ConnectionError> {
+        sqlx::query(
+            "UPDATE platform.connection
+             SET log_level=COALESCE($2,log_level),log_payload=COALESCE($3,log_payload)
+             WHERE id=$1",
+        )
+        .bind(id)
+        .bind(logging.level.map(wamn_log_event::Severity::as_str))
+        .bind(logging.payload)
+        .execute(&mut **self.project)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
     pub(crate) async fn write_generation(
         &mut self,
         id: Uuid,

@@ -225,8 +225,7 @@ pub(crate) async fn require_published_capture(
     publication: &str,
     manifests: &BTreeMap<PackageName, PackageManifest>,
 ) -> anyhow::Result<()> {
-    let mut published = Vec::new();
-    retain_published_tables(owner, publication, &mut published).await?;
+    let published = published_tables(owner, publication).await?;
     for (package, manifest) in manifests {
         for (id, model) in &manifest.models {
             if &model.owner == package && model.cdc.is_some() {
@@ -242,13 +241,11 @@ pub(crate) async fn require_published_capture(
     Ok(())
 }
 
-/// Removing a declaration does not change capture on a surviving table.
-/// PostgreSQL tracks renames and removes membership when a table is dropped.
-pub(crate) async fn retain_published_tables(
+/// Read the actual membership, including tables with no committed mapping.
+pub(crate) async fn published_tables(
     owner: &str,
     publication: &str,
-    tables: &mut Vec<PublicationTable>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<PublicationTable>> {
     let mut project = connect(owner).await?;
     let retained: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname::text, c.relname::text
@@ -259,6 +256,7 @@ pub(crate) async fn retain_published_tables(
     .bind(publication)
     .fetch_all(&mut project)
     .await?;
+    let mut tables = Vec::with_capacity(retained.len());
     for (schema, name) in retained {
         tables.push(PublicationTable {
             schema: schema.parse()?,
@@ -266,8 +264,7 @@ pub(crate) async fn retain_published_tables(
         });
     }
     tables.sort_unstable();
-    tables.dedup();
-    Ok(())
+    Ok(tables)
 }
 
 /// PostgreSQL must identify old rows for UPDATE and DELETE on every member.
@@ -283,11 +280,10 @@ pub(crate) async fn require_replica_identity(
     Ok(())
 }
 
-/// Filter stale declarations before restoring current members. Return the
-/// published tables that need repair after a failed migration.
+/// Skip invalid additions but report existing members that need repair.
 pub(crate) async fn retain_publishable_tables(
     owner: &str,
-    publication: &str,
+    published: &[PublicationTable],
     tables: &mut Vec<PublicationTable>,
 ) -> anyhow::Result<Vec<String>> {
     let invalid = unpublishable_tables(&mut connect(owner).await?, tables).await?;
@@ -296,8 +292,7 @@ pub(crate) async fn retain_publishable_tables(
             .iter()
             .any(|(schema, name)| table.schema.as_str() == schema && table.name.as_str() == name)
     };
-    tables.retain(|table| !is_invalid(table));
-    retain_published_tables(owner, publication, tables).await?;
+    tables.retain(|table| !is_invalid(table) || published.contains(table));
     Ok(tables
         .iter()
         .filter(|table| is_invalid(table))

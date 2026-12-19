@@ -57,6 +57,7 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
     let scratch = tempfile::tempdir()?;
     let request = async |package| {
         apply_package::apply_package(ApplyPackageRequest {
+            previous: None,
             package,
             database_url: database.as_str().to_owned(),
             migration_database_url: migration_input.clone(),
@@ -83,7 +84,10 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
         write_package(scratch.path(), "second", "item", "1.0.0", "SELECT 1")?,
         write_package(scratch.path(), "first", "replacement", "2.0.0", INITIAL)?,
     ] {
-        assert!(request(package).await.is_err());
+        let error = request(package)
+            .await
+            .expect_err("accepted relation rebinding");
+        assert!(error.is::<apply_package::entity_maps::EntityRebind>());
         let (oid, original_mapping): (sqlx::postgres::types::Oid,bool) = sqlx::query_as(
             "SELECT relation_oid::oid, package_id='first' AND entity_id='item' FROM fixture_app.wamn_entity WHERE relation_oid='fixture_app.item'::regclass")
             .fetch_one(&mut admin).await?;

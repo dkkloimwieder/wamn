@@ -90,12 +90,18 @@ fn write_package(root: &Path) {
 ///
 /// The `apply-package` verb takes only a pushed artifact, so the fixture tree
 /// stands in for one under a digest of its own bytes.
-async fn apply(url: &str, migration: &str, package: &Path) -> anyhow::Result<()> {
+async fn apply(
+    url: &str,
+    migration: &str,
+    package: &Path,
+    previous: Option<&wamn_component_policy::PackageManifest>,
+) -> anyhow::Result<()> {
     let package = PackageRoot {
         path: package.to_path_buf(),
         artifact_digest: Some(fixture_artifact_digest(package)?),
     };
     apply_package::apply_package(ApplyPackageRequest {
+        previous,
         migration_database_url: migration.to_owned(),
         package,
         database_url: url.to_owned(),
@@ -218,7 +224,7 @@ async fn history_table_creation_waits_for_a_running_prune() {
     let mut admin = connect(&url).await;
     let package = tempfile::tempdir().expect("create a temporary package directory");
     write_package(package.path());
-    apply(&url, migration.as_str(), package.path())
+    apply(&url, migration.as_str(), package.path(), None)
         .await
         .expect("apply the fixture package");
     let expired = seed(
@@ -270,11 +276,16 @@ async fn history_table_creation_waits_for_a_running_prune() {
             .append_pair("application_name", "history_lock_apply");
     }
     let applying_package = package.path().to_owned();
+    let installed = wamn_component_policy::PackageManifest::from_slice(
+        &std::fs::read(applying_package.join(COMPILED_MANIFEST)).unwrap(),
+    )
+    .unwrap();
     let applying = tokio::spawn(async move {
         apply(
             applying_url.as_str(),
             applying_migration.as_str(),
             &applying_package,
+            Some(&installed),
         )
         .await
     });

@@ -226,9 +226,18 @@ async fn stop_compute(
     super::release::upgrade_host(platform, org, env, &values).await?;
     resources::wait_for_hosts(platform, &name::env_host_name(org, env), |_| true).await?;
 
-    for (project, instance, applied) in active {
+    for (project, instance, mut applied) in active {
         let triple = Triple::new(org.clone(), env.clone(), project);
         let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
+        super::operation::publication_selection(
+            platform,
+            &connection,
+            &name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance),
+            &mut applied.schemas,
+            &mut applied.tables,
+            false,
+        )
+        .await?;
         let apps = env_sql_effects::app_names(lock, &triple).await?;
         let mut values = chart_values::project_values(
             platform,
@@ -278,6 +287,7 @@ pub(super) async fn active_projects<'a>(
     sizing: HostSizing,
 ) -> anyhow::Result<Vec<Project<'a>>> {
     let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    lifecycle::check_project_memory(&[], &active, sizing.requested)?;
     read_projects(lock, org, env, settings, sizing, std::iter::empty(), active).await
 }
 
@@ -461,12 +471,15 @@ async fn apply_project<'a>(
                 .database_cluster_exists(&name::project_cluster(&connection.database))
                 .await?)
     {
-        platform.prepare_database(connection).await?;
-        let mut selection = super::operation::publication_selection(platform, &owner).await?;
-        env_sql_effects::retain_published_tables(&owner, &publication, &mut selection.tables)
-            .await?;
-        project.schemas = selection.schemas;
-        project.tables = Some(selection.tables);
+        super::operation::publication_selection(
+            platform,
+            connection,
+            &publication,
+            &mut project.schemas,
+            &mut project.tables,
+            registered,
+        )
+        .await?;
     } else {
         project.schemas.clear();
         project.tables = Some(Vec::new());
@@ -521,6 +534,9 @@ async fn apply_project<'a>(
             .await?;
             let tables = applied.tables.as_deref().unwrap_or_default();
             if registered {
+                release
+                    .apply_empty_publication(&publication, &applied)
+                    .await?;
                 env_sql_effects::wait_publication(&owner, &publication, tables).await?;
             } else {
                 platform.prepare_database(&capture).await?;

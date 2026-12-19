@@ -2,7 +2,7 @@
 
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, de::DeserializeOwned};
-use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType};
+use wamn_connection_type::http_auth::{ApiKeyLocation, AuthType, HmacCredential, parse_credential};
 
 use super::{AuthorityDecision, ConnectionError, Request, outbound_headers};
 
@@ -19,21 +19,13 @@ struct ApiKey {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HmacCredential {
-    secret: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Aws {
     access_key_id: String,
     secret_access_key: String,
 }
 
 pub(super) fn parse<T: DeserializeOwned>(material: &str) -> Result<T, ConnectionError> {
-    if !material.trim_start().starts_with('{') {
-        return Err(ConnectionError::CredentialUnavailable);
-    }
-    serde_json::from_str(material).map_err(|_| ConnectionError::CredentialUnavailable)
+    parse_credential(material).ok_or(ConnectionError::CredentialUnavailable)
 }
 
 fn basic(material: &str) -> Result<Basic, ConnectionError> {
@@ -52,12 +44,8 @@ fn api_key(material: &str) -> Result<ApiKey, ConnectionError> {
     Ok(value)
 }
 
-fn hmac_secret(material: &str) -> Result<HmacCredential, ConnectionError> {
-    let value: HmacCredential = parse(material)?;
-    if value.secret.is_empty() {
-        return Err(ConnectionError::CredentialUnavailable);
-    }
-    Ok(value)
+fn hmac_secret(material: &str) -> Result<String, ConnectionError> {
+    HmacCredential::parse_secret(material).ok_or(ConnectionError::CredentialUnavailable)
 }
 
 fn aws(material: &str) -> Result<Aws, ConnectionError> {
@@ -152,8 +140,8 @@ pub(super) fn headers(
         AuthType::Hmac { header } => {
             use hmac::{Hmac, KeyInit as _, Mac as _};
 
-            let credential = hmac_secret(material)?;
-            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(credential.secret.as_bytes())
+            let secret = hmac_secret(material)?;
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
                 .map_err(|_| unavailable())?;
             mac.update(request.body.as_deref().unwrap_or_default());
             let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
