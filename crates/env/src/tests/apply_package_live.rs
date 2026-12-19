@@ -57,6 +57,7 @@ async fn package_apply_refuses_rebinding_an_existing_relation() -> anyhow::Resul
     let scratch = tempfile::tempdir()?;
     let request = async |package| {
         apply_package::apply_package(ApplyPackageRequest {
+            previous: None,
             package,
             database_url: database.as_str().to_owned(),
             migration_database_url: migration_input.clone(),

@@ -1,12 +1,12 @@
 //! Capture across package releases and partially committed migrations.
 
 use super::{
-    ApplyPackageRequest, PackageManifest, PublicationSelection, apply_package, env_sql_effects,
-    require_same_capture,
+    ApplyPackageRequest, CaptureChange, PackageManifest, PublicationSelection, apply_package,
+    env_sql_effects,
 };
 use anyhow::{Result, ensure};
 use sqlx::postgres::types::Oid;
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 use wamn_cdc_reader::replication::ReplicationSource;
 use wamn_event::reader::{RelationClassification, ReplicationFrame, ReplicationInput};
 use wamn_package::manifest::CdcDisposition;
@@ -23,11 +23,12 @@ fn release(version: &str) -> Result<PackageManifest> {
     }))?)
 }
 
-fn request(
+fn request<'a>(
     project: &database::Project,
     root: &Path,
     manifest: &PackageManifest,
-) -> Result<ApplyPackageRequest> {
+    previous: Option<&'a PackageManifest>,
+) -> Result<ApplyPackageRequest<'a>> {
     fs::create_dir_all(root.join("generated"))?;
     fs::create_dir_all(root.join("migrations"))?;
     let bytes = serde_json::to_vec(manifest)?;
@@ -37,6 +38,7 @@ fn request(
         "CREATE TABLE fixture_app.item(id int PRIMARY KEY)",
     )?;
     Ok(ApplyPackageRequest {
+        previous,
         package: PackageRoot {
             path: root.to_owned(),
             artifact_digest: Some(wamn_digest::bytes_sha256(&bytes)),
@@ -64,52 +66,75 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
     let project = database::project().await?;
     let scratch = tempfile::tempdir()?;
     let root = scratch.path();
-    let installed = release("1.0.0")?;
-    apply_package(request(&project, root, &installed)?).await?;
+    let mut installed = release("1.0.0")?;
+    let mut other = installed.models["item"].clone();
+    other.table = "other".parse()?;
+    installed.models.insert(other.table.clone(), other);
+    let initial = request(&project, root, &installed, None)?;
+    fs::write(
+        root.join("migrations/0002_other.sql"),
+        "CREATE TABLE fixture_app.other(id int PRIMARY KEY)",
+    )?;
+    apply_package(initial).await?;
     let mut observer = database::observer(&project.postgres, &project.database).await?;
     let name = publication(&mut observer).await?;
     let mut admin = project.admin().await?;
-    // CloudNativePG owns membership in deployment. Apply its selected table here.
-    let publish = format!(
-        "ALTER PUBLICATION {} SET TABLE ONLY fixture_app.item",
-        postgres_protocol::escape::escape_identifier(&name)
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(publish.as_str()))
-        .execute(&mut admin)
-        .await?;
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    // CloudNativePG applies the selected members in deployment.
+    let publish = |selection: &PublicationSelection| {
+        use postgres_protocol::escape::escape_identifier;
+        let members = selection
+            .tables
+            .iter()
+            .map(|table| {
+                format!(
+                    "ONLY {}.{}",
+                    escape_identifier(table.schema.as_str()),
+                    escape_identifier(table.name.as_str())
+                )
+            })
+            .collect::<Vec<_>>();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER PUBLICATION {} SET TABLE {}",
+            escape_identifier(&name),
+            members.join(", ")
+        )))
+    };
+    let initial = PublicationSelection::from_manifests(owner.as_str(), [&installed]).await?;
+    publish(&initial).execute(&mut admin).await?;
     let oid = || sqlx::query_scalar::<_, Oid>("SELECT 'fixture_app.item'::regclass::oid");
     let original = oid().fetch_one(&mut observer).await?;
     fs::write(
-        root.join("migrations/0002_replace.sql"),
+        root.join("migrations/0003_replace.sql"),
         "DROP TABLE fixture_app.item; CREATE TABLE fixture_app.item(id int PRIMARY KEY)",
     )?;
-    fs::write(root.join("migrations/0003_fail.sql"), "SELECT 1 / 0")?;
-    let failed = apply_package(request(&project, root, &release("2.0.0")?)?)
+    fs::write(root.join("migrations/0004_fail.sql"), "SELECT 1 / 0")?;
+    let mut next = release("2.0.0")?;
+    next.models.clone_from(&installed.models);
+    let failed = apply_package(request(&project, root, &next, Some(&installed))?)
         .await
         .unwrap_err();
     ensure!(
         matches!(
             failed.downcast_ref::<sqlx::migrate::MigrateError>(),
-            Some(sqlx::migrate::MigrateError::ExecuteMigration(_, 3))
+            Some(sqlx::migrate::MigrateError::ExecuteMigration(_, 4))
         ),
-        "expected migration 3 to fail"
+        "expected migration 4 to fail"
     );
     let replacement = oid().fetch_one(&mut observer).await?;
     assert_ne!(original, replacement);
 
-    let mut selection = PublicationSelection::from_manifests([&installed]);
-    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let mut selection = PublicationSelection::from_manifests(owner.as_str(), [&installed]).await?;
     let invalid =
         env_sql_effects::retain_publishable_tables(owner.as_str(), &name, &mut selection.tables)
             .await?;
     ensure!(invalid.is_empty());
-    assert_eq!(
-        selection.tables,
-        wamn_package::package_schema::captured_tables(&installed).collect::<Vec<_>>()
-    );
-    sqlx::raw_sql(sqlx::AssertSqlSafe(publish.as_str()))
-        .execute(&mut admin)
-        .await?;
+    publish(&selection).execute(&mut admin).await?;
+
+    // An ordinary refresh before retry must also leave the unmapped OID out.
+    let mut refresh = PublicationSelection::from_manifests(owner.as_str(), [&installed]).await?;
+    env_sql_effects::retain_published_tables(owner.as_str(), &name, &mut refresh.tables).await?;
+    assert_eq!(refresh.tables, selection.tables);
     let capture = project.login_url(wamn_role::CDC_LOGIN)?;
     crate::capture_sql::apply_cdc_sql(
         owner.as_str(),
@@ -120,18 +145,7 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
         &selection.tables,
     )
     .await?;
-    let members: Vec<Oid> = sqlx::query_scalar("SELECT prrelid FROM pg_publication_rel JOIN pg_publication ON prpubid=pg_publication.oid WHERE pubname=$1")
-        .bind(&name).fetch_all(&mut observer).await?;
-    let maps: Vec<(Oid, String, String, String)> = sqlx::query_as(
-        "SELECT relation_oid,table_name,package_id,entity_id FROM fixture_app.wamn_entity",
-    )
-    .fetch_all(&mut observer)
-    .await?;
-    eprintln!(
-        "original={original:?} replacement={replacement:?} publication={members:?} mappings={maps:?}"
-    );
-    assert!(members.contains(&replacement));
-    let source = ReplicationSource::prepare(capture.as_str(), name)
+    let source = ReplicationSource::prepare(capture.as_str(), name.clone())
         .await
         .map_err(|_| anyhow::anyhow!("reader preparation failed"))?;
     #[expect(
@@ -142,9 +156,11 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
         .open(Default::default())
         .await
         .map_err(|e| anyhow::anyhow!("reader open failed {:?}", e.fate))?;
-    sqlx::query("INSERT INTO fixture_app.item VALUES (42)")
-        .execute(&mut admin)
-        .await?;
+    sqlx::raw_sql(
+        "INSERT INTO fixture_app.item VALUES (42); INSERT INTO fixture_app.other VALUES (42)",
+    )
+    .execute(&mut admin)
+    .await?;
     let read = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(frame) = session.next_frame().await? {
             if let ReplicationFrame::Row {
@@ -154,26 +170,44 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
                 ..
             } = frame
             {
-                eprintln!("reader relation={relation_oid} table={schema}.{table}");
-                assert_eq!(relation_oid, replacement.0);
-                return session
+                let classification = session
                     .relation_classification(&schema, relation_oid)
-                    .await
-                    .map(Some);
+                    .await?;
+                assert!(matches!(
+                    classification,
+                    RelationClassification::Entity { package_id, entity_id }
+                    if package_id == installed.package.id && entity_id == table.as_ref()
+                ));
+                if table.as_ref() == "other" {
+                    return Ok::<_, wamn_event::reader::SessionFailure>(true);
+                }
             }
         }
-        Ok(None)
+        Ok(false)
     })
     .await?;
     session.shutdown().await;
-    eprintln!(
-        "reader classification={:?}",
-        read.as_ref().map_err(|e| &e.fate)
-    );
-    assert!(
-        matches!(read, Ok(Some(RelationClassification::Entity { package_id, entity_id }))
-        if package_id == installed.package.id && installed.models.contains_key(entity_id.as_str()))
-    );
+    assert!(matches!(read, Ok(true)));
+
+    fs::write(root.join("migrations/0004_fail.sql"), "SELECT 1")?;
+    apply_package(request(&project, root, &next, Some(&installed))?).await?;
+    let mut retry = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    env_sql_effects::retain_published_tables(owner.as_str(), &name, &mut retry.tables).await?;
+    publish(&retry).execute(&mut admin).await?;
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM pg_publication_rel r JOIN pg_publication p ON p.oid=r.prpubid
+            JOIN fixture_app.wamn_entity m ON m.relation_oid=r.prrelid
+            WHERE p.pubname=$1 AND r.prrelid=$2 AND m.package_id=$3 AND m.entity_id='item'
+         ) AND EXISTS (SELECT FROM fixture_app.wamn_entity WHERE relation_oid=$4)",
+    )
+    .bind(&name)
+    .bind(replacement)
+    .bind(next.package.id.as_str())
+    .bind(original)
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(mapped);
     Ok(())
 }
 
@@ -185,44 +219,86 @@ async fn surviving_excluded_table_cannot_return_as_captured() -> Result<()> {
     let root = scratch.path();
     let mut initial = release("1.0.0")?;
     initial.models.get_mut("item").unwrap().cdc = Some(CdcDisposition::Excluded);
-    apply_package(request(&project, root, &initial)?).await?;
+    apply_package(request(&project, root, &initial, None)?).await?;
     let mut observer = database::observer(&project.postgres, &project.database).await?;
-    let name = publication(&mut observer).await?;
     let oid = || sqlx::query_scalar::<_, Oid>("SELECT 'fixture_app.item'::regclass::oid");
     let original = oid().fetch_one(&mut observer).await?;
     let mut removed = release("2.0.0")?;
     removed.models.clear();
-    require_same_capture(&initial, &removed)?;
-    apply_package(request(&project, root, &removed)?).await?;
+    apply_package(request(&project, root, &removed, Some(&initial))?).await?;
     assert_eq!(oid().fetch_one(&mut observer).await?, original);
+    let digest = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_digest FROM catalog.package WHERE package_id=$1",
+        )
+        .bind(removed.package.id.as_str())
+    };
+    let installed = digest().fetch_one(&mut observer).await?;
 
     let next = release("3.0.0")?;
-    let manifests = BTreeMap::from([(next.package.id.clone(), next)]);
-    let returning = &manifests[&initial.package.id];
+    let error = apply_package(request(&project, root, &next, Some(&removed))?)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<CaptureChange>().is_some());
+    assert_eq!(digest().fetch_one(&mut observer).await?, installed);
+    assert_eq!(oid().fetch_one(&mut observer).await?, original);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn surviving_excluded_table_can_return_as_excluded() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let mut initial = release("1.0.0")?;
+    initial.models.get_mut("item").unwrap().cdc = Some(CdcDisposition::Excluded);
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let oid = || sqlx::query_scalar::<_, Oid>("SELECT 'fixture_app.item'::regclass::oid");
+    let original = oid().fetch_one(&mut observer).await?;
+    let mut removed = release("2.0.0")?;
+    removed.models.clear();
+    apply_package(request(&project, root, &removed, Some(&initial))?).await?;
+
+    let mut next = release("3.0.0")?;
+    next.models = initial.models;
+    apply_package(request(&project, root, &next, Some(&removed))?).await?;
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    let check = match require_same_capture(&removed, returning) {
-        Ok(()) => {
-            env_sql_effects::require_published_capture(owner.as_str(), &name, &manifests).await
-        }
-        err => err,
-    };
-    let refused = match check {
-        Err(error) if error.is::<sqlx::Error>() => return Err(error),
-        Err(_) => true,
-        Ok(()) => false,
-    };
-    eprintln!("table={original:?} excluded to captured refused before migration={refused}");
-    if !refused {
-        apply_package(request(&project, root, returning)?).await?;
-        let selected = PublicationSelection::from_manifests([returning]);
-        eprintln!(
-            "returning release applied, selected tables={:?}",
-            selected.tables
-        );
-    }
-    assert!(
-        refused,
-        "capture must remain fixed while the table survives"
+    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    assert!(selection.tables.is_empty());
+    assert_eq!(oid().fetch_one(&mut observer).await?, original);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn dropped_excluded_table_can_return_as_captured() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let mut initial = release("1.0.0")?;
+    initial.models.get_mut("item").unwrap().cdc = Some(CdcDisposition::Excluded);
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut removed = release("2.0.0")?;
+    removed.models.clear();
+    fs::write(
+        root.join("migrations/0002_drop.sql"),
+        "DROP TABLE fixture_app.item",
+    )?;
+    apply_package(request(&project, root, &removed, Some(&initial))?).await?;
+
+    let next = release("3.0.0")?;
+    fs::copy(
+        root.join("migrations/0001_create.sql"),
+        root.join("migrations/0003_recreate.sql"),
+    )?;
+    apply_package(request(&project, root, &next, Some(&removed))?).await?;
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    assert_eq!(
+        selection.tables,
+        wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
     );
     Ok(())
 }

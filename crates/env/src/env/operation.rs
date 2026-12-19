@@ -413,9 +413,10 @@ async fn apply_sql(
         .iter()
         .map(|(id, _, manifest)| (id, manifest))
         .collect();
-    for (id, _, previous) in &installed {
-        if let Some(next) = packages.manifests.get(id) {
-            require_same_capture(previous, next)?;
+    {
+        let mut client = wamn_postgres::connect(owner).await?;
+        for (id, next) in &packages.manifests {
+            require_release_capture(&mut client, current.get(id).copied(), next).await?;
         }
     }
     env_sql_effects::check_capture_workflows(owner, &triple.env, &packages.manifests).await?;
@@ -428,6 +429,7 @@ async fn apply_sql(
     let mut result = Ok(());
     for (id, artifact) in order {
         result = apply_package(ApplyPackageRequest {
+            previous: current.get(id).copied(),
             package: artifact.package_root(),
             database_url: owner.into(),
             migration_database_url: migration.clone(),
@@ -444,7 +446,8 @@ async fn apply_sql(
     // Publish the committed packages even if a later migration failed.
     let mut invalid = Vec::new();
     let capture = async {
-        let mut selection = PublicationSelection::from_manifests(current.values().copied());
+        let mut selection =
+            PublicationSelection::from_manifests(owner, current.values().copied()).await?;
         if result.is_err() {
             invalid = env_sql_effects::retain_publishable_tables(
                 owner,
@@ -493,6 +496,61 @@ fn deployment_result(
     anyhow::bail!(message)
 }
 
+#[derive(Debug)]
+struct CaptureChange {
+    package: PackageName,
+    model: wamn_package::manifest::source_name::SourceName,
+}
+
+impl std::fmt::Display for CaptureChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Package {} cannot change capture for model {} after creation",
+            self.package, self.model
+        )
+    }
+}
+
+impl std::error::Error for CaptureChange {}
+
+pub(crate) async fn require_release_capture(
+    client: &mut sqlx::PgConnection,
+    previous: Option<&PackageManifest>,
+    next: &PackageManifest,
+) -> anyhow::Result<()> {
+    let package = &next.package.id;
+    if let Some(previous) = previous {
+        require_same_capture(previous, next)?;
+    }
+    for (id, model) in wamn_package::package_schema::captured_models(next) {
+        if previous.is_some_and(|manifest| {
+            manifest.models.get(id).is_some_and(|old| {
+                &old.owner == package && old.schema == model.schema && old.table == model.table
+            })
+        }) {
+            continue;
+        }
+        // A missing declaration can leave its table behind across releases.
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p'))",
+        )
+        .bind(model.schema.as_str())
+        .bind(model.table.as_str())
+        .fetch_one(&mut *client)
+        .await?;
+        ensure!(
+            !exists,
+            CaptureChange {
+                package: package.clone(),
+                model: id.clone(),
+            }
+        );
+    }
+    Ok(())
+}
+
 fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> anyhow::Result<()> {
     let package = &previous.package.id;
     for (id, model) in &previous.models {
@@ -502,7 +560,10 @@ fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> a
         {
             ensure!(
                 model.cdc == replacement.cdc,
-                "Package {package} cannot change capture for model {id} after creation"
+                CaptureChange {
+                    package: package.clone(),
+                    model: id.clone(),
+                }
             );
         }
     }
@@ -515,9 +576,15 @@ pub(super) struct PublicationSelection {
 }
 
 impl PublicationSelection {
-    fn from_manifests<'a>(manifests: impl IntoIterator<Item = &'a PackageManifest>) -> Self {
+    async fn from_manifests<'a>(
+        owner: &str,
+        manifests: impl IntoIterator<Item = &'a PackageManifest>,
+    ) -> anyhow::Result<Self> {
+        use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
+        use wamn_package::package_schema::{PublicationTable, captured_models};
+
         let mut schemas = BTreeSet::new();
-        let mut tables = BTreeSet::new();
+        let mut candidates = BTreeMap::new();
         for manifest in manifests {
             schemas.extend(
                 manifest
@@ -525,12 +592,43 @@ impl PublicationSelection {
                     .values()
                     .map(|model| model.schema.clone().into()),
             );
-            tables.extend(wamn_package::package_schema::captured_tables(manifest));
+            for (id, model) in captured_models(manifest) {
+                candidates
+                    .entry(&model.schema)
+                    .or_insert_with(BTreeSet::new)
+                    .insert((model.table.as_str(), model.owner.as_str(), id.as_str()));
+            }
         }
-        Self {
+        // Migrations commit before package metadata. Only send CloudNativePG
+        // additions whose current OID already has its committed reader mapping.
+        let mut client = wamn_postgres::connect(owner).await?;
+        let mut tables = Vec::new();
+        for (schema, models) in candidates {
+            let quoted = postgres_protocol::escape::escape_identifier(schema.as_str());
+            let mapped: Vec<(String, String, String)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT c.relname::text, m.package_id, m.entity_id
+                     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                     JOIN {quoted}.{ENTITY_TABLE} m ON m.relation_oid=c.oid
+                     LEFT JOIN {quoted}.{CDC_EXCLUSION_TABLE} x ON x.relation_oid=c.oid
+                     WHERE n.nspname=$1 AND x.relation_oid IS NULL ORDER BY c.relname"
+                )))
+                .bind(schema.as_str())
+                .fetch_all(&mut client)
+                .await?;
+            for (name, package, entity) in mapped {
+                if models.contains(&(name.as_str(), package.as_str(), entity.as_str())) {
+                    tables.push(PublicationTable {
+                        schema: schema.clone(),
+                        name: name.parse()?,
+                    });
+                }
+            }
+        }
+        Ok(Self {
             schemas: schemas.into_iter().collect(),
-            tables: tables.into_iter().collect(),
-        }
+            tables,
+        })
     }
 }
 
@@ -540,9 +638,8 @@ pub(super) async fn publication_selection(
 ) -> anyhow::Result<PublicationSelection> {
     let installed = env_sql_effects::installed_packages_in_database(owner).await?;
     let installed = stage::open(platform, installed).await?;
-    Ok(PublicationSelection::from_manifests(
-        installed.iter().map(|(_, _, manifest)| manifest),
-    ))
+    PublicationSelection::from_manifests(owner, installed.iter().map(|(_, _, manifest)| manifest))
+        .await
 }
 
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.

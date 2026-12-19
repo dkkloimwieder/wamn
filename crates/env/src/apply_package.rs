@@ -50,7 +50,7 @@ async fn prepare_package(
 }
 
 /// Apply an absent package or advance its installed SQL with append-only migrations.
-pub(crate) async fn apply_package(request: ApplyPackageRequest) -> anyhow::Result<()> {
+pub(crate) async fn apply_package(request: ApplyPackageRequest<'_>) -> anyhow::Result<()> {
     let directory = wamn_release::package_source::read_package_root(&request.package)?;
     let migration_root = wamn_release::package_source::migration_root(&request.package.path);
     let package = prepare_package(directory, &migration_root).await?;
@@ -70,6 +70,7 @@ pub(crate) async fn apply_package(request: ApplyPackageRequest) -> anyhow::Resul
         &request.migration_database_url,
         &request.database_url,
         &request.project_env_key(),
+        request.previous,
         package,
     )
     .await;
@@ -82,6 +83,7 @@ async fn apply(
     migration_input: &str,
     catalog_input: &str,
     project_env_key: &wamn_registry::ProjectEnvKey,
+    previous: Option<&PackageManifest>,
     package: PreparedPackage,
 ) -> anyhow::Result<()> {
     let plan = package_metadata::<wamn_component_policy::ComponentDescriptor>(&package.directory)?;
@@ -149,6 +151,7 @@ async fn apply(
             .ok_or_else(|| ApplyPackageError::artifact_required(&coordinate))?,
     );
     let applied = load_applied_package(&mut tx, package_id).await?;
+    crate::env::operation::require_release_capture(&mut tx, previous, &package.manifest).await?;
     let installed_migrations =
         read_package_migrations(&mut tx, project_env_key, package_id).await?;
     validate_append(&package.migrations, &installed_migrations)?;
@@ -255,7 +258,8 @@ async fn ensure_model_schemas(
 
 /// Inputs of one exact package application.
 #[derive(Debug)]
-pub(crate) struct ApplyPackageRequest {
+pub(crate) struct ApplyPackageRequest<'a> {
+    pub previous: Option<&'a PackageManifest>,
     /// Package root containing strict wamn.json and migrations/, with the
     /// digest of the verified artifact it was opened from.
     pub package: PackageRoot,
@@ -271,7 +275,7 @@ pub(crate) struct ApplyPackageRequest {
     pub env: wamn_registry::EnvName,
 }
 
-impl ApplyPackageRequest {
+impl ApplyPackageRequest<'_> {
     /// The composed environment key derived from the environment coordinate.
     pub fn project_env_key(&self) -> wamn_registry::ProjectEnvKey {
         wamn_registry::project_env_key(&self.org, &self.project, &self.env)
