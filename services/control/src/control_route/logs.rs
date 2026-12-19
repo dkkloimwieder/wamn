@@ -5,7 +5,7 @@ use std::{path::Path, time::Instant};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use wamn_app::native_routes::{DeliveryError, Refusal, parse_route};
-use wamn_authentication::authorization::{held_grants, principal_grants};
+use wamn_authentication::authorization::principal_grants;
 use wamn_identity_protocol::PrincipalId;
 use wamn_log_event::{LogContext, Severity, emit};
 use wamn_routes::{
@@ -56,6 +56,7 @@ fn query(input: &LogReadRequest, max_rows: u32) -> Result<Query<'_>, Refusal> {
 enum AccessRefusal {
     UnknownProject,
     UnknownEnv,
+    NoAccess,
     NoLogin,
     InactiveUser,
     NoGrant,
@@ -77,11 +78,10 @@ async fn project_log_access(
     if grants.present && !grants.active {
         return Ok(Some(AccessRefusal::InactiveUser));
     }
-    let held = held_grants(&grants);
-    let allowed =
-        wamn_app::ingress::permits(held.admin, attachment.operation.as_str(), |reference| {
-            held.references.contains(reference)
-        });
+    let allowed = grants
+        .roles
+        .values()
+        .any(|permissions| permissions.contains(&attachment.reference));
     Ok((!allowed).then_some(AccessRefusal::NoGrant))
 }
 
@@ -129,23 +129,26 @@ impl ControlRoutes<'_> {
             control.commit().await.map_err(anyhow::Error::from)?;
             return Ok(true);
         }
-        let known_env = sqlx::query_scalar::<_, bool>(
+        let access = sqlx::query_as::<_, (bool, bool)>(
             "SELECT EXISTS (SELECT FROM registry.project_env
-                WHERE org=p.org AND project=p.id AND env=$3)
+                WHERE org=p.org AND project=p.id AND env=$3),
+                identity.has_project_access($4, p.org, $3, p.id)
              FROM registry.project p JOIN registry.org o ON o.id=p.org
              WHERE p.org=$1 AND p.id=$2 AND p.active AND o.active",
         )
         .bind(self.org.as_str())
         .bind(input.project.as_str())
         .bind(input.env.as_str())
+        .bind(uuid::Uuid::from(*caller))
         .fetch_optional(&mut *control)
         .await
         .map_err(anyhow::Error::from)?;
         control.commit().await.map_err(anyhow::Error::from)?;
-        let refusal = match known_env {
+        let refusal = match access {
             None => Some(AccessRefusal::UnknownProject),
-            Some(false) => Some(AccessRefusal::UnknownEnv),
-            Some(true) => self.log_grant(attachment, caller, &input).await?,
+            Some((false, _)) => Some(AccessRefusal::UnknownEnv),
+            Some((true, false)) => Some(AccessRefusal::NoAccess),
+            Some((true, true)) => self.log_grant(attachment, caller, &input).await?,
         };
         let Some(reason) = refusal else {
             return Ok(true);
@@ -289,7 +292,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires: docker, bin:helm"]
     async fn log_read_uses_current_grants_in_the_requested_environment() -> anyhow::Result<()> {
+        use crate::host_route::tests::{
+            control_issuer, control_sessions, request, serve_control_http,
+        };
+        use tracing_subscriber::prelude::*;
         use wamn_authentication::administration::{GrantAuthority, GrantChange, mutate_grant};
+        use wamn_identity::identity::{create_or_reuse_user, org};
+        use wamn_identity_protocol::records::MemberGrants;
         use wamn_postgres::provisioning_transaction::provisioning_transaction;
         use wamn_routes::{HostOperation, HostRouteSet};
         use wamn_test_infrastructure::database;
@@ -299,8 +308,29 @@ mod tests {
             .find(|(_, route)| route.route.operation == HostOperation::LogRead)
             .expect("log.read control route");
         let key = "acme--dev--alpha".parse()?;
-        let user = uuid::Uuid::now_v7();
-        let caller = PrincipalId::from(user);
+        let system = database::system().await?;
+        let mut admin = system.admin().await?;
+        let org = "acme".parse()?;
+        let project = "alpha".parse()?;
+        let env = "dev".parse()?;
+        let mut seed = provisioning_transaction(&mut admin).await?;
+        sqlx::raw_sql(
+            "INSERT INTO registry.project (org, id) VALUES ('acme', 'alpha');
+             SELECT registry.provision_env('acme', 'dev');
+             INSERT INTO registry.project_env (org, env, project, instance_suffix)
+               VALUES ('acme', 'dev', 'alpha', 'a1b2c3d4');",
+        )
+        .execute(&mut *seed)
+        .await?;
+        let caller = create_or_reuse_user(&mut seed, "reader@example.invalid", "Reader")
+            .await?
+            .principal_id;
+        org::invite_member(&mut seed, &caller, &org, &MemberGrants::default()).await?;
+        org::grant_member(&mut seed, &caller, &org, &project, &env).await?;
+        org::grant_project_admin(&mut seed, &caller, &org, &project).await?;
+        seed.commit().await?;
+
+        let user = uuid::Uuid::from(caller);
         let dev = database::project().await?;
         let prod = database::project().await?;
         let beta = database::project().await?;
@@ -378,7 +408,54 @@ mod tests {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        check(&dev, None).await
+
+        let mut issuer = control_issuer(&system).await?;
+        let identity = &system.identity_issuer;
+        let (auth, tokens) =
+            control_sessions(&mut admin, &mut issuer, identity, &org, &[caller]).await?;
+        let login = &system.control_login;
+        let url = system.login_url(login.login.as_str(), &login.password)?;
+        let (address, _server) =
+            serve_control_http(url.to_string(), org.clone(), identity, auth).await?;
+
+        // Revoke in control before the project copy changes.
+        let mut tx = provisioning_transaction(&mut admin).await?;
+        org::revoke_project_admin(&mut tx, &caller, &org, &project).await?;
+        tx.commit().await?;
+        let list = "GET /wamn_control/env/list?project=%22alpha%22";
+        assert_eq!(request(address, &tokens[0], list, "").await?.0, 403);
+        check(&dev, Some(AccessRefusal::NoGrant)).await?;
+
+        permission(&mut client, true).await?;
+        check(&dev, None).await?;
+        let mut tx = provisioning_transaction(&mut admin).await?;
+        org::revoke_member(&mut tx, &caller, &org, &project, &env).await?;
+        tx.commit().await?;
+
+        let (sender, events) = std::sync::mpsc::channel();
+        let layer = wamn_log_event::JsonLayer {
+            service: "control",
+            writer: move |line: Vec<u8>| sender.send(line).unwrap(),
+        };
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let input = json!({
+            "project":project, "env":env, "app":"orders",
+            "start":"2026-12-18T00:00:00Z", "end":"2026-12-18T01:00:00Z",
+            "lowest":"info", "row_limit":1
+        });
+        let query = wamn_routes::read_query::encode_read_query(input.as_object().unwrap());
+        let line = format!("GET /wamn_control/log/read?{query}");
+        let (status, body) = request(address, &tokens[0], &line, "").await?;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["code"], "permission-denied");
+        let event = events
+            .try_iter()
+            .map(|line| serde_json::from_slice::<Value>(&line).unwrap())
+            .find(|event| event["message"] == "log.read")
+            .expect("log.read event");
+        let fields: Value = serde_json::from_str(event["fields_json"].as_str().unwrap())?;
+        assert_eq!(fields["refusal"], "no_access");
+        Ok(())
     }
 
     #[test]

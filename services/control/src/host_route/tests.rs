@@ -57,7 +57,7 @@ impl KeySource for PublicKeys {
     }
 }
 
-async fn request(
+pub(crate) async fn request(
     address: std::net::SocketAddr,
     token: &str,
     line: &str,
@@ -634,13 +634,13 @@ fn control_session_password() -> Password {
     Password::new("control session fixture passphrase".to_owned()).expect("valid fixture password")
 }
 
-async fn control_issuer(system: &System) -> anyhow::Result<sqlx::PgConnection> {
+pub(crate) async fn control_issuer(system: &System) -> anyhow::Result<sqlx::PgConnection> {
     let login = system.declared_login(wamn_role::IDENTITY_ISSUER_ROLE)?;
     let url = system.login_url(login, PASSWORD)?;
     wamn_postgres::connect(url.as_str()).await
 }
 
-async fn control_sessions(
+pub(crate) async fn control_sessions(
     admin: &mut sqlx::PgConnection,
     issuer: &mut sqlx::PgConnection,
     identity_issuer: &str,
@@ -700,7 +700,7 @@ async fn control_sessions(
     Ok((ControlRouteAuthenticator::new(verifier), tokens))
 }
 
-struct TestServer {
+pub(crate) struct TestServer {
     tasks: JoinSet<anyhow::Result<()>>,
     created: tokio::sync::mpsc::UnboundedReceiver<Value>,
 }
@@ -795,7 +795,7 @@ async fn serve_kubernetes(
     Ok((kubernetes, TestServer { tasks, created }))
 }
 
-async fn serve_control_http(
+pub(crate) async fn serve_control_http(
     database: String,
     org: wamn_registry::OrgId,
     identity_issuer: &str,
