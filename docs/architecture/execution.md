@@ -36,7 +36,8 @@ An attachment with auth policy `none` or `signature` has no principal, so it can
 
 An authored attachment selects signature authentication with `{"modes":["signature"],"header":"X-Signature","credential":"<handle>"}` in its `auth-policy`.
 The host resolves the handle through the connection facts reader for its project.
-The secret is `{"hmac":{"algorithm":"sha256","secret":"…"}}`.
+The HTTP connection uses HMAC with SHA-256 and the same header as the route.
+The credential is `{"secret":"…"}`.
 
 The ingress authenticates requests before it reads the body except on signature routes.
 On signature routes, the ingress first reads the body under the route and adapter limits.

@@ -16,6 +16,35 @@ pub enum AuthType {
     OAuth(OAuth),
 }
 
+/// The credential stored for an HTTP HMAC connection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HmacCredential {
+    secret: String,
+}
+
+impl std::fmt::Debug for HmacCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HmacCredential(..)")
+    }
+}
+
+impl HmacCredential {
+    /// Read the nonempty signing key from a credential object.
+    pub fn parse_secret(material: &str) -> Option<String> {
+        let credential: Self = parse_credential(material)?;
+        (!credential.secret.is_empty()).then_some(credential.secret)
+    }
+}
+
+/// Decode an HTTP credential object. Serde also accepts arrays for structs.
+pub fn parse_credential<T: serde::de::DeserializeOwned>(material: &str) -> Option<T> {
+    if !material.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(material).ok()
+}
+
 impl AuthType {
     /// Parse parameters for the method selected by the catalog.
     pub fn parse(code: &str, parameters: Option<&Value>) -> Result<Self, serde_json::Error> {
