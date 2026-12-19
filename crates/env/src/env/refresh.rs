@@ -229,10 +229,14 @@ async fn stop_compute(
     for (project, instance, mut applied) in active {
         let triple = Triple::new(org.clone(), env.clone(), project);
         let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
-        super::release::select_capture(&mut applied, async {
-            platform.prepare_database(&connection).await?;
-            super::operation::publication_selection(platform, &connection.to_json()?).await
-        })
+        super::operation::publication_selection(
+            platform,
+            &connection,
+            &name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance),
+            &mut applied.schemas,
+            &mut applied.tables,
+            false,
+        )
         .await?;
         let apps = env_sql_effects::app_names(lock, &triple).await?;
         let mut values = chart_values::project_values(
@@ -467,12 +471,15 @@ async fn apply_project<'a>(
                 .database_cluster_exists(&name::project_cluster(&connection.database))
                 .await?)
     {
-        platform.prepare_database(connection).await?;
-        let mut selection = super::operation::publication_selection(platform, &owner).await?;
-        env_sql_effects::retain_published_tables(&owner, &publication, &mut selection.tables)
-            .await?;
-        project.schemas = selection.schemas;
-        project.tables = Some(selection.tables);
+        super::operation::publication_selection(
+            platform,
+            connection,
+            &publication,
+            &mut project.schemas,
+            &mut project.tables,
+            registered,
+        )
+        .await?;
     } else {
         project.schemas.clear();
         project.tables = Some(Vec::new());

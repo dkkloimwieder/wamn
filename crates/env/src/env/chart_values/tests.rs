@@ -961,11 +961,9 @@ async fn reader_restart_omits_replaced_table_without_mapping() -> anyhow::Result
         ),
     )
     .await?;
-    let mut tables = Vec::new();
-    crate::env_sql_effects::retain_published_tables(
+    let tables = crate::env_sql_effects::published_tables(
         project.login_url(wamn_role::MIGRATION_ROLE)?.as_str(),
         &publication,
-        &mut tables,
     )
     .await?;
     assert!(!tables.is_empty());
@@ -1005,11 +1003,14 @@ async fn reader_restart_omits_replaced_table_without_mapping() -> anyhow::Result
 
     // The failed upgrade left the previous manifest installed and its settings saved.
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    crate::env::release::select_capture(
-        &mut saved,
-        crate::env::operation::PublicationSelection::from_manifests(owner.as_str(), [&installed]),
+    let selection = crate::env::operation::PublicationSelection::from_manifests(
+        owner.as_str(),
+        &publication,
+        [&installed],
     )
     .await?;
+    saved.schemas = selection.schemas;
+    saved.tables = Some(selection.tables);
     let mut values = render(
         &triple,
         &instance,
@@ -1021,6 +1022,156 @@ async fn reader_restart_omits_replaced_table_without_mapping() -> anyhow::Result
     values["cdcReader"]["pause"] = false.into();
     let objects = template_chart("project", "billing", &namespace, &values)?;
     assert!(!objects.iter().any(|object| object["kind"] == "Publication"));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn publication_keeps_mapped_table_after_model_removal() -> anyhow::Result<()> {
+    use crate::apply_package::{ApplyPackageRequest, apply_package};
+    use crate::env::operation::PublicationSelection;
+    use std::fs;
+    use wamn_component_policy::PackageManifest;
+    use wamn_release::package_source::PackageRoot;
+    use wamn_test_infrastructure::database;
+
+    let project = database::project().await?;
+    let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+    let instance = "a1b2c3d4".parse()?;
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    fs::create_dir(root.join("generated"))?;
+    fs::create_dir(root.join("migrations"))?;
+    fs::write(
+        root.join("migrations/0001_create.sql"),
+        "CREATE TABLE fixture_app.item(id int PRIMARY KEY);
+         CREATE TABLE fixture_app.other(id int PRIMARY KEY)",
+    )?;
+    let mut installed: PackageManifest = serde_json::from_value(json!({
+        "package":{"id":"fixture","version":"1.0.0"},
+        "models":{"item":{"schema":"fixture_app","table":"item","owner":"fixture",
+            "default_sort":{"field":"id","direction":"ascending"},
+            "audit_log":{"columns":[],"retention":"none"},"operations":{}}},
+        "connections":{},"components":{}
+    }))?;
+    let mut other = installed.models["item"].clone();
+    other.table = "other".parse()?;
+    installed.models.insert(other.table.clone(), other);
+    let apply = async |manifest: &PackageManifest, previous| {
+        let bytes = serde_json::to_vec(manifest)?;
+        fs::write(root.join(wamn_build_output::COMPILED_MANIFEST), &bytes)?;
+        apply_package(ApplyPackageRequest {
+            previous,
+            package: PackageRoot {
+                path: root.to_owned(),
+                artifact_digest: Some(wamn_digest::bytes_sha256(&bytes)),
+            },
+            database_url: database::database_admin_url(&project.postgres, &project.database)?
+                .into(),
+            migration_database_url: project.login_url(wamn_role::MIGRATION_ROLE)?.into(),
+            org: triple.org.clone(),
+            project: triple.project.clone(),
+            env: triple.env.clone(),
+        })
+        .await
+    };
+    apply(&installed, None).await?;
+    database::execute(
+        &mut project.admin().await?,
+        &format!(
+            "ALTER PUBLICATION {} ADD TABLE ONLY fixture_app.item, ONLY fixture_app.other",
+            postgres_protocol::escape::escape_identifier(&publication),
+        ),
+    )
+    .await?;
+    let published = crate::env_sql_effects::published_tables(owner.as_str(), &publication).await?;
+    let mut next = installed.clone();
+    next.package.version = "2.0.0".parse()?;
+    let removed = next.models.remove("item").unwrap();
+    apply(&next, Some(&installed)).await?;
+    database::execute(
+        &mut project.admin().await?,
+        &format!(
+            "CREATE TABLE fixture_app.unmapped(id int PRIMARY KEY);
+             ALTER PUBLICATION {} ADD TABLE ONLY fixture_app.unmapped",
+            postgres_protocol::escape::escape_identifier(&publication),
+        ),
+    )
+    .await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT relation_oid = 'fixture_app.item'::regclass::oid
+         FROM fixture_app.wamn_entity WHERE package_id='fixture' AND entity_id='item'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(mapped);
+
+    let mut saved = AppliedProjectSettings {
+        pending_capacity: None,
+        database: serde_json::from_value(
+            json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "1Gi"}),
+        )?,
+        postgres: PostgresSettings {
+            image: "registry.example/postgres:current".into(),
+            backup: None,
+        },
+        nats_public_key: String::new(),
+        schemas: vec![removed.schema.clone().into()],
+        tables: Some(published),
+    };
+    let mut missing = Vec::new();
+    let mut unmapped = Vec::new();
+    for (path, paused, retain) in [
+        ("schema apply and refresh", false, false),
+        ("reader restart", false, false),
+        ("capture gap recovery and stop/pause", true, false),
+        ("retain", true, true),
+    ] {
+        let selection =
+            PublicationSelection::from_manifests(owner.as_str(), &publication, [&next]).await?;
+        saved.schemas = selection.schemas;
+        saved.tables = Some(selection.tables);
+        let mut values = render(
+            &triple,
+            &instance,
+            &namespace,
+            &saved,
+            HostCapacity::default(),
+            std::iter::empty(),
+        )?;
+        values["cdcReader"]["pause"] = paused.into();
+        if retain {
+            values["databaseConfig"] = Value::Null;
+            values["controlLogin"] = Value::Null;
+        }
+        let objects = template_chart("project", "billing", &namespace, &values)?;
+        let members = objects
+            .iter()
+            .find(|object| object["kind"] == "Publication")
+            .and_then(|object| object["spec"]["target"]["objects"].as_array());
+        let contains = |name: &str| {
+            members.is_some_and(|tables| {
+                tables.iter().any(|entry| {
+                    entry["table"]["schema"] == removed.schema.as_str()
+                        && entry["table"]["name"] == name
+                })
+            })
+        };
+        if !contains(removed.table.as_str()) {
+            missing.push(path);
+        }
+        if contains("unmapped") {
+            unmapped.push(path);
+        }
+    }
+    assert!(
+        missing.is_empty() && unmapped.is_empty(),
+        "surviving table omitted by {missing:?}, unmapped table kept by {unmapped:?}"
+    );
     Ok(())
 }
 
@@ -1083,4 +1234,87 @@ fn role_placement(kind: &str, role: &str) -> Vec<(Value, Value, Value)> {
         json!({"wamn.dev/role": role}),
         json!([{"key": "wamn.dev/role", "operator": "Equal", "value": role, "effect": "NoSchedule"}]),
     )]
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn rollback_refuses_an_unmapped_replacement() -> anyhow::Result<()> {
+    use crate::apply_package::{ApplyPackageRequest, apply_package};
+    use crate::env::release::{UnmappedRollbackTable, require_rollback_mappings};
+    use std::fs;
+    use wamn_release::package_source::PackageRoot;
+    use wamn_test_infrastructure::database;
+
+    let project = database::project().await?;
+    let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+    let instance = "a1b2c3d4".parse()?;
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    fs::create_dir(root.join("generated"))?;
+    fs::create_dir(root.join("migrations"))?;
+    let create = "CREATE TABLE fixture_app.item(id int PRIMARY KEY)";
+    fs::write(root.join("migrations/0001_create.sql"), create)?;
+    let bytes = serde_json::to_vec(&json!({
+        "package":{"id":"fixture","version":"1.0.0"},
+        "models":{"item":{"schema":"fixture_app","table":"item","owner":"fixture",
+            "default_sort":{"field":"id","direction":"ascending"},
+            "audit_log":{"columns":[],"retention":"none"},"operations":{}}},
+        "connections":{},"components":{}
+    }))?;
+    fs::write(root.join(wamn_build_output::COMPILED_MANIFEST), &bytes)?;
+    apply_package(ApplyPackageRequest {
+        previous: None,
+        package: PackageRoot {
+            path: root.to_owned(),
+            artifact_digest: Some(wamn_digest::bytes_sha256(&bytes)),
+        },
+        database_url: database::database_admin_url(&project.postgres, &project.database)?.into(),
+        migration_database_url: project.login_url(wamn_role::MIGRATION_ROLE)?.into(),
+        org: triple.org.clone(),
+        project: triple.project.clone(),
+        env: triple.env.clone(),
+    })
+    .await?;
+    database::execute(
+        &mut project.admin().await?,
+        &format!(
+            "ALTER PUBLICATION {} ADD TABLE ONLY fixture_app.item",
+            postgres_protocol::escape::escape_identifier(&publication),
+        ),
+    )
+    .await?;
+    let tables = crate::env::operation::PublicationSelection::from_manifests(
+        owner.as_str(),
+        &publication,
+        std::iter::empty(),
+    )
+    .await?
+    .tables;
+    let mut connection = wamn_postgres::connect(owner.as_str()).await?;
+    database::execute(
+        &mut connection,
+        &format!("DROP TABLE fixture_app.item; {create}"),
+    )
+    .await?;
+
+    let mut values = super::publication_values(
+        &triple,
+        &instance,
+        &name::project_cluster(&project.database),
+        &publication,
+        &["fixture_app".parse()?],
+        &tables,
+    );
+    values["namespace"] = json!(namespace);
+    let objects = template_chart("project", "billing", &namespace, &values)?;
+    assert!(objects.iter().any(|object| object["kind"] == "Publication"));
+    let previous = serde_saphyr::to_string_multiple(&objects)?;
+    let error = require_rollback_mappings(&mut connection, previous.as_bytes())
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<UnmappedRollbackTable>().is_some());
+    Ok(())
 }

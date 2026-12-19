@@ -196,7 +196,10 @@ impl<'a> ProjectRelease<'a> {
     pub(super) async fn pause_reader(&self, values: &Value) -> anyhow::Result<()> {
         // Stopping compute keeps unfinished runs and their application releases.
         let cluster = &self.platform.cluster;
-        helm::recover_pending(cluster, &self.namespace, &self.name, Wait::None).await?;
+        helm::recover_project_pending(cluster, &self.namespace, &self.name, async |_, recovery| {
+            self.require_runs_finished(false, recovery, None).await
+        })
+        .await?;
         self.submit(values).await?;
         cluster.wait_reader_stopped(self.triple).await
     }
@@ -211,13 +214,13 @@ impl<'a> ProjectRelease<'a> {
 
     async fn require_runs_finished(
         &self,
-        deployed: bool,
+        check_runs: bool,
         recovery: Option<(&[u8], &[u8])>,
         selected: Option<Option<&AppName>>,
     ) -> anyhow::Result<()> {
         let database = &self.connection.database;
         let cluster = name::project_cluster(database);
-        if !deployed
+        if (!check_runs && recovery.is_none())
             || !self
                 .platform
                 .cluster
@@ -232,6 +235,12 @@ impl<'a> ProjectRelease<'a> {
             database,
         )
         .await?;
+        if let Some((_, previous)) = recovery {
+            require_rollback_mappings(&mut connection, previous).await?;
+        }
+        if !check_runs {
+            return Ok(());
+        }
         let running = ConnectionLimits::running(&mut connection).await?;
         let recovery_changes_limits = if let Some((pending, previous)) = recovery {
             ConnectionLimits::manifest(pending, &cluster)? != running
@@ -260,6 +269,80 @@ impl<'a> ProjectRelease<'a> {
         }
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct UnmappedRollbackTable {
+    relation: String,
+}
+
+impl std::fmt::Display for UnmappedRollbackTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Rollback would publish {} without a committed mapping. Apply a corrected release first.",
+            self.relation
+        )
+    }
+}
+
+impl std::error::Error for UnmappedRollbackTable {}
+
+pub(crate) async fn require_rollback_mappings(
+    connection: &mut sqlx::PgConnection,
+    mut previous: &[u8],
+) -> anyhow::Result<()> {
+    let mut schemas = Vec::new();
+    let mut names = Vec::new();
+    for object in helm::manifest_documents(&mut previous) {
+        let object = object?;
+        if object["apiVersion"] != "postgresql.cnpg.io/v1" || object["kind"] != "Publication" {
+            continue;
+        }
+        let targets = object["spec"]["target"]["objects"]
+            .as_array()
+            .context("rollback Publication has no table list")?;
+        for target in targets {
+            let table = &target["table"];
+            let schema = table["schema"]
+                .as_str()
+                .context("missing publication schema")?;
+            let name = table["name"]
+                .as_str()
+                .context("missing publication table")?;
+            schemas.push(schema.to_owned());
+            names.push(name.to_owned());
+        }
+    }
+    if schemas.is_empty() {
+        return Ok(());
+    }
+
+    let maps = crate::apply_package::entity_maps::relation_maps_sql(connection).await?;
+    let maps = if maps.is_empty() {
+        "SELECT NULL::text AS map_schema, NULL::text AS map_table, NULL::oid AS relation_oid WHERE false"
+    } else {
+        &maps
+    };
+    let unmapped: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT format('%I.%I', n.nspname, c.relname)
+         FROM unnest($1::text[], $2::text[]) AS t(schema_name, table_name)
+         JOIN pg_catalog.pg_namespace n ON n.nspname = t.schema_name
+         JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
+         WHERE NOT EXISTS (SELECT FROM ({maps}) m
+                           WHERE m.map_schema = t.schema_name AND m.map_table = $3
+                             AND m.relation_oid = c.oid)
+         LIMIT 1"
+    )))
+    .bind(&schemas)
+    .bind(&names)
+    .bind(wamn_package::manifest::ENTITY_TABLE)
+    .fetch_optional(connection)
+    .await?;
+    if let Some(relation) = unmapped {
+        return Err(UnmappedRollbackTable { relation }.into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -349,23 +432,6 @@ impl ConnectionLimits {
     }
 }
 
-// A migration can replace a table before the worker saves the new selection.
-pub(super) async fn select_capture(
-    applied: &mut AppliedProjectSettings,
-    installed: impl Future<Output = anyhow::Result<super::operation::PublicationSelection>>,
-) -> anyhow::Result<()> {
-    if applied.schemas.is_empty() {
-        if let Some(tables) = &mut applied.tables {
-            tables.clear();
-        }
-    } else {
-        let selection = installed.await?;
-        applied.schemas = selection.schemas;
-        applied.tables = Some(selection.tables);
-    }
-    Ok(())
-}
-
 pub(super) async fn update_capture(
     platform: &Platform,
     system: &LifecycleLock,
@@ -383,10 +449,14 @@ pub(super) async fn update_capture(
         applied.schemas = selection.schemas;
         applied.tables = Some(selection.tables);
     } else {
-        select_capture(&mut applied, async {
-            platform.prepare_database(connection).await?;
-            super::operation::publication_selection(platform, &connection.to_json()?).await
-        })
+        super::operation::publication_selection(
+            platform,
+            connection,
+            &name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance),
+            &mut applied.schemas,
+            &mut applied.tables,
+            false,
+        )
         .await?;
     }
     let mut values = project_values(
@@ -506,9 +576,13 @@ pub(super) async fn retain_capture(
 ) -> anyhow::Result<()> {
     let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let connection = connection_for(triple, instance, &platform.cluster.namespace);
-    select_capture(
-        &mut applied,
-        super::operation::publication_selection(platform, &connection.to_json()?),
+    super::operation::publication_selection(
+        platform,
+        &connection,
+        &name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance),
+        &mut applied.schemas,
+        &mut applied.tables,
+        false,
     )
     .await?;
     let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;

@@ -454,17 +454,15 @@ async fn apply_sql(
     let mut invalid = Vec::new();
     let capture = async {
         let mut selection =
-            PublicationSelection::from_manifests(owner, current.values().copied()).await?;
+            PublicationSelection::from_manifests(owner, &publication, current.values().copied())
+                .await?;
         if result.is_err() {
             invalid = env_sql_effects::retain_publishable_tables(
                 owner,
-                &publication,
+                &selection.published,
                 &mut selection.tables,
             )
             .await?;
-        } else {
-            env_sql_effects::retain_published_tables(owner, &publication, &mut selection.tables)
-                .await?;
         }
         super::release::update_capture(
             platform,
@@ -526,10 +524,34 @@ pub(crate) async fn require_release_capture(
     previous: Option<&PackageManifest>,
     next: &PackageManifest,
 ) -> anyhow::Result<()> {
+    use crate::apply_package::entity_maps::{SchemaMove, relation_maps_sql};
     use postgres_protocol::escape::escape_identifier;
     use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
     let package = &next.package.id;
+    let maps = relation_maps_sql(client).await?;
+    if !maps.is_empty() {
+        let mapped = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT map_schema, model_id FROM ({maps}) AS origins
+             JOIN pg_catalog.pg_class AS relation ON relation.oid = origins.relation_oid
+             WHERE package_id = $1"
+        )))
+        .bind(package.as_str())
+        .fetch_all(&mut *client)
+        .await?;
+        for (from_schema, id) in mapped {
+            if let Some(model) = next.models.get(id.as_str())
+                && &model.owner == package
+                && model.schema.as_str() != from_schema
+            {
+                return Err(SchemaMove {
+                    relation: format!("{}.{}", model.schema, model.table),
+                    from_schema,
+                }
+                .into());
+            }
+        }
+    }
     if let Some(previous) = previous {
         require_same_capture(previous, next)?;
     }
@@ -594,11 +616,13 @@ fn require_same_capture(previous: &PackageManifest, next: &PackageManifest) -> a
 pub(super) struct PublicationSelection {
     pub schemas: Vec<wamn_package::canonical_name::CanonicalName>,
     pub tables: Vec<wamn_package::package_schema::PublicationTable>,
+    published: Vec<wamn_package::package_schema::PublicationTable>,
 }
 
 impl PublicationSelection {
     pub(super) async fn from_manifests<'a>(
         owner: &str,
+        publication: &str,
         manifests: impl IntoIterator<Item = &'a PackageManifest>,
     ) -> anyhow::Result<Self> {
         use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
@@ -615,7 +639,7 @@ impl PublicationSelection {
             );
             for (id, model) in captured_models(manifest) {
                 candidates
-                    .entry(&model.schema)
+                    .entry(model.schema.as_str())
                     .or_insert_with(BTreeSet::new)
                     .insert((model.table.as_str(), model.owner.as_str(), id.as_str()));
             }
@@ -623,44 +647,96 @@ impl PublicationSelection {
         // Migrations commit before package metadata. Only send CloudNativePG
         // additions whose current OID already has its committed reader mapping.
         let mut client = wamn_postgres::connect(owner).await?;
+        let mapped_schemas: Vec<(String, Vec<sqlx::postgres::types::Oid>)> = sqlx::query_as(
+            "SELECT n.nspname::text, ARRAY(
+                 SELECT r.prrelid FROM pg_publication_rel r
+                 JOIN pg_publication p ON p.oid=r.prpubid
+                 JOIN pg_class c ON c.oid=r.prrelid
+                 WHERE p.pubname=$3 AND c.relnamespace=n.oid
+             )
+             FROM pg_namespace n
+             JOIN pg_class m ON m.relnamespace=n.oid AND m.relname=$1 AND m.relkind='r'
+             JOIN pg_class x ON x.relnamespace=n.oid AND x.relname=$2 AND x.relkind='r'
+             ORDER BY n.nspname",
+        )
+        .bind(ENTITY_TABLE)
+        .bind(CDC_EXCLUSION_TABLE)
+        .bind(publication)
+        .fetch_all(&mut client)
+        .await?;
         let mut tables = Vec::new();
-        for (schema, models) in candidates {
-            let quoted = postgres_protocol::escape::escape_identifier(schema.as_str());
-            let mapped: Vec<(String, String, String)> =
+        let mut published = Vec::new();
+        for (schema, members) in mapped_schemas {
+            let models = candidates.get(schema.as_str());
+            if models.is_none() && members.is_empty() {
+                continue;
+            }
+            let quoted = postgres_protocol::escape::escape_identifier(&schema);
+            let mapped: Vec<(String, String, String, bool)> =
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "SELECT c.relname::text, m.package_id, m.entity_id
+                    "SELECT c.relname::text, m.package_id, m.entity_id, c.oid=ANY($2)
                      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                      JOIN {quoted}.{ENTITY_TABLE} m ON m.relation_oid=c.oid
                      LEFT JOIN {quoted}.{CDC_EXCLUSION_TABLE} x ON x.relation_oid=c.oid
                      WHERE n.nspname=$1 AND x.relation_oid IS NULL ORDER BY c.relname"
                 )))
-                .bind(schema.as_str())
+                .bind(&schema)
+                .bind(&members)
                 .fetch_all(&mut client)
                 .await?;
-            for (name, package, entity) in mapped {
-                if models.contains(&(name.as_str(), package.as_str(), entity.as_str())) {
-                    tables.push(PublicationTable {
-                        schema: schema.clone(),
+            for (name, package, entity, member) in mapped {
+                if member
+                    || models.is_some_and(|models| {
+                        models.contains(&(name.as_str(), package.as_str(), entity.as_str()))
+                    })
+                {
+                    let table = PublicationTable {
+                        schema: schema.parse()?,
                         name: name.parse()?,
-                    });
+                    };
+                    if member {
+                        published.push(table.clone());
+                    }
+                    schemas.insert(table.schema.clone().into());
+                    tables.push(table);
                 }
             }
         }
         Ok(Self {
             schemas: schemas.into_iter().collect(),
             tables,
+            published,
         })
     }
 }
 
 pub(super) async fn publication_selection(
     platform: &Platform,
-    owner: &str,
-) -> anyhow::Result<PublicationSelection> {
-    let installed = env_sql_effects::installed_packages_in_database(owner).await?;
+    connection: &wamn_postgres::database::ConnectionConfig,
+    publication: &str,
+    schemas: &mut Vec<wamn_package::canonical_name::CanonicalName>,
+    tables: &mut Option<Vec<wamn_package::package_schema::PublicationTable>>,
+    registered: bool,
+) -> anyhow::Result<()> {
+    if !registered && schemas.is_empty() {
+        if let Some(tables) = tables {
+            tables.clear();
+        }
+        return Ok(());
+    }
+    platform.prepare_database(connection).await?;
+    let owner = connection.to_json()?;
+    let installed = env_sql_effects::installed_packages_in_database(&owner).await?;
     let installed = stage::open(platform, installed).await?;
-    PublicationSelection::from_manifests(owner, installed.iter().map(|(_, _, manifest)| manifest))
-        .await
+    let selection = PublicationSelection::from_manifests(
+        &owner,
+        publication,
+        installed.iter().map(|(_, _, manifest)| manifest),
+    )
+    .await?;
+    *schemas = selection.schemas;
+    *tables = Some(selection.tables);
+    Ok(())
 }
 
 /// Reapply the installed SQL of a disposable project under its lifecycle lock.
@@ -735,8 +811,7 @@ mod capture_tests {
         )
         .execute(&mut db)
         .await?;
-        let mut published = Vec::new();
-        env_sql_effects::retain_published_tables(url, "changes", &mut published).await?;
+        let published = env_sql_effects::published_tables(url, "changes").await?;
         sqlx::query("ALTER TABLE item DROP CONSTRAINT item_pkey")
             .execute(&mut db)
             .await?;
@@ -745,9 +820,9 @@ mod capture_tests {
             .await
             .unwrap_err();
         let cause = migration.to_string();
-        let mut tables = Vec::new();
+        let mut tables = env_sql_effects::published_tables(url, "changes").await?;
         let invalid =
-            env_sql_effects::retain_publishable_tables(url, "changes", &mut tables).await?;
+            env_sql_effects::retain_publishable_tables(url, &published, &mut tables).await?;
         assert_eq!(tables, published);
         assert!(env_sql_effects::cdc_in_place(&mut db, "changes", &tables).await?);
         let error = deployment_result(Err(migration.into()), &invalid, Ok(()))

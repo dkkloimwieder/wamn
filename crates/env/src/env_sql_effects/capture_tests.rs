@@ -160,8 +160,7 @@ async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> a
         schema: "public".parse()?,
         name: "item".parse()?,
     }];
-    let mut tables = Vec::new();
-    retain_published_tables(url, "changes", &mut tables).await?;
+    let tables = published_tables(url, "changes").await?;
     assert_eq!(tables, previous);
     sqlx::query("ALTER TABLE item REPLICA IDENTITY NOTHING")
         .execute(&mut db)
@@ -174,14 +173,12 @@ async fn removing_the_last_model_keeps_capture_until_its_table_is_dropped() -> a
         schema: "public".parse()?,
         name: "renamed".parse()?,
     }];
-    tables.clear();
-    retain_published_tables(url, "changes", &mut tables).await?;
+    let tables = published_tables(url, "changes").await?;
     assert_eq!(tables, renamed);
-    retain_published_tables(url, "changes", &mut tables).await?;
+    let tables = published_tables(url, "changes").await?;
     assert_eq!(tables, renamed);
     sqlx::query("DROP TABLE renamed").execute(&mut db).await?;
-    let mut empty = Vec::new();
-    retain_published_tables(url, "changes", &mut empty).await?;
+    let empty = published_tables(url, "changes").await?;
     assert!(empty.is_empty());
     assert!(cdc_in_place(&mut db, "changes", &empty).await?);
     Ok(())
@@ -216,7 +213,11 @@ async fn failed_migration_skips_only_invalid_additions() -> anyhow::Result<()> {
         table("missing_key"),
         table("retained"),
     ];
-    let invalid = retain_publishable_tables(url, "changes", &mut tables).await?;
+    let published = published_tables(url, "changes").await?;
+    tables.extend_from_slice(&published);
+    tables.sort_unstable();
+    tables.dedup();
+    let invalid = retain_publishable_tables(url, &published, &mut tables).await?;
     assert_eq!(tables, [table("added"), table("other"), table("retained")]);
     assert_eq!(invalid, ["public.other", "public.retained"]);
     sqlx::query("DROP TABLE retained, other")

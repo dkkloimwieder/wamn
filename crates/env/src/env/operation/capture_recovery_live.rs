@@ -100,7 +100,7 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
             members.join(", ")
         )))
     };
-    let initial = PublicationSelection::from_manifests(owner.as_str(), [&installed]).await?;
+    let initial = PublicationSelection::from_manifests(owner.as_str(), &name, [&installed]).await?;
     publish(&initial).execute(&mut admin).await?;
     let oid = || sqlx::query_scalar::<_, Oid>("SELECT 'fixture_app.item'::regclass::oid");
     let original = oid().fetch_one(&mut observer).await?;
@@ -124,16 +124,19 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
     let replacement = oid().fetch_one(&mut observer).await?;
     assert_ne!(original, replacement);
 
-    let mut selection = PublicationSelection::from_manifests(owner.as_str(), [&installed]).await?;
-    let invalid =
-        env_sql_effects::retain_publishable_tables(owner.as_str(), &name, &mut selection.tables)
-            .await?;
+    let mut selection =
+        PublicationSelection::from_manifests(owner.as_str(), &name, [&installed]).await?;
+    let invalid = env_sql_effects::retain_publishable_tables(
+        owner.as_str(),
+        &selection.published,
+        &mut selection.tables,
+    )
+    .await?;
     ensure!(invalid.is_empty());
     publish(&selection).execute(&mut admin).await?;
 
     // An ordinary refresh before retry must also leave the unmapped OID out.
-    let mut refresh = PublicationSelection::from_manifests(owner.as_str(), [&installed]).await?;
-    env_sql_effects::retain_published_tables(owner.as_str(), &name, &mut refresh.tables).await?;
+    let refresh = PublicationSelection::from_manifests(owner.as_str(), &name, [&installed]).await?;
     assert_eq!(refresh.tables, selection.tables);
     let capture = project.login_url(wamn_role::CDC_LOGIN)?;
     crate::capture_sql::apply_cdc_sql(
@@ -191,8 +194,7 @@ async fn replaced_table_remains_readable_after_failed_apply() -> Result<()> {
 
     fs::write(root.join("migrations/0004_fail.sql"), "SELECT 1")?;
     apply_package(request(&project, root, &next, Some(&installed))?).await?;
-    let mut retry = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
-    env_sql_effects::retain_published_tables(owner.as_str(), &name, &mut retry.tables).await?;
+    let retry = PublicationSelection::from_manifests(owner.as_str(), &name, [&next]).await?;
     publish(&retry).execute(&mut admin).await?;
     let mapped: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -265,7 +267,8 @@ async fn surviving_excluded_table_can_return_as_excluded() -> Result<()> {
     next.models = initial.models;
     apply_package(request(&project, root, &next, Some(&removed))?).await?;
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    let name = publication(&mut observer).await?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), &name, [&next]).await?;
     assert!(selection.tables.is_empty());
     assert_eq!(oid().fetch_one(&mut observer).await?, original);
     Ok(())
@@ -295,7 +298,9 @@ async fn dropped_excluded_table_can_return_as_captured() -> Result<()> {
     )?;
     apply_package(request(&project, root, &next, Some(&removed))?).await?;
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let name = publication(&mut observer).await?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), &name, [&next]).await?;
     assert_eq!(
         selection.tables,
         wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
@@ -344,7 +349,8 @@ async fn retry_captures_new_model_after_failed_upgrade() -> Result<()> {
     .await?;
     assert!(mapped);
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    let name = publication(&mut observer).await?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), &name, [&next]).await?;
     assert_eq!(
         selection.tables,
         wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
@@ -384,7 +390,8 @@ async fn retry_captures_model_after_failed_first_install() -> Result<()> {
     .await?;
     assert!(mapped);
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    let name = publication(&mut observer).await?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), &name, [&next]).await?;
     assert_eq!(
         selection.tables,
         wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
@@ -415,7 +422,8 @@ async fn surviving_captured_table_can_return_as_captured() -> Result<()> {
         .await?;
     assert_eq!(restored, original);
     let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
-    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    let name = publication(&mut observer).await?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), &name, [&next]).await?;
     assert_eq!(
         selection.tables,
         wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
@@ -462,5 +470,84 @@ async fn renamed_excluded_table_cannot_return_as_captured() -> Result<()> {
         .fetch_one(&mut observer)
         .await?;
     assert_eq!(renamed, original);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn excluded_table_cannot_return_as_captured_in_another_schema() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let mut initial = release("1.0.0")?;
+    initial.models.get_mut("item").unwrap().cdc = Some(CdcDisposition::Excluded);
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut removed = release("2.0.0")?;
+    removed.models.clear();
+    apply_package(request(&project, root, &removed, Some(&initial))?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let digest = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_digest FROM catalog.package WHERE package_id=$1",
+        )
+        .bind(removed.package.id.as_str())
+    };
+    let installed = digest().fetch_one(&mut observer).await?;
+
+    let mut next = release("3.0.0")?;
+    next.models.get_mut("item").unwrap().schema = "fixture_other".parse()?;
+    fs::write(
+        root.join("migrations/0002_move.sql"),
+        "ALTER TABLE fixture_app.item SET SCHEMA fixture_other",
+    )?;
+    let result = apply_package(request(&project, root, &next, Some(&removed))?).await;
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .downcast::<crate::apply_package::entity_maps::SchemaMove>()
+            .is_ok()
+    );
+    assert_eq!(digest().fetch_one(&mut observer).await?, installed);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn moved_excluded_table_cannot_be_captured_under_a_new_model_id() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let mut initial = release("1.0.0")?;
+    initial.models.get_mut("item").unwrap().cdc = Some(CdcDisposition::Excluded);
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let original: Oid = sqlx::query_scalar("SELECT 'fixture_app.item'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+    let digest = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_digest FROM catalog.package WHERE package_id=$1",
+        )
+        .bind(initial.package.id.as_str())
+    };
+    let installed = digest().fetch_one(&mut observer).await?;
+
+    let mut next = release("2.0.0")?;
+    let mut model = next.models.remove("item").unwrap();
+    model.schema = "fixture_other".parse()?;
+    next.models.insert("replacement".parse()?, model);
+    fs::write(
+        root.join("migrations/0002_move.sql"),
+        "ALTER TABLE fixture_app.item SET SCHEMA fixture_other",
+    )?;
+    let error = apply_package(request(&project, root, &next, Some(&initial))?)
+        .await
+        .unwrap_err();
+    error.downcast::<crate::apply_package::entity_maps::SchemaMove>()?;
+    assert_eq!(digest().fetch_one(&mut observer).await?, installed);
+    let moved: Oid = sqlx::query_scalar("SELECT 'fixture_other.item'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+    assert_eq!(moved, original);
     Ok(())
 }
