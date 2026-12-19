@@ -22,7 +22,7 @@ async fn system_setup_runs_twice_and_keeps_seed_history() -> anyhow::Result<()> 
                    AND tablename NOT IN (
                     'session_key', 'nats_key', 'nats_user', 'password_login', 'password_token',
                     'password_attempt', 'renewal_credential', 'session_signing_state',
-                    'project_authority_version'
+                    'project_authority_version', 'project_access_loss'
                 )) <> EXISTS (
                SELECT FROM pg_trigger
                WHERE tgrelid = to_regclass(format('%I.%I', schemaname, tablename))

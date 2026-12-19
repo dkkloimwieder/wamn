@@ -313,6 +313,7 @@ const OTHER_PRINCIPAL: &str = "00000000-0000-4000-8000-00000000000b";
 const PROJECT: &str = "billing";
 const ENV: &str = "dev";
 const AUTHORITY_VERSION_TABLE: &str = "identity.project_authority_version";
+const ACCESS_LOSS_TABLE: &str = "identity.project_access_loss";
 
 /// One org of the cross-org test.
 struct Org<'a> {
@@ -399,6 +400,13 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
             ],
         ),
         Seed::new("registry.org", &[("id", name)]),
+        // The membership trigger records loss before the first grant covers this environment.
+        Seed::new("registry.project", &[("org", name), ("id", PROJECT)]),
+        Seed::new("registry.env", &[("org", name), ("env", env)]),
+        Seed::new(
+            "registry.project_env",
+            &at_target(&[("instance_suffix", "a1b2c3d4")]),
+        ),
         Seed::new(
             "identity.org_membership",
             &[
@@ -415,7 +423,6 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
                 ("role", "org-admin"),
             ],
         ),
-        Seed::new("registry.project", &[("org", name), ("id", PROJECT)]),
         Seed::new(
             "identity.project_role",
             &[
@@ -425,7 +432,6 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
                 ("role", "project-admin"),
             ],
         ),
-        Seed::new("registry.env", &[("org", name), ("env", env)]),
         Seed::new(
             "provisioning.platform_event",
             &[
@@ -439,16 +445,16 @@ fn seeds(org: &Org<'_>, env: &str, command: Option<&str>) -> Vec<Seed> {
             ],
         ),
         Seed::new(
-            "registry.project_env",
-            &at_target(&[("instance_suffix", "a1b2c3d4")]),
-        ),
-        Seed::new(
             "identity.project_env_membership",
             &[&target[..], &[("principal_id", principal)]].concat(),
         ),
         Seed::new(
             AUTHORITY_VERSION_TABLE,
             &[("principal_id", principal), ("org", name)],
+        ),
+        Seed::new(
+            ACCESS_LOSS_TABLE,
+            &[&target[..], &[("principal_id", principal)]].concat(),
         ),
         Seed::new(
             "registry.env_integration",
@@ -793,7 +799,7 @@ async fn org_logins_reach_no_other_org() -> Result<()> {
                 &other_seed.insert(),
             )
             .await?;
-        } else if table != AUTHORITY_VERSION_TABLE {
+        } else if !matches!(table, AUTHORITY_VERSION_TABLE | ACCESS_LOSS_TABLE) {
             // The authority triggers already create the version rows.
             for (org, seed) in [(&home, home_seed), (&other, other_seed)] {
                 let statement = if table == "registry.env" {
@@ -1049,7 +1055,7 @@ async fn env_worker_reaches_only_its_own_env() -> Result<()> {
         let env_table = tables.iter().any(|candidate| candidate == table);
         match table {
             "registry.org" | AUTHORITY_VERSION_TABLE => continue,
-            "registry.env" => {}
+            "registry.env" | ACCESS_LOSS_TABLE => {}
             _ => {
                 if env_table
                     && !columns(&mut admin, login, table, "INSERT")

@@ -347,6 +347,7 @@ pub struct ProjectAuthority {
 #[derive(Debug)]
 pub struct VersionedProjectAuthority {
     pub version: i64,
+    pub loss_version: Option<i64>,
     pub authority: Option<ProjectAuthority>,
 }
 
@@ -358,9 +359,12 @@ pub async fn read_project_authority(
     principal: &PrincipalId,
 ) -> Result<VersionedProjectAuthority, IdentityError> {
     let row = sqlx::query(
-        "SELECT COALESCE(v.version, 0), p.email, p.display_name, identity.project_admin_grant(p.id,$2,$3)
+        "SELECT COALESCE(v.version, 0), p.email, p.display_name,
+                identity.project_admin_grant(p.id,$2,$3), loss.version
          FROM (SELECT $1::uuid AS id) requested
          LEFT JOIN identity.project_authority_version v ON v.principal_id=requested.id AND v.org=$2
+         LEFT JOIN identity.project_access_loss loss ON loss.principal_id=requested.id
+              AND loss.org=$2 AND loss.project=$3 AND loss.env=$4
          LEFT JOIN identity.principal p ON p.id=requested.id AND p.type='user' AND p.active
               AND identity.project_access_grant(p.id,$2,$4,$3)",
     )
@@ -373,6 +377,7 @@ pub async fn read_project_authority(
     .map_err(|error| database_error(&error))?;
     Ok(VersionedProjectAuthority {
         version: row.get(0),
+        loss_version: row.get(4),
         authority: row
             .get::<Option<String>, _>(1)
             .map(|email| ProjectAuthority {

@@ -8,7 +8,8 @@ REVOKE ALL PRIVILEGES ON SCHEMA identity, provisioning, registry FROM wamn_contr
 GRANT USAGE ON SCHEMA identity, provisioning, registry TO wamn_control;
 GRANT SELECT, INSERT, UPDATE, DELETE ON identity.org_membership, identity.org_role,
     identity.project_env_membership, identity.project_role TO wamn_control;
-GRANT SELECT ON identity.password_login, identity.project_authority_version TO wamn_control;
+GRANT SELECT ON identity.password_login, identity.project_authority_version,
+    identity.project_access_loss TO wamn_control;
 REVOKE INSERT, UPDATE ON identity.principal FROM wamn_control;
 GRANT SELECT ON identity.principal TO wamn_control;
 GRANT INSERT, SELECT (command_id, outcome) ON provisioning.platform_event TO wamn_control;
