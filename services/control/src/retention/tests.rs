@@ -98,7 +98,6 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     } = target;
     let mut target = observer(&postgres, "fixture_prod").await?;
     let issuer = ISSUER;
-    let authored_role = EDITOR;
     let mut tx = common::transaction(&mut authority, &actor, "admin:missed-revoke").await?;
     org::revoke_project_admin(&mut tx, &member, &org, &project).await?;
     tx.commit().await?;
@@ -138,7 +137,7 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     .bind(uuid::Uuid::from(member))
     .fetch_all(&mut target)
     .await?;
-    assert_eq!(roles, [authored_role]);
+    assert!(roles.is_empty());
     Ok(())
 }
 
