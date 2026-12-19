@@ -11,7 +11,7 @@ use wamn_package::package_schema::{PackageDirectory, package_metadata};
 use wamn_postgres::{bind_platform_principal, package_lock_key};
 use wamn_principal::PlatformComponent;
 
-mod entity_maps;
+pub(crate) mod entity_maps;
 mod error;
 mod migration;
 mod operation_grants;

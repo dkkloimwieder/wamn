@@ -349,6 +349,23 @@ impl ConnectionLimits {
     }
 }
 
+// A migration can replace a table before the worker saves the new selection.
+pub(super) async fn select_capture(
+    applied: &mut AppliedProjectSettings,
+    installed: impl Future<Output = anyhow::Result<super::operation::PublicationSelection>>,
+) -> anyhow::Result<()> {
+    if applied.schemas.is_empty() {
+        if let Some(tables) = &mut applied.tables {
+            tables.clear();
+        }
+    } else {
+        let selection = installed.await?;
+        applied.schemas = selection.schemas;
+        applied.tables = Some(selection.tables);
+    }
+    Ok(())
+}
+
 pub(super) async fn update_capture(
     platform: &Platform,
     system: &LifecycleLock,
@@ -365,11 +382,12 @@ pub(super) async fn update_capture(
     if let Some(selection) = publication {
         applied.schemas = selection.schemas;
         applied.tables = Some(selection.tables);
-    } else if applied.tables.is_none() && !applied.schemas.is_empty() {
-        let owner = connection.to_json()?;
-        let selection = super::operation::publication_selection(platform, &owner).await?;
-        applied.schemas = selection.schemas;
-        applied.tables = Some(selection.tables);
+    } else {
+        select_capture(&mut applied, async {
+            platform.prepare_database(connection).await?;
+            super::operation::publication_selection(platform, &connection.to_json()?).await
+        })
+        .await?;
     }
     let mut values = project_values(
         platform,
@@ -486,8 +504,13 @@ pub(super) async fn retain_capture(
     triple: &Triple,
     instance: &InstanceSuffix,
 ) -> anyhow::Result<()> {
-    let applied = env_sql_effects::require_project_applied(system, triple).await?;
+    let mut applied = env_sql_effects::require_project_applied(system, triple).await?;
     let connection = connection_for(triple, instance, &platform.cluster.namespace);
+    select_capture(
+        &mut applied,
+        super::operation::publication_selection(platform, &connection.to_json()?),
+    )
+    .await?;
     let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
     let mut values = project_values(
         platform,

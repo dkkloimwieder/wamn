@@ -41,9 +41,9 @@ pub fn grant_replication_access_sql(database: &str, role: &str, schema: &str) ->
     )
 }
 
-/// The decode-time map of explicitly declared package mechanism relations that
-/// must not enter the event plane. OID keys preserve the disposition for WAL
-/// written before a rename or replacement; rows are therefore never deleted.
+/// The reader uses this map for excluded models, history and internal tables.
+/// OID keys preserve the disposition for WAL written before a rename or
+/// replacement, so rows are never deleted.
 /// The schema owner owns the map, including when an administrator creates it.
 pub fn ensure_cdc_exclusion_map_sql(schema: &str) -> String {
     format!(
@@ -79,7 +79,7 @@ pub fn upsert_cdc_exclusion_map_sql(schema: &str) -> String {
     )
 }
 
-/// Map each relation OID to its stable package-local entity identity.
+/// Map each captured relation OID to its stable package-local entity identity.
 /// The OID survives a table rename, so the reader can resolve events from
 /// before the rename. `apply-package` updates the map in the same transaction
 /// as the schema change and retains entries for dropped entities so the reader

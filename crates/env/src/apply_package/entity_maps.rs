@@ -5,6 +5,27 @@ use anyhow::{Context as _, bail, ensure};
 use wamn_component_policy::PackageManifest;
 use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
 
+use crate::env::operation::CaptureChange;
+
+#[derive(Debug)]
+pub(crate) struct EntityRebind {
+    table: String,
+    current: String,
+    requested: String,
+}
+
+impl std::fmt::Display for EntityRebind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "package-entity-oid-rebind-refused: {} is already mapped to {}; cannot rebind it to {}",
+            self.table, self.current, self.requested
+        )
+    }
+}
+
+impl std::error::Error for EntityRebind {}
+
 pub(super) async fn reconcile_entity_maps(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schemas: &BTreeSet<&str>,
@@ -29,18 +50,22 @@ pub(super) async fn reconcile_entity_maps(
     }
 
     for model in &plan.models {
-        let relation_owner = &manifest
+        let declaration = manifest
             .models
             .get(model.model_id.as_str())
-            .expect("the migration plan preserves every manifest model")
-            .owner;
+            .expect("the migration plan preserves every manifest model");
+        let map = if declaration.cdc.is_some() {
+            RelationMap::CdcExclusion
+        } else {
+            RelationMap::Entity
+        };
         reconcile_map(
             tx,
-            RelationMap::Entity,
+            map,
             model.schema.as_str(),
             model.table.as_str(),
             model.model_id.as_str(),
-            relation_owner,
+            &declaration.owner,
         )
         .await?;
     }
@@ -117,11 +142,13 @@ async fn reconcile_map(
         }
     };
 
-    if matches!(map, RelationMap::CdcExclusion) && mapping.get::<bool, _>(3) {
-        bail!(
-            "package-relation-classification-conflict: {schema}.{table} is already entity-mapped and cannot also be CDC-excluded"
-        );
-    }
+    ensure!(
+        !mapping.get::<bool, _>(3),
+        CaptureChange {
+            package: owner.clone(),
+            model: id.parse()?,
+        }
+    );
     let mapped_package = mapping
         .try_get::<Option<String>, _>(0)?
         .map(wamn_package::PackageName::try_from)
@@ -129,19 +156,17 @@ async fn reconcile_map(
         .context("decode mapped package_id")?;
     let mapped_id = mapping.get::<Option<&str>, _>(1);
     let mapped_table = mapping.get::<Option<&str>, _>(2);
-    if matches!(map, RelationMap::Entity) && mapping.get::<bool, _>(3) {
-        bail!(
-            "package-relation-classification-conflict: {schema}.{table} is already CDC-excluded and cannot also map to model {id}"
-        );
-    }
     if let (Some(mapped_package), Some(mapped_id)) = (&mapped_package, mapped_id) {
         if mapped_package != owner || mapped_id != id {
-            let refusal = match map {
-                RelationMap::Entity => "package-entity-oid-rebind-refused",
-                RelationMap::CdcExclusion => "package-cdc-exclusion-oid-rebind-refused",
-            };
+            if matches!(map, RelationMap::Entity) {
+                bail!(EntityRebind {
+                    table: format!("{schema}.{table}"),
+                    current: format!("{mapped_package}/{mapped_id}"),
+                    requested: format!("{owner}/{id}"),
+                });
+            }
             bail!(
-                "{refusal}: {schema}.{table} is already mapped to {mapped_package}/{mapped_id}; cannot rebind it to {owner}/{id}"
+                "package-cdc-exclusion-oid-rebind-refused: {schema}.{table} is already mapped to {mapped_package}/{mapped_id}; cannot rebind it to {owner}/{id}"
             );
         }
         if mapped_table == Some(table) {

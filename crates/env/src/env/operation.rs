@@ -497,9 +497,9 @@ fn deployment_result(
 }
 
 #[derive(Debug)]
-struct CaptureChange {
-    package: PackageName,
-    model: wamn_package::manifest::source_name::SourceName,
+pub(crate) struct CaptureChange {
+    pub(crate) package: PackageName,
+    pub(crate) model: wamn_package::manifest::source_name::SourceName,
 }
 
 impl std::fmt::Display for CaptureChange {
@@ -519,29 +519,43 @@ pub(crate) async fn require_release_capture(
     previous: Option<&PackageManifest>,
     next: &PackageManifest,
 ) -> anyhow::Result<()> {
+    use postgres_protocol::escape::escape_identifier;
+    use wamn_package::manifest::{CDC_EXCLUSION_TABLE, ENTITY_TABLE};
+
     let package = &next.package.id;
     if let Some(previous) = previous {
         require_same_capture(previous, next)?;
     }
-    for (id, model) in wamn_package::package_schema::captured_models(next) {
-        if previous.is_some_and(|manifest| {
-            manifest.models.get(id).is_some_and(|old| {
-                &old.owner == package && old.schema == model.schema && old.table == model.table
-            })
-        }) {
+    for (id, model) in &next.models {
+        if &model.owner != package {
             continue;
         }
-        // A missing declaration can leave its table behind across releases.
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-             WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p'))",
-        )
-        .bind(model.schema.as_str())
-        .bind(model.table.as_str())
+        let opposite = if model.cdc.is_none() {
+            CDC_EXCLUSION_TABLE
+        } else {
+            ENTITY_TABLE
+        };
+        let schema = escape_identifier(model.schema.as_str());
+        let map = format!("{schema}.{opposite}");
+        // A first install can leave committed tables before either map exists.
+        let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(&map)
+            .fetch_one(&mut *client)
+            .await?;
+        if !present {
+            continue;
+        }
+        let conflict: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT FROM {map} WHERE relation_oid=to_regclass($1))"
+        )))
+        .bind(format!(
+            "{schema}.{}",
+            escape_identifier(model.table.as_str())
+        ))
         .fetch_one(&mut *client)
         .await?;
         ensure!(
-            !exists,
+            !conflict,
             CaptureChange {
                 package: package.clone(),
                 model: id.clone(),
@@ -576,7 +590,7 @@ pub(super) struct PublicationSelection {
 }
 
 impl PublicationSelection {
-    async fn from_manifests<'a>(
+    pub(super) async fn from_manifests<'a>(
         owner: &str,
         manifests: impl IntoIterator<Item = &'a PackageManifest>,
     ) -> anyhow::Result<Self> {

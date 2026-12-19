@@ -302,3 +302,165 @@ async fn dropped_excluded_table_can_return_as_captured() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn retry_captures_new_model_after_failed_upgrade() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let initial = release("1.0.0")?;
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut next = release("2.0.0")?;
+    let mut other = next.models["item"].clone();
+    other.table = "other".parse()?;
+    next.models.insert(other.table.clone(), other);
+    fs::write(
+        root.join("migrations/0002_other.sql"),
+        "CREATE TABLE fixture_app.other(id int PRIMARY KEY)",
+    )?;
+    let attempt = request(&project, root, &next, Some(&initial))?;
+    let migration = root.join("migrations/0003_fail.sql");
+    fs::write(&migration, "SELECT 1 / 0")?;
+    let error = apply_package(attempt).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<sqlx::migrate::MigrateError>(),
+        Some(sqlx::migrate::MigrateError::ExecuteMigration(_, 3))
+    ));
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let created: Oid = sqlx::query_scalar("SELECT 'fixture_app.other'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+
+    fs::write(migration, "SELECT 1")?;
+    apply_package(request(&project, root, &next, Some(&initial))?).await?;
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM fixture_app.wamn_entity
+         WHERE relation_oid=$1 AND package_id=$2 AND entity_id='other')",
+    )
+    .bind(created)
+    .bind(next.package.id.as_str())
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(mapped);
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    assert_eq!(
+        selection.tables,
+        wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn retry_captures_model_after_failed_first_install() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let next = release("1.0.0")?;
+    let attempt = request(&project, root, &next, None)?;
+    let migration = root.join("migrations/0002_fail.sql");
+    fs::write(&migration, "SELECT 1 / 0")?;
+    let error = apply_package(attempt).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<sqlx::migrate::MigrateError>(),
+        Some(sqlx::migrate::MigrateError::ExecuteMigration(_, 2))
+    ));
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let created: Oid = sqlx::query_scalar("SELECT 'fixture_app.item'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+
+    fs::write(migration, "SELECT 1")?;
+    apply_package(request(&project, root, &next, None)?).await?;
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM fixture_app.wamn_entity
+         WHERE relation_oid=$1 AND package_id=$2 AND entity_id='item')",
+    )
+    .bind(created)
+    .bind(next.package.id.as_str())
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(mapped);
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    assert_eq!(
+        selection.tables,
+        wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn surviving_captured_table_can_return_as_captured() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let initial = release("1.0.0")?;
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let original: Oid = sqlx::query_scalar("SELECT 'fixture_app.item'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+    let mut removed = release("2.0.0")?;
+    removed.models.clear();
+    apply_package(request(&project, root, &removed, Some(&initial))?).await?;
+
+    let next = release("3.0.0")?;
+    apply_package(request(&project, root, &next, Some(&removed))?).await?;
+    let restored: Oid = sqlx::query_scalar("SELECT 'fixture_app.item'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+    assert_eq!(restored, original);
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    let selection = PublicationSelection::from_manifests(owner.as_str(), [&next]).await?;
+    assert_eq!(
+        selection.tables,
+        wamn_package::package_schema::captured_tables(&next).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn renamed_excluded_table_cannot_return_as_captured() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let mut initial = release("1.0.0")?;
+    initial.models.get_mut("item").unwrap().cdc = Some(CdcDisposition::Excluded);
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let original: Oid = sqlx::query_scalar("SELECT 'fixture_app.item'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+    let mut removed = release("2.0.0")?;
+    removed.models.clear();
+    apply_package(request(&project, root, &removed, Some(&initial))?).await?;
+    let digest = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_digest FROM catalog.package WHERE package_id=$1",
+        )
+        .bind(removed.package.id.as_str())
+    };
+    let installed = digest().fetch_one(&mut observer).await?;
+
+    let mut next = release("3.0.0")?;
+    next.models.get_mut("item").unwrap().table = "renamed".parse()?;
+    fs::write(
+        root.join("migrations/0002_rename.sql"),
+        "ALTER TABLE fixture_app.item RENAME TO renamed",
+    )?;
+    let error = apply_package(request(&project, root, &next, Some(&removed))?)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<CaptureChange>().is_some());
+    assert_eq!(digest().fetch_one(&mut observer).await?, installed);
+    let renamed: Oid = sqlx::query_scalar("SELECT 'fixture_app.renamed'::regclass::oid")
+        .fetch_one(&mut observer)
+        .await?;
+    assert_eq!(renamed, original);
+    Ok(())
+}

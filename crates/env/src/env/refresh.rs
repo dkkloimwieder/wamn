@@ -226,9 +226,14 @@ async fn stop_compute(
     super::release::upgrade_host(platform, org, env, &values).await?;
     resources::wait_for_hosts(platform, &name::env_host_name(org, env), |_| true).await?;
 
-    for (project, instance, applied) in active {
+    for (project, instance, mut applied) in active {
         let triple = Triple::new(org.clone(), env.clone(), project);
         let connection = connection_for(&triple, &instance, &platform.cluster.namespace);
+        super::release::select_capture(&mut applied, async {
+            platform.prepare_database(&connection).await?;
+            super::operation::publication_selection(platform, &connection.to_json()?).await
+        })
+        .await?;
         let apps = env_sql_effects::app_names(lock, &triple).await?;
         let mut values = chart_values::project_values(
             platform,

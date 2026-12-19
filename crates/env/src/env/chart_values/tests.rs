@@ -905,6 +905,125 @@ fn publication_targets_only_captured_model_tables() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn reader_restart_omits_replaced_table_without_mapping() -> anyhow::Result<()> {
+    use crate::apply_package::{ApplyPackageRequest, apply_package};
+    use std::fs;
+    use wamn_component_policy::PackageManifest;
+    use wamn_release::package_source::PackageRoot;
+    use wamn_test_infrastructure::database;
+
+    let project = database::project().await?;
+    let triple = Triple::new("acme".parse()?, "dev".parse()?, "billing".parse()?);
+    let instance = "a1b2c3d4".parse()?;
+    let namespace = name::env_key(&triple.org, &triple.env);
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    fs::create_dir(root.join("generated"))?;
+    fs::create_dir(root.join("migrations"))?;
+    fs::write(
+        root.join("migrations/0001_create.sql"),
+        "CREATE TABLE fixture_app.item(id int PRIMARY KEY)",
+    )?;
+    let installed: PackageManifest = serde_json::from_value(json!({
+        "package":{"id":"fixture","version":"1.0.0"},
+        "models":{"item":{"schema":"fixture_app","table":"item","owner":"fixture",
+            "default_sort":{"field":"id","direction":"ascending"},
+            "audit_log":{"columns":[],"retention":"none"},"operations":{}}},
+        "connections":{},"components":{}
+    }))?;
+    let apply = async |manifest: &PackageManifest, previous| {
+        let bytes = serde_json::to_vec(manifest)?;
+        fs::write(root.join(wamn_build_output::COMPILED_MANIFEST), &bytes)?;
+        apply_package(ApplyPackageRequest {
+            previous,
+            package: PackageRoot {
+                path: root.to_owned(),
+                artifact_digest: Some(wamn_digest::bytes_sha256(&bytes)),
+            },
+            database_url: database::database_admin_url(&project.postgres, &project.database)?
+                .into(),
+            migration_database_url: project.login_url(wamn_role::MIGRATION_ROLE)?.into(),
+            org: triple.org.clone(),
+            project: triple.project.clone(),
+            env: triple.env.clone(),
+        })
+        .await
+    };
+    apply(&installed, None).await?;
+    let publication = name::cdc_object_name(&triple.org, &triple.project, &triple.env, &instance);
+    database::execute(
+        &mut project.admin().await?,
+        &format!(
+            "ALTER PUBLICATION {} ADD TABLE ONLY fixture_app.item",
+            postgres_protocol::escape::escape_identifier(&publication),
+        ),
+    )
+    .await?;
+    let mut tables = Vec::new();
+    crate::env_sql_effects::retain_published_tables(
+        project.login_url(wamn_role::MIGRATION_ROLE)?.as_str(),
+        &publication,
+        &mut tables,
+    )
+    .await?;
+    assert!(!tables.is_empty());
+    let mut saved = AppliedProjectSettings {
+        pending_capacity: None,
+        database: serde_json::from_value(
+            json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "1Gi"}),
+        )?,
+        postgres: PostgresSettings {
+            image: "registry.example/postgres:current".into(),
+            backup: None,
+        },
+        nats_public_key: String::new(),
+        schemas: vec![installed.models["item"].schema.clone().into()],
+        tables: Some(tables),
+    };
+    fs::write(
+        root.join("migrations/0002_replace.sql"),
+        "DROP TABLE fixture_app.item; CREATE TABLE fixture_app.item(id int PRIMARY KEY)",
+    )?;
+    fs::write(root.join("migrations/0003_fail.sql"), "SELECT 1 / 0")?;
+    let mut next = installed.clone();
+    next.package.version = "2.0.0".parse()?;
+    let error = apply(&next, Some(&installed)).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<sqlx::migrate::MigrateError>(),
+        Some(sqlx::migrate::MigrateError::ExecuteMigration(_, 3))
+    ));
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let mapped: bool = sqlx::query_scalar(
+        "SELECT relation_oid = 'fixture_app.item'::regclass::oid
+         FROM fixture_app.wamn_entity WHERE package_id='fixture' AND entity_id='item'",
+    )
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(!mapped);
+
+    // The failed upgrade left the previous manifest installed and its settings saved.
+    let owner = project.login_url(wamn_role::MIGRATION_ROLE)?;
+    crate::env::release::select_capture(
+        &mut saved,
+        crate::env::operation::PublicationSelection::from_manifests(owner.as_str(), [&installed]),
+    )
+    .await?;
+    let mut values = render(
+        &triple,
+        &instance,
+        &namespace,
+        &saved,
+        HostCapacity::default(),
+        std::iter::empty(),
+    )?;
+    values["cdcReader"]["pause"] = false.into();
+    let objects = template_chart("project", "billing", &namespace, &values)?;
+    assert!(!objects.iter().any(|object| object["kind"] == "Publication"));
+    Ok(())
+}
+
 /// Render a chart of this repository at its own version.
 fn template_chart(
     chart: &str,
