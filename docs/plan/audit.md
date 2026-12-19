@@ -1048,7 +1048,7 @@ The completion contract: after Helm, WAMN waits for the CloudNativePG Ready cond
 
 Open findings: `wamn-q0bwz` (P1, the residual of this contract), `wamn-gmddn` (a placement change, not tested), `wamn-fim46` (a database that refuses connections blocks an apply before Helm) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The effective configuration hash of 26.3 and the ordering of 26.4 are not built.
 
-Hosts-first on a decrease is not built (`wamn-0wd8n`). The reason: a retry after a failed project step skips each project that the file does not name, unless the project carries the pending marker (`lifecycle.rs::validate_project_sizing`). This is untested. [Deployment](../operations/deployment.md) tells the operator to scale down at low load.
+Hosts-first on a decrease is not built (`wamn-0wd8n`). The reason: a retry after a failed project step skips each project that the file does not name, unless the project carries the pending marker (`lifecycle.rs::validate_project_sizing`). Each marked project is checked against the host capacity in effect (decision 28, `wamn-3r37t.1`). [Deployment](../operations/deployment.md) tells the operator to scale down at low load.
 
 #### Database restarts
 
@@ -1153,6 +1153,16 @@ For the operator acceptance, report whether retained logs could contain a passwo
 The order is owned by "Plan of work", group A: the PostgreSQL 19 run (once, to the end, no stop at a red, no fix, one fault table), the owner's ruling on each fault, the merge to main, the throttle test under load, the capture window test, then the rest of DEP-02. After that the agent stops and reports the fix and removal commits, the actual test outcomes, the tests deleted or rewritten with their reasons, and the state of every open bead in one table. The earlier three-tries and stop-at-first-red instructions are withdrawn. Nothing here starts Decision 26, changes workflows, patches an upstream crate or does GKE or GCP work.
 
 Decisions 17/18/25's event-format, actor/depth and handler work remain separate. No new ordering promise or stale-event-suppression service is introduced. This review changes the audit only; it sends no implementation handoff and runs no build, test or cluster operation.
+
+### 28. Audit fixes 1 (`wamn-3r37t`)
+
+Owner decisions of 2026-12-18, built on branch `audit-fixes-1`.
+
+- Sizing (`wamn-3r37t.1`). Env apply checks the database memory of every selected project, and of every project kept for pending capacity, against the host capacity in effect, also when host sizing is unchanged. The refresh path checks the saved database memory of active projects against the same capacity. One pure check owns the rule.
+- Logging write (`wamn-3r37t.2`). A `connection.write` that changes only `log_level` or `log_payload` updates those two columns under the same lock. The active generation and the pending authorizations stay. A write that also changes parameters advances the generation and removes the pending authorizations.
+- Signed inbound (`wamn-3r37t.3`). There is one credential form, the `{"secret"}` form that `connection.write` stores. The inbound authenticator requires the resolved connection to be HTTP with HMAC and uses its parsed authentication parameters. The nested form is deleted. Release admission treats a signature route as a route with no caller (`attachment.rs::has_no_caller`, `publish_release.rs::refuse_anonymous_reach`). The runtime returns the connection's active service principal with its grants (`route_authentication.rs::authenticate`). Package authoring cannot declare a signature policy (`manifest.rs::RoutesDeclaration`, `attachment.rs::RouteAuthModes`, `publication.rs::emit_package_publication`, `build_verbs.rs::BuildArgs`). These three facts are reported, not changed.
+- Replaced table (`wamn-3r37t.4`). Every relation newly added to the publication has a committed, matching mapping. Existing members and the old mappings that pending WAL needs stay. This holds in recovery after a failed apply and in an ordinary refresh.
+- Returning model (`wamn-3r37t.4`). A model may start as captured only when the same release creates its table. The check reads the catalog, not publication membership, and refuses with a typed capture error before any migration. A surviving excluded table can return as excluded, and a dropped table can return as a new model. The membership check stays for the other direction, a published table that returns as excluded, because the package schema records every model the same way.
 
 ## What the workflow and edge work get from this audit
 
