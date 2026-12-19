@@ -81,6 +81,90 @@ pub(crate) async fn request(
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
+async fn restore_active_env_over_newer_inactive_copy() -> anyhow::Result<()> {
+    restore_env_status(true).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn restore_inactive_env_over_newer_active_copy() -> anyhow::Result<()> {
+    restore_env_status(false).await
+}
+
+async fn restore_env_status(active: bool) -> anyhow::Result<()> {
+    use crate::control_sql::status_mirrors;
+    use wamn_env::env_org::set_env_status;
+    use wamn_postgres::provisioning_transaction::provisioning_transaction;
+    use wamn_test_infrastructure::{database, identity};
+
+    let system = database::system().await?;
+    let mut admin = system.admin().await?;
+    let login = &system.control_login;
+    let url = system.login_url(login.login.as_str(), &login.password)?;
+    let control = wamn_postgres::pool(url.as_str(), 1).await?;
+    let org = "acme".parse()?;
+    let project = "alpha".parse()?;
+    let envs = ["dev".parse()?];
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    sqlx::raw_sql(
+        "INSERT INTO registry.project (org, id) VALUES ('acme', 'alpha');
+         SELECT registry.provision_env('acme', 'dev');
+         INSERT INTO registry.project_env (org, env, project, instance_suffix)
+         VALUES ('acme', 'dev', 'alpha', 'a1b2c3d4');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    set_env_status(&mut tx, &org, &project, &envs, active).await?;
+    tx.commit().await?;
+    let backup = status_mirrors(&control, &org, None, None).await?.remove(0);
+
+    identity::project(&system.postgres, "alpha_dev").await;
+    let mut observer = database::observer(&system.postgres, "alpha_dev").await?;
+    let login = system
+        .postgres
+        .database_url("alpha_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let copy = async || {
+        crate::retention::identities(
+            &control,
+            &org,
+            &system.identity_issuer,
+            &mut crate::retention::HistoryPositions::default(),
+            |triple, instance| {
+                std::future::ready((
+                    triple,
+                    instance,
+                    login.as_str().parse().map_err(anyhow::Error::from),
+                ))
+            },
+        )
+        .await
+    };
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    set_env_status(&mut tx, &org, &project, &envs, !active).await?;
+    tx.commit().await?;
+    copy().await?;
+    let state = "SELECT active, version FROM platform.env";
+    let (current, version): (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
+    assert_eq!(current, !active);
+    assert!(version > backup.version);
+
+    // Restore only the system database. Undo the flag trigger's version advance last.
+    let mut tx = provisioning_transaction(&mut admin).await?;
+    set_env_status(&mut tx, &org, &project, &envs, backup.active).await?;
+    sqlx::query("UPDATE registry.org SET status_version = $1 WHERE id = $2")
+        .bind(backup.version)
+        .bind(org.as_str())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    copy().await?;
+    let restored: (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
+    assert_eq!(restored, (backup.active, backup.version));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
 async fn literal_control_http_wire() -> anyhow::Result<()> {
     let system = wamn_test_infrastructure::database::system().await?;
     let mut admin = system.admin().await?;

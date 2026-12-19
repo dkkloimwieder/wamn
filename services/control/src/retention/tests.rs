@@ -2,17 +2,28 @@ use std::cell::Cell;
 
 use wamn_authentication::administration::AppTarget;
 use wamn_identity::identity::{create_or_reuse_user, org};
+use wamn_identity_protocol::PrincipalId;
 use wamn_identity_protocol::records::MemberGrants;
 use wamn_platform_install::provision_org::create_org_control_login;
+use wamn_registry::Triple;
 use wamn_registry::name::SYSTEM_DATABASE;
-use wamn_test_infrastructure::database::PASSWORD;
+use wamn_test_infrastructure::containers::{Postgres, start_postgres};
+use wamn_test_infrastructure::database::{PASSWORD, observer};
 use wamn_test_infrastructure::identity as common;
 
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn maintenance_copies_current_authority_past_an_unreachable_database() -> anyhow::Result<()> {
-    let postgres = wamn_test_infrastructure::containers::start_postgres().await?;
-    let system = common::system(&postgres).await;
+const ISSUER: &str = "https://identity.example.invalid";
+const EDITOR: &str = "editor";
+
+async fn project_with_editor(
+    postgres: &Postgres,
+) -> anyhow::Result<(
+    sqlx::PgConnection,
+    sqlx::PgPool,
+    PrincipalId,
+    PrincipalId,
+    Triple,
+)> {
+    let system = common::system(postgres).await;
     let mut authority = wamn_postgres::connect(system.as_str()).await?;
     let org = "fill".parse()?;
     let project = "fixture".parse()?;
@@ -44,13 +55,12 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     org::grant_project_admin(&mut tx, &member, &org, &project).await?;
     tx.commit().await?;
 
-    let database = common::project(&postgres, "fixture_prod").await;
+    let database = common::project(postgres, "fixture_prod").await;
     let mut target = wamn_postgres::connect(database.as_str()).await?;
-    let issuer = "https://identity.example.invalid";
     wamn_env::env_fill::fill(
         &mut authority,
         &mut target,
-        issuer,
+        ISSUER,
         AppTarget {
             org: &org,
             project: &project,
@@ -59,15 +69,36 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     )
     .await?;
     let mut tx = common::transaction(&mut target, &actor, "admin:authored-role").await?;
-    let authored_role = "editor";
-    wamn_authentication::administration::create_role(&mut tx, authored_role).await?;
+    wamn_authentication::administration::create_role(&mut tx, EDITOR).await?;
     sqlx::query("INSERT INTO platform.user_role (user_id, role_name) VALUES ($1, $2)")
         .bind(uuid::Uuid::from(member))
-        .bind(authored_role)
+        .bind(EDITOR)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
 
+    Ok((
+        authority,
+        control,
+        actor,
+        member,
+        Triple::new(org, prod, project),
+    ))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn maintenance_copies_current_authority_past_an_unreachable_database() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
+    let Triple {
+        org,
+        project,
+        env: prod,
+    } = target;
+    let mut target = observer(&postgres, "fixture_prod").await?;
+    let issuer = ISSUER;
+    let authored_role = EDITOR;
     let mut tx = common::transaction(&mut authority, &actor, "admin:missed-revoke").await?;
     org::revoke_project_admin(&mut tx, &member, &org, &project).await?;
     tx.commit().await?;
@@ -108,6 +139,166 @@ async fn maintenance_copies_current_authority_past_an_unreachable_database() -> 
     .fetch_all(&mut target)
     .await?;
     assert_eq!(roles, [authored_role]);
+    Ok(())
+}
+
+async fn fill_project(
+    postgres: &Postgres,
+    authority: &mut sqlx::PgConnection,
+    target: &Triple,
+) -> anyhow::Result<()> {
+    let login = postgres.database_url("fixture_prod", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let mut project = wamn_postgres::connect(login.as_str()).await?;
+    wamn_env::env_fill::fill(
+        authority,
+        &mut project,
+        ISSUER,
+        AppTarget {
+            org: &target.org,
+            project: &target.project,
+            env: &target.env,
+        },
+    )
+    .await
+}
+
+async fn copy_authority(
+    postgres: &Postgres,
+    control: &sqlx::PgPool,
+    target: &Triple,
+    database: &str,
+) -> anyhow::Result<()> {
+    let login = postgres.database_url(database, wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    let dev = postgres.database_url("fixture_dev", wamn_role::PLATFORM_LOGIN, PASSWORD)?;
+    super::identities(
+        control,
+        &target.org,
+        ISSUER,
+        &mut super::HistoryPositions::default(),
+        |triple, instance| {
+            let url = if &triple == target { &login } else { &dev };
+            let connection = url.as_str().parse().map_err(anyhow::Error::from);
+            std::future::ready((triple, instance, connection))
+        },
+    )
+    .await
+}
+
+async fn has_editor(postgres: &Postgres, member: PrincipalId, admin: bool) -> anyhow::Result<bool> {
+    let mut observer = observer(postgres, "fixture_prod").await?;
+    let (is_admin, editor): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT FROM platform.user_role WHERE user_id = u.id AND role_name = $2),
+                EXISTS (SELECT FROM platform.user_role WHERE user_id = u.id AND role_name = $3)
+         FROM platform.\"user\" u WHERE u.id = $1 AND u.active",
+    )
+    .bind(uuid::Uuid::from(member))
+    .bind(wamn_identity_protocol::ADMIN_ROLE)
+    .bind(EDITOR)
+    .fetch_one(&mut observer)
+    .await?;
+    assert_eq!(is_admin, admin);
+    Ok(editor)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn copied_revoke_removes_editor() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
+    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project).await?;
+    tx.commit().await?;
+    fill_project(&postgres, &mut authority, &target).await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:grant").await?;
+    org::grant_member(&mut tx, &member, &target.org, &target.project, &target.env).await?;
+    tx.commit().await?;
+    copy_authority(&postgres, &control, &target, "fixture_prod").await?;
+    assert!(!has_editor(&postgres, member, false).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn missed_revoke_removes_editor() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
+    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project).await?;
+    tx.commit().await?;
+    copy_authority(&postgres, &control, &target, "missing_prod").await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:grant").await?;
+    org::grant_member(&mut tx, &member, &target.org, &target.project, &target.env).await?;
+    tx.commit().await?;
+    copy_authority(&postgres, &control, &target, "fixture_prod").await?;
+    assert!(!has_editor(&postgres, member, false).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn continuous_access_keeps_editor() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:grant").await?;
+    org::grant_member(&mut tx, &member, &target.org, &target.project, &target.env).await?;
+    tx.commit().await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:revoke").await?;
+    org::revoke_project_admin(&mut tx, &member, &target.org, &target.project).await?;
+    tx.commit().await?;
+    copy_authority(&postgres, &control, &target, "missing_prod").await?;
+    copy_authority(&postgres, &control, &target, "fixture_prod").await?;
+    assert!(has_editor(&postgres, member, false).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn other_project_revoke_keeps_editor() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, _, actor, member, target) = project_with_editor(&postgres).await?;
+    let other = "other".parse()?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:other-project").await?;
+    sqlx::raw_sql(
+        "INSERT INTO registry.project (org,id) VALUES ('fill','other');
+         INSERT INTO registry.project_env (org,project,env,instance_suffix)
+         VALUES ('fill','other','prod','aaaaaaa3');",
+    )
+    .execute(&mut *tx)
+    .await?;
+    org::grant_member(&mut tx, &member, &target.org, &other, &target.env).await?;
+    tx.commit().await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:other-revoke").await?;
+    org::revoke_member(&mut tx, &member, &target.org, &other, &target.env).await?;
+    tx.commit().await?;
+    fill_project(&postgres, &mut authority, &target).await?;
+    assert!(has_editor(&postgres, member, true).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn missed_deactivation_removes_editor() -> anyhow::Result<()> {
+    let postgres = start_postgres().await?;
+    let (mut authority, control, actor, member, target) = project_with_editor(&postgres).await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:deactivate").await?;
+    org::deactivate_org_membership(&mut tx, &member, &target.org).await?;
+    org::reconcile_login(&mut tx, &member, &target.org).await?;
+    tx.commit().await?;
+    let mut system = observer(&postgres, SYSTEM_DATABASE).await?;
+    let active = || {
+        sqlx::query_scalar::<_, bool>("SELECT active FROM identity.principal WHERE id = $1")
+            .bind(uuid::Uuid::from(member))
+    };
+    assert!(!active().fetch_one(&mut system).await?);
+    copy_authority(&postgres, &control, &target, "missing_prod").await?;
+    let mut tx = common::transaction(&mut authority, &actor, "admin:reactivate").await?;
+    org::reactivate_org_membership(&mut tx, &member, &target.org).await?;
+    org::reconcile_login(&mut tx, &member, &target.org).await?;
+    org::grant_member(&mut tx, &member, &target.org, &target.project, &target.env).await?;
+    tx.commit().await?;
+    assert!(active().fetch_one(&mut system).await?);
+    copy_authority(&postgres, &control, &target, "fixture_prod").await?;
+    assert!(!has_editor(&postgres, member, false).await?);
     Ok(())
 }
 
