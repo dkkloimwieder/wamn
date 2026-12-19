@@ -829,3 +829,93 @@ async fn connection_logging_changes_apply_to_the_next_cached_call() -> anyhow::R
     assert_eq!(changed.fact.log_level, Severity::Critical);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn logging_only_level_preserves_pending_oauth() -> anyhow::Result<()> {
+    check_logging_write("log_level", json!("debug"), "debug", true).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn logging_only_payload_preserves_pending_oauth() -> anyhow::Result<()> {
+    check_logging_write("log_payload", json!(false), "warn", false).await
+}
+
+async fn check_logging_write(
+    field: &str,
+    value: Value,
+    level: &str,
+    payload: bool,
+) -> anyhow::Result<()> {
+    use wamn_test_infrastructure::identity;
+
+    let project = database::project().await?;
+    let system = database::system().await?;
+    let mut system = system.admin().await?;
+    let mut control = logging_control(&project, &mut system).await?;
+    let mut reader = database::observer(&project.postgres, &project.database).await?;
+    let envelope = Arc::new(wamn_key::from_secret(&[7; 32])?);
+    let caller = identity::platform_principal_id(
+        &mut system,
+        &PlatformComponent::Provisioning.principal_name(),
+    )
+    .await?;
+    let mut request = logging_write();
+    request["auth_type"] = json!("oauth2_authorization_code");
+    request["parameters"]["auth"] = json!({
+        "client_id": "client",
+        "authorize_url": "https://api.example.invalid/authorize",
+        "token_url": "https://api.example.invalid/token",
+        "scopes": []
+    });
+    let mut create = request.clone();
+    create["credential"] = json!({"client_secret": Uuid::new_v4()}).to_string().into();
+    let mut run = async |operation, body| {
+        command(&mut control, &mut system, &envelope, operation, body, None)
+            .await
+            .map_err(command_error)
+    };
+    run(HostOperation::ConnectionWrite, create).await?;
+    let Outcome::Authorize(before) =
+        run(HostOperation::ConnectionAuthorize, logging_target()).await?
+    else {
+        anyhow::bail!("expected authorization context")
+    };
+    let mut writer = project.admin().await?;
+    crate::control_route::integration::start_pending_authorization(
+        &mut writer,
+        &envelope,
+        &before,
+        caller,
+    )
+    .await?;
+    let mut pending = async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM platform.oauth_authorization
+             WHERE connection_id=$1 AND generation=$2)",
+        )
+        .bind(before.id)
+        .bind(before.active_generation)
+        .fetch_one(&mut reader)
+        .await
+    };
+    assert!(pending().await?);
+    request[field] = value;
+    run(HostOperation::ConnectionWrite, request).await?;
+    let Outcome::Connection(details) = run(HostOperation::ConnectionGet, logging_target()).await?
+    else {
+        anyhow::bail!("expected connection details")
+    };
+    let after = details.row;
+    assert_eq!(
+        (
+            after.active_generation,
+            pending().await?,
+            after.log_level.as_str(),
+            after.log_payload
+        ),
+        (before.active_generation, true, level, payload)
+    );
+    Ok(())
+}

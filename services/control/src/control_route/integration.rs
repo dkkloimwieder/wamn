@@ -530,3 +530,24 @@ fn summary(
         deprecated_fields,
     }
 }
+
+#[cfg(test)]
+pub(crate) async fn start_pending_authorization(
+    client: &mut PgConnection,
+    envelope: &Envelope,
+    row: &ConnectionRow,
+    caller: PrincipalId,
+) -> anyhow::Result<()> {
+    let oauth = super::oauth_authorization::Authorization::new(
+        "https://control.example.invalid",
+        None,
+        zeroize::Zeroizing::new([4; 32]),
+    )?;
+    let prepared = oauth
+        .prepare_authorization(envelope, row, &"billing".parse()?, &"dev".parse()?)
+        .await?;
+    let mut tx = wamn_postgres::provisioning_transaction::provisioning_transaction(client).await?;
+    prepared.store(&mut tx, caller).await?;
+    tx.commit().await?;
+    Ok(())
+}
