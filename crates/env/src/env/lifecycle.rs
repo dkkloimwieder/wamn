@@ -129,9 +129,6 @@ pub(super) async fn validate_project_sizing(
     applied.retain(|(project, _, settings)| {
         !selected_project(project) && (sizing.changed() || settings.pending_capacity.is_some())
     });
-    if !sizing.changed() {
-        return Ok(applied);
-    }
     let check = |project: &ProjectId, memory: &str| {
         crate::platform_env::require_guest_capacity(project, memory, sizing.requested)
     };
@@ -141,6 +138,9 @@ pub(super) async fn validate_project_sizing(
             .as_ref()
             .context("project database sizing is absent")?;
         check(&document.settings.project, &database.memory)?;
+    }
+    if !sizing.changed() {
+        return Ok(applied);
     }
     let (hosted, _) = env_sql_effects::host_projects(lock, org, env, None, None).await?;
     for project in hosted.iter().filter(|project| !selected_project(project)) {

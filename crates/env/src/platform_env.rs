@@ -133,8 +133,8 @@ pub(crate) fn require_parameter(name: &str, project: &ProjectId) -> anyhow::Resu
 const BYTES_PER_CONNECTION: f64 = 2.0 * 1024.0 * 1024.0;
 
 #[derive(Debug)]
-struct ConnectionBudgetError {
-    project: ProjectId,
+pub(crate) struct ConnectionBudgetError {
+    pub(crate) project: ProjectId,
     capacity: HostCapacity,
     required: u64,
     limit: u64,
