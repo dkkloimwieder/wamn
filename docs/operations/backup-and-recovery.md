@@ -35,10 +35,15 @@ Run the commands from the repository root with the connection settings for the d
 
    The reset clears `platform.user_authority_version` and returns `platform.env.version` to its default of `-1`.
    This lets the next status copy apply even if the restored version is zero.
-   With no stored user authority version, the next copy keeps the project's authored role rows.
+   After the reset, a user who still has access keeps the authored roles, because no earlier version is stored.
+   A user without access is disabled and loses all roles, as always.
 
-2. Start control with access for the operator only. Control copies status at startup and every minute.
-3. Run `wamn env apply --env env.yaml` for each affected environment to refresh user authority.
+2. Start control with access for the operator only.
+   At startup and every minute, control copies status and user authority to each deployed project database.
+   This includes the databases of inactive environments (`retention::identities` in `services/control/src/retention.rs`).
+   If a copy of user authority fails, control logs `project authority reconciliation failed` and tries again after one minute.
+3. Run `wamn env apply --env env.yaml` for each affected active environment to refresh user authority immediately.
+   Do not apply an inactive environment. Apply refuses it, and control already copies its user authority.
 4. After all apply commands succeed, run this command on the restored system database with access to all affected organizations.
 
    ```bash
