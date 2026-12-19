@@ -111,10 +111,9 @@ pub(super) async fn reconcile_entity_maps(
              FROM ({maps}) AS origins
              JOIN pg_catalog.pg_class AS relation ON relation.oid = origins.relation_oid
              JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-             WHERE origins.package_id = $1 AND namespace.nspname::text <> origins.map_schema
+             WHERE namespace.nspname::text <> origins.map_schema
              LIMIT 1"
         )))
-        .bind(manifest.package.id.as_str())
         .fetch_optional(&mut **tx)
         .await?;
         if let Some((from_schema, relation)) = moved {

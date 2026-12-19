@@ -534,6 +534,9 @@ async fn apply_project<'a>(
             .await?;
             let tables = applied.tables.as_deref().unwrap_or_default();
             if registered {
+                release
+                    .apply_empty_publication(&publication, &applied)
+                    .await?;
                 env_sql_effects::wait_publication(&owner, &publication, tables).await?;
             } else {
                 platform.prepare_database(&capture).await?;

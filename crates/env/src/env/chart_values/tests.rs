@@ -1524,8 +1524,43 @@ async fn empty_selection_removes_last_unmapped_member() -> anyhow::Result<()> {
         None
     );
 
-    // No object means no ALTER, and retain skips DROP on removal.
+    let capture = project.login_url(wamn_role::CDC_LOGIN)?;
+    crate::capture_sql::apply_cdc_sql(
+        owner.as_str(),
+        capture.as_str(),
+        &selection.schemas,
+        &publication,
+        &project.database,
+        &selection.tables,
+    )
+    .await?;
     let after = published_tables(observer.as_str(), &publication).await?;
     assert!(after.is_empty(), "members after empty selection: {after:?}");
+    let mut reader = wamn_postgres::connect(observer.as_str()).await?;
+    assert!(crate::capture_sql::publication_exists(&mut reader, &publication).await?);
+    let slot_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_replication_slots
+         WHERE slot_name = $1 AND database = current_database() AND plugin = 'pgoutput')",
+    )
+    .bind(&publication)
+    .fetch_one(&mut reader)
+    .await?;
+    assert!(slot_exists);
+
+    database::execute(
+        &mut project.admin().await?,
+        "INSERT INTO acme_model.unmapped (id) VALUES (1)",
+    )
+    .await?;
+    let mut capture = wamn_postgres::connect(capture.as_str()).await?;
+    sqlx::query(
+        "SELECT FROM pg_logical_slot_peek_binary_changes(
+            $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+    )
+    .bind(&publication)
+    .bind(&publication)
+    .execute(&mut capture)
+    .await
+    .expect("pgoutput can decode with the empty publication");
     Ok(())
 }

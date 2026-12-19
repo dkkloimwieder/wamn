@@ -193,6 +193,38 @@ pub(crate) async fn ensure_publication(
     create.context("create the project publication")
 }
 
+/// CloudNativePG retains the publication when the chart omits its last table.
+pub(crate) async fn apply_empty_publication(
+    owner: &mut sqlx::PgConnection,
+    capture: &mut sqlx::PgConnection,
+    database: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    ensure_publication(owner, capture, database, name).await?;
+    let members: Option<String> = sqlx::query_scalar(
+        "SELECT string_agg(format('ONLY %I.%I', n.nspname, c.relname), ', ' ORDER BY c.oid)
+         FROM pg_publication_rel r
+         JOIN pg_publication p ON p.oid = r.prpubid
+         JOIN pg_class c ON c.oid = r.prrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE p.pubname = $1",
+    )
+    .bind(name)
+    .fetch_one(&mut *capture)
+    .await?;
+    if let Some(members) = members {
+        sqlx::QueryBuilder::new("ALTER PUBLICATION ")
+            .push(escape_identifier(name))
+            .push(" DROP TABLE ")
+            .push(members)
+            .build()
+            .execute(capture)
+            .await
+            .context("remove retained publication members")?;
+    }
+    Ok(())
+}
+
 /// Prepare the publication, maps and grants before creating the capture position.
 pub async fn apply_cdc_sql(
     admin_database_url: &str,
@@ -222,7 +254,7 @@ pub async fn apply_cdc_sql(
     .context("restore CDC maps and grants")?;
     let mut capture = wamn_postgres::connect(capture_database_url).await?;
     if tables.is_empty() {
-        ensure_publication(&mut client, &mut capture, database, cdc_name).await?;
+        apply_empty_publication(&mut client, &mut capture, database, cdc_name).await?;
     }
     drop(client);
     crate::env_sql_effects::wait_publication(admin_database_url, cdc_name, tables).await?;

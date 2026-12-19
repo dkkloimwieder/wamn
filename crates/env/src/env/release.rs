@@ -193,6 +193,29 @@ impl<'a> ProjectRelease<'a> {
         submit_project(self.platform, &self.namespace, &self.name, values).await
     }
 
+    /// Registered readers leave a missing replication slot for gap recovery.
+    pub(super) async fn apply_empty_publication(
+        &self,
+        publication: &str,
+        applied: &AppliedProjectSettings,
+    ) -> anyhow::Result<()> {
+        if !applied.tables.as_deref().unwrap_or_default().is_empty() {
+            return Ok(());
+        }
+        let capture = wamn_postgres::database::capture_configuration(self.connection.clone())?;
+        self.platform.prepare_database(self.connection).await?;
+        self.platform.prepare_database(&capture).await?;
+        let mut owner = wamn_postgres::connect(&self.connection.to_json()?).await?;
+        let mut capture = wamn_postgres::connect(&capture.to_json()?).await?;
+        crate::capture_sql::apply_empty_publication(
+            &mut owner,
+            &mut capture,
+            &self.connection.database,
+            publication,
+        )
+        .await
+    }
+
     pub(super) async fn pause_reader(&self, values: &Value) -> anyhow::Result<()> {
         // Stopping compute keeps unfinished runs and their application releases.
         let cluster = &self.platform.cluster;
@@ -481,6 +504,9 @@ pub(super) async fn update_capture(
     if deploying {
         let publication =
             name::cdc_object_name(&triple.org, &triple.project, &triple.env, instance);
+        release
+            .apply_empty_publication(&publication, &applied)
+            .await?;
         env_sql_effects::wait_publication(
             &connection.to_json()?,
             &publication,

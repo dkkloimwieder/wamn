@@ -598,3 +598,53 @@ async fn removed_captured_model_cannot_move_schemas_in_the_same_release() -> Res
     assert_eq!(digest().fetch_one(&mut observer).await?, installed);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn another_package_cannot_move_and_capture_an_excluded_table() -> Result<()> {
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let source_root = scratch.path().join("source");
+    let mut source = release("1.0.0")?;
+    source.package.id = "source".parse()?;
+    let mut excluded = source.models.remove("item").unwrap();
+    excluded.owner = source.package.id.clone();
+    excluded.schema = "source_app".parse()?;
+    excluded.table = "private_item".parse()?;
+    excluded.cdc = Some(CdcDisposition::Excluded);
+    source.models.insert(excluded.table.clone(), excluded);
+    let install = request(&project, &source_root, &source, None)?;
+    fs::write(
+        source_root.join("migrations/0001_create.sql"),
+        "CREATE TABLE source_app.private_item(id int PRIMARY KEY)",
+    )?;
+    apply_package(install).await?;
+
+    let root = scratch.path().join("fixture");
+    let initial = release("1.0.0")?;
+    apply_package(request(&project, &root, &initial, None)?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let digest = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_digest FROM catalog.package WHERE package_id=$1",
+        )
+        .bind(initial.package.id.as_str())
+    };
+    let installed = digest().fetch_one(&mut observer).await?;
+
+    let mut next = release("2.0.0")?;
+    let mut captured = next.models["item"].clone();
+    captured.table = "private_item".parse()?;
+    next.models.insert(captured.table.clone(), captured);
+    fs::write(
+        root.join("migrations/0002_move.sql"),
+        "ALTER TABLE source_app.private_item SET SCHEMA fixture_app",
+    )?;
+    let error = apply_package(request(&project, &root, &next, Some(&initial))?)
+        .await
+        .unwrap_err();
+    // The move must be refused even though the exclusion belongs to another package.
+    error.downcast::<crate::apply_package::entity_maps::SchemaMove>()?;
+    assert_eq!(digest().fetch_one(&mut observer).await?, installed);
+    Ok(())
+}
