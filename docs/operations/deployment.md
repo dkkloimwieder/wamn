@@ -324,7 +324,7 @@ On GCS, control uses its pod credentials and reads no key file. The GCS check is
 
 ### Read application logs
 
-An org admin or the admin of the project reads the logs of one application with `wamn logs read`.
+An org admin, the admin of the project, or a user with the `log.read` permission in the project environment reads the logs of one application with `wamn logs read`.
 The command prints one JSON object for each event.
 
 ```bash
@@ -334,7 +334,17 @@ wamn logs read --project <project> --env <env> --app <app> \
 
 The time range is at most 7 days. `--connection-id`, `--run` and `--trace-id` limit the result further.
 If the result is incomplete, the command prints the rows, names the reason, and exits with an error.
-Application grants do not give access to logs yet (`wamn-6fjy0`).
+To let a user read logs without admin rights, give one of the user's roles the `log.read` operation in the project environment.
+The grant covers every app of that project environment.
+
+```bash
+wamn grant-permission --app-url "$WAMN_APP_URL" --role <role> --operation wamn-control:log/read
+wamn grant-role --app-url "$WAMN_APP_URL" --role <role> --user-id <principal id>
+```
+
+`wamn revoke-permission` with the same operation removes the permission.
+Control reads the grant at each query, so the next query after a revoke is refused.
+A caller without the permission, an unknown project or environment, and an inactive user all get the same `permission-denied` refusal.
 
 For app file storage on kind, bind a connection with `integration_type` and `auth_type` set to `s3`.
 Set the connection's `parameters` to these values. Use a nonempty `prefix` for the app's files.

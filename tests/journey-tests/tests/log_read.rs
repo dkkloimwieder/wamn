@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 use wamn_platform_install::install::{LOGS, LOGS_READER, READER_KEY};
+use wamn_routes::HostOperation;
 
 const SECOND: &str = "second";
 const WAIT: Duration = Duration::from_secs(180);
@@ -51,6 +52,34 @@ async fn exercise() -> Result<()> {
         json!({"project":env.triple.project,"principal_id":admin}),
     )
     .await?;
+    let project = env.triple.project.as_str();
+    let environment = env.triple.env.as_str();
+    let (reader, reader_token) =
+        host::member(org, &format!("reader-{}@example.com", org.name)).await?;
+    let (member, other) = host::member(org, &format!("member-{}@example.com", org.name)).await?;
+    for principal in [&reader, &member] {
+        host::control(
+            org,
+            "member.grant",
+            json!({"project":project, "env":environment, "principal_id":principal}),
+        )
+        .await?;
+    }
+    let log_read = host::control_route(HostOperation::LogRead.name())?;
+    let app_url = env.app_api_url(FIXTURE)?;
+    let role = "log-reader";
+    let reader_id = reader.to_string();
+    let role_command = async |verb: &str, args: &[&str]| {
+        let mut command = org.command().await?;
+        command
+            .args([verb, "--app-url", &app_url, "--role", role])
+            .args(args);
+        common::cluster::run(command).await
+    };
+    role_command("create-role", &[]).await?;
+    role_command("grant-permission", &["--operation", &log_read.reference]).await?;
+    role_command("grant-role", &["--user-id", &reader_id]).await?;
+
     let settings = Api::<ConfigMap>::namespaced(org.cluster.client.clone(), LOGS)
         .get("wamn-logs-environment")
         .await?
@@ -80,8 +109,6 @@ async fn exercise() -> Result<()> {
     let first = guest_event(&env, FIXTURE, first_code).await?;
     let second = guest_event(&env, SECOND, second_code).await?;
     let end = (Timestamp::now() + Duration::from_secs(1)).to_string();
-    let project = env.triple.project.as_str();
-    let environment = env.triple.env.as_str();
     let lowest = "info";
     let limit = 1000;
     let query = json!({
@@ -91,10 +118,15 @@ async fn exercise() -> Result<()> {
     // Observe the second event through its own read before checking isolation.
     let deadline = Duration::from_secs(upload) * 5;
     timeout(deadline, async {
-        for (app, expected) in [(SECOND, &second), (FIXTURE, &first)] {
+        for (app, expected, bearer) in [
+            (SECOND, &second, &token),
+            (FIXTURE, &first, &token),
+            (SECOND, &second, &reader_token),
+            (FIXTURE, &first, &reader_token),
+        ] {
             let mut read = tokio::process::Command::from(org.cluster.command());
             read.env("WAMN_CONTROL_URL", org.control_url())
-                .env("WAMN_TOKEN", &token)
+                .env("WAMN_TOKEN", bearer)
                 .args(["logs", "read", "--project", project, "--env", environment])
                 .args(["--app", app, "--start", &start, "--end", &end])
                 .args(["--lowest", lowest, "--row-limit", &limit.to_string()])
@@ -120,7 +152,17 @@ async fn exercise() -> Result<()> {
     .await
     .context("guest event upload")??;
 
-    let (member, other) = host::member(org, &format!("member-{}@example.com", org.name)).await?;
+    let refused = async |bearer: &str| {
+        let response =
+            host::control_response_as(org, HostOperation::LogRead.name(), query.clone(), bearer)
+                .await?;
+        ensure!(
+            response.status() == hyper::StatusCode::FORBIDDEN,
+            "unexpected log.read status {}",
+            response.status()
+        );
+        anyhow::Ok(())
+    };
     for project_admin in [false, true] {
         if project_admin {
             host::control(
@@ -130,13 +172,10 @@ async fn exercise() -> Result<()> {
             )
             .await?;
         }
-        let response = host::control_response_as(org, "log.read", query.clone(), &other).await?;
-        ensure!(
-            response.status() == hyper::StatusCode::FORBIDDEN,
-            "unexpected log.read status {}",
-            response.status()
-        );
+        refused(&other).await?;
     }
+    role_command("revoke-role", &["--user-id", &reader_id]).await?;
+    refused(&reader_token).await?;
     missing_key(org, &token, query).await
 }
 
@@ -242,7 +281,8 @@ async fn missing_key(org: &Org, token: &str, query: Value) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("delete log reader Secret"))?;
     let result = async {
         wait_for_key(false).await?;
-        let response = host::control_response_as(org, "log.read", query, token).await?;
+        let response =
+            host::control_response_as(org, HostOperation::LogRead.name(), query, token).await?;
         ensure!(
             response.status() == hyper::StatusCode::OK,
             "missing key status {}",

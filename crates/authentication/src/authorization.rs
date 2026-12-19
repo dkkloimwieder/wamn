@@ -104,6 +104,7 @@ impl std::error::Error for SessionIdentityError {
 mod project_reads;
 mod store;
 
+pub use project_reads::principal_grants;
 pub use store::Authorization;
 
 #[cfg(test)]

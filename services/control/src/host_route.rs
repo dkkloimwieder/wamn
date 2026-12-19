@@ -22,7 +22,7 @@ use crate::writer::Writer;
 mod landing;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The control routes of one org, through its `control` login.
 pub(crate) struct HostRouteHandlers {

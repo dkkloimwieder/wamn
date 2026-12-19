@@ -320,6 +320,9 @@ impl ControlRoutes<'_> {
                     .await
                     .map(|_| ());
             }
+            HostRouteAuthority::Granted if attachment.route.operation == HostOperation::LogRead => {
+                self.admits_logs(attachment, caller, payload).await?
+            }
             authority @ (HostRouteAuthority::Member
             | HostRouteAuthority::Admin
             | HostRouteAuthority::Granted) => {
