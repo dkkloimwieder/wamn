@@ -833,13 +833,19 @@ async fn connection_logging_changes_apply_to_the_next_cached_call() -> anyhow::R
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn logging_only_level_preserves_pending_oauth() -> anyhow::Result<()> {
-    check_logging_write("log_level", json!("debug"), "debug", true).await
+    check_logging_write("log_level", json!("debug"), "debug", true, false).await
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn logging_and_scope_write_replaces_generation_and_clears_oauth() -> anyhow::Result<()> {
+    check_logging_write("log_level", json!("debug"), "debug", true, true).await
 }
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
 async fn logging_only_payload_preserves_pending_oauth() -> anyhow::Result<()> {
-    check_logging_write("log_payload", json!(false), "warn", false).await
+    check_logging_write("log_payload", json!(false), "warn", false, false).await
 }
 
 async fn check_logging_write(
@@ -847,6 +853,7 @@ async fn check_logging_write(
     value: Value,
     level: &str,
     payload: bool,
+    change_scopes: bool,
 ) -> anyhow::Result<()> {
     use wamn_test_infrastructure::identity;
 
@@ -902,6 +909,9 @@ async fn check_logging_write(
     };
     assert!(pending().await?);
     request[field] = value;
+    if change_scopes {
+        request["parameters"]["auth"]["scopes"] = json!(["read"]);
+    }
     run(HostOperation::ConnectionWrite, request).await?;
     let Outcome::Connection(details) = run(HostOperation::ConnectionGet, logging_target()).await?
     else {
@@ -915,7 +925,12 @@ async fn check_logging_write(
             after.log_level.as_str(),
             after.log_payload
         ),
-        (before.active_generation, true, level, payload)
+        (
+            before.active_generation + i64::from(change_scopes),
+            !change_scopes,
+            level,
+            payload
+        )
     );
     Ok(())
 }
