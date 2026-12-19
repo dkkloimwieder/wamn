@@ -73,6 +73,8 @@ The relation of a captured model has its row in `wamn_entity`, and the relation 
 A row stays while its relation lives, also when its model leaves the manifest.
 Package apply refuses rebinding an existing relation OID to another package or entity.
 Before and after migrations, package apply refuses a captured model whose relation has an exclusion row, and an excluded model whose relation has an entity row.
+Package apply also refuses a schema change of a relation that has a row in either map.
+The project publication keeps a declared captured relation or a current member only when that relation has an entity row.
 Schema ownership does not grant runtime mutation authority.
 An overlay reads exposed base fields and mutates its own fields through declared operations.
 Base row creation, deletion, and business-field mutation require an explicit base operation or grant.
