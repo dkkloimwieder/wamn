@@ -278,6 +278,7 @@ pub(super) async fn active_projects<'a>(
     sizing: HostSizing,
 ) -> anyhow::Result<Vec<Project<'a>>> {
     let active = configuration::active_applied(&mut *lock.client().await, org, env).await?;
+    lifecycle::check_project_memory(&[], &active, sizing.requested)?;
     read_projects(lock, org, env, settings, sizing, std::iter::empty(), active).await
 }
 

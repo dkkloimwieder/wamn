@@ -234,9 +234,7 @@ fn render<'a>(
     )
 }
 
-async fn unchanged_host_projects(
-    system: &wamn_test_infrastructure::database::System,
-) -> anyhow::Result<(LifecycleLock, HostSizing, Vec<EnvDocument>)> {
+fn unchanged_host_projects() -> anyhow::Result<(HostCapacity, Vec<EnvDocument>)> {
     let database = json!({"instances": 1, "storage": "2Gi", "cpu": "100m", "memory": "1Gi"});
     let file: EnvFile = serde_json::from_value(json!({
         "org": "acme", "env": "preview", "target": "cloud",
@@ -244,13 +242,52 @@ async fn unchanged_host_projects(
         "projects": [{"name": "billing", "database": database, "apps": {"billing": {}}},
                      {"name": "reports", "database": database, "apps": {"reports": {}}}]
     }))?;
-    let requested = file.host_capacity();
-    let documents: Vec<_> = file.into_projects().collect();
+    Ok((file.host_capacity(), file.into_projects().collect()))
+}
+
+#[test]
+fn unchanged_host_refuses_lowered_database_memory() -> anyhow::Result<()> {
+    let (capacity, mut selected) = unchanged_host_projects()?;
+    selected[0].database.as_mut().unwrap().memory = "256Mi".into();
+    let error = lifecycle::check_project_memory(&selected, &[], capacity)
+        .expect_err("accepted reduced database memory")
+        .downcast::<ConnectionBudgetError>()?;
+    assert_eq!(error.project, selected[0].settings.project);
+    Ok(())
+}
+
+#[test]
+fn unchanged_host_refuses_undersized_new_project() -> anyhow::Result<()> {
+    let (capacity, mut selected) = unchanged_host_projects()?;
+    selected[1].database.as_mut().unwrap().memory = "256Mi".into();
+    let error = lifecycle::check_project_memory(&selected, &[], capacity)
+        .expect_err("accepted undersized new project")
+        .downcast::<ConnectionBudgetError>()?;
+    assert_eq!(error.project, selected[1].settings.project);
+    Ok(())
+}
+
+#[test]
+fn unchanged_host_accepts_sufficient_database_memory() -> anyhow::Result<()> {
+    let (capacity, selected) = unchanged_host_projects()?;
+    lifecycle::check_project_memory(&selected, &[], capacity)
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn retry_refuses_pending_project_after_interrupted_host_reduction() -> anyhow::Result<()> {
+    let system = wamn_test_infrastructure::database::system().await?;
+    let (requested, mut documents) = unchanged_host_projects()?;
+    documents[0].database.as_mut().unwrap().memory = "256Mi".into();
+    let reduced = HostCapacity {
+        guest_pool_size: 1,
+        ..requested
+    };
     let existing = &documents[0];
     let triple = existing.triple();
     let (org, env) = (&triple.org, &triple.env);
     crate::tests::create_projects(
-        system,
+        &system,
         org,
         documents.iter().map(|doc| &doc.settings.project),
     )
@@ -276,18 +313,6 @@ async fn unchanged_host_projects(
     )
     .await?;
     assert!(configuration::write(&mut transaction, &existing.configuration()).await?);
-    let applied = AppliedProjectSettings {
-        pending_capacity: None,
-        database: serde_json::from_value(database)?,
-        postgres: PostgresSettings {
-            image: "registry.example/postgres:current".into(),
-            backup: None,
-        },
-        nats_public_key: String::new(),
-        schemas: Vec::new(),
-        tables: Some(Vec::new()),
-    };
-    configuration::write_applied(&mut transaction, &triple, Some(&applied)).await?;
     configuration::write_env(
         &mut transaction,
         org,
@@ -300,63 +325,43 @@ async fn unchanged_host_projects(
     .await?;
     transaction.commit().await?;
     let lock = LifecycleLock::open(DatabaseConnection::Direct(url.as_str()), org, env).await?;
-    let deployed = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
-    assert_eq!(requested, deployed);
-    Ok((
-        lock,
-        HostSizing {
-            requested,
-            deployed,
-        },
-        documents,
-    ))
-}
+    let settings = PostgresSettings {
+        image: "registry.example/postgres:current".into(),
+        backup: None,
+    };
+    let mut projects = lifecycle::reserve_projects(
+        &lock,
+        &documents[..1],
+        &settings,
+        reduced,
+        None,
+        false,
+        false,
+    )
+    .await?;
+    let applied = projects.pop().unwrap().apply.with_reader_key(String::new());
+    crate::env_sql_effects::save_project_applied(&lock, &triple, &applied).await?;
 
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn unchanged_host_refuses_lowered_database_memory() -> anyhow::Result<()> {
-    let system = wamn_test_infrastructure::database::system().await?;
-    let (lock, sizing, mut selected) = unchanged_host_projects(&system).await?;
-    selected[0].database.as_mut().unwrap().memory = "256Mi".into();
-    let settings = &selected[0].settings;
-    let result =
-        lifecycle::validate_project_sizing(&lock, &settings.org, &settings.env, &selected, sizing)
-            .await;
+    let result = lifecycle::reserve_projects(
+        &lock,
+        &documents[1..],
+        &settings,
+        requested,
+        None,
+        false,
+        false,
+    )
+    .await;
+    let saved = crate::env_sql_effects::require_project_applied(&lock, &triple).await?;
+    let capacity = crate::env_sql_effects::host_capacity(&lock, org, env).await?;
     lock.release().await;
     let error = result
-        .expect_err("accepted reduced database memory")
+        .err()
+        .expect("accepted pending project with insufficient memory")
         .downcast::<ConnectionBudgetError>()?;
-    assert_eq!(error.project, selected[0].settings.project);
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn unchanged_host_refuses_undersized_new_project() -> anyhow::Result<()> {
-    let system = wamn_test_infrastructure::database::system().await?;
-    let (lock, sizing, mut selected) = unchanged_host_projects(&system).await?;
-    selected[1].database.as_mut().unwrap().memory = "256Mi".into();
-    let settings = &selected[0].settings;
-    let result =
-        lifecycle::validate_project_sizing(&lock, &settings.org, &settings.env, &selected, sizing)
-            .await;
-    lock.release().await;
-    let error = result
-        .expect_err("accepted undersized new project")
-        .downcast::<ConnectionBudgetError>()?;
-    assert_eq!(error.project, selected[1].settings.project);
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn unchanged_host_accepts_sufficient_database_memory() -> anyhow::Result<()> {
-    let system = wamn_test_infrastructure::database::system().await?;
-    let (lock, sizing, selected) = unchanged_host_projects(&system).await?;
-    let settings = &selected[0].settings;
-    lifecycle::validate_project_sizing(&lock, &settings.org, &settings.env, &selected, sizing)
-        .await?;
-    lock.release().await;
+    assert_eq!(error.project, triple.project);
+    assert_eq!(saved, applied);
+    assert_eq!(capacity, requested);
     Ok(())
 }
 
