@@ -201,7 +201,14 @@ pub(super) async fn app(
         "application {name} is not declared"
     );
     if matches!(operation, App::Deploy { .. } | App::Apply(_)) {
-        env_sql_effects::require_project_applied(system, triple).await?;
+        let (instance, applied) = env_sql_effects::read_project_applied(system, triple)
+            .await?
+            .with_context(|| {
+                format!("project {triple} has no applied chart settings. Run env apply.")
+            })?;
+        let saved = [(triple.project.clone(), instance, applied)];
+        let capacity = env_sql_effects::host_capacity(system, &triple.org, &triple.env).await?;
+        super::lifecycle::check_project_memory(&[], &saved, capacity)?;
     }
     let connection = env_sql_effects::connection(system, triple).await?;
     platform.prepare_database(&connection).await?;
