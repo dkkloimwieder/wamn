@@ -551,3 +551,50 @@ async fn moved_excluded_table_cannot_be_captured_under_a_new_model_id() -> Resul
     assert_eq!(moved, original);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn removed_captured_model_cannot_move_schemas_in_the_same_release() -> Result<()> {
+    use postgres_protocol::escape::escape_identifier;
+
+    let project = database::project().await?;
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let initial = release("1.0.0")?;
+    apply_package(request(&project, root, &initial, None)?).await?;
+    let mut observer = database::observer(&project.postgres, &project.database).await?;
+    let name = publication(&mut observer).await?;
+    let mut admin = project.admin().await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "ALTER PUBLICATION {} SET TABLE ONLY fixture_app.item",
+        escape_identifier(&name)
+    )))
+    .execute(&mut admin)
+    .await?;
+    let digest = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT artifact_digest FROM catalog.package WHERE package_id=$1",
+        )
+        .bind(initial.package.id.as_str())
+    };
+    let installed = digest().fetch_one(&mut observer).await?;
+
+    let mut next = release("2.0.0")?;
+    // Give the release a destination schema without declaring the moved table.
+    let mut other = next.models.remove("item").unwrap();
+    other.schema = "fixture_other".parse()?;
+    other.table = "other".parse()?;
+    next.models.insert(other.table.clone(), other);
+    fs::write(
+        root.join("migrations/0002_move.sql"),
+        "CREATE TABLE fixture_other.other(id int PRIMARY KEY);
+         ALTER TABLE fixture_app.item SET SCHEMA fixture_other",
+    )?;
+    let error = apply_package(request(&project, root, &next, Some(&initial))?)
+        .await
+        .unwrap_err();
+    // The refusal must identify the schema move.
+    error.downcast::<crate::apply_package::entity_maps::SchemaMove>()?;
+    assert_eq!(digest().fetch_one(&mut observer).await?, installed);
+    Ok(())
+}

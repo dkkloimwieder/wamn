@@ -105,6 +105,25 @@ pub(super) async fn reconcile_entity_maps(
     }
 
     let maps = relation_maps_sql(tx).await?;
+    if !maps.is_empty() {
+        let moved = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT origins.map_schema, namespace.nspname::text || '.' || relation.relname::text
+             FROM ({maps}) AS origins
+             JOIN pg_catalog.pg_class AS relation ON relation.oid = origins.relation_oid
+             JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+             WHERE origins.package_id = $1 AND namespace.nspname::text <> origins.map_schema
+             LIMIT 1"
+        )))
+        .bind(manifest.package.id.as_str())
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((from_schema, relation)) = moved {
+            bail!(SchemaMove {
+                relation,
+                from_schema,
+            });
+        }
+    }
     for model in &plan.models {
         let declaration = manifest
             .models
@@ -117,7 +136,6 @@ pub(super) async fn reconcile_entity_maps(
         };
         reconcile_map(
             tx,
-            &maps,
             map,
             model.schema.as_str(),
             model.table.as_str(),
@@ -129,7 +147,6 @@ pub(super) async fn reconcile_entity_maps(
     for excluded in &plan.cdc_excluded_relations {
         reconcile_map(
             tx,
-            &maps,
             RelationMap::CdcExclusion,
             excluded.schema.as_str(),
             excluded.table.as_str(),
@@ -149,7 +166,6 @@ enum RelationMap {
 
 async fn reconcile_map(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    maps: &str,
     map: RelationMap,
     schema: &str,
     table: &str,
@@ -176,9 +192,7 @@ async fn reconcile_map(
     let quoted_schema = schema_name.quoted();
     let mapping_sql = format!(
         "SELECT mapped.package_id, mapped.{id_column}, mapped.table_name, \
-                other_map.relation_oid IS NOT NULL, \
-                (SELECT map_schema FROM ({maps}) AS origins \
-                  WHERE origins.relation_oid = relation.oid AND map_schema <> $1::text LIMIT 1) \
+                other_map.relation_oid IS NOT NULL \
            FROM pg_catalog.pg_class AS relation \
            JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace \
            LEFT JOIN {quoted_schema}.{map_table} AS mapped ON mapped.relation_oid = relation.oid \
@@ -203,12 +217,6 @@ async fn reconcile_map(
         }
     };
 
-    if let Some(from_schema) = mapping.get::<Option<String>, _>(4) {
-        bail!(SchemaMove {
-            relation: format!("{schema}.{table}"),
-            from_schema,
-        });
-    }
     ensure!(
         !mapping.get::<bool, _>(3),
         CaptureChange {
