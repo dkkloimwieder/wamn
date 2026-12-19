@@ -6730,6 +6730,7 @@ dependencies = [
  "wamn-authority",
  "wamn-broker",
  "wamn-build-output",
+ "wamn-cdc-reader",
  "wamn-component-policy",
  "wamn-connection",
  "wamn-connection-type",

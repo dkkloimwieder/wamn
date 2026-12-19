@@ -55,6 +55,7 @@ wamn-release = { workspace = true }
 async-trait.workspace = true
 hyper.workspace = true
 wamn-build-output.workspace = true
+wamn-cdc-reader = { path = "../../services/cdc-reader" }
 wamn-scalar.workspace = true
 url = { workspace = true }
 object_store.workspace = true

@@ -1,5 +1,7 @@
 //! Project operations under the registry and project lifecycle locks.
 
+#[cfg(test)]
+mod capture_recovery_live;
 mod rollback;
 
 use super::database::DatabaseConnection;
