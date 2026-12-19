@@ -20,24 +20,41 @@ Clusters share the bucket. Each project generation uses its own prefix at `s3://
 
 ## Recover authority after a system database restore
 
-A backup can restore `identity.project_authority_version` to older values. Project databases skip authority changes with versions older than those they store.
+A backup can restore older values of `identity.project_authority_version` and `registry.org.status_version`.
+Project databases skip older copies of user authority and environment status.
 
 Before you restore the system database, pause application traffic in each affected environment.
-After the system database restore, keep control stopped while you clear the project authority versions.
+Stop control and keep it stopped until you finish the reset in every project database.
+Run the commands from the repository root with the connection settings for the database in each step.
 
-1. Connect to each project database as its owner, `wamn_migration`.
-2. Delete all rows from the authority version table in each project database.
+1. After the restore, run this command in each project database as its owner, `wamn_migration`.
 
-   ```sql
-   DELETE FROM platform.user_authority_version;
+   ```bash
+   psql -X -v ON_ERROR_STOP=1 -U wamn_migration -f deploy/sql/restore-reset-project.sql
    ```
 
-3. Start control with access for the operator only.
-4. Run `wamn env apply --env env.yaml` for each affected environment.
-5. When all environment apply commands succeed, reopen control to normal traffic.
-6. Resume application traffic.
+   The reset clears `platform.user_authority_version` and returns `platform.env.version` to its default of `-1`.
+   This lets the next status copy apply even if the restored version is zero.
+   With no stored user authority version, the next copy keeps the project's authored role rows.
 
-Environment apply fills the project version tables from the restored system database.
+2. Start control with access for the operator only. Control copies status at startup and every minute.
+3. Run `wamn env apply --env env.yaml` for each affected environment to refresh user authority.
+4. After all apply commands succeed, run this command on the restored system database with access to all affected organizations.
+
+   ```bash
+   psql -X -v ON_ERROR_STOP=1 -f deploy/sql/restore-check-system.sql
+   ```
+
+5. For each active deployment, use the organization, project, environment and instance suffix to identify its project database.
+   Run this command in that database.
+
+   ```bash
+   psql -X -v ON_ERROR_STOP=1 -U wamn_migration -f deploy/sql/restore-check-project.sql
+   ```
+
+   Compare `active` and `version` with the system database row for that deployment.
+   If a row is missing or either value differs, keep traffic paused. Check control maintenance and repeat both checks.
+6. When every project database matches, reopen control to normal traffic and resume application traffic.
 
 ## Restore to a separate Cluster
 

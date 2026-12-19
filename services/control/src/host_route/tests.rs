@@ -143,7 +143,7 @@ async fn restore_env_status(active: bool) -> anyhow::Result<()> {
     set_env_status(&mut tx, &org, &project, &envs, !active).await?;
     tx.commit().await?;
     copy().await?;
-    let state = "SELECT active, version FROM platform.env";
+    let state = include_str!("../../../../deploy/sql/restore-check-project.sql");
     let (current, version): (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
     assert_eq!(current, !active);
     assert!(version > backup.version);
@@ -158,7 +158,26 @@ async fn restore_env_status(active: bool) -> anyhow::Result<()> {
         .await?;
     tx.commit().await?;
     copy().await?;
+    let unchanged: (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
+    assert_eq!(unchanged, (current, version));
+
+    let owner = system
+        .postgres
+        .database_url("alpha_dev", wamn_role::MIGRATION_ROLE, PASSWORD)?;
+    let mut owner = wamn_postgres::connect(owner.as_str()).await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../deploy/sql/restore-reset-project.sql"
+    ))
+    .execute(&mut owner)
+    .await?;
+    copy().await?;
+    let expected: (bool, i64) = sqlx::query_as(include_str!(
+        "../../../../deploy/sql/restore-check-system.sql"
+    ))
+    .fetch_one(&control)
+    .await?;
     let restored: (bool, i64) = sqlx::query_as(state).fetch_one(&mut observer).await?;
+    assert_eq!(restored, expected);
     assert_eq!(restored, (backup.active, backup.version));
     Ok(())
 }
