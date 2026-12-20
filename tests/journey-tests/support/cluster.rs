@@ -57,6 +57,7 @@ pub(crate) struct Outputs {
     pub base_domain: String,
     pub observer_role: String,
     pub observer_password_file: PathBuf,
+    pub platform_values_file: PathBuf,
 }
 
 /// Create or reset the read-only observer from transaction-local login inputs.

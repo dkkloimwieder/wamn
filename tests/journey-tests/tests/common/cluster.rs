@@ -47,6 +47,7 @@ impl Cluster {
             &outputs.xtask,
             &outputs.registry_auth_file,
             &outputs.observer_password_file,
+            &outputs.platform_values_file,
         ] {
             ensure!(
                 file.exists(),

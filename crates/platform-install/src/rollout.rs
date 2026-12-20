@@ -22,9 +22,9 @@ use crate::{
     provision_system::connect_system_database,
 };
 
-// Names are ASCII and at most 40 bytes each. With a 71-byte digest and a false prod value,
-// one row is at most 210 bytes. With brackets and commas, 19 rows use at most 4010 bytes.
-const PAGE_SIZE: usize = 19;
+// Names are ASCII and at most 40 bytes each. With two 71-byte digests and a false prod value,
+// one row is at most 308 bytes. With brackets and commas, 13 rows use at most 4018 bytes.
+const PAGE_SIZE: usize = 13;
 const TERMINATION_MESSAGE_LIMIT: usize = 4096;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -34,11 +34,12 @@ struct Environment {
     env: EnvName,
     prod: bool,
     applied_bundle_digest: Option<Digest>,
+    applied_inputs_digest: Option<Digest>,
 }
 
 impl Environment {
-    fn is_current(&self, digest: Digest) -> bool {
-        self.applied_bundle_digest == Some(digest)
+    fn is_current(&self, digest: Digest, inputs: Digest) -> bool {
+        self.applied_bundle_digest == Some(digest) && self.applied_inputs_digest == Some(inputs)
     }
 }
 
@@ -63,6 +64,7 @@ pub async fn run(
         .digest()
         .context("the platform bundle has no OCI digest")?;
     let installer = OrgInstaller::from_bundle(target.clone(), &bundle);
+    let inputs_digest = env_install::inputs_digest(&inputs.values["data"]);
     let image = control_image(&inputs.values["data"])?;
 
     let mut cursor = None;
@@ -85,7 +87,7 @@ pub async fn run(
                     .with_context(|| format!("install org {}", row.org))?;
                 installed = Some(row.org.clone());
             }
-            if row.is_current(digest) {
+            if row.is_current(digest, inputs_digest) {
                 println!("skipped {}/{}", row.org, row.env);
                 continue;
             }
@@ -182,8 +184,9 @@ async fn select_page(
     after: Option<(&OrgId, &EnvName)>,
 ) -> anyhow::Result<Vec<Environment>> {
     let (org, env) = after.unzip();
-    let rows = sqlx::query_as::<_, (String, String, bool, Option<String>)>(
-        "SELECT e.org, e.env, e.prod, CASE WHEN applied THEN e.applied_bundle_digest END
+    let rows = sqlx::query_as::<_, (String, String, bool, Option<String>, Option<String>)>(
+        "SELECT e.org, e.env, e.prod, CASE WHEN applied THEN e.applied_bundle_digest END,
+                CASE WHEN applied THEN e.applied_inputs_digest END
            FROM registry.env e JOIN registry.org o ON o.id = e.org
            CROSS JOIN LATERAL (
                SELECT EXISTS (
@@ -204,11 +207,12 @@ async fn select_page(
     .fetch_all(connection)
     .await?;
     rows.into_iter()
-        .map(|(org, env, prod, digest)| {
+        .map(|(org, env, prod, digest, inputs)| {
             Ok(Environment {
                 org: org.parse()?,
                 env: env.parse()?,
                 prod,
+                applied_inputs_digest: inputs.map(|digest| digest.parse()).transpose()?,
                 applied_bundle_digest: digest.map(|digest| digest.parse()).transpose()?,
             })
         })
@@ -294,6 +298,7 @@ mod tests {
                 env: format!("preview-{index:02}").parse().unwrap(),
                 prod: false,
                 applied_bundle_digest: None,
+                applied_inputs_digest: None,
             })
             .collect();
         assert_eq!(next_cursor(&[]), None);
@@ -313,6 +318,7 @@ mod tests {
                 env: format!("{}{index:02}", "e".repeat(38)).parse().unwrap(),
                 prod: false,
                 applied_bundle_digest: Some([0xff; 32].into()),
+                applied_inputs_digest: Some([0xff; 32].into()),
             })
             .collect();
         let encoded = encode_page(&rows).unwrap();
@@ -328,12 +334,18 @@ mod tests {
             env: "prod".parse().unwrap(),
             prod: true,
             applied_bundle_digest: None,
+            applied_inputs_digest: None,
         };
+        let inputs = [0x43; 32].into();
+        row.applied_inputs_digest = Some(inputs);
         let current = [0x42; 32].into();
-        assert!(!row.is_current(current));
+        assert!(!row.is_current(current, inputs));
         row.applied_bundle_digest = Some([0x41; 32].into());
-        assert!(!row.is_current(current));
+        assert!(!row.is_current(current, inputs));
         row.applied_bundle_digest = Some(current);
-        assert!(row.is_current(current));
+        assert!(row.is_current(current, inputs));
+        assert!(!row.is_current(current, [0x44; 32].into()));
+        row.applied_inputs_digest = None;
+        assert!(!row.is_current(current, inputs));
     }
 }

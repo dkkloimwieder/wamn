@@ -93,7 +93,7 @@ pub fn worker_job(
 }
 
 pub(crate) enum EnvTask {
-    Refresh,
+    Refresh { inputs_digest: wamn_digest::Digest },
     Compute { stop: bool },
 }
 
@@ -114,7 +114,10 @@ pub(crate) async fn run_env(
     let job_name = format!("op-{command_id}");
     let mut manifest = refresh_manifest(&job_name, image, org, &api.namespace, provider, &tracing);
     let request = match task {
-        EnvTask::Refresh => json!({"type":"env.refresh","env":env,"command_id":command_id}),
+        EnvTask::Refresh { inputs_digest } => json!({
+            "type":"env.refresh", "env":env, "command_id":command_id,
+            "inputs_digest":inputs_digest,
+        }),
         EnvTask::Compute { stop } => {
             json!({"type":"env.compute","env":env,"command_id":command_id,"stop":stop})
         }

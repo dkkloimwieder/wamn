@@ -175,8 +175,13 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         out
     };
     kind::provision_logs(root, &client, &bundle.join("platform/logs/files/retention")).await?;
-    let (values, base_domain, oauth_secret) =
-        platform_values(&bundle, &endpoint, object_store.values)?;
+    let platform_values_file = private.join("platform-values.json");
+    let (base_domain, oauth_secret) = platform_values(
+        &bundle,
+        &endpoint,
+        object_store.values,
+        &platform_values_file,
+    )?;
     let registry_auth_file = directory.join("registry-auth.json");
     std::fs::write(
         &registry_auth_file,
@@ -224,7 +229,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         command
             .current_dir(root)
             .args(["platform", "deploy"])
-            .arg(values.path())
+            .arg(&platform_values_file)
             .arg("--chart")
             .arg(&bundle)
             .args(["--only", chart])
@@ -257,6 +262,7 @@ pub async fn run(root: &Path, args: Args, registry_auth_file: Option<&Path>) -> 
         base_domain,
         observer_role: OBSERVER.to_owned(),
         observer_password_file,
+        platform_values_file,
     };
     let path = directory.join("cluster.json");
     let mut file = std::fs::OpenOptions::new()
@@ -309,7 +315,8 @@ fn platform_values(
     bundle: &Path,
     endpoint: &kind::RegistryEndpoint,
     object_store: Value,
-) -> anyhow::Result<(tempfile::NamedTempFile, String, String)> {
+    path: &Path,
+) -> anyhow::Result<(String, String)> {
     let charts = bundle.join("platform/platform");
     let mut values: Value = serde_saphyr::from_slice_with_options(
         &std::fs::read(charts.join("values-kind.yaml"))?,
@@ -347,9 +354,13 @@ fn platform_values(
         .filter(|name| !name.is_empty())
         .context("the platform values have no identity.oauthSecret")?
         .to_owned();
-    let file = tempfile::NamedTempFile::new()?;
-    std::fs::write(file.path(), serde_saphyr::to_string(&values)?)?;
-    Ok((file, base_domain, oauth_secret))
+    let file =
+        tempfile::NamedTempFile::new_in(path.parent().context("platform values directory")?)?;
+    file.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    serde_json::to_writer(file.as_file(), values)?;
+    file.persist(path)?;
+    Ok((base_domain, oauth_secret))
 }
 
 /// Prepare operator inputs for one journey org or environment.
