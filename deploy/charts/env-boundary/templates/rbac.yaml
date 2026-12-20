@@ -23,7 +23,8 @@ rules:
   - {apiGroups: [""], resources: [secrets], verbs: [get]}
   - {apiGroups: [""], resources: [secrets], resourceNames: {{ required "Set natsUserSecrets." .Values.natsUserSecrets | toJson }}, verbs: [patch]}
   - {apiGroups: [""], resources: [configmaps, services, serviceaccounts], verbs: {{ $manage }}}
-  - {apiGroups: [""], resources: [pods, events, pods/log], verbs: [get, list, watch]}
+  - {apiGroups: [""], resources: [pods], verbs: [get, list, watch, delete]}
+  - {apiGroups: [""], resources: [events, pods/log], verbs: [get, list, watch]}
   - {apiGroups: [apps], resources: [deployments, replicasets, statefulsets], verbs: {{ $manage }}}
   - {apiGroups: [batch], resources: [jobs], verbs: {{ $manage }}}
   - {apiGroups: [rbac.authorization.k8s.io], resources: [roles, rolebindings], verbs: {{ $manage }}}

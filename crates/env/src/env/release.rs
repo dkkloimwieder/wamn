@@ -119,6 +119,49 @@ pub(super) async fn submit_project(
     .await
 }
 
+pub(super) struct PreviousDatabase {
+    cluster: String,
+    generation: Option<i64>,
+    revision: Option<u32>,
+    settings: Option<AppliedProjectSettings>,
+}
+
+#[derive(Debug)]
+struct DatabaseStartFailed {
+    project: String,
+    undo: anyhow::Result<Vec<String>>,
+}
+
+impl std::fmt::Display for DatabaseStartFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Project {}. The database did not start with the new parameters. ",
+            self.project
+        )?;
+        match &self.undo {
+            Ok(pods) => {
+                f.write_str(
+                    "The earlier values are back. The PostgreSQL error is in the database pod log",
+                )?;
+                if !pods.is_empty() {
+                    write!(f, " (replaced pod {})", pods.join(", "))?;
+                }
+                f.write_str(".")
+            }
+            Err(_) => {
+                f.write_str("The undo also failed. Follow docs/operations/database-recovery.md.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DatabaseStartFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.undo.as_ref().err().map(|error| error.as_ref() as _)
+    }
+}
+
 pub(super) struct ProjectRelease<'a> {
     pub(super) platform: &'a Platform,
     pub(super) triple: &'a Triple,
@@ -187,6 +230,81 @@ impl<'a> ProjectRelease<'a> {
         )
         .await?;
         self.require_runs_finished(deployed, None, selected).await
+    }
+
+    pub(super) async fn before_submit(
+        &self,
+        lock: &LifecycleLock,
+    ) -> anyhow::Result<PreviousDatabase> {
+        let target = &self.platform.cluster;
+        let cluster = name::project_cluster(&self.connection.database);
+        Ok(PreviousDatabase {
+            generation: target.database_cluster_generation(&cluster).await?,
+            cluster,
+            revision: helm::deployed_project_revision(target, &self.namespace, &self.name).await?,
+            settings: env_sql_effects::read_project_applied(lock, self.triple)
+                .await?
+                .map(|(_, settings)| settings),
+        })
+    }
+
+    pub(super) async fn wait_cluster(
+        &self,
+        lock: &LifecycleLock,
+        previous: PreviousDatabase,
+    ) -> anyhow::Result<Instant> {
+        let target = &self.platform.cluster;
+        let deadline = Instant::now() + DATABASE_TIMEOUT;
+        if let Err(error) = target
+            .wait_database_cluster(&previous.cluster, DATABASE_TIMEOUT)
+            .await
+        {
+            if error.is::<tokio::time::error::Elapsed>()
+                && let Some(generation) = previous.generation
+                && target
+                    .database_cluster_generation(&previous.cluster)
+                    .await?
+                    .is_some_and(|current| current != generation)
+            {
+                return Err(DatabaseStartFailed {
+                    project: self.triple.to_string(),
+                    undo: self.undo_database(lock, previous).await,
+                }
+                .into());
+            }
+            return Err(error);
+        }
+        Ok(deadline)
+    }
+
+    async fn undo_database(
+        &self,
+        lock: &LifecycleLock,
+        previous: PreviousDatabase,
+    ) -> anyhow::Result<Vec<String>> {
+        let target = &self.platform.cluster;
+        let deadline = super::operation::operation_job_deadline(self.platform).await?
+            - 2 * super::worker::ENV_RESULT_TIME;
+        timeout_at(deadline, async {
+            let revision = previous.revision.context("no deployed project revision")?;
+            helm::rollback_project(target, &self.namespace, &self.name, revision).await?;
+            // The apply saved the new settings before Helm, and a rollout applies the saved ones.
+            if let Some(settings) = previous.settings {
+                env_sql_effects::save_project_applied(lock, self.triple, &settings).await?;
+            }
+            let pods = target
+                .delete_unready_database_pods(&previous.cluster)
+                .await?;
+            target
+                .wait_database_cluster(
+                    &previous.cluster,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .await?;
+            Ok(pods)
+        })
+        .await
+        .context("timed out restoring the database")?
     }
 
     pub(super) async fn submit(&self, values: &Value) -> anyhow::Result<()> {
@@ -570,13 +688,9 @@ pub(super) async fn wait_database(
     platform: &Platform,
     owner: &ConnectionConfig,
     capture: &ConnectionConfig,
-) -> anyhow::Result<Instant> {
-    let deadline = Instant::now() + DATABASE_TIMEOUT;
+    deadline: Instant,
+) -> anyhow::Result<()> {
     let target = &platform.cluster;
-    let cluster = name::project_cluster(&owner.database);
-    target
-        .wait_database_cluster(&cluster, deadline.saturating_duration_since(Instant::now()))
-        .await?;
     wamn_kubernetes::platform_env::wait_database_applied(
         target,
         &owner.database,
@@ -591,7 +705,7 @@ pub(super) async fn wait_database(
     })
     .await
     .context("timed out preparing project database credentials")??;
-    Ok(deadline)
+    Ok(())
 }
 
 pub(super) async fn retain_capture(

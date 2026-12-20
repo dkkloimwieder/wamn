@@ -30,7 +30,7 @@ async fn require_active_env(
 }
 
 // Leave time to record the outcome and return it before Kubernetes stops the Job.
-const ENV_RESULT_TIME: Duration = Duration::from_secs(30);
+pub(super) const ENV_RESULT_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

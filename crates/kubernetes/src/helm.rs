@@ -552,6 +552,24 @@ fn has_deployed_revision(history: &[ReleaseStatus]) -> bool {
         .any(|entry| matches!(entry.status.as_str(), "deployed" | "superseded"))
 }
 
+fn deployed_revision(history: &[ReleaseStatus]) -> Option<u32> {
+    history
+        .iter()
+        .filter(|entry| entry.status == "deployed")
+        .map(|entry| entry.revision)
+        .max()
+}
+
+pub async fn deployed_project_revision(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Option<u32>> {
+    Ok(deployed_revision(
+        &project_release_history(target, namespace, name).await?,
+    ))
+}
+
 /// Read whether Helm has a deployed revision for this project.
 pub async fn has_deployed_project_revision(
     target: &Target,
@@ -603,7 +621,7 @@ pub async fn recover_pending(
     let status = entry["status"].as_str().unwrap_or_default();
     match recovery(status) {
         Some(Recovery::Uninstall) => uninstall(target, namespace, name, wait).await,
-        Some(Recovery::Rollback) => rollback(target, namespace, name, None, wait).await,
+        Some(Recovery::Rollback) => rollback(target, namespace, name, None, None, wait).await,
         None => Ok(()),
     }
 }
@@ -639,35 +657,38 @@ pub async fn recover_project_pending(
             let pending = revision_manifest(target, namespace, name, latest.revision).await?;
             let manifest = revision_manifest(target, namespace, name, previous).await?;
             check(deployed, Some((&pending, &manifest))).await?;
-            rollback(
-                target,
-                namespace,
-                name,
-                Some((previous, &manifest)),
-                Wait::None,
-            )
-            .await
+            rollback_project(target, namespace, name, previous).await
         }
     }
+}
+
+pub async fn rollback_project(
+    target: &Target,
+    namespace: &str,
+    name: &str,
+    revision: u32,
+) -> anyhow::Result<()> {
+    rollback(target, namespace, name, Some(revision), None, Wait::None).await
 }
 
 pub(crate) async fn rollback(
     target: &Target,
     namespace: &str,
     name: &str,
-    app_revision: Option<(u32, &[u8])>,
+    revision: Option<u32>,
+    manifest: Option<&[u8]>,
     wait: Wait,
 ) -> anyhow::Result<()> {
-    let operation = if app_revision.is_some() {
+    let operation = if revision.is_some() {
         "helm rollback"
     } else {
         "helm"
     };
-    let revision_arg = app_revision.map(|(revision, _)| revision.to_string());
+    let revision_arg = revision.map(|revision| revision.to_string());
     let mut arguments = Vec::new();
     arguments.extend(revision_arg.as_deref().map(OsStr::new));
     arguments.push(OsStr::new("--server-side=true"));
-    let (helm_wait, check) = if let Some((_, manifest)) = app_revision
+    let (helm_wait, check) = if let Some(manifest) = manifest
         && let Wait::WatcherUntil {
             deadline,
             readiness,
@@ -890,6 +911,18 @@ mod tests {
         assert_eq!(recovery("pending-rollback"), Some(Recovery::Rollback));
         assert_eq!(recovery("deployed"), None);
         assert_eq!(recovery("failed"), None);
+    }
+
+    #[test]
+    fn rollback_uses_the_deployed_revision() -> anyhow::Result<()> {
+        let history = serde_json::from_value::<Vec<ReleaseStatus>>(json!([
+            {"revision": 1, "status": "superseded"},
+            {"revision": 2, "status": "deployed"},
+            {"revision": 3, "status": "failed"}
+        ]))?;
+        assert_eq!(deployed_revision(&history), Some(2));
+        assert_eq!(deployed_revision(&history[..1]), None);
+        Ok(())
     }
 
     #[test]
