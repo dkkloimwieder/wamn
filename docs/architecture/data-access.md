@@ -1279,14 +1279,17 @@ Identity uses this mapping after Kubernetes TokenReview to authorize NATS creden
 It records revocable public keys in `identity.nats_user`, including shared host user keys.
 Account publication runs after its database transaction commits.
 
-The rollout skips an environment only if `registry.env.applied_bundle_digest` matches the current `appChart` digest and the environment has active projects with applied settings.
-A platform upgrade changes the current digest. The rollout refreshes environments that have an older digest and applied project settings.
-The environment apply role can update this column under the existing environment row policy.
-At the start of `wamn env create`, the record Job clears the digest.
-For `env.configure`, the env worker clears the digest in the project reservation transaction. For `project_env.deactivate`, it clears the digest after it takes the environment lock.
-Only `env.refresh` on an active environment sets the digest. It records the digest and success event in the same transaction.
-The column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
-The environment history trigger includes the column in its JSON row images.
+The rollout skips an environment only if both stored digests are current and the environment has active projects with applied settings.
+`registry.env.applied_bundle_digest` must be equal to the current `appChart` digest.
+`registry.env.applied_inputs_digest` must be equal to the SHA-256 of the `wamn-org-inputs` data, written as JSON with sorted keys.
+A platform upgrade or a changed platform value changes a current digest. The rollout then refreshes environments that have an older digest and applied project settings.
+The environment apply role can update these columns under the existing environment row policy.
+The two digests are always set and cleared together.
+At the start of `wamn env create`, the record Job clears both digests.
+For `env.configure`, the env worker clears both digests in the project reservation transaction. For `project_env.deactivate`, it clears them after it takes the environment lock.
+Only `env.refresh` on an active environment sets the digests. It records both digests and the success event in the same transaction.
+Each column accepts `sha256:` followed by 64 lowercase hexadecimal digits.
+The environment history trigger includes the columns in its JSON row images.
 
 The system database (`wamn_system`) stamps its identity authority relations.
 These relations are `identity.principal`, `identity.org_membership`, `identity.org_role`, `identity.project_role`, and `identity.project_env_membership`.

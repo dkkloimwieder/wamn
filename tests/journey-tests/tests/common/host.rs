@@ -80,9 +80,15 @@ pub fn ready(pod: &Pod) -> bool {
 
 /// The pods of the environment's host Deployment that are not being deleted.
 pub async fn host_pods(env: &Env) -> anyhow::Result<Vec<Pod>> {
-    let client = &env.org.cluster.client;
-    let triple = &env.triple;
-    let namespace = &env.namespace();
+    environment_host_pods(&env.org, &env.triple).await
+}
+
+pub async fn environment_host_pods(
+    org: &Org,
+    triple: &wamn_registry::Triple,
+) -> anyhow::Result<Vec<Pod>> {
+    let client = &org.cluster.client;
+    let namespace = &wamn_registry::name::env_key(&triple.org, &triple.env);
     let name = wamn_registry::name::host_deployment_name(&wamn_registry::name::env_host_name(
         &triple.org,
         &triple.env,

@@ -35,7 +35,7 @@ const FAILURE_SUMMARY: &str = "The environment refresh Job failed.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
-    Refresh,
+    Refresh { inputs_digest: wamn_digest::Digest },
     Compute { stop: bool },
 }
 
@@ -123,14 +123,15 @@ pub(super) async fn run(
                 None
             } else {
                 super::runtime::resolve_platform(platform).await?;
-                let digest = match mode {
-                    Mode::Refresh => Some(
+                let digests = match mode {
+                    Mode::Refresh { inputs_digest } => Some((
                         platform
                             .selected_chart
                             .as_ref()
                             .and_then(super::SelectedChart::digest)
                             .context("environment refresh requires a chart selected by digest")?,
-                    ),
+                        inputs_digest,
+                    )),
                     Mode::Compute { .. } => None,
                 };
                 let settings = platform.cluster.postgres_settings().await?;
@@ -140,15 +141,15 @@ pub(super) async fn run(
                     active_projects(lock, org, env, &settings, HostSizing::deployed(capacity))
                         .await?;
                 apply(platform, lock, org, env, None, capacity, projects).await?;
-                Some((capacity, digest))
+                Some((capacity, digests))
             };
 
             let mut connection = wamn_postgres::connect(&platform.system_transaction_url).await?;
             let mut transaction = provisioning_transaction(&mut connection).await?;
-            if let Some((capacity, digest)) = applied {
+            if let Some((capacity, digests)) = applied {
                 configuration::finish_project_applies(&mut transaction, org, env, capacity).await?;
-                if let Some(digest) = digest {
-                    record_applied_bundle(&mut transaction, org, env, Some(digest)).await?;
+                if digests.is_some() {
+                    record_applied_bundle(&mut transaction, org, env, digests).await?;
                 }
             }
             platform_event::record_in(
@@ -578,7 +579,12 @@ async fn apply_project<'a>(
 
 #[test]
 fn compute_and_refresh_follow_current_activity_unless_forced_to_stop() {
-    for mode in [Mode::Refresh, Mode::Compute { stop: false }] {
+    for mode in [
+        Mode::Refresh {
+            inputs_digest: [0; 32].into(),
+        },
+        Mode::Compute { stop: false },
+    ] {
         assert!(mode.stops(false));
         assert!(!mode.stops(true));
     }

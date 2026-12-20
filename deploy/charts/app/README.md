@@ -25,7 +25,9 @@ A revision selected for explicit rollback must include a mounted app route on it
 After Helm reports success, each WorkloadDaemonSet template must carry the selected package digest and content revision.
 The WorkloadDaemonSet must report Ready, and its status must show every desired host ready and updated.
 The runtime operator does not record which generation that status describes, so the worker also reads the Workloads that the WorkloadDaemonSet controls.
-Each Workload that is not being deleted must be Ready and carry the selected package digest, with `replicasPerHost` Workloads for each desired host.
+The worker counts Ready Workloads that carry the selected package digest and content revision. It skips Workloads being deleted.
+The count must equal the number of desired hosts times `replicasPerHost`.
+A Workload on a host that is down does not count and does not fail the check.
 If the check fails after an upgrade, the worker rolls back to the previous Helm revision. It checks the restored release before reporting the rollback.
 If the check fails after a first install, the worker uninstalls the release and reports the failure.
 

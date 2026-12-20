@@ -38,7 +38,12 @@ pub use wamn_registry::name::ENV_WORKER_ACCOUNT as ENV_ACCOUNT;
 /// Optional file in the platform SQL Job's mounted ConfigMap.
 pub const ENV_DEFAULT_CPU_MILLICORES_FILE: &str = "env-default-cpu-millicores";
 
-/// Set or clear the applied bundle in the caller's provisioning transaction.
+/// Hash the data map of the wamn-org-inputs ConfigMap.
+pub fn inputs_digest(data: &Value) -> Digest {
+    wamn_digest::canonical_json_sha256(data)
+}
+
+/// Set or clear the applied bundle and inputs in the caller's provisioning transaction.
 ///
 /// # Errors
 /// Returns an error if the environment is missing or the update fails.
@@ -46,14 +51,17 @@ pub async fn record_applied_bundle(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org: &OrgId,
     env: &EnvName,
-    digest: Option<Digest>,
+    digests: Option<(Digest, Digest)>,
 ) -> anyhow::Result<()> {
+    let (digest, inputs) = digests.unzip();
     sqlx::query_scalar::<_, i32>(
-        "UPDATE registry.env SET applied_bundle_digest=$3 WHERE org=$1 AND env=$2 RETURNING 1",
+        "UPDATE registry.env SET applied_bundle_digest=$3, applied_inputs_digest=$4
+         WHERE org=$1 AND env=$2 RETURNING 1",
     )
     .bind(org.as_str())
     .bind(env.as_str())
     .bind(digest.map(|digest| digest.to_string()))
+    .bind(inputs.map(|digest| digest.to_string()))
     .fetch_one(&mut **transaction)
     .await
     .with_context(|| format!("record the applied bundle for {org}/{env}"))?;
@@ -166,7 +174,9 @@ pub(crate) async fn create_in(
                 org,
                 env,
                 inputs,
-                crate::worker_job::EnvTask::Refresh,
+                crate::worker_job::EnvTask::Refresh {
+                    inputs_digest: inputs_digest(inputs),
+                },
             )
             .await?;
         }

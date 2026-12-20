@@ -84,7 +84,7 @@ fn kept_by_release(object: &kube::api::DynamicObject, release: &str) -> bool {
         })
 }
 
-/// Wait until every application workload of the release runs this release on every host.
+/// Wait until every application workload of the release runs this release on the desired hosts.
 pub(crate) async fn check_app_workloads(
     target: &Target,
     release: &str,
@@ -103,16 +103,11 @@ pub(crate) async fn check_app_workloads(
     );
     let mut pending = String::new();
     timeout_at(deadline, async {
-        'retry: loop {
-            for workload in &expected {
-                if let Some(reason) = read_app_workload(&daemon_sets, &instances, workload).await? {
-                    pending = reason;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue 'retry;
-                }
-            }
-            return Ok(());
+        while let Some(reason) = read_app_workloads(&daemon_sets, &instances, &expected).await? {
+            pending = reason;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        Ok(())
     })
     .await
     .with_context(|| {
@@ -124,28 +119,37 @@ pub(crate) async fn check_app_workloads(
     })?
 }
 
-async fn read_app_workload(
+async fn read_app_workloads(
     daemon_sets: &Api<DynamicObject>,
     instances: &Api<DynamicObject>,
-    workload: &Value,
+    expected: &[Value],
 ) -> anyhow::Result<Option<String>> {
-    let name = workload["metadata"]["name"]
-        .as_str()
-        .context("Helm workload has no name")?;
-    let Some(daemon_set) = daemon_sets
-        .get_opt(name)
-        .await
-        .with_context(|| format!("read Helm workload {name}"))?
-    else {
-        return Ok(Some(format!("workload {name} is absent")));
-    };
+    let mut workloads = Vec::with_capacity(expected.len());
+    for workload in expected {
+        let name = workload["metadata"]["name"]
+            .as_str()
+            .context("Helm workload has no name")?;
+        let Some(daemon_set) = daemon_sets
+            .get_opt(name)
+            .await
+            .with_context(|| format!("read Helm workload {name}"))?
+        else {
+            return Ok(Some(format!("workload {name} is absent")));
+        };
+        workloads.push((name, workload, daemon_set));
+    }
     let instances = instances
         .list(&ListParams::default())
         .await
-        .with_context(|| format!("list the instances of workload {name}"))?;
-    app_workload_pending(workload, &daemon_set, &instances.items)
-        .with_context(|| format!("check workload {name}"))
-        .map(|pending| pending.map(|reason| format!("workload {name}: {reason}")))
+        .context("list workload instances")?;
+    for (name, workload, daemon_set) in workloads {
+        if let Some(reason) = app_workload_pending(workload, &daemon_set, &instances.items)
+            .with_context(|| format!("check workload {name}"))?
+        {
+            return Ok(Some(format!("workload {name}: {reason}")));
+        }
+    }
+    Ok(None)
 }
 
 /// Why the status of a WorkloadDaemonSet does not yet show every desired host
@@ -165,28 +169,21 @@ pub fn hosts_pending(daemon_set: &DynamicObject) -> Option<String> {
         .then(|| format!("{ready} ready and {updated} updated of {desired} desired hosts"))
 }
 
-/// The instances of a WorkloadDaemonSet carry its template annotations. The
-/// runtime operator stamps no generation on a WorkloadDaemonSet, so its status
-/// can still describe the previous template. The workload is current when its
-/// template carries this release's package digest and revision, its status
-/// shows every desired host ready and updated, and every instance it controls
-/// that is not being deleted is Ready and carries this release's package
-/// digest and revision, one set of `replicasPerHost` instances for each
-/// desired host. The chart writes the revision into the template spec too, so
-/// each release starts new instances.
+/// The operator can report status for the previous template and retain old
+/// instances on unschedulable hosts. Check the template and host status, then
+/// count only controlled, Ready instances with this release's digest and revision
+/// that are not being deleted. The count must equal desired hosts times replicas per host.
 fn app_workload_pending(
     workload: &Value,
     daemon_set: &DynamicObject,
     instances: &[DynamicObject],
 ) -> anyhow::Result<Option<String>> {
-    let annotation = |key: &str| {
-        workload["spec"]["template"]["annotations"][key]
-            .as_str()
-            .with_context(|| format!("Helm workload template has no {key} annotation"))
-    };
+    let template = &workload["spec"]["template"]["annotations"];
     let keys = [PACKAGE_DIGEST_ANNOTATION, RELEASE_REVISION_ANNOTATION];
     for key in keys {
-        let expected = annotation(key)?;
+        let expected = template[key]
+            .as_str()
+            .with_context(|| format!("Helm workload template has no {key} annotation"))?;
         if daemon_set.data["spec"]["template"]["annotations"][key].as_str() != Some(expected) {
             return Ok(Some(format!("unexpected {key} annotation")));
         }
@@ -200,32 +197,22 @@ fn app_workload_pending(
         .as_deref()
         .context("workload has no UID")?;
     let mut current = 0;
-    for instance in instances.iter().filter(|instance| {
-        instance.metadata.deletion_timestamp.is_none()
-            && instance
-                .metadata
+    for instance in instances {
+        let metadata = &instance.metadata;
+        if metadata.deletion_timestamp.is_none()
+            && metadata
                 .owner_references
                 .iter()
                 .flatten()
                 .any(|owner| owner.controller == Some(true) && owner.uid == uid)
-    }) {
-        let name = instance.metadata.name.as_deref().unwrap_or_default();
-        for key in keys {
-            let found = instance
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.get(key));
-            if found.map(String::as_str) != Some(annotation(key)?) {
-                return Ok(Some(format!(
-                    "instance {name} has another {key} annotation"
-                )));
-            }
+            && metadata.annotations.as_ref().is_some_and(|annotations| {
+                keys.iter()
+                    .all(|&key| annotations.get(key).map(String::as_str) == template[key].as_str())
+            })
+            && ready(instance)
+        {
+            current += 1;
         }
-        if !ready(instance) {
-            return Ok(Some(format!("instance {name} is not Ready")));
-        }
-        current += 1;
     }
     // The runtime operator places one instance on each host when the spec sets no count.
     let per_host = daemon_set.data["spec"]["replicasPerHost"]
@@ -899,11 +886,17 @@ mod tests {
         let old = wamn_digest::bytes_sha256(b"old application package").to_string();
         let new = wamn_digest::bytes_sha256(b"new application package").to_string();
         let workload = release(&new);
-        // The status still describes the old template when the instances are read.
         let daemon_set = daemon_set(&new, "2", 1)?;
 
         let mut instances = vec![instance("old", &old, "1")?, instance("new", &new, "2")?];
-        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_some());
+        // Status can still describe the previous template.
+        assert!(app_workload_pending(&workload, &daemon_set, &instances[..1])?.is_some());
+
+        // The operator retains the old instance on an unschedulable host.
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_none());
+        instances[0].data["status"]["conditions"][0]["status"] = json!("False");
+        assert!(app_workload_pending(&workload, &daemon_set, &instances)?.is_none());
+        instances[0].data["status"]["conditions"][0]["status"] = json!("True");
 
         instances[0].metadata.deletion_timestamp =
             serde_json::from_value(json!("2026-12-10T23:00:00Z"))?;

@@ -199,6 +199,7 @@ pub enum EnvOperation {
 pub enum Task {
     #[serde(rename = "env.refresh")]
     EnvRefresh {
+        inputs_digest: wamn_digest::Digest,
         env: EnvName,
         command_id: uuid::Uuid,
     },
@@ -252,8 +253,19 @@ pub async fn execute_task(
     );
     drop(system);
     match request {
-        Task::EnvRefresh { env, command_id } => {
-            refresh::run(&mut platform, org, &env, command_id, refresh::Mode::Refresh).await
+        Task::EnvRefresh {
+            env,
+            command_id,
+            inputs_digest,
+        } => {
+            refresh::run(
+                &mut platform,
+                org,
+                &env,
+                command_id,
+                refresh::Mode::Refresh { inputs_digest },
+            )
+            .await
         }
         Task::EnvCompute {
             env,

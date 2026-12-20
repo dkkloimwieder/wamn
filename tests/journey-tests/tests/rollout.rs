@@ -9,17 +9,18 @@ use anyhow::{Context as _, ensure};
 use common::{
     AdditionalProject, Org,
     cluster::run_with_deadline,
-    host::{FIXTURE, control, reapply},
+    host::{FIXTURE, control, environment_host_pods, reapply},
     project_input,
     request::{OtherEnv, until},
 };
-use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::{Api, api::ListParams};
-use serde_json::json;
+use serde_json::{Value, json};
 use wamn_env::env::document::EnvFile;
 use wamn_identity_protocol::workload_role::WorkloadRoleFamily;
 use wamn_kubernetes::helm::org_release_namespace;
 use wamn_kubernetes::job::WORKER_JOB_DEADLINE;
+use wamn_platform_install::env_install::inputs_digest;
 use wamn_platform_install::release_chart::oci_chart_digest;
 use wamn_registry::{Triple, name};
 
@@ -150,6 +151,12 @@ common::journey! {
             command.args(["platform", "rollout"]);
             command
         };
+        let read_inputs = async || {
+            let map = Api::<ConfigMap>::namespaced(org.cluster.client.clone(), common::PLATFORM)
+                .get("wamn-org-inputs").await?;
+            Ok::<_, anyhow::Error>(serde_json::to_value(map.data.context("missing org inputs")?)?)
+        };
+        let inputs = read_inputs().await?;
         let before = release_revisions(org, &releases).await?;
         run_with_deadline(rollout(), rollout_deadline).await?;
         let upgraded = release_revisions(org, &releases).await?;
@@ -157,26 +164,32 @@ common::journey! {
             assert!(after > before, "{namespace}/{release} kept Helm revision {before} (now {after})");
         }
 
-        let mut observer = org.cluster.observe_system().await?;
-        let rollout_state = || {
-            sqlx::query_as::<_, (String, String, i64)>(
-                "SELECT e.env, e.applied_bundle_digest, count(event.id)
+        let rollout_state = async || {
+            let mut observer = org.cluster.observe_system().await?;
+            sqlx::query_as::<_, (String, String, String, i64)>(
+                "SELECT e.env, e.applied_bundle_digest, e.applied_inputs_digest, count(event.id)
                    FROM registry.env e
                    LEFT JOIN provisioning.platform_event event
                      ON event.org=e.org AND event.env=e.env AND event.event_type='env_refresh'
                   WHERE e.org=$1 AND e.active
-                  GROUP BY e.env, e.applied_bundle_digest ORDER BY e.env",
+                  GROUP BY e.env, e.applied_bundle_digest, e.applied_inputs_digest ORDER BY e.env",
             )
             .bind(org.name.as_str())
+            .fetch_all(&mut observer.connection).await.map_err(anyhow::Error::from)
         };
-        let rows = rollout_state().fetch_all(&mut observer.connection).await?;
-        let actual: BTreeSet<_> = rows
-            .iter()
-            .map(|(env, digest, _)| (env.as_str(), digest.as_str()))
-            .collect();
-        let expected = environments.map(|env| (env.as_str(), digest.as_str())).into();
-        assert_eq!(actual, expected);
+        let check_applied = async |data: &Value| {
+            let rows = rollout_state().await?;
+            let actual: BTreeSet<_> = rows.iter()
+                .map(|(env, bundle, inputs, _)| (env.as_str(), bundle.as_str(), inputs.as_str()))
+                .collect();
+            let inputs = inputs_digest(data).to_string();
+            let expected = environments.map(|env| (env.as_str(), digest.as_str(), inputs.as_str())).into();
+            assert_eq!(actual, expected);
+            Ok::<_, anyhow::Error>(rows)
+        };
+        let rows = check_applied(&inputs).await?;
 
+        let mut observer = org.cluster.observe_system().await?;
         let events: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT e.env, e.outcome, e.job_namespace
                FROM provisioning.platform_event e
@@ -197,14 +210,51 @@ common::journey! {
             assert_eq!(outcomes, ["started", "succeeded"], "{namespace}");
         }
 
+        drop(observer);
+        let check_skip = async |rows: Vec<_>, upgraded: Vec<u32>| {
+            let output = run_with_deadline(rollout(), rollout_deadline).await?;
+            let skipped: Vec<_> = output.lines().filter(|line| line.starts_with("skipped ")).collect();
+            let expected = environments.map(|env| format!("skipped {}/{env}", org.name));
+            assert_eq!(skipped.len(), expected.len());
+            assert!(expected.iter().all(|line| skipped.contains(&line.as_str())), "{output}");
+            let after_skip = rollout_state().await?;
+            assert_eq!(after_skip, rows, "refresh journal counts and applied digests");
+            assert_eq!(release_revisions(org, &releases).await?, upgraded, "Helm revisions for {releases:?}");
+            Ok::<_, anyhow::Error>(())
+        };
+        check_skip(rows, upgraded).await?;
+
+        let host_uids = async || {
+            let mut uids = BTreeSet::new();
+            for triple in [&prod.triple, &preview.triple] {
+                let pods = environment_host_pods(org, triple).await?;
+                ensure!(!pods.is_empty(), "no host pods in {}", triple.env);
+                for pod in pods {
+                    uids.insert((triple.env.as_str(), pod.metadata.uid.context("host pod UID")?));
+                }
+            }
+            Ok::<_, anyhow::Error>(uids)
+        };
+        let hosts = host_uids().await?;
+        let mut values: Value = serde_json::from_reader(std::fs::File::open(&outputs.platform_values_file)?)?;
+        let mut registry: Vec<Value> = serde_json::from_str(
+            wamn_platform_install::org::field(&inputs, "registryEgress")?,
+        )?;
+        registry.push(json!({"cidr":"192.0.2.1/32", "port":443}));
+        values["registryEgress"] = Value::Array(registry);
+        let file = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(file.as_file(), &values)?;
+        let mut deploy = org.cluster.command();
+        deploy.args(["platform", "deploy"]).arg(file.path())
+            .arg("--chart").arg(&outputs.bundle).args(["--only", "platform"]);
+        run_with_deadline(deploy, rollout_deadline).await?;
+        let changed = read_inputs().await?;
+        assert_ne!(inputs_digest(&changed), inputs_digest(&inputs));
         let output = run_with_deadline(rollout(), rollout_deadline).await?;
-        let skipped: Vec<_> = output.lines().filter(|line| line.starts_with("skipped ")).collect();
-        let expected = environments.map(|env| format!("skipped {}/{env}", org.name));
-        assert_eq!(skipped.len(), expected.len());
-        assert!(expected.iter().all(|line| skipped.contains(&line.as_str())), "{output}");
-        let after_skip = rollout_state().fetch_all(&mut observer.connection).await?;
-        assert_eq!(after_skip, rows, "refresh journal counts and applied digests");
-        assert_eq!(release_revisions(org, &releases).await?, upgraded, "Helm revisions for {releases:?}");
+        assert!(!output.lines().any(|line| line.starts_with("skipped ")), "{output}");
+        let rows = check_applied(&changed).await?;
+        assert_eq!(host_uids().await?, hosts);
+        check_skip(rows, release_revisions(org, &releases).await?).await?;
         Ok(())
     }
 }

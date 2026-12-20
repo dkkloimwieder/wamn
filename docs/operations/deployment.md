@@ -35,18 +35,20 @@ Run the operation again after the member accepts connections.
 Provisioning refuses an existing stream with a different replica count and reports the stream name and both counts.
 
 Before the first rollout with signed OAuth state, [prepare the signing Secret](#org-oauth-state-key) in each existing org namespace.
-After a platform upgrade, run `wamn platform rollout` with the same administrator kubeconfig.
+After a platform upgrade or a changed platform value, run `wamn platform deploy`, and then run `wamn platform rollout` with the same administrator kubeconfig.
 The command installs each active org with an active environment without sending another owner invitation.
-It brings each of those environments to the chart bundle pinned by the platform.
+It brings each of those environments to the chart bundle and the platform values that `wamn platform deploy` installed.
 The command prints `skipped <org>/<env>` for environments that meet both skip conditions.
-The stored digest must match the current `appChart` digest, and the environment must have active projects with applied settings.
-A platform upgrade changes the current `appChart` digest. The rollout refreshes environments that have an older digest and applied project settings.
+Both stored digests must be equal to the current digests, and the environment must have active projects with applied settings.
+The first digest is the `appChart` digest. The second digest is the SHA-256 of the data of the `wamn-org-inputs` ConfigMap.
+A platform upgrade changes the first digest. A changed platform value that reaches `wamn-org-inputs` changes the second digest.
+The rollout then refreshes every environment with applied project settings. Host pods restart only if the new value changes the host pod template.
 For an environment without applied projects, every rollout runs `wamn env create` again.
-Environment creation, environment apply, and project deactivation clear the stored digest. Only `env.refresh` on an active environment sets it.
+Environment creation, environment apply, and project deactivation clear both stored digests. Only `env.refresh` on an active environment sets them.
 If a step fails, the command reports the first error and stops.
 Fix the error and run `wamn platform rollout` again to continue.
 The command reads active environments in active orgs in org and environment order.
-Each SQL Job returns up to 19 rows, at most 4,010 bytes of the 4,096-byte termination message.
+Each SQL Job returns up to 13 rows, at most 4,018 bytes of the 4,096-byte termination message.
 Each page starts after the last org and environment pair from the previous page.
 
 Set `registryEgress` to the registry's CIDR blocks and TCP ports. If the list is empty, the command uses the IP address and port from `registryEndpoint`.
@@ -464,7 +466,7 @@ Set `prod: true` in the environment file to mark the environment as prod. An org
 Before the first apply, run `wamn env create --env env.yaml` with the admin kubeconfig.
 The first commit of the environment fixes this value in `registry.env.prod`.
 The command checks that the names fit and commits the env and quota through a SQL Job in `platform`.
-The same Job clears the recorded bundle digest before the command upgrades the environment boundary.
+The same Job clears the recorded bundle and inputs digests before the command upgrades the environment boundary.
 The command reads the environment boundary chart from the pinned platform bundle. It installs the chart in the org Helm storage namespace.
 The chart adopts the workload namespace and creates the environment Helm storage namespace.
 It adds `wamn.dev/prod=true` to the prod workload namespace.
@@ -479,7 +481,7 @@ The command also brings the environment to the current platform release.
 If the environment has applied projects, the command starts an environment refresh Job and waits for its result.
 For an active environment, the worker upgrades the project and host releases from the registry and runs pending platform project migrations.
 The worker keeps application configuration and deployed application releases.
-For an active environment, the worker records the bundle digest and the successful refresh result in one transaction.
+For an active environment, the worker records the bundle digest, the inputs digest and the successful refresh result in one transaction.
 For an inactive environment, the worker stops hosts and readers and records only the refresh result.
 If the refresh Job fails, `wamn env create` fails with its error.
 Control reads the environment OAuth key for authorize and callback.
@@ -1092,7 +1094,7 @@ The kstatus watcher retains `list` and `watch` on the non-Secret kinds that envi
 `wamn env apply --env env.yaml` holds one environment lock.
 The worker requires a provisioned environment with the same `prod` value as the file.
 Before the first apply, create each project with the [`project.create` control route](../architecture/control.md#native-control).
-The worker reserves the selected projects and clears the recorded bundle digest in the same transaction.
+The worker reserves the selected projects and clears the recorded bundle and inputs digests in the same transaction.
 The worker asks identity to publish the environment account. It fills the shared host credential Secrets if they lack credentials.
 After recovery and a second unfinished-run check, the worker writes the project's credential to `<project>.creds` in the shared CDC Secret.
 The reader mounts only that key as `user.creds`.
@@ -1111,7 +1113,7 @@ If the pool grows, the worker waits for each primary PostgreSQL server to report
 It then uses the file's drain bound and guest pool size to upgrade the host.
 After the host upgrade succeeds, the worker saves the pool size and timing settings.
 On a full apply, the same transaction removes unused connection pins.
-Only `env.refresh` on an active environment records the bundle digest.
+Only `env.refresh` on an active environment records the bundle and inputs digests.
 If an earlier project configuration step fails, the worker stops and names the project. Fix the error and run the command again.
 If the apply fails, the saved pool size stays at its last deployed value.
 A refresh uses that pool size with the latest chart settings saved for each project.
@@ -1213,7 +1215,9 @@ If Helm fails or the process times out, the worker uses release history to ident
 If Helm reports success, the worker waits for each WorkloadDaemonSet to carry the selected package digest and content revision in its template.
 The WorkloadDaemonSet must report Ready, and its status must show every desired host ready and updated.
 The runtime operator does not record which generation that status describes, so the worker also reads the Workloads that the WorkloadDaemonSet controls.
-Each Workload that is not being deleted must be Ready and carry the selected package digest, with `replicasPerHost` Workloads for each desired host.
+The worker counts Ready Workloads that carry the selected package digest and content revision. It skips Workloads being deleted.
+The count must equal the number of desired hosts times `replicasPerHost`.
+A Workload on a host that is down does not count and does not fail the check.
 If this check fails after an upgrade, the worker rolls back to the previous Helm revision and checks readiness for that revision.
 After the restored workloads pass the check, the worker reports the deploy as failed and rolled back.
 If the check fails after a first install, the worker uninstalls the release and reports the deploy as failed.

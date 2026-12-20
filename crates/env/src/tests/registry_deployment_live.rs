@@ -272,11 +272,12 @@ async fn env_apply_requires_a_project_and_leaves_no_changes_on_refusal() -> anyh
     let worker_url = system.login_url(worker.login.as_str(), &worker.password)?;
     let mut transaction = provisioning_transaction(&mut admin).await?;
     let digest = wamn_digest::bytes_sha256(b"applied bundle");
+    let inputs = wamn_digest::bytes_sha256(b"applied inputs");
     wamn_platform_install::env_install::record_applied_bundle(
         &mut transaction,
         &triple.org,
         &triple.env,
-        Some(digest),
+        Some((digest, inputs)),
     )
     .await?;
     transaction.commit().await?;
@@ -307,17 +308,27 @@ async fn env_apply_requires_a_project_and_leaves_no_changes_on_refusal() -> anyh
             .await?;
     assert!(!project_written);
     let digest_unchanged: bool = sqlx::query_scalar(
-        "SELECT applied_bundle_digest = $3 AND NOT disposable
+        "SELECT applied_bundle_digest = $3 AND applied_inputs_digest = $4 AND NOT disposable
          FROM registry.env WHERE org=$1 AND env=$2",
     )
     .bind(triple.org.as_str())
     .bind(triple.env.as_str())
     .bind(digest.to_string())
+    .bind(inputs.to_string())
     .fetch_one(&mut observer)
     .await?;
     assert!(digest_unchanged);
     super::create_projects(&system, &triple.org, [&triple.project]).await?;
     let reserved = apply().await?;
+    let cleared: bool = sqlx::query_scalar(
+        "SELECT applied_bundle_digest IS NULL AND applied_inputs_digest IS NULL
+         FROM registry.env WHERE org=$1 AND env=$2",
+    )
+    .bind(triple.org.as_str())
+    .bind(triple.env.as_str())
+    .fetch_one(&mut observer)
+    .await?;
+    assert!(cleared);
     for (project, suffix) in projects.iter().zip(reserved) {
         assert_eq!(
             deployment::instance_suffix(&mut observer, &project.triple()).await?,

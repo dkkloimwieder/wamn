@@ -91,7 +91,11 @@ async fn write_event(
                 );
             }
         }
-        let time = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        // Whole milliseconds, as in write_input. Lines can share one, but the pieces that
+        // rotation makes start at least one second apart, so their order stays clear.
+        let time = Utc::now()
+            .trunc_subsecs(3)
+            .to_rfc3339_opts(SecondsFormat::Nanos, true);
         let flag = if parts.peek().is_some() { 'P' } else { 'F' };
         write!(file, "{time} stdout {flag} ")?;
         times.insert(time);

@@ -283,7 +283,7 @@ impl Watches {
             .peekable();
         ensure!(app.peek().is_some(), "{FIXTURE} has no WorkloadDaemonSet");
         for workload in app {
-            // Every desired host runs a ready instance of the current template.
+            // WorkloadDaemonSet status reports every desired host ready and updated.
             self.workloads.check(workload, returned, fresh, |object| {
                 hosts_pending(object).is_none()
             })?;
