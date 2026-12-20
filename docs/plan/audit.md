@@ -1046,9 +1046,17 @@ Part 1 is built and on main (`wamn-mbhmt`). It adds the project `parameters` map
 
 The completion contract: after Helm, WAMN waits for the CloudNativePG Ready condition for the current Cluster generation, the Database resource and the certificates. If the role limits rise or capacity is pending, it also waits for the role limits and `max_connections`. One limit of 600 s covers these waits. WAMN does not compare running PostgreSQL settings. The Ready condition does not prove that every configuration change is complete. A later reload or restart can interrupt the remaining database work in the same apply, or occur after apply completes.
 
-Open findings: `wamn-q0bwz` (P1, the residual of this contract), `wamn-gmddn` (a placement change, not tested), `wamn-fim46` (a database that refuses connections blocks an apply before Helm) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The effective configuration hash of 26.3 and the ordering of 26.4 are not built.
+Open findings: `wamn-q0bwz` and `wamn-gmddn` (P3, the restart limit below) and `wamn-w7hla` (a primary restart refuses new connections for about three minutes). The effective configuration hash of 26.3 and the ordering of 26.4 are not built.
 
 Hosts-first on a decrease is not built (`wamn-0wd8n`). The reason: a retry after a failed project step skips each project that the file does not name, unless the project carries the pending marker (`lifecycle.rs::validate_project_sizing`). Each marked project is checked against the host capacity in effect (decision 28, `wamn-3r37t.1`). [Deployment](../operations/deployment.md) tells the operator to scale down at low load.
+
+#### A value that prevents a start
+
+**Owner decision, 2026-12-19** (`wamn-fim46`). If env apply changed a project database and the database is not ready within the existing wait of 600 s, the apply undoes its change. It returns the project release to the revision before the change and replaces the database pod that is not ready. Then it waits for the database and fails with a message. The checks before Helm stay as they are. A database that is already down when an apply starts is repaired with the [runbook](../operations/database-recovery.md), not by the apply. The [measurements](../operations/db-recovery-2026-12-19.md) show why both the rollback and the new pod are needed.
+
+Two or more instances are not tested, neither for the undo nor for the runbook.
+
+**The restart race is a stated limit** (`wamn-q0bwz`, `wamn-gmddn`). The Ready condition for the current generation does not prove that no restart follows. The project schema step can thus meet a database that stops, and the apply then fails and is run again. Three applies on kind changed `shared_buffers` and restarted the primary. The schema step waited each time. Its first session opened at 199.6 s, 199.1 s and 201.1 s, after Ready at 198 s, 194 s and 194 s. A placement change was not tested. No work is planned.
 
 #### Database restarts
 

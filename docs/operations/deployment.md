@@ -1010,6 +1010,26 @@ The reload or restart can also occur after apply returns.
 If apply fails during a reload or restart, wait for the database to recover.
 Then run `wamn env apply --env env.yaml` again.
 
+PostgreSQL can refuse to start with a value that WAMN and CloudNativePG accept, for example `huge_pages: "on"` on a node without huge pages.
+If an apply changed the Cluster and the Cluster is not ready within the 600 seconds, the apply undoes its change:
+
+1. It returns the project release to the revision that was deployed before the apply.
+2. It deletes the database pods of this Cluster that are not ready. CloudNativePG makes new pods with the same volume.
+3. It waits for the Ready condition and then fails with a message that names the replaced pods.
+
+The undo returns all values of the project release, not only the parameters.
+The database is down from the restart until the end of the undo.
+Kubernetes removes the log of a replaced pod, and the WAMN log archive does not hold PostgreSQL logs.
+To keep the PostgreSQL error, use a log collector of the cluster, or read the pod log while the apply waits:
+
+```sh
+kubectl -n "<org>--<env>" logs -l cnpg.io/podRole=instance -c postgres --tail=-1 | grep FATAL
+```
+
+Correct the value in the environment file and run the apply again.
+The undo does not cover a worker that stops before the end, or a database that was down before the apply started.
+For these cases, follow [Recover a project database that does not start](database-recovery.md).
+
 ### Application addresses and environment settings
 
 Each app uses the path `/<project>/<app>/`.
