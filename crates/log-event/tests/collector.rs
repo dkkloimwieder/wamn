@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use chrono::{SecondsFormat, Utc};
+use chrono::{SecondsFormat, SubsecRound as _, Utc};
 use futures_util::TryStreamExt;
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use serde_json::{Value, json};
@@ -257,7 +257,10 @@ fn write_input(input: &Path) -> Result<Vec<(&'static str, Value)>> {
         &empty,
     )?;
 
-    let observed = (now - chrono::Duration::hours(3)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+    // Fluent Bit reads the fraction as a float, which can lose 1 ns. Whole milliseconds stay exact.
+    let observed = (now - chrono::Duration::hours(3))
+        .trunc_subsecs(3)
+        .to_rfc3339_opts(SecondsFormat::Nanos, true);
     let mut invalid_lines = vec![
         "plain text".to_owned(),
         "café ☕".to_owned(),
