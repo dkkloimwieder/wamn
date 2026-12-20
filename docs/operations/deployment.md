@@ -1213,7 +1213,9 @@ If Helm fails or the process times out, the worker uses release history to ident
 If Helm reports success, the worker waits for each WorkloadDaemonSet to carry the selected package digest and content revision in its template.
 The WorkloadDaemonSet must report Ready, and its status must show every desired host ready and updated.
 The runtime operator does not record which generation that status describes, so the worker also reads the Workloads that the WorkloadDaemonSet controls.
-Each Workload that is not being deleted must be Ready and carry the selected package digest, with `replicasPerHost` Workloads for each desired host.
+The worker counts Ready Workloads that carry the selected package digest and content revision. It skips Workloads being deleted.
+The count must equal the number of desired hosts times `replicasPerHost`.
+A Workload on a host that is down does not count and does not fail the check.
 If this check fails after an upgrade, the worker rolls back to the previous Helm revision and checks readiness for that revision.
 After the restored workloads pass the check, the worker reports the deploy as failed and rolled back.
 If the check fails after a first install, the worker uninstalls the release and reports the deploy as failed.
