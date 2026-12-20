@@ -297,12 +297,6 @@ impl Target {
         )
     }
 
-    pub async fn database_cluster_generation(&self, name: &str) -> anyhow::Result<Option<i64>> {
-        Ok(request(self.database_clusters().get_opt(name))
-            .await?
-            .and_then(|cluster| cluster.metadata.generation))
-    }
-
     pub async fn delete_unready_database_pods(&self, cluster: &str) -> anyhow::Result<Vec<String>> {
         let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
         let params = ListParams::default().labels(&format!(

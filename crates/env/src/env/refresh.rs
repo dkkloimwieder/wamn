@@ -505,7 +505,9 @@ async fn apply_project<'a>(
     values["cdcReader"]["pause"] = paused.into();
     release.require_current_runs_finished(None).await?;
     super::release::reconcile_publication(platform, triple, instance, connection, &applied).await?;
-    let previous = release.before_submit(lock).await?;
+    let previous = release
+        .before_submit(lock, &applied, sizing.requested)
+        .await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;

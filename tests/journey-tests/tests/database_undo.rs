@@ -85,7 +85,7 @@ async fn apply(env: &Env, value: &str) -> Result<()> {
             output.status.code().is_some_and(|code| code != 0),
             "expected apply failure"
         );
-        let message = "The database did not start with the new parameters. The earlier values are back. The PostgreSQL error is in the database pod log";
+        let message = "The database did not start with the new parameters. The earlier values are back. The PostgreSQL log went with the replaced pod";
         ensure!(
             [output.stdout, output.stderr]
                 .iter()

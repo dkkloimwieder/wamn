@@ -17,7 +17,7 @@ use wamn_registry::{AppName, EnvName, OrgId, Triple, instance_suffix::InstanceSu
 use super::{Platform, chart_values::project_values, drain};
 use crate::{
     env_sql_effects,
-    platform_env::{HostCapacity, max_connections},
+    platform_env::{HostCapacity, max_connections, parameters_changed},
     registry::{configuration::AppliedProjectSettings, lifecycle_lock::LifecycleLock},
 };
 
@@ -119,11 +119,10 @@ pub(super) async fn submit_project(
     .await
 }
 
+/// What to restore if the database does not start with changed parameters.
 pub(super) struct PreviousDatabase {
-    cluster: String,
-    generation: Option<i64>,
-    revision: Option<u32>,
-    settings: Option<AppliedProjectSettings>,
+    revision: u32,
+    settings: AppliedProjectSettings,
 }
 
 #[derive(Debug)]
@@ -141,13 +140,18 @@ impl std::fmt::Display for DatabaseStartFailed {
         )?;
         match &self.undo {
             Ok(pods) => {
-                f.write_str(
-                    "The earlier values are back. The PostgreSQL error is in the database pod log",
-                )?;
+                // PostgreSQL reports a start error as plain text, so the log has no field to read.
+                f.write_str("The earlier values are back. ")?;
                 if !pods.is_empty() {
-                    write!(f, " (replaced pod {})", pods.join(", "))?;
+                    write!(
+                        f,
+                        "The PostgreSQL log went with the replaced pod {}. ",
+                        pods.join(", ")
+                    )?;
                 }
-                f.write_str(".")
+                f.write_str(
+                    "The cause shows in the database pod log during the wait of the next apply.",
+                )
             }
             Err(_) => {
                 f.write_str("The undo also failed. Follow docs/operations/database-recovery.md.")
@@ -232,74 +236,71 @@ impl<'a> ProjectRelease<'a> {
         self.require_runs_finished(deployed, None, selected).await
     }
 
+    /// Read the state to restore, if this apply changes the PostgreSQL parameters.
     pub(super) async fn before_submit(
         &self,
         lock: &LifecycleLock,
-    ) -> anyhow::Result<PreviousDatabase> {
+        applied: &AppliedProjectSettings,
+        capacity: HostCapacity,
+    ) -> anyhow::Result<Option<PreviousDatabase>> {
         let target = &self.platform.cluster;
-        let cluster = name::project_cluster(&self.connection.database);
-        Ok(PreviousDatabase {
-            generation: target.database_cluster_generation(&cluster).await?,
-            cluster,
-            revision: helm::deployed_project_revision(target, &self.namespace, &self.name).await?,
-            settings: env_sql_effects::read_project_applied(lock, self.triple)
+        let settings = env_sql_effects::read_project_applied(lock, self.triple)
+            .await?
+            .map(|(_, settings)| settings);
+        let before = settings.as_ref().map(|settings| &settings.database);
+        if !parameters_changed(before, &applied.database, capacity)?
+            || !target
+                .database_cluster_exists(&name::project_cluster(&self.connection.database))
                 .await?
-                .map(|(_, settings)| settings),
-        })
+        {
+            return Ok(None);
+        }
+        let revision = helm::deployed_project_revision(target, &self.namespace, &self.name).await?;
+        Ok(revision
+            .zip(settings)
+            .map(|(revision, settings)| PreviousDatabase { revision, settings }))
     }
 
     pub(super) async fn wait_cluster(
         &self,
         lock: &LifecycleLock,
-        previous: PreviousDatabase,
+        previous: Option<PreviousDatabase>,
     ) -> anyhow::Result<Instant> {
-        let target = &self.platform.cluster;
         let deadline = Instant::now() + DATABASE_TIMEOUT;
-        if let Err(error) = target
-            .wait_database_cluster(&previous.cluster, DATABASE_TIMEOUT)
-            .await
-        {
-            if error.is::<tokio::time::error::Elapsed>()
-                && let Some(generation) = previous.generation
-                && target
-                    .database_cluster_generation(&previous.cluster)
-                    .await?
-                    .is_some_and(|current| current != generation)
-            {
-                return Err(DatabaseStartFailed {
+        let cluster = name::project_cluster(&self.connection.database);
+        let result = self
+            .platform
+            .cluster
+            .wait_database_cluster(&cluster, DATABASE_TIMEOUT)
+            .await;
+        match (result, previous) {
+            (Err(error), Some(previous)) if error.is::<tokio::time::error::Elapsed>() => {
+                Err(DatabaseStartFailed {
                     project: self.triple.to_string(),
-                    undo: self.undo_database(lock, previous).await,
+                    undo: self.undo_database(lock, &cluster, &previous).await,
                 }
-                .into());
+                .into())
             }
-            return Err(error);
+            (result, _) => result.map(|()| deadline),
         }
-        Ok(deadline)
     }
 
     async fn undo_database(
         &self,
         lock: &LifecycleLock,
-        previous: PreviousDatabase,
+        cluster: &str,
+        previous: &PreviousDatabase,
     ) -> anyhow::Result<Vec<String>> {
         let target = &self.platform.cluster;
         let deadline = super::operation::operation_job_deadline(self.platform).await?
             - 2 * super::worker::ENV_RESULT_TIME;
         timeout_at(deadline, async {
-            let revision = previous.revision.context("no deployed project revision")?;
-            helm::rollback_project(target, &self.namespace, &self.name, revision).await?;
+            helm::rollback_project(target, &self.namespace, &self.name, previous.revision).await?;
             // The apply saved the new settings before Helm, and a rollout applies the saved ones.
-            if let Some(settings) = previous.settings {
-                env_sql_effects::save_project_applied(lock, self.triple, &settings).await?;
-            }
-            let pods = target
-                .delete_unready_database_pods(&previous.cluster)
-                .await?;
+            env_sql_effects::save_project_applied(lock, self.triple, &previous.settings).await?;
+            let pods = target.delete_unready_database_pods(cluster).await?;
             target
-                .wait_database_cluster(
-                    &previous.cluster,
-                    deadline.saturating_duration_since(Instant::now()),
-                )
+                .wait_database_cluster(cluster, deadline.saturating_duration_since(Instant::now()))
                 .await?;
             Ok(pods)
         })
