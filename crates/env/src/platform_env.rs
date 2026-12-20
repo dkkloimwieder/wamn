@@ -294,6 +294,23 @@ fn parameters(database: &Database, capacity: HostCapacity) -> anyhow::Result<Val
     Ok(map)
 }
 
+/// Whether the PostgreSQL parameters differ from the ones applied before.
+/// Both resolve with the new size, so a changed size alone is not a difference.
+pub(crate) fn parameters_changed(
+    before: Option<&Database>,
+    after: &Database,
+    capacity: HostCapacity,
+) -> anyhow::Result<bool> {
+    let Some(before) = before else {
+        return Ok(false);
+    };
+    let resized = Database {
+        parameters: before.parameters.clone(),
+        ..after.clone()
+    };
+    Ok(parameters(&resized, capacity)? != parameters(after, capacity)?)
+}
+
 /// Project sizing and role values for the chart.
 pub fn database_values(
     connection: &ConnectionConfig,
@@ -402,6 +419,41 @@ projects:
         assert_eq!(map["sync_replication_slots"], "on");
         assert_eq!(map["hot_standby_feedback"], "on");
         file.require_valid()
+    }
+
+    #[test]
+    fn only_a_parameter_change_is_undone() -> anyhow::Result<()> {
+        let mut file: EnvFile = serde_saphyr::from_str(ENVIRONMENT)?;
+        let capacity = file.host_capacity();
+        let before = file.projects.remove(0).database;
+        let changed = |after: &Database| parameters_changed(Some(&before), after, capacity);
+
+        let parameters = Database {
+            parameters: [("huge_pages".into(), "on".into())].into(),
+            ..before.clone()
+        };
+        assert!(changed(&parameters)?);
+        assert!(!parameters_changed(None, &parameters, capacity)?);
+
+        // These sizes also change the derived defaults.
+        for size in [
+            Database {
+                instances: 2,
+                ..before.clone()
+            },
+            Database {
+                storage: "64Gi".into(),
+                ..before.clone()
+            },
+            Database {
+                cpu: "1".into(),
+                memory: "8Gi".into(),
+                ..before.clone()
+            },
+        ] {
+            assert!(!changed(&size)?);
+        }
+        Ok(())
     }
 
     #[test]

@@ -260,6 +260,17 @@ fn app_workloads(target: &Target, mut manifest: &[u8]) -> anyhow::Result<Vec<Val
     Ok(expected)
 }
 
+fn instance_ready(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        })
+}
+
 fn cluster_ready(object: &DynamicObject) -> bool {
     object.metadata.generation.is_some_and(|generation| {
         object.data["status"]["conditions"]
@@ -275,19 +286,42 @@ fn cluster_ready(object: &DynamicObject) -> bool {
 }
 
 impl Target {
-    pub async fn wait_database_cluster(
-        &self,
-        cluster: &str,
-        timeout: Duration,
-    ) -> anyhow::Result<()> {
-        let clusters = resource(
+    fn database_clusters(&self) -> Api<DynamicObject> {
+        resource(
             self.client.client(),
             &self.namespace,
             "postgresql.cnpg.io",
             "v1",
             "Cluster",
             "clusters",
-        );
+        )
+    }
+
+    pub async fn delete_unready_database_pods(&self, cluster: &str) -> anyhow::Result<Vec<String>> {
+        let pods = Api::<Pod>::namespaced(self.client.client(), &self.namespace);
+        let params = ListParams::default().labels(&format!(
+            "cnpg.io/cluster={cluster},cnpg.io/podRole=instance"
+        ));
+        let mut deleted = Vec::new();
+        for pod in request(pods.list(&params)).await?.items {
+            if instance_ready(&pod) {
+                continue;
+            }
+            let name = pod.metadata.name.context("database pod name")?;
+            request(pods.delete(&name, &DeleteParams::default()))
+                .await
+                .with_context(|| format!("delete database pod {name}"))?;
+            deleted.push(name);
+        }
+        Ok(deleted)
+    }
+
+    pub async fn wait_database_cluster(
+        &self,
+        cluster: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let clusters = self.database_clusters();
         wait_named(&clusters, cluster, timeout, |object| {
             Ok(object.filter(cluster_ready).map(drop))
         })
@@ -610,7 +644,8 @@ impl Target {
                 self,
                 &namespace,
                 release,
-                Some((revision, manifest)),
+                Some(revision),
+                Some(manifest),
                 helm::Wait::WatcherUntil {
                     deadline,
                     readiness,
@@ -740,14 +775,7 @@ impl Target {
     }
 
     pub async fn database_cluster_exists(&self, name: &str) -> anyhow::Result<bool> {
-        let clusters = resource(
-            self.client.client(),
-            &self.namespace,
-            "postgresql.cnpg.io",
-            "v1",
-            "Cluster",
-            "clusters",
-        );
+        let clusters = self.database_clusters();
         Ok(request(clusters.get_opt(name)).await?.is_some())
     }
 }
@@ -756,6 +784,19 @@ impl Target {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_ready_instances_are_kept() -> anyhow::Result<()> {
+        assert!(!instance_ready(&Pod::default()));
+        for status in ["False", "Unknown", "True"] {
+            let pod = serde_json::from_value(json!({
+                "metadata": {},
+                "status":{"conditions":[{"type":"ContainersReady","status":"True"},{"type":"Ready","status":status}]}
+            }))?;
+            assert_eq!(instance_ready(&pod), status == "True");
+        }
+        Ok(())
+    }
 
     #[test]
     fn cluster_needs_ready_for_its_current_generation() -> anyhow::Result<()> {

@@ -505,10 +505,14 @@ async fn apply_project<'a>(
     values["cdcReader"]["pause"] = paused.into();
     release.require_current_runs_finished(None).await?;
     super::release::reconcile_publication(platform, triple, instance, connection, &applied).await?;
+    let previous = release
+        .before_submit(lock, &applied, sizing.requested)
+        .await?;
     env_sql_effects::save_project_applied(lock, triple, &applied).await?;
     release.submit(&values).await?;
     let capture = capture_configuration(connection.clone())?;
-    let deadline = super::release::wait_database(platform, connection, &capture).await?;
+    let deadline = release.wait_cluster(lock, previous).await?;
+    super::release::wait_database(platform, connection, &capture, deadline).await?;
     // A restart can close the probe connection while waiting for the new limits.
     if wait_for_limits {
         release
