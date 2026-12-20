@@ -136,8 +136,8 @@ Both tasks record `env_refresh` events.
 The CLI uses the operator's kubeconfig to start and wait for the Job during `wamn env create` and `wamn platform rollout`.
 The env worker records the start and result in the platform journal as `wamn:provisioning`.
 It records the start after it takes the environment lock.
-Only `env.refresh` on an active environment sets the bundle digest in the same transaction as its success event.
-`wamn env create` and `project_env.deactivate` clear the digest at the start. `env.configure` clears it when it reserves the selected projects.
+Only `env.refresh` on an active environment sets the bundle and inputs digests in the same transaction as its success event.
+`wamn env create` and `project_env.deactivate` clear both digests at the start. `env.configure` clears them when it reserves the selected projects.
 The `env.configure` Job calls the same refresh code for NATS, projects, and the host, and keeps its own `env_apply` journal events.
 
 `env.document` serves `GET /wamn_control/env/document` and requires org administrator authority.
