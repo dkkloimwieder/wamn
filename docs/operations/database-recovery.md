@@ -2,9 +2,10 @@
 
 Use this page when a project database accepts no connections and does not come back by itself.
 
-`wamn env apply` undoes its own change if the database does not start with it. [Project database parameters](deployment.md#project-database-parameters) describes that. The undo does not cover these cases:
+`wamn env apply` undoes its own change if the database does not start with new PostgreSQL parameters. [Project database parameters](deployment.md#project-database-parameters) describes that. The undo does not cover these cases:
 
 - The worker Job stopped before it finished the undo, or the undo itself failed.
+- The apply changed the database, but not its parameters, for example only the memory. The apply then fails with a plain timeout and the Cluster keeps the change.
 - The database was already down when the apply started, for another reason. The apply then stops before Helm and cannot correct the database.
 
 You need `kubectl` and `helm` with access to the environment namespace and its Helm namespace.
@@ -90,3 +91,5 @@ Do not correct the Cluster with `kubectl patch` or `kubectl edit`. The database 
 ## Limits
 
 This procedure was measured on kind with one database instance. It was not tested with two or more instances.
+
+The undo of `wamn env apply` cannot tell a slow start from a failed one. It also undoes a parameter change if a healthy start takes longer than the wait of 600 seconds.

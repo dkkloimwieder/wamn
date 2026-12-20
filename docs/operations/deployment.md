@@ -1011,17 +1011,21 @@ If apply fails during a reload or restart, wait for the database to recover.
 Then run `wamn env apply --env env.yaml` again.
 
 PostgreSQL can refuse to start with a value that WAMN and CloudNativePG accept, for example `huge_pages: "on"` on a node without huge pages.
-If an apply changed the Cluster and the Cluster is not ready within the 600 seconds, the apply undoes its change:
+If an apply changes the PostgreSQL parameters and the Cluster is not ready within the 600 seconds, the apply undoes its change:
 
 1. It returns the project release to the revision that was deployed before the apply.
 2. It deletes the database pods of this Cluster that are not ready. CloudNativePG makes new pods with the same volume.
 3. It waits for the Ready condition and then fails with a message that names the replaced pods.
 
+WAMN compares the new parameters with the ones of the apply before it, both for the new database size.
+A change of only `instances`, `storage`, `cpu` or `memory` is thus not undone, also if it changes a derived default. Such an apply fails with the plain timeout, and the Cluster keeps the new size.
 The undo returns all values of the project release, not only the parameters.
+A healthy database that needs more than the 600 seconds to start after a parameter change is also undone. A long crash recovery can cause this.
 The database is down from the restart until the end of the undo.
 On the test cluster, the undo took 19 seconds and the failed apply returned after 631 seconds.
-Kubernetes removes the log of a replaced pod, and the WAMN log archive does not hold PostgreSQL logs.
-To keep the PostgreSQL error, use a log collector of the cluster, or read the pod log while the apply waits:
+The message does not contain the PostgreSQL error, because PostgreSQL writes a start error as plain text.
+Kubernetes removes the log together with the replaced pod, and the WAMN log archive does not hold PostgreSQL logs.
+To see the cause, run the apply again and read the pod log while the apply waits:
 
 ```sh
 kubectl -n "<org>--<env>" logs -l cnpg.io/podRole=instance -c postgres --tail=-1 | grep FATAL
