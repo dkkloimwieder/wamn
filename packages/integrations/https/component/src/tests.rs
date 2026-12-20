@@ -17,13 +17,13 @@ fn input(method: &str, path: &str, name: &str, body: &str) -> SendRequest {
 #[test]
 fn accepts_supported_methods_and_preserves_path_and_query() {
     for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
-        let request = prepare(input(method, "/items?a=1", "X-Item", "null")).unwrap();
+        let request = prepare(input(method, "/part?a=1", "X-Part", "null")).unwrap();
         assert_eq!(request.method, method);
-        assert_eq!(request.path_and_query, "/items?a=1");
+        assert_eq!(request.path_and_query, "/part?a=1");
         assert_eq!(request.requirement, "upstream");
         assert!(request.body.is_none());
         assert!(
-            matches!(request.headers.as_slice(), [header] if header.name == "X-Item" && header.value == b"custom")
+            matches!(request.headers.as_slice(), [header] if header.name == "X-Part" && header.value == b"custom")
         );
     }
 }
@@ -33,7 +33,7 @@ fn refuses_invalid_fields() {
     for (method, path, name, field) in [
         ("get", "/", "X", "value.method"),
         ("HEAD", "/", "X", "value.method"),
-        ("GET", "items", "X", "value.path"),
+        ("GET", "part", "X", "value.path"),
         ("GET", "/", "", "value.headers"),
         ("GET", "/", "bad name", "value.headers"),
         ("GET", "/", "bad:name", "value.headers"),
@@ -95,7 +95,7 @@ fn response(status: u16, body: &[u8]) -> Response {
         external_system: None,
         status,
         headers: vec![Header {
-            name: "X-Item".into(),
+            name: "X-Part".into(),
             value: b"yes".to_vec(),
         }],
         body: body.to_vec(),
@@ -122,7 +122,7 @@ fn returns_headers_and_json_text_or_empty_body() {
         assert_eq!(result.status, 200);
         assert_eq!(
             serde_json::from_str::<Value>(&result.headers.encoded_json).unwrap(),
-            serde_json::json!({"x-item":"yes"})
+            serde_json::json!({"x-part":"yes"})
         );
         assert_eq!(
             serde_json::from_str::<Value>(&result.body.encoded_json).unwrap(),
