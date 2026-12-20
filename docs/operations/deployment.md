@@ -1019,6 +1019,7 @@ If an apply changed the Cluster and the Cluster is not ready within the 600 seco
 
 The undo returns all values of the project release, not only the parameters.
 The database is down from the restart until the end of the undo.
+On the test cluster, the undo took 19 seconds and the failed apply returned after 631 seconds.
 Kubernetes removes the log of a replaced pod, and the WAMN log archive does not hold PostgreSQL logs.
 To keep the PostgreSQL error, use a log collector of the cluster, or read the pod log while the apply waits:
 
