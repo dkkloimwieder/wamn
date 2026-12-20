@@ -14,6 +14,7 @@ use common::{
     request::{OtherEnv, until},
 };
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::{Api, api::ListParams};
 use serde_json::{Value, json};
 use wamn_env::env::document::EnvFile;
@@ -240,7 +241,8 @@ common::journey! {
         let mut registry: Vec<Value> = serde_json::from_str(
             wamn_platform_install::org::field(&inputs, "registryEgress")?,
         )?;
-        registry.push(json!({"cidr":"192.0.2.1/32", "port":443}));
+        let added = "192.0.2.1/32";
+        registry.push(json!({"cidr":added, "port":443}));
         values["registryEgress"] = Value::Array(registry);
         let file = tempfile::NamedTempFile::new()?;
         serde_json::to_writer(file.as_file(), &values)?;
@@ -253,6 +255,17 @@ common::journey! {
         let output = run_with_deadline(rollout(), rollout_deadline).await?;
         assert!(!output.lines().any(|line| line.starts_with("skipped ")), "{output}");
         let rows = check_applied(&changed).await?;
+        for env in environments {
+            let namespace = name::env_key(&org.name, env);
+            let policy = Api::<NetworkPolicy>::namespaced(org.cluster.client.clone(), &namespace)
+                .get("allow-host-to-registry").await?;
+            let holds_added = policy.spec.iter()
+                .flat_map(|spec| spec.egress.iter().flatten())
+                .flat_map(|rule| rule.to.iter().flatten())
+                .filter_map(|peer| peer.ip_block.as_ref())
+                .any(|block| block.cidr == added);
+            assert!(holds_added, "{namespace} does not allow {added}");
+        }
         assert_eq!(host_uids().await?, hosts);
         check_skip(rows, release_revisions(org, &releases).await?).await?;
         Ok(())
