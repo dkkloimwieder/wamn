@@ -45,6 +45,16 @@ archive. From an org or environment namespace, each piece becomes a
 replacement record. From a platform namespace, each piece becomes platform
 text. Diagnostics are best effort.
 
+At a rotation, the kubelet renames the log file before the container runtime
+creates the new one. Tail looks for the new file once, when it handles the
+rename. If the file does not exist yet, only the path scan finds it. The
+collector scans every second (`Refresh_Interval 1`), so it reads new lines
+within about one second after a rotation. The batch upload time adds to this
+before the lines are in the archive. If a file rotates again before the scan
+finds it, its lines are lost to the archive. That needs a collector without
+enough CPU time, because the kubelet checks log sizes every 10 seconds by
+default.
+
 The Docker test preloads Namespace API responses as `<namespace>.namespace_meta`
 files in the [Kubernetes filter cache](https://github.com/fluent/fluent-bit/blob/v5.1.5/plugins/filter_kubernetes/kube_meta.c).
 The filter supplies the same `kubernetes_namespace.labels` field to Lua as

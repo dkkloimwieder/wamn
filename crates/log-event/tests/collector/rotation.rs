@@ -79,10 +79,12 @@ async fn write_event(
     let mut parts = line.chunks(16 * 1024).enumerate().peekable();
     while let Some((index, part)) = parts.next() {
         if boundaries.next_if_eq(&index).is_some() {
-            // Give Tail time to consume the old file before the writer reopens it.
-            sleep(Duration::from_secs(1)).await;
+            // The kubelet checks log sizes every 10 seconds by default.
+            sleep(Duration::from_secs(10)).await;
             let rotated = path.with_file_name(Utc::now().format("0.log.%Y%m%d-%H%M%S").to_string());
             fs::rename(path, &rotated)?;
+            // Tail looks for the new file once at the rename. Only its path scan finds this one.
+            sleep(Duration::from_secs(1)).await;
             file = File::create(path)?;
             if let Some(older) = previous.replace(rotated) {
                 ensure!(
