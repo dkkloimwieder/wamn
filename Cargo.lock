@@ -7132,6 +7132,7 @@ dependencies = [
  "wamn-env",
  "wamn-event",
  "wamn-http-client",
+ "wamn-http-responder",
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-kubernetes",
