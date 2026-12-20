@@ -9,6 +9,7 @@ members = [
     "fixtures/edge_device/component",
     "fixtures/platform_fixture/component",
     "integrations/rest_connector/component",
+    "integrations/https/component",
     "integrations/netsuite/component",
     "fixtures/rest_consumer_fixture/component",
     "integrations/wamn_integration/component",

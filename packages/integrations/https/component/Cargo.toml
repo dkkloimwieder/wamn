@@ -1,0 +1,26 @@
+[package]
+name = "https"
+version.workspace = true
+edition.workspace = true
+description = "Send HTTPS requests through a bound connection"
+license = "Apache-2.0"
+
+[package.metadata.cargo-machete]
+ignored = [
+    # The generated operation adapters call wamn-guest.
+    "wamn-guest",
+]
+
+[dependencies]
+wamn-guest.workspace = true
+http = "1"
+serde_json.workspace = true
+wit-bindgen.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = true
+bench = false
+
+[lints]
+workspace = true

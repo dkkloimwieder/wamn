@@ -1,0 +1,5 @@
+package https:component@0.1.0;
+world https {
+    include https:generated/generated;
+    import wamn:connection/http@0.1.0;
+}
