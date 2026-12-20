@@ -112,3 +112,5 @@ This list has no preference. The first two corrections bring the value to the Cl
 Record path: `/var/tmp/wamn-records/db-recovery/772899132`.
 
 It has the probe log, the output of each apply, the state after each step and the PostgreSQL logs. It also has the machine load and the source of the measuring test. The test is not on the branch. A search of the records found no token, password or private key.
+
+The test process ended with exit 101 after the last measurement. Its evidence step reads all traces of the run and has a limit of 30 s. The run lasted 54 minutes, and the step stopped after 28.9 MB. All results above were on disk before that step.
