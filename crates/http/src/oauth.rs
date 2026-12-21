@@ -4,14 +4,16 @@ use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
     EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope,
     TokenResponse as _, TokenUrl,
-    basic::{BasicClient, BasicErrorResponseType, BasicTokenType},
+    basic::{
+        BasicClient, BasicErrorResponse, BasicErrorResponseType, BasicTokenResponse, BasicTokenType,
+    },
 };
 use serde::Deserialize;
 
 use wamn_authority::connection::ConnectionError;
 use wamn_authority::connection_authority::parse_http_definition;
 use wamn_connection::oauth_token::{Fetched, Token};
-use wamn_connection_type::http_auth::OAuthParameters;
+use wamn_connection_type::http_auth::{JwtBearerParameters, OAuthParameters};
 
 use crate::transport::HttpTransport;
 
@@ -38,12 +40,15 @@ pub(crate) struct Response {
 }
 
 enum Grant {
+    Bearer(String),
     Credentials {
+        client: Client,
         scope: Option<String>,
         assertion: Option<String>,
     },
-    Refresh(RefreshToken),
+    Refresh(Client, RefreshToken),
     Code {
+        client: Client,
         code: AuthorizationCode,
         verifier: PkceCodeVerifier,
     },
@@ -52,7 +57,6 @@ enum Grant {
 pub(crate) struct Request<'a> {
     pub token_url: &'a str,
     pub token_authority: Option<&'a str>,
-    client: Client,
     grant: Grant,
 }
 
@@ -125,8 +129,9 @@ impl<'a> Request<'a> {
     ) -> Result<Self, ConnectionError> {
         let client = credential(parameters, material)?;
         let grant = match refresh {
-            Some(token) => Grant::Refresh(RefreshToken::new(token.to_owned())),
+            Some(token) => Grant::Refresh(client, RefreshToken::new(token.to_owned())),
             None => Grant::Credentials {
+                client,
                 scope: (!parameters.scopes.is_empty()).then(|| parameters.scopes.join(" ")),
                 assertion: None,
             },
@@ -134,7 +139,6 @@ impl<'a> Request<'a> {
         Ok(Self {
             token_url: &parameters.token_url,
             token_authority: parameters.token_authority.as_deref(),
-            client,
             grant,
         })
     }
@@ -147,13 +151,25 @@ impl<'a> Request<'a> {
         assertion: String,
     ) -> Result<Self, ConnectionError> {
         Ok(Self {
-            client: client(id.to_owned(), url.to_owned())?.set_auth_type(AuthType::RequestBody),
             token_url: url,
             token_authority: authority,
             grant: Grant::Credentials {
+                client: client(id.to_owned(), url.to_owned())?.set_auth_type(AuthType::RequestBody),
                 scope,
                 assertion: Some(assertion),
             },
+        })
+    }
+
+    pub(crate) fn bearer(
+        parameters: &'a JwtBearerParameters,
+        assertion: String,
+    ) -> Result<Self, ConnectionError> {
+        token_url(&parameters.issuer, parameters.token_url.clone())?;
+        Ok(Self {
+            token_url: &parameters.token_url,
+            token_authority: parameters.token_authority.as_deref(),
+            grant: Grant::Bearer(assertion),
         })
     }
 
@@ -168,12 +184,12 @@ impl<'a> Request<'a> {
         Ok(Self {
             token_url: &parameters.token_url,
             token_authority: parameters.token_authority.as_deref(),
-            client: client
-                .set_auth_type(AuthType::RequestBody)
-                .set_redirect_uri(
-                    RedirectUrl::new(redirect.to_owned()).map_err(|_| unavailable())?,
-                ),
             grant: Grant::Code {
+                client: client
+                    .set_auth_type(AuthType::RequestBody)
+                    .set_redirect_uri(
+                        RedirectUrl::new(redirect.to_owned()).map_err(|_| unavailable())?,
+                    ),
                 code: AuthorizationCode::new(code),
                 verifier: PkceCodeVerifier::new(verifier),
             },
@@ -186,8 +202,24 @@ impl<'a> Request<'a> {
         C::Future: Send,
     {
         let token = match &self.grant {
-            Grant::Credentials { scope, assertion } => {
-                let mut request = self.client.exchange_client_credentials();
+            Grant::Bearer(assertion) => {
+                let body = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+                    .append_pair("assertion", assertion)
+                    .finish();
+                let request = hyper::Request::post(self.token_url)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("accept", "application/json")
+                    .body(body.into_bytes())
+                    .map_err(|_| unavailable())?;
+                bearer_response(&send.call(request).await.map_err(|_| failed("transport"))?)
+            }
+            Grant::Credentials {
+                client,
+                scope,
+                assertion,
+            } => {
+                let mut request = client.exchange_client_credentials();
                 if let Some(scope) = scope {
                     request = request.add_extra_param("scope", scope);
                 }
@@ -199,44 +231,24 @@ impl<'a> Request<'a> {
                         )
                         .add_extra_param("client_assertion", assertion);
                 }
-                request.request_async(send).await
+                request.request_async(send).await.map_err(exchange_error)
             }
-            Grant::Refresh(token) => {
-                self.client
-                    .exchange_refresh_token(token)
-                    .request_async(send)
-                    .await
-            }
-            Grant::Code { code, verifier } => {
-                self.client
-                    .exchange_code(code.clone())
-                    .set_pkce_verifier(PkceCodeVerifier::new(verifier.secret().to_owned()))
-                    .request_async(send)
-                    .await
-            }
-        }
-        .map_err(|error| {
-            use oauth2::RequestTokenError;
-            match error {
-                RequestTokenError::ServerResponse(response) => {
-                    let oauth_error = match response.error() {
-                        BasicErrorResponseType::Extension(_) => "other",
-                        code => code.as_ref(),
-                    };
-                    tracing::warn!(oauth_error, "OAuth token request refused");
-                }
-                RequestTokenError::Request(_) => {
-                    tracing::warn!(category = "transport", "OAuth token exchange failed");
-                }
-                RequestTokenError::Parse(..) => {
-                    tracing::warn!(category = "parse", "OAuth token exchange failed");
-                }
-                RequestTokenError::Other(_) => {
-                    tracing::warn!(category = "other", "OAuth token exchange failed");
-                }
-            }
-            unavailable()
-        })?;
+            Grant::Refresh(client, token) => client
+                .exchange_refresh_token(token)
+                .request_async(send)
+                .await
+                .map_err(exchange_error),
+            Grant::Code {
+                client,
+                code,
+                verifier,
+            } => client
+                .exchange_code(code.clone())
+                .set_pkce_verifier(PkceCodeVerifier::new(verifier.secret().to_owned()))
+                .request_async(send)
+                .await
+                .map_err(exchange_error),
+        }?;
         let access = token.access_token().secret();
         if token.token_type() != &BasicTokenType::Bearer
             || access.is_empty()
@@ -244,8 +256,7 @@ impl<'a> Request<'a> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
         {
-            tracing::warn!(category = "invalid_token", "OAuth token exchange failed");
-            return Err(unavailable());
+            return Err(failed("invalid_token"));
         }
         Ok(Response {
             access_token: access.to_owned(),
@@ -253,6 +264,44 @@ impl<'a> Request<'a> {
             expires_in: token.expires_in().map(|duration| duration.as_secs()),
         })
     }
+}
+
+fn failed(category: &'static str) -> ConnectionError {
+    tracing::warn!(category, "OAuth token exchange failed");
+    unavailable()
+}
+
+fn refused(response: Option<&BasicErrorResponse>) -> ConnectionError {
+    let oauth_error = match response.map(BasicErrorResponse::error) {
+        None | Some(BasicErrorResponseType::Extension(_)) => "other",
+        Some(code) => code.as_ref(),
+    };
+    tracing::warn!(oauth_error, "OAuth token request refused");
+    unavailable()
+}
+
+fn exchange_error<E: std::error::Error + 'static>(
+    error: oauth2::RequestTokenError<E, BasicErrorResponse>,
+) -> ConnectionError {
+    use oauth2::RequestTokenError;
+    match error {
+        RequestTokenError::ServerResponse(response) => refused(Some(&response)),
+        RequestTokenError::Request(_) => failed("transport"),
+        RequestTokenError::Parse(..) => failed("parse"),
+        RequestTokenError::Other(_) => failed("other"),
+    }
+}
+
+fn bearer_response(response: &oauth2::HttpResponse) -> Result<BasicTokenResponse, ConnectionError> {
+    if response.status() != hyper::StatusCode::OK {
+        return Err(refused(
+            serde_json::from_slice(response.body()).ok().as_ref(),
+        ));
+    }
+    let mut token: BasicTokenResponse =
+        serde_json::from_slice(response.body()).map_err(|_| failed("parse"))?;
+    token.set_refresh_token(None);
+    Ok(token)
 }
 
 /// Build PKCE and the provider URL with the signed state.

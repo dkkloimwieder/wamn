@@ -128,3 +128,71 @@ fn malformed_pem_and_algorithm_mismatch_refuse_before_dispatch() {
         ));
     }
 }
+
+#[tokio::test]
+async fn bearer_grant_sends_only_the_signed_assertion_and_grant_type() {
+    let url = "https://example.invalid/token";
+    let now = 1_800_000_000;
+    let key = jsonwebtoken::DecodingKey::from_rsa_der(include_bytes!("fixtures/rsa-public.der"));
+    let mut validation = jsonwebtoken::Validation::new(Algorithm::RS256);
+    validation.set_issuer(&["service"]);
+    validation.set_audience(&[url]);
+    validation.validate_exp = false;
+    for with_options in [false, true] {
+        let mut auth =
+            json!({"issuer":"service","token_url":url,"algorithm":"RS256","key_id":"id"});
+        if with_options {
+            auth["subject"] = "user".into();
+            auth["scopes"] = json!(["read", "write"]);
+            auth["scope_separator"] = ",".into();
+        }
+        let parameters = JwtBearerParameters::deserialize(&auth).unwrap();
+        let request = bearer(&parameters, Some(&material("RS256")), now).unwrap();
+        let result = request
+            .exchange(&|request: oauth2::HttpRequest| {
+                assert_eq!(request.method(), hyper::Method::POST);
+                assert_eq!(request.uri(), url);
+                assert_eq!(
+                    request.headers()["content-type"],
+                    "application/x-www-form-urlencoded"
+                );
+                assert!(!request.headers().contains_key("authorization"));
+                let fields = url::form_urlencoded::parse(request.body());
+                assert_eq!(fields.count(), 2);
+                let form: HashMap<_, _> = fields.collect();
+                assert_eq!(
+                    form["grant_type"],
+                    "urn:ietf:params:oauth:grant-type:jwt-bearer"
+                );
+                let token =
+                    jsonwebtoken::decode::<Value>(form["assertion"].as_bytes(), &key, &validation)
+                        .unwrap();
+                assert_eq!(token.header.alg, Algorithm::RS256);
+                assert_eq!(token.header.kid.as_deref(), Some("id"));
+                let claims = token.claims;
+                assert_eq!(claims["iss"], "service");
+                assert_eq!(claims["aud"], url);
+                assert_eq!(claims["iat"], now);
+                assert_eq!(claims["exp"], now + 300);
+                assert_eq!(
+                    claims.get("scope"),
+                    with_options.then(|| json!("read,write")).as_ref()
+                );
+                assert_eq!(
+                    claims.get("sub"),
+                    with_options.then(|| json!("user")).as_ref()
+                );
+                std::future::ready(Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .status(400)
+                        .body(br#"{"error":"invalid_grant"}"#.to_vec())
+                        .unwrap(),
+                ))
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(ConnectionError::CredentialUnavailable)
+        ));
+    }
+}

@@ -4694,6 +4694,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
 dependencies = [
+ "serde",
  "zeroize",
 ]
 
@@ -6407,6 +6408,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken 11.1.0",
+ "rcgen",
  "rustix 1.1.6",
  "rustls",
  "secrecy",
@@ -6419,6 +6421,7 @@ dependencies = [
  "uuid",
  "wamn-build",
  "wamn-component-admission",
+ "wamn-connection-type",
  "wamn-digest",
  "wamn-env",
  "wamn-http-client",
@@ -6539,7 +6542,9 @@ name = "wamn-connection-type"
 version = "0.1.0"
 dependencies = [
  "http",
+ "rcgen",
  "schemars 0.8.22",
+ "secrecy",
  "serde",
  "serde_json",
  "url",
@@ -6971,10 +6976,14 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jsonwebtoken 11.1.0",
  "matchit",
  "mime",
+ "rcgen",
  "reqwest",
+ "serde",
  "serde_json",
+ "serde_urlencoded",
  "tokio",
  "url",
  "uuid",
@@ -7114,6 +7123,7 @@ dependencies = [
  "kube",
  "nkeys",
  "postgres-protocol",
+ "rcgen",
  "rustix 1.1.6",
  "rustls",
  "secrecy",
@@ -7131,6 +7141,7 @@ dependencies = [
  "wamn-authentication",
  "wamn-broker",
  "wamn-build-output",
+ "wamn-connection-type",
  "wamn-env",
  "wamn-event",
  "wamn-http-client",

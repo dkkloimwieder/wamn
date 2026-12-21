@@ -610,7 +610,7 @@ fn token_change(
         || (credential.is_some()
             && matches!(
                 auth,
-                "oauth2_client_credentials" | "oauth2_client_credentials_jwt"
+                "oauth2_client_credentials" | "oauth2_client_credentials_jwt" | "oauth2_jwt_bearer"
             ))
     {
         TokenChange::Delete

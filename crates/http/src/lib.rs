@@ -74,6 +74,13 @@ pub fn validate_credential(
                 jwt::validate_credential(&parameters.algorithm, value)
             })
         }
+        AuthType::OAuth(OAuth::JwtBearer(parameters)) => {
+            let parameters = parameters.map_err(|_| Parameters)?;
+            oauth::token_url(&parameters.issuer, parameters.token_url).map_err(|_| Parameters)?;
+            material.map_or(Ok(()), |value| {
+                jwt::validate_credential(&parameters.algorithm, value)
+            })
+        }
         auth => material.map_or(Ok(()), |value| {
             authentication::validate_credential(&auth, value)
         }),
@@ -301,6 +308,11 @@ fn oauth2_request<'a>(
             material,
             chrono::Utc::now().timestamp(),
         ),
+        OAuth::JwtBearer(parameters) => jwt::bearer(
+            parameters.as_ref().map_err(unavailable)?,
+            material,
+            chrono::Utc::now().timestamp(),
+        ),
         OAuth::ClientCredentials(parameters) | OAuth::AuthorizationCode(parameters) => {
             Oauth2Request::credentials(
                 parameters.as_ref().map_err(unavailable)?,
@@ -489,7 +501,7 @@ pub async fn health(
         };
         let auth = AuthType::parse(auth_type, parameters.get("auth")).ok()?;
         let headers = if let AuthType::OAuth(
-            auth @ (OAuth::ClientCredentials(_) | OAuth::ClientAssertion(_)),
+            auth @ (OAuth::ClientCredentials(_) | OAuth::ClientAssertion(_) | OAuth::JwtBearer(_)),
         ) = &auth
         {
             let token_request = oauth2_request(auth, credential, None).ok()?;
@@ -676,6 +688,12 @@ mod tests {
                 "oauth2_client_credentials_jwt",
                 json!({"client_id": "client", "token_url": "/token", "key_id": "test", "algorithm": "RS256"}),
                 json!({"client_id": "client", "token_url": "https://oauth.example/token", "key_id": "test", "algorithm": "RS256"}),
+                unsigned_jwt_material.as_str(),
+            ),
+            (
+                "oauth2_jwt_bearer",
+                json!({"issuer": "client", "token_url": "/token", "key_id": "test", "algorithm": "RS256"}),
+                json!({"issuer": "client", "token_url": "https://oauth.example/token", "key_id": "test", "algorithm": "RS256"}),
                 unsigned_jwt_material.as_str(),
             ),
         ] {

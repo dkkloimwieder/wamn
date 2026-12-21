@@ -10,6 +10,7 @@ name = "wamn"
 path = "src/bin/wamn.rs"
 
 [dependencies]
+wamn-connection-type.workspace = true
 wamn-routes.workspace = true
 wamn-package.workspace = true
 wamn-build.workspace = true
@@ -48,6 +49,7 @@ async-trait.workspace = true
 wash-runtime = { workspace = true, features = ["oci"] }
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 base64.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["tokio"] }

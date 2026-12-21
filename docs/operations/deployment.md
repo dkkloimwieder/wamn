@@ -1356,6 +1356,10 @@ Write the connection with its first credential:
 wamn connection write --file /private/connection.json --credential-file /private/credential.json
 ```
 
+For a Google service account, give `--google-key-file /private/google-key.json` in place of `--credential-file`.
+The CLI then fills the `oauth2_jwt_bearer` fields and the credential from the key file.
+The [HTTPS package](../../packages/integrations/https/README.md#oauth2-jwt-bearer-and-google) shows the request.
+
 For authentication types other than `oauth2_authorization_code`, test the connection after the first write.
 Copy the project, environment, name, and parameters into `/private/connection-test.json`.
 

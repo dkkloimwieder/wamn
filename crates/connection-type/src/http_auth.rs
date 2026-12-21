@@ -87,6 +87,9 @@ impl AuthType {
             "oauth2_client_credentials_jwt" => Self::OAuth(OAuth::ClientAssertion(
                 JwtParameters::deserialize(parameters),
             )),
+            "oauth2_jwt_bearer" => Self::OAuth(OAuth::JwtBearer(JwtBearerParameters::deserialize(
+                parameters,
+            ))),
             "oauth2_authorization_code" => Self::OAuth(OAuth::AuthorizationCode(
                 OAuthParameters::deserialize(parameters),
             )),
@@ -160,6 +163,7 @@ struct HmacParameters<'a> {
 #[derive(Debug)]
 pub enum OAuth {
     ClientCredentials(Result<OAuthParameters, serde_json::Error>),
+    JwtBearer(Result<JwtBearerParameters, serde_json::Error>),
     ClientAssertion(Result<JwtParameters, serde_json::Error>),
     AuthorizationCode(Result<OAuthParameters, serde_json::Error>),
 }
@@ -188,14 +192,31 @@ pub struct JwtParameters {
     pub scope_separator: ScopeSeparator,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JwtBearerParameters {
+    pub issuer: String,
+    pub token_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_authority: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub key_id: String,
+    pub algorithm: JwtAlgorithm,
+    #[serde(default)]
+    pub scope_separator: ScopeSeparator,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub enum JwtAlgorithm {
     PS256,
     ES256,
     RS256,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
 pub enum ScopeSeparator {
     #[default]
     #[serde(rename = " ")]

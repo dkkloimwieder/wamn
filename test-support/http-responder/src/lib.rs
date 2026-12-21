@@ -17,6 +17,8 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::Instant};
 use url::form_urlencoded;
@@ -54,9 +56,58 @@ fn matches_field(encoded: &str, expected: &str) -> bool {
     form_urlencoded::parse(encoded.as_bytes()).eq([(expected.into(), "".into())])
 }
 
+#[derive(Deserialize)]
+struct Grant {
+    grant_type: String,
+    assertion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    scope: String,
+}
+
+pub struct JwtBearer {
+    key: DecodingKey,
+    validation: Validation,
+    scope: String,
+}
+
+impl fmt::Debug for JwtBearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JwtBearer").finish_non_exhaustive()
+    }
+}
+
+impl JwtBearer {
+    pub fn rs256(
+        public_key: &str,
+        issuer: &str,
+        audience: &str,
+        scope: &str,
+    ) -> anyhow::Result<Self> {
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_required_spec_claims(&["iss", "aud", "exp"]);
+        validation.set_issuer(&[issuer]);
+        validation.set_audience(&[audience]);
+        validation.leeway = 0;
+        Ok(Self {
+            key: DecodingKey::from_rsa_pem(public_key.as_bytes())?,
+            validation,
+            scope: scope.into(),
+        })
+    }
+
+    fn accepts(&self, assertion: &str) -> bool {
+        decode::<Claims>(assertion, &self.key, &self.validation)
+            .is_ok_and(|data| data.claims.scope == self.scope)
+    }
+}
+
 #[derive(Default)]
 struct State {
     requests: usize,
+    assertions: HashSet<String>,
     issued: HashMap<String, Instant>,
 }
 
@@ -72,6 +123,10 @@ impl fmt::Debug for Tokens {
 impl Tokens {
     pub fn requests(&self) -> usize {
         self.0.lock().unwrap().requests
+    }
+
+    pub fn assertions(&self) -> HashSet<String> {
+        self.0.lock().unwrap().assertions.clone()
     }
 
     /// Includes expired tokens so callers can check the entire event history.
@@ -93,21 +148,42 @@ impl Tokens {
     async fn exchange(
         &self,
         client: Option<&Client>,
+        jwt: Option<&JwtBearer>,
         authorization: &str,
         body: Incoming,
     ) -> Response<Full<Bytes>> {
         self.0.lock().unwrap().requests += 1;
-        let grant = body.collect().await.is_ok_and(|body| {
-            form_urlencoded::parse(&body.to_bytes())
-                .filter(|(key, _)| key == "grant_type")
-                .map(|(_, value)| value)
-                .eq(["client_credentials"])
-        });
-        if !grant || !client.is_some_and(|client| client.matches(authorization)) {
-            return json_response(
-                StatusCode::UNAUTHORIZED,
-                &json!({"error": "invalid_client"}),
-            );
+        let grant = body
+            .collect()
+            .await
+            .ok()
+            .and_then(|body| serde_urlencoded::from_bytes::<Grant>(&body.to_bytes()).ok());
+        match grant {
+            Some(Grant {
+                grant_type,
+                assertion,
+            }) if grant_type == "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
+                let accepted = assertion.is_some_and(|assertion| {
+                    let valid = jwt.is_some_and(|jwt| jwt.accepts(&assertion));
+                    self.0.lock().unwrap().assertions.insert(assertion);
+                    valid
+                });
+                if !accepted {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error":"invalid_grant"}),
+                    );
+                }
+            }
+            Some(Grant { grant_type, .. })
+                if grant_type == "client_credentials"
+                    && client.is_some_and(|client| client.matches(authorization)) => {}
+            _ => {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({"error": "invalid_client"}),
+                );
+            }
         }
         let token = Uuid::new_v4().simple().to_string();
         let response = json_response(
@@ -126,6 +202,7 @@ pub async fn serve<W>(
     listener: TcpListener,
     token: String,
     client: Option<Client>,
+    jwt: Option<JwtBearer>,
     tokens: Tokens,
     log: W,
 ) -> io::Result<()>
@@ -151,7 +228,9 @@ where
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         let response = if parts.method == Method::POST && path == "/oauth/token" {
-            tokens.exchange(client.as_ref(), auth, body).await
+            tokens
+                .exchange(client.as_ref(), jwt.as_ref(), auth, body)
+                .await
         } else if auth == authorization || (number.is_some() && tokens.accepts(auth)) {
             answer(&parts, number, body).await
         } else {

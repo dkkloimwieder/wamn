@@ -6,7 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 wamn-http-responder = { path = "../../test-support/http-responder" }
+wamn-connection-type.workspace = true
 wamn-log-event.workspace = true
 wamn-storage.workspace = true
 tracing.workspace = true

@@ -173,6 +173,7 @@ The host reads both objects and applies the selected scheme.
 | `hmac` | `{"secret":"…"}` | `{"algorithm":"sha256","header":"x-signature"}` |
 | `oauth2_client_credentials` | `{"client_secret":"…"}` | `{"client_id":"…","token_url":"…","scopes":["…"]}` |
 | `oauth2_client_credentials_jwt` | `{"private_key":"PEM"}` | `{"client_id":"…","token_url":"…","scopes":["…"],"key_id":"…","algorithm":"PS256","scope_separator":","}` |
+| `oauth2_jwt_bearer` | `{"private_key":"PEM"}` | `{"issuer":"…","token_url":"…","scopes":["…"],"subject":"…","key_id":"…","algorithm":"RS256"}` |
 | `aws_sigv4` | `{"access_key_id":"…","secret_access_key":"…"}` | `{"region":"…","service":"…"}` |
 | `custom` | An object defined by the integration implementation | `{}` |
 | `none` | No credential | `{}` |
@@ -211,6 +212,15 @@ The token form carries `grant_type=client_credentials`, the RFC 7523 `client_ass
 Malformed keys or keys that do not match the algorithm return `credential-unavailable` before dispatch.
 Connection health uses the same assertion request and token response rules.
 Both client credentials types share an encrypted token row with the JSON context `["oauth-token", connection id]`.
+
+The `oauth2_jwt_bearer` type uses a signed JWT as the authorization grant itself (RFC 7523 section 2.1).
+It takes the same credential, `key_id`, `algorithm`, `scopes` and `scope_separator` as `oauth2_client_credentials_jwt`.
+The JWT claims carry `iss` from `issuer` and `sub` from the optional `subject`. The other claims are the same.
+The token form carries only `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` and `assertion`.
+It has no client id, no client secret and no `Authorization` header. Scopes go only in the `scope` claim.
+The answer has no refresh token. When a token is due, the host signs a new assertion.
+This type uses the same token row, token authority rules and connection health as the client credentials types.
+`wamn connection write --google-key-file` fills this type from a Google service account key file.
 The [execution contract](execution.md#connection-memory) describes the locked refresh path.
 
 The host injects `Authorization: Bearer` into the API request.

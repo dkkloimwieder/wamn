@@ -92,6 +92,41 @@ The host sends the client id and secret with HTTP Basic authentication to `token
 The host keeps the access token. When 60 seconds or less remain, it gets a new one.
 If the provider refuses the client, the call returns `retry`.
 
+### OAuth2 JWT bearer and Google
+
+Some providers, Google among them, take a signed JWT as the grant.
+Use `auth_type` `oauth2_jwt_bearer`. The credential is `{"private_key":"<PEM>"}`.
+`parameters.auth` holds `issuer`, `token_url`, `key_id`, `algorithm` (`RS256`, `PS256` or `ES256`), `scopes` and an optional `subject`.
+If `token_url` is on another origin than the API, set `token_authority` to its exact `host:port`.
+The host signs a new JWT when 60 seconds or less remain on the access token.
+If the provider refuses the JWT, the call returns `retry`.
+
+For Google, give the service account key file to `wamn connection write`.
+The CLI sets `auth_type`, `issuer`, `token_url`, `token_authority`, `key_id`, `algorithm` and the credential from the file.
+Do not set these fields in the request file, and do not give `--credential-file`.
+Put the scopes in the request file.
+
+```json
+{
+  "project":"example","env":"dev","name":"sheets",
+  "integration_type":"http",
+  "parameters":{
+    "primary-authority":"https://sheets.googleapis.com",
+    "tls-verification":"verify-authority",
+    "auth":{"scopes":["https://www.googleapis.com/auth/spreadsheets"]}
+  },
+  "log_level":"info","log_payload":false
+}
+```
+
+```sh
+chmod 600 /private/google-key.json
+wamn connection write --file sheets.json --google-key-file /private/google-key.json
+```
+
+To replace the key, run the same command with the new key file.
+`set-credential` does not take `--google-key-file`.
+
 ## Read connection events
 
 With `log.read` permission, run `wamn logs read`. It calls `log.read` on the control host and prints one JSON object for each event.

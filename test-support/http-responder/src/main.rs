@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         token,
         None,
+        None,
         wamn_http_responder::Tokens::default(),
         io::stdout(),
     )

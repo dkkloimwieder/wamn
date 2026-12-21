@@ -173,14 +173,11 @@ impl HttpTransport {
         if request.body().len() > MAX_BODY_BYTES {
             return Err(input("HTTP request body limit exceeded"));
         }
-        let host = decision
-            .host_header
-            .parse()
-            .map_err(|error| input("Invalid HTTP host header").with_source(error))?;
-        request.headers_mut().insert(header::HOST, host);
         let length = header::HeaderValue::from(request.body().len());
         request.headers_mut().insert(header::CONTENT_LENGTH, length);
-        header_budget(request.headers(), (0, 0), Phase::BeforeDispatch)?;
+        // Reserve space for Host. Hyper adds it from the checked URI only for HTTP/1.
+        let host_budget = (1, "Host: \r\n".len() + decision.host_header.len());
+        header_budget(request.headers(), host_budget, Phase::BeforeDispatch)?;
         let life = Arc::new(ClientLife {
             execution: self.invocation.as_ref().map(Arc::clone),
         });

@@ -328,6 +328,23 @@ The teardown keeps these project resources. Set them up once.
 - The private Cloud DNS zones `wamn-kms` and `wamn-registry` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
+- The Google Sheets API `sheets.googleapis.com` and the Google service account `wamn-sheets-test` with no IAM role.
+  The `google_sheets` journey also uses a spreadsheet in the owner's Drive.
+
+### Google journey account
+
+The owner does these steps. The `wamn-agent` account lacks the permissions `serviceusage.services.enable`, `iam.serviceAccountKeys.list` and `iam.serviceAccounts.delete`.
+A service account cannot create a spreadsheet in its own Drive. [Google explains why](https://developers.google.com/workspace/drive/api/guides/handle-errors). Service accounts have no Drive storage and cannot own files.
+
+1. Enable the Sheets API with `gcloud services enable sheets.googleapis.com --project wamn-dev`.
+2. Create one key for `wamn-sheets-test@wamn-dev.iam.gserviceaccount.com` into a private directory outside the repository.
+3. Set `WAMN_GOOGLE_KEY_FILE` to the full path of the key file.
+4. Create one spreadsheet in your own Drive. Share it with `wamn-sheets-test@wamn-dev.iam.gserviceaccount.com` as Editor.
+5. Set `WAMN_GOOGLE_SHEET_ID` to the spreadsheet ID. Do not commit the ID.
+
+Each run overwrites `A1:B2`. Keep the account, key and spreadsheet for later runs.
+
+The agent reads the key file only through `WAMN_GOOGLE_KEY_FILE`. It does not copy, print, change or delete the file.
 
 Run the following project setup commands as the owner. Pass `--project wamn-dev` to select the project.
 

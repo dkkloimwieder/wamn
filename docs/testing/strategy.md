@@ -188,7 +188,8 @@ Every report names the tests that ran and the head that they ran on.
 - The complete journey run happens at a milestone that the owner names, for example before a GKE run or a release. It does not happen for each branch.
 - If a journey is red on an open bead, leave it out until the bead is fixed. The report names the journey and the bead.
 - The journey `https_integration` needs a tunnel and a private file. Leave it out of every kind run, also the complete journey run, unless a block names it.
-  It has two phases on one app. The first phase calls through an `api_key` connection with a bearer token. The second phase binds `upstream` to an `oauth2_client_credentials` connection, deploys the app again and calls through it. The responder in the test process issues the access tokens and counts the token requests.
+  It has three phases on one app. The first phase calls through an `api_key` connection with a bearer token. The second phase binds `upstream` to an `oauth2_client_credentials` connection, deploys the app again and calls through it. The third phase does the same with an `oauth2_jwt_bearer` connection and a key pair made in the test process. The responder in the test process checks the assertions, issues the access tokens and counts the token requests.
+- The owner [creates and shares a spreadsheet](../operations/gcp.md#google-journey-account) for `google_sheets`. The journey reads the key file path from `WAMN_GOOGLE_KEY_FILE` and the spreadsheet ID from `WAMN_GOOGLE_SHEET_ID`. It calls the Google Sheets API through an `oauth2_jwt_bearer` connection. Leave it out of every kind run, also the complete journey run, unless a block names it.
 - If a journey fails, retry it once. Then report it.
 
 ## Diagnose and decide

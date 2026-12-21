@@ -11,7 +11,11 @@ wamn-registry.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+secrecy = { workspace = true, features = ["serde"] }
 url.workspace = true
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 
 [lints]
 workspace = true

@@ -31,6 +31,7 @@ async fn fixed_answers_and_access_log() -> anyhow::Result<()> {
         listener,
         token.clone(),
         None,
+        None,
         wamn_http_responder::Tokens::default(),
         Log(Arc::clone(&log)),
     ));
@@ -133,6 +134,7 @@ async fn client_credentials_and_expiry() -> anyhow::Result<()> {
         listener,
         fixed.to_string(),
         Some(credentials),
+        None,
         tokens.clone(),
         Log(Arc::clone(&log)),
     ));
@@ -200,5 +202,85 @@ GET /part/1 401
 GET /part/1 200
 "
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn jwt_bearer() -> anyhow::Result<()> {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, get_current_timestamp};
+    use rcgen::{KeyPair, PKCS_RSA_SHA256};
+    use wamn_http_responder::{JwtBearer, Tokens};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let audience = format!("{base}/oauth/token");
+    let pair = KeyPair::generate_for(&PKCS_RSA_SHA256)?;
+    let jwt = JwtBearer::rs256(&pair.public_key_pem(), "issuer", &audience, "part")?;
+    let tokens = Tokens::default();
+    let server = tokio::spawn(wamn_http_responder::serve(
+        listener,
+        Uuid::new_v4().to_string(),
+        None,
+        Some(jwt),
+        tokens.clone(),
+        io::sink(),
+    ));
+    let http = Client::builder().pool_idle_timeout(None).build()?;
+    let post = |assertion: Option<&str>| {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer");
+        if let Some(assertion) = assertion {
+            form.append_pair("assertion", assertion);
+        }
+        http.post(&audience)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form.finish())
+            .send()
+    };
+    let key = EncodingKey::from_rsa_pem(pair.serialize_pem().as_bytes())?;
+    let other = KeyPair::generate_for(&PKCS_RSA_SHA256)?;
+    let wrong = EncodingKey::from_rsa_pem(other.serialize_pem().as_bytes())?;
+    let now = get_current_timestamp();
+    let exp = now + 300;
+    let sign = |key: &EncodingKey, iss: &str, aud: &str, exp: u64, scope: &str| {
+        encode(
+            &Header::new(Algorithm::RS256),
+            &json!({"iss":iss,"aud":aud,"exp":exp,"scope":scope}),
+            key,
+        )
+    };
+    for assertion in [
+        Some(sign(&wrong, "issuer", &audience, exp, "part")?),
+        Some(sign(&key, "other", &audience, exp, "part")?),
+        Some(sign(&key, "issuer", "other", exp, "part")?),
+        Some(sign(&key, "issuer", &audience, now - 1, "part")?),
+        Some(sign(&key, "issuer", &audience, exp, "other")?),
+        None,
+    ] {
+        let before = tokens.requests();
+        let response = post(assertion.as_deref()).await?;
+        assert_eq!(response.status(), 400);
+        let value: Value = serde_json::from_slice(&response.bytes().await?)?;
+        anyhow::ensure!(
+            value == json!({"error":"invalid_grant"}),
+            "unexpected OAuth response"
+        );
+        assert_eq!(tokens.requests(), before + 1);
+        if let Some(assertion) = assertion {
+            assert!(tokens.assertions().contains(&assertion));
+        }
+    }
+    let assertion = sign(&key, "issuer", &audience, exp, "part")?;
+    let response = post(Some(&assertion)).await?;
+    assert_eq!(response.status(), 200);
+    assert!(tokens.assertions().contains(&assertion));
+    let value: Value = serde_json::from_slice(&response.bytes().await?)?;
+    let response = http
+        .get(format!("{base}/part/1"))
+        .bearer_auth(value["access_token"].as_str().unwrap())
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    server.abort();
     Ok(())
 }
