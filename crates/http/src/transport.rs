@@ -7,6 +7,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -124,9 +125,11 @@ impl HttpTransport {
     }
 
     pub(crate) fn deadline(&self) -> Instant {
+        // The guest needs time to receive the timeout before the invocation ends.
+        const INVOCATION_MARGIN: Duration = Duration::from_secs(1);
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         self.invocation.as_ref().map_or(deadline, |execution| {
-            deadline.min(Instant::from_std(execution.deadline()))
+            deadline.min(Instant::from_std(execution.deadline()) - INVOCATION_MARGIN)
         })
     }
 
@@ -623,5 +626,20 @@ impl Connection for SocketIo {
         } else {
             connected
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_deadline_precedes_invocation_by_one_second() {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut transport = HttpTransport::new().unwrap();
+        transport.invocation = Some(Arc::new(
+            wamn_engine::invocation_scope::InvocationExecution::new(end),
+        ));
+        assert_eq!(transport.deadline(), end - Duration::from_secs(1));
     }
 }

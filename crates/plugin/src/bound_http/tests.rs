@@ -575,7 +575,7 @@ async fn invocation_cancellation_keeps_the_transport_result_before_and_after_the
 }
 
 #[tokio::test(start_paused = true)]
-async fn invocation_deadline_reports_timeout_and_cancellation() {
+async fn transport_times_out_before_invocation_cancellation() {
     use tokio::time::{Duration, Instant};
 
     // Keep the listener open without answering the request.
@@ -595,7 +595,7 @@ async fn invocation_deadline_reports_timeout_and_cancellation() {
         }),
     );
     let (_subscriber, lines) = capture();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let result = run_call(
         wamn_http::transport::HttpTransport::new().unwrap(),
         answer,
@@ -605,7 +605,27 @@ async fn invocation_deadline_reports_timeout_and_cancellation() {
     assert!(matches!(result, Err(ConnectionError::Timeout)));
     let data = fields(&lines.try_recv().unwrap());
     assert_eq!(data["outcome"], "timeout");
-    assert_eq!(data["cancelled"], true);
+    assert!(data.get("cancelled").is_none());
+    assert!((deadline - Duration::from_secs(1)..deadline).contains(&Instant::now()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_invocation_times_out_before_dispatch() {
+    use tokio::time::{Duration, Instant};
+
+    let (_subscriber, lines) = capture();
+    let start = Instant::now();
+    let result = run_call(
+        wamn_http::transport::HttpTransport::new().unwrap(),
+        answer(Severity::Error, false),
+        Arc::new(InvocationExecution::new(start + Duration::from_millis(500))),
+    )
+    .await;
+    assert!(matches!(result, Err(ConnectionError::Timeout)));
+    assert_eq!(Instant::now(), start);
+    let data = fields(&lines.try_recv().unwrap());
+    assert_eq!(data["outcome"], "timeout");
+    assert!(data.get("effect").is_none());
 }
 
 #[tokio::test]

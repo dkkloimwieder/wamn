@@ -104,6 +104,9 @@ impl HttpTransport {
         attempt: Attempt<'_>,
         observed: &mut Observation,
     ) -> Result<(Response, Option<String>), ConnectionError> {
+        if self.deadline() <= tokio::time::Instant::now() {
+            return Err(ConnectionError::Timeout);
+        }
         let Attempt {
             answer,
             material,
