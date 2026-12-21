@@ -233,11 +233,25 @@ pub(super) async fn run(root: &Path) -> Result<()> {
         "missing WAMN_WORKFLOW_SERVICE_COMPONENT at {}",
         workflow.display()
     );
+    let broker = wamn_build::build_guest(
+        root,
+        &root.join("packages/Cargo.toml"),
+        "broker-request",
+        GuestTarget::WasiP3,
+    )
+    .await
+    .context("build broker request component")?;
+    ensure!(
+        broker.is_file(),
+        "missing WAMN_BROKER_REQUEST_COMPONENT at {}",
+        broker.display()
+    );
     let previous_inventory = previous_inventory_source(root, timestamp)
         .await
         .context("prepare the previous inventory source")?;
     let exports = [
         ("WAMN_WORKFLOW_SERVICE_COMPONENT", workflow),
+        ("WAMN_BROKER_REQUEST_COMPONENT", broker),
         ("WAMN_ROLLBACK_FIXTURE_SOURCE", fixture),
         ("WAMN_ROLLBACK_FIXTURE_NEXT_SOURCE", healthy_rollout),
         ("WAMN_ROLLBACK_FIXTURE_FAILED_SOURCE", failed_rollout),

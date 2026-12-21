@@ -18,6 +18,7 @@ members = [
     "fixtures/platform_fixture_overlay/component",
     "guests/ingress",
     "guests/workflow-service",
+    "guests/broker-request",
     "guests/blob-put",
     "guests/jsonata-expression",
     "crates/guest",
