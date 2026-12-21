@@ -59,13 +59,26 @@ async fn https_integration() -> Result<()> {
         .context("bind HTTPS responder")?;
     let requests = Requests::default();
     let log = Requests(Arc::clone(&requests.0));
-    tokio::select! {
+    let mut failures = Vec::new();
+    let result = tokio::select! {
         result = wamn_http_responder::serve(listener, config.token.clone(), log) => result.context("serve HTTPS responder"),
-        result = exercise(&config, &requests) => result,
+        result = exercise(&config, &requests, &mut failures) => result,
+    };
+    if failures.is_empty() {
+        return result;
+    }
+    let report = failures.join("\n");
+    match result {
+        Ok(()) => anyhow::bail!(report),
+        Err(error) => Err(error.context(report)),
     }
 }
 
-async fn exercise(config: &Responder, requests: &Requests) -> Result<()> {
+async fn exercise(
+    config: &Responder,
+    requests: &Requests,
+    failures: &mut Vec<String>,
+) -> Result<()> {
     use Outcome::{Disabled, Inactive, Quiet, Success, Timeout, Upstream};
     let env = Org::create().await?.apply(APP).await?;
     let org = &env.org;
@@ -133,7 +146,13 @@ async fn exercise(config: &Responder, requests: &Requests) -> Result<()> {
     // Each logged call has a distinct method and path, including credential changes.
     let mut call = async |method: &'static str, part: &'static str, outcome: Outcome| {
         let path = format!("/part/{part}");
-        let answer = send(&routes, method, &path, false).await?;
+        let answer = match send(&routes, method, &path, false).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                failures.push(format!("failed call {method} {path}: {error}"));
+                return anyhow::Ok(());
+            }
+        };
         let error = &answer["error"];
         let ok = match outcome {
             Outcome::Success | Outcome::Disabled | Outcome::Quiet => {
@@ -147,13 +166,12 @@ async fn exercise(config: &Responder, requests: &Requests) -> Result<()> {
             Outcome::Inactive => error["code"] == "internal_error",
         };
         // The message carries no header and no body.
-        ensure!(
-            ok,
-            "unexpected result for {method} {path}: status {} error {} detail {}",
-            answer["value"]["status"],
-            error["code"],
-            error["detail"]
-        );
+        if !ok {
+            failures.push(format!(
+                "unexpected result for {method} {path}: status {} error {} detail {}",
+                answer["value"]["status"], error["code"], error["detail"]
+            ));
+        }
         if !matches!(outcome, Outcome::Quiet) {
             expected.push((method, part, outcome));
         }
