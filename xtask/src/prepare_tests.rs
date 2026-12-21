@@ -76,6 +76,9 @@ pub(super) async fn run(root: &Path) -> Result<()> {
             .with_context(|| format!("build application {}", source.package().id))?;
         let id = result.package.id;
         let output = package_output(&output_root, &id);
+        if id.as_str() == "https" {
+            crate::https_values::https_values(&output)?;
+        }
         eprintln!("Prepared {} at {}", id, output.display());
         built.insert(id);
     }
