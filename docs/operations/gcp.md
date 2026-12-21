@@ -333,7 +333,7 @@ The teardown keeps these project resources. Set them up once.
 
 ### Google journey account
 
-The owner does these steps. The `wamn-agent` account lacks the permissions `serviceusage.services.enable`, `iam.serviceAccountKeys.create`, `iam.serviceAccountKeys.list` and `iam.serviceAccounts.delete`.
+The owner does these steps. The `wamn-agent` account lacks the permissions `serviceusage.services.enable`, `iam.serviceAccountKeys.list` and `iam.serviceAccounts.delete`.
 The agent created `wamn-sheets-test` on 2026-12-21. Keep the account and its key for later Google journeys.
 
 1. Enable the Sheets API with `gcloud services enable sheets.googleapis.com --project wamn-dev`.
