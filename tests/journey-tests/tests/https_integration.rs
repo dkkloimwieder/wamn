@@ -214,7 +214,8 @@ async fn exercise(
             Ok(answer) => answer,
             Err(error) => {
                 if oauth {
-                    failures.push(format!("failed call {method} {path}"));
+                    let class = error_class(&error);
+                    failures.push(format!("failed call {method} {path}: {class}"));
                     expected.push((method, part, outcome));
                 } else {
                     failures.push(format!("failed call {method} {path}: {error}"));
@@ -240,7 +241,10 @@ async fn exercise(
         };
         // The message carries no header and no body.
         if !ok && oauth {
-            failures.push(format!("unexpected result for {method} {path}"));
+            failures.push(format!(
+                "unexpected result for {method} {path}: status {} error {}",
+                answer["value"]["status"], error["code"]
+            ));
         } else if !ok {
             failures.push(format!(
                 "unexpected result for {method} {path}: status {} error {} detail {}",
@@ -351,6 +355,16 @@ fn part_body(method: &str, part: &str) -> Value {
 
 fn put_body() -> Value {
     json!({"name":"x"})
+}
+
+/// The type of a failed `request.send` call, without the request or response text.
+fn error_class(error: &anyhow::Error) -> String {
+    // serde_json can quote part of the answer in its message.
+    if error.downcast_ref::<serde_json::Error>().is_some() {
+        return "invalid JSON answer".into();
+    }
+    // HttpError names only its failure type, and `send` names only the HTTP status.
+    error.to_string()
 }
 
 async fn send(routes: &Routes, method: &str, path: &str, denied: bool) -> Result<Value> {
