@@ -13,17 +13,23 @@ use kube::Api;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     io,
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    time::{Instant, sleep, sleep_until, timeout},
+};
 use uuid::Uuid;
+use wamn_http_responder::{Client, Tokens};
 use wamn_platform_install::install::LOGS;
 
 const APP: &str = "https";
+const OAUTH: &str = "parts-oauth";
 const CONNECTION: &str = "parts";
 
 #[derive(Deserialize)]
@@ -60,9 +66,18 @@ async fn https_integration() -> Result<()> {
     let requests = Requests::default();
     let log = Requests(Arc::clone(&requests.0));
     let mut failures = Vec::new();
+    let client = Client {
+        id: Uuid::new_v4().to_string(),
+        secret: Uuid::new_v4().to_string(),
+    };
+    let responder = Client {
+        id: client.id.clone(),
+        secret: client.secret.clone(),
+    };
+    let tokens = Tokens::default();
     let result = tokio::select! {
-        result = wamn_http_responder::serve(listener, config.token.clone(), None, wamn_http_responder::Tokens::default(), log) => result.context("serve HTTPS responder"),
-        result = exercise(&config, &requests, &mut failures) => result,
+        result = wamn_http_responder::serve(listener, config.token.clone(), Some(responder), tokens.clone(), log) => result.context("serve HTTPS responder"),
+        result = exercise(&config, &requests, &client, &tokens, &mut failures) => result,
     };
     if failures.is_empty() {
         return result;
@@ -77,6 +92,8 @@ async fn https_integration() -> Result<()> {
 async fn exercise(
     config: &Responder,
     requests: &Requests,
+    client: &Client,
+    tokens: &Tokens,
     failures: &mut Vec<String>,
 ) -> Result<()> {
     use Outcome::{Disabled, Inactive, Quiet, Success, Timeout, Upstream};
@@ -89,21 +106,37 @@ async fn exercise(
         json!({"project":env.triple.project,"principal_id":admin}),
     )
     .await?;
-    let change = async |operation: &str,
+    let change = async |name: &str,
+                        operation: &str,
                         credential: Option<&str>,
                         logging: Option<(&str, bool)>| {
-        let mut input =
-            json!({"project":env.triple.project,"env":env.triple.env,"name":CONNECTION});
+        let mut input = json!({"project":env.triple.project,"env":env.triple.env,"name":name});
         if let Some(token) = credential {
-            input["credential"] = json!({"key":format!("Bearer {token}")}).to_string().into();
+            let material = if name == OAUTH {
+                json!({"client_secret":token})
+            } else {
+                json!({"key":format!("Bearer {token}")})
+            };
+            input["credential"] = material.to_string().into();
         }
         if let Some((level, payload)) = logging {
             input["integration_type"] = "http".into();
-            input["auth_type"] = "api_key".into();
+            let (auth_type, auth) = if name == OAUTH {
+                (
+                    "oauth2_client_credentials",
+                    json!({
+                        "client_id":client.id, "token_url":format!("https://{}/oauth/token",config.host),
+                        "scopes":["part"]
+                    }),
+                )
+            } else {
+                ("api_key", json!({"in":"header","name":"authorization"}))
+            };
+            input["auth_type"] = auth_type.into();
             input["parameters"] = json!({
                 "primary-authority":format!("https://{}",config.host),
                 "tls-verification":"verify-authority",
-                "auth":{"in":"header","name":"authorization"}
+                "auth":auth
             });
             input["log_level"] = level.into();
             input["log_payload"] = payload.into();
@@ -119,7 +152,7 @@ async fn exercise(
         anyhow::Ok(())
     };
     let right = Some(config.token.as_str());
-    change("connection.write", right, Some(("info", true))).await?;
+    change(CONNECTION, "connection.write", right, Some(("info", true))).await?;
     host::reapply(&env, |file| {
         file["connections"] = json!({(CONNECTION):{"version":1}});
         file["projects"][0]["apps"][APP]["connections"] = json!({"upstream":CONNECTION});
@@ -143,13 +176,49 @@ async fn exercise(
     let wrong = Uuid::new_v4().to_string();
     let start = Timestamp::now() - Duration::from_secs(1);
     let mut expected = Vec::new();
+    let mut retry_code = None;
     // Each logged call has a distinct method and path, including credential changes.
     let mut call = async |method: &'static str, part: &'static str, outcome: Outcome| {
         let path = format!("/part/{part}");
-        let answer = match send(&routes, method, &path, false).await {
+        let send_part = || send(&routes, method, &path, false);
+        let result = if part == "21" {
+            timeout(Duration::from_secs(180), async {
+                loop {
+                    let result = send_part().await;
+                    if tokens.requests() > 0 {
+                        break result;
+                    }
+                    sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .context("second connection not bound")?
+        } else {
+            send_part().await
+        };
+        let count = match part {
+            "21" | "22" => Some(1),
+            "23" => Some(2),
+            _ => None,
+        };
+        if let Some(count) = count {
+            let actual = tokens.requests();
+            if actual != count {
+                failures.push(format!(
+                    "{path} expected {count} token requests, got {actual}"
+                ));
+            }
+        }
+        let oauth = tokens.requests() > 0;
+        let answer = match result {
             Ok(answer) => answer,
             Err(error) => {
-                failures.push(format!("failed call {method} {path}: {error}"));
+                if oauth {
+                    failures.push(format!("failed call {method} {path}"));
+                    expected.push((method, part, outcome));
+                } else {
+                    failures.push(format!("failed call {method} {path}: {error}"));
+                }
                 return anyhow::Ok(());
             }
         };
@@ -163,10 +232,16 @@ async fn exercise(
                 error["code"] == "upstream_error" && error["detail"]["observed"] == status
             }
             Outcome::Timeout => error["code"] == "timeout",
+            Outcome::Retry => {
+                retry_code = error["code"].as_str().map(str::to_owned);
+                error["code"] == "retry"
+            }
             Outcome::Inactive => error["code"] == "internal_error",
         };
         // The message carries no header and no body.
-        if !ok {
+        if !ok && oauth {
+            failures.push(format!("unexpected result for {method} {path}"));
+        } else if !ok {
             failures.push(format!(
                 "unexpected result for {method} {path}: status {} error {} detail {}",
                 answer["value"]["status"], error["code"], error["detail"]
@@ -179,16 +254,16 @@ async fn exercise(
     };
     call("GET", "7", Success).await?;
     call("PUT", "7", Success).await?;
-    change("connection.set_credential", Some(&wrong), None).await?;
+    change(CONNECTION, "connection.set_credential", Some(&wrong), None).await?;
     call("GET", "8", Upstream("401")).await?;
-    change("connection.set_credential", right, None).await?;
+    change(CONNECTION, "connection.set_credential", right, None).await?;
     call("GET", "9", Success).await?;
     call("GET", "missing", Upstream("404")).await?;
     call("GET", "fail", Upstream("500")).await?;
     call("GET", "slow", Timeout).await?;
-    change("connection.deactivate", None, None).await?;
+    change(CONNECTION, "connection.deactivate", None, None).await?;
     call("GET", "10", Inactive).await?;
-    change("connection.activate", right, None).await?;
+    change(CONNECTION, "connection.activate", right, None).await?;
     call("GET", "11", Success).await?;
     let before = requests.0.lock().unwrap().len();
     ensure!(before > 0, "empty responder log");
@@ -197,16 +272,65 @@ async fn exercise(
         requests.0.lock().unwrap().len() == before,
         "refused request reached responder"
     );
-    change("connection.write", None, Some(("info", false))).await?;
+    change(CONNECTION, "connection.write", None, Some(("info", false))).await?;
     call("PUT", "12", Disabled).await?;
-    change("connection.write", None, Some(("warn", false))).await?;
+    change(CONNECTION, "connection.write", None, Some(("warn", false))).await?;
     call("GET", "13", Quiet).await?;
+    let oauth_start = Timestamp::now();
+    let secret = Some(client.secret.as_str());
+    let bad_secret = Uuid::new_v4().to_string();
+    change(OAUTH, "connection.write", secret, Some(("info", true))).await?;
+    host::reapply(&env, |file| {
+        file["connections"][OAUTH] = json!({"version":1});
+        file["projects"][0]["apps"][APP]["connections"]["upstream"] = OAUTH.into();
+    })
+    .await?;
+    if let Err(error) = call("GET", "21", Success).await {
+        failures.push(error.to_string());
+    } else {
+        let refresh = Instant::now() + Duration::from_secs(12);
+        call("GET", "22", Success).await?;
+        sleep_until(refresh).await;
+        call("GET", "23", Success).await?;
+        let refresh = Instant::now() + Duration::from_secs(12);
+        change(OAUTH, "connection.set_credential", Some(&bad_secret), None).await?;
+        sleep_until(refresh).await;
+        call("GET", "24", Outcome::Retry).await?;
+        change(OAUTH, "connection.set_credential", secret, None).await?;
+        call("GET", "25", Success).await?;
+        change(OAUTH, "connection.deactivate", None, None).await?;
+        call("GET", "26", Inactive).await?;
+        change(OAUTH, "connection.activate", secret, None).await?;
+        call("GET", "27", Success).await?;
+    }
     let end = Timestamp::now() + Duration::from_secs(1);
     let rows = archived(&env, &session, start, end).await?;
-    check_events(rows, expected, [&config.token, &wrong])
+    let issued = tokens.issued();
+    let secrets = [&config.token, &wrong, &client.secret, &bad_secret];
+    for row in &rows {
+        let serialized = row.to_string();
+        ensure!(
+            issued
+                .iter()
+                .chain(secrets)
+                .all(|secret| !serialized.contains(secret)),
+            "credential in event"
+        );
+    }
+    let code = retry_code.as_deref().unwrap_or("missing");
+    ensure!(
+        issued
+            .iter()
+            .chain(secrets)
+            .all(|secret| !code.contains(secret)),
+        "credential in error code"
+    );
+    println!("case d error code {code}");
+    check_events(rows, expected, oauth_start, failures)
 }
 
 enum Outcome {
+    Retry,
     Success,
     Upstream(&'static str),
     Timeout,
@@ -282,7 +406,7 @@ async fn archived(
         .and_then(|s| s.strip_suffix('s'))
         .context("upload timeout in seconds")?
         .parse::<u64>()?;
-    // Allow the full archive interval for the last, suppressed call.
+    // Allow the full archive interval for the last call.
     tokio::time::sleep(Duration::from_secs(upload) * 5).await;
     let response = host::control_response_as(
         &env.org,
@@ -313,76 +437,126 @@ async fn archived(
 fn check_events(
     rows: Vec<Value>,
     mut expected: Vec<(&str, &str, Outcome)>,
-    tokens: [&str; 2],
+    oauth_start: Timestamp,
+    failures: &mut Vec<String>,
 ) -> Result<()> {
+    let mut report = BTreeSet::new();
+    let mut retry_severity = None;
     for row in rows {
-        let serialized = row.to_string();
-        ensure!(
-            tokens.iter().all(|token| !serialized.contains(token)),
-            "credential in event"
-        );
-        if row["message"] != "connection call" {
+        let connection = row["message"] == "connection call";
+        if !connection
+            && row["time"]
+                .as_str()
+                .context("event time")?
+                .parse::<Timestamp>()?
+                < oauth_start
+        {
             continue;
         }
-        let fields: Value =
-            serde_json::from_str(row["fields_json"].as_str().context("event fields")?)?;
-        let target = fields["target"].as_str().context("missing target")?;
-        let index = expected
-            .iter()
-            .position(|(method, part, _)| {
-                fields["method"] == *method && target.ends_with(&format!("/part/{part}"))
-            })
-            .context("unexpected or duplicate connection call")?;
-        let (method, part, outcome) = expected.swap_remove(index);
-        let level = match outcome {
-            Outcome::Upstream("500") | Outcome::Timeout => "error",
-            Outcome::Upstream(_) => "warn",
-            Outcome::Inactive => "critical",
-            _ => "info",
-        };
-        ensure!(row["severity"] == level, "expected {level} severity");
-        let mut masked = false;
-        for key in ["request_headers", "response_headers"] {
-            for pair in fields[key].as_array().into_iter().flatten() {
-                if pair[0]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
-                {
-                    ensure!(pair[1] == "redacted", "unmasked authorization");
-                    masked |= key == "request_headers";
-                }
+        let fields = row["fields_json"]
+            .as_str()
+            .map(serde_json::from_str::<Value>)
+            .transpose()?
+            .unwrap_or_default();
+        if !connection
+            || fields["target"]
+                .as_str()
+                .is_some_and(|target| target.ends_with("/oauth/token"))
+        {
+            let names: BTreeSet<_> = fields
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys())
+                .collect();
+            let line = format!("{} {} {names:?}", row["message"], row["severity"]);
+            if connection {
+                println!("{line}");
+            } else {
+                report.insert(line);
             }
+            continue;
         }
-        ensure!(masked, "missing masked authorization");
-        if method == "PUT" {
-            for (key, body) in [
-                ("request_body", put_body()),
-                ("response_body", part_body(method, part)),
-            ] {
-                let disposition = &fields[format!("{key}_disposition")];
-                if matches!(outcome, Outcome::Disabled) {
-                    ensure!(
-                        row[key] == "__wamn_nope" && disposition == "disabled",
-                        "expected disabled body"
-                    );
-                } else {
-                    ensure!(
-                        disposition == "present"
-                            && row[key]
-                                .as_str()
-                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                                .as_ref()
-                                == Some(&body),
-                        "unexpected PUT body"
-                    );
-                }
+        let target = fields["target"].as_str().context("missing target")?;
+        let Some(index) = expected.iter().position(|(method, part, _)| {
+            fields["method"] == *method && target.ends_with(&format!("/part/{part}"))
+        }) else {
+            failures.push("unexpected or duplicate connection call".into());
+            continue;
+        };
+        let (method, part, outcome) = expected.swap_remove(index);
+        if matches!(outcome, Outcome::Retry) {
+            retry_severity = row["severity"].as_str().map(str::to_owned);
+        }
+        if let Err(error) = check_call(&row, &fields, method, part, &outcome) {
+            failures.push(format!("{method} /part/{part} {error}"));
+        }
+    }
+    for line in report {
+        println!("{line}");
+    }
+    println!(
+        "case d event severity {}",
+        retry_severity.as_deref().unwrap_or("missing")
+    );
+    for (method, part, _) in expected {
+        failures.push(format!("missing connection call {method} /part/{part}"));
+    }
+    Ok(())
+}
+
+fn check_call(
+    row: &Value,
+    fields: &Value,
+    method: &str,
+    part: &str,
+    outcome: &Outcome,
+) -> Result<()> {
+    let level = match outcome {
+        Outcome::Upstream("500") | Outcome::Timeout => "error",
+        Outcome::Upstream(_) => "warn",
+        Outcome::Inactive => "critical",
+        _ => "info",
+    };
+    ensure!(
+        matches!(outcome, Outcome::Retry) || row["severity"] == level,
+        "expected {level} severity"
+    );
+    let mut masked = false;
+    for key in ["request_headers", "response_headers"] {
+        for pair in fields[key].as_array().into_iter().flatten() {
+            if pair[0]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
+            {
+                ensure!(pair[1] == "redacted", "unmasked authorization");
+                masked |= key == "request_headers";
             }
         }
     }
-    ensure!(
-        expected.is_empty(),
-        "missing {} connection calls",
-        expected.len()
-    );
+    ensure!(masked, "missing masked authorization");
+    if method == "PUT" {
+        for (key, body) in [
+            ("request_body", put_body()),
+            ("response_body", part_body(method, part)),
+        ] {
+            let disposition = &fields[format!("{key}_disposition")];
+            if matches!(outcome, Outcome::Disabled) {
+                ensure!(
+                    row[key] == "__wamn_nope" && disposition == "disabled",
+                    "expected disabled body"
+                );
+            } else {
+                ensure!(
+                    disposition == "present"
+                        && row[key]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                            .as_ref()
+                            == Some(&body),
+                    "unexpected PUT body"
+                );
+            }
+        }
+    }
     Ok(())
 }
