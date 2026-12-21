@@ -149,14 +149,18 @@ async fn token_authority_health_allows_secret_and_jwt_and_refuses_other_origins(
     let refused_endpoint = TlsTokenEndpoint::start().await;
     let mut primary = url::Url::parse(&endpoint.url).unwrap();
     primary.set_path("/");
-    for auth_type in ["oauth2_client_credentials", "oauth2_client_credentials_jwt"] {
-        let mut auth = serde_json::json!({"client_id":"client", "scopes":["a","b"], "token_url":endpoint.url, "token_authority":endpoint.authority()});
-        let material = if auth_type == "oauth2_client_credentials_jwt" {
+    for (auth_type, identity) in [
+        ("oauth2_client_credentials", "client_id"),
+        ("oauth2_client_credentials_jwt", "client_id"),
+        ("oauth2_jwt_bearer", "issuer"),
+    ] {
+        let mut auth = serde_json::json!({(identity):"client", "scopes":["a","b"], "token_url":endpoint.url, "token_authority":endpoint.authority()});
+        let material = if auth_type == "oauth2_client_credentials" {
+            serde_json::json!({"client_secret":"secret"}).to_string()
+        } else {
             auth["algorithm"] = "ES256".into();
             auth["key_id"] = "certificate-id".into();
             super::super::jwt::tests::material("ES256")
-        } else {
-            serde_json::json!({"client_secret":"secret"}).to_string()
         };
         let mut parameters = serde_json::json!({"primary-authority":primary.as_str(), "tls-verification":"verify-authority", "auth":auth});
         health(&endpoint.transport, &parameters, auth_type, Some(&material))

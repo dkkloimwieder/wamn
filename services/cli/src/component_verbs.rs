@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::operation_verbs::ControlHost;
 use anyhow::{Context as _, ensure};
 use clap::{Args, Subcommand};
+use secrecy::{ExposeSecret as _, SecretSlice};
 use serde_json::Value;
 use wamn_routes::{HostAttachment, HostRouteSet};
 
@@ -77,7 +78,13 @@ pub struct ConnectionArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ConnectionCommand {
-    Write(ConfigurationArgs),
+    Write {
+        #[command(flatten)]
+        args: ConfigurationArgs,
+        /// Google service account key for a JWT bearer grant.
+        #[arg(long, conflicts_with = "credential_file", value_name = "PATH")]
+        google_key_file: Option<PathBuf>,
+    },
     Test(ConfigurationArgs),
     SetCredential(ConfigurationArgs),
     Authorize(ConfigurationArgs),
@@ -152,10 +159,56 @@ fn request(args: &ConfigurationArgs, operation: &str) -> anyhow::Result<Value> {
     Ok(value)
 }
 
+fn google_request(value: &mut Value, key: &[u8]) -> anyhow::Result<()> {
+    ensure!(
+        value.get("auth_type").is_none(),
+        "--google-key-file supplies auth_type"
+    );
+    let parameters = value
+        .get_mut("parameters")
+        .and_then(Value::as_object_mut)
+        .context("expected connection parameters")?;
+    let auth = parameters
+        .entry("auth")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .context("expected parameters.auth object")?;
+    for field in [
+        "issuer",
+        "token_url",
+        "token_authority",
+        "key_id",
+        "algorithm",
+    ] {
+        ensure!(
+            !auth.contains_key(field),
+            "--google-key-file supplies parameters.auth.{field}"
+        );
+    }
+    let scopes = auth
+        .remove("scopes")
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let (parameters, credential) = wamn_connection_type::google::service_account(key, scopes)?;
+    let Value::Object(mut fields) = serde_json::to_value(parameters)? else {
+        unreachable!()
+    };
+    fields.append(auth);
+    *auth = fields;
+    value["auth_type"] = "oauth2_jwt_bearer".into();
+    value["credential"] = credential.expose_secret().into();
+    Ok(())
+}
+
 /// Call one route with the caller's token and print its response.
 pub async fn configuration(args: ConfigurationArgs, operation: &str) -> anyhow::Result<()> {
     let value = request(&args, operation)?;
-    let result = ControlHost::from_env(None)?.call(operation, &value).await?;
+    send_configuration(operation, &value).await
+}
+
+async fn send_configuration(operation: &str, value: &Value) -> anyhow::Result<()> {
+    let result = ControlHost::from_env(None)?.call(operation, value).await?;
     println!("{result}");
     Ok(())
 }
@@ -190,7 +243,18 @@ pub(crate) fn answer(
 
 pub async fn connection(args: ConnectionArgs) -> anyhow::Result<()> {
     let (operation, args) = match args.command {
-        ConnectionCommand::Write(args) => ("connection.write", args),
+        ConnectionCommand::Write {
+            args,
+            google_key_file,
+        } => {
+            let operation = "connection.write";
+            let mut value = request(&args, operation)?;
+            if let Some(path) = google_key_file {
+                let key = SecretSlice::from(std::fs::read(path).context("read Google key file")?);
+                google_request(&mut value, key.expose_secret())?;
+            }
+            return send_configuration(operation, &value).await;
+        }
         ConnectionCommand::Test(args) => ("connection.test", args),
         ConnectionCommand::SetCredential(args) => ("connection.set_credential", args),
         ConnectionCommand::Authorize(args) => ("connection.authorize", args),
@@ -221,6 +285,61 @@ mod tests {
     use super::*;
     use crate::route_request::request as route_request;
     use serde_json::json;
+
+    #[test]
+    fn google_key_is_exclusive_to_connection_write() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            connection: ConnectionArgs,
+        }
+        let mut args = vec![
+            "connection",
+            "write",
+            "--file",
+            "request",
+            "--google-key-file",
+            "key",
+        ];
+        assert!(Cli::try_parse_from(&args).is_ok());
+        args[1] = "set-credential";
+        assert!(Cli::try_parse_from(&args).is_err());
+        args[1] = "write";
+        args.extend(["--credential-file", "other"]);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn google_write_keeps_request_options_and_refuses_overrides() {
+        let key =
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                .unwrap()
+                .serialize_pem();
+        let bytes = serde_json::to_vec(&json!({"type":"service_account","client_email":"service@example.org","token_uri":"https://example.org:8443/token","private_key_id":"id","private_key":key})).unwrap();
+        let mut value = json!({"parameters":{"auth":{"scopes":["read","write"],"subject":"user","scope_separator":","}}});
+        google_request(&mut value, &bytes).unwrap();
+        assert_eq!(value["auth_type"], "oauth2_jwt_bearer");
+        assert_eq!(
+            value["parameters"]["auth"],
+            json!({"issuer":"service@example.org","token_url":"https://example.org:8443/token","key_id":"id","algorithm":"RS256","scopes":["read","write"],"subject":"user","token_authority":"example.org:8443","scope_separator":","})
+        );
+        let credential: Value =
+            serde_json::from_str(value["credential"].as_str().unwrap()).unwrap();
+        assert!(credential["private_key"].eq(&key));
+        assert!(google_request(&mut json!({"auth_type":"none","parameters":{}}), &bytes).is_err());
+        for field in [
+            "issuer",
+            "token_url",
+            "token_authority",
+            "key_id",
+            "algorithm",
+        ] {
+            assert!(
+                google_request(&mut json!({"parameters":{"auth":{(field):null}}}), &bytes).is_err()
+            );
+        }
+    }
 
     #[test]
     fn reads_send_the_canonical_query_and_no_body() {

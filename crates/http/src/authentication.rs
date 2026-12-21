@@ -312,6 +312,7 @@ mod tests {
             "hmac",
             "aws_sigv4",
             "oauth2_client_credentials",
+            "oauth2_jwt_bearer",
             "custom",
         ] {
             assert!(headers(auth, &json!({}), None, &request(), &mut decision()).is_err());

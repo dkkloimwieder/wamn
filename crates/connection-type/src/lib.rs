@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use wamn_registry::integration_code::IntegrationCode;
 
+pub mod google;
 pub mod http_auth;
 
 /// The runtime that executes an integration type.
