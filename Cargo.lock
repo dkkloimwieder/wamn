@@ -7141,6 +7141,7 @@ dependencies = [
  "wamn-authentication",
  "wamn-broker",
  "wamn-build-output",
+ "wamn-connection-type",
  "wamn-env",
  "wamn-event",
  "wamn-http-client",
