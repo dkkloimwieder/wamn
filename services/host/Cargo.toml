@@ -50,6 +50,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "
 tracing = { workspace = true }
 
 [dev-dependencies]
+rustls.workspace = true
+wamn-http-responder = { path = "../../test-support/http-responder" }
 hyper-util = { workspace = true, features = ["tokio"] }
 wamn-number-pattern.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
