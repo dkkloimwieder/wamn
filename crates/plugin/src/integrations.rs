@@ -12,6 +12,8 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wit::{WitInterface, WitWorld};
 
 const ID: &str = "wamn-integration-bound";
+// The runtime restores the original plugin under ID after binding each component.
+const STATE_ID: &str = "wamn-integration-bound-state";
 const BOUND: &str = "wamn:integration/bound@0.1.0";
 pub const INTEGRATION_CONFIG: &str = "wamn.integration";
 
@@ -36,7 +38,7 @@ struct State {
 #[async_trait::async_trait]
 impl HostPlugin for State {
     fn id(&self) -> &'static str {
-        ID
+        STATE_ID
     }
     fn world(&self) -> WitWorld {
         world()
@@ -94,7 +96,7 @@ impl HostPlugin for IntegrationBound {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(component.id().to_owned(), Arc::clone(&state));
-        item.add_plugin(ID, state);
+        item.add_plugin(STATE_ID, state);
         bound::add_to_linker::<_, SharedCtx>(
             item.linker()?,
             wash_runtime::engine::ctx::extract_active_ctx,
@@ -130,7 +132,7 @@ impl HostPlugin for IntegrationBound {
 }
 impl bound::Host for ActiveCtx<'_> {
     async fn authority(&mut self) -> wash_runtime::wasmtime::Result<String> {
-        let state = self.try_get_plugin::<State>(ID)?;
+        let state = self.try_get_plugin::<State>(STATE_ID)?;
         let bound = state
             .bound
             .get()
@@ -150,7 +152,7 @@ impl bound::Host for ActiveCtx<'_> {
             .ok_or_else(|| wash_runtime::wasmtime::Error::msg("integration authority absent"))
     }
     async fn begin(&mut self) -> wash_runtime::wasmtime::Result<Result<(), String>> {
-        let state = self.try_get_plugin::<State>(ID)?;
+        let state = self.try_get_plugin::<State>(STATE_ID)?;
         let result = async {
             let bound = state.bound.get().context("integration unresolved")?;
             let answer = bound
@@ -183,7 +185,7 @@ pub(super) async fn begin_fixture(
     let mut shared = SharedCtx::new(
         Ctx::builder("fixture", "integration")
             .with_plugins(HashMap::from([(
-                ID,
+                STATE_ID,
                 Arc::new(State {
                     workload: "fixture".to_owned(),
                     id,
@@ -196,3 +198,6 @@ pub(super) async fn begin_fixture(
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
+
+#[cfg(test)]
+mod tests;

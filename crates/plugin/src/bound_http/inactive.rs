@@ -48,7 +48,7 @@ impl BoundHttp for NoContent {
     }
 }
 
-async fn fixture_connection(
+pub(super) async fn fixture_connection(
     transaction: &mut sqlx::PgConnection,
     name: &str,
     integration: &str,
@@ -93,12 +93,19 @@ fn binding(
 }
 
 pub(crate) fn project_pools(database: &Project) -> anyhow::Result<Arc<WamnPostgres>> {
+    project_pools_for(database, PROJECT.parse()?)
+}
+
+pub(super) fn project_pools_for(
+    database: &Project,
+    project: wamn_registry::ProjectId,
+) -> anyhow::Result<Arc<WamnPostgres>> {
     let login = database.login_url(
         wamn_identity_protocol::workload_role::WorkloadRoleFamily::Platform.login_name(),
     )?;
     let mut provider = StaticCredentialProvider::default();
     provider.insert(
-        PROJECT.parse()?,
+        project,
         ProjectConfig {
             credentials: ClassCredentials::default().with_class(AuthorityClass::Platform, login),
             guest_pool_max_size: 1,
