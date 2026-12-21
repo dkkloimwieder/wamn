@@ -575,7 +575,7 @@ async fn invocation_cancellation_keeps_the_transport_result_before_and_after_the
 }
 
 #[tokio::test(start_paused = true)]
-async fn invocation_deadline_reports_timeout_and_cancellation() {
+async fn transport_times_out_before_invocation_cancellation() {
     use tokio::time::{Duration, Instant};
 
     // Keep the listener open without answering the request.
@@ -595,7 +595,7 @@ async fn invocation_deadline_reports_timeout_and_cancellation() {
         }),
     );
     let (_subscriber, lines) = capture();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let result = run_call(
         wamn_http::transport::HttpTransport::new().unwrap(),
         answer,
@@ -605,7 +605,27 @@ async fn invocation_deadline_reports_timeout_and_cancellation() {
     assert!(matches!(result, Err(ConnectionError::Timeout)));
     let data = fields(&lines.try_recv().unwrap());
     assert_eq!(data["outcome"], "timeout");
-    assert_eq!(data["cancelled"], true);
+    assert!(data.get("cancelled").is_none());
+    assert!((deadline - Duration::from_secs(1)..deadline).contains(&Instant::now()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_invocation_times_out_before_dispatch() {
+    use tokio::time::{Duration, Instant};
+
+    let (_subscriber, lines) = capture();
+    let start = Instant::now();
+    let result = run_call(
+        wamn_http::transport::HttpTransport::new().unwrap(),
+        answer(Severity::Error, false),
+        Arc::new(InvocationExecution::new(start + Duration::from_millis(500))),
+    )
+    .await;
+    assert!(matches!(result, Err(ConnectionError::Timeout)));
+    assert_eq!(Instant::now(), start);
+    let data = fields(&lines.try_recv().unwrap());
+    assert_eq!(data["outcome"], "timeout");
+    assert!(data.get("effect").is_none());
 }
 
 #[tokio::test]
@@ -626,4 +646,165 @@ async fn cancelled_dns_keeps_the_authority_failure_without_a_destination_effect(
     assert_eq!(data["outcome"], "authority_denied");
     assert_eq!(data["cancelled"], true);
     assert!(data.get("effect").is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn https_request_uses_upstream() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use wamn_authentication::authorization::Authorization;
+    use wamn_engine::{
+        invocation_trace::InvocationTrace,
+        operation::{WamnOperation, node_types::NodeContext},
+    };
+    use wash_runtime::{
+        host::{
+            HostRef,
+            http::{HostHandler, NullServer},
+        },
+        observability::{MeterKind, Meters},
+        plugin::{HostPlugin, PluginBindings},
+        types::{Component, Workload},
+        wit::WitInterface,
+    };
+    let output =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/target/wamn");
+    let values: Value = serde_json::from_slice(
+        &std::fs::read(output.join("https-values.json"))
+            .context("run cargo xtask prepare-tests")?,
+    )?;
+    let mut route = Component {
+        name: serde_json::from_value(values["route"]["name"].clone())?,
+        bytes: wat::parse_str(
+            r#"(component (import "wamn:operation/operation@0.1.0" (instance)))"#,
+        )?
+        .into(),
+        ..Default::default()
+    };
+    route.local_resources.config = serde_json::from_value(values["route"]["config"].clone())?;
+    let config = route
+        .local_resources
+        .config
+        .get_mut(wamn_app::app_config::APP_CONFIG)
+        .context("route app")?;
+    let mut app: AppConfig = serde_json::from_str(config)?;
+    let upstream = app
+        .components
+        .iter_mut()
+        .flat_map(|component| &mut component.connections)
+        .find(|connection| connection.name.as_str() == "upstream")
+        .context("upstream connection")?;
+    let database = wamn_test_infrastructure::database::project().await?;
+    let mut project = database.admin().await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
+    let id = super::inactive::fixture_connection(&mut tx, "upstream", "http", json!({})).await?;
+    sqlx::query("UPDATE platform.connection SET log_level = 'info' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    upstream.connection_id = id.to_string();
+    *config = serde_json::to_string(&app)?;
+    let guest = Component {
+        name: serde_json::from_value(values["components"][0]["name"].clone())?,
+        bytes: std::fs::read(output.join("https/components/https.wasm"))?.into(),
+        ..Default::default()
+    };
+    let scopes = Arc::new(InvocationScopes::default());
+    let operations = Arc::new(WamnOperation::new(
+        Arc::clone(&scopes) as _,
+        Arc::clone(&scopes),
+    ));
+    let http = Arc::new(ConnectionHttp::new(
+        Arc::clone(&scopes),
+        Arc::new(Exchange::Success),
+        &CONNECTION_HOST_POLICY,
+    ));
+    let interface = values["hostInterfaces"]
+        .as_array()
+        .context("host interfaces")?
+        .iter()
+        .find(|i| i["package"] == "connection")
+        .context("connection interface")?;
+    let plugins = [Arc::clone(&operations) as Arc<dyn HostPlugin>, http as _]
+        .into_iter()
+        .map(|p| (p.id(), p))
+        .collect();
+    let handler: Arc<dyn HostHandler> = Arc::new(NullServer::default());
+    let workload = wamn_engine::engine::build_engine(&[])?
+        .initialize_workload(
+            "https",
+            Workload {
+                name: "https".into(),
+                namespace: "test".into(),
+                owner: None,
+                plugin_secrets: vec![],
+                annotations: std::collections::HashMap::default(),
+                service: None,
+                components: vec![route, guest],
+                host_interfaces: vec![
+                    WitInterface::from("wamn:operation/operation@0.1.0"),
+                    serde_json::from_value(interface.clone())?,
+                ],
+                volumes: vec![],
+            },
+        )
+        .await?
+        .resolve(
+            Some(&plugins),
+            &PluginBindings::new(),
+            &HostRef::from_handler(&handler),
+            &Meters::new(MeterKind::Off),
+        )
+        .await?;
+    let components = workload.components();
+    let components = components.read().await;
+    let route = components
+        .values()
+        .find(|c| c.name() == wamn_registry::resource_names::INGRESS_COMPONENT)
+        .context("ingress")?;
+    let app = wamn_engine::app::bound_app_config(&scopes, route.id()).context("application")?;
+    let binding = operations
+        .binding(route.id())
+        .context("operation binding")?;
+    drop(components);
+    let operation = "https:request/send@0.1.0".parse()?;
+    let invocation = ConnectionInvocation::for_operation(&app, &operation)?;
+    let pools = super::inactive::project_pools_for(&database, app.project.clone())?;
+    let facts = Arc::new(Authorization::new(pools)).facts(Arc::clone(&app))?;
+    let context = ReleaseContext::new(app, facts)?;
+    let scope = scopes.enter("call".into(), [], InvocationTrace::capture())?;
+    scopes.update::<Scope, _>(scope.id(), |s| {
+        s.context = Some(Arc::new(context));
+        s.invocation = Some(invocation);
+    });
+    let node = NodeContext {
+        graph_id: String::new(),
+        graph_version: 0,
+        node_id: String::new(),
+        delivery_id: String::new(),
+        input_port: None,
+        occurrence: 0,
+        traceparent: None,
+        tracestate: None,
+        deadline_ms: None,
+        config: String::new(),
+    };
+    let input = json!([{"request_id":"test","value":{"method":"GET","path":"/part/7","headers":[],"body":null}}]);
+    let (_subscriber, lines) = capture();
+    binding
+        .invoke(
+            &scopes,
+            Arc::from(scope.id()),
+            operation,
+            node,
+            input.to_string(),
+        )
+        .await?
+        .expect("request.send");
+    let event = fields(&lines.try_recv()?);
+    let outcome = event["outcome"].as_str().context("connection outcome")?;
+    assert_eq!(outcome, "responded");
+    Ok(())
 }

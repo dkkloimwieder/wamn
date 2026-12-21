@@ -6962,6 +6962,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "wamn-http-responder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "matchit",
+ "mime",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "wamn-app",
+]
+
+[[package]]
 name = "wamn-identity"
 version = "0.1.0"
 dependencies = [
@@ -7114,6 +7132,7 @@ dependencies = [
  "wamn-env",
  "wamn-event",
  "wamn-http-client",
+ "wamn-http-responder",
  "wamn-identity-client",
  "wamn-identity-protocol",
  "wamn-kubernetes",

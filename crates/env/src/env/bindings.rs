@@ -151,6 +151,27 @@ pub(super) async fn analyse(
         }
         selected.insert(name.as_str(), (row, connection, digest));
     }
+    application_bindings(apps, &selected)
+}
+
+/// Resolve application requirements against the selected active connections.
+pub fn application_bindings<'a>(
+    apps: impl IntoIterator<
+        Item = (
+            &'a wamn_registry::AppName,
+            &'a super::document::AppSelection,
+            Vec<&'a PackageManifest>,
+        ),
+    >,
+    selected: &BTreeMap<
+        &str,
+        (
+            super::database::IntegrationBinding,
+            super::database::ConnectionBinding,
+            Option<wamn_digest::Digest>,
+        ),
+    >,
+) -> Result<Vec<Binding>, BindingError> {
     let mut bindings = Vec::new();
     for (app, definition, app_packages) in apps {
         let mut declarations: BTreeMap<

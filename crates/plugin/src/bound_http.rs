@@ -48,6 +48,8 @@ mod bindings {
 use bindings::wamn::connection::http::{self, Header, Request, Response};
 
 pub const CONNECTION_HTTP_ID: &str = "wamn-connection-http";
+// The runtime installs the original plugin under its ID after the component bind returns.
+const BOUND_HTTP_ID: &str = "wamn-connection-http-bound";
 
 #[derive(Debug)]
 struct AppBinding {
@@ -315,7 +317,7 @@ impl HostPlugin for ConnectionHttp {
             apps: Arc::clone(&self.apps),
             component: Some(component.id().to_owned()),
         });
-        item.add_plugin(CONNECTION_HTTP_ID, bound);
+        item.add_plugin(BOUND_HTTP_ID, bound);
         http::add_to_linker::<_, SharedCtx>(item.linker()?, extract_active_ctx)?;
         Ok(())
     }
@@ -367,7 +369,7 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
         let (plugin, scope) = accessor.with(|mut access| {
             let ctx = access.get();
             Ok::<_, wash_runtime::wasmtime::Error>((
-                ctx.try_get_plugin::<ConnectionHttp>(CONNECTION_HTTP_ID)?,
+                ctx.try_get_plugin::<ConnectionHttp>(BOUND_HTTP_ID)?,
                 Arc::clone(&ctx.component_id),
             ))
         })?;
