@@ -12,8 +12,11 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+jsonwebtoken.workspace = true
 matchit = "0.8"
 mime = "0.3"
+serde = { workspace = true, features = ["derive"] }
+serde_urlencoded = "0.7"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 url.workspace = true
@@ -21,6 +24,7 @@ uuid = { workspace = true, features = ["v4"] }
 wamn-app.workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 

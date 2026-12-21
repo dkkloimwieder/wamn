@@ -10,10 +10,11 @@ use anyhow::{Context as _, Result, ensure};
 use common::{Env, Org, Routes, host};
 use k8s_openapi::{api::core::v1::ConfigMap, jiff::Timestamp};
 use kube::Api;
+use rcgen::{KeyPair, PKCS_RSA_SHA256};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     io,
     net::SocketAddr,
     path::Path,
@@ -25,11 +26,13 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use uuid::Uuid;
-use wamn_http_responder::{Client, Tokens};
+use wamn_http_responder::{Client, JwtBearer, Tokens};
 use wamn_platform_install::install::LOGS;
 
 const APP: &str = "https";
 const OAUTH: &str = "parts-oauth";
+const JWT: &str = "parts-jwt";
+const ISSUER: &str = "integration@example.com";
 const CONNECTION: &str = "parts";
 
 #[derive(Deserialize)]
@@ -37,6 +40,12 @@ struct Responder {
     host: String,
     listen: SocketAddr,
     token: String,
+}
+
+impl Responder {
+    fn token_url(&self) -> String {
+        format!("https://{}/oauth/token", self.host)
+    }
 }
 
 #[derive(Default)]
@@ -75,9 +84,12 @@ async fn https_integration() -> Result<()> {
         secret: client.secret.clone(),
     };
     let tokens = Tokens::default();
+    let pair = KeyPair::generate_for(&PKCS_RSA_SHA256)?;
+    let key = pair.serialize_pem();
+    let jwt = JwtBearer::rs256(&pair.public_key_pem(), ISSUER, &config.token_url(), "part")?;
     let result = tokio::select! {
-        result = wamn_http_responder::serve(listener, config.token.clone(), Some(responder), tokens.clone(), log) => result.context("serve HTTPS responder"),
-        result = exercise(&config, &requests, &client, &tokens, &mut failures) => result,
+        result = wamn_http_responder::serve(listener, config.token.clone(), Some(responder), Some(jwt), tokens.clone(), log) => result.context("serve HTTPS responder"),
+        result = exercise(&config, &requests, &client, &key, &tokens, &mut failures) => result,
     };
     if failures.is_empty() {
         return result;
@@ -93,6 +105,7 @@ async fn exercise(
     config: &Responder,
     requests: &Requests,
     client: &Client,
+    key: &str,
     tokens: &Tokens,
     failures: &mut Vec<String>,
 ) -> Result<()> {
@@ -114,6 +127,8 @@ async fn exercise(
         if let Some(token) = credential {
             let material = if name == OAUTH {
                 json!({"client_secret":token})
+            } else if name == JWT {
+                json!({"private_key":token})
             } else {
                 json!({"key":format!("Bearer {token}")})
             };
@@ -125,8 +140,16 @@ async fn exercise(
                 (
                     "oauth2_client_credentials",
                     json!({
-                        "client_id":client.id, "token_url":format!("https://{}/oauth/token",config.host),
+                        "client_id":client.id, "token_url":config.token_url(),
                         "scopes":["part"]
+                    }),
+                )
+            } else if name == JWT {
+                (
+                    "oauth2_jwt_bearer",
+                    json!({
+                        "issuer":ISSUER, "token_url":config.token_url(), "scopes":["part"],
+                        "key_id":"test-key", "algorithm":"RS256"
                     }),
                 )
             } else {
@@ -174,31 +197,53 @@ async fn exercise(
     )
     .await?;
     let wrong = Uuid::new_v4().to_string();
+    let bad_secret = Uuid::new_v4().to_string();
+    let bad_key = KeyPair::generate_for(&PKCS_RSA_SHA256)?.serialize_pem();
+    let secrets = [&config.token, &wrong, &client.secret, &bad_secret];
+    let clean = |text: &str, issued: &HashSet<String>, assertions: &HashSet<String>| {
+        issued
+            .iter()
+            .chain(assertions)
+            .chain(secrets)
+            .all(|secret| !text.contains(secret))
+            && key
+                .lines()
+                .chain(bad_key.lines())
+                .all(|line| !text.contains(line))
+    };
     let start = Timestamp::now() - Duration::from_secs(1);
     let mut expected = Vec::new();
-    let mut retry_code = None;
+    let mut retry_codes = BTreeMap::new();
+    let mut jwt_start = 0;
     // Each logged call has a distinct method and path, including credential changes.
     let mut call = async |method: &'static str, part: &'static str, outcome: Outcome| {
         let path = format!("/part/{part}");
         let send_part = || send(&routes, method, &path, false);
-        let result = if part == "21" {
+        if part == "31" {
+            jwt_start = tokens.requests();
+        }
+        let result = if matches!(part, "21" | "31") {
             timeout(Duration::from_secs(180), async {
                 loop {
                     let result = send_part().await;
-                    if tokens.requests() > 0 {
+                    if (part == "21" && tokens.requests() > 0)
+                        || (part == "31" && !tokens.assertions().is_empty())
+                    {
                         break result;
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
             })
             .await
-            .context("second connection not bound")?
+            .with_context(|| format!("connection not bound for {path}"))?
         } else {
             send_part().await
         };
         let count = match part {
             "21" | "22" => Some(1),
             "23" => Some(2),
+            "31" | "32" => Some(jwt_start + 1),
+            "33" => Some(jwt_start + 2),
             _ => None,
         };
         if let Some(count) = count {
@@ -234,17 +279,22 @@ async fn exercise(
             }
             Outcome::Timeout => error["code"] == "timeout",
             Outcome::Retry => {
-                retry_code = error["code"].as_str().map(str::to_owned);
+                retry_codes.insert(part, error["code"].as_str().unwrap_or("missing").to_owned());
                 error["code"] == "retry"
             }
             Outcome::Inactive => error["code"] == "internal_error",
         };
         // The message carries no header and no body.
         if !ok && oauth {
-            failures.push(format!(
+            let message = format!(
                 "unexpected result for {method} {path}: status {} error {}",
                 answer["value"]["status"], error["code"]
-            ));
+            );
+            if clean(&message, &tokens.issued(), &tokens.assertions()) {
+                failures.push(message);
+            } else {
+                failures.push(format!("credential in result for {method} {path}"));
+            }
         } else if !ok {
             failures.push(format!(
                 "unexpected result for {method} {path}: status {} error {} detail {}",
@@ -282,18 +332,26 @@ async fn exercise(
     call("GET", "13", Quiet).await?;
     let oauth_start = Timestamp::now();
     let secret = Some(client.secret.as_str());
-    let bad_secret = Uuid::new_v4().to_string();
-    change(OAUTH, "connection.write", secret, Some(("info", true))).await?;
-    host::reapply(&env, |file| {
-        file["connections"][OAUTH] = json!({"version":1});
-        file["projects"][0]["apps"][APP]["connections"]["upstream"] = OAUTH.into();
-    })
-    .await?;
-    // Deployment resolves the alias to a connection id (crates/env/src/env/operation.rs).
-    env.deploy(&source, APP).await?;
-    if let Err(error) = call("GET", "21", Success).await {
-        failures.push(error.to_string());
-    } else {
+    let bind = async |name: &str, credential: &str| {
+        change(
+            name,
+            "connection.write",
+            Some(credential),
+            Some(("info", true)),
+        )
+        .await?;
+        host::reapply(&env, |file| {
+            file["connections"][name] = json!({"version":1});
+            file["projects"][0]["apps"][APP]["connections"]["upstream"] = name.into();
+        })
+        .await?;
+        // Deployment resolves the alias to a connection id (crates/env/src/env/operation.rs).
+        env.deploy(&source, APP).await?;
+        anyhow::Ok(())
+    };
+    bind(OAUTH, &client.secret).await?;
+    let oauth_bound = call("GET", "21", Success).await;
+    if oauth_bound.is_ok() {
         let refresh = Instant::now() + Duration::from_secs(12);
         call("GET", "22", Success).await?;
         sleep_until(refresh).await;
@@ -309,29 +367,41 @@ async fn exercise(
         change(OAUTH, "connection.activate", secret, None).await?;
         call("GET", "27", Success).await?;
     }
+    bind(JWT, key).await?;
+    if let Err(error) = call("GET", "31", Success).await {
+        failures.push(error.to_string());
+    } else {
+        let refresh = Instant::now() + Duration::from_secs(12);
+        call("GET", "32", Success).await?;
+        sleep_until(refresh).await;
+        call("GET", "33", Success).await?;
+        change(
+            JWT,
+            "connection.write",
+            Some(&bad_key),
+            Some(("info", true)),
+        )
+        .await?;
+        call("GET", "34", Outcome::Retry).await?;
+        change(JWT, "connection.write", Some(key), Some(("info", true))).await?;
+        call("GET", "35", Success).await?;
+    }
+    if let Err(error) = oauth_bound {
+        failures.push(error.to_string());
+    }
     let end = Timestamp::now() + Duration::from_secs(1);
     let rows = archived(&env, &session, start, end).await?;
     let issued = tokens.issued();
-    let secrets = [&config.token, &wrong, &client.secret, &bad_secret];
+    let assertions = tokens.assertions();
+    let clean = |text: &str| clean(text, &issued, &assertions);
     for row in &rows {
-        let serialized = row.to_string();
-        ensure!(
-            issued
-                .iter()
-                .chain(secrets)
-                .all(|secret| !serialized.contains(secret)),
-            "credential in event"
-        );
+        ensure!(clean(&row.to_string()), "credential in event");
     }
-    let code = retry_code.as_deref().unwrap_or("missing");
-    ensure!(
-        issued
-            .iter()
-            .chain(secrets)
-            .all(|secret| !code.contains(secret)),
-        "credential in error code"
-    );
-    println!("case d error code {code}");
+    for part in ["24", "34"] {
+        let code = retry_codes.get(part).map_or("missing", String::as_str);
+        ensure!(clean(code), "credential in error code");
+        println!("/part/{part} case d error code {code}");
+    }
     check_events(rows, expected, oauth_start, failures)
 }
 
@@ -457,7 +527,7 @@ fn check_events(
     failures: &mut Vec<String>,
 ) -> Result<()> {
     let mut report = BTreeSet::new();
-    let mut retry_severity = None;
+    let mut retry_severity = BTreeMap::new();
     for row in rows {
         let connection = row["message"] == "connection call";
         if !connection
@@ -501,7 +571,10 @@ fn check_events(
         };
         let (method, part, outcome) = expected.swap_remove(index);
         if matches!(outcome, Outcome::Retry) {
-            retry_severity = row["severity"].as_str().map(str::to_owned);
+            retry_severity.insert(
+                part,
+                row["severity"].as_str().unwrap_or("missing").to_owned(),
+            );
         }
         if let Err(error) = check_call(&row, &fields, method, part, &outcome) {
             failures.push(format!("{method} /part/{part} {error}"));
@@ -510,10 +583,10 @@ fn check_events(
     for line in report {
         println!("{line}");
     }
-    println!(
-        "case d event severity {}",
-        retry_severity.as_deref().unwrap_or("missing")
-    );
+    for part in ["24", "34"] {
+        let severity = retry_severity.get(part).map_or("missing", String::as_str);
+        println!("/part/{part} case d event severity {severity}");
+    }
     for (method, part, _) in expected {
         failures.push(format!("missing connection call {method} /part/{part}"));
     }

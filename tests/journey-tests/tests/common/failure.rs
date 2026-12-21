@@ -112,12 +112,12 @@ where
     let cleanup = async move {
         let mut result = Ok(());
         for (command, coordinate, session) in deletes {
-            let deleted = async {
+            let attempt = async {
                 let token = session.command_token().await?;
                 delete(command, &coordinate, "", &token)
             }
             .await;
-            if let Err(error) = deleted {
+            if let Err(error) = attempt {
                 if journey_failed || result.is_err() {
                     eprintln!("{error:#}");
                 } else {
