@@ -61,7 +61,7 @@ async fn https_integration() -> Result<()> {
     let log = Requests(Arc::clone(&requests.0));
     let mut failures = Vec::new();
     let result = tokio::select! {
-        result = wamn_http_responder::serve(listener, config.token.clone(), log) => result.context("serve HTTPS responder"),
+        result = wamn_http_responder::serve(listener, config.token.clone(), None, wamn_http_responder::Tokens::default(), log) => result.context("serve HTTPS responder"),
         result = exercise(&config, &requests, &mut failures) => result,
     };
     if failures.is_empty() {

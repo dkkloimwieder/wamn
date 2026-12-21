@@ -6966,6 +6966,7 @@ name = "wamn-http-responder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -6975,6 +6976,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tokio",
+ "url",
  "uuid",
  "wamn-app",
 ]
