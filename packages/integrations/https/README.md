@@ -65,6 +65,33 @@ projects:
           upstream: items-api
 ```
 
+If the app is already deployed, run `wamn deploy` again after `wamn env apply`.
+Deployment fixes the connection that `upstream` uses.
+
+### OAuth2 client credentials
+
+The host can get the access token from the provider for you.
+Use `auth_type` `oauth2_client_credentials` and give the client in `parameters.auth`.
+
+```json
+{
+  "project":"example","env":"dev","name":"items-oauth",
+  "integration_type":"http","auth_type":"oauth2_client_credentials",
+  "parameters":{
+    "primary-authority":"https://api.example.com",
+    "tls-verification":"verify-authority",
+    "auth":{"client_id":"items-client","token_url":"https://api.example.com/oauth/token","scopes":["items"]}
+  },
+  "log_level":"info","log_payload":false
+}
+```
+
+Store `{"client_secret":"<secret>"}` in the private credential file.
+Use the same `wamn connection write` and `set-credential` commands as above.
+The host sends the client id and secret with HTTP Basic authentication to `token_url`.
+The host keeps the access token. When 60 seconds or less remain, it gets a new one.
+If the provider refuses the client, the call returns `retry`.
+
 ## Read connection events
 
 With `log.read` permission, run `wamn logs read`. It calls `log.read` on the control host and prints one JSON object for each event.

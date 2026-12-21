@@ -30,6 +30,8 @@ async fn fixed_answers_and_access_log() -> anyhow::Result<()> {
     let server = tokio::spawn(wamn_http_responder::serve(
         listener,
         token.clone(),
+        None,
+        wamn_http_responder::Tokens::default(),
         Log(Arc::clone(&log)),
     ));
     let client = Client::new();
@@ -105,6 +107,97 @@ PUT /part/A42 400
 GET /part/A42/extra 404
 POST /part/A42 404
 GET /part/slow 200
+"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_credentials_and_expiry() -> anyhow::Result<()> {
+    use tokio::time::advance;
+    use url::form_urlencoded::byte_serialize;
+    use wamn_http_responder::Tokens;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let fixed = Uuid::new_v4();
+    let credentials = wamn_http_responder::Client {
+        id: format!("{} :+", Uuid::new_v4()),
+        secret: format!("{} +:&=", Uuid::new_v4()),
+    };
+    let id: String = byte_serialize(credentials.id.as_bytes()).collect();
+    let secret: String = byte_serialize(credentials.secret.as_bytes()).collect();
+    let tokens = Tokens::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let server = tokio::spawn(wamn_http_responder::serve(
+        listener,
+        fixed.to_string(),
+        Some(credentials),
+        tokens.clone(),
+        Log(Arc::clone(&log)),
+    ));
+    let http = Client::builder().pool_idle_timeout(None).build()?;
+    let post = |grant: &str| {
+        http.post(format!("{base}/oauth/token"))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(
+                url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs([("grant_type", grant), ("scope", "read parts")])
+                    .finish(),
+            )
+    };
+    let request = || post("client_credentials");
+    for (index, invalid) in [
+        request().basic_auth(&id, Some(Uuid::new_v4())),
+        request().basic_auth(Uuid::new_v4(), Some(&secret)),
+        request(),
+        post("refresh_token").basic_auth(&id, Some(&secret)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = invalid.send().await?;
+        assert_eq!(response.status(), 401);
+        let value: Value = serde_json::from_slice(&response.bytes().await?)?;
+        anyhow::ensure!(
+            value == json!({"error": "invalid_client"}),
+            "unexpected OAuth response"
+        );
+        assert_eq!(tokens.requests(), index + 1);
+    }
+    assert!(tokens.issued().is_empty());
+    let before = tokens.requests();
+    let response = request().basic_auth(&id, Some(&secret)).send().await?;
+    assert_eq!(tokens.requests(), before + 1);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    let value: Value = serde_json::from_slice(&response.bytes().await?)?;
+    let token = value["access_token"].as_str().unwrap();
+    assert!(!token.is_empty());
+    anyhow::ensure!(
+        value == json!({"access_token": token, "token_type": "bearer", "expires_in": 70}),
+        "unexpected OAuth response"
+    );
+    let get = |token: &str| http.get(format!("{base}/part/1")).bearer_auth(token).send();
+    advance(Duration::from_secs(69)).await;
+    assert_eq!(get(token).await?.status(), 200);
+    advance(Duration::from_secs(1)).await;
+    assert_eq!(get(token).await?.status(), 401);
+    assert_eq!(get(&fixed.to_string()).await?.status(), 200);
+    assert!(tokens.issued().contains(token));
+    assert_eq!(tokens.requests(), before + 1);
+    server.abort();
+    let bytes = log.lock().unwrap();
+    assert!(
+        bytes.as_slice()
+            == b"POST /oauth/token 401
+POST /oauth/token 401
+POST /oauth/token 401
+POST /oauth/token 401
+POST /oauth/token 200
+GET /part/1 200
+GET /part/1 401
+GET /part/1 200
 "
     );
     Ok(())
