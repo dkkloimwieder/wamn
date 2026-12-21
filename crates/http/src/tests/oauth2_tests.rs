@@ -4,7 +4,7 @@ use std::convert::Infallible;
 
 use http_body_util::{BodyExt as _, Full};
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -62,13 +62,13 @@ struct TlsTokenEndpoint {
 }
 
 impl TlsTokenEndpoint {
-    async fn start() -> Self {
+    async fn start(alpn: &'static [u8]) -> Self {
         let certificate = rcgen::generate_simple_self_signed(vec![
             super::interface_address().to_string(),
             "localhost".into(),
         ])
         .unwrap();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
@@ -81,6 +81,7 @@ impl TlsTokenEndpoint {
             )),
         )
         .unwrap();
+        server.alpn_protocols = vec![alpn.to_vec()];
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.cert.der().clone()).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -107,15 +108,34 @@ impl TlsTokenEndpoint {
                 accept_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let stream = acceptor.accept(tcp).await.unwrap();
                 let observed = Arc::clone(&recorded);
-                hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                assert_eq!(stream.get_ref().1.alpn_protocol(), Some(alpn));
+                let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                     let observed = Arc::clone(&observed);
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body.collect().await.unwrap().to_bytes().to_vec();
-                        observed.lock().unwrap().push(Observed { path: parts.uri.to_string(), method: parts.method.to_string(), headers: parts.headers, body });
-                        Ok::<_,Infallible>(hyper::Response::builder().header("connection","close").body(Full::new(bytes::Bytes::from_static(br#"{"access_token":"fixture-token-1","refresh_token":"separate-refresh","token_type":"Bearer","expires_in":3600}"#))).unwrap())
+                        observed.lock().unwrap().push(Observed {
+                            path: parts.uri.to_string(),
+                            method: parts.method.to_string(),
+                            headers: parts.headers,
+                            body,
+                        });
+                        Ok::<_,Infallible>(hyper::Response::builder().body(Full::new(bytes::Bytes::from_static(br#"{"access_token":"fixture-token-1","refresh_token":"separate-refresh","token_type":"Bearer","expires_in":3600}"#))).unwrap())
                     }
-                })).await.unwrap();
+                });
+                let io = TokioIo::new(stream);
+                if alpn == b"h2" {
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await
+                        .unwrap();
+                } else {
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(io, service)
+                        .await
+                        .unwrap();
+                }
             }
         });
         Self {
@@ -144,9 +164,41 @@ impl Drop for TlsTokenEndpoint {
 }
 
 #[tokio::test]
+async fn only_http1_sends_a_host_header() {
+    use wamn_authority::connection_authority::{TlsPolicy, parse_http_connection_authority};
+
+    for alpn in [b"http/1.1".as_slice(), b"h2"] {
+        let endpoint = TlsTokenEndpoint::start(alpn).await;
+        let authority = parse_http_connection_authority(
+            &format!("https://{}/", endpoint.authority()),
+            TlsPolicy::VerifyAuthority,
+        )
+        .unwrap();
+        let decision = token_endpoint(&authority, None, &endpoint.url, &endpoint.transport)
+            .await
+            .unwrap();
+        let request = hyper::Request::post(&endpoint.url)
+            .body(Bytes::new())
+            .unwrap();
+        endpoint
+            .transport
+            .send_once(&decision, request)
+            .await
+            .unwrap();
+        let observed = endpoint.observed.lock().unwrap();
+        let headers = &observed[0].headers;
+        if alpn == b"h2" {
+            assert!(!headers.contains_key(hyper::header::HOST));
+        } else {
+            assert_eq!(headers[hyper::header::HOST], decision.host_header.as_ref());
+        }
+    }
+}
+
+#[tokio::test]
 async fn token_authority_health_allows_secret_and_jwt_and_refuses_other_origins() {
-    let endpoint = TlsTokenEndpoint::start().await;
-    let refused_endpoint = TlsTokenEndpoint::start().await;
+    let endpoint = TlsTokenEndpoint::start(b"http/1.1").await;
+    let refused_endpoint = TlsTokenEndpoint::start(b"http/1.1").await;
     let mut primary = url::Url::parse(&endpoint.url).unwrap();
     primary.set_path("/");
     for (auth_type, identity) in [
