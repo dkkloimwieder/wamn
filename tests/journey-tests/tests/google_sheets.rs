@@ -62,7 +62,9 @@ struct Detail {
 #[ignore = "requires: cluster, bin:helm, env:WAMN_GOOGLE_KEY_FILE"]
 async fn google_sheets() -> Result<()> {
     let path = std::env::var_os("WAMN_GOOGLE_KEY_FILE").context("locate Google key file")?;
-    let bytes = zeroize::Zeroizing::new(std::fs::read(path).ok().context("read Google key file")?);
+    let bytes = zeroize::Zeroizing::new(
+        std::fs::read(path).map_err(|error| failed("read Google key file")(error.into()))?,
+    );
     let (auth, credential) = wamn_connection_type::google::service_account(
         &bytes,
         vec!["https://www.googleapis.com/auth/spreadsheets".into()],
@@ -79,9 +81,7 @@ async fn google_sheets() -> Result<()> {
         }),
         &credential,
     )
-    .await
-    .ok()
-    .context("deploy Sheets connection")?;
+    .await?;
 
     let start = Timestamp::now() - Duration::from_secs(1);
     let mut failures = Vec::new();
@@ -178,7 +178,7 @@ async fn google_sheets() -> Result<()> {
                 failures.push(format!("missing {method} connection call"));
             }
         }
-        Err(_) => failures.push("read connection events".into()),
+        Err(error) => failures.push(format!("{error:#}")),
     }
     if refused {
         failures.push(format!(
@@ -224,17 +224,82 @@ fn failure(step: &str, answer: &Value) -> String {
     )
 }
 
+/// Name the step and the type of failure. Helper messages can quote answer bodies.
+fn failed(step: &'static str) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+    move |error| anyhow::anyhow!("{step} failed: {}", error_class(&error))
+}
+
+fn error_class(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| {
+            if let Some(error) = cause.downcast_ref::<wamn_http_client::HttpError>() {
+                // HttpError names only its failure type.
+                Some(error.to_string())
+            } else if let Some(kube::Error::Api(status)) = cause.downcast_ref::<kube::Error>() {
+                Some(format!("Kubernetes HTTP {}", status.code))
+            } else if cause.is::<tokio::time::error::Elapsed>() {
+                Some("timed out".into())
+            } else if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+                Some(format!("I/O {:?}", error.kind()))
+            } else if cause.is::<serde_json::Error>() {
+                Some("invalid JSON".into())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "refused".into())
+}
+
+/// Call a control route and keep only the operation, the HTTP status and the error code.
+async fn control(
+    org: &Org,
+    operation: &'static str,
+    value: Value,
+    token: Option<&str>,
+) -> Result<()> {
+    let response = match token {
+        Some(token) => host::control_response_as(org, operation, value, token).await,
+        None => host::control_response(org, operation, value).await,
+    }
+    .map_err(failed(operation))?;
+    let status = response.status();
+    ensure!(status.is_success(), "{operation} HTTP {status}");
+    let body = common::response_body(response)
+        .await
+        .map_err(failed(operation))?;
+    let [answer]: [Value; 1] =
+        serde_json::from_slice(&body).map_err(|error| failed(operation)(error.into()))?;
+    let code = answer["error"]["code"]
+        .as_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .unwrap_or("none");
+    ensure!(
+        answer.get("value").is_some(),
+        "{operation} HTTP {status} error {code}"
+    );
+    Ok(())
+}
+
 async fn deploy(parameters: Value, credential: &SecretString) -> Result<(Env, String, Routes)> {
-    let env = Org::create().await?.apply(APP).await?;
+    let env = Org::create()
+        .await
+        .map_err(failed("org create"))?
+        .apply(APP)
+        .await
+        .map_err(failed("env apply"))?;
     let org = &env.org;
-    let (admin, session) = host::member(org, &format!("admin-{}@example.com", org.name)).await?;
-    host::control(
+    let (admin, session) = host::member(org, &format!("admin-{}@example.com", org.name))
+        .await
+        .map_err(failed("member"))?;
+    control(
         org,
         "project_admin.grant",
         json!({"project":env.triple.project,"principal_id":admin}),
+        None,
     )
     .await?;
-    let response = host::control_response_as(
+    control(
         org,
         "connection.write",
         json!({
@@ -242,25 +307,24 @@ async fn deploy(parameters: Value, credential: &SecretString) -> Result<(Env, St
             "integration_type":"http","auth_type":"oauth2_jwt_bearer","parameters":parameters,
             "credential":credential.expose_secret(),"log_level":"info","log_payload":true
         }),
-        &session,
+        Some(&session),
     )
     .await?;
-    ensure!(response.status().is_success(), "connection.write HTTP");
-    let [answer]: [Value; 1] = serde_json::from_slice(&common::response_body(response).await?)?;
-    ensure!(answer.get("value").is_some(), "connection.write refused");
     host::reapply(&env, |file| {
         file["connections"] = json!({(CONNECTION):{"version":1}});
         file["projects"][0]["apps"][APP]["connections"] = json!({"upstream":CONNECTION});
     })
-    .await?;
+    .await
+    .map_err(failed("env apply with the connection"))?;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/integrations")
         .join(APP);
-    env.deploy(&source, APP).await?;
-    let (_, bearer) =
-        common::prepare_caller(org, &env.triple, &env.file, &source, &env.app_api_url(APP)?)
-            .await?;
-    let routes = Routes::for_app(&env, APP, bearer)?;
+    env.deploy(&source, APP).await.map_err(failed("deploy"))?;
+    let url = env.app_api_url(APP).map_err(failed("app URL"))?;
+    let (_, bearer) = common::prepare_caller(org, &env.triple, &env.file, &source, &url)
+        .await
+        .map_err(failed("prepare caller"))?;
+    let routes = Routes::for_app(&env, APP, bearer).map_err(failed("app routes"))?;
     Ok((env, session, routes))
 }
 
@@ -300,14 +364,17 @@ async fn archived(
 ) -> Result<Vec<Value>> {
     let settings = Api::<ConfigMap>::namespaced(env.org.cluster.client.clone(), LOGS)
         .get("wamn-logs-environment")
-        .await?
+        .await
+        .map_err(|error| failed("collector settings")(error.into()))?
         .data
         .context("collector settings")?;
     let upload: Duration = settings
         .get("UPLOAD_TIMEOUT")
         .context("upload timeout")?
-        .parse::<SignedDuration>()?
-        .try_into()?;
+        .parse::<SignedDuration>()
+        .ok()
+        .and_then(|duration| duration.try_into().ok())
+        .context("upload timeout")?;
     // Allow the full archive interval for the last call.
     tokio::time::sleep(upload * 5).await;
     let response = host::control_response_as(
@@ -319,13 +386,18 @@ async fn archived(
         }),
         session,
     )
-    .await?;
+    .await
+    .map_err(failed("log.read"))?;
     ensure!(
         response.status().is_success(),
         "log.read HTTP {}",
         response.status()
     );
-    let [mut answer]: [Value; 1] = serde_json::from_slice(&common::response_body(response).await?)?;
+    let body = common::response_body(response)
+        .await
+        .map_err(failed("log.read"))?;
+    let [mut answer]: [Value; 1] =
+        serde_json::from_slice(&body).map_err(|error| failed("log.read")(error.into()))?;
     ensure!(
         answer["value"].get("incomplete").is_none(),
         "incomplete log.read"
