@@ -285,6 +285,8 @@ async fn exercise(
         file["projects"][0]["apps"][APP]["connections"]["upstream"] = OAUTH.into();
     })
     .await?;
+    // Deployment resolves the alias to a connection id (crates/env/src/env/operation.rs).
+    env.deploy(&source, APP).await?;
     if let Err(error) = call("GET", "21", Success).await {
         failures.push(error.to_string());
     } else {
