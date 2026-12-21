@@ -22,18 +22,11 @@ use wamn_platform_install::install::LOGS;
 
 const APP: &str = "https";
 const CONNECTION: &str = "sheets";
-const CREATE: &str = "/v4/spreadsheets";
 const MISSING: &str = "/v4/spreadsheets/not-a-sheet/values/A1";
 
 #[derive(Deserialize)]
 struct Credential {
     private_key: SecretString,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Spreadsheet {
-    spreadsheet_id: String,
 }
 
 #[derive(Deserialize)]
@@ -59,9 +52,13 @@ struct Detail {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires: cluster, bin:helm, env:WAMN_GOOGLE_KEY_FILE"]
+#[ignore = "requires: cluster, bin:helm, env:WAMN_GOOGLE_KEY_FILE, env:WAMN_GOOGLE_SHEET_ID"]
 async fn google_sheets() -> Result<()> {
     let path = std::env::var_os("WAMN_GOOGLE_KEY_FILE").context("locate Google key file")?;
+    let sheet = std::env::var("WAMN_GOOGLE_SHEET_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .context("missing or empty WAMN_GOOGLE_SHEET_ID")?;
     let bytes = zeroize::Zeroizing::new(
         std::fs::read(path).map_err(|error| failed("read Google key file")(error.into()))?,
     );
@@ -83,109 +80,103 @@ async fn google_sheets() -> Result<()> {
     )
     .await?;
 
+    let path = format!("/v4/spreadsheets/{sheet}/values/A1:B2");
+    let values: [[String; 2]; 2] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Uuid::new_v4().to_string()));
     let start = Timestamp::now() - Duration::from_secs(1);
-    let mut failures = Vec::new();
-    let mut expected = vec![("POST", CREATE.to_owned())];
-    // The spreadsheet stays in Drive until the service account is deleted after the run.
-    let title = format!("wamn-journey-{}", Uuid::new_v4());
-    let create = send(
+    let put = send(
         &routes,
-        "POST",
-        CREATE,
-        json!({"properties":{"title":title}}),
+        "PUT",
+        &format!("{path}?valueInputOption=RAW"),
+        json!({"range":"A1:B2","majorDimension":"ROWS","values":values}),
     )
     .await;
-    let sheet = Spreadsheet::deserialize(&create["value"]["body"]).ok();
-    let refused = matches!(observed(&create), Some(401 | 403));
-    if let Some(sheet) = sheet.filter(|s| success(&create) && !s.spreadsheet_id.is_empty()) {
-        let path = format!("{CREATE}/{}/values/A1:B2", sheet.spreadsheet_id);
-        let values = [["a", "b"], ["c", "d"]];
-        let put = send(
-            &routes,
-            "PUT",
-            &format!("{path}?valueInputOption=RAW"),
-            json!({"range":"A1:B2","majorDimension":"ROWS","values":values}),
-        )
-        .await;
-        if !success(&put) {
-            failures.push(failure("write", &put));
-        }
-        let get = send(&routes, "GET", &path, Value::Null).await;
-        if !success(&get)
-            || !Cells::deserialize(&get["value"]["body"]).is_ok_and(|cells| cells.values == values)
-        {
-            failures.push(failure("read", &get));
-        }
-        expected.push(("PUT", format!("{path}?valueInputOption=redacted")));
-        expected.push(("GET", path));
-    } else if !refused {
-        failures.push(failure("create", &create));
-    }
-    if !refused {
-        let missing = send(&routes, "GET", MISSING, Value::Null).await;
-        if missing["error"]["code"] != "upstream_error"
-            || missing["error"]["detail"]["observed"] != "404"
-        {
-            failures.push(failure("missing sheet", &missing));
-        }
-        expected.push(("GET", MISSING.to_owned()));
-    }
-    // request.send returns only the upstream status. The create event carries Google's reason.
+    let get = send(&routes, "GET", &path, Value::Null).await;
+    let missing = send(&routes, "GET", MISSING, Value::Null).await;
     let end = Timestamp::now() + Duration::from_secs(1);
-    let mut reason = None;
-    match archived(&env, &session, start, end).await {
-        Ok(rows) => {
-            for row in rows {
-                let text = row.to_string();
-                if text.contains(&auth.key_id)
-                    || key
-                        .private_key
-                        .expose_secret()
-                        .lines()
-                        .any(|line| text.contains(line))
-                {
-                    failures.push("credential in event".into());
-                    continue;
-                }
-                if row["message"] != "connection call" {
-                    continue;
-                }
-                let Some(fields) = row["fields_json"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                else {
-                    failures.push("invalid connection fields".into());
-                    continue;
-                };
-                let Some(index) = expected.iter().position(|(method, path)| {
-                    fields["method"] == *method
-                        && fields["target"]
-                            .as_str()
-                            .is_some_and(|target| target.ends_with(path))
-                }) else {
-                    failures.push("unexpected or duplicate connection call".into());
-                    continue;
-                };
-                let (method, _) = expected.swap_remove(index);
-                if refused && method == "POST" {
-                    reason = row["response_body"].as_str().and_then(google_reason);
-                }
-                if let Err(error) = check_event(&row, &fields, method) {
-                    failures.push(format!("{method} {error}"));
-                }
-            }
-            for (method, _) in expected {
-                failures.push(format!("missing {method} connection call"));
-            }
+
+    let read = success(&get)
+        && Cells::deserialize(&get["value"]["body"]).is_ok_and(|cells| cells.values == values);
+    let not_found = missing["error"]["code"] == "upstream_error"
+        && missing["error"]["detail"]["observed"] == "404";
+    let put_target = format!("{path}?valueInputOption=redacted");
+    let mut calls = [
+        (
+            "write",
+            "PUT",
+            put_target.as_str(),
+            (!success(&put)).then_some(&put),
+            None,
+        ),
+        ("read", "GET", path.as_str(), (!read).then_some(&get), None),
+        (
+            "missing sheet",
+            "GET",
+            MISSING,
+            (!not_found).then_some(&missing),
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    let rows = archived(&env, &session, start, end)
+        .await
+        .unwrap_or_else(|error| {
+            failures.push(format!("{error:#}"));
+            Vec::new()
+        });
+    for row in &rows {
+        let text = row.to_string();
+        if text.contains(&auth.key_id)
+            || key
+                .private_key
+                .expose_secret()
+                .lines()
+                .any(|line| text.contains(line))
+        {
+            failures.push("credential in event".into());
+            continue;
         }
-        Err(error) => failures.push(format!("{error:#}")),
+        if row["message"] != "connection call" {
+            continue;
+        }
+        let Some(fields) = row["fields_json"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            failures.push("invalid connection fields".into());
+            continue;
+        };
+        let Some((step, method, _, _, event)) =
+            calls.iter_mut().find(|(_, method, path, _, event)| {
+                event.is_none()
+                    && fields["method"] == *method
+                    && fields["target"]
+                        .as_str()
+                        .is_some_and(|target| target.ends_with(*path))
+            })
+        else {
+            failures.push("unexpected or duplicate connection call".into());
+            continue;
+        };
+        *event = Some(row);
+        if let Err(error) = check_event(row, &fields, method) {
+            failures.push(format!("{step} {error}"));
+        }
     }
-    if refused {
-        failures.push(format!(
-            "{} Google service account reason {}",
-            failure("create", &create),
-            reason.as_deref().unwrap_or("unavailable")
-        ));
+    for (step, method, _, answer, event) in calls {
+        if event.is_none() {
+            failures.push(format!("missing {step} {method} connection call"));
+        }
+        if let Some(answer) = answer {
+            let reason = event
+                .and_then(|row| row["response_body"].as_str())
+                .and_then(google_reason);
+            failures.push(format!(
+                "{} Google reason {}",
+                failure(step, answer),
+                reason.as_deref().unwrap_or("unavailable")
+            ));
+        }
     }
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
@@ -198,7 +189,7 @@ fn google_reason(body: &str) -> Option<String> {
         .into_iter()
         .find_map(|d| d.reason)
         .or(error.status)
-        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
 fn success(answer: &Value) -> bool {
