@@ -146,7 +146,14 @@ async fn exercise(config: &Responder, requests: &Requests) -> Result<()> {
             Outcome::Timeout => error["code"] == "timeout",
             Outcome::Inactive => error["code"] == "internal_error",
         };
-        ensure!(ok, "unexpected result for {method} {path}");
+        // The message carries no header and no body.
+        ensure!(
+            ok,
+            "unexpected result for {method} {path}: status {} error {} detail {}",
+            answer["value"]["status"],
+            error["code"],
+            error["detail"]
+        );
         if !matches!(outcome, Outcome::Quiet) {
             expected.push((method, part, outcome));
         }
