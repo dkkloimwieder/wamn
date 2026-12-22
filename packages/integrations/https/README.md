@@ -12,12 +12,35 @@ Use a fresh `request_id` for each new call.
 ```
 
 Use GET, POST, PUT, PATCH or DELETE. Start the path with `/` and include the query there.
+The path cannot be `/` alone or start with `//`.
 A null body omits the body and content type. Other values go as JSON with
 `application/json` unless you supply a content type.
 
 A successful result looks like `{"status":200,"headers":{"content-type":"application/json"},"body":[{"id":1}]}`.
 Header names are lowercase. Empty bodies return null and non-JSON bodies return strings.
 For a status outside 200–299, `http_error` carries the status in `detail.observed`.
+
+## When the answer is lost
+
+A success response often means only that the external system accepted the request.
+Read its documentation to see whether it honors `Idempotency-Key`.
+The key helps only if it does. Send one header with a nonempty value in `headers`.
+
+```json
+[{"request_id":"items-2","value":{"method":"POST","path":"/items","headers":[{"name":"Idempotency-Key","value":"create-item-42"}],"body":{"name":"Part 42"}}}]
+```
+
+If the external system uses another header name, send that name in `headers`.
+The platform does not recognize it as an idempotency key.
+
+Without `Idempotency-Key`, `outcome-unknown` means the host sent a POST or PATCH and lost the answer.
+The external system can already have done the work.
+Repeating the same `request_id` does not send the call again.
+It returns `in-progress` and later `outcome-unknown`.
+Look for the record in the external system before you send a new `request_id`.
+
+With `Idempotency-Key`, or for GET, PUT or DELETE, a lost answer returns `retry` or `timeout`.
+Repeat the same request with the same `request_id` and the same header value if present.
 
 ## Connection
 

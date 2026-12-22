@@ -109,7 +109,7 @@ async fn exercise(
     tokens: &Tokens,
     failures: &mut Vec<String>,
 ) -> Result<()> {
-    use Outcome::{Disabled, HttpError, Inactive, Quiet, Success, Timeout};
+    use Outcome::{Disabled, HttpError, Inactive, Quiet, Success, Timeout, Unknown};
     let env = Org::create().await?.apply(APP).await?;
     let org = &env.org;
     let (admin, session) = host::member(org, &format!("admin-{}@example.com", org.name)).await?;
@@ -215,10 +215,12 @@ async fn exercise(
     let mut expected = Vec::new();
     let mut retry_codes = BTreeMap::new();
     let mut jwt_start = 0;
-    // Each logged call has a distinct method and path, including credential changes.
     let mut call = async |method: &'static str, part: &'static str, outcome: Outcome| {
         let path = format!("/part/{part}");
-        let send_part = || send(&routes, method, &path, false);
+        let idempotency_key = outcome.keyed(method).then(|| Uuid::new_v4().to_string());
+        let send_part = || send(&routes, method, &path, false, idempotency_key.as_deref());
+        let before =
+            matches!(outcome, Outcome::Retry).then(|| (tokens.requests(), tokens.issued()));
         if part == "31" {
             jwt_start = tokens.requests();
         }
@@ -239,6 +241,19 @@ async fn exercise(
         } else {
             send_part().await
         };
+        if let Some((requests, issued)) = before {
+            if tokens.requests() <= requests {
+                failures.push(format!("{path} missing token request"));
+            }
+            if tokens.issued() != issued {
+                failures.push(format!("{path} issued tokens changed"));
+            }
+        }
+        if let Some(key) = idempotency_key
+            && !matches!(tokens.take_part_keys().as_slice(), [seen] if seen == key.as_str())
+        {
+            failures.push(format!("{path} expected the supplied Idempotency-Key once"));
+        }
         let count = match part {
             "21" | "22" => Some(1),
             "23" => Some(2),
@@ -277,6 +292,7 @@ async fn exercise(
             Outcome::HttpError(status) => {
                 error["code"] == "http_error" && error["detail"]["observed"] == status
             }
+            Outcome::Unknown => error["code"] == "outcome-unknown",
             Outcome::Timeout => error["code"] == "timeout",
             Outcome::Retry => {
                 retry_codes.insert(part, error["code"].as_str().unwrap_or("missing").to_owned());
@@ -315,13 +331,23 @@ async fn exercise(
     call("GET", "missing", HttpError("404")).await?;
     call("GET", "fail", HttpError("500")).await?;
     call("GET", "slow", Timeout).await?;
+    call("POST", "14", Success).await?;
+    call("POST", "slow", Unknown).await?;
+    call("POST", "slow", Timeout).await?;
     change(CONNECTION, "connection.deactivate", None, None).await?;
     call("GET", "10", Inactive).await?;
     change(CONNECTION, "connection.activate", right, None).await?;
     call("GET", "11", Success).await?;
     let before = requests.0.lock().unwrap().len();
     ensure!(before > 0, "empty responder log");
-    send(&Routes::for_app(&env, APP, other)?, "GET", "/part/7", true).await?;
+    send(
+        &Routes::for_app(&env, APP, other)?,
+        "GET",
+        "/part/7",
+        true,
+        None,
+    )
+    .await?;
     ensure!(
         requests.0.lock().unwrap().len() == before,
         "refused request reached responder"
@@ -410,21 +436,28 @@ enum Outcome {
     Success,
     HttpError(&'static str),
     Timeout,
+    Unknown,
     Inactive,
     Disabled,
     Quiet,
 }
 
 fn part_body(method: &str, part: &str) -> Value {
-    if method == "PUT" {
+    if matches!(method, "PUT" | "POST") {
         json!({"number":part,"stored":false})
     } else {
         json!({"number":part,"name":format!("Part {part}")})
     }
 }
 
-fn put_body() -> Value {
-    json!({"name":"x"})
+impl Outcome {
+    fn keyed(&self, method: &str) -> bool {
+        method == "POST" && !matches!(self, Self::Unknown)
+    }
+}
+
+fn write_body(keyed: bool) -> Value {
+    json!({"name":if keyed { "y" } else { "x" }})
 }
 
 /// The type of a failed `request.send` call, without the request or response text.
@@ -437,13 +470,23 @@ fn error_class(error: &anyhow::Error) -> String {
     error.to_string()
 }
 
-async fn send(routes: &Routes, method: &str, path: &str, denied: bool) -> Result<Value> {
+async fn send(
+    routes: &Routes,
+    method: &str,
+    path: &str,
+    denied: bool,
+    idempotency_key: Option<&str>,
+) -> Result<Value> {
     let id = Uuid::now_v7().to_string();
     // Diagnostics see guest headers before the host replaces this value.
+    let mut headers = vec![json!({"name":"authorization","value":"placeholder"})];
+    if let Some(key) = idempotency_key {
+        headers.push(json!({"name":"Idempotency-Key","value":key}));
+    }
     let input = json!([{"request_id":id,"value":{
         "method":method,"path":path,
-        "headers":[{"name":"authorization","value":"placeholder"}],
-        "body":(method=="PUT").then(put_body)
+        "headers":headers,
+        "body":matches!(method,"PUT" | "POST").then(|| write_body(idempotency_key.is_some()))
     }}]);
     let response = routes
         .client
@@ -563,8 +606,13 @@ fn check_events(
             continue;
         }
         let target = fields["target"].as_str().context("missing target")?;
-        let Some(index) = expected.iter().position(|(method, part, _)| {
-            fields["method"] == *method && target.ends_with(&format!("/part/{part}"))
+        // The two slow POSTs differ only in their bodies once the guest extracts the key.
+        let Some(index) = expected.iter().position(|(method, part, outcome)| {
+            fields["method"] == *method
+                && target.ends_with(&format!("/part/{part}"))
+                && !(*method == "POST"
+                    && *part == "slow"
+                    && body_json(&row["request_body"]) != Some(write_body(outcome.keyed(method))))
         }) else {
             failures.push("unexpected or duplicate connection call".into());
             continue;
@@ -593,6 +641,10 @@ fn check_events(
     Ok(())
 }
 
+fn body_json(body: &Value) -> Option<Value> {
+    serde_json::from_str(body.as_str()?).ok()
+}
+
 fn check_call(
     row: &Value,
     fields: &Value,
@@ -601,7 +653,7 @@ fn check_call(
     outcome: &Outcome,
 ) -> Result<()> {
     let level = match outcome {
-        Outcome::HttpError("500") | Outcome::Timeout => "error",
+        Outcome::HttpError("500") | Outcome::Timeout | Outcome::Unknown => "error",
         Outcome::HttpError(_) => "warn",
         Outcome::Inactive => "critical",
         _ => "info",
@@ -610,6 +662,10 @@ fn check_call(
         matches!(outcome, Outcome::Retry) || row["severity"] == level,
         "expected {level} severity"
     );
+    let slow_post = method == "POST" && part == "slow";
+    if slow_post {
+        ensure!(fields["effect"] == "uncertain", "expected uncertain effect");
+    }
     let mut masked = false;
     for key in ["request_headers", "response_headers"] {
         for pair in fields[key].as_array().into_iter().flatten() {
@@ -623,26 +679,23 @@ fn check_call(
         }
     }
     ensure!(masked, "missing masked authorization");
-    if method == "PUT" {
+    if matches!(method, "PUT" | "POST") {
         for (key, body) in [
-            ("request_body", put_body()),
+            ("request_body", write_body(outcome.keyed(method))),
             ("response_body", part_body(method, part)),
         ] {
             let disposition = &fields[format!("{key}_disposition")];
-            if matches!(outcome, Outcome::Disabled) {
+            if slow_post && key == "response_body" {
+                ensure!(disposition == "none", "unexpected response body");
+            } else if matches!(outcome, Outcome::Disabled) {
                 ensure!(
                     row[key] == "__wamn_nope" && disposition == "disabled",
                     "expected disabled body"
                 );
             } else {
                 ensure!(
-                    disposition == "present"
-                        && row[key]
-                            .as_str()
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                            .as_ref()
-                            == Some(&body),
-                    "unexpected PUT body"
+                    disposition == "present" && body_json(&row[key]) == Some(body),
+                    "unexpected {method} body"
                 );
             }
         }

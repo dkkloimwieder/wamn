@@ -31,7 +31,9 @@ The host commits the request claim before it invokes the component, then records
 Use `"record_type":null` to select `customer` for record operations and push.
 Set `record_type` to select another type.
 For `record.create`, set `external_id` to use PUT with `eid:<external_id>` in the path.
-If the first answer is lost, retrying `record.create` with a null `external_id` can create a second record.
+If the host sent a POST or PATCH and lost its answer, the operation returns `outcome-unknown`. The same `request_id` does not send it again.
+For `suiteql.query` and `sync.pull`, use a new `request_id`, because they only read.
+For `record.create` with a null `external_id`, look for the record in NetSuite first. A new `request_id` can create a second record.
 Use the same `external_id` on each attempt to target one record.
 The component percent-encodes identifiers in paths and query parameters.
 Use path identifiers without slashes, backslashes, or null bytes.

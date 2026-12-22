@@ -446,10 +446,12 @@ The host does not enforce this practice. Each operation receives the external co
 A begun claim has a null `result` until it finishes.
 An unfinished claim answers `in-progress` until its age exceeds `MAX_HOST_CALL_DURATION` plus five seconds for clock skew, or 35 seconds in total.
 After that boundary it answers `outcome-unknown`. A late completion can still record its result.
-HTTP requests, integration exports and blob storage calls end at the invocation deadline.
+Outbound HTTP requests end at least one second before the invocation deadline.
+Integration exports and blob storage calls end at the invocation deadline.
 A commit whose answer is lost also leaves its outcome unknown.
 
-A refused item leaves no row, so its key is free again, and a later different request under that key does its work.
+The host keeps the unfinished claim for an [unknown HTTP outcome](execution.md#unknown-http-outcome) outside a host transaction.
+Otherwise a refused item leaves no row, so its key is free again, and a later different request under that key does its work.
 A retry that answers a stored result commits nothing, so no event publishes a second time.
 When the write-log insert claims a key, it returns the supplied `idempotency_key`. An application row insert returns the new row's ID through `RETURNING`.
 No application table implements or references the claim. The stored result names the rows that the work wrote.
