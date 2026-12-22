@@ -52,7 +52,8 @@ fn signed_urls_in_request_and_response_headers() {
     response.headers = headers();
     let result = Ok(response);
     for log_payload in [false, true] {
-        let mut event = CallEvent::new(&InvocationScopes::default(), "call", "web", &request);
+        let scopes = InvocationScopes::default();
+        let mut event = CallEvent::new(&scopes, "call", "web", &request);
         event.answer = Some(answer(Severity::Info, log_payload));
         event.finish(&result);
         let data = fields(&lines.try_recv().unwrap());

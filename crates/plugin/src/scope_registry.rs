@@ -34,6 +34,7 @@ pub struct Authority {
     pub transaction: Option<OperationTransaction>,
     pub wal_position: Option<String>,
     pub(crate) read: bool,
+    pub(crate) http_outcome_unknown: bool,
 }
 
 /// Register the project_env_key identity for a component id from workload bind.

@@ -19,6 +19,8 @@ pub(super) struct Attempts {
 }
 
 pub(super) struct CallEvent<'a> {
+    scopes: &'a InvocationScopes,
+    scope: &'a str,
     pub requirement: &'a str,
     pub request: &'a Request,
     pub caller: CallContext,
@@ -63,13 +65,15 @@ fn outcome(result: Option<ResultRef<'_>>) -> (&'static str, Severity) {
 
 impl<'a> CallEvent<'a> {
     pub fn new(
-        scopes: &InvocationScopes,
-        scope: &str,
+        scopes: &'a InvocationScopes,
+        scope: &'a str,
         requirement: &'a str,
         request: &'a Request,
     ) -> Self {
         let started = Instant::now();
         Self {
+            scopes,
+            scope,
             started,
             caller: CallContext::new(scopes, scope),
             workload: None,
@@ -92,9 +96,28 @@ impl<'a> CallEvent<'a> {
         let attempts = &self.attempts;
         let observed = &attempts.observed;
         let cancelled = result.is_none() || observed.cancelled;
-        let uncertain = matches!(result, Some(Err(ConnectionError::Transport(_))))
-            || matches!(attempts.failed, Some(ConnectionError::Transport(_)))
-            || (cancelled && (observed.dispatched || observed.partial.is_some()));
+        let error = attempts
+            .failed
+            .as_ref()
+            .or_else(|| result.and_then(Result::err));
+        let transport = matches!(error, Some(ConnectionError::Transport(_)));
+        let timeout = matches!(error, Some(ConnectionError::Timeout));
+        if observed.dispatched
+            && (result.is_none()
+                || transport
+                || timeout
+                || matches!(error, Some(ConnectionError::ResponseLost)))
+            && self.request.idempotency_key.is_none()
+            && (self.request.method.eq_ignore_ascii_case("POST")
+                || self.request.method.eq_ignore_ascii_case("PATCH"))
+        {
+            self.scopes
+                .update_existing::<crate::scope_registry::Authority, _>(self.scope, |record| {
+                    record.http_outcome_unknown = true;
+                });
+        }
+        let uncertain = transport
+            || ((cancelled || timeout) && (observed.dispatched || observed.partial.is_some()));
         let (name, mut level) = outcome(result);
         let failed = attempts
             .failed

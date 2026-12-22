@@ -170,14 +170,7 @@ impl CredentialProvider for LocalProject {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires: docker, bin:helm"]
-async fn reads_pass_during_throttling() -> anyhow::Result<()> {
-    let db = database::project().await?;
-    let project_env = wamn_registry::name::project_database_key(&db.database).unwrap();
-    let triple = project_env.triple();
-    let project = triple.project.clone();
-    let operation: CanonicalName = "fixture:order/get@1.0.0".parse()?;
+pub(crate) fn local_store(db: &database::Project) -> anyhow::Result<WamnPostgres> {
     let credentials = ClassCredentials::default()
         .with_class(
             AuthorityClass::GuestSql,
@@ -187,14 +180,27 @@ async fn reads_pass_during_throttling() -> anyhow::Result<()> {
             AuthorityClass::Platform,
             db.login_url(WorkloadRoleFamily::Platform.login_name())?,
         );
-    let host = throttled(
-        WamnPostgres::with_provider(Arc::new(LocalProject(ProjectConfig {
+    Ok(WamnPostgres::with_provider(Arc::new(LocalProject(
+        ProjectConfig {
             credentials,
             guest_pool_max_size: 1,
             platform_pool_max_size: 1,
             wait_timeout_ms: 5000,
             statement_timeout_ms: 5000,
-        }))),
+        },
+    ))))
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn reads_pass_during_throttling() -> anyhow::Result<()> {
+    let db = database::project().await?;
+    let project_env = wamn_registry::name::project_database_key(&db.database).unwrap();
+    let triple = project_env.triple();
+    let project = triple.project.clone();
+    let operation: CanonicalName = "fixture:order/get@1.0.0".parse()?;
+    let host = throttled(
+        local_store(&db)?,
         triple,
         operation.clone(),
         policy(AppOperationType::Read, true),
