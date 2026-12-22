@@ -1,27 +1,50 @@
 import { Dynamic, type ComponentProps, type JSX } from "@solidjs/web";
-import { createEffect, Errored, Show, untrack, type Component } from "solid-js";
-import { Theme } from "@wfe/components";
+import { createEffect, Errored, For, Show, untrack, type Component } from "solid-js";
+import { Field, FieldValue, FormActions, FormFieldColumns, FormGrid, FormSection, Label } from "@wfe/components";
 import type { ScreenProps } from "./shell";
 import { DashboardPanel, DashboardShell, EntryPanel, type DashboardShellProps } from "@wfe/components/layout";
 import "./page.css";
 
-export function Page(props: { title?: string; actions?: JSX.Element; children?: JSX.Element }): JSX.Element {
+export function Page(props: { children?: JSX.Element }) {
+  return <DashboardPanel>{props.children}</DashboardPanel>;
+}
+
+type Detail = readonly [string, JSX.Element];
+export function RecordPage(props: {
+  title: string;
+  actions?: JSX.Element;
+  fields: readonly Detail[];
+  children?: JSX.Element;
+}) {
+  const columns = () => {
+    const middle = Math.ceil(props.fields.length / 2);
+    return [props.fields.slice(0, middle), props.fields.slice(middle)] as const;
+  };
   return (
-    <DashboardPanel>
-      <Show when={props.title}>
-        {(title) => (
-          <div class="ui-form-actions" style={{ "align-items": "center", "justify-content": "space-between" }}>
-            <h1>{title()}</h1>
-            <Show when={props.actions}>
-              <div class="ui-form-actions" role="group" aria-label="Record actions">
-                {props.actions}
-              </div>
-            </Show>
-          </div>
-        )}
+    <>
+      <Show when={props.actions}>
+        <FormActions role="group" aria-label="Record actions" align="start" class="platform-commands">
+          {props.actions}
+        </FormActions>
       </Show>
+      <FormGrid spacing="sections" fieldWidth={2}>
+        <FormSection label={props.title} framed>
+          <FormFieldColumns columns={columns()}>
+            {(column) => (
+              <For each={column()} keyed={false}>
+                {(item) => (
+                  <Field readonly>
+                    <Label>{item()[0]}</Label>
+                    <FieldValue value={item()[1]} renderValue={() => item()[1]} />
+                  </Field>
+                )}
+              </For>
+            )}
+          </FormFieldColumns>
+        </FormSection>
+      </FormGrid>
       {props.children}
-    </DashboardPanel>
+    </>
   );
 }
 
@@ -39,7 +62,7 @@ type LinkProps = Pick<ComponentProps<"a">, "children" | "title" | "aria-current"
 };
 
 function AccentLink(props: LinkProps): JSX.Element {
-  return <a {...props} style={{ color: "var(--ui-accent)" }} />;
+  return <a {...props} class="platform-link" />;
 }
 
 export function NavigationLink(
@@ -73,31 +96,31 @@ export function NavigationLink(
 }
 
 export function EntryPage(props: { title: string; children: JSX.Element }): JSX.Element {
+  createEffect(
+    () => props.title,
+    (title) => {
+      document.title = title + " | WAMN";
+    },
+  );
   return (
-    <Theme>
-      <main>
-        <EntryPanel>
-          <h1>{props.title}</h1>
-          {props.children}
-        </EntryPanel>
-      </main>
-    </Theme>
+    <main>
+      <EntryPanel>
+        <h1>{props.title}</h1>
+        {props.children}
+      </EntryPanel>
+    </main>
   );
 }
 
 export function Frame(props: DashboardShellProps): JSX.Element {
-  return (
-    <Theme>
-      <DashboardShell {...props} style={{ height: "100dvh", ...props.style }} />
-    </Theme>
-  );
+  return <DashboardShell {...props} class="platform-dashboard" />;
 }
 
 export function NotFound(props: { home?: string }): JSX.Element {
   return (
     <EntryPage title="No page here">
       <p>This address names no page.</p>
-      <a style={{ color: "var(--ui-accent)" }} href={props.home ?? "/"}>
+      <a class="platform-link" href={props.home ?? "/"}>
         {props.home ? "Go to audience home" : "Go home"}
       </a>
     </EntryPage>

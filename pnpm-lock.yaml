@@ -340,9 +340,6 @@ importers:
       '@wfe/generator':
         specifier: workspace:*
         version: link:../wfe/packages/generator
-      '@wfe/shell':
-        specifier: workspace:*
-        version: link:../wfe/packages/shell
       solid-js:
         specifier: 2.0.4
         version: 2.0.4

@@ -1,5 +1,6 @@
 import { createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
-import { AlertDialog } from "@wfe/components";
+import { iconEllipsis } from "@wfe/components/icons";
+import { Icon, DropdownMenu, AlertDialog, FormActions, FormSection } from "@wfe/components";
 import { Button, FieldError, Input } from "@wfe/components/fields";
 import { DashboardPanel } from "@wfe/components/layout";
 import { createForm, type FormRowErrors } from "@wfe/form";
@@ -96,43 +97,58 @@ function ProjectForm(props: {
       return { ok: true };
     },
   });
+  const title = entry ? `Edit ${entry.name}` : "Add project";
   return (
-    <FormView
-      description={{
-        id: "environment-project",
-        title: entry ? `Edit ${entry.name}` : "Add project",
-        fields: [
-          { field: "name", label: "Project", control: "select" },
-          { field: "instances", label: "Instances", control: "number", empty: "undefined" },
-          { field: "storage", label: "Storage", control: "text" },
-          { field: "cpu", label: "CPU", control: "text" },
-          { field: "memory", label: "Memory", control: "text" },
-          { field: "cadence", label: "Backup cadence", control: "text" },
-          { field: "retention", label: "Backup retention", control: "text" },
+    <FormSection label={title} framed>
+      <FormView
+        aria-label={title}
+        description={
           {
-            field: "apps", label: "Applications", control: "repeat",
+            id: "environment-project",
+            layout: {
+              fieldColumns: [
+                ["name", "instances", "storage", "cpu"],
+                ["memory", "cadence", "retention"],
+              ],
+            },
             fields: [
-              { field: "name", label: "Application name", control: "text" },
-              { field: "package", label: "Client package", control: "text" },
-              { field: "web", label: "Client release digest", control: "text" },
+              { field: "name", label: "Project", control: "select" },
+              { field: "instances", label: "Instances", control: "number", empty: "undefined" },
+              { field: "storage", label: "Storage", control: "text" },
+              { field: "cpu", label: "CPU", control: "text" },
+              { field: "memory", label: "Memory", control: "text" },
+              { field: "cadence", label: "Backup cadence", control: "text" },
+              { field: "retention", label: "Backup retention", control: "text" },
+              {
+                field: "apps",
+                label: "Applications",
+                control: "repeat",
+                fields: [
+                  { field: "name", label: "Application name", control: "text" },
+                  { field: "package", label: "Client package", control: "text" },
+                  { field: "web", label: "Client release digest", control: "text" },
+                ],
+              },
             ],
+            submit: { id: "save", label: "Save project" },
+            actions: [{ id: "cancel", label: "Cancel", variant: "ghost" }],
+          } as const satisfies FormDescription<typeof defaults>
+        }
+        messages={{ addRow: "Add application", removeRow: "Remove application" }}
+        bindings={{
+          form,
+          choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
+          disabled: (field) => field === "name" && !!entry,
+          repeated: {
+            apps: {
+              rowKey: (row) => row.id,
+              createRow: () => ({ id: crypto.randomUUID(), name: "", package: "", web: "" }),
+            },
           },
-        ],
-        submit: { id: "save", label: "Save project" },
-        actions: [{ id: "cancel", label: "Cancel", variant: "ghost" }],
-      } as const satisfies FormDescription<typeof defaults>}
-      messages={{ addRow: "Add application", removeRow: "Remove application" }}
-      bindings={{
-        form,
-        choices: { name: () => props.choices.map((name) => ({ value: name, label: name })) },
-        disabled: (field) => field === "name" && !!entry,
-        repeated: { apps: {
-          rowKey: (row) => row.id,
-          createRow: () => ({ id: crypto.randomUUID(), name: "", package: "", web: "" }),
-        } },
-        actions: { cancel: { run: props.onCancel } },
-      }}
-    />
+          actions: { cancel: { run: props.onCancel } },
+        }}
+      />
+    </FormSection>
   );
 }
 
@@ -235,58 +251,80 @@ export function EnvironmentProjects(props: {
   };
 
   return (
-    <DashboardPanel role="region" aria-label="Projects in this environment">
-      <h2>Projects in this environment</h2>
-      <Show when={trouble()}>
-        {(message) => <FieldError role="alert">{message()}</FieldError>}
+    <DashboardPanel role="region" title="Projects in this environment">
+      <Show when={trouble()}>{(message) => <FieldError role="alert">{message()}</FieldError>}</Show>
+      <Show when={!document() && !trouble()}>
+        <p role="status">Loading environment document.</p>
       </Show>
-      <Show when={!document() && !trouble()}><p role="status">Loading environment document.</p></Show>
       <Show when={!document() && trouble()}>
         <Button onClick={() => run(refresh)}>Retry</Button>
       </Show>
       <Show when={document()}>
         <Records
           id="environment-projects"
+          alignment={{ instances: "right" }}
+          embedded
+          create={{ label: "Add project", run: () => void add(), disabled: busy() || !!editor() }}
           title="Projects"
           rows={projects()}
           rowKey={(entry) => entry.name}
-          refresh={() => busy() ? undefined : refresh()}
+          refresh={() => (busy() ? undefined : refresh())}
           columns={[
-            { id: "name", header: "Project", accessorKey: "name" },
-            { id: "instances", header: "Instances", accessorFn: (entry) => entry.database.instances },
-            { id: "storage", header: "Storage", accessorFn: (entry) => entry.database.storage },
-            { id: "cpu", header: "CPU", accessorFn: (entry) => entry.database.cpu },
-            { id: "memory", header: "Memory", accessorFn: (entry) => entry.database.memory },
-            { id: "cadence", header: "Backup cadence", accessorFn: (entry) => entry.database.backup?.cadence },
-            { id: "retention", header: "Backup retention", accessorFn: (entry) => entry.database.backup?.retention },
-            { id: "apps", header: "Applications", accessorFn: (entry) => Object.keys(entry.apps).join(", ") },
-            { id: "actions", header: "Actions" },
+            { id: "name", size: 125, header: "Project", accessorKey: "name" },
+            { id: "instances", size: 85, header: "Instances", accessorFn: (entry) => entry.database.instances },
+            { id: "storage", size: 85, header: "Storage", accessorFn: (entry) => entry.database.storage },
+            { id: "cpu", size: 60, header: "CPU", accessorFn: (entry) => entry.database.cpu },
+            { id: "memory", size: 80, header: "Memory", accessorFn: (entry) => entry.database.memory },
+            { id: "cadence", size: 130, header: "Backup cadence", accessorFn: (entry) => entry.database.backup?.cadence },
+            { id: "retention", size: 130, header: "Backup retention", accessorFn: (entry) => entry.database.backup?.retention },
+            { id: "apps", size: 135, header: "Applications", accessorFn: (entry) => Object.keys(entry.apps).join(", ") },
+            { id: "actions", size: 64, header: "Actions" },
           ]}
-          cells={{ actions: ({ row }) => (
-            <div class="ui-form-actions">
-              <Button disabled={busy() || !!editor()} onClick={() => setEditor({ entry: row, choices: [row.name] })}>
-                Edit
-              </Button>
-              <Show when={installed(row.name)} fallback={
-                <Button disabled={busy() || !!editor()} onClick={() => discard(row.name)}>Discard project</Button>
-              }>
-                <Button disabled={busy() || !!editor()} onClick={() => remove(row.name, false)}>
-                  Remove from environment
-                </Button>
-                <Button disabled={busy() || !!editor()} onClick={() => {
-                  setTypedName("");
-                  setConfirmation(row.name);
-                }}>
-                  Remove and delete data
-                </Button>
-              </Show>
-            </div>
-          ) }}
+          cells={{
+            actions: (cell) => (
+              <DropdownMenu>
+                <DropdownMenu.Trigger
+                  aria-label={`Actions for ${cell.row.name}`}
+                  kind="icon"
+                  variant="ghost"
+                  disabled={busy() || !!editor()}
+                >
+                  <Icon glyph={iconEllipsis} />
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content>
+                    <DropdownMenu.Item onSelect={() => setEditor({ entry: cell.row, choices: [cell.row.name] })}>
+                      Edit
+                    </DropdownMenu.Item>
+                    <Show
+                      when={installed(cell.row.name)}
+                      fallback={
+                        <DropdownMenu.Item onSelect={() => discard(cell.row.name)}>Discard project</DropdownMenu.Item>
+                      }
+                    >
+                      <DropdownMenu.Item onSelect={() => remove(cell.row.name, false)}>
+                        Remove from environment
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        onSelect={() => {
+                          setTypedName("");
+                          setConfirmation(cell.row.name);
+                        }}
+                      >
+                        Remove and delete data
+                      </DropdownMenu.Item>
+                    </Show>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu>
+            ),
+          }}
         />
-        <div class="ui-form-actions">
-          <Button disabled={busy() || !!editor()} onClick={() => void add()}>Add project</Button>
-          <Button disabled={busy() || !!editor() || needsReload() || projects().length === 0} onClick={apply}>Apply</Button>
-        </div>
+        <FormActions align="start">
+          <Button disabled={busy() || !!editor() || needsReload() || projects().length === 0} onClick={apply}>
+            Apply
+          </Button>
+        </FormActions>
         <Show when={projects().length === 0}>
           <p>Add a project before applying. An environment document requires at least one project to apply.</p>
         </Show>

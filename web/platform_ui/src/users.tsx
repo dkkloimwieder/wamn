@@ -1,9 +1,9 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Button, FieldError, Input } from "@wfe/components/fields";
-import { Field, FieldValue, FormGrid, Icon, Label } from "@wfe/components";
+import { Icon, ValueDisplay } from "@wfe/components";
 import { FormView, type CustomFieldProps, type FormDescription } from "@wfe/generator";
-import { createLoad, createServerPage, createWrite, Records } from "./records";
+import { StateBadge, createLoad, createServerPage, createWrite, Records } from "./records";
 import { emailError } from "./email";
 import { createForm } from "@wfe/form";
 import {
@@ -15,7 +15,7 @@ import {
   type UserAccessResult,
   type UserListResultUsers,
 } from "./control-client";
-import { MissingPage, Page, RecordLink } from "./page";
+import { RecordPage, MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { envSegment } from "./address";
 import { outcomeMessage } from "./host-client";
@@ -35,7 +35,7 @@ function Users(props: ScreenProps): JSX.Element {
     },
   );
   return (
-    <div class="platform-table-screen">
+    <>
       <Show when={props.search.invitation === "invited" || props.search.invitation === "enrolled"}>
         <span role="status">
           {props.search.invitation === "invited" ? "User invited." : "User is already enrolled."}
@@ -45,6 +45,7 @@ function Users(props: ScreenProps): JSX.Element {
         refresh={refresh}
         paging={page}
         id="users"
+        alignment={{ org_admin: "center" }}
         title="Users"
         create={
           props.holds(user.invite.route.operation)
@@ -60,7 +61,7 @@ function Users(props: ScreenProps): JSX.Element {
           { id: "state", header: controlFields.user.status.title, accessorKey: "status", size: 170 },
           { id: "org_admin", header: controlFields.user.org_admin.title, accessorKey: "org_admin", size: 120 },
         ]}
-        formats={{ principal_id: "short-hash", org_admin: "boolean-symbol" }}
+        formats={{ state: "badge", principal_id: "short-hash", org_admin: "boolean-symbol" }}
         cells={{
           name: (cell) => (
             <RecordLink screen={props} path={`users/${encodeURIComponent(cell.row.principal_id)}`}>
@@ -69,7 +70,7 @@ function Users(props: ScreenProps): JSX.Element {
           ),
         }}
       />
-    </div>
+    </>
   );
 }
 
@@ -108,11 +109,12 @@ function InviteUser(props: ScreenProps): JSX.Element {
     },
   });
   return (
-    <Page title="Invite user">
+    <Page>
       <FormView
         description={
           {
             id: "invite-user",
+            layout: { fieldColumns: [["email"], ["display_name"]] },
             fields: [
               { field: "email", label: controlFields.inviteUser.email.title, control: "custom" },
               { field: "display_name", label: controlFields.inviteUser.display_name.title, control: "text" },
@@ -162,6 +164,7 @@ function createUserLoad(props: ScreenProps) {
       }
     }
     const result = value(outcome);
+    if (result.user) props.reportPrincipal?.(result.user);
     setAccess(result);
     setMissing(!result.user || (project !== undefined && result.projects.length === 0));
     return result;
@@ -196,8 +199,20 @@ function UserPage(props: ScreenProps): JSX.Element {
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={selectedUser()}>
         {(current) => (
-          <Page
-            title={current().display_name}
+          <RecordPage
+            title="User details"
+            fields={[
+              [controlFields.user.email.title, current().email],
+              [
+                controlFields.user.principal_id.title,
+                <span title={current().principal_id}>{current().principal_id}</span>,
+              ],
+              [controlFields.user.status.title, <StateBadge value={current().status} />],
+              [
+                controlFields.user.org_admin.title,
+                <ValueDisplay value={current().org_admin} format="boolean-symbol" />,
+              ],
+            ]}
             actions={
               <>
                 <Show
@@ -238,22 +253,7 @@ function UserPage(props: ScreenProps): JSX.Element {
                 </Show>
               </>
             }
-          >
-            <p>{current().email}</p>
-            <p>
-              {controlFields.user.status.title}: {current().status}
-            </p>
-            <FormGrid columns={2}>
-              <Field>
-                <Label>{controlFields.user.principal_id.title}</Label>
-                <FieldValue value={current().principal_id} format="short-hash" />
-              </Field>
-              <Field>
-                <Label>{controlFields.user.org_admin.title}</Label>
-                <FieldValue value={current().org_admin} format="boolean-symbol" />
-              </Field>
-            </FormGrid>
-          </Page>
+          />
         )}
       </Show>
     </Show>
@@ -281,69 +281,73 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
         {(text) => <FieldError role="alert">{text()}</FieldError>}
       </Show>
       <Show when={selectedUser()}>
-        <div class="platform-table-screen">
-          <Records
-            refresh={refresh}
-            paging={projectPage}
-            id="project-access"
-            title="Project access"
-            rows={projectPage.rows()}
-            rowKey={(entry) => entry.project}
-            columns={[
-              {
-                id: "project",
-                header: controlFields.current.projects.items.properties.project.title,
-                accessorKey: "project",
-              },
-              { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
-              {
-                id: "display_name",
-                header: controlFields.member.display_name.title,
-                accessorFn: (entry) => projectMember(entry)?.display_name,
-                size: 180,
-              },
-              {
-                id: "email",
-                header: controlFields.member.email.title,
-                accessorFn: (entry) => projectMember(entry)?.email,
-                size: 250,
-              },
-              {
-                id: "principal_id",
-                header: controlFields.member.principal_id.title,
-                accessorFn: (entry) => projectMember(entry)?.principal_id,
-                size: 120,
-              },
-              {
-                id: "org_admin",
-                header: controlFields.member.org_admin.title,
-                accessorFn: (entry) => projectMember(entry)?.org_admin,
-                size: 100,
-              },
-              {
-                id: "project_admin",
-                header: controlFields.member.project_admin.title,
-                accessorKey: "project_admin",
-              },
-              {
-                id: "memberships",
-                header: controlFields.member.envs.title,
-                accessorFn: (entry) => entry.envs.filter((env) => env.member).length,
-              },
-            ]}
-            formats={{ principal_id: "short-hash", org_admin: "boolean-symbol", project_admin: "boolean-symbol" }}
-            cells={{
-              project: (cell) => (
-                <RecordLink
-                  screen={props}
-                  path={`${userPath(props.params.principal!)}/projects/${encodeURIComponent(cell.row.project)}`}
-                >
-                  {cell.row.project}
-                </RecordLink>
-              ),
-            }}
-          />
-        </div>
+        <Records
+          refresh={refresh}
+          paging={projectPage}
+          id="project-access"
+          alignment={{ org_admin: "center", project_admin: "center" }}
+          title="Project access"
+          rows={projectPage.rows()}
+          rowKey={(entry) => entry.project}
+          columns={[
+            {
+              id: "project",
+              header: controlFields.current.projects.items.properties.project.title,
+              accessorKey: "project",
+            },
+            { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
+            {
+              id: "display_name",
+              header: controlFields.member.display_name.title,
+              accessorFn: (entry) => projectMember(entry)?.display_name,
+              size: 180,
+            },
+            {
+              id: "email",
+              header: controlFields.member.email.title,
+              accessorFn: (entry) => projectMember(entry)?.email,
+              size: 250,
+            },
+            {
+              id: "principal_id",
+              header: controlFields.member.principal_id.title,
+              accessorFn: (entry) => projectMember(entry)?.principal_id,
+              size: 120,
+            },
+            {
+              id: "org_admin",
+              header: controlFields.member.org_admin.title,
+              accessorFn: (entry) => projectMember(entry)?.org_admin,
+              size: 100,
+            },
+            {
+              id: "project_admin",
+              header: controlFields.member.project_admin.title,
+              accessorKey: "project_admin",
+            },
+            {
+              id: "memberships",
+              header: controlFields.member.envs.title,
+              accessorFn: (entry) => entry.envs.filter((env) => env.member).length,
+            },
+          ]}
+          formats={{
+            state: "badge",
+            principal_id: "short-hash",
+            org_admin: "boolean-symbol",
+            project_admin: "boolean-symbol",
+          }}
+          cells={{
+            project: (cell) => (
+              <RecordLink
+                screen={props}
+                path={`${userPath(props.params.principal!)}/projects/${encodeURIComponent(cell.row.project)}`}
+              >
+                {cell.row.project}
+              </RecordLink>
+            ),
+          }}
+        />
       </Show>
     </Show>
   );
@@ -365,11 +369,21 @@ function MembershipTable(props: ScreenProps): JSX.Element {
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={selectedUser()}>
-        <Show when={access()}>
-          {(entry) => (
-            <Page
-              title={entry().project}
-              actions={
+        <RecordPage
+          title="Membership details"
+          fields={[
+            [controlFields.user.email.title, selectedUser()!.email],
+            [controlFields.user.principal_id.title, selectedUser()!.principal_id],
+            ...(access()
+              ? ([
+                  ["Project", access()!.project],
+                  [controlFields.env.state.title, <StateBadge value={access()!.state} />],
+                ] as const)
+              : []),
+          ]}
+          actions={
+            <Show when={access()}>
+              {(entry) => (
                 <Show
                   when={
                     entry().state === "active" &&
@@ -392,73 +406,73 @@ function MembershipTable(props: ScreenProps): JSX.Element {
                     {entry().project_admin ? "Revoke project admin" : "Grant project admin"}
                   </Button>
                 </Show>
-              }
-            />
+              )}
+            </Show>
+          }
+        />
+        <Records
+          refresh={refresh}
+          id="user-envs"
+          alignment={{ revoke: "center" }}
+          formats={{ state: "badge" }}
+          title="Memberships"
+          create={
+            (props.params.project === undefined || access()?.state === "active") &&
+            props.holds(member.grant.route.operation, props.params.project)
+              ? { label: "Grant membership", run: () => props.open(`${membershipPath()}/grant`) }
+              : undefined
+          }
+          rows={projects().flatMap((entry) =>
+            entry.envs
+              .filter((env) => env.member)
+              .map(({ name, state }) => ({
+                project: entry.project,
+                name,
+                state,
+              })),
           )}
-        </Show>
-        <div class="platform-table-screen">
-          <Records
-            refresh={refresh}
-            id="user-envs"
-            title="Memberships"
-            create={
-              (props.params.project === undefined || access()?.state === "active") &&
-              props.holds(member.grant.route.operation, props.params.project)
-                ? { label: "Grant membership", run: () => props.open(`${membershipPath()}/grant`) }
-                : undefined
-            }
-            rows={projects().flatMap((entry) =>
-              entry.envs
-                .filter((env) => env.member)
-                .map(({ name, state }) => ({
-                  project: entry.project,
-                  name,
-                  state,
-                })),
-            )}
-            rowKey={(env) => JSON.stringify([env.project, env.name])}
-            columns={[
-              { id: "project", header: controlFields.current.projects.items.properties.project.title },
-              { id: "env", header: controlFields.grantMember.env.title },
-              { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
-              { id: "revoke", header: "Action", size: 80, sortable: false, filterable: false },
-            ]}
-            cells={{
-              project: (cell) => (
-                <RecordLink screen={props} path={`projects/${encodeURIComponent(cell.row.project)}`}>
-                  {cell.row.project}
-                </RecordLink>
-              ),
-              env: (cell) => (
-                <RecordLink
-                  screen={props}
-                  path={`projects/${encodeURIComponent(cell.row.project)}/${envSegment(cell.row.name)}`}
+          rowKey={(env) => JSON.stringify([env.project, env.name])}
+          columns={[
+            { id: "project", header: controlFields.current.projects.items.properties.project.title },
+            { id: "env", header: controlFields.grantMember.env.title },
+            { id: "state", header: controlFields.env.state.title, accessorKey: "state" },
+            { id: "revoke", header: "Action", size: 80 },
+          ]}
+          cells={{
+            project: (cell) => (
+              <RecordLink screen={props} path={`projects/${encodeURIComponent(cell.row.project)}`}>
+                {cell.row.project}
+              </RecordLink>
+            ),
+            env: (cell) => (
+              <RecordLink
+                screen={props}
+                path={`projects/${encodeURIComponent(cell.row.project)}/${envSegment(cell.row.name)}`}
+              >
+                {cell.row.name}
+              </RecordLink>
+            ),
+            revoke: (cell) => (
+              <Show when={props.holds(member.revoke.route.operation, cell.row.project)}>
+                <Button
+                  class="ui-icon-button"
+                  aria-label="Revoke membership"
+                  title="Revoke membership"
+                  disabled={pending()}
+                  onClick={() =>
+                    void write(() =>
+                      member.revoke(props.transport, [
+                        { project: cell.row.project, env: cell.row.name, principal_id: principalId() },
+                      ]),
+                    )
+                  }
                 >
-                  {cell.row.name}
-                </RecordLink>
-              ),
-              revoke: (cell) => (
-                <Show when={props.holds(member.revoke.route.operation, cell.row.project)}>
-                  <Button
-                    class="ui-icon-button"
-                    aria-label="Revoke membership"
-                    title="Revoke membership"
-                    disabled={pending()}
-                    onClick={() =>
-                      void write(() =>
-                        member.revoke(props.transport, [
-                          { project: cell.row.project, env: cell.row.name, principal_id: principalId() },
-                        ]),
-                      )
-                    }
-                  >
-                    <Icon name="cross" />
-                  </Button>
-                </Show>
-              ),
-            }}
-          />
-        </div>
+                  <Icon name="cross" />
+                </Button>
+              </Show>
+            ),
+          }}
+        />
       </Show>
     </Show>
   );

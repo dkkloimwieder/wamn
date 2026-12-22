@@ -37,11 +37,11 @@ describe("the control shell", () => {
     window.history.pushState({}, "", home);
     vi.stubGlobal("fetch", fetch);
     render(() => <Shell title="WAMN" org="acme" />);
-    expect(await screen.findByText("ACME")).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "acme" })).toBeDefined();
     expect(await screen.findByRole("button", { name: "User menu" })).toBeDefined();
     expect(screen.queryByRole("link")).toBeNull();
-    expect(screen.queryByRole("navigation", { name: "Primary navigation" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Navigation" })).toBeNull();
+    expect(screen.getByRole("navigation", { name: "Primary navigation" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Navigation" })).toBeDefined();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.queryByRole("combobox", { name: "Audience" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Go to audience home" })).toBeNull();
@@ -110,4 +110,27 @@ describe("the control shell", () => {
     expect(screen.getAllByRole("link")).toHaveLength(1);
     expect(screen.getByRole("link").getAttribute("href")).toBe("/");
   });
+});
+
+it("restores appearance after remount and ignores an unknown preset", async () => {
+  const mount = async () => {
+    open(`/${CONTROL}/org`, identity(true).fetch);
+    const menu = await screen.findByRole("button", { name: "User menu" });
+    fireEvent.keyDown(menu, { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("menuitem", { name: "Appearance" }), { key: "ArrowRight" });
+  };
+  try {
+    await mount();
+    fireEvent.keyDown(await screen.findByRole("menuitemradio", { name: "Vanilla" }), { key: "Enter" });
+    await waitFor(() => expect(localStorage.getItem("platform.preset")).toBe("vanilla"));
+    cleanup();
+    await mount();
+    expect((await screen.findByRole("menuitemradio", { name: "Vanilla" })).getAttribute("aria-checked")).toBe("true");
+    cleanup();
+    localStorage.setItem("platform.preset", "unknown");
+    await mount();
+    expect((await screen.findByRole("menuitemradio", { name: "Clean Alt" })).getAttribute("aria-checked")).toBe("true");
+  } finally {
+    localStorage.removeItem("platform.preset");
+  }
 });

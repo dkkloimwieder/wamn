@@ -77,8 +77,8 @@ describe("Users decisions", () => {
     vi.stubGlobal("fetch", fetch);
     render(() => <Shell title="WAMN" org="acme" controlSections={userSections} />);
     await screen.findByRole("table", { name: "Users" });
-    const header = screen.getByRole("button", { name: "Table controls" }).closest(".table-workspace-header-actions")!;
-    fireEvent.click(within(header as HTMLElement).getByRole("button", { name: "Invite user" }));
+    const header = screen.getByRole("button", { name: "Table controls" }).closest("header")!;
+    fireEvent.click(within(header).getByRole("button", { name: "Invite user" }));
     await screen.findByRole("heading", { name: "Invite user" });
     expect(window.location.pathname).toBe(`/${CONTROL}/invite-user`);
     expect(screen.queryByRole("table", { name: "Users" })).toBeNull();
@@ -193,12 +193,7 @@ describe("Users decisions", () => {
     renderControl(`users/${principalId}`, userSections, fetch);
     fireEvent.click(await screen.findByRole("button", { name: "Deactivate user" }));
     expect(await screen.findByRole("alert")).toBeTruthy();
-    expect(
-      screen
-        .getByText(/^State:/)
-        .textContent?.split(":")[1]
-        ?.trim(),
-    ).toBe("active");
+    expect(screen.getByLabelText("State").textContent).toBe("active");
     expect(screen.queryByRole("button", { name: "Activate user" })).toBeNull();
   });
 });
@@ -241,7 +236,7 @@ describe("User decisions", () => {
       return completed({ ...request.value, member: true }, request.request_id);
     };
     renderControl(`users/${principalId}`, userSections, fetch, mine);
-    await screen.findByRole("heading", { name: invitedUser.display_name });
+    await screen.findByRole("heading", { level: 1, name: invitedUser.display_name });
     if (orgAdmin) {
       fireEvent.click(screen.getByRole("link", { name: "Project access" }));
       const initial = within(await screen.findByRole("table", { name: "Project access" }));
@@ -326,13 +321,9 @@ describe("User decisions", () => {
     };
     renderControl(`users/${principalId}`, userSections, transportFetch);
     await screen.findByRole("heading", { name: invitedUser.display_name });
+    expect(document.title).toContain(invitedUser.display_name);
     expect(screen.getByText(invitedUser.email)).toBeTruthy();
-    expect(
-      screen
-        .getByText(/^State:/)
-        .textContent?.split(":")[1]
-        ?.trim(),
-    ).toBe("active");
+    expect(screen.getByLabelText("State").textContent).toBe("active");
     expect(screen.getByTitle(principalId)).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
     const before = calls.length;

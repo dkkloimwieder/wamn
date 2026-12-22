@@ -21,17 +21,19 @@ The browser loads the console path in a new page request.
 Web redirects that request to `mgmt.<org>.<domain>` and keeps the path and query.
 Users sign in separately on the management host because each host has its own session cookie.
 
-DashboardShell and DashboardPanel frame dashboard screens.
+DashboardShell puts the account menu above the collapsible sidebar and the footer below both columns.
+DashboardPanel separates environment projects and operations. TileRow spaces the status tiles.
 Unknown addresses and missing details show one standalone EntryPanel with a heading, one sentence, and a return link.
 These pages have no dashboard, sidebar, header, breadcrumbs, or form.
-FormView and TableView render forms and record lists through their application-owned bindings.
-Create project, Invite user, and Grant membership appear beside the table controls.
+FormView and DisplayTable render forms and record lists through their application-owned bindings.
+Create project, Invite user, and Grant membership appear beside the centered table title.
 Each action opens its own form screen and returns to the owning table after submission.
 Cancel shares the form action layout and returns to the same table.
 No data entry action opens a modal.
 
 Records supplies wfe pagination for every table, with 25 rows per page.
 Projects, users, environments, members, and project access request one server page at a time with cursors.
+The footer shows the current row count on the left and page controls on the right. Cursor pages omit the unknown total.
 User detail and membership screens read the selected user and access through `user.access`.
 The grant form opened from a user's Memberships screen uses `user.access` to list active projects and their environments.
 Workloads, conditions, and live releases come from `env.status`.
@@ -59,14 +61,16 @@ Child tables use wfe defaults without controls or refresh. A child with more tha
 Each column shows one fact. Parent tables show counts for growing lists.
 Record links use native anchors with the wfe accent color.
 
-Project, User, Environment, and membership records place normal-sized actions beside the title in one shared group.
+Record actions appear above a framed section with two columns of read-only fields. State fields use the list badges.
+User and member headings and browser titles show a short ID until the display name or fallback email loads. Details retain the full ID.
+Each project in an environment has a row menu. Destructive actions still require confirmation.
 The project actions read Activate project and Deactivate project.
 The user actions read Activate user and Deactivate user.
 The environment actions read Activate environment and Deactivate environment.
-State cells contain only the value. Pods cells contain only the count.
+State cells use badges. Numeric counts align to the right. Long cell text ends in an ellipsis.
 
 Sign-in, invitation, recovery, and reset use standalone wfe EntryPanel pages with distinct titles.
-Theme and a main landmark wrap each default viewport panel. These pages contain no dashboard Frame.
+A main landmark wraps each default viewport panel. These pages contain no dashboard Frame.
 Identity forms use `@wfe/form` and FormView.
 
 On the management host, web redirects `/` to `/urn:wamn:org:<org>`.
@@ -75,10 +79,12 @@ Both hosts serve the identity pages. After enrollment or password reset, the bro
 The UI reads the org from `/config.json` and calls `/wamn_control/...` directly on the current host.
 It signs in through `/password/session` with `aud=urn:wamn:org:<org>`.
 There is no environment chooser or discovery password check.
-Breadcrumbs appear on dashboard screens and use literal uppercase text, including record names.
+The last breadcrumb is the page heading. Navigation focuses it and scrolls to the top.
 Identity screens omit breadcrumbs.
 
-Each dashboard uses `Theme` from wfe with its unchanged light defaults.
+One WFE Theme covers the dashboard and entry pages. It defaults to Clean Alt and the system color scheme.
+The account menu offers all WFE presets and System, Light and Dark modes under Appearance.
+The shell reads saved choices before rendering. If local storage is blocked, choices last until reload.
 WFE owns the theme properties, styles, fonts, and licenses.
 This follows [Adopt the components](../../web/wfe/docs/adoption.md) and [Default theme](../../web/wfe/docs/theme.md).
 The application owns dashboard height. EntryPanel owns the centered identity form layout.

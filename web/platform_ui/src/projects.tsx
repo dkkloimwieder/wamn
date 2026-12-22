@@ -3,7 +3,7 @@ import type { JSX } from "@solidjs/web";
 import { Icon } from "@wfe/components";
 import { Button, FieldError } from "@wfe/components/fields";
 import { FormView, type FormDescription } from "@wfe/generator";
-import { createLoad, createServerPage, createWrite, Records } from "./records";
+import { StateBadge, createLoad, createServerPage, createWrite, Records } from "./records";
 import { createForm } from "@wfe/form";
 import {
   control,
@@ -17,7 +17,7 @@ import {
   type MemberListResultMembers,
   type ProjectListResultProjects,
 } from "./control-client";
-import { MissingPage, Page, RecordLink } from "./page";
+import { RecordPage, MissingPage, Page, RecordLink } from "./page";
 import { GrantMembership } from "./membership";
 import { errorMessage, value } from "./outcome";
 import { ControlHome } from "./control-home";
@@ -60,7 +60,7 @@ function Projects(props: ScreenProps): JSX.Element {
     },
   );
   return (
-    <div class="platform-table-screen">
+    <>
       <Show when={props.search.created === "1"}>
         <span role="status">Project created.</span>
       </Show>
@@ -68,6 +68,7 @@ function Projects(props: ScreenProps): JSX.Element {
         refresh={refresh}
         paging={page}
         id="projects"
+        alignment={{ project_admin: "center", org_admin: "center" }}
         title="Projects"
         create={
           props.holds(project.create.route.operation)
@@ -99,7 +100,7 @@ function Projects(props: ScreenProps): JSX.Element {
             accessorFn: () => props.controlMine?.org_admin,
           },
         ]}
-        formats={{ project_admin: "boolean-symbol", org_admin: "boolean-symbol" }}
+        formats={{ state: "badge", project_admin: "boolean-symbol", org_admin: "boolean-symbol" }}
         cells={{
           project: (cell) => (
             <RecordLink screen={props} path={`projects/${encodeURIComponent(cell.row.name)}`}>
@@ -108,7 +109,7 @@ function Projects(props: ScreenProps): JSX.Element {
           ),
         }}
       />
-    </div>
+    </>
   );
 }
 
@@ -131,7 +132,7 @@ function CreateProject(props: ScreenProps): JSX.Element {
     },
   });
   return (
-    <Page title="Create project">
+    <Page>
       <FormView
         description={
           {
@@ -227,8 +228,12 @@ function ProjectPage(props: ScreenProps): JSX.Element {
   return (
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
-      <Page
-        title={name()}
+      <RecordPage
+        title="Project details"
+        fields={[
+          ["Project", name()],
+          [controlFields.project.active.title, <Show when={state()}>{(value) => <StateBadge value={value()} />}</Show>],
+        ]}
         actions={
           <Show
             when={
@@ -250,13 +255,7 @@ function ProjectPage(props: ScreenProps): JSX.Element {
             </Button>
           </Show>
         }
-      >
-        <Show when={state()}>
-          <p>
-            {controlFields.project.active.title}: {state()}
-          </p>
-        </Show>
-      </Page>
+      />
     </Show>
   );
 }
@@ -291,21 +290,24 @@ function EnvTable(props: ScreenProps): JSX.Element {
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={state() !== "inactive"}>
-        <div class="platform-table-screen">
+        <>
           <Show when={props.holds(envRoutes.document.route.operation)}>
-            <FormView
-              description={{
-                id: "open-environment",
-                fields: [{ field: "env", label: "Environment name", control: "text" }],
-                submit: { id: "open", label: "Open environment" },
-              }}
-              bindings={{ form: open }}
-            />
+            <Page>
+              <FormView
+                description={{
+                  id: "open-environment",
+                  fields: [{ field: "env", label: "Environment name", control: "text" }],
+                  submit: { id: "open", label: "Open environment" },
+                }}
+                bindings={{ form: open }}
+              />
+            </Page>
           </Show>
           <Records
             refresh={refresh}
             paging={envPage}
             id="envs"
+            formats={{ state: "badge" }}
             title="Environments"
             rows={envPage.rows()}
             rowKey={(env) => env.name}
@@ -321,7 +323,7 @@ function EnvTable(props: ScreenProps): JSX.Element {
               ),
             }}
           />
-        </div>
+        </>
       </Show>
     </Show>
   );
@@ -352,56 +354,55 @@ function MemberTable(props: ScreenProps): JSX.Element {
     <Show when={!missing()} fallback={<MissingPage />}>
       <Show when={trouble()}>{(text) => <FieldError role="alert">{text()}</FieldError>}</Show>
       <Show when={state() !== "inactive"}>
-        <div class="platform-table-screen">
-          <Records
-            refresh={refresh}
-            paging={memberPage}
-            id="members"
-            title="Members"
-            rows={memberPage.rows()}
-            rowKey={(entry) => entry.principal_id}
-            create={
-              props.holds(member.grant.route.operation)
-                ? { label: "Grant membership", run: () => props.open(`${base()}/members/grant`) }
-                : undefined
-            }
-            columns={[
-              {
-                id: "display_name",
-                header: controlFields.member.display_name.title,
-                accessorKey: "display_name",
-                size: 180,
-              },
-              { id: "email", header: controlFields.member.email.title, accessorKey: "email", size: 250 },
-              {
-                id: "principal_id",
-                header: controlFields.member.principal_id.title,
-                accessorKey: "principal_id",
-                size: 120,
-              },
-              { id: "org_admin", header: controlFields.member.org_admin.title, accessorKey: "org_admin", size: 100 },
-              {
-                id: "project_admin",
-                header: controlFields.member.project_admin.title,
-                accessorKey: "project_admin",
-                size: 120,
-              },
-              {
-                id: "memberships",
-                header: controlFields.member.envs.title,
-                accessorFn: (entry) => entry.envs.length,
-              },
-            ]}
-            formats={{ principal_id: "short-hash", org_admin: "boolean-symbol", project_admin: "boolean-symbol" }}
-            cells={{
-              display_name: (cell) => (
-                <RecordLink screen={props} path={`${base()}/members/${encodeURIComponent(cell.row.principal_id)}`}>
-                  {cell.row.display_name}
-                </RecordLink>
-              ),
-            }}
-          />
-        </div>
+        <Records
+          refresh={refresh}
+          paging={memberPage}
+          id="members"
+          alignment={{ org_admin: "center", project_admin: "center" }}
+          title="Members"
+          rows={memberPage.rows()}
+          rowKey={(entry) => entry.principal_id}
+          create={
+            props.holds(member.grant.route.operation)
+              ? { label: "Grant membership", run: () => props.open(`${base()}/members/grant`) }
+              : undefined
+          }
+          columns={[
+            {
+              id: "display_name",
+              header: controlFields.member.display_name.title,
+              accessorKey: "display_name",
+              size: 180,
+            },
+            { id: "email", header: controlFields.member.email.title, accessorKey: "email", size: 250 },
+            {
+              id: "principal_id",
+              header: controlFields.member.principal_id.title,
+              accessorKey: "principal_id",
+              size: 120,
+            },
+            { id: "org_admin", header: controlFields.member.org_admin.title, accessorKey: "org_admin", size: 100 },
+            {
+              id: "project_admin",
+              header: controlFields.member.project_admin.title,
+              accessorKey: "project_admin",
+              size: 120,
+            },
+            {
+              id: "memberships",
+              header: controlFields.member.envs.title,
+              accessorFn: (entry) => entry.envs.length,
+            },
+          ]}
+          formats={{ principal_id: "short-hash", org_admin: "boolean-symbol", project_admin: "boolean-symbol" }}
+          cells={{
+            display_name: (cell) => (
+              <RecordLink screen={props} path={`${base()}/members/${encodeURIComponent(cell.row.principal_id)}`}>
+                {cell.row.display_name}
+              </RecordLink>
+            ),
+          }}
+        />
       </Show>
     </Show>
   );
@@ -421,6 +422,9 @@ function MemberPage(props: ScreenProps): JSX.Element {
   const { active, state, missing, loaded, trouble, refresh } = load;
   const selectedMember = () =>
     state() === "inactive" ? undefined : members().find((entry) => entry.principal_id === props.params.principal);
+  createEffect(selectedMember, (record) => {
+    if (record) props.reportPrincipal?.(record);
+  });
   const { write, pending } = createWrite(load, async () => {
     await refresh();
     if (active() && !missing() && !selectedMember()) props.open(`${base()}/members`);
@@ -431,8 +435,14 @@ function MemberPage(props: ScreenProps): JSX.Element {
       <Show when={selectedMember()}>
         {(current) => (
           <>
-            <Page
-              title={current().display_name}
+            <RecordPage
+              title="Member details"
+              fields={[
+                [controlFields.member.email.title, current().email],
+                [controlFields.member.principal_id.title, current().principal_id],
+                ["Project", name()],
+                [controlFields.member.project_admin.title, current().project_admin ? "Yes" : "No"],
+              ]}
               actions={
                 <Show
                   when={props.holds(
@@ -454,53 +464,52 @@ function MemberPage(props: ScreenProps): JSX.Element {
                 </Show>
               }
             />
-            <div class="platform-table-screen">
-              <Records
-                refresh={refresh}
-                id="member-envs"
-                title={`Memberships for ${current().email}`}
-                rows={current().envs}
-                rowKey={(env) => env}
-                create={
-                  props.holds(member.grant.route.operation)
-                    ? {
-                        label: "Grant membership",
-                        run: () => props.open(`${base()}/members/${encodeURIComponent(current().principal_id)}/grant`),
+            <Records
+              refresh={refresh}
+              id="member-envs"
+              alignment={{ revoke: "center" }}
+              title={`Memberships for ${current().email}`}
+              rows={current().envs}
+              rowKey={(env) => env}
+              create={
+                props.holds(member.grant.route.operation)
+                  ? {
+                      label: "Grant membership",
+                      run: () => props.open(`${base()}/members/${encodeURIComponent(current().principal_id)}/grant`),
+                    }
+                  : undefined
+              }
+              columns={[
+                { id: "env", header: controlFields.grantMember.env.title },
+                { id: "revoke", header: "Action", size: 80 },
+              ]}
+              cells={{
+                env: (cell) => (
+                  <RecordLink screen={props} path={`${projectBase()}/${envSegment(cell.row)}`}>
+                    {cell.row}
+                  </RecordLink>
+                ),
+                revoke: (cell) => (
+                  <Show when={props.holds(member.revoke.route.operation)}>
+                    <Button
+                      class="ui-icon-button"
+                      aria-label="Revoke membership"
+                      title="Revoke membership"
+                      disabled={pending()}
+                      onClick={() =>
+                        void write(() =>
+                          member.revoke(props.transport, [
+                            { project: name(), env: cell.row, principal_id: current().principal_id },
+                          ]),
+                        )
                       }
-                    : undefined
-                }
-                columns={[
-                  { id: "env", header: controlFields.grantMember.env.title },
-                  { id: "revoke", header: "Action", size: 80, sortable: false, filterable: false },
-                ]}
-                cells={{
-                  env: (cell) => (
-                    <RecordLink screen={props} path={`${projectBase()}/${envSegment(cell.row)}`}>
-                      {cell.row}
-                    </RecordLink>
-                  ),
-                  revoke: (cell) => (
-                    <Show when={props.holds(member.revoke.route.operation)}>
-                      <Button
-                        class="ui-icon-button"
-                        aria-label="Revoke membership"
-                        title="Revoke membership"
-                        disabled={pending()}
-                        onClick={() =>
-                          void write(() =>
-                            member.revoke(props.transport, [
-                              { project: name(), env: cell.row, principal_id: current().principal_id },
-                            ]),
-                          )
-                        }
-                      >
-                        <Icon name="cross" />
-                      </Button>
-                    </Show>
-                  ),
-                }}
-              />
-            </div>
+                    >
+                      <Icon name="cross" />
+                    </Button>
+                  </Show>
+                ),
+              }}
+            />
           </>
         )}
       </Show>

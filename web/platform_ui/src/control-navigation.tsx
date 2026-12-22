@@ -9,7 +9,8 @@ import { FieldError } from "@wfe/components/fields";
 import { envRoutes, member, type ControlMineResult, type EnvListResultEnvs } from "./control-client";
 import type { Transport } from "@wamn/web-runtime";
 import { envSegment, type Address } from "./address";
-import { NavigationLink } from "./page";
+import { SidebarLink } from "@wfe/components/sidebar-link";
+import { Icon, type IconName } from "@wfe/components/icon";
 import { projectPages } from "./projects";
 import { createLoad } from "./records";
 import type { ScreenProps, ShellRoute } from "./shell";
@@ -91,25 +92,26 @@ export function ControlNavigation(props: {
     props.address.navigate(href);
     props.navigation.close();
   };
-  function Link(link: { href: string; label: string; close?: () => void; active?: boolean }) {
+  function Link(link: { href: string; label: string; icon?: IconName; close?: () => void; active?: boolean }) {
     return (
-      <NavigationLink
-        as="a"
+      <SidebarLink
+        aria-label={link.label}
         href={link.href}
-        data-ui-text="system"
         title={link.label}
-        aria-current={(link.active ?? path() === link.href) ? "page" : undefined}
-        navigate={(href) => {
-          navigate(href);
-          link.close?.();
-        }}
+        active={link.active ?? path() === link.href}
+        onSelect={() => props.address.navigate(link.href)}
+        closeGroup={link.close}
+        closeNavigation={props.navigation.close}
       >
-        {link.label}
-      </NavigationLink>
+        <Show when={link.icon}>
+          {(icon) => <Icon name={icon()} class={props.navigation.compact() ? undefined : "platform-nav-icon"} />}
+        </Show>
+        <Show when={!link.icon || !props.navigation.compact()}>{link.label}</Show>
+      </SidebarLink>
     );
   }
   return (
-    <div class="ui-dashboard-menu">
+    <>
       <SidebarContextSwitcher
         value={current()}
         options={choices()}
@@ -119,10 +121,11 @@ export function ControlNavigation(props: {
       />
       <Show when={trouble()}>{(message) => <FieldError role="alert">{message()}</FieldError>}</Show>
       <Show when={!project()}>
-        <Link href={root()} label="Control home" />
+        <Link href={root()} label="Control home" icon="layout" />
       </Show>
       <Show when={!env()}>
         <SidebarGroup
+          icon={<Icon name="navigation" />}
           label={projectPages.list.label}
           compact={props.navigation.compact()}
           open={projectsOpen()}
@@ -155,11 +158,13 @@ export function ControlNavigation(props: {
               <Link
                 href={href(userPages.list)}
                 label={userPages.list.label}
+                icon="people"
                 active={path() === href(userPages.list) || path() === href(userPages.invite)}
               />
             }
           >
             <SidebarGroup
+              icon={<Icon name="people" />}
               label={userPages.list.label}
               compact={props.navigation.compact()}
               open={usersOpen()}
@@ -188,6 +193,7 @@ export function ControlNavigation(props: {
       </Show>
       <Show when={project()}>
         <SidebarGroup
+          icon={<Icon name="grid" />}
           label={projectPages.environments.label}
           compact={props.navigation.compact()}
           open={envsOpen()}
@@ -216,14 +222,22 @@ export function ControlNavigation(props: {
         <Link
           href={href(projectPages.members)}
           label={projectPages.members.label}
+          icon="people"
           active={withinRoute(href(projectPages.members))}
         />
       </Show>
       <Show when={env()}>
         <For each={[projectPages.workloads, projectPages.liveReleases, projectPages.environmentMembers]}>
-          {(route) => <Link href={href(route)} label={route.label} active={withinRoute(href(route))} />}
+          {(route) => (
+            <Link
+              href={href(route)}
+              label={route.label}
+              icon={route === projectPages.workloads ? "grid" : route === projectPages.liveReleases ? "view" : "people"}
+              active={withinRoute(href(route))}
+            />
+          )}
         </For>
       </Show>
-    </div>
+    </>
   );
 }

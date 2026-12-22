@@ -8,6 +8,7 @@ import { createAddress, type Address } from "./address";
 import { orgAudience, type Config } from "./config";
 import { canAdministerControl } from "./host-client";
 import { identityPage, SignInForm } from "./identity";
+import { Appearance } from "./appearance";
 import { Landing } from "./landing";
 import { EntryPage, Frame, NotFound, NotFoundBoundary } from "./page";
 import { errorMessage, value } from "./outcome";
@@ -15,6 +16,7 @@ import { errorMessage, value } from "./outcome";
 const Layout = lazy(() => import("./layout"));
 
 export interface ScreenProps {
+  readonly reportPrincipal?: (record: { display_name: string; email: string }) => void;
   readonly transport: Transport;
   readonly holds: Holds;
   readonly controlMine?: Pick<ControlMineResult, "org_admin" | "projects">;
@@ -84,19 +86,21 @@ export function Shell(props: ShellProps): JSX.Element {
     return path === "/" || path.split("/")[1] === control ? control : undefined;
   };
   return (
-    <Loading>
-      <Show
-        when={identityPage(address.url().pathname)}
-        keyed
-        fallback={
-          <Show when={route()} keyed fallback={<NotFound />}>
-            {(aud) => <Session {...props} aud={aud} address={address} />}
-          </Show>
-        }
-      >
-        {(Identity) => <Identity />}
-      </Show>
-    </Loading>
+    <Appearance>
+      <Loading>
+        <Show
+          when={identityPage(address.url().pathname)}
+          keyed
+          fallback={
+            <Show when={route()} keyed fallback={<NotFound />}>
+              {(aud) => <Session {...props} aud={aud} address={address} />}
+            </Show>
+          }
+        >
+          {(Identity) => <Identity />}
+        </Show>
+      </Loading>
+    </Appearance>
   );
 }
 
@@ -247,9 +251,10 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
           {(shown) => (
             // A different user mounts the screens again, so no screen keeps the old user's state.
             <Show when={userId()} keyed>
-              {(_userId) => (
+              {(id) => (
                 <NotFoundBoundary home={homePath} path={props.address.url().pathname}>
                   <Layout
+                    user={id}
                     title={props.org}
                     aud={props.aud}
                     sections={shown().sections}

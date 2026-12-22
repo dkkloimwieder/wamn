@@ -8,7 +8,8 @@ import { ControlNavigation } from "../src/control-navigation";
 import { Shell } from "../src/shell";
 // The shell loads its layout lazily. Loading it here keeps module transform
 // time out of the first render that the tests wait for.
-import "../src/layout";
+import Layout from "../src/layout";
+import { Appearance } from "../src/appearance";
 import { controlSections } from "../src/projects";
 import { userSections } from "../src/users";
 import { CONTROL, identity, input } from "./fixtures";
@@ -352,4 +353,41 @@ describe("control hierarchy navigation", () => {
     await waitFor(() => expect(window.location.pathname).toBe(`/${CONTROL}/projects/widgets/dev/members`));
     await switcher("Environment widgets/dev");
   });
+});
+
+it("keeps field focus when navigation labels change and focuses the heading on a new path", async () => {
+  const [label, setLabel] = createSignal("Edit");
+  const edit = { path: "edit", label: "Edit", operation: "edit", component: () => <input aria-label="Name" /> };
+  const next = { ...edit, path: "other", label: "Other" };
+  const routes = [{ label: "Edit", screens: [edit], routes: [next] }];
+  window.history.replaceState({}, "", `/${CONTROL}/edit`);
+  render(() => {
+    const address = createAddress();
+    return (
+      <Appearance>
+        <Layout
+          title="acme"
+          user="alex"
+          aud={CONTROL}
+          sections={[{ ...routes[0]!, label: label() }]}
+          routes={routes}
+          holds={() => true}
+          controlMine={{ org_admin: true, projects: [] }}
+          address={address}
+          transport={createTransport({ baseUrl: "" })}
+          signOut={async () => {}}
+        />
+      </Appearance>
+    );
+  });
+  const field = await screen.findByRole("textbox", { name: "Name" });
+  field.focus();
+  setLabel("Editor");
+  flush();
+  expect(document.title).toContain("Editor");
+  expect(document.activeElement).toBe(field);
+  window.history.pushState({}, "", `/${CONTROL}/other`);
+  window.dispatchEvent(new PopStateEvent("popstate"));
+  const heading = await screen.findByRole("heading", { level: 1, name: "Other" });
+  expect(document.activeElement).toBe(heading);
 });

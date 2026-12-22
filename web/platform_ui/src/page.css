@@ -1,11 +1,20 @@
-.platform-table-screen {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
+body {
+  margin: 0;
 }
 
-.platform-table-screen table {
-  min-width: 100%;
+.platform-dashboard {
+  height: 100dvh;
+}
+
+.platform-link {
+  color: var(--ui-accent);
+}
+
+.platform-commands {
+  padding: var(--ui-layout-inset);
+  border-block-end: var(--ui-border-width) solid var(--ui-border);
+}
+
+.platform-nav-icon {
+  margin-inline-end: 1rem;
 }
