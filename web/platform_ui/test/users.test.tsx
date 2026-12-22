@@ -388,11 +388,8 @@ describe("User decisions", () => {
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(principalId.slice(0, 8));
   });
   it("shows the missing page when a grant link names an invalid user", async () => {
-    renderControl(
-      "users/invalid-id/memberships/grant",
-      userSections,
-      async () =>
-        Response.json({ error: { code: "schema-invalid", data: { pointer: "/0/principal_id" } } }, { status: 400 }),
+    renderControl("users/invalid-id/memberships/grant", userSections, async () =>
+      Response.json({ error: { code: "schema-invalid", data: { pointer: "/0/principal_id" } } }, { status: 400 }),
     );
     await screen.findByRole("heading", { name: "No page here" });
     expect(screen.queryByRole("button", { name: "Grant membership" })).toBeNull();

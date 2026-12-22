@@ -72,15 +72,17 @@ function ProjectForm(props: {
     },
     onSubmit: async (input) => {
       const cadence = input.cadence.trim();
-      const apps = Object.fromEntries(input.apps.map((app) => {
-        const name = app.name.trim();
-        const clientPackage = app.package.trim();
-        const web = app.web.trim();
-        const selection = entry && Object.hasOwn(entry.apps, app.id) ? { ...entry.apps[app.id] } : {};
-        if (clientPackage && web) selection.client = { package: clientPackage, web };
-        else delete selection.client;
-        return [name, selection];
-      }));
+      const apps = Object.fromEntries(
+        input.apps.map((app) => {
+          const name = app.name.trim();
+          const clientPackage = app.package.trim();
+          const web = app.web.trim();
+          const selection = entry && Object.hasOwn(entry.apps, app.id) ? { ...entry.apps[app.id] } : {};
+          if (clientPackage && web) selection.client = { package: clientPackage, web };
+          else delete selection.client;
+          return [name, selection];
+        }),
+      );
       props.onSave({
         ...entry,
         name: input.name,
@@ -167,7 +169,7 @@ export function EnvironmentProjects(props: {
   const [editor, setEditor] = createSignal<{ entry?: EnvProject; choices: readonly string[] }>();
   const [busy, setBusy] = createSignal(false);
   const [needsReload, setNeedsReload] = createSignal(false);
-  const [confirmation, setConfirmation] = createSignal<string>();
+  const [confirmation, setConfirmation] = createSignal<{ name: string; data: boolean }>();
   const [typedName, setTypedName] = createSignal("");
   const [job, setJob] = createSignal<{ id: string; project: string; afterSuccess: () => Promise<void> }>();
   const installed = (name: string) => document()?.projects.some((entry) => entry.name === name);
@@ -198,7 +200,8 @@ export function EnvironmentProjects(props: {
     try {
       const list = value(await project.list(props.transport, [{}], options)).projects;
       if (!active()) return;
-      const choices = list.filter((entry) => entry.active && !projects().some(({ name }) => name === entry.name))
+      const choices = list
+        .filter((entry) => entry.active && !projects().some(({ name }) => name === entry.name))
         .map((entry) => entry.name);
       if (choices.length) setEditor({ choices });
       else setTrouble("There are no other active projects to add.");
@@ -233,21 +236,52 @@ export function EnvironmentProjects(props: {
     const draft = projects();
     const first = draft[0];
     if (needsReload() || !saved || !first) return;
-    void start(first.name, async () => value(await envRoutes.configure(props.transport, [{
-      project: first.name, env: props.env, app: null, document: { ...saved, projects: draft },
-    }], options)), async () => {
-      await refresh();
-      if (active()) setChanges(new Map());
-    });
+    void start(
+      first.name,
+      async () =>
+        value(
+          await envRoutes.configure(
+            props.transport,
+            [
+              {
+                project: first.name,
+                env: props.env,
+                app: null,
+                document: { ...saved, projects: draft },
+              },
+            ],
+            options,
+          ),
+        ),
+      async () => {
+        await refresh();
+        if (active()) setChanges(new Map());
+      },
+    );
   };
   const remove = (name: string, data: boolean) => {
-    void start(name, async () => value(await projectEnv.deactivate(props.transport, [{
-      project: name, env: props.env, data,
-    }], options)), async () => {
-      setNeedsReload(true);
-      discard(name);
-      await refresh();
-    });
+    void start(
+      name,
+      async () =>
+        value(
+          await projectEnv.deactivate(
+            props.transport,
+            [
+              {
+                project: name,
+                env: props.env,
+                data,
+              },
+            ],
+            options,
+          ),
+        ),
+      async () => {
+        setNeedsReload(true);
+        discard(name);
+        await refresh();
+      },
+    );
   };
 
   return (
@@ -274,9 +308,24 @@ export function EnvironmentProjects(props: {
             { id: "storage", size: 85, header: "Storage", accessorFn: (entry) => entry.database.storage },
             { id: "cpu", size: 60, header: "CPU", accessorFn: (entry) => entry.database.cpu },
             { id: "memory", size: 80, header: "Memory", accessorFn: (entry) => entry.database.memory },
-            { id: "cadence", size: 130, header: "Backup cadence", accessorFn: (entry) => entry.database.backup?.cadence },
-            { id: "retention", size: 130, header: "Backup retention", accessorFn: (entry) => entry.database.backup?.retention },
-            { id: "apps", size: 135, header: "Applications", accessorFn: (entry) => Object.keys(entry.apps).join(", ") },
+            {
+              id: "cadence",
+              size: 130,
+              header: "Backup cadence",
+              accessorFn: (entry) => entry.database.backup?.cadence,
+            },
+            {
+              id: "retention",
+              size: 130,
+              header: "Backup retention",
+              accessorFn: (entry) => entry.database.backup?.retention,
+            },
+            {
+              id: "apps",
+              size: 135,
+              header: "Applications",
+              accessorFn: (entry) => Object.keys(entry.apps).join(", "),
+            },
             { id: "actions", size: 64, header: "Actions" },
           ]}
           cells={{
@@ -301,13 +350,13 @@ export function EnvironmentProjects(props: {
                         <DropdownMenu.Item onSelect={() => discard(cell.row.name)}>Discard project</DropdownMenu.Item>
                       }
                     >
-                      <DropdownMenu.Item onSelect={() => remove(cell.row.name, false)}>
+                      <DropdownMenu.Item onSelect={() => setConfirmation({ name: cell.row.name, data: false })}>
                         Remove from environment
                       </DropdownMenu.Item>
                       <DropdownMenu.Item
                         onSelect={() => {
                           setTypedName("");
-                          setConfirmation(cell.row.name);
+                          setConfirmation({ name: cell.row.name, data: true });
                         }}
                       >
                         Remove and delete data
@@ -328,57 +377,82 @@ export function EnvironmentProjects(props: {
           <p>Add a project before applying. An environment document requires at least one project to apply.</p>
         </Show>
         <Show when={editor()} keyed>
-          {(selected) => <ProjectForm
-            {...selected}
-            onCancel={() => setEditor(undefined)}
-            onSave={(entry) => {
-              setChanges(new Map(changes()).set(entry.name, entry));
-              setEditor(undefined);
-            }}
-          />}
+          {(selected) => (
+            <ProjectForm
+              {...selected}
+              onCancel={() => setEditor(undefined)}
+              onSave={(entry) => {
+                setChanges(new Map(changes()).set(entry.name, entry));
+                setEditor(undefined);
+              }}
+            />
+          )}
         </Show>
       </Show>
-      <AlertDialog open={!!confirmation()} onOpenChange={(open) => { if (!open) setConfirmation(undefined); }}>
+      <AlertDialog
+        open={!!confirmation()}
+        onOpenChange={(open) => {
+          if (!open) setConfirmation(undefined);
+        }}
+      >
         <AlertDialog.Portal>
           <AlertDialog.Overlay />
           <AlertDialog.Content>
-            <AlertDialog.Title>Remove {confirmation()} and delete its data?</AlertDialog.Title>
-            <AlertDialog.Description>Type the project name to confirm permanent data deletion.</AlertDialog.Description>
-            <label>
-              Project name
-              <Input value={typedName()} onInput={(event) => setTypedName(event.currentTarget.value)} />
-            </label>
-            <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
-            <AlertDialog.Action disabled={typedName() !== confirmation()} onClick={() => {
-              const name = confirmation();
-              if (!name || typedName() !== name) return;
-              setConfirmation(undefined);
-              remove(name, true);
-            }}>
-              Delete data
-            </AlertDialog.Action>
+            <Show when={confirmation()} keyed>
+              {(action) => (
+                <>
+                  <AlertDialog.Title>
+                    Remove {action.name} {action.data ? "and delete its data" : "from environment"}?
+                  </AlertDialog.Title>
+                  <AlertDialog.Description>
+                    {action.data
+                      ? "Type the project name to confirm permanent data deletion."
+                      : "The project will stop running in this environment. Its data will stay."}
+                  </AlertDialog.Description>
+                  <Show when={action.data}>
+                    <label>
+                      Project name
+                      <Input value={typedName()} onInput={(event) => setTypedName(event.currentTarget.value)} />
+                    </label>
+                  </Show>
+                  <AlertDialog.Cancel>Cancel</AlertDialog.Cancel>
+                  <AlertDialog.Action
+                    disabled={action.data && typedName() !== action.name}
+                    onClick={() => {
+                      if (action.data && typedName() !== action.name) return;
+                      setConfirmation(undefined);
+                      remove(action.name, action.data);
+                    }}
+                  >
+                    {action.data ? "Delete data" : "Remove from environment"}
+                  </AlertDialog.Action>
+                </>
+              )}
+            </Show>
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog>
       <Show when={job()} keyed>
-        {(submitted) => <JobStatus
-          transport={props.transport}
-          target={{ env: props.env, project: submitted.project }}
-          job={submitted.id}
-          status={envRoutes.operationStatus}
-          onDone={async (error, state) => {
-            try {
-              if (state === "succeeded") {
-                await submitted.afterSuccess();
-                if (active()) props.onChanged();
-              } else if (error) setTrouble(error);
-            } catch (failure) {
-              if (active()) setTrouble(errorMessage(failure));
-            } finally {
-              if (active()) setBusy(false);
-            }
-          }}
-        />}
+        {(submitted) => (
+          <JobStatus
+            transport={props.transport}
+            target={{ env: props.env, project: submitted.project }}
+            job={submitted.id}
+            status={envRoutes.operationStatus}
+            onDone={async (error, state) => {
+              try {
+                if (state === "succeeded") {
+                  await submitted.afterSuccess();
+                  if (active()) props.onChanged();
+                } else if (error) setTrouble(error);
+              } catch (failure) {
+                if (active()) setTrouble(errorMessage(failure));
+              } finally {
+                if (active()) setBusy(false);
+              }
+            }}
+          />
+        )}
       </Show>
     </DashboardPanel>
   );

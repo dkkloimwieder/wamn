@@ -20,7 +20,7 @@ describe("the control shell", () => {
     if (controlFails) {
       fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
     } else {
-      fireEvent.keyDown(await screen.findByRole("button", { name: "User menu" }), { key: "Enter" });
+      fireEvent.keyDown(await screen.findByRole("button", { name: "Account" }), { key: "Enter" });
       fireEvent.keyDown(await screen.findByRole("menuitem", { name: "Sign out" }), { key: "Enter" });
     }
 
@@ -38,7 +38,7 @@ describe("the control shell", () => {
     vi.stubGlobal("fetch", fetch);
     render(() => <Shell title="WAMN" org="acme" />);
     expect(await screen.findByRole("heading", { name: "acme" })).toBeDefined();
-    expect(await screen.findByRole("button", { name: "User menu" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Account" })).toBeDefined();
     expect(screen.queryByRole("link")).toBeNull();
     expect(screen.getByRole("navigation", { name: "Primary navigation" })).toBeDefined();
     expect(screen.getByRole("button", { name: "Navigation" })).toBeDefined();
@@ -51,7 +51,7 @@ describe("the control shell", () => {
     expect(screen.getByRole("link", { name: "Go to audience home" }).getAttribute("href")).toBe(home);
     window.history.pushState({}, "", home);
     window.dispatchEvent(new PopStateEvent("popstate"));
-    expect(await screen.findByRole("button", { name: "User menu" })).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Account" })).toBeDefined();
     expect(screen.queryByRole("link", { name: "Go to audience home" })).toBeNull();
   });
 
@@ -75,6 +75,36 @@ describe("the control shell", () => {
     fireEvent.click(signOut);
     await screen.findByRole("button", { name: "Sign in" });
     expect(session.state.signedIn).toBe(false);
+  });
+
+  it("reloads control permissions only when renewal changes the user", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const mine = { org_admin: true, projects: [{ project: "widgets", project_admin: true }] };
+      const { state, fetch } = identity(true, mine);
+      const reads = () => state.calls.filter((path) => path === "/wamn_control/control/mine");
+      open(`/${CONTROL}/org`, fetch);
+      await vi.advanceTimersByTimeAsync(0);
+      const project = screen.getByRole("link", { name: "widgets" });
+      const users = screen.getByRole("link", { name: "Users" });
+      await vi.advanceTimersByTimeAsync(59 * 60 * 1000);
+      expect(state.calls.filter((path) => path === "/password/renew")).toHaveLength(2);
+      expect(reads()).toHaveLength(1);
+      expect(screen.getByRole("link", { name: "widgets" })).toBe(project);
+      expect(screen.getByRole("link", { name: "Users" })).toBe(users);
+
+      state.userId = "00000000-0000-4000-8000-0000000000b2";
+      mine.org_admin = false;
+      mine.projects = [];
+      await vi.advanceTimersByTimeAsync(59 * 60 * 1000);
+      expect(reads()).toHaveLength(2);
+      expect(screen.queryByRole("link", { name: "widgets" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "Users" })).toBeNull();
+      expect(screen.queryByText("members")).toBeNull();
+      expect(screen.getByRole("button", { name: "Sign out" })).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows a project-admin only the projects it administers", async () => {
@@ -115,7 +145,7 @@ describe("the control shell", () => {
 it("restores appearance after remount and ignores an unknown preset", async () => {
   const mount = async () => {
     open(`/${CONTROL}/org`, identity(true).fetch);
-    const menu = await screen.findByRole("button", { name: "User menu" });
+    const menu = await screen.findByRole("button", { name: "Account" });
     fireEvent.keyDown(menu, { key: "Enter" });
     fireEvent.keyDown(await screen.findByRole("menuitem", { name: "Appearance" }), { key: "ArrowRight" });
   };

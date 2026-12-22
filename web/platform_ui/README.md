@@ -63,7 +63,7 @@ Record links use native anchors with the wfe accent color.
 
 Record actions appear above a framed section with two columns of read-only fields. State fields use the list badges.
 User and member headings and browser titles show a short ID until the display name or fallback email loads. Details retain the full ID.
-Each project in an environment has a row menu. Remove from environment needs no confirmation. Remove and delete data requires confirmation.
+Each project in an environment has a row menu. Remove from environment asks for confirmation and keeps the data. Remove and delete data also requires the project name.
 The project actions read Activate project and Deactivate project.
 The user actions read Activate user and Deactivate user.
 The environment actions read Activate environment and Deactivate environment.

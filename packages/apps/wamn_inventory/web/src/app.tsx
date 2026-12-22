@@ -191,7 +191,7 @@ export function Inventory(props: {
   const stockLookups = createMemo(() => (stockUser() ? readStockLookups(client) : undefined));
 
   return (
-    <Theme mode={mode()}>
+    <Theme preset="clean-alt" mode={mode()}>
       <div class="inventory-app" onClick={follow}>
         <Show when={sessionError() || client.permissionError()}>
           {(error) => (

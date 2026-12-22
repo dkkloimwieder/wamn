@@ -67,9 +67,9 @@ export function AccountMenu(props: { compact: boolean; user: string; signOut: ()
   const { preset, scheme } = useContext(Settings)!;
   return (
     <DropdownMenu placement="bottom-start">
-      <DropdownMenu.Trigger aria-label="User menu" kind={props.compact ? "icon" : "embedded"} variant="ghost">
+      <DropdownMenu.Trigger aria-label="Account" kind={props.compact ? "icon" : "embedded"} variant="ghost">
         <Show when={!props.compact} fallback={<Icon glyph={iconCircleUser} />}>
-          <ValueDisplay value={props.user} format="short-hash" />
+          Account
           <DropdownMenu.Icon />
         </Show>
       </DropdownMenu.Trigger>
