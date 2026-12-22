@@ -21,7 +21,7 @@ interface send {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -31,7 +31,7 @@ interface send {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record send-item {

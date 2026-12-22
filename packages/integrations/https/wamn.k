@@ -12,8 +12,8 @@ manifest.Package {
             input: {request_id = "request_id"}
         }
     }
-    connections = {upstream = {interface = "wamn:connection/http@0.1.0", mode = "write"}}
-    components = {https = {connections = ["upstream"]}}
+    connections = {server = {interface = "wamn:connection/http@0.1.0", mode = "write"}}
+    components = {https = {connections = ["server"]}}
     routes = {
         operations = {
             "request.send" = {id = "https-request-send", path = "/request/send"}

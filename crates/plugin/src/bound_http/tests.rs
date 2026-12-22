@@ -168,7 +168,8 @@ fn http_levels_include_the_threshold() {
     ] {
         for threshold in [Trace, Debug, Info, Warn, Error, Critical] {
             let request = request();
-            let mut event = CallEvent::new(&InvocationScopes::default(), "call", "web", &request);
+            let scopes = InvocationScopes::default();
+            let mut event = CallEvent::new(&scopes, "call", "web", &request);
             event.answer = Some(answer(threshold, false));
             event.finish(&Ok(response(status)));
             if level >= threshold {
@@ -219,7 +220,8 @@ fn both_directions_hide_credentials_and_retain_repeated_safe_values() {
         body: vec![b'a'; 1_048_577],
         ..response(400)
     };
-    let mut event = CallEvent::new(&InvocationScopes::default(), "call", "web", &request);
+    let scopes = InvocationScopes::default();
+    let mut event = CallEvent::new(&scopes, "call", "web", &request);
     event.answer = Some(answer(Severity::Warn, true));
     event.finish(&Ok(response));
     let line = lines.try_recv().unwrap();
@@ -316,6 +318,8 @@ enum Exchange {
     RetryLost,
     Lost,
     Pending,
+    Sent,
+    RetryTimeout,
 }
 
 #[async_trait::async_trait]
@@ -327,6 +331,10 @@ impl BoundHttp for Exchange {
         observed: &mut Observation,
     ) -> Result<(Response, Option<String>), ConnectionError> {
         match self {
+            Self::Sent => {
+                observed.dispatched = true;
+                std::future::pending().await
+            }
             Self::Pending => std::future::pending().await,
             Self::RetryLost if attempt.rejected.is_none() => {
                 Ok((response(403), Some("rejected".into())))
@@ -345,6 +353,10 @@ impl BoundHttp for Exchange {
             _ if attempt.rejected.is_none() => Ok((response(401), Some("rejected".into()))),
             Self::Success => Ok((response(201), None)),
             Self::Failure => Err(ConnectionError::Transport("private".into())),
+            Self::RetryTimeout => {
+                observed.dispatched = true;
+                Err(ConnectionError::Timeout)
+            }
         }
     }
 }
@@ -364,15 +376,23 @@ async fn run_call(
     execution: Arc<dyn InvocationLifetime>,
 ) -> Result<Response, ConnectionError> {
     let plugin = ConnectionHttp::new(Arc::default(), Arc::new(transport), &CONNECTION_HOST_POLICY);
-    let request = request();
-    let mut event = CallEvent::new(&plugin.scopes, "call", "web", &request);
+    active_call(&plugin, answer, execution, &request()).await
+}
+
+async fn active_call(
+    plugin: &ConnectionHttp,
+    answer: Arc<ConnectionAnswer>,
+    execution: Arc<dyn InvocationLifetime>,
+    request: &Request,
+) -> Result<Response, ConnectionError> {
+    let mut event = CallEvent::new(&plugin.scopes, "call", "web", request);
     let call = Call {
         facts: &facts(),
         connection: Uuid::new_v4(),
         target: Target::Local,
         execution: &execution,
         host_policy: plugin.host_policy,
-        request: &request,
+        request,
         principal: &|| None,
     };
     event.connection = Some(call.connection);
@@ -387,6 +407,46 @@ async fn run_call(
         .await;
     event.finish(&result);
     result
+}
+
+#[tokio::test]
+async fn dropped_patch_and_failed_retry_record_unknown_even_when_logging_is_disabled() {
+    use crate::scope_registry::Authority;
+
+    let (_subscriber, lines) = capture();
+    for transport in [Exchange::Sent, Exchange::RetryTimeout] {
+        let plugin =
+            ConnectionHttp::new(Arc::default(), Arc::new(transport), &CONNECTION_HOST_POLICY);
+        plugin.scopes.update::<Authority, _>("call", |_| ());
+        let mut request = request();
+        request.method = "pAtCh".into();
+        {
+            let mut call = std::pin::pin!(active_call(
+                &plugin,
+                answer(Severity::Critical, false),
+                Arc::new(InvocationExecution::default()),
+                &request
+            ));
+            match transport {
+                Exchange::Sent => assert!(futures_util::poll!(&mut call).is_pending()),
+                _ => assert_eq!(call.await.unwrap().status, 401),
+            }
+        }
+        assert_eq!(
+            plugin
+                .scopes
+                .read::<Authority, _>("call", |record| record.http_outcome_unknown),
+            Some(true)
+        );
+        assert!(lines.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn timeout_after_dispatch_on_retry_has_uncertain_effect() {
+    let (_subscriber, lines) = capture();
+    assert_eq!(exchange(Exchange::RetryTimeout).await.unwrap().status, 401);
+    assert_eq!(fields(&lines.try_recv().unwrap())["effect"], "uncertain");
 }
 
 #[tokio::test(start_paused = true)]
@@ -482,7 +542,8 @@ fn failed_retry_meets_error_threshold_and_preserves_the_returned_response() {
         (ClientUnavailable, "client_unavailable", "error"),
         (CredentialUnavailable, "credential_unavailable", "critical"),
     ] {
-        let mut event = CallEvent::new(&InvocationScopes::default(), "call", "web", &request);
+        let scopes = InvocationScopes::default();
+        let mut event = CallEvent::new(&scopes, "call", "web", &request);
         event.answer = Some(answer(Severity::Error, true));
         event.attempts.failed = Some(failure);
         event.finish(&result);
@@ -606,6 +667,7 @@ async fn transport_times_out_before_invocation_cancellation() {
     let data = fields(&lines.try_recv().unwrap());
     assert_eq!(data["outcome"], "timeout");
     assert!(data.get("cancelled").is_none());
+    assert_eq!(data["effect"], "uncertain");
     assert!((deadline - Duration::from_secs(1)..deadline).contains(&Instant::now()));
 }
 
@@ -650,7 +712,7 @@ async fn cancelled_dns_keeps_the_authority_failure_without_a_destination_effect(
 
 #[tokio::test]
 #[ignore = "requires: docker, bin:helm"]
-async fn https_request_uses_upstream() -> anyhow::Result<()> {
+async fn https_request_uses_server() -> anyhow::Result<()> {
     use anyhow::Context as _;
     use wamn_authentication::authorization::Authorization;
     use wamn_engine::{
@@ -688,23 +750,23 @@ async fn https_request_uses_upstream() -> anyhow::Result<()> {
         .get_mut(wamn_app::app_config::APP_CONFIG)
         .context("route app")?;
     let mut app: AppConfig = serde_json::from_str(config)?;
-    let upstream = app
+    let server = app
         .components
         .iter_mut()
         .flat_map(|component| &mut component.connections)
-        .find(|connection| connection.name.as_str() == "upstream")
-        .context("upstream connection")?;
+        .find(|connection| connection.name.as_str() == "server")
+        .context("server connection")?;
     let database = wamn_test_infrastructure::database::project().await?;
     let mut project = database.admin().await?;
     let mut tx =
         wamn_postgres::provisioning_transaction::provisioning_transaction(&mut project).await?;
-    let id = super::inactive::fixture_connection(&mut tx, "upstream", "http", json!({})).await?;
+    let id = super::inactive::fixture_connection(&mut tx, "server", "http", json!({})).await?;
     sqlx::query("UPDATE platform.connection SET log_level = 'info' WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    upstream.connection_id = id.to_string();
+    server.connection_id = id.to_string();
     *config = serde_json::to_string(&app)?;
     let guest = Component {
         name: serde_json::from_value(values["components"][0]["name"].clone())?,

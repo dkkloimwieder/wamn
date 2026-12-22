@@ -117,13 +117,11 @@ pub(super) fn project_pools_for(
     Ok(Arc::new(WamnPostgres::with_provider(Arc::new(provider))))
 }
 
-fn bound_http(
-    authorization: Authorization,
+fn probe_app(
     connections: Vec<AppConnection>,
-    transport: Arc<dyn BoundHttp>,
-) -> anyhow::Result<(ConnectionHttp, Arc<ReleaseContext>)> {
-    let operation: wamn_package::canonical_name::CanonicalName = "probe".parse()?;
-    let app = Arc::new(AppConfig {
+    operation: wamn_package::canonical_name::CanonicalName,
+) -> anyhow::Result<AppConfig> {
+    Ok(AppConfig {
         org: "acme".parse()?,
         project: PROJECT.parse()?,
         env: "dev".parse()?,
@@ -138,7 +136,7 @@ fn bound_http(
             schema: None,
             written_join_order: false,
             operations: [(
-                operation.clone(),
+                operation,
                 AppOperation {
                     component: "probe".into(),
                     public: true,
@@ -151,14 +149,14 @@ fn bound_http(
             )]
             .into(),
         }],
-    });
-    let facts = Arc::new(authorization).facts(Arc::clone(&app))?;
-    let scopes = Arc::new(InvocationScopes::default());
-    let context = Arc::new(ReleaseContext::new(Arc::clone(&app), facts)?);
-    scopes.update::<Scope, _>("scope", |scope| {
-        scope.context = Some(Arc::clone(&context));
-        scope.invocation = Some(ConnectionInvocation::for_operation(&app, &operation).unwrap());
-    });
+    })
+}
+
+fn probe_http(
+    scopes: Arc<InvocationScopes>,
+    transport: Arc<dyn BoundHttp>,
+    app: Arc<AppConfig>,
+) -> ConnectionHttp {
     let mut http = ConnectionHttp::new(scopes, transport, &CONNECTION_HOST_POLICY);
     http.component = Some("probe".into());
     http.apps.write().unwrap().insert(
@@ -168,6 +166,24 @@ fn bound_http(
             app,
         },
     );
+    http
+}
+
+fn bound_http(
+    authorization: Authorization,
+    connections: Vec<AppConnection>,
+    transport: Arc<dyn BoundHttp>,
+) -> anyhow::Result<(ConnectionHttp, Arc<ReleaseContext>)> {
+    let operation: wamn_package::canonical_name::CanonicalName = "probe".parse()?;
+    let app = Arc::new(probe_app(connections, operation.clone())?);
+    let facts = Arc::new(authorization).facts(Arc::clone(&app))?;
+    let scopes = Arc::new(InvocationScopes::default());
+    let context = Arc::new(ReleaseContext::new(Arc::clone(&app), facts)?);
+    scopes.update::<Scope, _>("scope", |scope| {
+        scope.context = Some(Arc::clone(&context));
+        scope.invocation = Some(ConnectionInvocation::for_operation(&app, &operation).unwrap());
+    });
+    let http = probe_http(scopes, transport, app);
     Ok((http, context))
 }
 
@@ -424,4 +440,135 @@ pub(crate) fn store_fixture(
         http.scopes,
         Arc::new(wamn_blobstore::client::ObjectStorage::new(endpoint)),
     ))
+}
+
+#[derive(Debug)]
+struct LostAnswer(std::sync::mpsc::Sender<(String, Option<String>)>);
+
+#[async_trait::async_trait]
+impl BoundHttp for LostAnswer {
+    async fn attempt_observed(
+        &self,
+        call: &Call<'_>,
+        _: Attempt<'_>,
+        observed: &mut Observation,
+    ) -> Result<(HttpResponse, Option<String>), ConnectionError> {
+        let request = call.request;
+        if request.path_and_query == "/unsent" {
+            return Err(ConnectionError::Timeout);
+        }
+        observed.dispatched = true;
+        self.0
+            .send((request.method.clone(), request.idempotency_key.clone()))
+            .unwrap();
+        Err(ConnectionError::ResponseLost)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires: docker, bin:helm"]
+async fn lost_http_answers_keep_only_unkeyed_post_claims() -> anyhow::Result<()> {
+    use crate::operation::{WorkflowNode, capture_tests::local_store};
+    use wamn_app::ingress::{AuthenticatedCaller, CredentialType};
+    use wamn_connection::connection::GraphPosition;
+    use wamn_engine::operation::node_types::Emission;
+
+    let db = wamn_test_infrastructure::database::project().await?;
+    let mut admin = db.admin().await?;
+    let mut tx =
+        wamn_postgres::provisioning_transaction::provisioning_transaction(&mut admin).await?;
+    let id = fixture_connection(&mut tx, "web", "http", json!({})).await?;
+    tx.commit().await?;
+    let store = Arc::new(local_store(&db)?);
+    let auth = Arc::new(Authorization::new(Arc::clone(&store)));
+    let host = Arc::new(crate::OperationHost::new(store, auth, 4096, Arc::default()));
+    let operation: wamn_package::canonical_name::CanonicalName =
+        "fixture:probe/send@1.0.0".parse()?;
+    let web = binding("web", "wamn:connection/http", "http", id)?;
+    let mut app = probe_app(vec![web], operation.clone())?;
+    let policy = app.components[0].operations.get_mut(&operation).unwrap();
+    policy.public = false;
+    policy.type_ = Some(AppOperationType::Write);
+    let app = Arc::new(app);
+    host.bind_entry_instance("fixture", "probe", Arc::clone(&app))?;
+    let (sent, calls) = std::sync::mpsc::channel();
+    let http = &probe_http(Arc::clone(&host.scopes), Arc::new(LostAnswer(sent)), app);
+    let caller = AuthenticatedCaller::new(
+        "probe".parse()?,
+        Uuid::new_v4().into(),
+        CredentialType::Session,
+        false,
+        std::collections::HashSet::new(),
+        None,
+    );
+    let input = json!([
+        {"request_id":"post","method":"POST"},
+        {"request_id":"put","method":"PUT"},
+        {"request_id":"keyed","method":"POST","key":"order"},
+        {"request_id":"unsent","method":"POST"}
+    ]);
+    for (post_code, first) in [("outcome-unknown", true), ("in-progress", false)] {
+        let node = WorkflowNode {
+            route: "probe",
+            sibling: "probe",
+            operation: &operation,
+            caller: caller.clone(),
+            position: GraphPosition {
+                graph_hash: wamn_digest::bytes_sha256(b"probe"),
+                app: "probe".parse()?,
+                graph_id: "graph".parse()?,
+                graph_version: 1,
+                node_id: "send".parse()?,
+                occurrence: 0,
+                configuration: Arc::default(),
+            },
+            causation: None,
+        };
+        let result = host
+            .dispatch_workflow_node(
+                node,
+                input.to_string(),
+                tokio::time::Instant::now() + wamn_app::MAX_HOST_CALL_DURATION,
+                |scope, payload| {
+                    let scope = scope.to_owned();
+                    async move {
+                        let [item]: [Value; 1] = serde_json::from_str(&payload)?;
+                        let id = item["request_id"].as_str().unwrap();
+                        let request = Request {
+                            requirement: "web".into(),
+                            method: item["method"].as_str().unwrap().into(),
+                            path_and_query: format!("/{id}"),
+                            headers: vec![],
+                            body: None,
+                            idempotency_key: item["key"].as_str().map(String::from),
+                        };
+                        let error = http.send(&scope, request).await.unwrap_err();
+                        if id == "unsent" {
+                            assert!(matches!(error, ConnectionError::Timeout));
+                        } else {
+                            assert!(matches!(error, ConnectionError::ResponseLost));
+                        }
+                        Ok(Ok(Emission {
+                            port: None,
+                            payload: json!([{"request_id":id,"error":{"code":"retry"}}])
+                                .to_string(),
+                        }))
+                    }
+                },
+            )
+            .await?
+            .unwrap();
+        let answers: [Value; 4] = serde_json::from_str(&result.payload)?;
+        assert_eq!(answers[0]["error"]["code"], post_code);
+        for answer in &answers[1..] {
+            assert_eq!(answer["error"]["code"], "retry");
+        }
+        if first {
+            assert_eq!(calls.try_recv()?, ("POST".into(), None));
+        }
+        assert_eq!(calls.try_recv()?, ("PUT".into(), None));
+        assert_eq!(calls.try_recv()?, ("POST".into(), Some("order".into())));
+        assert!(calls.try_recv().is_err());
+    }
+    Ok(())
 }

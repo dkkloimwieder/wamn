@@ -1,6 +1,6 @@
 # NetSuite
 
-The NetSuite component uses the `upstream` connection for every operation.
+The NetSuite component uses the `netsuite` connection for every operation.
 The package composes `wamn_integration` for its pull checkpoint.
 
 ## Operations
@@ -31,15 +31,17 @@ The host commits the request claim before it invokes the component, then records
 Use `"record_type":null` to select `customer` for record operations and push.
 Set `record_type` to select another type.
 For `record.create`, set `external_id` to use PUT with `eid:<external_id>` in the path.
-If the first answer is lost, retrying `record.create` with a null `external_id` can create a second record.
+If the host sent a POST or PATCH and lost its answer, the operation returns `outcome-unknown`. The same `request_id` does not send it again.
+For `suiteql.query` and `sync.pull`, use a new `request_id`, because they only read.
+For `record.create` with a null `external_id`, look for the record in NetSuite first. A new `request_id` can create a second record.
 Use the same `external_id` on each attempt to target one record.
 The component percent-encodes identifiers in paths and query parameters.
 Use path identifiers without slashes, backslashes, or null bytes.
 Set the RESTlet script and deployment IDs for your account.
 
-Record, RESTlet, and push results include the upstream `status`, `headers`, and `body`.
-An empty upstream body returns JSON null.
-An upstream HTTP refusal returns `upstream_error` with the status in `detail.observed`.
+Record, RESTlet, and push results include the server's `status`, `headers`, and `body`.
+If the server sends an empty body, the component returns JSON null.
+If the server refuses the request, the component returns `http_error` with the status in `detail.observed`.
 
 SuiteQL sends `Prefer: transient` and reads up to 1,000 pages of 1,000 items.
 SuiteQL and pull refuse results once the total response bodies exceed 2 MiB.
@@ -69,7 +71,7 @@ A retry or a changed name targets the same record.
 
 ## Connection
 
-The `upstream` requirement declares `wamn:connection/http@0.1.0` with `mode = "write"`.
+The `netsuite` requirement declares `wamn:connection/http@0.1.0` with `mode = "write"`.
 Use `http` as the integration type and `oauth2_client_credentials_jwt` as the authentication type.
 The host signs a JWT client assertion, a signed request for a token.
 Guests receive neither the private key nor the token.
@@ -164,7 +166,7 @@ See [integration administration](../../../docs/operations/deployment.md#project-
    ```
 
 In `env.yaml`, pin the version under the top-level `connections` map.
-Bind `upstream` under the application's `connections` map.
+Bind `netsuite` under the application's `connections` map.
 
 ```yaml
 connections:
@@ -176,11 +178,11 @@ projects:
     apps:
       netsuite:
         connections:
-          upstream: netsuite
+          netsuite: netsuite
 ```
 
 Oracle publishes separate [SuiteTalk and RESTlet authorities](https://docs.oracle.com/en/cloud/saas/netsuite/ns-online-help/chapter_157011836591.html).
-If the account calls RESTlets, bind `upstream` to a host that serves them.
+If the account calls RESTlets, bind `netsuite` to a host that serves them.
 For the NetSuite RESTlet host, set `primary-authority` to `https://<account>.restlets.api.netsuite.com`.
 Set `scopes` to `["restlets"]`.
 Keep the token endpoint on SuiteTalk.
@@ -202,7 +204,7 @@ It calls `record.get` and `suiteql.query` on the deployed component and reports 
 It uses the `rest_webservices` scope.
 It removes its private temporary directory when it returns.
 
-Deploy the component and bind `upstream` to the `netsuite` connection.
+Deploy the component and bind `netsuite` to the `netsuite` connection.
 Set `WAMN_CONTROL_URL` and `WAMN_TOKEN` as above.
 Use a token with access to both operations.
 Put `wamn` on `PATH` or set `WAMN_CTL` to its path.

@@ -15,7 +15,7 @@ interface call {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -25,7 +25,7 @@ interface call {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record call-item {

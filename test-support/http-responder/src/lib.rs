@@ -12,7 +12,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::{AUTHORIZATION, CONTENT_TYPE},
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
     server::conn::http1,
     service::service_fn,
 };
@@ -107,6 +107,7 @@ impl JwtBearer {
 #[derive(Default)]
 struct State {
     requests: usize,
+    part_keys: Vec<HeaderValue>,
     assertions: HashSet<String>,
     issued: HashMap<String, Instant>,
 }
@@ -121,6 +122,10 @@ impl fmt::Debug for Tokens {
 }
 
 impl Tokens {
+    pub fn take_part_keys(&self) -> Vec<HeaderValue> {
+        std::mem::take(&mut self.0.lock().unwrap().part_keys)
+    }
+
     pub fn requests(&self) -> usize {
         self.0.lock().unwrap().requests
     }
@@ -232,7 +237,17 @@ where
                 .exchange(client.as_ref(), jwt.as_ref(), auth, body)
                 .await
         } else if auth == authorization || (number.is_some() && tokens.accepts(auth)) {
-            answer(&parts, number, body).await
+            let response = answer(&parts, number, body).await;
+            if response.status() == StatusCode::OK {
+                let keys = parts.headers.get_all("idempotency-key");
+                tokens
+                    .0
+                    .lock()
+                    .unwrap()
+                    .part_keys
+                    .extend(keys.iter().cloned());
+            }
+            response
         } else {
             empty(StatusCode::UNAUTHORIZED)
         };
@@ -243,7 +258,7 @@ where
             response.status().as_u16()
         )?;
         if response.status() == StatusCode::OK
-            && parts.method == Method::GET
+            && matches!(parts.method, Method::GET | Method::POST)
             && number == Some("slow")
         {
             // Stay five seconds beyond the bound HTTP deadline in crates/http/src/transport.rs.
@@ -272,7 +287,7 @@ async fn answer(
         (&Method::GET, Some("missing")) => return empty(StatusCode::NOT_FOUND),
         (&Method::GET, Some("fail")) => return empty(StatusCode::INTERNAL_SERVER_ERROR),
         (&Method::GET, Some(n)) => json!({"number": n, "name": format!("Part {n}")}),
-        (&Method::PUT, Some(n)) => {
+        (&Method::PUT | &Method::POST, Some(n)) => {
             let media = parts
                 .headers
                 .get(CONTENT_TYPE)

@@ -339,7 +339,7 @@ Platform endpoints use native handlers. Workflows and edge calls use the shared 
 
 The shared entry calls one typed export under one invocation authority.
 The operation owner claims each write request before execution and returns stored outcomes on replay.
-SQL claims share the transaction of their work. Operations with external effects commit their claims before those effects.
+SQL claims share the transaction of their work. Operations without a host transaction commit their claims before external effects.
 In the cloud the store is the [write log](data-access.md#the-write-log).
 The edge owns one SQLx SQLite file with one writer.
 Its claims are unique by partition, stable operation reference and caller key. The partition holds the edge organization ID.
@@ -347,10 +347,22 @@ The device and HTTP paths use the same admission, claim, dispatch and completion
 Device completion stores the sample body and records its key as the claim outcome in one transaction.
 A platform acceptance or an operator resolution deletes the device sample and its claim together.
 A changed request under the same key is a conflict. A finished key returns its stored outcome.
+
+<a id="unknown-http-outcome"></a>
+
+A POST or PATCH has an unknown outcome if the host sends it without an idempotency key and loses the answer.
+Dispatch starts when the connection is ready to send the request, after any TLS handshake.
+A timeout, transport failure, lost response or guest cancellation after dispatch can leave the outcome unknown.
+The same rule applies to a second attempt after HTTP 401 or 403, even if the guest receives the first response.
+If the operation returns an error without a host transaction, the host keeps the unfinished claim and answers `outcome-unknown`.
+If the component fails the whole request instead, the HTTP caller gets 503 `execution-failed`, and the host still keeps the claim.
+If the operation returns a value, the host commits as usual.
+With a host transaction, an error rolls back the claim with the work. A repeat can send the call again.
+
 An unfinished cloud write-log claim answers `in-progress` for 35 seconds, then `outcome-unknown`.
 This includes the 30-second maximum call duration and five seconds for clock skew.
 The edge uses a 30-second bound on its own clock.
-Connection requests share the invocation deadline and stop when the invocation ends.
+Outbound HTTP calls end at least one second before the invocation deadline.
 A late completion records its result, and the next retry returns it.
 Unfinished claims expire after 30 days, far above the maximum call duration.
 The client checks the external system before sending a new key.
@@ -630,13 +642,14 @@ A transport failure on either attempt marks the effect as `uncertain` and sets t
 
 If the caller drops the call, or the invocation signal fires during DNS, OAuth or the destination request, the event sets `cancelled` to `true`.
 The invocation signal fires on explicit cancellation and on deadline expiry.
-All these cases write the same field, and `outcome` tells them apart.
 A dropped call has the outcome `cancelled`.
-A deadline before the response head gives the outcome `timeout`.
+The outbound HTTP deadline falls at least one second before the invocation deadline.
+A normal timeout before the response head gives the outcome `timeout`.
+The invocation signal does not fire, so `cancelled` stays false and the event omits it.
 A deadline or an explicit cancellation while the host reads the response body gives the outcome `response_lost`.
-In all these cases `cancelled` is `true`.
 The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
-If the request can have reached the destination before the cancellation, the host marks the effect as `uncertain`.
+A timeout or cancellation after dispatch marks the effect as `uncertain`, as does any transport failure.
+See [how an unknown HTTP outcome affects the claim](#unknown-http-outcome).
 
 With a trusted application identity, the host sets `audience` to `application` and records the requested requirement even if no connection is bound.
 Otherwise it sets `audience` to `platform`.

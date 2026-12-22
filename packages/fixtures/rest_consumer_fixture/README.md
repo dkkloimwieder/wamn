@@ -1,6 +1,6 @@
 # REST consumer fixture
 
-This application owns `rest_consumer_fixture.item`, with a local UUID, the upstream key, the item name, and source provenance.
+This application owns `rest_consumer_fixture.item`, with a local UUID, the key from the external system, the item name, and source provenance.
 Its registered `item.record` command requires the `rest-consumer-fixture:item/record` permission.
 The integration principal is the application's service identity.
 An administrator grants it that permission through the existing role administration.

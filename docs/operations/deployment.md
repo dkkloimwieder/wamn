@@ -1331,7 +1331,7 @@ Create the connection request in `/private/connection.json`. This example logs e
   "integration_type":"http",
   "auth_type":"api_key",
   "parameters":{
-    "primary-authority":"https://upstream.example",
+    "primary-authority":"https://server.example",
     "tls-verification":"verify-authority",
     "auth":{"in":"header","name":"Authorization"}
   }

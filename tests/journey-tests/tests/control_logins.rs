@@ -21,7 +21,7 @@ common::journey! {
         let candidate = || json!({
             "project": target.project,
             "env": target.env,
-            "name": "upstream",
+            "name": "server",
             "parameters": {
                 "primary-authority": "https://example.com/",
                 "tls-verification": "verify-authority"

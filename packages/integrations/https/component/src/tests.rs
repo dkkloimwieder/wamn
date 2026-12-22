@@ -20,7 +20,8 @@ fn accepts_supported_methods_and_preserves_path_and_query() {
         let request = prepare(input(method, "/part?a=1", "X-Part", "null")).unwrap();
         assert_eq!(request.method, method);
         assert_eq!(request.path_and_query, "/part?a=1");
-        assert_eq!(request.requirement, "upstream");
+        assert_eq!(request.requirement, "server");
+        assert!(request.idempotency_key.is_none());
         assert!(request.body.is_none());
         assert!(
             matches!(request.headers.as_slice(), [header] if header.name == "X-Part" && header.value == b"custom")
@@ -29,14 +30,48 @@ fn accepts_supported_methods_and_preserves_path_and_query() {
 }
 
 #[test]
+fn moves_idempotency_key_out_of_headers() {
+    for name in ["Idempotency-Key", "idempotency-key"] {
+        let request = prepare(input("POST", "/?a=1", name, "null")).unwrap();
+        assert_eq!(request.idempotency_key.as_deref(), Some("custom"));
+        assert!(request.headers.is_empty());
+    }
+}
+
+#[test]
+fn refuses_invalid_or_repeated_idempotency_key() {
+    let key = |name: &str, value: &str| contract::Header {
+        name: name.into(),
+        value: value.into(),
+    };
+    for headers in [
+        vec![key("Idempotency-Key", "")],
+        vec![key("Idempotency-Key", "bad\nvalue")],
+        vec![
+            key("Idempotency-Key", "first"),
+            key("idempotency-key", "second"),
+        ],
+    ] {
+        let data = SendRequest {
+            headers,
+            ..input("POST", "/part", "X", "null")
+        };
+        assert!(matches!(prepare(data),
+            Err(SendError::InvalidInput(detail)) if detail.field == "value.headers"));
+    }
+}
+
+#[test]
 fn refuses_invalid_fields() {
     for (method, path, name, field) in [
-        ("get", "/", "X", "value.method"),
-        ("HEAD", "/", "X", "value.method"),
+        ("get", "/part", "X", "value.method"),
+        ("HEAD", "/part", "X", "value.method"),
+        ("GET", "/", "X", "value.path"),
+        ("GET", "//part", "X", "value.path"),
         ("GET", "part", "X", "value.path"),
-        ("GET", "/", "", "value.headers"),
-        ("GET", "/", "bad name", "value.headers"),
-        ("GET", "/", "bad:name", "value.headers"),
+        ("GET", "/part", "", "value.headers"),
+        ("GET", "/part", "bad name", "value.headers"),
+        ("GET", "/part", "bad:name", "value.headers"),
     ] {
         assert!(matches!(prepare(input(method, path, name, "null")),
             Err(SendError::InvalidInput(detail)) if detail.field == field));
@@ -46,7 +81,7 @@ fn refuses_invalid_fields() {
 #[test]
 fn sends_json_and_defaults_content_type() {
     for body in [r#""null""#, "false", "0", "[]", "{}"] {
-        let mut data = input("POST", "/", "X", body);
+        let mut data = input("POST", "/part", "X", body);
         data.headers.clear();
         let request = prepare(data).unwrap();
         assert_eq!(request.body.as_deref(), Some(body.as_bytes()));
@@ -58,11 +93,11 @@ fn sends_json_and_defaults_content_type() {
 
 #[test]
 fn keeps_caller_content_type_only_with_a_body() {
-    let request = prepare(input("PUT", "/", "Content-Type", "{}")).unwrap();
+    let request = prepare(input("PUT", "/part", "Content-Type", "{}")).unwrap();
     assert!(
         matches!(request.headers.as_slice(), [header] if header.name == "Content-Type" && header.value == b"custom")
     );
-    let empty = prepare(input("PUT", "/", "Content-Type", "null")).unwrap();
+    let empty = prepare(input("PUT", "/part", "Content-Type", "null")).unwrap();
     assert!(empty.headers.is_empty());
     assert!(empty.body.is_none());
 }
@@ -103,10 +138,10 @@ fn response(status: u16, body: &[u8]) -> Response {
 }
 
 #[test]
-fn reports_upstream_status() {
+fn reports_http_status() {
     for status in [199, 300, 503] {
         assert!(
-            matches!(response_parts(response(status, &[])), Err(SendError::UpstreamError(detail)) if detail.observed == status.to_string())
+            matches!(response_parts(response(status, &[])), Err(SendError::HttpError(detail)) if detail.observed == status.to_string())
         );
     }
 }

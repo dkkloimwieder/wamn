@@ -80,7 +80,7 @@ async fn fixed_answers_and_access_log() -> anyhow::Result<()> {
         ),
         (put().header(CONTENT_TYPE, "application/json"), 400),
         (get("/part/A42/extra"), 404),
-        (client.post(&part).bearer_auth(&token), 404),
+        (client.post(&part).bearer_auth(&token), 400),
     ] {
         assert_eq!(request.send().await?.status(), status);
     }
@@ -106,7 +106,7 @@ PUT /part/A42 400
 PUT /part/A42 400
 PUT /part/A42 400
 GET /part/A42/extra 404
-POST /part/A42 404
+POST /part/A42 400
 GET /part/slow 200
 "
     );

@@ -76,7 +76,7 @@ macro_rules! export_request {
                                     contract::$error::Timeout
                                 }
                                 ErrorType::Status(status) => {
-                                    contract::$error::UpstreamError(contract::UpstreamErrorDetail {
+                                    contract::$error::HttpError(contract::HttpErrorDetail {
                                         observed: status.to_string(),
                                     })
                                 }
@@ -158,7 +158,7 @@ async fn send(
         }
     }
     let response = http::send(Request {
-        requirement: "upstream".into(),
+        requirement: "netsuite".into(),
         method: method.into(),
         path_and_query,
         headers,

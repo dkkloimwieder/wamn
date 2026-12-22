@@ -59,7 +59,7 @@ interface pull {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -69,7 +69,7 @@ interface pull {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record pull-item {
@@ -108,7 +108,7 @@ interface push {
     operation: string,
   }
 
-  record upstream-error-detail {
+  record http-error-detail {
     observed: string,
   }
 
@@ -118,7 +118,7 @@ interface push {
     permission-denied(permission-denied-detail),
     retry,
     timeout,
-    upstream-error(upstream-error-detail),
+    http-error(http-error-detail),
   }
 
   record push-item {

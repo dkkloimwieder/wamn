@@ -97,8 +97,8 @@ async fn google_sheets() -> Result<()> {
 
     let read = success(&get)
         && Cells::deserialize(&get["value"]["body"]).is_ok_and(|cells| cells.values == values);
-    let not_found = missing["error"]["code"] == "upstream_error"
-        && missing["error"]["detail"]["observed"] == "404";
+    let not_found =
+        missing["error"]["code"] == "http_error" && missing["error"]["detail"]["observed"] == "404";
     let put_target = format!("{path}?valueInputOption=redacted");
     let mut calls = [
         (
@@ -303,7 +303,7 @@ async fn deploy(parameters: Value, credential: &SecretString) -> Result<(Env, St
     .await?;
     host::reapply(&env, |file| {
         file["connections"] = json!({(CONNECTION):{"version":1}});
-        file["projects"][0]["apps"][APP]["connections"] = json!({"upstream":CONNECTION});
+        file["projects"][0]["apps"][APP]["connections"] = json!({"server":CONNECTION});
     })
     .await
     .map_err(failed("env apply with the connection"))?;

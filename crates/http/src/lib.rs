@@ -257,9 +257,9 @@ async fn execute(
         .body(body)
         .map_err(|_| ConnectionError::Incompatible)?;
     *outbound.headers_mut() = headers;
-    observed.dispatched = true;
+    let dispatched = Some(&mut observed.dispatched);
     transport
-        .send_into(&decision, outbound, |parts| {
+        .send_into(&decision, outbound, dispatched, |parts| {
             &mut observed
                 .partial
                 .insert(Response {
@@ -563,6 +563,78 @@ mod tests {
 
     mod oauth2_tests;
     mod outside_call_tests;
+
+    #[tokio::test]
+    async fn dispatch_requires_a_ready_connection() {
+        use tokio::io::AsyncReadExt as _;
+        use wamn_authority::connection_authority::{TlsPolicy, parse_http_connection_authority};
+
+        enum Peer {
+            Closed,
+            FailedTls,
+            NoAnswer,
+            Cancel,
+        }
+        let execution: Arc<dyn wamn_app::InvocationLifetime> =
+            Arc::new(wamn_engine::invocation_scope::InvocationExecution::default());
+        let transport = HttpTransport::new().unwrap().for_invocation(
+            &execution,
+            Target::Local,
+            &wamn_plugin::host_policy::CONNECTION_HOST_POLICY,
+        );
+        let request = effect_request(Vec::new());
+        let target =
+            wamn_authority::normalize_portable_http_target(&request.path_and_query).unwrap();
+        for peer in [Peer::Closed, Peer::FailedTls, Peer::NoAnswer, Peer::Cancel] {
+            let listener = tokio::net::TcpListener::bind((interface_address(), 0))
+                .await
+                .unwrap();
+            let (scheme, tls) = match peer {
+                Peer::FailedTls => ("https", TlsPolicy::VerifyAuthority),
+                _ => ("http", TlsPolicy::Disabled),
+            };
+            let authority = parse_http_connection_authority(
+                &format!("{scheme}://{}/", listener.local_addr().unwrap()),
+                tls,
+            )
+            .unwrap();
+            let decision = resolve(&transport, &authority, &target).await.unwrap();
+            let mut observed = Observation::default();
+            {
+                let socket;
+                let call = execute(
+                    &transport,
+                    decision,
+                    &request,
+                    HeaderMap::new(),
+                    &mut observed,
+                );
+                tokio::pin!(call);
+                if matches!(peer, Peer::Closed) {
+                    drop(listener);
+                    assert!(call.await.is_err());
+                } else {
+                    let read = async {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        socket.read_u8().await.unwrap();
+                        socket
+                    };
+                    socket = tokio::select! {
+                        socket = read => socket,
+                        _ = &mut call => panic!("call ended before the peer read any bytes"),
+                    };
+                    if !matches!(peer, Peer::Cancel) {
+                        drop(socket);
+                        assert!(call.await.is_err());
+                    }
+                }
+            }
+            assert_eq!(
+                observed.dispatched,
+                matches!(peer, Peer::NoAnswer | Peer::Cancel)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn truncated_response_keeps_head_and_received_bytes() {

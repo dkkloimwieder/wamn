@@ -680,9 +680,9 @@ mod tests {
             .expect("blobstore interface")
             .into();
         store.integration_type = "gcs".parse().unwrap();
-        let mut upstream = binding("upstream", "c2", "a");
-        upstream.components.clear();
-        let bindings = [store, upstream];
+        let mut server = binding("server", "c2", "a");
+        server.components.clear();
+        let bindings = [store, server];
         let role = render(&packages, &bindings).unwrap();
         let config: wamn_app::app_config::AppConfig = serde_json::from_str(
             role.config[wamn_app::app_config::APP_CONFIG]

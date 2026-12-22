@@ -17,7 +17,7 @@ A refusal prevents that write.
 The checkpoint value is a JSON string containing an RFC 3339 timestamp.
 An absent checkpoint means that no sync completed.
 
-Bind `applications.<app>.connections.upstream` to an enabled org HTTP connection before deployment.
+Bind `applications.<app>.connections.server` to an enabled org HTTP connection before deployment.
 Keep the endpoint and credentials in that connection row.
 The HTTP host supplies the bound external system ID with every page.
 The page collector carries it into the consumer batch as `external_system_id`.

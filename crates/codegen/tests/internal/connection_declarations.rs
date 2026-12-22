@@ -13,7 +13,7 @@ fn manifest() -> serde_json::Value {
             "idempotent_by":"stateless","input":{"fields":[]},
             "result":{"class":"one","fields":[{"path":"id","type":"uuid","nullable":false}]},
             "errors":["invalid_input","permission_denied","internal_error"]}},
-        "connections":{"signed-upstream":{"interface":"wamn:modbus/read@1.0.0","mode":"read"}}})
+        "connections":{"signed-server":{"interface":"wamn:modbus/read@1.0.0","mode":"read"}}})
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn connection_shape_round_trips_without_a_catalog() {
     let parsed =
         PackageManifest::from_authored_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
     assert_eq!(
-        parsed.connections["signed-upstream"].mode,
+        parsed.connections["signed-server"].mode,
         ConnectionMode::Read
     );
     assert_eq!(
@@ -46,7 +46,7 @@ fn connection_shape_refuses_missing_invalid_and_value_fields() {
         json!({"interface":"wamn:connection/http@0.1.0","mode":"read","parameters":{}}),
     ] {
         let mut value = manifest();
-        value["connections"]["signed-upstream"] = entry;
+        value["connections"]["signed-server"] = entry;
         assert!(
             PackageManifest::from_authored_slice(&serde_json::to_vec(&value).unwrap()).is_err(),
             "{value}"
@@ -155,7 +155,7 @@ fn connection_names_use_the_same_label_rule_as_install() {
         ("two.words".to_owned(), false),
     ] {
         let mut value = manifest();
-        let declaration = value["connections"]["signed-upstream"].clone();
+        let declaration = value["connections"]["signed-server"].clone();
         value["connections"] = json!({name.clone(): declaration});
         let parsed = PackageManifest::from_authored_slice(&serde_json::to_vec(&value).unwrap());
         assert_eq!(parsed.is_ok(), valid, "{name:?}: {parsed:?}");

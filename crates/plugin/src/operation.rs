@@ -938,6 +938,14 @@ where
 
     async fn settle(&mut self, settlement: Settlement) -> Result<(), SettlementError> {
         let mut open = self.open.take().expect("the element holds a new claim");
+        // Workflow elements share one invocation scope.
+        let unknown = open
+            .postgres
+            .scopes
+            .update_existing::<scope_registry::Authority, _>(open.scope(), |record| {
+                std::mem::take(&mut record.http_outcome_unknown)
+            })
+            .unwrap_or_default();
         let abandoned = matches!(settlement, Settlement::Abandon);
         let committed = matches!(settlement, Settlement::Commit(_));
         let result = match settlement {
@@ -948,6 +956,7 @@ where
                     .await
                     .map_err(|error| Refusal::Postgres(error).into()),
                 None if abandoned => Ok(()),
+                None if unknown => Err(Refusal::OutcomeUnknown.into()),
                 None => open
                     .store()
                     .release_claim(&open.operation, &open.key)
@@ -1317,4 +1326,4 @@ impl OperationHost {
 }
 
 #[cfg(test)]
-mod capture_tests;
+pub(crate) mod capture_tests;

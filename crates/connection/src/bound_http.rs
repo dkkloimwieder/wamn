@@ -52,7 +52,7 @@ pub struct Response {
 pub struct Observation {
     pub partial: Option<Response>,
     pub cancelled: bool,
-    /// The request may have reached the destination before cancellation.
+    /// The connection was ready to send the request and no complete response arrived.
     pub dispatched: bool,
 }
 
