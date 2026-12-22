@@ -173,11 +173,13 @@ type = "serial"
 path = "{device}"
 baud = 9600
 max_frame = 16
+{devices}
 {connections}
 "#,
             dir = directory.display(),
             db = directory.join("edge.db").display(),
             device = device.display(),
+            devices = include_str!("devices.toml"),
         ),
     )
     .expect("write the device configuration");

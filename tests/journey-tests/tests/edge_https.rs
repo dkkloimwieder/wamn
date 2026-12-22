@@ -94,6 +94,14 @@ type = "serial"
 path = "{device}"
 baud = 9600
 max_frame = 256
+[connection.printer]
+type = "tcp"
+address = "127.0.0.1:9100"
+[connection.scale-command]
+type = "serial"
+path = "{root}/unused-scale"
+baud = 9600
+max_frame = 256
 [connection.readings]
 type = "http"
 url = "{url}"

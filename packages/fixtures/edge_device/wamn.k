@@ -3,7 +3,7 @@
 import manifest
 
 manifest.Package {
-    package = {id = "edge_device", version = "3.0.0"}
+    package = {id = "edge_device", version = "4.0.0"}
     models = {}
     custom_operations = {
         "reading.send" = manifest.Command("reading.send") {
@@ -30,14 +30,36 @@ manifest.Package {
             description = "Read a counter label from the platform."
             input: {request_id = "request_id"}
         }
+        "label.print" = manifest.Command("label.print") {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            label = "Print a label"
+            description = "Send the text to the printer."
+            input: {request_id = "request_id"}
+        }
+        "weight.read" = manifest.Command("weight.read") {
+            connection = None
+            transaction = None
+            automatic_retry = None
+            idempotent_by = "stateless"
+            label = "Read a weight"
+            description = "Send a command and read one line from the scale."
+            input: {request_id = "request_id"}
+        }
     }
     connections = {
+        printer = {interface = "wamn:device/bytes@0.1.0", mode = "write"}
+        "scale-command" = {interface = "wamn:device/bytes@0.1.0", mode = "write"}
         readings = {interface = "wamn:connection/http@0.1.0", mode = "write"}
         platform = {interface = "wamn:connection/http@0.1.0", mode = "read"}
     }
-    components = {device = {connections = ["readings", "platform"]}}
+    components = {device = {connections = ["readings", "platform", "printer", "scale-command"]}}
     routes = {
         operations = {
+            "weight.read" = {id = "weight-read-http", path = "/weight/read"}
+            "label.print" = {id = "label-print-http", path = "/label/print"}
             "reading.send" = {id = "reading-send-http", path = "/reading/send"}
             "counter.ask" = {id = "counter-ask-http", path = "/counter/ask"}
         }

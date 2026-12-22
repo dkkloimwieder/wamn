@@ -21,6 +21,19 @@ Each serial path belongs to one connection. The edge refuses a release that decl
 The device loop calls one operation per frame with a fresh request ID and the configured principal.
 It checks for a matching result with a value. It makes no claim and stores no result.
 
+## Direct device calls
+
+The edge binds `wamn:device/bytes@0.1.0` only to TCP and serial connections declared with mode `write`.
+Each TCP call opens a new connection and closes it after the write or answer.
+The first serial call opens the port. The edge keeps it open after success and reopens it on the next call after failure.
+Each port handles one call at a time. The edge discards old input before each serial write.
+
+Both `write` and `ask` send up to 8 MiB. Only `ask` waits for one answer line.
+The edge removes the newline and one preceding carriage return.
+The direct HTTP deadline also applies to device calls, including time waiting for a port and writing bytes.
+The edge never saves or retries a device write. It logs one warning per failure with the connection name and cause.
+It never logs device bytes.
+
 ## HTTP connections
 
 A component can use only its declared HTTP connections through `wamn:connection/http@0.1.0`.

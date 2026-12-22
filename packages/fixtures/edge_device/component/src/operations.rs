@@ -1,5 +1,6 @@
-use crate::exports::edge_device::{counter::ask, reading::send};
+use crate::exports::edge_device::{counter::ask, label::print, reading::send, weight::read};
 use crate::wamn::connection::http::{self, Header, Request};
+use crate::wamn::device::bytes::{self, DeviceError};
 use crate::wamn::node::types::{ErrorDetail, NodeContext, NodeError};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
@@ -112,4 +113,63 @@ counter_ask::export_operation!(
     (),
     get,
     counter_ask
+);
+
+mod label_print {
+    use super::print as contract;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../target/wamn/edge_device/wit/label_print_operation.rs"
+    ));
+}
+
+async fn print_label(
+    (): &mut (),
+    request: print::PrintRequest,
+) -> Result<print::PrintResult, print::PrintError> {
+    bytes::write("printer".into(), request.text.into_bytes())
+        .await
+        .map_err(|_| print::PrintError::InternalError)?;
+    Ok(print::PrintResult { sent: true })
+}
+
+label_print::export_operation!(
+    crate::Component,
+    print,
+    crate::wamn::node::types,
+    (),
+    print_label,
+    label_print
+);
+
+mod weight_read {
+    use super::read as contract;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../target/wamn/edge_device/wit/weight_read_operation.rs"
+    ));
+}
+
+async fn read_weight(
+    (): &mut (),
+    request: read::ReadRequest,
+) -> Result<read::ReadResult, read::ReadError> {
+    let answer = bytes::ask("scale-command".into(), request.command.into_bytes())
+        .await
+        .map_err(|error| match error {
+            DeviceError::Timeout => read::ReadError::Timeout,
+            DeviceError::TooLarge => read::ReadError::TooLarge,
+            DeviceError::Unbound | DeviceError::Transport(_) => read::ReadError::InternalError,
+        })?;
+    let line = String::from_utf8(answer).map_err(|_| read::ReadError::InternalError)?;
+    Ok(read::ReadResult { line })
+}
+
+weight_read::export_operation!(
+    crate::Component,
+    read,
+    crate::wamn::node::types,
+    (),
+    read_weight,
+    weight_read
 );
