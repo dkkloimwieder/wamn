@@ -6,7 +6,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 
 use serde_json::{Value, json};
 use sqlx::Row as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -47,11 +47,12 @@ pub(crate) struct Saved {
 
 pub(crate) fn valid_write(body: &str) -> bool {
     serde_json::from_str::<Vec<Value>>(body).is_ok_and(|request_elements| {
+        let mut ids = HashSet::new();
         !request_elements.is_empty()
             && request_elements.iter().all(|element| {
                 element["request_id"]
                     .as_str()
-                    .is_some_and(|id| !id.is_empty())
+                    .is_some_and(|id| !id.is_empty() && ids.insert(id))
             })
     })
 }
@@ -67,6 +68,9 @@ fn delay(seconds: u32) -> Duration {
 fn log_save_error(connection: &str, error: &anyhow::Error) {
     tracing::error!(connection, error=%format_args!("{error:#}"), "could not save request");
 }
+
+const USED_BYTES: &str = "SELECT (page_count-freelist_count)*page_size
+    FROM pragma_page_count,pragma_freelist_count,pragma_page_size";
 
 impl Pending {
     pub async fn new(
@@ -133,37 +137,10 @@ impl Pending {
     ) -> anyhow::Result<bool> {
         let transaction = async {
             let mut deleted = HashMap::<String, u64>::new();
-            let size = (name.len() + method.len() + path.len() + headers.len() + body.len()) as u64;
             let mut tx = self.store.pool().begin().await?;
 
-            loop {
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT (page_count-freelist_count)*page_size
-                     FROM pragma_page_count,pragma_freelist_count,pragma_page_size",
-                )
-                .fetch_one(&mut *tx)
-                .await?;
-                if u64::try_from(used)?.saturating_add(size) <= self.max_bytes {
-                    break;
-                }
-                if self.when_full == WhenFull::RefuseNew {
-                    return anyhow::Ok(None);
-                }
-                let removed = sqlx::query_scalar::<_, String>(
-                    "DELETE FROM pending_request WHERE id=coalesce(
-                        (SELECT min(id) FROM pending_request WHERE failed=1),
-                        (SELECT min(id) FROM pending_request))
-                     RETURNING connection",
-                )
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some(connection) = removed else {
-                    return anyhow::Ok(None);
-                };
-                *deleted.entry(connection).or_default() += 1;
-            }
             let now = timestamp(Utc::now());
-            sqlx::query(
+            let id = sqlx::query(
                 "INSERT INTO pending_request
                  (connection,method,path,headers,body,created_at,next_attempt_at)
                  VALUES(?,?,?,?,?,?,?)",
@@ -176,7 +153,30 @@ impl Pending {
             .bind(&now)
             .bind(&now)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .last_insert_rowid();
+            loop {
+                let used: i64 = sqlx::query_scalar(USED_BYTES).fetch_one(&mut *tx).await?;
+                if u64::try_from(used)? <= self.max_bytes {
+                    break;
+                }
+                if self.when_full == WhenFull::RefuseNew {
+                    return anyhow::Ok(None);
+                }
+                let removed = sqlx::query_scalar::<_, String>(
+                    "DELETE FROM pending_request WHERE id=coalesce(
+                        (SELECT min(id) FROM pending_request WHERE failed=1 AND id<>?1),
+                        (SELECT min(id) FROM pending_request WHERE id<>?1))
+                     RETURNING connection",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(connection) = removed else {
+                    return anyhow::Ok(None);
+                };
+                *deleted.entry(connection).or_default() += 1;
+            }
             Ok(Some((tx, deleted)))
         }
         .await
@@ -436,6 +436,7 @@ mod tests {
             "[]",
             r#"[{"request_id":""}]"#,
             r#"[{"request_id":2}]"#,
+            r#"[{"request_id":"a"},{"request_id":"a"}]"#,
             "[{}]",
             r#"[["id"]]"#,
         ] {
@@ -568,6 +569,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(paths, ["/waiting", "/new"]);
+        assert_eq!(pending.status().await.unwrap()["readings"]["lost"], 3);
+
+        let used: i64 = sqlx::query_scalar(USED_BYTES)
+            .fetch_one(pending.store.pool())
+            .await
+            .unwrap();
+        Arc::get_mut(&mut pending).unwrap().max_bytes = u64::try_from(used).unwrap();
+        assert!(save(&pending, "small", 1).await);
         assert_eq!(pending.status().await.unwrap()["readings"]["lost"], 3);
     }
 }

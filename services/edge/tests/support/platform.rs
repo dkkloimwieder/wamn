@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -58,12 +59,35 @@ impl Call {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    #[serde(rename = "request_id")]
+    _request_id: String,
+    #[serde(rename = "idempotency_key")]
+    _idempotency_key: String,
+    #[serde(rename = "label")]
+    _label: String,
+}
+
 pub struct Platform {
+    invalid_create: Arc<AtomicBool>,
     pub config: String,
     listener: Option<TcpListener>,
     tls: TlsAcceptor,
     tx: mpsc::Sender<Call>,
     rx: mpsc::Receiver<Call>,
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(
+                !self.invalid_create.load(Ordering::Relaxed),
+                "invalid counter create"
+            );
+        }
+    }
 }
 
 impl Platform {
@@ -99,6 +123,7 @@ timeout_seconds=5
         let (tx, rx) = mpsc::channel(10);
         (
             Self {
+                invalid_create: Arc::default(),
                 config,
                 listener: Some(listener),
                 tls,
@@ -111,17 +136,20 @@ timeout_seconds=5
 
     pub fn start(&mut self) -> tokio::task::JoinHandle<()> {
         let listener = self.listener.take().unwrap();
+        let invalid_create = Arc::clone(&self.invalid_create);
         let tx = self.tx.clone();
         let tls = self.tls.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let tls = tls.clone();
+                let invalid_create = Arc::clone(&invalid_create);
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let Ok(stream) = tls.accept(tcp).await else {
                         return;
                     };
                     let service = service_fn(move |request: Request<Incoming>| {
+                        let invalid_create = Arc::clone(&invalid_create);
                         let tx = tx.clone();
                         async move {
                             let path = request.uri().to_string();
@@ -129,7 +157,22 @@ timeout_seconds=5
                                 .headers()
                                 .get("authorization")
                                 .is_some_and(|value| value == "Bearer device-test");
+                            let create = request.method() == hyper::Method::POST
+                                && request.uri().path().ends_with("/counter/create");
                             let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                            if create
+                                && !serde_json::from_slice::<Vec<Create>>(&bytes)
+                                    .is_ok_and(|items| !items.is_empty())
+                            {
+                                invalid_create.store(true, Ordering::Relaxed);
+                                return Ok(Response::builder()
+                                    .status(400)
+                                    .header("connection", "close")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"error":{"code":"invalid_input"}}"#,
+                                    )))
+                                    .unwrap());
+                            }
                             let body = if bytes.is_empty() {
                                 Value::Null
                             } else {

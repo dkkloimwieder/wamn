@@ -14,9 +14,10 @@ frame and refuses a blank `value.frame`. For a frame containing `12 kg`, it
 posts this JSON to `/counter/create` using the original request ID.
 
 ```json
-[{"request_id":"scale-42","value":{"label":"12 kg"}}]
+[{"request_id":"scale-42","idempotency_key":"scale-42","label":"12 kg"}]
 ```
 
+The app must set an `idempotency_key` for each create. An update or delete uses its `request_id`.
 The command returns `{"status":202}` once the edge saves the request.
 Check `wamn-edge status` for delivery. After an outage new readings wait behind
 saved ones. A retry can arrive after a later reading. The platform remembers

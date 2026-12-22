@@ -33,7 +33,7 @@ The edge refuses to start if a declaration lacks settings.
 | `release.dir` | Required | Directory of the release bundle |
 | `release.digest` | Required | Pinned SHA-256 digest of `edge-release.json` |
 | `store.db` | Required | SQLite file for HTTP claims and outgoing writes |
-| `store.max_bytes` | `1073741824` | Byte limit when saving a new request |
+| `store.max_bytes` | `1073741824` | Maximum bytes in SQLite pages in use after saving a request |
 | `store.when_full` | `"refuse_new"` | Refuse the write or use `"delete_oldest"` |
 | `http.route_host` | Required | Host name for local HTTP requests |
 | `http.listen` | Required | Loopback address and port |
@@ -68,14 +68,15 @@ Declare `readings` for writes and `platform` for reads. Set both URLs to `https:
 Enable store and forward on `readings` only.
 
 1. Call `reading.send` once per frame. Send a JSON list to `POST /counter/create` on `readings`.
-   Use the input request ID and the trimmed frame, for example `[{"request_id":"r1","value":{"label":"12.5 kg"}}]`.
+   The app must set an `idempotency_key` for each create. An update or delete uses its `request_id`.
+   Use the input request ID and the trimmed frame, for example `[{"request_id":"r1","idempotency_key":"r1","label":"12.5 kg"}]`.
    HTTP 202 confirms a local commit. The platform may still be offline.
 2. Call `counter.ask` with the counter ID. Send `GET /counter/get?id=%22one%22` on `platform` for ID `one`.
    Read the label from the first result. If a direct call gets no answer, the edge logs a warning with the connection name and cause and returns an error. The edge saves nothing.
 
 Use paths relative to the base URL, starting with one slash. Leave authorization to the edge.
 Read-only connections allow GET, HEAD and OPTIONS. These methods always run directly.
-Store and forward saves POST, PUT, PATCH and DELETE. Each body must be a nonempty JSON list with a string `request_id` per element.
+Store and forward saves POST, PUT, PATCH and DELETE. Each body must be a nonempty JSON list with a nonempty string `request_id` per element. Request IDs must be unique within the list.
 
 ## Read the status of a running edge
 

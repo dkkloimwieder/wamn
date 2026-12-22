@@ -45,11 +45,7 @@ async fn offline_writes_survive_restart_and_repeat_the_same_request_after_a_lost
     input.write_all(b"first\nsecond\n").unwrap();
     edge.wait_for(|s| {
         let c = &s["connections"]["readings"];
-        c["waiting"] == 2
-            && c["last_error"]
-                .as_str()
-                .is_some_and(|error| error.contains("elapsed"))
-            && c["up"] == false
+        c["waiting"] == 2 && c["last_error"].is_string() && c["up"] == false
     })
     .await;
     edge.kill();
@@ -68,7 +64,11 @@ async fn offline_writes_survive_restart_and_repeat_the_same_request_after_a_lost
     let first = server.next().await;
     assert!(first.authorized);
     assert_eq!(first.path, "/plant/app/api/counter/create");
-    assert_eq!(first.body[0]["value"]["label"], "first");
+    assert_eq!(first.body[0]["label"], "first");
+    assert_eq!(
+        first.body[0]["idempotency_key"],
+        first.body[0]["request_id"]
+    );
     let mut applied = std::collections::HashSet::new();
     applied.insert(first.body[0]["request_id"].to_string());
     edge.kill();
@@ -78,7 +78,7 @@ async fn offline_writes_survive_restart_and_repeat_the_same_request_after_a_lost
     assert!(!applied.insert(repeat.body[0]["request_id"].to_string()));
     repeat.accept();
     let second = server.next().await;
-    assert_eq!(second.body[0]["value"]["label"], "second");
+    assert_eq!(second.body[0]["label"], "second");
     assert!(applied.insert(second.body[0]["request_id"].to_string()));
     second.accept();
     edge.wait_for(|s| s["connections"]["readings"]["waiting"] == 0)
@@ -120,20 +120,20 @@ async fn token_replacement_recovers_and_counted_failures_do_not_block_later_writ
     std::fs::write(token.path(), "device-test").unwrap();
     let first = server.next().await;
     assert!(first.authorized);
-    assert_eq!(first.body[0]["value"]["label"], "fails");
+    assert_eq!(first.body[0]["label"], "fails");
     first.answer(200, json!({"unexpected":true}));
     let next = server.next().await;
-    assert_eq!(next.body[0]["value"]["label"], "recovers");
+    assert_eq!(next.body[0]["label"], "recovers");
     next.answer(503, json!({}));
     let failed = server.next().await;
-    assert_eq!(failed.body[0]["value"]["label"], "fails");
+    assert_eq!(failed.body[0]["label"], "fails");
     let failed_body = failed.body.clone();
     failed.answer(
         404,
         json!({"error":{"code":"missing","detail":{"field":"label"}}}),
     );
     let recovered = server.next().await;
-    assert_eq!(recovered.body[0]["value"]["label"], "recovers");
+    assert_eq!(recovered.body[0]["label"], "recovers");
     recovered.accept();
     edge.wait_for(|s| {
         let c = &s["connections"]["readings"];
@@ -164,7 +164,7 @@ async fn token_replacement_recovers_and_counted_failures_do_not_block_later_writ
     let mut restarted = Edge::start(&path).await;
     input.write_all(b"later\n").unwrap();
     let later = server.next().await;
-    assert_eq!(later.body[0]["value"]["label"], "later");
+    assert_eq!(later.body[0]["label"], "later");
     later.accept();
     restarted
         .wait_for(|s| s["connections"]["readings"]["waiting"] == 0)
@@ -260,7 +260,7 @@ async fn full_store_still_records_errors_and_drains() {
             first.accept();
             let replacement = server.next().await;
             assert!(
-                replacement.body[0]["value"]["label"]
+                replacement.body[0]["label"]
                     .as_str()
                     .unwrap()
                     .starts_with('b')

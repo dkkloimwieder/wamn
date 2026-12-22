@@ -78,7 +78,7 @@ async fn the_device_stores_one_request_per_accepted_frame() {
     assert_eq!(
         bodies
             .iter()
-            .map(|body| body[0]["value"]["label"].as_str())
+            .map(|body| body[0]["label"].as_str())
             .collect::<Vec<_>>(),
         [Some("12.5 kg"), Some("13.0 kg")]
     );

@@ -49,7 +49,7 @@ async fn post(request_id: &str, frame: &str) -> Result<send::SendResult, send::S
             field: "value.frame".into(),
         }));
     }
-    let body = json!([{"request_id": request_id, "value": {"label": frame}}]);
+    let body = json!([{"request_id": request_id, "idempotency_key": request_id, "label": frame}]);
     let response = http::send(Request {
         requirement: "readings".into(),
         method: "POST".into(),
