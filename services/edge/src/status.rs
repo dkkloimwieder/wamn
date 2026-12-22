@@ -1,19 +1,10 @@
 //! `GET /status` reports edge status on a Unix socket beside the run-state file.
-//!
-//! The answer is one JSON object with the dropped frame and failed device call
-//! counts. It includes the forward's credential failures and whether the forward
-//! stopped. It also includes the pending sample count and the key,
-//! capture time, and reason of each unresolved sample refusal. It carries no
-//! sample body. The socket has no port and no key, so nothing off the device
-//! reaches it, and it tests no credential, as the host's probe listener
-//! tests none. Its own accept loop keeps it apart from the release routes,
-//! which keep their one matcher.
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -28,7 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::samples::SampleStore;
+use crate::pending::Pending;
 
 /// The file name of the socket, in the directory of the run-state file.
 const SOCKET_FILE: &str = "status.sock";
@@ -51,32 +42,17 @@ pub(crate) fn run_state_dir(db: &Path) -> anyhow::Result<PathBuf> {
     Ok(db)
 }
 
-/// What the status reads, shared with the device loop and the forward.
+/// What the status reads, shared with the device loop and senders.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
     pub(crate) started_at: String,
     pub(crate) device: Option<(Arc<AtomicU64>, Arc<AtomicU64>)>,
-    pub(crate) forward: Option<(Arc<AtomicU64>, Arc<AtomicBool>)>,
-    pub(crate) samples: SampleStore,
+    pub(crate) pending: Arc<Pending>,
 }
 
 impl Facts {
     /// The status answer.
     async fn read(&self) -> anyhow::Result<Value> {
-        let pending = self.samples.pending_count().await?;
-        let refused: Vec<Value> = self
-            .samples
-            .refused_samples()
-            .await?
-            .into_iter()
-            .map(|sample| {
-                json!({
-                    "sample_key": sample.sample_key,
-                    "captured_at": sample.captured_at,
-                    "reason": sample.reason,
-                })
-            })
-            .collect();
         Ok(json!({
             "started_at": self.started_at,
             "device": self.device.as_ref().map(|(dropped, failed)| {
@@ -85,13 +61,7 @@ impl Facts {
                     "failed_calls": failed.load(Ordering::Relaxed),
                 })
             }),
-            "forward": self.forward.as_ref().map(|(failures, stopped)| {
-                json!({
-                    "credential_failures": failures.load(Ordering::Relaxed),
-                    "stopped": stopped.load(Ordering::Relaxed),
-                })
-            }),
-            "samples": {"pending": pending, "refused": refused},
+            "connections": self.pending.status().await?,
         }))
     }
 }
@@ -164,10 +134,10 @@ async fn answer<B>(facts: &Facts, request: &Request<B>) -> Response<Full<Bytes>>
             response
         }
         Err(error) => {
-            tracing::warn!(%error, "the status cannot read the samples");
+            tracing::warn!(%error, "the status cannot read pending requests");
             text(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the status cannot read the samples: {error:#}\n"),
+                format!("the status cannot read pending requests: {error:#}\n"),
             )
         }
     }
@@ -227,39 +197,19 @@ pub async fn read(db: &Path) -> anyhow::Result<Value> {
 pub fn text_of(status: &Value) -> Result<String, std::fmt::Error> {
     let mut output = String::new();
     writeln!(output, "started_at\t{}", plain(&status["started_at"]))?;
-    for (section, fields) in [
-        ("device", &["dropped_frames", "failed_calls"][..]),
-        ("forward", &["credential_failures", "stopped"][..]),
-    ] {
-        if status[section].is_null() {
-            writeln!(output, "{section}\tnone")?;
-            continue;
-        }
-        for field in fields {
-            writeln!(
-                output,
-                "{section}.{field}\t{}",
-                plain(&status[section][field])
-            )?;
+    if let Some(device) = status["device"].as_object() {
+        for (field, value) in device {
+            writeln!(output, "device.{field}\t{}", plain(value))?;
         }
     }
-    writeln!(
-        output,
-        "samples.pending\t{}",
-        plain(&status["samples"]["pending"])
-    )?;
-    let refused = status["samples"]["refused"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    writeln!(output, "samples.refused\t{}", refused.len())?;
-    for sample in refused {
-        writeln!(
-            output,
-            "refused\t{}\t{}\t{}",
-            plain(&sample["sample_key"]),
-            plain(&sample["captured_at"]),
-            plain(&sample["reason"])
-        )?;
+    if let Some(connections) = status["connections"].as_object() {
+        for (name, state) in connections {
+            if let Some(fields) = state.as_object() {
+                for (field, value) in fields {
+                    writeln!(output, "connections.{name}.{field}\t{}", plain(value))?;
+                }
+            }
+        }
     }
     Ok(output)
 }

@@ -31,7 +31,9 @@ use wash_runtime::wit::{WitInterface, WitWorld};
 
 use crate::config::ConnectionConfig;
 use crate::native_operation::native_workload::native_component_name;
+use crate::pending::{Pending, Saved};
 use crate::serving_context::ServingContext;
+use tokio::sync::watch;
 
 mod bindings {
     wash_runtime::wasmtime::component::bindgen!({
@@ -50,7 +52,7 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 100;
 
 #[derive(Debug)]
-struct Connection {
+pub(crate) struct Connection {
     config: ConnectionConfig,
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
 }
@@ -63,11 +65,14 @@ struct Binding {
 
 #[derive(Debug)]
 struct ComponentHttp {
+    pending: Arc<Pending>,
     bindings: HashMap<String, Binding>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Connections {
+    senders: HashMap<String, Arc<Connection>>,
+    pending: Arc<Pending>,
     scopes: Arc<InvocationScopes>,
     components: HashMap<String, Arc<ComponentHttp>>,
 }
@@ -77,6 +82,7 @@ impl Connections {
         release: &ServingContext,
         settings: HashMap<String, ConnectionConfig>,
         scopes: Arc<InvocationScopes>,
+        pending: Arc<Pending>,
     ) -> anyhow::Result<Self> {
         let mut connections = HashMap::new();
         for (name, config) in settings {
@@ -127,10 +133,45 @@ impl Connections {
             }
             components.insert(
                 native_component_name(fact)?,
-                Arc::new(ComponentHttp { bindings }),
+                Arc::new(ComponentHttp {
+                    bindings,
+                    pending: Arc::clone(&pending),
+                }),
             );
         }
-        Ok(Self { scopes, components })
+        connections.retain(|_, connection| connection.config.store_and_forward.is_some());
+        Ok(Self {
+            scopes,
+            components,
+            senders: connections,
+            pending,
+        })
+    }
+    pub(crate) fn start(
+        &self,
+        stopped: &watch::Receiver<bool>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.senders
+            .iter()
+            .map(|(name, connection)| {
+                let pending = Arc::clone(&self.pending);
+                let connection = Arc::clone(connection);
+                let name = name.to_owned();
+                let mut stopped = stopped.clone();
+                tokio::spawn(async move {
+                    let retry = connection
+                        .config
+                        .store_and_forward
+                        .as_ref()
+                        .expect("sender has retry settings");
+                    tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|stop|*stop)=>(),
+                    ()=pending.run(&name,&connection,retry)=>(),
+                    }
+                })
+            })
+            .collect()
     }
 }
 
@@ -216,94 +257,207 @@ impl ComponentHttp {
             .bindings
             .get(&request.requirement)
             .ok_or(Error::Unbound)?;
-        let read = matches!(
-            request.method.to_ascii_uppercase().as_str(),
-            "GET" | "HEAD" | "OPTIONS"
-        );
+        let method = request.method.to_ascii_uppercase();
+        let read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
         if !read && binding.read_only {
             return Err(Error::AuthorityDenied);
         }
         let connection = &binding.connection;
-        if !read && connection.config.store_and_forward.is_some() {
+        let save = !read && connection.config.store_and_forward.is_some();
+        if save && !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
             return Err(Error::Incompatible);
         }
-        let mut outbound = connection.prepare(request)?;
-        let source = Arc::clone(connection);
-        let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
+        let mut outbound = connection.prepare(
+            &request.method,
+            &request.path_and_query,
+            request.body.unwrap_or_default(),
+        )?;
+        apply_headers(
+            outbound.headers_mut(),
+            request.headers,
+            request.idempotency_key,
+        )?;
+        if save {
+            check_headers(outbound.headers(), (1, "authorization: Bearer x\r\n".len()))
+                .ok_or(Error::Incompatible)?;
+            let (parts, body) = outbound.into_parts();
+            let headers = parts
+                .headers
+                .iter()
+                .filter(|(name, _)| **name != HOST && **name != CONTENT_LENGTH)
+                .map(|(name, value)| {
+                    Ok((
+                        name.as_str(),
+                        value.to_str().map_err(|_| Error::Incompatible)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let body = String::from_utf8(body).map_err(|_| Error::Incompatible)?;
+            if !crate::pending::valid_write(&body) {
+                return Err(Error::Incompatible);
+            }
+            let headers = serde_json::to_string(&headers).expect("text headers serialize");
+            self.pending
+                .save(
+                    request.requirement,
+                    request.method,
+                    request.path_and_query,
+                    headers,
+                    body,
+                )
+                .await
+                .map_err(|_| Error::Transport("could not save request".into()))?
+                .then_some(())
+                .ok_or_else(|| Error::Transport("request store full".into()))?;
+            return Ok(Response {
+                external_system: None,
+                status: 202,
+                headers: vec![],
+                body: vec![],
+            });
+        }
+        let response = connection
+            .dispatch(outbound)
             .await
-            .map_err(|_| Error::CredentialUnavailable)?
-            .map_err(|_| Error::CredentialUnavailable)?;
-        outbound.headers_mut().insert(AUTHORIZATION, token);
-        check_headers(outbound.headers(), (0, 0)).ok_or(Error::Incompatible)?;
-        let response = connection.client.request(outbound).await.map_err(|error| {
-            Error::Transport(
-                if error.is_connect() {
-                    "connection-client-unavailable"
-                } else {
-                    "HTTP request failed"
-                }
-                .into(),
-            )
-        })?;
+            .map_err(|(error, _)| error)?;
         receive(response).await
     }
 }
 
 impl Connection {
-    fn prepare(&self, request: Request) -> Result<hyper::Request<Full<Bytes>>, Error> {
-        let body = request.body.unwrap_or_default();
-        if body.len() > MAX_BODY_BYTES
-            || request.headers.len() > MAX_HEADERS
-            || request
-                .headers
-                .iter()
-                .map(|h| h.name.len() + h.value.len())
-                .sum::<usize>()
-                > MAX_HEADER_BYTES
-            || request
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|key| key.len() > MAX_HEADER_BYTES)
+    async fn dispatch(
+        self: &Arc<Self>,
+        mut outbound: hyper::Request<Vec<u8>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, (Error, String)> {
+        let source = Arc::clone(self);
+        let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
+            .await
+            .map_err(|_| {
+                (
+                    Error::CredentialUnavailable,
+                    "token reader unavailable".into(),
+                )
+            })?
+            .map_err(|error| {
+                (
+                    Error::CredentialUnavailable,
+                    format!("token unavailable: {}", error.root_cause()),
+                )
+            })?;
+        outbound.headers_mut().insert(AUTHORIZATION, token);
+        check_headers(outbound.headers(), (0, 0))
+            .ok_or_else(|| (Error::Incompatible, "header limit exceeded".into()))?;
+        self.client
+            .request(outbound.map(|body| Full::new(Bytes::from(body))))
+            .await
+            .map_err(|error| {
+                let detail = if error.is_connect() {
+                    "connection-client-unavailable"
+                } else {
+                    "HTTP request failed"
+                };
+                let source = std::error::Error::source(&error)
+                    .map_or_else(|| error.to_string(), ToString::to_string);
+                (
+                    Error::Transport(detail.into()),
+                    format!("{detail}: {source}"),
+                )
+            })
+    }
+
+    pub(crate) async fn deliver(
+        self: &Arc<Self>,
+        row: &Saved,
+    ) -> anyhow::Result<Result<(u16, Vec<u8>), String>> {
+        let mut request = self
+            .prepare(&row.method, &row.path, row.body.as_bytes().to_vec())
+            .map_err(|_| anyhow::anyhow!("invalid saved request"))?;
+        let headers: Vec<(String, String)> = serde_json::from_str(&row.headers)?;
+        for (name, value) in headers {
+            request.headers_mut().append(
+                HeaderName::from_bytes(name.as_bytes())?,
+                HeaderValue::from_str(&value)?,
+            );
+        }
+        let response = match self.dispatch(request).await {
+            Ok(response) => response,
+            Err((_, reason)) => return Ok(Err(reason)),
+        };
+        let status = response.status().as_u16();
+        if status == 401 {
+            return Ok(Ok((status, Vec::new())));
+        }
+        match Limited::new(response.into_body(), MAX_BODY_BYTES)
+            .collect()
+            .await
         {
+            Ok(body) => Ok(Ok((status, body.to_bytes().to_vec()))),
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
+                Ok(Ok((status, Vec::new())))
+            }
+            Err(error) => Ok(Err(format!("response lost: {error}"))),
+        }
+    }
+
+    fn prepare(
+        &self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<hyper::Request<Vec<u8>>, Error> {
+        if body.len() > MAX_BODY_BYTES {
             return Err(Error::Incompatible);
         }
-        let target = normalize_portable_http_target(&request.path_and_query)
-            .map_err(|_| Error::AuthorityDenied)?;
+        let target = normalize_portable_http_target(path).map_err(|_| Error::AuthorityDenied)?;
         let base = &self.config.url;
         let endpoint = format!("{}{}", base.canonical_base_url(), target.as_str());
         let (_, url) = bound_http_target(base, &endpoint).map_err(|_| Error::AuthorityDenied)?;
         let uri: hyper::Uri = url.parse().map_err(|_| Error::Incompatible)?;
         let host = HeaderValue::from_str(uri.authority().ok_or(Error::Incompatible)?.as_str())
             .map_err(|_| Error::Incompatible)?;
-        let mut outbound = hyper::Request::builder()
-            .method(request.method.as_str())
+        hyper::Request::builder()
+            .method(method)
             .uri(uri)
             .header(HOST, host)
             .header(CONTENT_LENGTH, body.len())
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|_| Error::Incompatible)?;
-        let headers = outbound.headers_mut();
-        for header in request.headers {
-            let name = HeaderName::from_bytes(header.name.as_bytes())
-                .map_err(|_| Error::AuthorityDenied)?;
-            if matches!(name.as_str(), "x-http-method-override" | "x-http-method") {
-                continue;
-            }
-            if name == AUTHORIZATION || reserved_header(&name) {
-                return Err(Error::AuthorityDenied);
-            }
-            let value =
-                HeaderValue::from_bytes(&header.value).map_err(|_| Error::AuthorityDenied)?;
-            headers.append(name, value);
-        }
-        if let Some(key) = request.idempotency_key {
-            headers.insert(
-                "idempotency-key",
-                HeaderValue::from_str(&key).map_err(|_| Error::Incompatible)?,
-            );
-        }
-        Ok(outbound)
+            .body(body)
+            .map_err(|_| Error::Incompatible)
     }
+}
+fn apply_headers(
+    headers: &mut HeaderMap,
+    guest: Vec<Header>,
+    key: Option<String>,
+) -> Result<(), Error> {
+    if guest.len() > MAX_HEADERS
+        || guest
+            .iter()
+            .map(|h| h.name.len() + h.value.len())
+            .sum::<usize>()
+            > MAX_HEADER_BYTES
+        || key.as_ref().is_some_and(|k| k.len() > MAX_HEADER_BYTES)
+    {
+        return Err(Error::Incompatible);
+    }
+    for header in guest {
+        let name =
+            HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| Error::AuthorityDenied)?;
+        if matches!(name.as_str(), "x-http-method-override" | "x-http-method") {
+            continue;
+        }
+        if name == AUTHORIZATION || reserved_header(&name) {
+            return Err(Error::AuthorityDenied);
+        }
+        let value = HeaderValue::from_bytes(&header.value).map_err(|_| Error::AuthorityDenied)?;
+        headers.append(name, value);
+    }
+    if let Some(key) = key {
+        headers.insert(
+            "idempotency-key",
+            HeaderValue::from_str(&key).map_err(|_| Error::Incompatible)?,
+        );
+    }
+    Ok(())
 }
 
 fn check_headers(

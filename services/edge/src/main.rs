@@ -1,8 +1,4 @@
 //! `wamn-edge [--config <path>]` serves one release bundle until SIGINT or SIGTERM.
-//!
-//! `wamn-edge [--config <path>] samples ...` lists and resolves refused samples,
-//! while the edge is stopped. `wamn-edge [--config <path>] status` prints the
-//! status of the running edge. Without `--config`, `WAMN_EDGE_CONFIG` names the file.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,9 +9,7 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use wamn_edge::{
-    CONFIG_VARIABLE, EdgeConfig, REFUSALS_USAGE, format_status, read_status, run_refusals, serve,
-};
+use wamn_edge::{CONFIG_VARIABLE, EdgeConfig, format_status, read_status, serve};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -45,7 +39,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> anyhow::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = || format!("usage: wamn-edge [--config <path>] [status]\n{REFUSALS_USAGE}");
+    let usage = || "usage: wamn-edge [--config <path>] [status]";
     let path = if args.first().map(String::as_str) == Some("--config") {
         let path = args
             .get(1)
@@ -74,10 +68,6 @@ async fn run() -> anyhow::Result<()> {
         }
         Some((command, [])) if command == "status" => {
             print!("{}", format_status(&read_status(&config.store.db).await?)?);
-            Ok(())
-        }
-        Some((command, rest)) if command == "samples" => {
-            print!("{}", run_refusals(rest, &config.store.db).await?);
             Ok(())
         }
         Some(_) => bail!(usage()),

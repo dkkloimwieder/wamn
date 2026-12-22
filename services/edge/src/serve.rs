@@ -3,10 +3,8 @@
 //! A plain wash-runtime host, with no cluster host and no NATS, holds the
 //! engine, the two route plugins over the edge authenticator and delivery, the
 //! edge's operation host, and an ingress. The bundle's pinned ingress guest
-//! runs as its own workload. The application loads once as a native application. When the configuration names a device, the device loop calls
-//! the same delivery, and when it names a forward, the forward sends each
-//! stored sample on. The
-//! status socket beside the run-state file answers what the edge holds.
+//! runs as its own workload. The application loads once as a native application.
+//! The status socket beside the run-state file answers what the edge holds.
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -36,10 +34,10 @@ use crate::app::EdgeApp;
 use crate::authenticator::EdgeAuthenticator;
 use crate::config::EdgeConfig;
 use crate::device::{self, DeviceLoop};
-use crate::forward::{self, Forward};
 use crate::operation::EdgeOperation;
+use crate::pending::Pending;
 use crate::release::EdgeRelease;
-use crate::samples::SampleStore;
+
 use crate::status::{self, Facts};
 
 /// The workload that runs the route guest.
@@ -51,8 +49,7 @@ pub struct EdgeHost {
     host: Arc<Host>,
     stopping: tokio::sync::watch::Sender<bool>,
     device: Option<DeviceLoop>,
-    forward: Option<Forward>,
-    samples: SampleStore,
+    senders: Vec<tokio::task::JoinHandle<()>>,
     /// The status socket's accept loop, and the socket file.
     status: tokio::task::JoinHandle<()>,
     status_socket: PathBuf,
@@ -62,16 +59,13 @@ pub struct EdgeHost {
 
 impl EdgeHost {
     /// Refuse new requests and frames, let the device call in flight finish,
-    /// drop a forward in flight, then stop the host and its workloads. The
-    /// platform key makes the repeat of a dropped forward harmless. Returns
-    /// success after the run-state file closes, so another process can open it.
+    /// stop the senders and wait for the store to close.
     pub async fn stop(self) -> anyhow::Result<()> {
         let Self {
             host,
             stopping,
             device,
-            forward,
-            samples,
+            senders,
             status,
             status_socket,
             closed,
@@ -86,13 +80,13 @@ impl EdgeHost {
         if let Some(device) = device {
             device.join().await;
         }
-        if let Some(forward) = forward {
-            forward.join().await;
+        for sender in senders {
+            sender.await?;
         }
         let stopped = host.stop().await;
         // A request task of the stopped host can hold the delivery, and with
         // it the store, a moment longer.
-        drop(samples);
+
         let closed = closed.wait().await;
         stopped.and(closed)
     }
@@ -143,17 +137,18 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     .await
     .context("load the release bundle")?;
     let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
-    let http = Arc::new(crate::connection::Connections::new(
-        release.release(),
-        config.connection,
-        Arc::clone(&scopes),
-    )?);
     let engine = Arc::new(edge_engine(&release, &config.store.db).context("build the engine")?);
     let store = EdgeStore::open(&config.store.db)
         .await
         .context("open the run-state file")?;
     let closed = store.closed();
-    let samples = SampleStore::new(store.clone());
+    let pending = Pending::new(store.clone(), &config.store, &config.connection).await?;
+    let http = Arc::new(crate::connection::Connections::new(
+        release.release(),
+        config.connection,
+        Arc::clone(&scopes),
+        Arc::clone(&pending),
+    )?);
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let status_socket = status::socket_path(&config.store.db)?;
     let status_listener = status::bind(&status_socket)?;
@@ -161,9 +156,14 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         Arc::clone(&scopes),
         release.release().target().project_env_key.triple(),
     ));
-    let app = EdgeApp::load(Arc::clone(&engine), &mut release, Arc::clone(&logger), http)
-        .await
-        .context("load the release application")?;
+    let app = EdgeApp::load(
+        Arc::clone(&engine),
+        &mut release,
+        Arc::clone(&logger),
+        Arc::clone(&http),
+    )
+    .await
+    .context("load the release application")?;
 
     let route_workload = ingress_workload(&mut release, &config.http.route_host);
     let release = Arc::new(release);
@@ -213,40 +213,24 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         host.stop().await?;
         anyhow::bail!("the route guest did not start: {status:?}");
     }
-    let forward = match &config.forward {
-        Some(forward) => match forward::start(forward, samples.clone(), stopped.clone()) {
-            Ok(forward) => Some(forward),
+    let device = match &config.device {
+        Some(device) => match device::start(device, &release, operation, stopped.clone()) {
+            Ok(device) => Some(device),
             Err(error) => {
                 let _ = stopping.send(true);
                 host.stop().await?;
-                return Err(error.context("start the forward"));
+                return Err(error.context("start the device loop"));
             }
         },
         None => None,
     };
-    let device = match &config.device {
-        Some(device) => {
-            match device::start(device, &release, operation, samples.clone(), stopped) {
-                Ok(device) => Some(device),
-                Err(error) => {
-                    let _ = stopping.send(true);
-                    if let Some(forward) = forward {
-                        forward.join().await;
-                    }
-                    host.stop().await?;
-                    return Err(error.context("start the device loop"));
-                }
-            }
-        }
-        None => None,
-    };
+    let senders = http.start(&stopped);
     let status = status::start(
         status_listener,
         Facts {
             started_at,
             device: device.as_ref().map(DeviceLoop::status_counters),
-            forward: forward.as_ref().map(Forward::status_counters),
-            samples: samples.clone(),
+            pending,
         },
         stopping.subscribe(),
     );
@@ -255,15 +239,14 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         %addr,
         status_socket = %status_socket.display(),
         device = config.device.is_some(),
-        forward = config.forward.is_some(),
+
         "wamn-edge serves its release"
     );
     Ok(EdgeHost {
         host,
         stopping,
         device,
-        forward,
-        samples,
+        senders,
         status,
         status_socket,
         closed,

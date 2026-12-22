@@ -26,10 +26,6 @@ pub struct EdgeConfig {
     /// The device loop. Without it, the edge serves routes only.
     #[serde(default)]
     pub(crate) device: Option<DeviceConfig>,
-    /// The forward of samples to the platform. Without it, samples stay in
-    /// the store.
-    #[serde(default)]
-    pub(crate) forward: Option<ForwardConfig>,
 }
 
 /// The org, project, and environment that the edge serves.
@@ -66,8 +62,22 @@ pub struct ReleaseConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreConfig {
-    /// The SQLite file of operation claims and samples.
+    /// The SQLite file of operation claims and pending requests.
     pub db: PathBuf,
+    #[serde(default = "default_bytes")]
+    pub(crate) max_bytes: std::num::NonZeroU64,
+    #[serde(default)]
+    pub(crate) when_full: WhenFull,
+}
+fn default_bytes() -> std::num::NonZeroU64 {
+    std::num::NonZeroU64::new(1 << 30).unwrap()
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WhenFull {
+    #[default]
+    RefuseNew,
+    DeleteOldest,
 }
 
 /// The local ingress.
@@ -202,33 +212,6 @@ impl TryFrom<ConnectionSettings> for ConnectionConfig {
     }
 }
 
-/// The platform route that receives each sample.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForwardConfig {
-    /// The `https` URL of the platform route.
-    pub url: String,
-    /// The file of the device PAT. Only its owner may read it.
-    pub token_file: PathBuf,
-    /// PEM certificates that the forward trusts beside the system roots.
-    #[serde(default)]
-    pub ca_file: Option<PathBuf>,
-    /// The request element field of the platform route's idempotency key, such as
-    /// `value.idempotency_key`. The forward writes the sample key into it.
-    #[serde(default)]
-    pub key_field: Option<String>,
-    /// The 401 or 403 answers in a row after which the forward stops sending
-    /// until the edge restarts.
-    #[serde(default = "credential_bound")]
-    pub credential_bound: NonZeroU32,
-}
-
-/// The default bound: with the backoff, the fifth failure comes about 75
-/// seconds after the first.
-fn credential_bound() -> NonZeroU32 {
-    NonZeroU32::new(5).expect("5 is not zero")
-}
-
 impl EdgeConfig {
     /// Read the configuration file at `path`.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
@@ -260,9 +243,8 @@ mod tests {
         let config = EdgeConfig::parse(EXAMPLE).expect("the example parses");
         let device = config.device.expect("the example has a device");
         assert_eq!(device.serial.baud, 9600);
-        let forward = config.forward.expect("the example has a forward");
-        assert_eq!(forward.key_field.as_deref(), Some("value.idempotency_key"));
-        assert_eq!(forward.credential_bound.get(), 5);
+        assert_eq!(config.store.max_bytes.get(), 1 << 30);
+        assert_eq!(config.store.when_full, super::WhenFull::RefuseNew);
         assert_eq!(config.http.listen.port(), 8080);
         let non_loopback = EXAMPLE.replace("127.0.0.1:8080", "0.0.0.0:8080");
         assert!(EdgeConfig::parse(&non_loopback).is_err());
@@ -301,6 +283,10 @@ token_file = "/missing"
             let error = EdgeConfig::parse(text).unwrap_err();
             assert!(format!("{error:#}").contains(setting), "{error:#}");
         };
+        refused(
+            &EXAMPLE.replace("[store]", "[store]\nmax_bytes = 0"),
+            "max_bytes",
+        );
         for name in [
             "max_attempts",
             "retry_wait_seconds",

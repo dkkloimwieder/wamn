@@ -12,7 +12,7 @@ use wamn_digest::bytes_sha256;
 use wamn_edge::read_status;
 use wamn_edge_document::edge_bundle::BUNDLE_FILE_NAME;
 
-pub const ATTACHMENT: &str = "sample-read-http";
+pub const ATTACHMENT: &str = "reading-send-http";
 /// The role of the local device caller.
 pub const ROLE: &str = "admin";
 /// The route host of the release.
@@ -25,6 +25,7 @@ pub const ENV: &str = "edge";
 
 /// Copy the bundle and return its directory and digest.
 /// Use the system temporary directory to keep the `status.sock` path short.
+#[allow(dead_code, reason = "only the device test uses a named directory")]
 pub fn bundle(test: &str) -> (PathBuf, wamn_digest::Digest) {
     let directory = std::env::temp_dir().join(format!("edge-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
@@ -69,12 +70,16 @@ pub struct Edge {
 
 impl Edge {
     pub async fn start(config: &Path) -> Self {
+        Self::start_with_log(config, Stdio::inherit()).await
+    }
+
+    pub async fn start_with_log(config: &Path, log: Stdio) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_wamn-edge"))
             .arg("--config")
             .arg(config)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stderr(log)
             .spawn()
             .expect("start wamn-edge");
         let mut edge = Self {
@@ -142,3 +147,64 @@ impl Drop for Edge {
         let _ = self.child.wait();
     }
 }
+
+pub fn write_config(
+    directory: &Path,
+    digest: wamn_digest::Digest,
+    device: &Path,
+    role: &str,
+    connections: &str,
+) -> PathBuf {
+    let config = directory.join("edge.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[target]
+org = "{ORG}"
+project = "{PROJECT}"
+env = "{ENV}"
+
+[release]
+dir = "{dir}"
+digest = "{digest}"
+
+[store]
+db = "{db}"
+
+[http]
+route_host = "{HOST}"
+listen = "127.0.0.1:0"
+
+[device]
+attachment = "{ATTACHMENT}"
+principal = "{PRINCIPAL}"
+role = "{role}"
+
+[device.serial]
+path = "{device}"
+baud = 9600
+max_frame = 16
+{connections}
+"#,
+            dir = directory.display(),
+            db = directory.join("edge.db").display(),
+            device = device.display(),
+        ),
+    )
+    .expect("write the device configuration");
+    config
+}
+
+#[allow(dead_code, reason = "only offline tests omit the server")]
+pub const OFFLINE: &str = r#"
+[connection.platform]
+type="http"
+url="https://127.0.0.1"
+token_file="/missing"
+[connection.readings]
+type="http"
+url="https://127.0.0.1"
+token_file="/missing"
+store_and_forward=true
+"#;

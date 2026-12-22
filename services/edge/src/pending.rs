@@ -1,0 +1,465 @@
+//! Durable outgoing writes. Each configured connection sends one request at a time.
+use crate::config::{ConnectionConfig, StoreAndForward, StoreConfig, WhenFull};
+use crate::connection::Connection;
+use crate::store::EdgeStore;
+use chrono::{DateTime, SecondsFormat, Utc};
+
+use serde_json::{Value, json};
+use sqlx::Row as _;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::{sleep, timeout};
+
+#[derive(Debug, Default)]
+struct State {
+    up: bool,
+    last_success: Option<String>,
+    last_error: Option<String>,
+    lost: u64,
+}
+
+#[derive(Debug, Default)]
+struct Sender {
+    state: Mutex<State>,
+    ready: Notify,
+}
+
+#[derive(Debug)]
+pub(crate) struct Pending {
+    store: EdgeStore,
+    max_bytes: u64,
+    when_full: WhenFull,
+    senders: HashMap<String, Sender>,
+}
+
+pub(crate) struct Saved {
+    id: i64,
+    created: String,
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    pub headers: String,
+    attempts: u32,
+}
+
+pub(crate) fn valid_write(body: &str) -> bool {
+    serde_json::from_str::<Vec<Value>>(body).is_ok_and(|items| {
+        !items.is_empty() && items.iter().all(|item| item["request_id"].is_string())
+    })
+}
+
+fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn bounded(mut message: String) -> String {
+    message.truncate(message.floor_char_boundary(1024));
+    message
+}
+
+fn delay(seconds: u32) -> Duration {
+    Duration::from_secs(seconds.into())
+}
+
+impl Pending {
+    pub async fn new(
+        store: EdgeStore,
+        config: &StoreConfig,
+        settings: &HashMap<String, ConnectionConfig>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut senders: HashMap<_, _> = settings
+            .iter()
+            .filter(|(_, s)| s.store_and_forward.is_some())
+            .map(|(name, _)| (name.to_owned(), Sender::default()))
+            .collect();
+        let counts: Vec<(String, i64)> =
+            sqlx::query_as("SELECT connection,count(*) FROM pending_request GROUP BY connection")
+                .fetch_all(store.pool())
+                .await?;
+        for (connection, count) in counts {
+            senders.entry(connection).or_insert_with_key(|connection| {
+                tracing::warn!(%connection, count, "stored requests have no sender");
+                Sender::default()
+            });
+        }
+        Ok(Arc::new(Self {
+            store,
+            max_bytes: config.max_bytes.get(),
+            when_full: config.when_full,
+            senders,
+        }))
+    }
+
+    pub async fn status(&self) -> anyhow::Result<Value> {
+        let mut result = json!({});
+        for (name, sender) in &self.senders {
+            let (waiting, oldest, failed): (i64, Option<String>, i64) = sqlx::query_as(
+                "SELECT count(*) FILTER(WHERE failed=0),
+                  min(created_at) FILTER(WHERE failed=0),
+                  count(*) FILTER(WHERE failed=1)
+            FROM pending_request WHERE connection=?",
+            )
+            .bind(name)
+            .fetch_one(self.store.pool())
+            .await?;
+            let state = sender.state.lock().await;
+            result[name] = json!({
+                "up": state.up,
+                "waiting": waiting,
+                "oldest": oldest,
+                "failed": failed,
+                "lost": state.lost,
+                "last_success": state.last_success,
+                "last_error": state.last_error,
+            });
+        }
+        Ok(result)
+    }
+
+    pub async fn save(
+        self: &Arc<Self>,
+        name: String,
+        method: String,
+        path: String,
+        headers: String,
+        body: String,
+    ) -> anyhow::Result<bool> {
+        let size = (name.len() + method.len() + path.len() + headers.len() + body.len()) as u64;
+        let mut tx = self.store.pool().begin().await?;
+        let mut lost = HashMap::<String, u64>::new();
+        loop {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT (page_count-freelist_count)*page_size
+             FROM pragma_page_count,pragma_freelist_count,pragma_page_size",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if u64::try_from(used)?.saturating_add(size) <= self.max_bytes {
+                break;
+            }
+            if self.when_full == WhenFull::RefuseNew {
+                return Ok(false);
+            }
+            let deleted = sqlx::query_scalar::<_, String>(
+                "DELETE FROM pending_request WHERE id=
+              (SELECT id FROM pending_request ORDER BY failed DESC,id LIMIT 1)
+             RETURNING connection",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(connection) = deleted else {
+                return Ok(false);
+            };
+            *lost.entry(connection).or_default() += 1;
+        }
+        let now = timestamp(Utc::now());
+        sqlx::query(
+            "INSERT INTO pending_request
+            (connection,method,path,headers,body,created_at,next_attempt_at)
+            VALUES(?,?,?,?,?,?,?)",
+        )
+        .bind(&name)
+        .bind(method)
+        .bind(path)
+        .bind(headers)
+        .bind(body)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        let pending = Arc::clone(self);
+        tokio::spawn(async move {
+            tx.commit().await?;
+            for (connection, count) in lost {
+                let sender = &pending.senders[&connection];
+                let mut state = sender.state.lock().await;
+                if state.lost == 0 {
+                    tracing::error!(%connection, count, "full store deleted requests");
+                }
+                state.lost += count;
+            }
+            pending.senders[&name].ready.notify_one();
+            Ok(true)
+        })
+        .await?
+    }
+
+    pub async fn run(&self, name: &str, connection: &Arc<Connection>, retry: &StoreAndForward) {
+        let mut reconnect = retry.retry_wait_seconds;
+        loop {
+            if let Err(error) = self.step(name, connection, retry, &mut reconnect).await {
+                tracing::warn!(connection=name,%error,"cannot process stored request");
+                sleep(delay(retry.retry_wait_seconds)).await;
+            }
+        }
+    }
+
+    async fn step(
+        &self,
+        name: &str,
+        connection: &Arc<Connection>,
+        retry: &StoreAndForward,
+        reconnect: &mut u32,
+    ) -> anyhow::Result<()> {
+        let sender = &self.senders[name];
+        let pool = self.store.pool();
+        let row = sqlx::query(
+            "SELECT id,created_at,method,path,headers,body,attempts
+            FROM pending_request WHERE connection=? AND failed=0
+             AND next_attempt_at<=? ORDER BY id LIMIT 1",
+        )
+        .bind(name)
+        .bind(timestamp(Utc::now()))
+        .fetch_optional(pool)
+        .await?;
+        let Some(row) = row else {
+            let next: Option<String> = sqlx::query_scalar(
+                "SELECT min(next_attempt_at)
+            FROM pending_request WHERE connection=? AND failed=0",
+            )
+            .bind(name)
+            .fetch_one(pool)
+            .await?;
+            if let Some(time) = next {
+                let wait = (time.parse::<DateTime<Utc>>()? - Utc::now())
+                    .to_std()
+                    .unwrap_or_default();
+                tokio::select! {
+                    () = sleep(wait) => (),
+                    () = sender.ready.notified() => (),
+                }
+            } else {
+                sender.ready.notified().await;
+            }
+            return Ok(());
+        };
+        let saved = Saved {
+            id: row.try_get(0)?,
+            created: row.try_get(1)?,
+            method: row.try_get(2)?,
+            path: row.try_get(3)?,
+            headers: row.try_get(4)?,
+            body: row.try_get(5)?,
+            attempts: row.try_get(6)?,
+        };
+        drop(row);
+        let answer = match timeout(delay(retry.timeout_seconds), connection.deliver(&saved)).await {
+            Ok(result) => result?,
+            Err(error) => Err(format!("request timeout: {error}")),
+        };
+        let answer = match answer {
+            Ok((401, _)) => Err("HTTP 401".to_owned()),
+            other => other,
+        };
+        let (status, body) = match answer {
+            Ok(answer) => answer,
+            Err(reason) => {
+                let reason = bounded(reason);
+                {
+                    let mut state = sender.state.lock().await;
+                    if state.up || state.last_error.is_none() {
+                        tracing::warn!(connection=name,%reason,"connection down");
+                    }
+                    state.up = false;
+                    state.last_error = Some(reason.clone());
+                }
+                sqlx::query("UPDATE pending_request SET last_error=? WHERE id=? AND created_at=?")
+                    .bind(reason)
+                    .bind(saved.id)
+                    .bind(&saved.created)
+                    .execute(pool)
+                    .await?;
+                sleep(delay(*reconnect)).await;
+                *reconnect = reconnect
+                    .saturating_mul(2)
+                    .min(retry.max_reconnect_wait_seconds);
+                return Ok(());
+            }
+        };
+        *reconnect = retry.retry_wait_seconds;
+        self.record(name, &saved, retry, status, &body).await
+    }
+
+    async fn record(
+        &self,
+        name: &str,
+        saved: &Saved,
+        retry: &StoreAndForward,
+        status: u16,
+        body: &[u8],
+    ) -> anyhow::Result<()> {
+        let pool = self.store.pool();
+        let sender = &self.senders[name];
+        let mut state = sender.state.lock().await;
+        if !state.up && state.last_error.is_some() {
+            tracing::info!(connection = name, "connection restored");
+        }
+        state.up = true;
+        let response = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        if (200..300).contains(&status) && accepted(&saved.body, &response)? {
+            sqlx::query("DELETE FROM pending_request WHERE id=? AND created_at=?")
+                .bind(saved.id)
+                .bind(&saved.created)
+                .execute(pool)
+                .await?;
+            state.last_success = Some(timestamp(Utc::now()));
+            return Ok(());
+        }
+        let (message, code) = failure(status, &response);
+        let attempts = saved.attempts.saturating_add(1);
+        let failed = attempts >= retry.max_attempts;
+        let seconds = retry
+            .retry_wait_seconds
+            .saturating_mul(1u32.checked_shl(saved.attempts).unwrap_or(u32::MAX))
+            .min(retry.max_retry_wait_seconds);
+        let next = timestamp(Utc::now() + chrono::Duration::seconds(seconds.into()));
+        let changed = sqlx::query(
+            "UPDATE pending_request SET failed=?, attempts=?, next_attempt_at=?, last_error=?
+            WHERE id=? AND created_at=?",
+        )
+        .bind(failed)
+        .bind(attempts)
+        .bind(next)
+        .bind(&message)
+        .bind(saved.id)
+        .bind(&saved.created)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        state.last_error = Some(message);
+        if changed > 0 {
+            let path = saved.path.split('?').next().unwrap_or_default();
+            if failed {
+                tracing::error!(
+                    id = saved.id,
+                    connection = name,
+                    method = saved.method,
+                    path,
+                    attempts,
+                    status,
+                    code,
+                    "request failed"
+                );
+            } else {
+                tracing::warn!(
+                    id = saved.id,
+                    connection = name,
+                    method = saved.method,
+                    path,
+                    attempts,
+                    status,
+                    code,
+                    "request will retry"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn accepted(body: &str, response: &Value) -> anyhow::Result<bool> {
+    let items: Vec<Value> = serde_json::from_str(body)?;
+    let Some(answers) = response.as_array() else {
+        return Ok(false);
+    };
+    let ids: std::collections::HashSet<_> = answers
+        .iter()
+        .filter(|answer| answer.get("value").is_some())
+        .filter_map(|answer| answer["request_id"].as_str())
+        .collect();
+    Ok(items.iter().all(|item| {
+        item["request_id"]
+            .as_str()
+            .is_some_and(|id| ids.contains(id))
+    }))
+}
+
+fn failure(status: u16, response: &Value) -> (String, Option<String>) {
+    let error = response
+        .get("error")
+        .or_else(|| {
+            response
+                .as_array()?
+                .iter()
+                .find_map(|item| item.get("error"))
+        })
+        .unwrap_or(response);
+    let Some(code) = error["code"].as_str() else {
+        return (format!("HTTP {status}"), None);
+    };
+    let detail = json!({"code":code,"detail":error["detail"]});
+    (
+        bounded(format!("HTTP {status} {detail}")),
+        Some(code.chars().take(100).collect()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_require_request_ids_and_answers_for_every_id() {
+        for invalid in ["{}", "[]", r#"[{"request_id":2}]"#, "[{}]", r#"[["id"]]"#] {
+            assert!(!valid_write(invalid));
+        }
+        let body = r#"[{"request_id":"a"},{"request_id":"b"}]"#;
+        assert!(valid_write(body));
+        let mut answer = json!([{"request_id":"b","value":{}},{"request_id":"a","error":{}}]);
+        assert!(!accepted(body, &answer).unwrap());
+        answer[1] = json!({"request_id":"a","value":{}});
+        assert!(accepted(body, &answer).unwrap());
+    }
+
+    #[tokio::test]
+    async fn full_store_refuses_or_removes_failed_requests_first_and_rolls_back_if_too_large() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = EdgeStore::open(directory.path().join("edge.db"))
+            .await
+            .unwrap();
+        let initial: i64 = sqlx::query_scalar(
+            "SELECT page_count*page_size
+             FROM pragma_page_count,pragma_page_size",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let mut pending = Arc::new(Pending {
+            store,
+            senders: HashMap::from([("readings".into(), Sender::default())]),
+            max_bytes: u64::try_from(initial).unwrap() + 100_000,
+            when_full: WhenFull::RefuseNew,
+        });
+        let save = async |pending: &Arc<Pending>, id: &str, size: usize| {
+            let body = json!([{"request_id":id,"value":"x".repeat(size)}]).to_string();
+            pending
+                .save(
+                    "readings".into(),
+                    "POST".into(),
+                    format!("/{id}"),
+                    "[]".into(),
+                    body,
+                )
+                .await
+                .unwrap()
+        };
+        assert!(save(&pending, "waiting", 40_000).await);
+        assert!(save(&pending, "failed", 40_000).await);
+        sqlx::query("UPDATE pending_request SET failed=1 WHERE path='/failed'")
+            .execute(pending.store.pool())
+            .await
+            .unwrap();
+        assert!(!save(&pending, "new", 40_000).await);
+        Arc::get_mut(&mut pending).unwrap().when_full = WhenFull::DeleteOldest;
+        assert!(!save(&pending, "oversize", 110_000).await);
+        assert!(save(&pending, "new", 40_000).await);
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM pending_request ORDER BY id")
+            .fetch_all(pending.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(paths, ["/waiting", "/new"]);
+        assert_eq!(pending.status().await.unwrap()["readings"]["lost"], 1);
+    }
+}
