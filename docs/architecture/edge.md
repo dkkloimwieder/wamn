@@ -24,9 +24,14 @@ It checks for a matching result with a value. It makes no claim and stores no re
 ## Direct device calls
 
 The edge binds `wamn:device/bytes@0.1.0` only to TCP and serial connections declared with mode `write`.
-Each TCP call opens a new connection and closes it after the write or answer.
+Each TCP call opens a new connection.
+After a write the edge shuts down its sending side and discards status bytes until the peer closes.
+It waits at most one second within the call deadline. A read error fails the write.
+After an answer the edge discards available bytes and closes without waiting for more.
 The first serial call opens the port. The edge keeps it open after success and reopens it on the next call after failure.
 Each port handles one call at a time. The edge discards old input before each serial write.
+Both serial calls wait for the driver to drain output before returning success.
+On failure the edge discards queued input and output before closing the port.
 
 Both `write` and `ask` send up to 8 MiB. Only `ask` waits for one answer line.
 The edge removes the newline and one preceding carriage return.

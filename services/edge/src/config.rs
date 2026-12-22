@@ -187,11 +187,29 @@ fn valid_address(address: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(try_from = "toml::Table")]
 pub(crate) enum ConnectionConfig {
     Http(HttpConnectionConfig),
     Tcp(TcpConfig),
     Serial(SerialConfig),
+}
+
+impl TryFrom<toml::Table> for ConnectionConfig {
+    type Error = toml::de::Error;
+
+    fn try_from(mut settings: toml::Table) -> Result<Self, Self::Error> {
+        // Deserialize the selected table directly so TOML retains the field path.
+        match settings
+            .remove("type")
+            .as_ref()
+            .and_then(toml::Value::as_str)
+        {
+            Some("http") => settings.try_into().map(Self::Http),
+            Some("tcp") => settings.try_into().map(Self::Tcp),
+            Some("serial") => settings.try_into().map(Self::Serial),
+            _ => Err(de::Error::custom("type must be http, tcp or serial")),
+        }
+    }
 }
 
 impl ConnectionConfig {
@@ -417,6 +435,10 @@ token_file = "/missing"
         refused(
             &EXAMPLE.replace("max_bytes = 1073741824", "max_bytes = 0"),
             "max_bytes",
+        );
+        refused(
+            &format!("{EXAMPLE}{CONNECTION}store_and_forward='x'"),
+            "store_and_forward",
         );
         for name in [
             "max_attempts",

@@ -36,13 +36,7 @@ reconnecting after 30 days can create a duplicate.
 
 ## Ask a question
 
-Leave `connection.platform` direct. POST the following list to the local
-`/counter/ask` route with the ID of an existing counter.
-
-```json
-[{"request_id":"question-1","value":{"id":"42"}}]
-```
-
+Leave `connection.platform` direct. For a counter with ID `42`, set `value.id` to `"42"` in the operation input.
 `counter.ask` sends `GET /counter/get?id=%2242%22` on the read-only connection.
 Its answer contains the counter's `value.label`. A connection failure or missing
 answer produces an error. The edge never queues the question.

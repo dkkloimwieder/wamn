@@ -25,7 +25,7 @@ use wamn_edge_document::{RELEASE_MANIFEST_FILE_NAME, ServingManifest};
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edge-device");
 const ROUTE_HOST: &str = "edge.localhost";
 
-fn copy_unregistered_bundle(directory: &Path) -> Digest {
+fn copy_unregistered_bundle(directory: &Path, read_only_printer: bool) -> Digest {
     for entry in std::fs::read_dir(FIXTURE).expect("read the fixture directory") {
         let entry = entry.expect("read a fixture entry");
         std::fs::copy(entry.path(), directory.join(entry.file_name()))
@@ -41,6 +41,17 @@ fn copy_unregistered_bundle(directory: &Path) -> Digest {
     manifest.components = std::mem::take(&mut manifest.components)
         .into_iter()
         .map(|mut component| {
+            if read_only_printer {
+                for connection in &mut component.descriptor.connections {
+                    if connection
+                        .store_alias
+                        .name()
+                        .is_some_and(|name| name.as_str() == "printer")
+                    {
+                        connection.mode = wamn_package::ConnectionMode::Read;
+                    }
+                }
+            }
             for operation in component.descriptor.operations.values_mut() {
                 operation.registered_operation = None;
                 operation.committed_result_schema = None;
@@ -117,8 +128,21 @@ impl Visit for ListenAddress<'_> {
 const DEVICES: &str = include_str!("support/devices.toml");
 
 fn edge_config(directory: &Path, connections: &str, devices: &str) -> wamn_edge::EdgeConfig {
+    configure(
+        directory,
+        connections,
+        devices,
+        copy_unregistered_bundle(directory, false),
+    )
+}
+
+fn configure(
+    directory: &Path,
+    connections: &str,
+    devices: &str,
+    digest: Digest,
+) -> wamn_edge::EdgeConfig {
     let config = directory.join("edge.toml");
-    let digest = copy_unregistered_bundle(directory);
     std::fs::write(
         &config,
         format!(
@@ -318,6 +342,15 @@ url="http://127.0.0.1"
 type="http"
 url="http://127.0.0.1"
 "#;
+
+#[tokio::test]
+async fn a_read_only_device_declaration_refuses_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let digest = copy_unregistered_bundle(directory.path(), true);
+    let config = configure(directory.path(), DIRECT, DEVICES, digest);
+    let error = wamn_edge::serve(config).await.unwrap_err();
+    assert!(error.to_string().contains("printer"), "{error:#}");
+}
 
 #[tokio::test]
 async fn label_print_never_saves_or_repeats_a_failed_write() {

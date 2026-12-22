@@ -2,8 +2,9 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
-use rustix::termios::{QueueSelector, tcflush};
+use rustix::termios::{QueueSelector, tcdrain, tcflush};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -134,19 +135,26 @@ impl Device {
                 Self::Tcp(config) => {
                     let mut stream = TcpStream::connect(&config.address).await?;
                     send(Stream::Tcp(&mut stream), data, deadline).await?;
+                    // Closing with unread status can reset the connection and lose queued output.
+                    let mut status = [0; 4096];
                     if ask {
-                        return line(Stream::Tcp(&mut stream), config.max_frame, deadline).await;
+                        let answer =
+                            line(Stream::Tcp(&mut stream), config.max_frame, deadline).await?;
+                        if let Ok(mut socket) = stream.into_std() {
+                            while Instant::now() < deadline
+                                && matches!(socket.read(&mut status), Ok(n) if n > 0)
+                            {
+                            }
+                        }
+                        return Ok(answer);
                     }
                     stream.shutdown().await?;
-                    // Unread printer status can reset the connection and lose queued output.
-                    let mut status = [0; 4096];
-                    loop {
-                        check_time(deadline)?;
-                        match stream.try_read(&mut status) {
-                            Ok(0) => break,
-                            Ok(_) => (),
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(error) => return Err(error.into()),
+                    let end = deadline.min(Instant::now() + Duration::from_secs(1));
+                    while Instant::now() < end {
+                        match timeout_at(end, stream.read(&mut status)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(_)) => (),
+                            Ok(Err(error)) => return Err(error.into()),
                         }
                     }
                     Ok(Vec::new())
@@ -165,6 +173,13 @@ impl Device {
                     let fd = active.0.as_ref().expect("the call owns the port");
                     tcflush(fd.get_ref(), QueueSelector::IFlush).map_err(io::Error::from)?;
                     send(Stream::Serial(fd), data, deadline).await?;
+                    // A later cancellation must not flush output from a successful call.
+                    let port = fd.get_ref().try_clone()?;
+                    tokio::task::spawn_blocking(move || tcdrain(port))
+                        .await
+                        .map_err(|error| Failure::transport(error.into()))?
+                        .map_err(io::Error::from)?;
+                    check_time(deadline)?;
                     let answer = if ask {
                         line(Stream::Serial(fd), config.max_frame, deadline).await?
                     } else {
@@ -198,7 +213,7 @@ fn check_time(deadline: Instant) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A serial write ends when the kernel has accepted every byte.
+/// Submit all bytes to the kernel before the deadline.
 async fn send(mut stream: Stream<'_>, mut data: &[u8], deadline: Instant) -> Result<(), Failure> {
     while !data.is_empty() {
         let written = match &mut stream {

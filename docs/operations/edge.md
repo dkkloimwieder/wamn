@@ -72,24 +72,27 @@ When configured, the edge reads the token before each send. Only the file owner 
 
 ## Print a label, ask a scale and call a local container
 
-Use the [device application](../../packages/fixtures/edge_device/wamn.k) and the example settings.
-Declare both device connections with `wamn:device/bytes@0.1.0` and mode `write`.
-The application cannot send login credentials through the edge to a local device.
-The edge never saves or retries these calls.
+Today the device loop calls operations because the edge refuses routes that require a login and `wamn.k` declares only such routes.
+Declare each connection in [wamn.k](../../packages/fixtures/edge_device/wamn.k) and include its name in the component’s `connections` list.
+See the [settings](../../services/edge/edge.example.toml) and [operation code](../../packages/fixtures/edge_device/component/src/operations.rs).
 
-1. Set `connection.printer.address` to the printer address and port.
-   POST `[{"request_id":"p1","value":{"text":"12 kg\n"}}]` to `/label/print`.
-   Success means the edge handed over the bytes. It cannot confirm that the printer produced a label.
-   After an error the printer may already have printed it. Check before sending another request.
-2. Set the path, baud rate and frame limit under `[connection.scale-command]`.
-   Use a different port from the device loop.
-   POST `[{"request_id":"s1","value":{"command":"W\n"}}]` to `/weight/read`.
-   Replace `W\n` with the command your scale accepts. Read one line from `value.line` without its line ending.
-   A line longer than `max_frame` returns an error.
-3. Set `connection.platform.url` to the container API, for example `http://127.0.0.1:9000/api`.
-   Remove `token_file` and keep `store_and_forward` off.
-   POST `[{"request_id":"q1","value":{"id":"one"}}]` to `/counter/ask`.
-   The container receives a GET request for `/api/counter/get?id=%22one%22` without an authorization header.
+1. **Print a label.** Declare `printer` with interface `wamn:device/bytes@0.1.0` and mode `"write"`.
+   Under `[connection.printer]`, set `type = "tcp"` and `address = "192.168.1.40:9100"`.
+   Call `bytes::write("printer".into(), text.into_bytes()).await`.
+   On success, `label.print` returns `{"sent":true}`.
+2. **Ask a scale.** Declare `"scale-command"` with interface `wamn:device/bytes@0.1.0` and mode `"write"`.
+   Under `[connection.scale-command]`, set `type = "serial"`, `path = "/dev/ttyUSB1"`, `baud = 9600` and `max_frame = 256`.
+   Reserve this port for commands. Call `bytes::ask("scale-command".into(), command.into_bytes()).await`.
+   The answer is one line. `weight.read` returns it in `value.line` without the line ending.
+3. **Call a local container.** Declare `platform` with interface `wamn:connection/http@0.1.0` and mode `"read"`.
+   Under `[connection.platform]`, set `type = "http"` and `url = "http://127.0.0.1:9000/api"`.
+   Omit `token_file` and leave `store_and_forward` off.
+   Build a GET request for `/counter/get?id=%22one%22` with `platform` as its requirement.
+   Call `http::send(request).await`. The operation `counter.ask` returns the counter label.
+
+A successful print call means the edge handed over the bytes. It cannot confirm that the printer produced a label.
+After an error the label may already be printed. Check before sending it again.
+The app cannot send a login to a local device. The edge never saves or repeats these calls.
 
 ## Post a reading and ask a question
 

@@ -1,7 +1,6 @@
 use super::*;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::time::Duration;
 use tokio::net::TcpListener;
 
 #[path = "../../tests/support/pty.rs"]
@@ -21,21 +20,27 @@ fn deadline() -> Instant {
 
 #[tokio::test]
 async fn blocked_serial_write_times_out_and_closes_without_sending_the_rest() {
-    let (mut controller, path) = pty::pseudo_terminal();
+    let (controller, path) = pty::pseudo_terminal();
     rustix::fs::fcntl_setfl(&controller, rustix::fs::OFlags::NONBLOCK).unwrap();
     let device = serial(path);
     let data = vec![1; MAX_BODY_BYTES];
-    let end = Instant::now() + Duration::from_millis(150);
-    let failure = timeout_at(deadline(), device.exchange(&data, false, end))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let controller = register(controller).unwrap();
+    let end = deadline();
+    let (result, ()) = tokio::join!(device.exchange(&data, false, end), async {
+        let _ready = timeout_at(end, controller.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(end.saturating_duration_since(Instant::now())).await;
+    });
+    let failure = result.unwrap_err();
     assert!(Instant::now() >= end);
     assert!(matches!(failure.error, DeviceError::Timeout));
     // Bytes already delivered to the controller survive the flush. EIO marks
     // the closed tty after those bytes, with no writer left to resume.
     let mut received = Vec::new();
-    let error = controller.read_to_end(&mut received).unwrap_err();
+    let error = controller.get_ref().read_to_end(&mut received).unwrap_err();
     assert_eq!(
         error.raw_os_error(),
         Some(rustix::io::Errno::IO.raw_os_error())
@@ -86,11 +91,13 @@ async fn waiting_for_the_serial_port_counts_against_the_deadline() {
             let mut first = [0];
             timeout_at(end, controller.async_io(Interest::READABLE, |mut file| file.read_exact(&mut first))).await.unwrap().unwrap();
             assert_eq!(&first, b"a");
+            tokio::time::pause();
             let wait = Instant::now() + Duration::from_millis(100);
             let failure = device.exchange(b"b", false, wait).await.unwrap_err();
             assert!(matches!(failure.error, DeviceError::Timeout));
             assert!(Instant::now() >= wait);
             assert_eq!(controller.get_ref().read(&mut first).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            tokio::time::resume();
             controller.get_ref().write_all(b"ok\n").unwrap();
         }
     );
@@ -106,16 +113,21 @@ async fn printer_status_before_reading_does_not_truncate_a_tcp_write() {
     });
     let data = vec![42; MAX_BODY_BYTES];
     let end = deadline();
-    let (sent, received) = tokio::join!(
-        device.exchange(&data, false, end),
-        timeout_at(end, async {
+    let send = device.exchange(&data, false, end);
+    tokio::pin!(send);
+    let mut peer = tokio::select! {
+        biased;
+        result = &mut send => panic!("closed before the final printer status: {result:?}"),
+        peer = async {
             let (mut peer, _) = listener.accept().await.unwrap();
             peer.write_all(b"ready\n").await.unwrap();
             let mut received = Vec::new();
             peer.read_to_end(&mut received).await.unwrap();
-            received
-        })
-    );
-    sent.unwrap();
-    assert!(received.unwrap() == data);
+            assert!(received == data);
+            peer
+        } => peer,
+    };
+    peer.write_all(b"done\n").await.unwrap();
+    peer.shutdown().await.unwrap();
+    send.await.unwrap();
 }
