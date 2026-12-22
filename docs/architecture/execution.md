@@ -351,8 +351,9 @@ A changed request under the same key is a conflict. A finished key returns its s
 <a id="unknown-http-outcome"></a>
 
 A POST or PATCH has an unknown outcome if the host sends it without an idempotency key and loses the answer.
-This includes a timeout, a transport failure, a lost response or a call the guest drops after dispatch.
-It also includes a second attempt after HTTP 401 or 403, even if the guest receives the first response.
+Dispatch starts when the connection is ready to send the request, after any TLS handshake.
+A timeout, transport failure, lost response or guest cancellation after dispatch can leave the outcome unknown.
+The same rule applies to a second attempt after HTTP 401 or 403, even if the guest receives the first response.
 If the operation returns an error without a host transaction, the host keeps the unfinished claim and answers `outcome-unknown`.
 If the component fails the whole request instead, the HTTP caller gets 503 `execution-failed`, and the host still keeps the claim.
 If the operation returns a value, the host commits as usual.
@@ -647,7 +648,7 @@ A normal timeout before the response head gives the outcome `timeout`.
 The invocation signal does not fire, so `cancelled` stays false and the event omits it.
 A deadline or an explicit cancellation while the host reads the response body gives the outcome `response_lost`.
 The event keeps any known outcome, returned response, failed attempt and uncertain effect beside `cancelled`.
-A timeout or cancellation after dispatch marks the effect as `uncertain`.
+A timeout or cancellation after dispatch marks the effect as `uncertain`, as does any transport failure.
 See [how an unknown HTTP outcome affects the claim](#unknown-http-outcome).
 
 With a trusted application identity, the host sets `audience` to `application` and records the requested requirement even if no connection is bound.

@@ -5,7 +5,10 @@ use std::{
     fmt,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -73,7 +76,20 @@ struct Target {
     tls_name: Option<Box<str>>,
 }
 
+// Copy the connector's state back even when the caller drops the send future.
+struct DispatchOnDrop<'a> {
+    dispatched: &'a mut bool,
+    life: Arc<ClientLife>,
+}
+
+impl Drop for DispatchOnDrop<'_> {
+    fn drop(&mut self) {
+        *self.dispatched = self.life.connected.load(Ordering::Relaxed);
+    }
+}
+
 struct ClientLife {
+    connected: AtomicBool,
     execution: Option<Arc<dyn InvocationLifetime>>,
 }
 
@@ -152,7 +168,7 @@ impl HttpTransport {
         request: Request<Bytes>,
     ) -> Result<Response<Vec<u8>>, TransportError> {
         let mut response = None;
-        self.send_into(decision, request, |parts| {
+        self.send_into(decision, request, None, |parts| {
             response
                 .insert(Response::from_parts(parts, Vec::new()))
                 .body_mut()
@@ -166,6 +182,7 @@ impl HttpTransport {
         &self,
         decision: &AuthorityDecision,
         mut request: Request<Bytes>,
+        dispatched: Option<&mut bool>,
         head: impl FnOnce(hyper::http::response::Parts) -> &'a mut Vec<u8>,
     ) -> Result<(), TransportError> {
         let deadline = self.deadline();
@@ -179,7 +196,12 @@ impl HttpTransport {
         let host_budget = (1, "Host: \r\n".len() + decision.host_header.len());
         header_budget(request.headers(), host_budget, Phase::BeforeDispatch)?;
         let life = Arc::new(ClientLife {
+            connected: AtomicBool::new(false),
             execution: self.invocation.as_ref().map(Arc::clone),
+        });
+        let _dispatch = dispatched.map(|dispatched| DispatchOnDrop {
+            dispatched,
+            life: Arc::clone(&life),
         });
         let endpoint = PinnedConnector {
             target,
@@ -515,6 +537,7 @@ impl Service<Uri> for PinnedConnector {
                 } else {
                     (Stream::Plain(tcp), false)
                 };
+                connector.life.connected.store(true, Ordering::Relaxed);
                 Ok(SocketIo {
                     io: TokioIo::new(stream),
                     http2,
