@@ -1,4 +1,4 @@
-import { createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
+import { createEffect, createSignal, lazy, onCleanup, Show, Loading, type Component } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DashboardPanel, type DashboardShellProps } from "@wfe/components/layout";
 import { Button } from "@wfe/components/fields";
@@ -195,6 +195,12 @@ function Session(props: ShellProps & { aud: string; address: Address }): JSX.Ele
       signingOut = false;
     }
   };
+  createEffect(
+    () => state()?.status === "signedIn" && props.address.url().pathname !== "/" && !view(),
+    (pending) => {
+      if (pending) document.title = "Control | WAMN";
+    },
+  );
   if (props.address.url().pathname !== "/") void Layout.preload();
   onCleanup(() => {
     active = false;

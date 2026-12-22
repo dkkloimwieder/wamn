@@ -15,6 +15,11 @@ body {
   border-block-end: var(--ui-border-width) solid var(--ui-border);
 }
 
+[data-scroll="content"] .platform-commands {
+  margin-block-start: var(--ui-layout-inset);
+  margin-inline: var(--ui-layout-inset);
+}
+
 .platform-nav-icon {
   margin-inline-end: 1rem;
 }

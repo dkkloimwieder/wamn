@@ -261,7 +261,6 @@ export function EnvironmentProjects(props: {
       </Show>
       <Show when={document()}>
         <Records
-          id="environment-projects"
           alignment={{ instances: "right" }}
           embedded
           create={{ label: "Add project", run: () => void add(), disabled: busy() || !!editor() }}

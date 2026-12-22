@@ -53,6 +53,8 @@ export function createWrite({ active, setTrouble }: ReturnType<typeof createLoad
   return { pending, write };
 }
 
+const pageSize = 25;
+
 type ListPage = Pick<UserListResult, "next_cursor" | "total">;
 
 interface ServerPage<Row, Cursor> extends Omit<ListPage, "next_cursor"> {
@@ -97,7 +99,7 @@ export function createServerPage<Row, Cursor = NonNullable<ListPage["next_cursor
     setError(undefined);
     try {
       const cursor = history[history.length - 1];
-      const result = await load({ limit: 25, ...(cursor === undefined ? {} : { cursor }) });
+      const result = await load({ limit: pageSize, ...(cursor === undefined ? {} : { cursor }) });
       if (current !== generation) return;
       setRows(result.rows);
       setCursors(result.restarted ? [undefined] : history);
@@ -134,7 +136,6 @@ export function createServerPage<Row, Cursor = NonNullable<ListPage["next_cursor
 
 /** Application-owned rows and columns, presented by the shared table. */
 export function Records<Row>(props: {
-  id: string;
   title: string;
   embedded?: boolean;
   rows: readonly Row[];
@@ -182,7 +183,6 @@ export function Records<Row>(props: {
       }
     : undefined;
   const child = useTableDetail();
-  const pageSize = 25;
   const [requestedPage, setPage] = createSignal(0);
   const pageCount = createMemo(() => Math.max(1, Math.ceil(props.rows.length / pageSize)));
   const page = createMemo(() => Math.min(requestedPage(), pageCount() - 1));

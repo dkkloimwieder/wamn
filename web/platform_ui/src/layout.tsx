@@ -1,4 +1,4 @@
-import { createEffect, untrack, createSignal, createMemo, For, Show } from "solid-js";
+import { createEffect, onCleanup, untrack, createSignal, createMemo, For, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { Breadcrumbs } from "@wfe/components";
 import { ControlNavigation } from "./control-navigation";
@@ -54,6 +54,7 @@ export default function Layout(props: {
     const current = untrack(selected);
     if (!current) return <p>No screens available</p>;
     const { route, params } = current;
+    onCleanup(() => setPrincipal(undefined));
     return (
       <route.component
         reportPrincipal={(record) =>

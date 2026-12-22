@@ -15,7 +15,6 @@ describe("Records pagination", () => {
     render(() => (
       <Records
         refresh={() => {}}
-        id="records"
         title="Records"
         rows={rows()}
         rowKey={(row) => row.id}
@@ -82,7 +81,6 @@ describe("Records pagination", () => {
     render(() => (
       <Records
         refresh={() => {}}
-        id="parents"
         title="Parents"
         rows={["parent"]}
         rowKey={(row) => row}
@@ -90,7 +88,6 @@ describe("Records pagination", () => {
         details={() => (
           <Records
             refresh={() => {}}
-            id="children"
             title="Children"
             rows={children()}
             rowKey={(row) => row}
@@ -137,7 +134,6 @@ describe("Records server pages", () => {
       });
       return (
         <Records
-          id="server"
           title="Server"
           rows={page.rows()}
           paging={page}
@@ -229,7 +225,6 @@ describe("Records server pages", () => {
       page = createServerPage<string>(() => new Promise((resolve, reject) => waiting.push({ resolve, reject })));
       return (
         <Records
-          id="view"
           title="View"
           rows={page.rows()}
           paging={page}
@@ -259,7 +254,6 @@ describe("Records server pages", () => {
       page = createServerPage<string>(() => new Promise((resolve) => waiting.push(resolve)));
       return (
         <Records
-          id="view"
           title="View"
           rows={page.rows()}
           paging={page}

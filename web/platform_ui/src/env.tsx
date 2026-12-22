@@ -350,7 +350,6 @@ export function Environment(
       <Show when={props.table === "workloads" && status()}>
         <Records
           refresh={refresh}
-          id="workloads"
           alignment={{ conditions: "right" }}
           title="Workloads"
           rows={status()?.workloads ?? []}
@@ -367,7 +366,6 @@ export function Environment(
           details={(cell) => (
             <Records
               refresh={refresh}
-              id="conditions"
               formats={{ status: "badge" }}
               title={`Conditions for ${cell.row.name}`}
               rows={cell.row.conditions}
@@ -387,7 +385,6 @@ export function Environment(
       <Show when={props.table === "live-releases" && status()}>
         <Records
           refresh={refresh}
-          id="live-releases"
           alignment={{ revision: "right" }}
           title="Live releases"
           rows={status()?.workloads ?? []}
@@ -404,7 +401,9 @@ export function Environment(
           ]}
           cells={{
             package_digest: (cell) => (
-              <span title={cell.row.package_digest}>{cell.row.package_digest.replace(/^sha256:/, "").slice(0, 8)}</span>
+              <span role="img" aria-label={cell.row.package_digest} title={cell.row.package_digest}>
+                {cell.row.package_digest.replace(/^sha256:/, "").slice(0, 8)}
+              </span>
             ),
           }}
         />

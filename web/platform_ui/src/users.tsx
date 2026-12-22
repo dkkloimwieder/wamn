@@ -44,7 +44,6 @@ function Users(props: ScreenProps): JSX.Element {
       <Records
         refresh={refresh}
         paging={page}
-        id="users"
         alignment={{ org_admin: "center" }}
         title="Users"
         create={
@@ -284,7 +283,6 @@ function ProjectAccessTable(props: ScreenProps): JSX.Element {
         <Records
           refresh={refresh}
           paging={projectPage}
-          id="project-access"
           alignment={{ org_admin: "center", project_admin: "center" }}
           title="Project access"
           rows={projectPage.rows()}
@@ -412,7 +410,6 @@ function MembershipTable(props: ScreenProps): JSX.Element {
         />
         <Records
           refresh={refresh}
-          id="user-envs"
           alignment={{ revoke: "center" }}
           formats={{ state: "badge" }}
           title="Memberships"

@@ -67,7 +67,6 @@ function Projects(props: ScreenProps): JSX.Element {
       <Records
         refresh={refresh}
         paging={page}
-        id="projects"
         alignment={{ project_admin: "center", org_admin: "center" }}
         title="Projects"
         create={
@@ -306,7 +305,6 @@ function EnvTable(props: ScreenProps): JSX.Element {
           <Records
             refresh={refresh}
             paging={envPage}
-            id="envs"
             formats={{ state: "badge" }}
             title="Environments"
             rows={envPage.rows()}
@@ -357,7 +355,6 @@ function MemberTable(props: ScreenProps): JSX.Element {
         <Records
           refresh={refresh}
           paging={memberPage}
-          id="members"
           alignment={{ org_admin: "center", project_admin: "center" }}
           title="Members"
           rows={memberPage.rows()}
@@ -466,7 +463,6 @@ function MemberPage(props: ScreenProps): JSX.Element {
             />
             <Records
               refresh={refresh}
-              id="member-envs"
               alignment={{ revoke: "center" }}
               title={`Memberships for ${current().email}`}
               rows={current().envs}

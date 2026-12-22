@@ -285,10 +285,12 @@ describe("User decisions", () => {
     const writes: { path: string; value: unknown }[] = [];
     let envs: string[] = [];
     let projectAdmin = false;
+    let unavailable = false;
     const transportFetch: typeof globalThis.fetch = async (url, init) => {
       const { pathname: path, searchParams } = new URL(String(url), "http://localhost");
       calls.push(path);
       if (path.endsWith(user.access.route.template)) {
+        if (unavailable) return new Response(null, { status: 503 });
         expect(searchParams.get("principal_id")).toBe(JSON.stringify(principalId));
         const projects: UserAccessResult["projects"] = [
           {
@@ -379,6 +381,11 @@ describe("User decisions", () => {
       expect(observed).toHaveProperty(["3", "value", "project"], "widgets");
       expect(observed).toHaveProperty(["3", "value", "env"], "dev");
     }
+
+    unavailable = true;
+    fireEvent.click(screen.getByRole("link", { name: invitedUser.display_name }));
+    await screen.findByRole("alert");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(principalId.slice(0, 8));
   });
   it("shows the missing page when a grant link names an invalid user", async () => {
     renderControl(
