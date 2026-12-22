@@ -328,7 +328,8 @@ The teardown keeps these project resources. Set them up once.
 - The private Cloud DNS zones `wamn-kms` and `wamn-registry` on network `wamn`.
 - The global address, Certificate Manager certificate and map `wamn-edge`, and DNS authorization `wamn-dev`.
 - The registry grants for org and environment namespaces and the web bucket grants for the agent (owner inputs 4 and 9).
-- The Google Sheets API `sheets.googleapis.com` and the Google service account `wamn-sheets-test` with no IAM role.
+- The Google Sheets API `sheets.googleapis.com`, the BigQuery API `bigquery.googleapis.com` and the BigQuery dataset `wamn_test` in location `US`.
+- The Google service account `wamn-sheets-test`. It has `roles/bigquery.jobUser` on the project and `roles/bigquery.dataEditor` on the dataset `wamn_test`.
   The `google_sheets` journey also uses a spreadsheet in the owner's Drive.
 
 ### Google journey account
@@ -343,6 +344,16 @@ A service account cannot create a spreadsheet in its own Drive. [Google explains
 5. Set `WAMN_GOOGLE_SHEET_ID` to the spreadsheet ID. Do not commit the ID.
 
 Each run overwrites `A1:B2`. Keep the account, key and spreadsheet for later runs.
+
+BigQuery uses the same service account and key. The owner does these steps too.
+
+1. Enable the BigQuery API with `gcloud services enable bigquery.googleapis.com --project wamn-dev`.
+2. Create the dataset `wamn_test` in location `US`.
+3. Give the service account `roles/bigquery.jobUser` on the project, so that it can run queries.
+4. Give the service account `roles/bigquery.dataEditor` on the dataset `wamn_test` only, so that it can create, change and drop tables there.
+
+A check creates a table with a random name in `wamn_test` and drops it at the end. Keep the dataset.
+See [BigQuery through the HTTPS package](../../packages/integrations/https/README.md#bigquery) for the connection and the calls.
 
 The agent reads the key file only through `WAMN_GOOGLE_KEY_FILE`. It does not copy, print, change or delete the file.
 
