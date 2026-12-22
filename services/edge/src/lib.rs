@@ -4,6 +4,7 @@ mod app;
 mod artifact_source;
 mod authenticator;
 mod config;
+mod connection;
 mod device;
 mod forward;
 mod grants;

@@ -142,6 +142,12 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     )
     .await
     .context("load the release bundle")?;
+    let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
+    let http = Arc::new(crate::connection::Connections::new(
+        release.release(),
+        config.connection,
+        Arc::clone(&scopes),
+    )?);
     let engine = Arc::new(edge_engine(&release, &config.store.db).context("build the engine")?);
     let store = EdgeStore::open(&config.store.db)
         .await
@@ -151,12 +157,11 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let status_socket = status::socket_path(&config.store.db)?;
     let status_listener = status::bind(&status_socket)?;
-    let scopes = Arc::new(wamn_engine::invocation_scope::InvocationScopes::default());
     let logger = Arc::new(wamn_plugin::log::Logger::edge(
         Arc::clone(&scopes),
         release.release().target().project_env_key.triple(),
     ));
-    let app = EdgeApp::load(Arc::clone(&engine), &mut release, Arc::clone(&logger))
+    let app = EdgeApp::load(Arc::clone(&engine), &mut release, Arc::clone(&logger), http)
         .await
         .context("load the release application")?;
 

@@ -1,0 +1,413 @@
+//! Component HTTP connections to the platform.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
+use tokio::time::{Instant, timeout_at};
+use wamn_authority::connection_authority::bound_http_target;
+use wamn_authority::normalize_portable_http_target;
+use wamn_connection_type::http_auth::reserved_header;
+use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationScopes};
+use wamn_http_client::{self as http_transport, Protocols, Schemes};
+use wamn_package::{ComponentConnectionAlias, ComponentConnectionType};
+use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
+use wash_runtime::engine::workload::WorkloadItem;
+use wash_runtime::plugin::{HostPlugin, WitInterfaces};
+use wash_runtime::wasmtime::component::Accessor;
+use wash_runtime::wit::{WitInterface, WitWorld};
+
+use crate::config::ConnectionConfig;
+use crate::native_operation::native_workload::native_component_name;
+use crate::serving_context::ServingContext;
+
+mod bindings {
+    wash_runtime::wasmtime::component::bindgen!({
+        path: "../../wit/wamn-connection",
+        inline: "package wamn:edge; world edge-http { import wamn:connection/http@0.1.0; }",
+        imports: { default: async | trappable },
+        wasmtime_crate: wash_runtime::wasmtime,
+    });
+}
+
+use bindings::wamn::connection::http::{self, ConnectionError as Error, Header, Request, Response};
+
+// Match the cloud limits in crates/http/src/transport.rs.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HEADERS: usize = 100;
+
+#[derive(Debug)]
+struct Connection {
+    config: ConnectionConfig,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+}
+
+#[derive(Debug)]
+struct Binding {
+    connection: Arc<Connection>,
+    read_only: bool,
+}
+
+#[derive(Debug)]
+struct ComponentHttp {
+    bindings: HashMap<String, Binding>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Connections {
+    scopes: Arc<InvocationScopes>,
+    components: HashMap<String, Arc<ComponentHttp>>,
+}
+
+impl Connections {
+    pub(crate) fn new(
+        release: &ServingContext,
+        settings: HashMap<String, ConnectionConfig>,
+        scopes: Arc<InvocationScopes>,
+    ) -> anyhow::Result<Self> {
+        let mut connections = HashMap::new();
+        for (name, config) in settings {
+            let tls = connector(config.ca_file.as_deref())
+                .with_context(|| format!("connection {name}"))?;
+            let client = Client::builder(TokioExecutor::new())
+                .pool_idle_timeout(Duration::from_secs(10))
+                .pool_timer(TokioTimer::new())
+                .retry_canceled_requests(false)
+                .http1_max_headers(MAX_HEADERS)
+                .http1_max_buf_size(MAX_HEADER_BYTES)
+                .build(tls);
+            connections.insert(name, Arc::new(Connection { config, client }));
+        }
+        let mut components = HashMap::new();
+        // admitted_components preserves manifest order.
+        for (fact, declared) in release
+            .components()
+            .iter()
+            .zip(&release.manifest().components)
+        {
+            let mut bindings = HashMap::new();
+            for requirement in &declared.descriptor.connections {
+                let name = match &requirement.store_alias {
+                    ComponentConnectionAlias::Name(name) => name,
+                    ComponentConnectionAlias::Configuration { parameter } => {
+                        anyhow::bail!("configured connection {parameter} is unsupported")
+                    }
+                };
+                anyhow::ensure!(
+                    requirement.requirement_type == ComponentConnectionType::Http,
+                    "connection {name} must be http"
+                );
+                let read_only = requirement
+                    .mode
+                    .read_only(&declared.package_id, name)
+                    .with_context(|| format!("invalid mode for connection {name}"))?;
+                let connection = connections
+                    .get(name.as_str())
+                    .with_context(|| format!("missing settings for connection {name}"))?;
+                bindings.insert(
+                    name.to_string(),
+                    Binding {
+                        connection: Arc::clone(connection),
+                        read_only,
+                    },
+                );
+            }
+            components.insert(
+                native_component_name(fact)?,
+                Arc::new(ComponentHttp { bindings }),
+            );
+        }
+        Ok(Self { scopes, components })
+    }
+}
+
+#[async_trait::async_trait]
+impl HostPlugin for Connections {
+    fn id(&self) -> &'static str {
+        "wamn-edge-http"
+    }
+    fn world(&self) -> WitWorld {
+        WitWorld {
+            imports: HashSet::from([WitInterface::from("wamn:connection/http@0.1.0")]),
+            exports: HashSet::new(),
+        }
+    }
+    async fn on_workload_item_bind<'a>(
+        &self,
+        item: &mut WorkloadItem<'a>,
+        _: WitInterfaces<'_>,
+    ) -> anyhow::Result<()> {
+        let WorkloadItem::Component(component) = &*item else {
+            anyhow::bail!("HTTP connection requires an application component");
+        };
+        let bound = self
+            .components
+            .get(component.name())
+            .context("unknown HTTP component")?;
+        item.add_plugin(bound.id(), Arc::clone(bound) as _);
+        item.add_plugin(INVOCATION_SCOPES_ID, Arc::clone(&self.scopes) as _);
+        http::add_to_linker::<_, SharedCtx>(item.linker()?, extract_active_ctx)?;
+        Ok(())
+    }
+}
+
+const COMPONENT_HTTP: &str = "wamn-edge-component-http";
+
+impl HostPlugin for ComponentHttp {
+    fn id(&self) -> &'static str {
+        COMPONENT_HTTP
+    }
+    fn world(&self) -> WitWorld {
+        WitWorld {
+            imports: HashSet::new(),
+            exports: HashSet::new(),
+        }
+    }
+}
+
+impl http::Host for ActiveCtx<'_> {}
+impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
+    async fn send(
+        accessor: &Accessor<T, Self>,
+        request: Request,
+    ) -> wash_runtime::wasmtime::Result<Result<Response, Error>> {
+        let (component, execution) = accessor.with(|mut access| {
+            let ctx = access.get();
+            let scopes = ctx.try_get_plugin::<InvocationScopes>(INVOCATION_SCOPES_ID)?;
+            Ok::<_, wash_runtime::wasmtime::Error>((
+                ctx.try_get_plugin::<ComponentHttp>(COMPONENT_HTTP)?,
+                scopes.execution(&ctx.component_id),
+            ))
+        })?;
+        let Some(execution) = execution else {
+            return Ok(Err(Error::AttestationInvalid));
+        };
+        let now = Instant::now();
+        let deadline =
+            (execution.deadline() - Duration::from_secs(1)).min(now + Duration::from_secs(30));
+        if deadline <= now {
+            return Ok(Err(Error::Timeout));
+        }
+        let call = timeout_at(deadline, component.send(request));
+        Ok(execution
+            .run(call)
+            .await
+            .and_then(Result::ok)
+            .unwrap_or(Err(Error::Timeout)))
+    }
+}
+
+impl ComponentHttp {
+    async fn send(&self, request: Request) -> Result<Response, Error> {
+        let binding = self
+            .bindings
+            .get(&request.requirement)
+            .ok_or(Error::Unbound)?;
+        let read = matches!(
+            request.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS"
+        );
+        if !read && binding.read_only {
+            return Err(Error::AuthorityDenied);
+        }
+        let connection = &binding.connection;
+        if !read && connection.config.store_and_forward.is_some() {
+            return Err(Error::Incompatible);
+        }
+        let mut outbound = connection.prepare(request)?;
+        let source = Arc::clone(connection);
+        let token = tokio::task::spawn_blocking(move || authorization(&source.config.token_file))
+            .await
+            .map_err(|_| Error::CredentialUnavailable)?
+            .map_err(|_| Error::CredentialUnavailable)?;
+        outbound.headers_mut().insert(AUTHORIZATION, token);
+        check_headers(outbound.headers(), (0, 0)).ok_or(Error::Incompatible)?;
+        let response = connection.client.request(outbound).await.map_err(|error| {
+            Error::Transport(
+                if error.is_connect() {
+                    "connection-client-unavailable"
+                } else {
+                    "HTTP request failed"
+                }
+                .into(),
+            )
+        })?;
+        receive(response).await
+    }
+}
+
+impl Connection {
+    fn prepare(&self, request: Request) -> Result<hyper::Request<Full<Bytes>>, Error> {
+        let body = request.body.unwrap_or_default();
+        if body.len() > MAX_BODY_BYTES
+            || request.headers.len() > MAX_HEADERS
+            || request
+                .headers
+                .iter()
+                .map(|h| h.name.len() + h.value.len())
+                .sum::<usize>()
+                > MAX_HEADER_BYTES
+            || request
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|key| key.len() > MAX_HEADER_BYTES)
+        {
+            return Err(Error::Incompatible);
+        }
+        let target = normalize_portable_http_target(&request.path_and_query)
+            .map_err(|_| Error::AuthorityDenied)?;
+        let base = &self.config.url;
+        let endpoint = format!("{}{}", base.canonical_base_url(), target.as_str());
+        let (_, url) = bound_http_target(base, &endpoint).map_err(|_| Error::AuthorityDenied)?;
+        let uri: hyper::Uri = url.parse().map_err(|_| Error::Incompatible)?;
+        let host = HeaderValue::from_str(uri.authority().ok_or(Error::Incompatible)?.as_str())
+            .map_err(|_| Error::Incompatible)?;
+        let mut outbound = hyper::Request::builder()
+            .method(request.method.as_str())
+            .uri(uri)
+            .header(HOST, host)
+            .header(CONTENT_LENGTH, body.len())
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| Error::Incompatible)?;
+        let headers = outbound.headers_mut();
+        for header in request.headers {
+            let name = HeaderName::from_bytes(header.name.as_bytes())
+                .map_err(|_| Error::AuthorityDenied)?;
+            if matches!(name.as_str(), "x-http-method-override" | "x-http-method") {
+                continue;
+            }
+            if name == AUTHORIZATION || reserved_header(&name) {
+                return Err(Error::AuthorityDenied);
+            }
+            let value =
+                HeaderValue::from_bytes(&header.value).map_err(|_| Error::AuthorityDenied)?;
+            headers.append(name, value);
+        }
+        if let Some(key) = request.idempotency_key {
+            headers.insert(
+                "idempotency-key",
+                HeaderValue::from_str(&key).map_err(|_| Error::Incompatible)?,
+            );
+        }
+        Ok(outbound)
+    }
+}
+
+fn check_headers(
+    headers: &HeaderMap,
+    (mut count, mut bytes): (usize, usize),
+) -> Option<(usize, usize)> {
+    for (name, value) in headers {
+        count += 1;
+        bytes += name.as_str().len() + value.as_bytes().len() + 4;
+        if count > MAX_HEADERS || bytes > MAX_HEADER_BYTES {
+            return None;
+        }
+    }
+    Some((count, bytes))
+}
+
+async fn receive(response: hyper::Response<hyper::body::Incoming>) -> Result<Response, Error> {
+    let (parts, body) = response.into_parts();
+    let lost = || Error::Transport("connection-response-lost".into());
+    let mut budget = check_headers(&parts.headers, (0, 0)).ok_or_else(lost)?;
+    let mut body = Limited::new(body, MAX_BODY_BYTES);
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| lost())?;
+        if let Some(data) = frame.data_ref() {
+            bytes.extend_from_slice(data);
+        }
+        if let Some(trailers) = frame.trailers_ref() {
+            budget = check_headers(trailers, budget).ok_or_else(lost)?;
+        }
+    }
+    Ok(Response {
+        external_system: None,
+        status: parts.status.as_u16(),
+        headers: parts
+            .headers
+            .iter()
+            .map(|(name, value)| Header {
+                name: name.to_string(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect(),
+        body: bytes,
+    })
+}
+
+/// Read the PAT, and refuse a file that anyone but its owner can read.
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "a mode reads as octal permission bits"
+)]
+pub(super) fn authorization(path: &Path) -> anyhow::Result<HeaderValue> {
+    let file = std::fs::File::open(path).context("open token_file")?;
+    let mode = file
+        .metadata()
+        .with_context(|| format!("read the token file {}", path.display()))?
+        .permissions()
+        .mode();
+    anyhow::ensure!(
+        mode & 0o077 == 0,
+        "the token file {} has mode {:o}; only its owner may read it (mode 0600)",
+        path.display(),
+        mode & 0o777
+    );
+    let token = std::io::read_to_string(file.take((MAX_HEADER_BYTES + 1) as u64))
+        .with_context(|| format!("read the token file {}", path.display()))?;
+    anyhow::ensure!(token.len() <= MAX_HEADER_BYTES, "token_file too large");
+    let token = token.trim();
+    anyhow::ensure!(
+        !token.is_empty(),
+        "the token file {} is empty",
+        path.display()
+    );
+    let mut value =
+        HeaderValue::from_str(&format!("Bearer {token}")).context("invalid token_file")?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// An HTTPS-only connector that trusts the system roots and `ca_file`.
+pub(super) fn connector(ca_file: Option<&Path>) -> anyhow::Result<HttpsConnector<HttpConnector>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if let Some(ca_file) = ca_file {
+        for certificate in CertificateDer::pem_file_iter(ca_file)
+            .with_context(|| format!("read the ca file {}", ca_file.display()))?
+        {
+            roots
+                .add(certificate.context("parse the ca file")?)
+                .context("trust the ca file")?;
+        }
+    }
+    anyhow::ensure!(!roots.is_empty(), "the HTTPS client trusts no certificate");
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("select the TLS versions")?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(http_transport::tls_connector(
+        tls,
+        HttpConnector::new(),
+        Schemes::HttpsOnly,
+        Protocols::Http1,
+    ))
+}

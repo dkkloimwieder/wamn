@@ -57,3 +57,10 @@ key_field = "value.idempotency_key"
 # The 401 or 403 answers in a row after which the forward stops sending until
 # the edge restarts. The default is 5.
 # credential_bound = 5
+
+# Direct calls read the device PAT for each request.
+[connection.platform]
+type = "http"
+url = "https://routes.example.test/plant/scale/api"
+token_file = "/etc/wamn-edge/device.pat"
+# ca_file = "/etc/wamn-edge/platform-ca.pem"

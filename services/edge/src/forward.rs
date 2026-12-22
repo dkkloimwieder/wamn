@@ -21,7 +21,6 @@
 //! - A request element error or another 4xx status refuses the sample with
 //!   the platform's reason. An operator resolves the refusal.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -35,14 +34,12 @@ use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use wamn_http_client::{self as http_transport, Protocols, Schemes};
 
 use crate::config::ForwardConfig;
+use crate::connection::{authorization, connector};
 use crate::samples::{Sample, SampleStore};
 
 /// The longest wait for one request and its answer.
@@ -113,7 +110,7 @@ enum Pass {
 struct Forwarder {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     url: hyper::Uri,
-    authorization: String,
+    authorization: hyper::header::HeaderValue,
     key_field: Option<String>,
     credential_bound: u32,
 }
@@ -132,9 +129,9 @@ pub fn start(
         config.url
     );
     let forwarder = Forwarder {
-        client: Client::builder(TokioExecutor::new()).build(connector(config)?),
+        client: Client::builder(TokioExecutor::new()).build(connector(config.ca_file.as_deref())?),
         url,
-        authorization: format!("Bearer {}", read_token(&config.token_file)?),
+        authorization: authorization(&config.token_file)?,
         key_field: config.key_field.clone(),
         credential_bound: config.credential_bound.get(),
     };
@@ -152,62 +149,6 @@ pub fn start(
         credential_failures,
         sending_stopped,
     })
-}
-
-/// Read the PAT, and refuse a file that anyone but its owner can read.
-#[expect(
-    clippy::verbose_bit_mask,
-    reason = "a mode reads as octal permission bits"
-)]
-fn read_token(path: &std::path::Path) -> anyhow::Result<String> {
-    let mode = std::fs::metadata(path)
-        .with_context(|| format!("read the token file {}", path.display()))?
-        .permissions()
-        .mode();
-    anyhow::ensure!(
-        mode & 0o077 == 0,
-        "the token file {} has mode {:o}; only its owner may read it (mode 0600)",
-        path.display(),
-        mode & 0o777
-    );
-    let token = std::fs::read_to_string(path)
-        .with_context(|| format!("read the token file {}", path.display()))?;
-    let token = token.trim();
-    anyhow::ensure!(
-        !token.is_empty(),
-        "the token file {} is empty",
-        path.display()
-    );
-    Ok(token.to_owned())
-}
-
-/// An HTTPS-only connector that trusts the system roots and `ca_file`.
-fn connector(config: &ForwardConfig) -> anyhow::Result<HttpsConnector<HttpConnector>> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if let Some(ca_file) = &config.ca_file {
-        for certificate in CertificateDer::pem_file_iter(ca_file)
-            .with_context(|| format!("read the ca file {}", ca_file.display()))?
-        {
-            roots
-                .add(certificate.context("parse the ca file")?)
-                .context("trust the ca file")?;
-        }
-    }
-    anyhow::ensure!(!roots.is_empty(), "the forward trusts no certificate");
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("select the TLS versions")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(http_transport::tls_connector(
-        tls,
-        HttpConnector::new(),
-        Schemes::HttpsOnly,
-        Protocols::Http1,
-    ))
 }
 
 async fn run(

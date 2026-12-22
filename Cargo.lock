@@ -6649,6 +6649,7 @@ dependencies = [
  "wamn-app",
  "wamn-authority",
  "wamn-component-policy",
+ "wamn-connection-type",
  "wamn-digest",
  "wamn-edge-document",
  "wamn-engine",
