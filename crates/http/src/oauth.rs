@@ -40,7 +40,10 @@ pub(crate) struct Response {
 }
 
 enum Grant {
-    Bearer(String),
+    Bearer {
+        url: TokenUrl,
+        assertion: String,
+    },
     Credentials {
         client: Client,
         scope: Option<String>,
@@ -165,11 +168,11 @@ impl<'a> Request<'a> {
         parameters: &'a JwtBearerParameters,
         assertion: String,
     ) -> Result<Self, ConnectionError> {
-        token_url(&parameters.issuer, parameters.token_url.clone())?;
+        let url = token_url(&parameters.issuer, parameters.token_url.clone())?;
         Ok(Self {
             token_url: &parameters.token_url,
             token_authority: parameters.token_authority.as_deref(),
-            grant: Grant::Bearer(assertion),
+            grant: Grant::Bearer { url, assertion },
         })
     }
 
@@ -202,12 +205,12 @@ impl<'a> Request<'a> {
         C::Future: Send,
     {
         let token = match &self.grant {
-            Grant::Bearer(assertion) => {
+            Grant::Bearer { url, assertion } => {
                 let body = url::form_urlencoded::Serializer::new(String::new())
                     .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
                     .append_pair("assertion", assertion)
                     .finish();
-                let request = hyper::Request::post(self.token_url)
+                let request = hyper::Request::post(url.url().as_str())
                     .header("content-type", "application/x-www-form-urlencoded")
                     .header("accept", "application/json")
                     .body(body.into_bytes())

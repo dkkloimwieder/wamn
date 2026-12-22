@@ -131,7 +131,15 @@ fn malformed_pem_and_algorithm_mismatch_refuse_before_dispatch() {
 
 #[tokio::test]
 async fn bearer_grant_sends_only_the_signed_assertion_and_grant_type() {
-    let url = "https://example.invalid/token";
+    check_bearer_grant("https://example.invalid/token").await;
+}
+
+#[tokio::test]
+async fn bearer_grant_preserves_default_port_only_in_audience() {
+    check_bearer_grant("https://example.invalid:443/token").await;
+}
+
+async fn check_bearer_grant(url: &str) {
     let now = 1_800_000_000;
     let key = jsonwebtoken::DecodingKey::from_rsa_der(include_bytes!("fixtures/rsa-public.der"));
     let mut validation = jsonwebtoken::Validation::new(Algorithm::RS256);
@@ -151,7 +159,7 @@ async fn bearer_grant_sends_only_the_signed_assertion_and_grant_type() {
         let result = request
             .exchange(&|request: oauth2::HttpRequest| {
                 assert_eq!(request.method(), hyper::Method::POST);
-                assert_eq!(request.uri(), url);
+                assert_eq!(request.uri(), "https://example.invalid/token");
                 assert_eq!(
                     request.headers()["content-type"],
                     "application/x-www-form-urlencoded"
