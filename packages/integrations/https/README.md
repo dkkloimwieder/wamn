@@ -150,6 +150,65 @@ wamn connection write --file sheets.json --google-key-file /private/google-key.j
 To replace the key, run the same command with the new key file.
 `set-credential` does not take `--google-key-file`.
 
+### BigQuery
+
+The package can send SQL statements to the BigQuery REST API. The service account needs two roles:
+`roles/bigquery.jobUser` on the Google Cloud project and `roles/bigquery.dataEditor` on the dataset.
+Write the connection with `--google-key-file` as above, with this authority and scope.
+
+```json
+{
+  "project":"example","env":"dev","name":"bigquery",
+  "integration_type":"http",
+  "parameters":{
+    "primary-authority":"https://bigquery.googleapis.com",
+    "tls-verification":"verify-authority",
+    "auth":{"scopes":["https://www.googleapis.com/auth/bigquery"]}
+  },
+  "log_level":"info","log_payload":false
+}
+```
+
+Send each statement with POST to `/bigquery/v2/projects/<project>/queries`.
+Set `useLegacySql` to false. Give values as query parameters and not inside the SQL text.
+
+```json
+[{"request_id":"parts-1","value":{"method":"POST","path":"/bigquery/v2/projects/my-project/queries","headers":[],"body":{
+  "query":"SELECT id, name FROM `my-project.my_dataset.part` WHERE id = @id",
+  "useLegacySql":false,
+  "maxResults":1000,
+  "parameterMode":"NAMED",
+  "queryParameters":[{"name":"id","parameterType":{"type":"INT64"},"parameterValue":{"value":"42"}}]
+}}}]
+```
+
+The rows are in `body.rows`, in the column order of `body.schema.fields`.
+Every value arrives as a string, also a number: `{"f":[{"v":"42"},{"v":"Part 42"}]}`.
+
+Read `jobComplete` in every answer. If it is false, the statement can still be running, although the status is 200.
+Read the result with GET until `jobComplete` is true.
+Take `jobId` and `location` from `jobReference` in the first answer.
+
+```text
+/bigquery/v2/projects/my-project/queries/<jobId>?location=<location>&maxResults=1000
+```
+
+The host accepts at most 8 MiB in one answer, so set `maxResults` in the first call and in each GET.
+If the answer has a `pageToken`, more rows exist. Send the same GET with `&pageToken=<token>`.
+A `=` in the token needs no encoding. The last page has no `pageToken`.
+
+For INSERT and other statements that change data, put a unique `requestId` in the body.
+If the answer is lost, send the same body with the same `requestId` in a new call.
+BigQuery then returns the first job and does not run the statement again.
+That repeated answer can have `jobComplete` false, so read the job with GET.
+A `requestId` protects a repeat only for a limited time. [Google states the limit](https://cloud.google.com/bigquery/docs/reference/rest/v2/jobs/query#QueryRequest).
+
+The platform does not read `requestId`. It sees only the header `Idempotency-Key`.
+Without that header, a POST with a lost answer returns `outcome-unknown`, also for a SELECT.
+Use a new `request_id` for the repeat, and keep the `requestId` in the body.
+
+A missing table returns `http_error` with status 404. The result does not contain the reason that Google gives.
+
 ## Read connection events
 
 With `log.read` permission, run `wamn logs read`. It calls `log.read` on the control host and prints one JSON object for each event.
