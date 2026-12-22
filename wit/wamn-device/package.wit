@@ -1,0 +1,19 @@
+package wamn:device@0.1.0;
+
+/// Raw bytes to a device beside the edge.
+interface bytes {
+  variant device-error {
+    unbound,
+    too-large,
+    timeout,
+    transport(string),
+  }
+
+  /// Write all bytes to the named connection.
+  write: async func(requirement: string, data: list<u8>)
+    -> result<_, device-error>;
+
+  /// Write all bytes, then return the next line, without its line ending.
+  ask: async func(requirement: string, data: list<u8>)
+    -> result<list<u8>, device-error>;
+}

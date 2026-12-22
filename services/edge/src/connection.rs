@@ -1,4 +1,4 @@
-//! Component HTTP connections to the platform.
+//! Component connections on the edge.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout_at};
 use wamn_authority::connection_authority::{HttpScheme, bound_http_target};
 use wamn_authority::normalize_portable_http_target;
 use wamn_connection_type::http_auth::reserved_header;
-use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationScopes};
+use wamn_engine::invocation_scope::{INVOCATION_SCOPES_ID, InvocationExecution, InvocationScopes};
 use wamn_http_client::{self as http_transport, Protocols, Schemes};
 use wamn_package::{ComponentConnectionAlias, ComponentConnectionType};
 use wash_runtime::engine::ctx::{ActiveCtx, SharedCtx, extract_active_ctx};
@@ -64,7 +64,7 @@ struct Binding {
 }
 
 #[derive(Debug)]
-struct ComponentHttp {
+pub(crate) struct ComponentConnections {
     pending: Arc<Pending>,
     bindings: HashMap<String, Binding>,
 }
@@ -74,7 +74,7 @@ pub(crate) struct Connections {
     senders: HashMap<String, Arc<Connection>>,
     pending: Arc<Pending>,
     scopes: Arc<InvocationScopes>,
-    components: HashMap<String, Arc<ComponentHttp>>,
+    components: HashMap<String, Arc<ComponentConnections>>,
 }
 
 impl Connections {
@@ -105,17 +105,20 @@ impl Connections {
                         anyhow::bail!("configured connection {parameter} is unsupported")
                     }
                 };
-                anyhow::ensure!(
-                    requirement.requirement_type == ComponentConnectionType::Http,
-                    "connection {name} must be http"
-                );
                 let read_only = requirement
                     .mode
                     .read_only(&declared.package_id, name)
                     .with_context(|| format!("invalid mode for connection {name}"))?;
+                if requirement.requirement_type == ComponentConnectionType::Device {
+                    anyhow::ensure!(!read_only, "device connection {name} requires mode write");
+                }
                 let connection = connections
                     .get(name.as_str())
                     .with_context(|| format!("missing settings for connection {name}"))?;
+                anyhow::ensure!(
+                    requirement.requirement_type == ComponentConnectionType::Http,
+                    "HTTP settings do not match connection {name}"
+                );
                 bindings.insert(
                     name.to_string(),
                     Binding {
@@ -126,7 +129,7 @@ impl Connections {
             }
             components.insert(
                 native_component_name(fact)?,
-                Arc::new(ComponentHttp {
+                Arc::new(ComponentConnections {
                     bindings,
                     pending: Arc::clone(&pending),
                 }),
@@ -171,11 +174,15 @@ impl Connections {
 #[async_trait::async_trait]
 impl HostPlugin for Connections {
     fn id(&self) -> &'static str {
-        "wamn-edge-http"
+        "wamn-edge-connections"
     }
     fn world(&self) -> WitWorld {
         WitWorld {
-            imports: HashSet::from([WitInterface::from("wamn:connection/http@0.1.0")]),
+            imports: ComponentConnectionType::Http
+                .interfaces()
+                .chain(ComponentConnectionType::Device.interfaces())
+                .map(WitInterface::from)
+                .collect(),
             exports: HashSet::new(),
         }
     }
@@ -185,24 +192,26 @@ impl HostPlugin for Connections {
         _: WitInterfaces<'_>,
     ) -> anyhow::Result<()> {
         let WorkloadItem::Component(component) = &*item else {
-            anyhow::bail!("HTTP connection requires an application component");
+            anyhow::bail!("connection requires an application component");
         };
         let bound = self
             .components
             .get(component.name())
-            .context("unknown HTTP component")?;
+            .context("unknown component")?;
         item.add_plugin(bound.id(), Arc::clone(bound) as _);
         item.add_plugin(INVOCATION_SCOPES_ID, Arc::clone(&self.scopes) as _);
-        http::add_to_linker::<_, SharedCtx>(item.linker()?, extract_active_ctx)?;
+        let linker = item.linker()?;
+        http::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
+        crate::byte_stream::add_to_linker::<_, SharedCtx>(linker, extract_active_ctx)?;
         Ok(())
     }
 }
 
-const COMPONENT_HTTP: &str = "wamn-edge-component-http";
+const COMPONENT_CONNECTIONS: &str = "wamn-edge-component-connections";
 
-impl HostPlugin for ComponentHttp {
+impl HostPlugin for ComponentConnections {
     fn id(&self) -> &'static str {
-        COMPONENT_HTTP
+        COMPONENT_CONNECTIONS
     }
     fn world(&self) -> WitWorld {
         WitWorld {
@@ -212,20 +221,26 @@ impl HostPlugin for ComponentHttp {
     }
 }
 
+pub(crate) fn invocation<T: Send + 'static>(
+    accessor: &Accessor<T, SharedCtx>,
+) -> wash_runtime::wasmtime::Result<(Arc<ComponentConnections>, Option<InvocationExecution>)> {
+    accessor.with(|mut access| {
+        let ctx = access.get();
+        let scopes = ctx.try_get_plugin::<InvocationScopes>(INVOCATION_SCOPES_ID)?;
+        Ok::<_, wash_runtime::wasmtime::Error>((
+            ctx.try_get_plugin::<ComponentConnections>(COMPONENT_CONNECTIONS)?,
+            scopes.execution(&ctx.component_id),
+        ))
+    })
+}
+
 impl http::Host for ActiveCtx<'_> {}
 impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
     async fn send(
         accessor: &Accessor<T, Self>,
         request: Request,
     ) -> wash_runtime::wasmtime::Result<Result<Response, Error>> {
-        let (component, execution) = accessor.with(|mut access| {
-            let ctx = access.get();
-            let scopes = ctx.try_get_plugin::<InvocationScopes>(INVOCATION_SCOPES_ID)?;
-            Ok::<_, wash_runtime::wasmtime::Error>((
-                ctx.try_get_plugin::<ComponentHttp>(COMPONENT_HTTP)?,
-                scopes.execution(&ctx.component_id),
-            ))
-        })?;
+        let (component, execution) = invocation(accessor)?;
         let Some(execution) = execution else {
             return Ok(Err(Error::AttestationInvalid));
         };
@@ -239,7 +254,7 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
     }
 }
 
-impl ComponentHttp {
+impl ComponentConnections {
     async fn send(&self, request: Request, deadline: Instant) -> Result<Response, Error> {
         let (name, binding) = self
             .bindings
@@ -664,7 +679,7 @@ mod tests {
         let pending = Pending::new(store, &settings.store, &settings.connection)
             .await
             .unwrap();
-        let component = ComponentHttp {
+        let component = ComponentConnections {
             bindings: HashMap::new(),
             pending,
         };
@@ -708,7 +723,7 @@ mod tests {
             .unwrap();
         let ConnectionConfig::Http(config) = settings.connection.remove("readings").unwrap();
         let connection = Connection::new(config).unwrap();
-        let component = ComponentHttp {
+        let component = ComponentConnections {
             bindings: HashMap::from([(
                 "readings".into(),
                 Binding {

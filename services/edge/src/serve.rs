@@ -143,7 +143,7 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         .context("open the run-state file")?;
     let closed = store.closed();
     let pending = Pending::new(store.clone(), &config.store, &config.connection).await?;
-    let http = Arc::new(crate::connection::Connections::new(
+    let connections = Arc::new(crate::connection::Connections::new(
         release.release(),
         config.connection,
         Arc::clone(&scopes),
@@ -160,7 +160,7 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         Arc::clone(&engine),
         &mut release,
         Arc::clone(&logger),
-        Arc::clone(&http),
+        Arc::clone(&connections),
     )
     .await
     .context("load the release application")?;
@@ -224,7 +224,7 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         },
         None => None,
     };
-    let senders = http.start(&stopped);
+    let senders = connections.start(&stopped);
     let status = status::start(
         status_listener,
         Facts {

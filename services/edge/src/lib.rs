@@ -3,6 +3,7 @@
 mod app;
 mod artifact_source;
 mod authenticator;
+mod byte_stream;
 mod config;
 mod connection;
 mod device;
