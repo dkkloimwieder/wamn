@@ -36,8 +36,9 @@ pub struct SerialFrames {
 /// The channel holds one frame, so frames that arrive during a call wait in
 /// the tty buffer.
 pub fn open(config: &SerialConfig) -> anyhow::Result<SerialFrames> {
-    let port = open_raw(config)
+    let port = open_raw(config, OFlags::RDONLY)
         .with_context(|| format!("open the serial port {}", config.path.display()))?;
+    rustix::fs::fcntl_setfl(&port, OFlags::empty()).context("clear the non-blocking flag")?;
     let (frames, received) = mpsc::channel(1);
     let dropped = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&dropped);
@@ -52,14 +53,11 @@ pub fn open(config: &SerialConfig) -> anyhow::Result<SerialFrames> {
     })
 }
 
-/// Open the tty without making it the controlling terminal, and set raw mode,
-/// the baud rate and a bounded read wait.
-fn open_raw(config: &SerialConfig) -> anyhow::Result<File> {
-    // A tty without CLOCAL can block its open on the carrier line, so the open
-    // does not block, and the flag clears once CLOCAL is set.
+/// Open without waiting for carrier. Only the frame reader switches to blocking reads.
+pub(crate) fn open_raw(config: &SerialConfig, access: OFlags) -> anyhow::Result<File> {
     let port = rustix::fs::open(
         &config.path,
-        OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        access | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     let mut termios = rustix::termios::tcgetattr(&port).context("read the tty mode")?;
@@ -68,11 +66,11 @@ fn open_raw(config: &SerialConfig) -> anyhow::Result<File> {
     termios
         .set_speed(config.baud)
         .with_context(|| format!("set the baud rate {}", config.baud))?;
-    termios.special_codes[SpecialCodeIndex::VMIN] = 0;
-    termios.special_codes[SpecialCodeIndex::VTIME] = READ_WAIT_DECISECONDS;
+    let reader = access == OFlags::RDONLY;
+    termios.special_codes[SpecialCodeIndex::VMIN] = u8::from(!reader);
+    termios.special_codes[SpecialCodeIndex::VTIME] = if reader { READ_WAIT_DECISECONDS } else { 0 };
     rustix::termios::tcsetattr(&port, OptionalActions::Now, &termios)
         .context("set the tty mode")?;
-    rustix::fs::fcntl_setfl(&port, OFlags::empty()).context("clear the non-blocking flag")?;
     Ok(File::from(port))
 }
 

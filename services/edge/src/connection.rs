@@ -29,6 +29,7 @@ use wash_runtime::plugin::{HostPlugin, WitInterfaces};
 use wash_runtime::wasmtime::component::Accessor;
 use wash_runtime::wit::{WitInterface, WitWorld};
 
+use crate::byte_stream::Device;
 use crate::config::{ConnectionConfig, HttpConnectionConfig};
 use crate::native_operation::native_workload::native_component_name;
 use crate::pending::{Pending, Saved};
@@ -47,7 +48,7 @@ mod bindings {
 use bindings::wamn::connection::http::{self, ConnectionError as Error, Header, Request, Response};
 
 // Match the cloud limits in crates/http/src/transport.rs.
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 100;
 
@@ -67,6 +68,7 @@ struct Binding {
 pub(crate) struct ComponentConnections {
     pending: Arc<Pending>,
     bindings: HashMap<String, Binding>,
+    pub(crate) devices: HashMap<String, Arc<Device>>,
 }
 
 #[derive(Debug)]
@@ -84,11 +86,22 @@ impl Connections {
         scopes: Arc<InvocationScopes>,
         pending: Arc<Pending>,
     ) -> anyhow::Result<Self> {
+        enum Target {
+            Http(Arc<Connection>),
+            Device(Arc<Device>),
+        }
         let mut connections = HashMap::new();
-        for (name, ConnectionConfig::Http(config)) in settings {
-            let connection =
-                Connection::new(config).with_context(|| format!("connection {name}"))?;
-            connections.insert(name, Arc::new(connection));
+        for (name, config) in settings {
+            let target = match config {
+                ConnectionConfig::Http(config) => Target::Http(Arc::new(
+                    Connection::new(config).with_context(|| format!("connection {name}"))?,
+                )),
+                ConnectionConfig::Tcp(config) => Target::Device(Arc::new(Device::Tcp(config))),
+                ConnectionConfig::Serial(config) => {
+                    Target::Device(Arc::new(Device::serial(config)))
+                }
+            };
+            connections.insert(name, target);
         }
         let mut components = HashMap::new();
         // admitted_components preserves manifest order.
@@ -98,6 +111,7 @@ impl Connections {
             .zip(&release.manifest().components)
         {
             let mut bindings = HashMap::new();
+            let mut devices = HashMap::new();
             for requirement in &declared.descriptor.connections {
                 let name = match &requirement.store_alias {
                     ComponentConnectionAlias::Name(name) => name,
@@ -115,32 +129,45 @@ impl Connections {
                 let connection = connections
                     .get(name.as_str())
                     .with_context(|| format!("missing settings for connection {name}"))?;
-                anyhow::ensure!(
-                    requirement.requirement_type == ComponentConnectionType::Http,
-                    "HTTP settings do not match connection {name}"
-                );
-                bindings.insert(
-                    name.to_string(),
-                    Binding {
-                        connection: Arc::clone(connection),
-                        read_only,
-                    },
-                );
+                match (requirement.requirement_type, connection) {
+                    (ComponentConnectionType::Http, Target::Http(connection)) => {
+                        bindings.insert(
+                            name.to_string(),
+                            Binding {
+                                connection: Arc::clone(connection),
+                                read_only,
+                            },
+                        );
+                    }
+                    (ComponentConnectionType::Device, Target::Device(device)) => {
+                        devices.insert(name.to_string(), Arc::clone(device));
+                    }
+                    _ => anyhow::bail!("connection {name} type does not match its interface"),
+                }
             }
             components.insert(
                 native_component_name(fact)?,
                 Arc::new(ComponentConnections {
                     bindings,
+                    devices,
                     pending: Arc::clone(&pending),
                 }),
             );
         }
-        connections.retain(|_, connection| connection.config.store_and_forward.is_some());
+        let senders = connections
+            .into_iter()
+            .filter_map(|(name, target)| match target {
+                Target::Http(connection) if connection.config.store_and_forward.is_some() => {
+                    Some((name, connection))
+                }
+                _ => None,
+            })
+            .collect();
         Ok(Self {
+            senders,
+            pending,
             scopes,
             components,
-            senders: connections,
-            pending,
         })
     }
     pub(crate) fn start(
@@ -234,6 +261,10 @@ pub(crate) fn invocation<T: Send + 'static>(
     })
 }
 
+pub(crate) fn direct_deadline(execution: &InvocationExecution) -> Instant {
+    (execution.deadline() - Duration::from_secs(1)).min(Instant::now() + Duration::from_secs(30))
+}
+
 impl http::Host for ActiveCtx<'_> {}
 impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
     async fn send(
@@ -244,9 +275,7 @@ impl<T: Send + 'static> http::HostWithStore<T> for SharedCtx {
         let Some(execution) = execution else {
             return Ok(Err(Error::AttestationInvalid));
         };
-        let now = Instant::now();
-        let deadline =
-            (execution.deadline() - Duration::from_secs(1)).min(now + Duration::from_secs(30));
+        let deadline = direct_deadline(&execution);
         Ok(execution
             .run(component.send(request, deadline))
             .await
@@ -680,6 +709,7 @@ mod tests {
             .await
             .unwrap();
         let component = ComponentConnections {
+            devices: HashMap::new(),
             bindings: HashMap::new(),
             pending,
         };
@@ -721,9 +751,12 @@ mod tests {
         let pending = Pending::new(store.clone(), &settings.store, &settings.connection)
             .await
             .unwrap();
-        let ConnectionConfig::Http(config) = settings.connection.remove("readings").unwrap();
+        let ConnectionConfig::Http(config) = settings.connection.remove("readings").unwrap() else {
+            panic!("expected HTTP")
+        };
         let connection = Connection::new(config).unwrap();
         let component = ComponentConnections {
+            devices: HashMap::new(),
             bindings: HashMap::from([(
                 "readings".into(),
                 Binding {

@@ -104,3 +104,24 @@ async fn a_missing_connection_refuses_start() {
     let error = wamn_edge::serve(config).await.unwrap_err();
     assert!(error.to_string().contains("readings"), "{error:#}");
 }
+
+#[tokio::test]
+async fn an_http_requirement_refuses_device_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_input, device) = pseudo_terminal();
+    let connections = format!(
+        "{}\n[connection.platform]\ntype='tcp'\naddress='printer:9100'",
+        OFFLINE.replace("connection.platform", "connection.other")
+    );
+    let path = write_config(
+        dir.path(),
+        copy_bundle(dir.path()),
+        &device,
+        ROLE,
+        &connections,
+    );
+    let error = wamn_edge::serve(wamn_edge::EdgeConfig::load(&path).unwrap())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("platform"), "{error:#}");
+}

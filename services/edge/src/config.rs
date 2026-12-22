@@ -128,19 +128,76 @@ pub struct SerialConfig {
     pub baud: u32,
     /// The most bytes in one frame before its newline. The loop drops a
     /// longer frame.
+    #[serde(deserialize_with = "frame_limit")]
     pub max_frame: usize,
+}
+
+fn frame_limit<'de, D: Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
+    std::num::NonZeroUsize::deserialize(input)
+        .map(std::num::NonZeroUsize::get)
+        .map_err(|_| de::Error::custom("max_frame must be positive"))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TcpConfig {
+    #[serde(deserialize_with = "tcp_address")]
+    pub address: String,
+    #[serde(default = "default_frame_limit", deserialize_with = "frame_limit")]
+    pub max_frame: usize,
+}
+
+fn default_frame_limit() -> usize {
+    4096
+}
+
+fn tcp_address<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let address =
+        String::deserialize(input).map_err(|_| de::Error::custom("address must be a string"))?;
+    if valid_address(&address) {
+        Ok(address)
+    } else {
+        Err(de::Error::custom(
+            "address requires a host and a nonzero port",
+        ))
+    }
+}
+
+fn valid_address(address: &str) -> bool {
+    if let Ok(socket) = address.parse::<SocketAddr>() {
+        return socket.port() != 0;
+    }
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<std::num::NonZeroU16>().is_ok()
+        && host.len() <= 253
+        && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(crate) enum ConnectionConfig {
     Http(HttpConnectionConfig),
+    Tcp(TcpConfig),
+    Serial(SerialConfig),
 }
 
 impl ConnectionConfig {
     pub(crate) fn store_and_forward(&self) -> Option<&StoreAndForward> {
         match self {
             Self::Http(http) => http.store_and_forward.as_ref(),
+            Self::Tcp(_) | Self::Serial(_) => None,
         }
     }
 }
@@ -254,13 +311,22 @@ impl EdgeConfig {
 
     /// Parse the configuration text.
     fn parse(text: &str) -> anyhow::Result<Self> {
-        toml::from_str(text)
+        let config: Self = toml::from_str(text)
             .map_err(|mut error| {
                 // Report the setting without echoing the configuration line.
                 error.set_input(None);
                 error
             })
-            .context("parse the configuration")
+            .context("parse the configuration")?;
+        let mut ports = std::collections::HashMap::new();
+        for (name, connection) in &config.connection {
+            if let ConnectionConfig::Serial(serial) = connection
+                && let Some(other) = ports.insert(serial.path.as_os_str(), name)
+            {
+                anyhow::bail!("connection.{name}.path duplicates connection.{other}.path");
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -293,7 +359,9 @@ token_file = "/missing"
     #[test]
     fn connections_default_to_direct_and_supply_retry_defaults_when_enabled() {
         let config = EdgeConfig::parse(&format!("{EXAMPLE}{CONNECTION}")).unwrap();
-        let super::ConnectionConfig::Http(direct) = &config.connection["test"];
+        let super::ConnectionConfig::Http(direct) = &config.connection["test"] else {
+            panic!("expected HTTP")
+        };
         assert!(direct.store_and_forward.is_none());
         assert!(direct.ca_file.is_none());
         let config =
@@ -343,6 +411,45 @@ token_file = "/missing"
                 name,
             );
         }
+        let tcp = format!("{EXAMPLE}\n[connection.test]\ntype='tcp'\n");
+        refused(&tcp, "address");
+        for address in [
+            "printer",
+            "256.0.0.1:80",
+            ":80",
+            "host:0",
+            "host:65536",
+            "a b:12",
+            "::1:90",
+            "[bad]:90",
+            "http://host:80",
+        ] {
+            refused(&format!("{tcp}address='{address}'"), "address");
+        }
+        let tcp = format!("{tcp}address='[::1]:9100'\n");
+        refused(&format!("{tcp}max_frame=0"), "max_frame");
+        refused(&format!("{tcp}baud=9600"), "baud");
+        let serial = "type='serial'\npath='/dev/ttyS1'\nbaud=9600\n";
+        let port = format!("{EXAMPLE}\n[connection.test]\n{serial}");
+        refused(&port, "max_frame");
+        for field in ["path", "baud"] {
+            let missing = serial
+                .lines()
+                .filter(|line| !line.starts_with(field))
+                .collect::<Vec<_>>()
+                .join("\n");
+            refused(
+                &format!("{EXAMPLE}\n[connection.test]\n{missing}\nmax_frame=12"),
+                field,
+            );
+        }
+        refused(&format!("{port}max_frame=0"), "max_frame");
+        refused(&format!("{port}max_frame=12\naddress='host:12'"), "address");
+        refused(
+            &format!("{port}max_frame=12\n[connection.other]\n{serial}max_frame=16"),
+            "path",
+        );
+        refused(&format!("{EXAMPLE}{CONNECTION}max_frame=1"), "max_frame");
         let direct = CONNECTION.split_once("token_file").unwrap().0;
         let local = direct.replace("https://", "http://");
         refused(

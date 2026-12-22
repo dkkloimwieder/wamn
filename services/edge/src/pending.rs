@@ -474,7 +474,10 @@ mod tests {
         let pending = Pending::new(store, &config.store, &config.connection)
             .await
             .unwrap();
-        let ConnectionConfig::Http(mut settings) = config.connection.remove("readings").unwrap();
+        let ConnectionConfig::Http(mut settings) = config.connection.remove("readings").unwrap()
+        else {
+            panic!("expected HTTP")
+        };
         settings.token_file = Some(token.path().into());
         let mut retry = settings.store_and_forward.take().unwrap();
         retry.max_attempts = 2;
