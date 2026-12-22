@@ -16,6 +16,8 @@ The HTTP list revision has the form `<id>-<counter>`. The edge creates a new UUI
 Each claim completion increments the counter after its database commit.
 After a restart, the new store ID makes clients read their lists again.
 
+The device loop opens the serial connection named by `device.connection` at startup.
+Each serial path belongs to one connection. The edge refuses a release that declares the loop connection in an application component.
 The device loop calls one operation per frame with a fresh request ID and the configured principal.
 It checks for a matching result with a value. It makes no claim and stores no result.
 

@@ -23,6 +23,7 @@ listen = "127.0.0.1:8080"
 
 # The device loop. Leave out this section to serve routes only.
 [device]
+connection = "scale"
 # The attachment whose operation the loop calls once for each frame. Its route
 # must change records and must name no idempotency key.
 attachment = "reading-send-http"
@@ -31,7 +32,8 @@ attachment = "reading-send-http"
 principal = "0b5c7f3e-9a41-4d2e-8f6a-1c2d3e4f5a6b"
 role = "device"
 
-[device.serial]
+[connection.scale]
+type = "serial"
 # Set the scale to send one line on print or on stable weight, not all
 # the time, because each frame writes to the SD card.
 path = "/dev/ttyUSB0"

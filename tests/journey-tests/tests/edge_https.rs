@@ -85,10 +85,12 @@ db = "{root}/edge.db"
 route_host = "{HOST}"
 listen = "{addr}"
 [device]
+connection = "scale"
 attachment = "reading-send-http"
 principal = "{principal}"
 role = "admin"
-[device.serial]
+[connection.scale]
+type = "serial"
 path = "{device}"
 baud = 9600
 max_frame = 256

@@ -20,7 +20,9 @@ Send SIGINT or SIGTERM to stop after the current device call finishes.
 
 ## Settings
 
-Omit both device sections to serve HTTP routes alone.
+Omit `[device]` to serve HTTP routes alone.
+For the device loop, set `connection = "scale"` in `[device]` and configure `[connection.scale]` with `type = "serial"`.
+The edge opens this port at startup. Keep the loop connection out of `wamn.k` and use a different path for each serial connection.
 Add one `[connection.<name>]` section per connection declared in `wamn.k`.
 Keep settings for a removed connection until its requests drain.
 The edge refuses to start if a declaration lacks settings.
@@ -40,11 +42,12 @@ The edge refuses to start if a declaration lacks settings.
 | `device.attachment` | Required with device | Write attachment without an idempotency key field |
 | `device.principal` | Required with device | Local caller ID |
 | `device.role` | Required with device | Role in `grants.json` with permission to call the operation |
-| `device.serial.path` | Required with device | Serial device path |
-| `device.serial.baud` | Required with device | Serial speed in baud |
-| `device.serial.max_frame` | Required with device | Maximum bytes before the newline |
-| `connection.<name>.type` | Required | Must be `"http"` |
-| `connection.<name>.url` | Required | HTTP or HTTPS base URL, including the application path |
+| `device.connection` | Required with device | Name of the serial connection reserved for the loop |
+| `connection.<name>.type` | Required | `"http"`, `"tcp"` or `"serial"`. The loop requires `"serial"` |
+| `connection.<name>.path` | Required for serial | Serial device path |
+| `connection.<name>.baud` | Required for serial | Serial speed in baud |
+| `connection.<name>.max_frame` | Required for serial | Maximum bytes before the newline |
+| `connection.<name>.url` | Required for HTTP | HTTP or HTTPS base URL, including the application path |
 | `connection.<name>.token_file` | Optional | HTTPS bearer token file, mode `0600`. Required for store and forward |
 | `connection.<name>.ca_file` | System roots only | Optional PEM file of additional trusted certificates |
 | `connection.<name>.store_and_forward` | `false` | Save writes and send them in the background over HTTPS with a token |

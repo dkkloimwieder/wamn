@@ -83,6 +83,7 @@ impl Connections {
     pub(crate) fn new(
         release: &ServingContext,
         settings: HashMap<String, ConnectionConfig>,
+        loop_connection: Option<&str>,
         scopes: Arc<InvocationScopes>,
         pending: Arc<Pending>,
     ) -> anyhow::Result<Self> {
@@ -119,6 +120,10 @@ impl Connections {
                         anyhow::bail!("configured connection {parameter} is unsupported")
                     }
                 };
+                anyhow::ensure!(
+                    loop_connection != Some(name.as_str()),
+                    "connection {name} is reserved for the device loop"
+                );
                 let read_only = requirement
                     .mode
                     .read_only(&declared.package_id, name)

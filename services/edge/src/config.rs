@@ -116,7 +116,8 @@ pub struct DeviceConfig {
     pub principal: wamn_identity_protocol::PrincipalId,
     /// The role in `grants.json` whose permissions the principal holds.
     pub role: String,
-    pub serial: SerialConfig,
+    /// The serial connection reserved for this loop.
+    pub connection: String,
 }
 
 /// A serial device that sends one frame per line.
@@ -326,6 +327,16 @@ impl EdgeConfig {
                 anyhow::bail!("connection.{name}.path duplicates connection.{other}.path");
             }
         }
+        if let Some(device) = &config.device {
+            anyhow::ensure!(
+                matches!(
+                    config.connection.get(&device.connection),
+                    Some(ConnectionConfig::Serial(_))
+                ),
+                "device.connection must name a serial connection: {}",
+                device.connection
+            );
+        }
         Ok(config)
     }
 }
@@ -340,7 +351,10 @@ mod tests {
     fn the_example_file_is_a_configuration_with_a_serial_device() {
         let config = EdgeConfig::parse(EXAMPLE).expect("the example parses");
         let device = config.device.expect("the example has a device");
-        assert_eq!(device.serial.baud, 9600);
+        let super::ConnectionConfig::Serial(serial) = &config.connection[&device.connection] else {
+            panic!("expected a serial connection")
+        };
+        assert_eq!(serial.baud, 9600);
         let store: super::StoreConfig = toml::from_str(r#"db="edge.db""#).unwrap();
         assert_eq!(store.max_bytes.get(), 1 << 30);
         assert_eq!(store.when_full, super::WhenFull::RefuseNew);
@@ -380,6 +394,18 @@ token_file = "/missing"
 
     #[test]
     fn invalid_connections_name_the_setting() {
+        for name in ["missing", "readings"] {
+            let text = EXAMPLE.replace(
+                "connection = \"scale\"",
+                &format!("connection = \"{name}\""),
+            );
+            let error = EdgeConfig::parse(&text).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("device.connection") && message.contains(name),
+                "{message}"
+            );
+        }
         let refused = |text: &str, setting: &str| {
             let error = EdgeConfig::parse(text).unwrap_err();
             let message = format!("{error:#}");

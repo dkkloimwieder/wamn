@@ -7,6 +7,9 @@ including the app mount and ending in `/api`. See [edge settings](../../../docs/
 
 ## Post a reading
 
+Set `device.connection` to `scale` and configure the serial path, baud rate and
+`max_frame` under `[connection.scale]` with `type = "serial"`. Only the loop uses
+this connection. Leave it out of `wamn.k`.
 Set `device.attachment` to `reading-send-http` and enable `store_and_forward`
 on `connection.readings`. For each serial line the edge calls `reading.send`
 with a request ID, `value.frame` and `value.captured_at`. The command trims the

@@ -163,11 +163,13 @@ route_host = "{HOST}"
 listen = "127.0.0.1:0"
 
 [device]
+connection = "scale"
 attachment = "{ATTACHMENT}"
 principal = "{PRINCIPAL}"
 role = "{role}"
 
-[device.serial]
+[connection.scale]
+type = "serial"
 path = "{device}"
 baud = 9600
 max_frame = 16

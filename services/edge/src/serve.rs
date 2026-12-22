@@ -32,7 +32,7 @@ use wash_runtime::wit::WitInterface;
 
 use crate::app::EdgeApp;
 use crate::authenticator::EdgeAuthenticator;
-use crate::config::EdgeConfig;
+use crate::config::{ConnectionConfig, EdgeConfig};
 use crate::device::{self, DeviceLoop};
 use crate::operation::EdgeOperation;
 use crate::pending::Pending;
@@ -128,7 +128,7 @@ fn edge_engine(release: &EdgeRelease, db: &Path) -> anyhow::Result<wash_runtime:
 
 /// Load the pinned release, serve its routes, and run the device loop when
 /// the configuration names a device.
-pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
+pub async fn serve(mut config: EdgeConfig) -> anyhow::Result<EdgeHost> {
     let mut release = EdgeRelease::load(
         &config.release.dir,
         &config.release.digest,
@@ -142,10 +142,23 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         .await
         .context("open the run-state file")?;
     let closed = store.closed();
+    let loop_settings = if let Some(device) = &config.device {
+        let Some(ConnectionConfig::Serial(serial)) = config.connection.remove(&device.connection)
+        else {
+            anyhow::bail!("invalid serial connection {}", device.connection);
+        };
+        Some((device, serial))
+    } else {
+        None
+    };
     let pending = Pending::new(store.clone(), &config.store, &config.connection).await?;
     let connections = Arc::new(crate::connection::Connections::new(
         release.release(),
         config.connection,
+        config
+            .device
+            .as_ref()
+            .map(|device| device.connection.as_str()),
         Arc::clone(&scopes),
         Arc::clone(&pending),
     )?);
@@ -213,15 +226,17 @@ pub async fn serve(config: EdgeConfig) -> anyhow::Result<EdgeHost> {
         host.stop().await?;
         anyhow::bail!("the route guest did not start: {status:?}");
     }
-    let device = match &config.device {
-        Some(device) => match device::start(device, &release, operation, stopped.clone()) {
-            Ok(device) => Some(device),
-            Err(error) => {
-                let _ = stopping.send(true);
-                host.stop().await?;
-                return Err(error.context("start the device loop"));
+    let device = match loop_settings {
+        Some((device, serial)) => {
+            match device::start(device, &serial, &release, operation, stopped.clone()) {
+                Ok(device) => Some(device),
+                Err(error) => {
+                    let _ = stopping.send(true);
+                    host.stop().await?;
+                    return Err(error.context("start the device loop"));
+                }
             }
-        },
+        }
         None => None,
     };
     let senders = connections.start(&stopped);
